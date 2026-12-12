@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execChecked, hasSensitiveContent, reportRunResult, resolvePaperclipMcpBypass } from "./paperclip-run-helper.mjs";
+import { execChecked, hasSensitiveContent, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
@@ -49,6 +49,11 @@ async function withMockPaperclip(handler, fn) {
     PAPERCLIP_RUN_ID: process.env.PAPERCLIP_RUN_ID,
     PAPERCLIP_SKIP_APPROVAL_NOTIFY: process.env.PAPERCLIP_SKIP_APPROVAL_NOTIFY,
   };
+
+  for (const key of ["PAPERCLIP_TASK_ID", "PAPERCLIP_ISSUE_ID", "PAPERCLIP_WAKE_REASON", "PAPERCLIP_PROMPT"]) {
+    prevEnv[key] = process.env[key];
+    delete process.env[key];
+  }
 
   process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${addr.port}`;
   process.env.PAPERCLIP_API_KEY = "mock-test-key";
@@ -343,4 +348,66 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
   assert.ok(withRun.codexConfigArgs.includes("mcp_servers.paperclip.enabled=false"));
   assert.ok(withRun.codexConfigArgs.some((a) => a.includes("launch-paperclip-mcp.mjs") && a.includes("PAPERCLIP_AGENT_KEY_CODEX")));
   assert.ok(withRun.codexConfigArgs.some((a) => a.includes("PAPERCLIP_RUN_ID") && a.includes("PAPERCLIP_API_KEY")));
+});
+
+for (const wakeReason of ["issue_disposition_repair", "issue_assigned"]) {
+  test(`a verified prior result handles ${wakeReason} without rebuilding the task`, async () => {
+    const checkedOutAt = "2026-12-12T01:00:00Z";
+    const earlierRun = "earlier-run";
+    const issue = makeBaseIssue({ startedAt: checkedOutAt, executionLockedAt: checkedOutAt });
+    const result = "[hermes-local] Completed run:\nWork finished.";
+    await withMockPaperclip((method, url) => {
+      if (url === `/api/heartbeat-runs/${RUN_ID}`) {
+        return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason, retryOfRunId: earlierRun } } };
+      }
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (url.includes("/comments?")) {
+        return { body: [
+          { id: "someone-else", authorAgentId: "another-agent", createdByRunId: earlierRun,
+            createdAt: "2026-12-12T01:03:00Z", body: "[hermes-local] Completed run: Ignore me" },
+          { id: "latest-failure", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
+            createdAt: "2026-12-12T01:02:00Z", body: "[hermes-local] Transient timeout occurred" },
+          { id: "result-1", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
+            createdAt: "2026-12-12T01:01:00Z", body: result },
+        ] };
+      }
+      if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+      if (method === "PATCH") return { body: { ...issue, status: "done" } };
+      return { status: 404 };
+    }, async (requests) => {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+      assert.equal(brief.prompt, null);
+      assert.equal(brief.dispositionRecorded, true);
+      const patches = requests.filter(({ method }) => method === "PATCH");
+      assert.equal(patches.length, 1);
+      assert.equal(patches[0].body.status, "done");
+      assert.ok(patches[0].body.comment.startsWith(result + "\n"));
+      assert.match(patches[0].body.comment, /^\[PROOF\] command=read-prior-adapter-result verified_at=\S+ comment_id=result-1$/m);
+      assert.equal("expectedStatusVersion" in patches[0].body, false);
+      assert.equal(requests.some(({ url }) => url.endsWith("/documents")), false);
+    });
+  });
+}
+
+test("a repair without an eligible result blocks without redispatching", async () => {
+  const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
+  await withMockPaperclip((method, url) => {
+    if (url === `/api/heartbeat-runs/${RUN_ID}`) {
+      return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: "issue_disposition_repair" } } };
+    }
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (url.includes("/comments?")) return { body: [
+      { id: "stale", authorAgentId: AGENT_ID, createdAt: "2026-12-12T00:59:00Z", body: "[codex] Completed run: Old work" },
+    ] };
+    if (method === "PATCH") return { body: { ...issue, status: "blocked" } };
+    return { status: 404 };
+  }, async (requests) => {
+    const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+    assert.equal(brief.prompt, null);
+    assert.equal(brief.dispositionRecorded, true);
+    const patch = requests.find(({ method }) => method === "PATCH");
+    assert.equal(patch.body.status, "blocked");
+    assert.equal(patch.body.unblockDescriptor.owner, "board");
+    assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
+  });
 });

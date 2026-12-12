@@ -184,6 +184,7 @@ async function main() {
 
   const startedAt = Date.now();
   const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-hermes-local", skipped: "no_assigned_issue" }) + "\n");

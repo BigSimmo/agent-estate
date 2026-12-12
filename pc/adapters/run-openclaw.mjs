@@ -306,6 +306,7 @@ if (parsed.dryRun) {
 
 const startedAt = Date.now();
 const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
 if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(String(brief.issue.status).toLowerCase())) {
   recordBridgeTelemetry({
     adapter: "run-openclaw",

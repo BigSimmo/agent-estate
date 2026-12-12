@@ -837,6 +837,17 @@ export function isMentionWakeReason(wakeReason) {
   return normalized === "issue_comment_mentioned" || normalized === "mention_peer";
 }
 
+function findCompletedResult(comments, agentId, checkoutAt, sourceRunId) {
+  return comments.find((comment) => {
+    const author = comment.derivedAuthorAgentId || comment.authorAgentId;
+    const run = comment.derivedCreatedByRunId || comment.createdByRunId;
+    const date = Date.parse(comment.createdAt);
+    const isFromCheckout = sourceRunId ? run === sourceRunId : date >= Date.parse(checkoutAt);
+    const isResult = /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/im.test(comment.body || "");
+    return author === agentId && !comment.deletedAt && isFromCheckout && isResult;
+  });
+}
+
 export async function resolvePaperclipTaskBrief({ parsedArgs }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
@@ -870,8 +881,9 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
   let targetIssueId = (process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID || "").trim();
   let wakeReason = envWakeReason;
   let wakeCommentId = "";
+  let retryOfRunId = "";
 
-  if (runId && (!targetIssueId || !wakeReason)) {
+  if (runId && (!targetIssueId || !wakeReason || wakeReason === "issue_disposition_repair")) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
       const snap =
@@ -884,6 +896,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       if (!wakeReason) {
         wakeReason = String(snap.wakeReason || "").trim();
       }
+      retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
       if (!wakeCommentId) {
         wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
       }
@@ -932,6 +945,34 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
     };
   }
 
+  const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
+  const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
+
+
+  const repairWake = wakeReason === "issue_disposition_repair";
+  const canRecordDisposition = ownsActiveIssue(full) &&
+    !(full.conversationAgentId && full.conversationUserId);
+  const result = canRecordDisposition && !isMentionWakeReason(wakeReason) && !wakeCommentId
+    ? findCompletedResult(cmts, agentId, repairWake ? full.startedAt : full.executionLockedAt || full.startedAt, retryOfRunId)
+    : undefined;
+
+  if (repairWake || result) {
+    let dispositionRecorded = true;
+    if (canRecordDisposition) {
+      if (result && !hasSensitiveContent(result.body).blocked) {
+        const proof = `[PROOF] command=read-prior-adapter-result verified_at=${new Date().toISOString()} comment_id=${result.id}`;
+        dispositionRecorded = await reportRunResult(full, `${result.body.slice(0, 3700)}\n\n${proof}`, "done");
+      } else {
+        const reason = "No eligible completion receipt was found. Review the prior run before resuming.";
+        dispositionRecorded = await reportRunResult(full, reason, "blocked", {
+          unblockOwner: "board",
+          unblockAction: reason,
+        });
+      }
+    }
+    return { issue: full, prompt: null, dispositionRecorded, wakeReason };
+  }
+
   let projectCwd = fallbackProjectCwd;
   let projectName = String(process.env.PAPERCLIP_PROJECT_NAME || full.project?.name || "").trim();
   if (full.projectId) {
@@ -955,8 +996,6 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       if (matched) projectCwd = matched.trim();
     }
   }
-  const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
-  const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
 
   if (wakeCommentId && !cmts.some((c) => c && String(c.id || "") === wakeCommentId)) {
     const wakeRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments/${encodeURIComponent(wakeCommentId)}`);
@@ -1230,7 +1269,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         status: "blocked",
         comment,
         unblockDescriptor: {
-          owner: { agentId: current.body.assigneeAgentId },
+          owner: options.unblockOwner || { agentId: current.body.assigneeAgentId },
           action: unblockAction,
         },
       },
