@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
@@ -1064,9 +1065,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
   };
 }
 
+function cleanComment(body) {
+  return stripVTControlCharacters(String(body ?? ""))
+    .replace(/\r\n/g, "\n")
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "")
+    .trim();
+}
+
 export async function postRunComment(issueId, body) {
   if (!issueId || !process.env.PAPERCLIP_RUN_ID?.trim()) return null;
-  const trimmed = String(body ?? "").trim();
+  const trimmed = cleanComment(body);
   if (!trimmed) return null;
   return await paperclipFetch(`/issues/${encodeURIComponent(issueId)}/comments`, {
     method: "POST",
@@ -1215,9 +1223,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return false;
   }
 
-  const comment = hasSensitiveContent(summary).blocked
+  const cleaned = cleanComment(summary);
+  const comment = hasSensitiveContent(summary).blocked || hasSensitiveContent(cleaned).blocked
     ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard."
-    : String(summary ?? "").slice(0, 4000);
+    : cleaned.slice(0, 4000);
 
   // Mentions and direct invocations do not own task status. Never publish a late
   // receipt to a task the operator cancelled, completed, paused, or reassigned,
@@ -1309,7 +1318,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     }
 
     const proofCommand = options.priorResultId ? "read-prior-adapter-result" : "verify-adapter-completion";
-    const receipt = options.priorResultId ? ` comment_id=${options.priorResultId}` : "";
+    const receipt = options.priorResultId ? ` comment_id=${encodeURIComponent(options.priorResultId)}` : "";
     const proof = `[PROOF] command=${proofCommand} verified_at=${new Date().toISOString()}${receipt}`;
     const doneComment = `${comment.slice(0, 4000 - proof.length - 2)}\n\n${proof}`;
     const doneRes = await paperclipFetch(route, {

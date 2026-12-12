@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execChecked, hasSensitiveContent, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import { execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
@@ -439,3 +439,19 @@ for (const pending of [false, true]) {
     });
   });
 }
+
+test("strips control characters from both posted comments and inline disposition comments", async () => {
+  const issue = makeBaseIssue();
+  const raw = "check\u0000ed\u001b[32m\r\n\tpass\u001b[0m\u007f\u0085";
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (method === "POST" || method === "PATCH") return { body: {} };
+    return { status: 404 };
+  }, async (requests) => {
+    assert.equal((await postRunComment(issue.id, raw)).ok, true);
+    assert.equal(await reportRunResult(issue, raw, "done"), true);
+    assert.equal(requests.find(({ method }) => method === "POST").body.body, "checked\n\tpass");
+    assert.match(requests.find(({ method }) => method === "PATCH").body.comment, /^checked\n\tpass\n\n\[PROOF\]/);
+  });
+});
