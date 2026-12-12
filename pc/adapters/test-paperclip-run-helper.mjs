@@ -88,7 +88,9 @@ test("done disposition patches status=done without creating Review adapter resul
     const patchReq = requests.find((r) => r.method === "PATCH" && r.url === `/api/issues/${ISSUE_ID}`);
     assert.ok(patchReq);
     assert.equal(patchReq.body.status, "done");
-    assert.equal(patchReq.body.comment, "[codex] Completed run");
+    assert.match(patchReq.body.comment,
+      /^\[codex\] Completed run\n\n\[PROOF\] command=verify-adapter-completion verified_at=\S+$/);
+    assert.equal("expectedStatusVersion" in patchReq.body, false);
     assert.equal(patchReq.body.reviewInteractionId, undefined);
   });
 });

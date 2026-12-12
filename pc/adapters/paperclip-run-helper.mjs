@@ -960,8 +960,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
     let dispositionRecorded = true;
     if (canRecordDisposition) {
       if (result && !hasSensitiveContent(result.body).blocked) {
-        const proof = `[PROOF] command=read-prior-adapter-result verified_at=${new Date().toISOString()} comment_id=${result.id}`;
-        dispositionRecorded = await reportRunResult(full, `${result.body.slice(0, 3700)}\n\n${proof}`, "done");
+        dispositionRecorded = await reportRunResult(full, result.body, "done", { priorResultId: result.id });
       } else {
         const reason = "No eligible completion receipt was found. Review the prior run before resuming.";
         dispositionRecorded = await reportRunResult(full, reason, "blocked", {
@@ -1297,10 +1296,14 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       return result.ok === true;
     }
 
+    const proofCommand = options.priorResultId ? "read-prior-adapter-result" : "verify-adapter-completion";
+    const receipt = options.priorResultId ? ` comment_id=${options.priorResultId}` : "";
+    const proof = `[PROOF] command=${proofCommand} verified_at=${new Date().toISOString()}${receipt}`;
+    const doneComment = `${comment.slice(0, 4000 - proof.length - 2)}\n\n${proof}`;
     const doneRes = await paperclipFetch(route, {
       method: "PATCH",
       includeRunId: true,
-      body: { status: "done", comment },
+      body: { status: "done", comment: doneComment },
     });
     if (doneRes.ok) {
       return true;
