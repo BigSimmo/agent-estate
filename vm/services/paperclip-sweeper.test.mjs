@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decideUsageRetry, hasAssigneeProofSinceCheckout, staleDigestLists } from './paperclip-sweeper.mjs';
+import { createServer } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decideUsageRetry, hasAssigneeProofSinceCheckout, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
@@ -53,4 +57,43 @@ test('blocked proof must come from the assignee after the latest recorded checko
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), true);
   assert.equal(hasAssigneeProofSinceCheckout({ ...issue, status: 'todo' }, activity, [newProof]), false);
   assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), true);
+});
+
+
+test('sweep defaults to dry run and needs explicit opt-in for a status-only retry', async (t) => {
+  const id = 'task-1';
+  const issue = { id, identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
+  const latest = { ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' };
+  const writes = [];
+  const server = createServer(async (req, res) => {
+    let data = [];
+    if (req.url === '/worker-leases/status') data = { activeLeases: [{ leaseId: 'lease', issueId: id, expiresAt: 0 }] };
+    if (req.url.startsWith('/api/companies/company/issues?')) data = [issue];
+    if (req.url === '/api/issues/task-1/runs') data = [latest];
+    if (req.method !== 'GET') {
+      const parts = [];
+      for await (const chunk of req) parts.push(chunk);
+      writes.push([req.method, req.url, JSON.parse(Buffer.concat(parts).toString())]);
+      data = issue;
+    }
+    res.end(JSON.stringify(data));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-sweeper-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const port = server.address().port;
+  const stateFile = join(dir, 'state.json');
+  const options = { paperclipPort: port, sidecarPort: port, companyId: 'company', stateFile,
+    nowMs: at('05:20:00'), forceDigest: true, notify: () => assert.fail('Unexpected notification') };
+  const preview = await sweepOnce(options);
+  assert.deepEqual(preview.usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
+  assert.deepEqual(writes, []);
+  assert.equal(existsSync(stateFile), false);
+
+  const applied = await sweepOnce({ ...options, dryRun: false });
+  assert.deepEqual(applied.requeued, [id]);
+  assert.deepEqual(writes, [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
+  assert.equal(JSON.parse(readFileSync(stateFile)).usageRetries[id].count, 1);
+  assert.deepEqual((await sweepOnce(options)).usageRetries, []);
 });
