@@ -450,12 +450,14 @@ const WA_GOVERNANCE_CONTEXT_RE =
   /\b(?:rules?|policy|policies|permissions\.md|guard|hook|audit|rollout|draft[- ]only|zero\s+new\s+.*restrictions|never\s+send|josa-\d+|sync\.sh)\b/i;
 
 /**
+ * ledgerSweepCheck (optional, ai-rules PR 331): waHealthLedgerSweepAllowed(text) -> { allowed }. Only
+ * relaxes wa_health_label for a tagged Notion ledger sweep; any error or missing module stays strict.
  * labelCheck (optional, 12 Dec 2026, ai-rules PR 312): the shared exclusion-aware check
  * firstBlocking(text, [[name, RegExp], ...]) from ai-rules cloud-dispatch-labels.mjs. When given,
  * a guarded label (wa_health_label) mentioned only inside an exclusion rule ("no WA Health mail")
  * does not count as a hit; every other mention still does. Without it the search is strict, as before.
  */
-export function hasSensitiveContent(text, { labelCheck = null } = {}) {
+export function hasSensitiveContent(text, { labelCheck = null, ledgerSweepCheck = null } = {}) {
   const input = String(text ?? "");
   const hits = (pat) => {
     if (typeof labelCheck !== "function") return pat.regex.test(input);
@@ -473,6 +475,11 @@ export function hasSensitiveContent(text, { labelCheck = null } = {}) {
   for (const pat of WA_HEALTH_PATTERNS) {
     if (hits(pat)) {
       if (WA_MAIL_OR_PATIENT_SIGNAL_RE.test(input) || !WA_GOVERNANCE_CONTEXT_RE.test(input)) {
+        // ai-rules paperclip-ledger-sweep-scope.mjs (PR 331): the one narrow exception (Notion ledger
+        // sweep, status/owner/dedupe only, no mail or patient-record signal). Hard patterns were checked above.
+        if (pat.name === "wa_health_label" && typeof ledgerSweepCheck === "function") {
+          try { if (ledgerSweepCheck(input)?.allowed === true) continue; } catch { /* strict */ }
+        }
         return { blocked: true, reason: pat.name };
       }
     }

@@ -603,3 +603,15 @@ for (const status of [403, 409]) {
     }
   });
 }
+
+test("hasSensitiveContent ledgerSweepCheck relaxes only wa_health_label, never hard patterns (ai-rules PR 331)", () => {
+  const text = "[scope: notion-ledger-status-owner-dedupe] Close WA Health rows. Never copy patient details.";
+  assert.equal(hasSensitiveContent(text).blocked, true);
+  assert.equal(hasSensitiveContent(text, { ledgerSweepCheck: () => ({ allowed: true }) }).blocked, false);
+  assert.equal(hasSensitiveContent(text, { ledgerSweepCheck: () => ({ allowed: false }) }).blocked, true);
+  assert.equal(hasSensitiveContent(text, { ledgerSweepCheck: () => { throw new Error("x"); } }).blocked, true);
+  assert.equal(
+    hasSensitiveContent("WA Health patient UMRN 1234567", { ledgerSweepCheck: () => ({ allowed: true }) }).reason,
+    "patient_identifier_umrn",
+  );
+});

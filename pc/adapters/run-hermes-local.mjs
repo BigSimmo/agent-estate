@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   checkAndAdvanceRoute,
   cleanupStaleActiveRuns,
@@ -199,7 +199,14 @@ async function main() {
   const resolvedRoute = resolveHermesLocalRoute({ env: process.env, brief, prompt });
   const modelLabel = formatModelLabel(resolvedRoute);
 
-  const guard = hasSensitiveContent(prompt);
+  // ai-rules PR 331: narrow WA Health label exception for the tagged Notion ledger sweep only.
+  // If the ai-rules module can't be loaded, the guard stays strict.
+  let ledgerSweepCheck = null;
+  try {
+    ({ waHealthLedgerSweepAllowed: ledgerSweepCheck } = await import(
+      pathToFileURL("C:/Users/joshs/ai-rules/paperclip-ledger-sweep-scope.mjs").href));
+  } catch { /* strict */ }
+  const guard = hasSensitiveContent(prompt, { ledgerSweepCheck });
   if (guard.blocked) {
     process.stderr.write(`[run-hermes-local] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
     recordBridgeTelemetry({
