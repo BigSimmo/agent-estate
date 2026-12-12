@@ -360,7 +360,10 @@ for (const wakeReason of ["issue_disposition_repair", "issue_assigned"]) {
     const result = "[hermes-local] Completed run:\nWork finished.";
     await withMockPaperclip((method, url) => {
       if (url === `/api/heartbeat-runs/${RUN_ID}`) {
-        return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason, retryOfRunId: earlierRun } } };
+        return { body: { contextSnapshot: {
+          issueId: ISSUE_ID, wakeReason,
+          retryOfRunId: wakeReason === "issue_disposition_repair" ? earlierRun : undefined,
+        } } };
       }
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
       if (url.includes("/comments?")) {
@@ -368,7 +371,7 @@ for (const wakeReason of ["issue_disposition_repair", "issue_assigned"]) {
           { id: "someone-else", authorAgentId: "another-agent", createdByRunId: earlierRun,
             createdAt: "2026-12-12T01:03:00Z", body: "[hermes-local] Completed run: Ignore me" },
           { id: "latest-failure", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
-            createdAt: "2026-12-12T01:02:00Z", body: "[hermes-local] Transient timeout occurred" },
+            createdAt: "2026-12-12T01:02:00Z", body: "[hermes-local] Transient timeout occurred\n[hermes-local] Completed run: quoted example" },
           { id: "result-1", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
             createdAt: "2026-12-12T01:01:00Z", body: result },
         ] };
@@ -453,5 +456,16 @@ test("strips control characters from both posted comments and inline disposition
     assert.equal(await reportRunResult(issue, raw, "done"), true);
     assert.equal(requests.find(({ method }) => method === "POST").body.body, "checked\n\tpass");
     assert.match(requests.find(({ method }) => method === "PATCH").body.comment, /^checked\n\tpass\n\n\[PROOF\]/);
+  });
+});
+
+test("an explicit repair wake never dispatches a forwarded prompt when the issue cannot be read", async () => {
+  await withMockPaperclip(() => ({ status: 404 }), async () => {
+    process.env.PAPERCLIP_TASK_ID = ISSUE_ID;
+    process.env.PAPERCLIP_WAKE_REASON = "issue_disposition_repair";
+    process.env.PAPERCLIP_PROMPT = "Forwarded job payload";
+    const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+    assert.equal(brief.prompt, null);
+    assert.equal(brief.dispositionRecorded, false);
   });
 });

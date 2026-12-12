@@ -217,6 +217,16 @@ if (parsed.helpOnly) {
   process.exit(0);
 }
 
+const startedAt = Date.now();
+const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
+  parsedArgs: parsed,
+  isLegacyResult: (body) => {
+    const oldReply = body.match(/^\[openclaw-(?:local|cloud)\] Run finished \(no structured completion marker\):\n([\s\S]+)$/i);
+    return Boolean(oldReply && oldReply[1] !== "(no stdout)" && classifyOpenClawReply(oldReply[1]) === "done");
+  },
+});
+if (brief?.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
+
 const hasTrayRoute = existsSync(OPENCLAW_TASK_JS) && existsSync(TRAY_GATEWAYS_JSON);
 const hasDpapiRoute = existsSync(DPAPI_TASK_PY) && existsSync(DPAPI_DEVICE_FILE) && existsSync(DPAPI_CLOUD_KEY);
 
@@ -302,9 +312,6 @@ if (parsed.dryRun) {
   process.exit(res.exitCode);
 }
 
-const startedAt = Date.now();
-const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
-if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
 if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(String(brief.issue.status).toLowerCase())) {
   recordBridgeTelemetry({
     adapter: "run-openclaw",

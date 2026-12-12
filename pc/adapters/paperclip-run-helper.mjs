@@ -838,23 +838,28 @@ export function isMentionWakeReason(wakeReason) {
   return normalized === "issue_comment_mentioned" || normalized === "mention_peer";
 }
 
-function findCompletedResult(comments, agentId, checkoutAt, sourceRunId) {
+function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegacyResult) {
   return comments.find((comment) => {
+    if (!comment?.id || comment.deletedAt) return false;
     const author = comment.derivedAuthorAgentId || comment.authorAgentId;
     const run = comment.derivedCreatedByRunId || comment.createdByRunId;
-    const date = Date.parse(comment.createdAt);
-    const isFromCheckout = sourceRunId ? run === sourceRunId : date >= Date.parse(checkoutAt);
-    const isResult = /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/im.test(comment.body || "");
-    return author === agentId && !comment.deletedAt && isFromCheckout && isResult;
+    const isFromCheckout = sourceRunId ? run === sourceRunId : Date.parse(comment.createdAt) >= Date.parse(checkoutAt);
+    if (author !== agentId || !isFromCheckout) return false;
+
+    const body = cleanComment(comment.body).replace(/^\[HERMES_ROUTE [^\n]*\]\n/, "");
+    return /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/i.test(body) ||
+      isLegacyResult?.(body);
   });
 }
 
-export async function resolvePaperclipTaskBrief({ parsedArgs }) {
+const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
+
+export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
   const envWakeReason = (process.env.PAPERCLIP_WAKE_REASON || "").trim();
   const direct = (parsedArgs.promptArg || process.env.PAPERCLIP_PROMPT || "").trim();
-  if (direct) {
+  if (direct && envWakeReason !== DISPOSITION_REPAIR_WAKE) {
     return {
       issue: null,
       prompt: direct,
@@ -876,6 +881,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason: envWakeReason,
+      ...(envWakeReason === DISPOSITION_REPAIR_WAKE && { dispositionRecorded: false }),
     };
   }
 
@@ -884,7 +890,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
   let wakeCommentId = "";
   let retryOfRunId = "";
 
-  if (runId && (!targetIssueId || !wakeReason || wakeReason === "issue_disposition_repair")) {
+  if (runId && (!targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE)) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
       const snap =
@@ -904,8 +910,9 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
     }
   }
 
+  const repairWake = wakeReason === DISPOSITION_REPAIR_WAKE;
   let active = null;
-  if (!targetIssueId) {
+  if (!targetIssueId && !repairWake) {
     let candidateIssues = [];
     const inbox = await paperclipFetch("/agents/me/inbox-lite");
     if (inbox.ok && Array.isArray(inbox.body)) {
@@ -931,6 +938,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
+      ...(repairWake && { dispositionRecorded: false }),
     };
   }
 
@@ -943,18 +951,17 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
+      ...(repairWake && { dispositionRecorded: fullRes.ok }),
     };
   }
 
   const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
   const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
 
-
-  const repairWake = wakeReason === "issue_disposition_repair";
   const canRecordDisposition = ownsActiveIssue(full) &&
     !(full.conversationAgentId && full.conversationUserId);
-  const result = canRecordDisposition && !isMentionWakeReason(wakeReason) && !wakeCommentId
-    ? findCompletedResult(cmts, agentId, repairWake ? full.startedAt : full.executionLockedAt || full.startedAt, retryOfRunId)
+  const result = canRecordDisposition && (repairWake || (!isMentionWakeReason(wakeReason) && !wakeCommentId))
+    ? findCompletedResult(cmts, agentId, repairWake ? full.startedAt : full.executionLockedAt || full.startedAt, retryOfRunId, isLegacyResult)
     : undefined;
 
   if (repairWake || result) {
