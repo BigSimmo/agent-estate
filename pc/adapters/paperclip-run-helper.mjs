@@ -854,6 +854,7 @@ function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegac
 }
 
 const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
+const REPAIR_COMMENT_PAGE = 100;
 
 export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
@@ -956,8 +957,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     };
   }
 
-  const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
+  // A repair wake only records the earlier run's result. It must see every comment since
+  // checkout, so it reads a wide page; normal wakes keep the short context page.
+  const cmtsRes = await paperclipFetch(
+    `/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=${repairWake ? REPAIR_COMMENT_PAGE : 5}`,
+  );
   const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
+  if (repairWake && !(cmtsRes.ok && Array.isArray(cmtsRes.body))) {
+    // Fail closed: without the receipt list we cannot tell whether the work already ran.
+    return { issue: full, prompt: null, dispositionRecorded: false, wakeReason };
+  }
 
   const canRecordDisposition = ownsActiveIssue(full) &&
     !(full.conversationAgentId && full.conversationUserId);
@@ -968,6 +977,13 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
   if (result || (repairWake && !canRecordDisposition)) {
     const dispositionRecorded = result ? await reportRunResult(full, result.body, "done") : true;
     return { issue: full, prompt: null, dispositionRecorded, wakeReason };
+  }
+  if (repairWake) {
+    // Close-only request with no receipt from this agent since checkout. Never re-run or
+    // enqueue the original job here: Paperclip's own recovery leaves the task for review,
+    // and ordinary retry wakes (other wake reasons) still dispatch normally.
+    process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
+    return { issue: full, prompt: null, dispositionRecorded: false, wakeReason };
   }
 
   let projectCwd = fallbackProjectCwd;
@@ -1214,6 +1230,10 @@ function isInvalidDisposition(result) {
 // Earlier adapters appended these lines themselves. They are not agent evidence.
 const LEGACY_ADAPTER_PROOF = /^\s*\[PROOF\]\s+command=(?:verify-adapter-completion|read-prior-adapter-result)(?=\s|$)/;
 const AGENT_PROOF_LINE = /^[ \t]*\[PROOF\].+/;
+// A preflight or dry-run proof says the work was checked, not done; it never closes a task.
+const NON_COMPLETION_PROOF = /\bscope=(?:preflight|dry[-_]?run)\b/i;
+const isCompletionProof = (line) => AGENT_PROOF_LINE.test(line) && !NON_COMPLETION_PROOF.test(line);
+const isRefusal = (result) => result.status === 403 || result.status === 409;
 
 function agentResultText(body) {
   const cleaned = cleanComment(body);
@@ -1230,7 +1250,7 @@ async function findCurrentRunProof(route) {
     if (!comment?.id || comment.deletedAt ||
       (comment.derivedAuthorAgentId || comment.authorAgentId) !== agentId ||
       (comment.derivedCreatedByRunId || comment.createdByRunId) !== runId) continue;
-    const proof = agentResultText(comment.body)?.split("\n").find((line) => AGENT_PROOF_LINE.test(line));
+    const proof = agentResultText(comment.body)?.split("\n").find(isCompletionProof);
     if (proof) return proof;
   }
 }
@@ -1299,14 +1319,21 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         },
       },
     });
-    if (!result.ok) {
+    if (!result.ok && isRefusal(result)) {
+      process.stderr.write(`[paperclip-wrapper] Paperclip refused the status change (HTTP ${result.status}); not posting a duplicate comment.\n`);
+    } else if (!result.ok) {
       process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}); posting comment.\n`);
       await postRunComment(issue.id, comment);
     }
     return result.ok === true;
   };
 
-  const blockForReviewer = () => recordBlocked("board", "Assign a reviewer or provide a review path before resuming.");
+  // Paperclip refuses (403) an agent naming anyone but itself as unblock owner, so the
+  // agent names itself and the action asks for a reviewer; the board sees it in the digest.
+  const blockForReviewer = () => recordBlocked(
+    { agentId: current.body.assigneeAgentId },
+    "Needs a reviewer: assign one or give a review path before resuming.",
+  );
 
   if (disposition === "blocked") {
     const isHermesCloud =
@@ -1337,7 +1364,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       return result.ok === true;
     }
 
-    const proof = cleaned?.split("\n").find((line) => AGENT_PROOF_LINE.test(line)) ??
+    const proof = cleaned?.split("\n").find(isCompletionProof) ??
       await findCurrentRunProof(route);
     if (proof && proof.length <= 4000) {
       const prefix = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
@@ -1349,6 +1376,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       });
       if (doneRes.ok) return true;
       if (isInvalidDisposition(doneRes)) return blockForReviewer();
+      if (isRefusal(doneRes)) {
+        process.stderr.write(`[paperclip-wrapper] Paperclip refused done (HTTP ${doneRes.status}); not posting a duplicate comment.\n`);
+        return false;
+      }
       if (doneRes.status !== 422) {
         process.stderr.write(`[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status}); posting comment.\n`);
         await postRunComment(issue.id, comment);
@@ -1360,6 +1391,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const reviewRes = await moveToReview(`${comment.slice(0, 4000 - reviewNote.length - 2)}\n\n${reviewNote}`);
     if (reviewRes.ok) return true;
     if (isInvalidDisposition(reviewRes)) return blockForReviewer();
+    if (isRefusal(reviewRes)) return false;
     process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status}); posting comment.\n`);
     await postRunComment(issue.id, comment);
     return false;
