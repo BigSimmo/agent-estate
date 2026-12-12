@@ -1,0 +1,153 @@
+<#
+.SYNOPSIS
+    Pulls nightly age-encrypted backups from dedicated Cloudflare R2 bucket `paperclip-backups`
+    into D:\PaperclipCloudBackups\ (2nd off-Hetzner copy). NEVER touches C:\Users\joshs\Backups\.
+#>
+[CmdletBinding()]
+param(
+    [string]$BucketName = "paperclip-backups",
+    [string]$DestDir = "D:\PaperclipCloudBackups",
+    [string]$R2EndpointUrl = $env:PAPERCLIP_R2_ENDPOINT_URL,
+    [int]$KeepDays = 30,
+    [switch]$DryRun,
+
+    # -VerifyOnly: skip the sync; check the newest local *.age archive starts with the age-encryption.org/v1 header.
+    [switch]$VerifyOnly,
+
+    # -Decrypt: decrypt the newest archive into a fresh temp dir using age.exe (after sync, or with -VerifyOnly).
+    # Requires -AgeKeyPath (your identity file, escrowed in 1Password). No default; the key is never read or printed here.
+    [switch]$Decrypt,
+    [string]$AgeKeyPath = "",
+    [string]$DecryptOutDir = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# Hard safety guard: never write inside C:\Users\joshs\Backups
+$resolvedDest = [System.IO.Path]::GetFullPath($DestDir)
+if ($resolvedDest -like "C:\Users\joshs\Backups*") {
+    throw "SAFETY VIOLATION: DestDir must NEVER target C:\Users\joshs\Backups\"
+}
+
+function Write-Log {
+    param([string]$Msg)
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    Write-Host "[$ts] $Msg"
+}
+
+if (-not (Test-Path $resolvedDest)) {
+    if ($DryRun) {
+        Write-Log "[DRY-RUN] Would create backup directory $resolvedDest"
+    } else {
+        New-Item -ItemType Directory -Path $resolvedDest -Force | Out-Null
+    }
+}
+
+function Get-NewestArchive {
+    param([string]$Dir)
+    if (-not (Test-Path $Dir)) { return $null }
+    return Get-ChildItem -Path $Dir -Filter "*.age" -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+
+function Test-AgeHeader {
+    # Reads only the first 64 bytes and checks for the age v1 header; works without age.exe.
+    param([string]$FilePath)
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $buf = New-Object byte[] 64
+        $n = $fs.Read($buf, 0, 64)
+        $head = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+    } finally {
+        $fs.Dispose()
+    }
+    return $head.StartsWith("age-encryption.org/v1")
+}
+
+function Invoke-VerifyAndDecrypt {
+    $newest = Get-NewestArchive -Dir $resolvedDest
+    if ($null -eq $newest) { throw "No *.age archive found under $resolvedDest" }
+    Write-Log "Newest archive: $($newest.FullName) ($([math]::Round($newest.Length / 1MB, 2)) MB, $($newest.LastWriteTime))"
+    if (-not (Test-AgeHeader -FilePath $newest.FullName)) {
+        throw "Archive does not start with the age-encryption.org/v1 header (corrupt, truncated or NOT encrypted): $($newest.Name)"
+    }
+    Write-Log "Header OK: age-encryption.org/v1"
+    if (-not $Decrypt) { return }
+
+    if ([string]::IsNullOrWhiteSpace($AgeKeyPath)) { throw "-Decrypt requires -AgeKeyPath <identity file> (no default)." }
+    if (-not (Test-Path -LiteralPath $AgeKeyPath)) { throw "Age identity file not found (path not echoed)." }
+    $ageCmd = Get-Command age.exe -ErrorAction SilentlyContinue
+    if ($null -eq $ageCmd) { throw "age.exe not on PATH. Install with: winget install FiloSottile.age" }
+
+    if ([string]::IsNullOrWhiteSpace($DecryptOutDir)) {
+        $DecryptOutDir = Join-Path ([System.IO.Path]::GetTempPath()) ("paperclip-restore-" + (Get-Date).ToString("yyyyMMdd-HHmmss"))
+    }
+    New-Item -ItemType Directory -Path $DecryptOutDir -Force | Out-Null
+    $outFile = Join-Path $DecryptOutDir ($newest.Name -replace '\.age$', '')
+    & $ageCmd.Source -d -i $AgeKeyPath -o $outFile $newest.FullName
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path $outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
+        throw "age decrypt failed with exit code $LASTEXITCODE"
+    }
+    Write-Log "Decrypted to $outFile (contains DB + secrets: delete after the drill: Remove-Item -Recurse -Force '$DecryptOutDir')"
+}
+
+if ($VerifyOnly) {
+    if ($DryRun) {
+        Write-Log "[DRY-RUN] Would verify age header of newest archive in $resolvedDest (and decrypt if -Decrypt)"
+        return
+    }
+    Invoke-VerifyAndDecrypt
+    return
+}
+
+if ([string]::IsNullOrWhiteSpace($R2EndpointUrl)) {
+    if ($DryRun) {
+        $R2EndpointUrl = "https://<account-id>.r2.cloudflarestorage.com"
+        Write-Log "[DRY-RUN] PAPERCLIP_R2_ENDPOINT_URL not set; using placeholder $R2EndpointUrl"
+    } else {
+        throw "PAPERCLIP_R2_ENDPOINT_URL environment variable is required."
+    }
+}
+
+$syncArgs = @(
+    "s3", "sync",
+    "s3://$BucketName/",
+    $resolvedDest,
+    "--endpoint-url", $R2EndpointUrl,
+    "--only-show-errors"
+)
+
+if ($DryRun) {
+    if ($Decrypt) { Write-Log "[DRY-RUN] Would decrypt newest archive with age.exe after sync" }
+    Write-Log "[DRY-RUN] aws $($syncArgs -join ' ')"
+    Write-Log "[DRY-RUN] Would prune *.age files older than $KeepDays days in $resolvedDest"
+    return
+}
+
+Write-Log "Syncing encrypted backups from s3://$BucketName/ -> $resolvedDest"
+& aws.exe @syncArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "aws s3 sync failed with exit code $LASTEXITCODE"
+}
+
+$cutoff = (Get-Date).AddDays(-$KeepDays)
+$expired = Get-ChildItem -Path $resolvedDest -Filter "*.age" -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt $cutoff }
+
+foreach ($file in $expired) {
+    Write-Log "Pruning expired local R2 copy: $($file.FullName)"
+    Remove-Item -Path $file.FullName -Force
+}
+
+Write-Log "R2 backup pull complete."
+
+if ($Decrypt) {
+    Invoke-VerifyAndDecrypt
+} else {
+    $newest = Get-NewestArchive -Dir $resolvedDest
+    if ($null -ne $newest -and -not (Test-AgeHeader -FilePath $newest.FullName)) {
+        throw "Newest archive $($newest.Name) is not age-encrypted (missing age-encryption.org/v1 header)."
+    }
+}
