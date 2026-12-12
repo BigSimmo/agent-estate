@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
@@ -238,6 +239,7 @@ if (!isPaperclipMode) {
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
+  const quotaReset = claudeQuotaNotice({ ...res, exitCode: effectiveExitCode });
 
   recordBridgeTelemetry({
     adapter: "run-claude",
@@ -269,5 +271,9 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode);
+  if (quotaReset !== null) {
+    // The PC worker forwards the tail of stdout through the remote-run shim.
+    process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
+  }
+  process.exitCode = quotaReset === null ? effectiveExitCode : CLAUDE_QUOTA_EXIT;
 }

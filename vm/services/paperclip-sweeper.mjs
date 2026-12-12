@@ -239,8 +239,10 @@ export function agentDriftChanges(agents, prev = {}, nowMs = Date.now()) {
 
 const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*429\b/i;
 
-export function decideUsageRetry(run, prior, nowMs) {
+export function decideUsageRetry(run, prior, nowMs, agentName) {
   if (!run?.id || !['failed', 'timed_out'].includes(run.status)) return null;
+  // The process adapter hands typed Claude quota failures to Paperclip's durable scheduler.
+  if (agentName === 'claude-cli' && run.errorCode === 'provider_quota') return null;
   const error = [run.errorCode, run.error, run.errorMessage, run.stderrExcerpt, run.stdoutExcerpt]
     .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
   if (!USAGE_LIMIT_ERROR.test(error)) return null;
@@ -544,7 +546,9 @@ export async function sweepOnce(options = {}) {
       latestRun = id ? { ...(latestRun?.id === id ? latestRun : {}), ...current, id } : null;
     }
     const priorRetry = state.usageRetries?.[issue.id];
-    const usage = issue.status === 'blocked' ? decideUsageRetry(latestRun, priorRetry, nowMs) : null;
+    const usage = issue.status === 'blocked'
+      ? decideUsageRetry(latestRun, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name)
+      : null;
     if (usage) {
       const identifier = issue.identifier || issue.id;
       if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
