@@ -3,10 +3,29 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
+import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assertSafePayload, assertTargetRunnable, expandAgentMentions, filterBlockingLiveRuns } from './paperclip-handoff.mjs';
+import { assertSafePayload, assertTargetRunnable, buildCreateClientRequestId, expandAgentMentions, filterBlockingLiveRuns } from './paperclip-handoff.mjs';
 
 const HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'paperclip-handoff.mjs');
+const V4_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const V5_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const BAD_REQUEST_IDS = ['00000000-0000-0000-8000-000000000001', '00000000-0000-4000-0000-000000000001'];
+
+test('create request IDs are deterministic UUIDs for retries', () => {
+  const input = { title: 'Synthetic create', toAgent: 'codex' };
+  const id = buildCreateClientRequestId(input);
+  assert.match(id, V5_UUID);
+  assert.equal(buildCreateClientRequestId(input), id);
+  assert.notEqual(buildCreateClientRequestId({ ...input, handoffId: 'another request' }), id);
+  assert.equal(buildCreateClientRequestId({ explicitId: id.toUpperCase() }), id);
+});
+
+test('create rejects request IDs with invalid UUID versions or variants', () => {
+  for (const explicitId of BAD_REQUEST_IDS) {
+    assert.throws(() => buildCreateClientRequestId({ explicitId }), /--client-request-id must be a valid UUID/);
+  }
+});
 
 // 1. Mention expansion
 const agents = [
@@ -168,6 +187,7 @@ const server = http.createServer(async (req, res) => {
   if (method === 'POST' && url === '/api/companies/' + companyId + '/issues') {
     assert.equal(body.assigneeAgentId, targetId);
     assert.equal(body.status, 'todo');
+    assert.match(body.clientRequestId, V5_UUID);
     state.wakes++;
     return reply(201, { id: issueId, identifier: 'TST-1', assigneeAgentId: targetId, status: 'todo' });
   }
@@ -188,7 +208,7 @@ const server = http.createServer(async (req, res) => {
     return comment ? reply(200, comment) : reply(404, { error: 'Unknown fixture comment' });
   }
   if (method === 'POST' && url === commentPath && typeof body.body === 'string') {
-    assert.match(body.clientRequestId, /^[0-9a-f-]{36}$/);
+    assert.match(body.clientRequestId, V4_UUID);
     assert.ok(!body.body.includes('agent://'));
     assert.match(body.body, /\n\n<!-- paperclip-handoff:v2:/);
     assert.ok(!body.body.includes('\\n'));
@@ -220,6 +240,7 @@ const server = http.createServer(async (req, res) => {
     return reply(200, { issue: currentIssue() });
   }
   if (method === 'PATCH' && url === issuePath && body.assigneeAgentId === targetId) {
+    assert.ok(!Object.hasOwn(body, 'expectedStatusVersion'));
     if (state.rejectPatch) return reply(409, { error: 'Synthetic conflict after release' });
     if (body.deferWakeForGoal) assert.deepEqual(Object.keys(body).sort(), ['assigneeAgentId', 'deferWakeForGoal']);
     if (state.noPatchApplied) return reply(200, currentIssue());
@@ -290,8 +311,10 @@ async function invoke(...command) {
       child.once('close', resolve);
     });
     assert.ok(code === 0 || code === 1, 'Expected ordinary CLI exit');
-    assert.equal(code === 0 ? err : out, '');
-    const result = JSON.parse(code === 0 ? out : err);
+    const diagnostics = err.trim().split(/\r?\n/).filter(Boolean);
+    const result = JSON.parse(code === 0 ? out : diagnostics.pop());
+    if (code !== 0) assert.equal(out, '');
+    for (const diagnostic of diagnostics) assert.match(diagnostic, /^\[warn: missing 4-line receipt \(.+\)\]$/);
     assert.equal(result.ok, code === 0);
     assert.equal(state.unexpected, 0);
     return result;
@@ -436,6 +459,18 @@ try {
   assert.match((await handoff('--status', 'unsupported')).error, /Invalid issue status/);
   assert.deepEqual(state.requests, []);
 
+  for (const id of BAD_REQUEST_IDS) {
+    resetFixture();
+    assert.match((await handoff('--attempt-id', id)).error, /--attempt-id must be a valid UUID/);
+    assert.deepEqual(state.requests, []);
+  }
+
+  resetFixture({ locked: false, status: 'backlog' });
+  const promotedWithAssignment = await handoff('--status', 'todo');
+  assert.equal(promotedWithAssignment.status, 'todo');
+  assert.deepEqual(writes(), [comment, assign]);
+  assert.equal(state.wakes, 1);
+
   resetFixture({ board: true });
   assert.equal((await handoff()).wakeup, 'managed_by_paperclip');
   assert.deepEqual(writes(), [comment, 'POST ' + issuePath + '/admin/force-release', assign]);
@@ -461,4 +496,4 @@ try {
   await new Promise((resolve) => server.close(resolve));
 }
 
-console.log(JSON.stringify({ ok: true, tests: 'paperclip-handoff', status: 'passed', loopbackScenarios: 27 }));
+console.log(JSON.stringify({ ok: true, tests: 'paperclip-handoff', status: 'passed' }));
