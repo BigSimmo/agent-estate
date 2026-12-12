@@ -195,7 +195,7 @@ if (!isPaperclipMode) {
 
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
-      ? `[codex] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      ? `[codex] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
       : `[codex] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[codex] Run completed (output redacted by secret/PHI guard).";

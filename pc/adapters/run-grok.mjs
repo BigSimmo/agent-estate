@@ -171,7 +171,7 @@ if (!isPaperclipMode) {
 
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
-      ? `[grokbot] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      ? `[grokbot] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
       : `[grokbot] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[grokbot] Run completed (output redacted by secret/PHI guard).";

@@ -327,7 +327,7 @@ async function main() {
 
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
-      ? `[hermes-local] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      ? `[hermes-local] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
       : `[hermes-local] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[hermes-local] Run completed (output redacted by secret/PHI guard).";

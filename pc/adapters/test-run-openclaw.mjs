@@ -16,6 +16,16 @@ test("a successful structured OpenClaw answer needs no explicit status", () => {
   assert.equal(evaluated.disposition, "done");
 });
 
+test("preserves proof after a long OpenClaw answer for the run helper", () => {
+  const proof = "[PROOF] command=node --test fixture.mjs exit_code=0";
+  const reply = `${answer.repeat(100)}\n${proof}`;
+  for (const stdout of [reply, JSON.stringify({ ok: true, reply })]) {
+    const evaluated = evaluateOpenClawOutput({ exitCode: 0, stdout });
+    assert.equal(evaluated.disposition, "done");
+    assert.equal(evaluated.summary.split("\n").at(-1), proof);
+  }
+});
+
 test("plain OpenClaw output keeps empty, pending, clarification, blocked, failed and timed-out replies open", () => {
   for (const [result, expected] of [
     [{ stdout: " " }, undefined],

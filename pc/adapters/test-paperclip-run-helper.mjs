@@ -7,6 +7,7 @@ const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
 const RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
 const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
+const PROOF = "[PROOF] command=node --test fixture.mjs exit_code=0";
 
 function makeBaseIssue(overrides = {}) {
   return {
@@ -82,14 +83,14 @@ test("done disposition patches status=done without creating Review adapter resul
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
-    const ok = await reportRunResult(issue, "[codex] Completed run", "done");
+    const summary = `[codex] Completed run\n\n${PROOF}`;
+    const ok = await reportRunResult(issue, summary, "done");
     assert.equal(ok, true);
     assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/interactions")), false);
     const patchReq = requests.find((r) => r.method === "PATCH" && r.url === `/api/issues/${ISSUE_ID}`);
     assert.ok(patchReq);
     assert.equal(patchReq.body.status, "done");
-    assert.match(patchReq.body.comment,
-      /^\[codex\] Completed run\n\n\[PROOF\] command=verify-adapter-completion verified_at=\S+$/);
+    assert.equal(patchReq.body.comment, summary);
     assert.equal("expectedStatusVersion" in patchReq.body, false);
     assert.equal(patchReq.body.reviewInteractionId, undefined);
   });
@@ -145,7 +146,7 @@ test("HTTP 422 on PATCH status=done falls back to comment without calling /relea
     if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-2" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
-    const ok = await reportRunResult(issue, "[codex] Finished work", "done");
+    const ok = await reportRunResult(issue, `[codex] Finished work\n${PROOF}`, "done");
     assert.equal(ok, false);
     assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/interactions")), false);
     assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`), true);
@@ -213,7 +214,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
-    const ok = await reportRunResult(issue, "[codex] Done with agent-only interaction", "done");
+    const ok = await reportRunResult(issue, `[codex] Done with agent-only interaction\n${PROOF}`, "done");
     assert.equal(ok, true);
     const patchReq = requests.find((r) => r.method === "PATCH");
     assert.equal(patchReq?.body?.status, "done");
@@ -352,12 +353,18 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
   assert.ok(withRun.codexConfigArgs.some((a) => a.includes("PAPERCLIP_RUN_ID") && a.includes("PAPERCLIP_API_KEY")));
 });
 
-for (const wakeReason of ["issue_disposition_repair", "issue_assigned"]) {
-  test(`a verified prior result handles ${wakeReason} without rebuilding the task`, async () => {
+for (const [wakeReason, proof, expectedStatus] of [
+  ["issue_disposition_repair", PROOF, "done"],
+  ["issue_assigned", PROOF, "done"],
+  ["issue_disposition_repair", "", "in_review"],
+  ["issue_disposition_repair", "[PROOF] command=verify-adapter-completion verified_at=2026-12-12T01:01:00Z", "in_review"],
+  ["issue_disposition_repair", "[PROOF] command=read-prior-adapter-result verified_at=2026-12-12T01:01:00Z", "in_review"],
+]) {
+  test(`a prior Completed run receipt with ${proof || "no proof"} handles ${wakeReason} as ${expectedStatus}`, async () => {
     const checkedOutAt = "2026-12-12T01:00:00Z";
     const earlierRun = "earlier-run";
     const issue = makeBaseIssue({ startedAt: checkedOutAt, executionLockedAt: checkedOutAt });
-    const result = "[hermes-local] Completed run:\nWork finished.";
+    const result = ["[hermes-local] Completed run:", "Work finished.", proof].filter(Boolean).join("\n");
     await withMockPaperclip((method, url) => {
       if (url === `/api/heartbeat-runs/${RUN_ID}`) {
         return { body: { contextSnapshot: {
@@ -385,35 +392,75 @@ for (const wakeReason of ["issue_disposition_repair", "issue_assigned"]) {
       assert.equal(brief.dispositionRecorded, true);
       const patches = requests.filter(({ method }) => method === "PATCH");
       assert.equal(patches.length, 1);
-      assert.equal(patches[0].body.status, "done");
-      assert.ok(patches[0].body.comment.startsWith(result + "\n"));
-      assert.match(patches[0].body.comment, /^\[PROOF\] command=read-prior-adapter-result verified_at=\S+ comment_id=result-1$/m);
+      assert.equal(patches[0].body.status, expectedStatus);
+      if (expectedStatus === "done") assert.equal(patches[0].body.comment, result);
       assert.equal("expectedStatusVersion" in patches[0].body, false);
       assert.equal(requests.some(({ url }) => url.endsWith("/documents")), false);
     });
   });
 }
 
-test("a repair without an eligible result blocks without redispatching", async () => {
-  const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
+test("a repair without a result from this agent and checkout builds the normal dispatch prompt", async () => {
+  const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z", description: "Dispatch this job again." });
   await withMockPaperclip((method, url) => {
     if (url === `/api/heartbeat-runs/${RUN_ID}`) {
-      return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: "issue_disposition_repair" } } };
+      return { body: { contextSnapshot: {
+        issueId: ISSUE_ID, wakeReason: "issue_disposition_repair", retryOfRunId: "earlier-run",
+      } } };
     }
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
     if (url.includes("/comments?")) return { body: [
-      { id: "stale", authorAgentId: AGENT_ID, createdAt: "2026-12-12T00:59:00Z", body: "[codex] Completed run: Old work" },
+      { id: "foreign", authorAgentId: "other-agent", createdByRunId: "earlier-run",
+        createdAt: "2026-12-12T01:01:00Z", body: "[codex] Completed run: Another agent's work" },
+      { id: "stale", authorAgentId: AGENT_ID, createdByRunId: "earlier-run",
+        createdAt: "2026-12-12T00:59:00Z", body: "[codex] Completed run: Old work" },
     ] };
     if (method === "PATCH") return { body: { ...issue, status: "blocked" } };
     return { status: 404 };
   }, async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
-    assert.equal(brief.prompt, null);
-    assert.equal(brief.dispositionRecorded, true);
+    assert.match(brief.prompt, /Dispatch this job again/);
+    assert.equal(brief.dispositionRecorded, undefined);
+    assert.equal(requests.some(({ method }) => method === "PATCH"), false);
+    assert.equal(requests.some(({ url }) => url.endsWith("/documents")), true);
+  });
+});
+
+test("passes through a complete proof line beyond the comment limit", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (method === "PATCH") return { body: {} };
+    return { status: 404 };
+  }, async (requests) => {
+    assert.equal(await reportRunResult(issue, `${"x".repeat(4500)}\n${PROOF}`, "done"), true);
     const patch = requests.find(({ method }) => method === "PATCH");
-    assert.equal(patch.body.status, "blocked");
-    assert.equal(patch.body.unblockDescriptor.owner, "board");
-    assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
+    assert.equal(patch.body.status, "done");
+    assert.ok(patch.body.comment.length <= 4000);
+    assert.equal(patch.body.comment.split("\n").at(-1), PROOF);
+  });
+});
+
+test("passes through proof from a comment written by this agent in the current run", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (url.includes("/comments?")) return { body: [
+      { id: "foreign", authorAgentId: "other-agent", createdByRunId: RUN_ID,
+        body: "[PROOF] command=other exit_code=0" },
+      { id: "stale", authorAgentId: AGENT_ID, createdByRunId: "other-run",
+        body: "[PROOF] command=stale exit_code=0" },
+      { id: "result", derivedAuthorAgentId: AGENT_ID, derivedCreatedByRunId: RUN_ID, body: PROOF },
+    ] };
+    if (method === "PATCH") return { body: {} };
+    return { status: 404 };
+  }, async (requests) => {
+    assert.equal(await reportRunResult(issue, "[codex] Completed run", "done"), true);
+    const patch = requests.find(({ method }) => method === "PATCH");
+    assert.equal(patch.body.status, "done");
+    assert.equal(patch.body.comment, `[codex] Completed run\n\n${PROOF}`);
   });
 });
 
@@ -432,7 +479,7 @@ for (const pending of [false, true]) {
     }, async (requests) => {
       assert.equal(await reportRunResult(issue, "Result is ready", "done"), true);
       const patches = requests.filter(({ method }) => method === "PATCH").map(({ body }) => body);
-      assert.deepEqual(patches.map(({ status }) => status), pending ? ["in_review", "blocked"] : ["done", "in_review", "blocked"]);
+      assert.deepEqual(patches.map(({ status }) => status), ["in_review", "blocked"]);
       const blocked = patches.at(-1);
       assert.equal(blocked.unblockDescriptor.owner, "board");
       assert.match(blocked.unblockDescriptor.action, /reviewer/i);
@@ -455,7 +502,7 @@ test("strips control characters from both posted comments and inline disposition
     assert.equal((await postRunComment(issue.id, raw)).ok, true);
     assert.equal(await reportRunResult(issue, raw, "done"), true);
     assert.equal(requests.find(({ method }) => method === "POST").body.body, "checked\n\tpass");
-    assert.match(requests.find(({ method }) => method === "PATCH").body.comment, /^checked\n\tpass\n\n\[PROOF\]/);
+    assert.equal(requests.find(({ method }) => method === "PATCH").body.comment.split("\n\n")[0], "checked\n\tpass");
   });
 });
 

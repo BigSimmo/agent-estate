@@ -172,14 +172,15 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         : explicitlyCompleted
           ? "Completed"
           : "Reply received (not marked done)";
-      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${(replyStr || stdout).slice(0, 3000)}`;
+      const reply = replyStr || stdout;
+      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${explicitlyCompleted ? reply : reply.slice(0, 3000)}`;
     } else {
       const rawOut = (stdout || "").trim();
       const replyClass = classifyOpenClawReply(rawOut, issueIdentifier);
       reportsBlocked = replyClass === "blocked";
       explicitlyCompleted = replyClass === "done";
       const outcomeLabel = reportsBlocked ? "Run reported blocked" : explicitlyCompleted ? "Completed" : "Reply received (not marked done)";
-      summary = `[openclaw-${target}] ${outcomeLabel}:\n${(rawOut || "(no stdout)").slice(0, 3000)}`;
+      summary = `[openclaw-${target}] ${outcomeLabel}:\n${explicitlyCompleted ? rawOut : (rawOut || "(no stdout)").slice(0, 3000)}`;
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
