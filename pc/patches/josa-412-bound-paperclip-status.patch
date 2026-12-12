@@ -1,0 +1,22 @@
+--- a/pc-control/status.ps1
++++ b/pc-control/status.ps1
+@@ -389,9 +389,16 @@
+     $(if ($relayOK) { 'healthy' } else { 'stale or unhealthy' }))
+ $pcScript = 'C:\Users\joshs\.paperclip\scripts\paperclip-status.ps1'
+ if (Test-Path -LiteralPath $pcScript) {
+-  $pcRaw = & $pcScript -Json 2>$null
+-  $pc = try { ($pcRaw -join "`n") | ConvertFrom-Json } catch { $null }
+-  if ($pc) {
++  # Paperclip fans out to several endpoints. Bound the whole check so one slow
++  # dependency cannot prevent the rest of the full status report from returning.
++  $pcTimeoutMs = 60000
++  $pcRun = Invoke-BoundedTool 'powershell.exe' "-NoProfile -File `"$pcScript`" -Json" $pcTimeoutMs
++  $pc = if (-not $pcRun.timeout -and $pcRun.stdout) {
++    try { $pcRun.stdout | ConvertFrom-Json -ErrorAction Stop } catch { $null }
++  }
++  if ($pcRun.timeout) {
++    Line 'Paperclip hub' $false "paperclip-status.ps1 timed out after $($pcTimeoutMs / 1000)s"
++  } elseif ($pc) {
+     $pcNote = "healthy=$($pc.overallHealthy), agents=$($pc.org.idleAgents)/$($pc.org.totalAgents) idle, open=$($pc.org.openIssuesTotal), stuck=$($pc.org.stuckIssues.Count), endpoints=$($pc.endpoints.ok)"
+     Line 'Paperclip hub' ([bool]$pc.overallHealthy) $pcNote
+   } else { Line 'Paperclip hub' $false 'paperclip-status.ps1 returned no JSON' }
