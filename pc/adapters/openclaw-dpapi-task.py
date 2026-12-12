@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""OpenClaw task/history helper using the paired DPAPI operator identity (watchdog_gw)."""
+
+import json
+import pathlib
+import re
+import sys
+import time
+import uuid
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+CLOUD_CONNECTION_DIR = pathlib.Path(r"C:\Users\joshs\Tools\OpenClaw\CloudConnection")
+if str(CLOUD_CONNECTION_DIR) not in sys.path:
+    sys.path.insert(0, str(CLOUD_CONNECTION_DIR))
+
+import watchdog_gw  # noqa: E402
+
+
+def emit(payload, exit_code=0, redact_fn=None):
+    text = json.dumps(payload, ensure_ascii=False)
+    if redact_fn is not None:
+        text = redact_fn(text)
+    # The adapter reads UTF-8. Redact the original Unicode text first.
+    sys.stdout.buffer.write((text + "\n").encode("utf-8", errors="backslashreplace"))
+    sys.stdout.buffer.flush()
+    raise SystemExit(exit_code)
+
+
+def safe_name(value):
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", str(value or "").lower())
+    cleaned = re.sub(r"^-+|-+$", "", cleaned)
+    return cleaned[:40]
+
+
+def get_opt(args, name, default=None):
+    for i, item in enumerate(args):
+        if item == name and i + 1 < len(args):
+            return args[i + 1]
+    return default
+
+
+def parse_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def extract_text(msg):
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        return "\n".join(parts)
+    if content is not None:
+        return str(content)
+    text = msg.get("text")
+    return "" if text is None else str(text)
+
+
+def unwrap_messages(resp):
+    if not isinstance(resp, dict):
+        return []
+    payload = resp.get("payload")
+    if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+        return payload["messages"]
+    return []
+
+
+def message_signature(msg):
+    if not isinstance(msg, dict):
+        return None
+    msg_id = msg.get("id") or msg.get("messageId")
+    ts = msg.get("timestamp") or msg.get("createdAt")
+    role = msg.get("role")
+    text = extract_text(msg)
+    return (msg_id, ts, role, text)
+
+
+def find_new_messages(msgs, before_sigs):
+    """Return messages appended after the baseline snapshot, handling 50-message window rotation."""
+    dict_msgs = [m for m in msgs if isinstance(m, dict)]
+    if not before_sigs:
+        return dict_msgs
+    current_sigs = [message_signature(m) for m in dict_msgs]
+    max_overlap = min(len(before_sigs), len(current_sigs))
+    for overlap in range(max_overlap, 0, -1):
+        if current_sigs[:overlap] == before_sigs[-overlap:]:
+            return dict_msgs[overlap:]
+    return dict_msgs
+
+
+def _strip_benign_negations(text):
+    cleaned = re.sub(
+        r"\b(?:0|zero|no|none|without)\s+(?:errors?|failures?|failed(?:\s+tests?)?|blockers?|missing)\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:not\s+blocked|unblocked|error[- ]free|no\s+longer\s+(?:blocked|failing))\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:fixed|resolved)\s+(?:the\s+)?(?:error|failure|failed\s+test|blocker)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
+
+
+_BLOCKED_STATUSES = {"blocked", "error", "failed", "refused", "denied"}
+_NON_CLOSING_STATUSES = {
+    "pending",
+    "queued",
+    "working",
+    "in_progress",
+    "started",
+    "incomplete",
+    "partial",
+    "needs_input",
+    "needs_clarification",
+    "clarification",
+    "question",
+    "uncertain",
+    "waiting",
+    "comment_only",
+    "timed_out",
+    "timeout",
+}
+_DONE_STATUSES = {"done", "completed", "complete", "succeeded", "success"}
+
+_EXPLICIT_BLOCKED_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:blocked|error|failed|refused|denied)\b"
+    r"|\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b",
+    re.IGNORECASE,
+)
+_REFUSAL_OR_INABILITY_RE = re.compile(
+    r"\b(?:i\s+(?:cannot|can't|couldn't|am\s+unable\s+to|will\s+not|won't|must\s+decline|have\s+to\s+decline|refuse\s+to)"
+    r"|i(?:'m|\s+am)\s+sorry,?\s+(?:but\s+)?i\s+(?:cannot|can't|couldn't|won't|am\s+unable)"
+    r"|sorry,?\s+i\s+(?:cannot|can't|couldn't|am\s+unable)"
+    r"|i\s+(?:cannot|can't)\s+help"
+    r"|(?:unable|cannot|can't)\s+(?:to\s+)?(?:complete|finish|proceed|verify|access|connect|run|execute|read|write|find|locate|resolve|open|send|save|deploy|check|help)"
+    r"|not\s+possible\s+(?:to|without)"
+    r"|permission\s+denied|access\s+denied|unauthorized)\b",
+    re.IGNORECASE,
+)
+_ERROR_OR_MISSING_RE = re.compile(
+    r"(?:^|\n)\s*(?:error|fatal|exception|traceback|failed|blocked|refusal)\s*:"
+    r"|\b(?:failed\s+to|task\s+failed|build\s+failed|tests?\s+failed|command\s+failed|run\s+failed|check\s+failed|request\s+failed|connection\s+failed"
+    r"|missing\s+(?:required|file|path|key|token|credentials?|config|env(?:ironment)?(?:\s+var(?:iable)?)?|permission|access|dependency|dependencies|parameter|argument|tool)"
+    r"|timed?\s*out|timeout\s+(?:reached|exceeded|waiting)|enoent|econnrefused|etimedout)\b",
+    re.IGNORECASE,
+)
+_CLARIFICATION_RE = re.compile(
+    r"\b(?:please\s+(?:clarify|confirm|specify|provide|advise|tell\s+me|let\s+me\s+know)"
+    r"|need(?:s)?\s+(?:clarification|confirmation|more\s+(?:info|information|details|context)|your\s+(?:input|reply|answer|confirmation|approval))"
+    r"|before\s+i\s+(?:proceed|continue|make\s+changes|edit|run|apply)"
+    r"|waiting\s+(?:for|on)\s+(?:your|user|input|confirmation|approval|clarification|reply|response)"
+    r"|(?:could|can|would)\s+you\s+(?:please\s+)?(?:clarify|confirm|specify|provide|share|tell)"
+    r"|which\s+(?:one|option|file|branch|env|environment|target|repo)\s+(?:should|would|do))\b",
+    re.IGNORECASE,
+)
+_UNCERTAIN_OR_INCOMPLETE_RE = re.compile(
+    r"^(?:queued|pending|working|in[_ ]progress|timed[_ ]?out|started)\b"
+    r"|\b(?:i(?:'m|\s+am)\s+not\s+sure|not\s+(?:certain|sure)|uncertain|unclear|i\s+don't\s+know|hard\s+to\s+say"
+    r"|cannot\s+confirm|can't\s+confirm|unverified|not\s+yet\s+(?:verified|done|complete|completed|finished|implemented|tested)"
+    r"|still\s+(?:running|working|in\s+progress|pending|checking|waiting|looking|investigating)|looking\s+into|working\s+on\s+(?:it|this)"
+    r"|stand\s+by|one\s+moment|work\s+in\s+progress|\bwip\b"
+    r"|haven't\s+finished|have\s+not\s+finished|partially\s+(?:done|complete|completed|finished)"
+    r"|partial\s+(?:result|report|status|progress|output)|remaining\s+(?:steps?|tasks?|work|items?)"
+    r"|to\s+be\s+(?:completed|continued|finished|verified|determined)|\btbd\b"
+    r"|not\s+(?:done|completed?|finished|verified)\s+yet|incomplete|truncated)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_question_line(text):
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Ignore URLs with query strings when checking for trailing question marks.
+        stripped = re.sub(r"https?://\S+", "", line).strip().rstrip("'\")]*_`~")
+        if stripped.endswith("?"):
+            return True
+    return False
+
+
+def classify_reply_status(reply_text, stop_reason="", msg=None):
+    """Classify an assistant reply so refusals, questions, uncertainty, and errors never auto-close as done."""
+    stop = str(stop_reason or "").strip().lower()
+    if stop in {"error", "aborted", "refusal", "content_filter"}:
+        return "blocked"
+    if isinstance(msg, dict) and (msg.get("error") or msg.get("errorMessage")):
+        return "blocked"
+    if stop in {"length", "max_tokens"}:
+        return "incomplete"
+
+    text = str(reply_text or "").strip()
+    if not text:
+        return "incomplete"
+
+    if text.startswith("{"):
+        try:
+            inner = json.loads(text)
+            if isinstance(inner, dict):
+                if inner.get("ok") is False:
+                    return "blocked"
+                inner_status = str(inner.get("status") or "").strip().lower()
+                if inner_status in _BLOCKED_STATUSES:
+                    return "blocked"
+                if inner_status in _NON_CLOSING_STATUSES:
+                    return inner_status
+        except Exception:
+            pass
+
+    if _EXPLICIT_BLOCKED_RE.search(text) or _REFUSAL_OR_INABILITY_RE.search(text):
+        return "blocked"
+    cleaned = _strip_benign_negations(text)
+    if _ERROR_OR_MISSING_RE.search(cleaned):
+        return "blocked"
+    if _CLARIFICATION_RE.search(text) or _has_question_line(text):
+        return "needs_input"
+    if _UNCERTAIN_OR_INCOMPLETE_RE.search(text):
+        return "incomplete"
+    return "done"
+
+
+def safe_close(gw):
+    if gw is not None:
+        try:
+            gw.close()
+        except Exception:
+            pass
+
+
+def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5):
+    """Connect to the OpenClaw gateway via DPAPI identity with bounded retry and clean socket close."""
+    last_err = "unknown connect error"
+    last_redact = None
+    for attempt in range(1, max(1, attempts) + 1):
+        g = None
+        try:
+            g = watchdog_gw.GW()
+            last_redact = g.red
+            conn = g.connect(time.monotonic() + connect_timeout_s)
+            if isinstance(conn, dict) and conn.get("ok"):
+                return g, conn, last_redact
+            last_err = f"connect failed: {conn}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        safe_close(g)
+        if attempt < attempts:
+            time.sleep(backoff_s * attempt)
+    return None, {"ok": False, "error": last_err}, last_redact
+
+
+def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
+    """Run an idempotent read RPC, reconnecting cleanly on transient socket/timeout failure."""
+    last_err = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            resp = state["g"].call(method, params, time.monotonic() + timeout_s)
+            if isinstance(resp, dict) and resp.get("ok"):
+                return resp
+            last_err = resp
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        if attempt < attempts:
+            safe_close(state["g"])
+            state["g"] = None
+            time.sleep(1.5)
+            g, conn, redact = connect_with_retry(attempts=2, connect_timeout_s=25.0, backoff_s=1.5)
+            if redact is not None:
+                state["redact"] = redact
+            if g is None:
+                return conn
+            state["g"] = g
+    return {"ok": False, "error": last_err}
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] not in ("send", "history"):
+        emit({"ok": False, "error": 'usage: send "<text>" [--from name] [--session name] [--wait s] | history --session name'}, 1)
+
+    mode = args[0]
+    from_slug = safe_name(get_opt(args, "--from", "pc")) or "pc"
+    session_slug = safe_name(get_opt(args, "--session", from_slug)) or "pc"
+    session_key = f"agent:main:peer-{session_slug}"
+
+    state = {"g": None, "redact": None}
+    send_succeeded = False
+    try:
+        g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
+        state["g"] = g
+        state["redact"] = redact
+        if g is None:
+            emit({"ok": False, "sessionKey": session_key, "error": f"gateway connect failed: {conn.get('error')}"}, 1, state["redact"])
+
+        if mode == "history":
+            limit = max(1, min(parse_int(get_opt(args, "--limit", "6"), 6), 100))
+            hist = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": limit}, timeout_s=25.0, attempts=2)
+            if not isinstance(hist, dict) or not hist.get("ok"):
+                emit({"ok": False, "sessionKey": session_key, "error": f"history failed: {hist}"}, 1, state["redact"])
+            msgs = unwrap_messages(hist)
+            emit({
+                "ok": True,
+                "sessionKey": session_key,
+                "messages": [
+                    {
+                        "role": m.get("role"),
+                        "model": m.get("model"),
+                        "text": extract_text(m)[:2000],
+                    }
+                    for m in msgs
+                    if isinstance(m, dict)
+                ],
+            }, 0, state["redact"])
+
+        task_text = args[1] if len(args) > 1 else ""
+        if not task_text or task_text.startswith("--"):
+            emit({"ok": False, "sessionKey": session_key, "error": "no task text"}, 1, state["redact"])
+
+        wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 600))
+        hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+        if not isinstance(hist_before, dict) or not hist_before.get("ok"):
+            emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
+        before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+        before_sigs = [message_signature(m) for m in before_msgs]
+
+        body = f"[From {from_slug} via Paperclip DPAPI route] {task_text}"
+        send_res = state["g"].call(
+            "chat.send",
+            {
+                "sessionKey": session_key,
+                "message": body,
+                "deliver": False,
+                "idempotencyKey": str(uuid.uuid4()),
+            },
+            time.monotonic() + 30,
+        )
+        if not isinstance(send_res, dict) or not send_res.get("ok"):
+            emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
+        send_succeeded = True
+
+        deadline = time.monotonic() + wait_s
+        candidate = None
+        stable_since = 0.0
+
+        while time.monotonic() < deadline:
+            time.sleep(3)
+            poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            if not isinstance(poll, dict) or not poll.get("ok"):
+                continue
+            msgs = unwrap_messages(poll)
+            new_msgs = find_new_messages(msgs, before_sigs)
+            if not new_msgs:
+                continue
+            last_msg = new_msgs[-1]
+            if last_msg.get("role") == "custom":
+                err_text = extract_text(last_msg).strip()
+                if err_text:
+                    emit({"ok": False, "sessionKey": session_key, "gatewayError": True, "error": err_text[:2000]}, 1, state["redact"])
+            new_assistants = [m for m in new_msgs if m.get("role") == "assistant"]
+            if not new_assistants or last_msg.get("role") != "assistant":
+                continue
+            stop = str(last_msg.get("stopReason") or last_msg.get("stop_reason") or "").strip().lower()
+            if "tool" in stop:
+                continue
+            reply_text = extract_text(last_msg)
+            if not reply_text.strip():
+                if stop in {"error", "aborted", "refusal", "content_filter"} or last_msg.get("error") or last_msg.get("errorMessage"):
+                    err_detail = str(last_msg.get("errorMessage") or last_msg.get("error") or stop or "assistant error").strip()
+                    emit(
+                        {
+                            "ok": False,
+                            "sessionKey": session_key,
+                            "gatewayError": True,
+                            "status": "blocked",
+                            "model": last_msg.get("model"),
+                            "error": err_detail[:2000],
+                        },
+                        1,
+                        state["redact"],
+                    )
+                continue
+            marker = json.dumps([last_msg.get("id") or last_msg.get("messageId"), last_msg.get("timestamp") or last_msg.get("createdAt"), reply_text], ensure_ascii=False)
+            now = time.monotonic()
+            if marker != candidate:
+                candidate = marker
+                stable_since = now
+                continue
+            if now - stable_since >= 12.0:
+                reply_status = classify_reply_status(reply_text, stop_reason=stop, msg=last_msg)
+                emit(
+                    {
+                        "ok": True,
+                        "sessionKey": session_key,
+                        "model": last_msg.get("model"),
+                        "status": reply_status,
+                        "reply": reply_text[:8000],
+                    },
+                    0,
+                    state["redact"],
+                )
+
+        emit({"ok": False, "pending": True, "sessionKey": session_key, "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+    except SystemExit:
+        raise
+    except Exception as exc:
+        payload = {"ok": False, "sessionKey": session_key, "error": str(exc)[:300]}
+        if send_succeeded:
+            payload["pending"] = True
+        emit(payload, 1, state["redact"])
+    finally:
+        safe_close(state["g"])
+
+
+if __name__ == "__main__":
+    main()

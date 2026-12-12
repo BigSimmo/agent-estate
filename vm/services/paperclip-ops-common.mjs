@@ -1,0 +1,177 @@
+// Shared fail-closed helpers for the cloud Paperclip services:
+// - ESTOP marker (cloud-side emergency stop)
+// - secret sanity checks (refuse to start on missing/placeholder secrets)
+// - per-agent worker keys with expiry (hashed at rest)
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import path from 'node:path';
+
+export const DEFAULT_ESTOP_FILE = '/var/lib/paperclip-control/ESTOP';
+export const DEFAULT_WORKER_KEYS_FILE = '/etc/paperclip/worker-keys.json';
+
+// Known placeholder / fallback values that must never be accepted as real secrets.
+const PLACEHOLDER_SECRETS = new Set([
+  'worker-token',
+  'automation-key',
+  'changeme',
+  'change-me',
+  'placeholder',
+  'secret',
+  'test',
+  'default',
+]);
+
+export function estopFile() {
+  return process.env.PAPERCLIP_ESTOP_FILE || DEFAULT_ESTOP_FILE;
+}
+
+/** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable marker => active (fail closed). */
+export function readEstop(file = estopFile()) {
+  try {
+    if (!existsSync(file)) return { active: false, reason: null, since: null };
+    let reason = 'estop';
+    let since = null;
+    try {
+      const raw = readFileSync(file, 'utf8').trim();
+      if (raw.startsWith('{')) {
+        const j = JSON.parse(raw);
+        reason = String(j.reason || reason).slice(0, 200);
+        since = j.since || null;
+      } else if (raw) {
+        reason = raw.slice(0, 200);
+      }
+    } catch {
+      // Exists but unparsable: still an ESTOP.
+    }
+    if (!since) {
+      try {
+        since = statSync(file).mtime.toISOString();
+      } catch {
+        /* ignore */
+      }
+    }
+    return { active: true, reason, since };
+  } catch {
+    return { active: true, reason: 'estop_unreadable', since: null };
+  }
+}
+
+/** Writes the ESTOP marker atomically. Clearing is deliberately NOT exposed over HTTP. */
+export function writeEstop(reason, by, file = estopFile()) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}`;
+  const payload = {
+    reason: String(reason || 'estop').slice(0, 200),
+    by: String(by || 'unknown').slice(0, 80),
+    since: new Date().toISOString(),
+  };
+  writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
+  renameSync(tmp, file);
+  return { active: true, ...payload };
+}
+
+/** True when the value is missing, too short, or a known placeholder. */
+export function isWeakSecret(value, minLength = 24) {
+  const v = String(value || '').trim();
+  if (!v) return true;
+  if (v.length < minLength) return true;
+  if (PLACEHOLDER_SECRETS.has(v.toLowerCase())) return true;
+  return false;
+}
+
+/** Throws (for CLI entrypoints) when a required secret is missing or a placeholder. */
+export function requireStrongSecret(name, value, minLength = 24) {
+  if (isWeakSecret(value, minLength)) {
+    const err = new Error(
+      `${name} is missing or a placeholder; refusing to start (fail closed). Set it in /etc/paperclip/paperclip.env.`,
+    );
+    err.code = 'WEAK_SECRET';
+    throw err;
+  }
+}
+
+export function sha256Hex(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function hexEqual(a, b) {
+  const ba = Buffer.from(String(a), 'hex');
+  const bb = Buffer.from(String(b), 'hex');
+  return ba.length === bb.length && ba.length > 0 && timingSafeEqual(ba, bb);
+}
+
+/**
+ * Worker key store. File format (JSON, root:paperclip-auto 0640):
+ * { "keys": [ { "id": "codex-2026-12", "agent": "codex", "sha256": "<hex>",
+ *               "createdAt": "...", "expiresAt": "ISO", "revoked": false } ] }
+ * Reloaded automatically when the file's mtime changes.
+ */
+export class WorkerKeyStore {
+  constructor(file = process.env.PAPERCLIP_WORKER_KEYS_FILE || DEFAULT_WORKER_KEYS_FILE) {
+    this.file = file;
+    this.mtimeMs = -1;
+    this.keys = [];
+    this.loadError = null;
+  }
+
+  reloadIfChanged() {
+    try {
+      if (!this.file || !existsSync(this.file)) {
+        this.keys = [];
+        this.mtimeMs = -1;
+        return;
+      }
+      const m = statSync(this.file).mtimeMs;
+      if (m === this.mtimeMs) return;
+      const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.keys) ? parsed.keys : [];
+      this.keys = list.filter((k) => k && typeof k.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(k.sha256));
+      this.mtimeMs = m;
+      this.loadError = null;
+    } catch (err) {
+      // Fail closed: a corrupt key file means no per-agent key is valid.
+      this.keys = [];
+      this.loadError = err.message;
+    }
+  }
+
+  hasKeys() {
+    this.reloadIfChanged();
+    return this.keys.length > 0;
+  }
+
+  /** Returns { ok, keyId, agent, reason } for a raw bearer token. */
+  match(token, nowMs = Date.now()) {
+    this.reloadIfChanged();
+    if (!token) return { ok: false, reason: 'missing_token' };
+    const h = sha256Hex(token);
+    for (const k of this.keys) {
+      if (!hexEqual(h, k.sha256.toLowerCase())) continue;
+      if (k.revoked) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_revoked' };
+      const exp = Date.parse(k.expiresAt || '');
+      if (!Number.isFinite(exp)) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_without_expiry' };
+      if (exp <= nowMs) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_expired' };
+      // agent '*' = a whole-worker key (e.g. the PC worker serving several seats).
+      return { ok: true, keyId: k.id, agent: k.agent && k.agent !== '*' ? k.agent : null, expiresAt: k.expiresAt };
+    }
+    return { ok: false, reason: 'unknown_key' };
+  }
+
+  /** Keys expiring within `withinMs` (for the watchdog). */
+  expiringSoon(withinMs, nowMs = Date.now()) {
+    this.reloadIfChanged();
+    return this.keys
+      .filter((k) => !k.revoked)
+      .filter((k) => {
+        const exp = Date.parse(k.expiresAt || '');
+        return Number.isFinite(exp) && exp - nowMs < withinMs;
+      })
+      .map((k) => ({ id: k.id, agent: k.agent, expiresAt: k.expiresAt }));
+  }
+}
+
+export function bearerFrom(authHeader) {
+  const auth = String(authHeader || '');
+  if (!auth.startsWith('Bearer ')) return '';
+  return auth.slice(7).trim();
+}

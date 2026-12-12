@@ -1,0 +1,231 @@
+import { existsSync } from "node:fs";
+import { runCliWrapper } from "./spawn-wrapper.mjs";
+import {
+  checkAndAdvanceRoute,
+  execChecked,
+  hasSensitiveContent,
+  isMentionWakeReason,
+  ownsActiveIssue,
+  parseWrapperArgs,
+  reportRunResult,
+  recordBridgeTelemetry,
+  resolvePaperclipTaskBrief,
+} from "./paperclip-run-helper.mjs";
+
+const AGY_CANDIDATES = [
+  "C:\\Users\\joshs\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\agy.exe",
+  "C:\\Users\\joshs\\AppData\\Local\\Microsoft\\WinGet\\Links\\agy.exe",
+];
+
+const executable =
+  AGY_CANDIDATES.find((candidate) => existsSync(candidate)) ?? AGY_CANDIDATES[0];
+
+function hasCliFlag(args, flagNames) {
+  return args.some((arg) =>
+    flagNames.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
+  );
+}
+
+const rawArgs = process.argv.slice(2);
+const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--paperclip", "--help", "-h"]);
+const isPaperclipMode =
+  process.env.PAPERCLIP_WRAPPER_DRY_RUN !== "1" &&
+  (rawArgs.length === 0 ||
+    (rawArgs.some((a) => paperclipWrapperFlags.has(a)) && !rawArgs.includes("--version") && !rawArgs.includes("-v")));
+
+if (!isPaperclipMode) {
+  runCliWrapper({ executable });
+} else {
+  const parsed = parseWrapperArgs(rawArgs.filter((a) => a !== "--paperclip"));
+  if (parsed.helpOnly) {
+    process.stdout.write("Usage: node run-agy.mjs [--prompt TEXT] [--dry-run] | [raw agy.exe args]\n");
+    process.exit(0);
+  }
+
+  const agyModel = process.env.PAPERCLIP_AGY_MODEL?.trim() || "";
+  const agyEffort = process.env.PAPERCLIP_AGY_EFFORT?.trim() || "";
+  const modelLabel = agyModel
+    ? agyEffort
+      ? `${agyModel}:${agyEffort}`
+      : agyModel
+    : agyEffort
+      ? `antigravity:${agyEffort}`
+      : "antigravity";
+
+  const buildAgyArgs = (promptText, forwardedArgs = []) => {
+    const args = ["-p", promptText, "--output-format", "text", "--disable-slash-commands"];
+    if (!hasCliFlag(forwardedArgs, ["--new-project"])) {
+      args.push("--new-project");
+    }
+    args.push(...forwardedArgs);
+    if (agyModel && !hasCliFlag(args, ["--model"])) {
+      args.push("--model", agyModel);
+    }
+    if (agyEffort && !hasCliFlag(args, ["--effort"])) {
+      args.push("--effort", agyEffort);
+    }
+    return args;
+  };
+
+  if (parsed.dryRun) {
+    const dryPrompt = parsed.promptArg || "<prompt>";
+    const forwardedArgs = parsed.promptArg ? parsed.extraArgs : [];
+    const res = await execChecked({
+      executable,
+      args: buildAgyArgs(dryPrompt, forwardedArgs),
+      defaultTimeoutMs: 600_000,
+      dryRun: true,
+      dryRunMeta: {
+        wrapper: "run-agy",
+        ...(agyModel ? { model: agyModel } : {}),
+        ...(agyEffort ? { effort: agyEffort } : {}),
+      },
+    });
+    process.exit(res.exitCode);
+  }
+
+  if (!existsSync(executable)) {
+    process.stderr.write(`Antigravity CLI executable not found: ${executable}\n`);
+    process.exit(127);
+  }
+
+  const startedAt = Date.now();
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  if (!prompt) {
+    process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-agy", skipped: "no_assigned_issue" }) + "\n");
+    process.exit(0);
+  }
+
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+    process.stdout.write('{"ok":true,"wrapper":"run-agy","skipped":"issue_not_owned"}\n');
+    process.exit(0);
+  }
+
+  const guard = hasSensitiveContent(prompt);
+  if (guard.blocked) {
+    process.stderr.write(`[run-agy] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-agy",
+      model: modelLabel,
+      transport: "local_cli",
+      outcome: `blocked_${guard.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "antigravity",
+    });
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[antigravity] Dispatch blocked by safety guard (${guard.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const route = checkAndAdvanceRoute({
+    caller: "paperclip",
+    target: "antigravity",
+    prompt,
+    env: process.env,
+  });
+  if (!route.allowed) {
+    process.stderr.write(`[run-agy] Blocked dispatch by route guard: ${route.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-agy",
+      model: modelLabel,
+      transport: "route-guard",
+      outcome: `blocked_route_${route.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "antigravity",
+      ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+    });
+    if (brief.issue?.id) {
+      const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
+      await reportRunResult(
+        brief.issue,
+        `${prefix}[antigravity] Dispatch blocked by route guard (${route.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  const maxAttempts = 3;
+  let res;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    res = await execChecked({
+      executable,
+      args: buildAgyArgs(prompt, forwardedArgs),
+      env: childEnv,
+      cwd: brief.projectCwd,
+      defaultTimeoutMs: 600_000,
+    });
+    const hasStdout = Boolean((res.stdout || "").trim());
+    const combined = `${res.stderr || ""}\n${res.stdout || ""}`;
+    const emptyConvErr = !res.timedOut && !hasStdout && /backend returned an empty conversation id/i.test(combined);
+    if (!emptyConvErr || attempt >= maxAttempts) {
+      break;
+    }
+    process.stderr.write(
+      `[run-agy] Empty conversation id error on attempt ${attempt}/${maxAttempts}; retrying in 2s...\n`,
+    );
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+
+  const trimmedStdout = (res.stdout || "").trim();
+  const trimmedStderr = (res.stderr || "").trim();
+  const silentHeadlessFailure =
+    res.exitCode === 0 && !res.timedOut && !trimmedStdout && Boolean(trimmedStderr);
+  const effectiveExitCode = silentHeadlessFailure ? 1 : res.exitCode;
+  const outcome = res.timedOut
+    ? "timed_out"
+    : silentHeadlessFailure
+      ? "no_output_error"
+      : effectiveExitCode === 0
+        ? "ok"
+        : "error";
+
+  recordBridgeTelemetry({
+    adapter: "run-agy",
+    model: modelLabel,
+    transport: "local_cli",
+    outcome,
+    exitCode: effectiveExitCode,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "antigravity",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+
+  if (brief.issue?.id) {
+    let summary =
+      effectiveExitCode === 0 && !res.timedOut
+        ? `[antigravity] Completed run:\n${(trimmedStdout || "(no stdout)").slice(0, 3000)}`
+        : silentHeadlessFailure
+          ? `[antigravity] Run produced no stdout (exit 0; headless error):\n${trimmedStderr.slice(0, 1500)}`
+          : `[antigravity] Run exited ${effectiveExitCode}:\n${(trimmedStderr || trimmedStdout || "(no output)").slice(0, 1500)}`;
+    if (hasSensitiveContent(summary).blocked) {
+      summary = "[antigravity] Run completed (output redacted by secret/PHI guard).";
+    }
+    if (route.routePresent && route.envelope) {
+      summary = `${route.envelope}\n${summary}`;
+    }
+    await reportRunResult(
+      brief.issue,
+      summary,
+      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      { wakeReason: brief.wakeReason },
+    );
+  }
+
+  process.exit(effectiveExitCode);
+}

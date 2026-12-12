@@ -1,0 +1,339 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  checkAndAdvanceRoute,
+  checkFreezeMarker,
+  formatRouteEnvelope,
+  parseRouteEnvelope,
+} from "../paperclip-run-helper.mjs";
+import { tryRouteLocalCodingSpecialist } from "../run-hermes-cloud.mjs";
+
+function withTempFreezeDir(fn) {
+  const dir = mkdtempSync(path.join(tmpdir(), "route-guard-test-"));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("fresh dispatch with no route header/env preserves routePresent=false and allows cleanly", () => {
+  withTempFreezeDir((dir) => {
+    const res = checkAndAdvanceRoute({
+      caller: "paperclip",
+      target: "codex",
+      env: {},
+      prompt: "Run unit tests on the scratch folder",
+      freezeDir: dir,
+    });
+    assert.equal(res.allowed, true);
+    assert.equal(res.routePresent, false);
+    assert.equal(res.hops, 1);
+    assert.deepEqual(res.visited, ["paperclip"]);
+    assert.match(res.correlationId, /^corr_[0-9a-f]{16}$/);
+  });
+});
+
+test("blocks self-route and bounce-back loops", () => {
+  withTempFreezeDir((dir) => {
+    const selfRes = checkAndAdvanceRoute({
+      caller: "codex",
+      target: "codex",
+      env: {},
+      freezeDir: dir,
+    });
+    assert.equal(selfRes.allowed, false);
+    assert.equal(selfRes.reason, "self_route_blocked");
+
+    const cloudLoop = checkAndAdvanceRoute({
+      caller: "paperclip",
+      target: "hermes-cloud",
+      env: {
+        HERMES_CORRELATION_ID: "corr_0011223344556677",
+        HERMES_ROUTE_HOPS: "1",
+        HERMES_ROUTE_VISITED: "hermes-cloud,hermes-local",
+      },
+      freezeDir: dir,
+    });
+    assert.equal(cloudLoop.allowed, false);
+    assert.equal(cloudLoop.reason, "route_loop_blocked");
+
+    const codexLoop = checkAndAdvanceRoute({
+      caller: "paperclip",
+      target: "codex",
+      env: {},
+      prompt: "[HERMES_ROUTE cid=corr_aabbccdd11223344 hops=1 visited=hermes-local,codex mode=dispatch]\nCheck diff",
+      freezeDir: dir,
+    });
+    assert.equal(codexLoop.allowed, false);
+    assert.equal(codexLoop.reason, "route_loop_blocked");
+    assert.equal(codexLoop.routePresent, true);
+  });
+});
+
+test("enforces max hops <= 3 and allows result_return once then blocks nested dispatch", () => {
+  withTempFreezeDir((dir) => {
+    const maxRes = checkAndAdvanceRoute({
+      caller: "paperclip",
+      target: "antigravity",
+      env: {
+        HERMES_CORRELATION_ID: "corr_maxhops00001111",
+        HERMES_ROUTE_HOPS: "3",
+        HERMES_ROUTE_VISITED: "hermes-cloud,hermes-local,codex",
+      },
+      freezeDir: dir,
+    });
+    assert.equal(maxRes.allowed, false);
+    assert.equal(maxRes.reason, "max_hops_exceeded");
+
+    const retRes = checkAndAdvanceRoute({
+      caller: "codex",
+      target: "hermes-cloud",
+      mode: "result_return",
+      env: {
+        HERMES_CORRELATION_ID: "corr_maxhops00001111",
+        HERMES_ROUTE_HOPS: "3",
+        HERMES_ROUTE_VISITED: "hermes-cloud,hermes-local,codex",
+      },
+      freezeDir: dir,
+    });
+    assert.equal(retRes.allowed, true);
+    assert.equal(retRes.nextEnv.HERMES_NO_FURTHER_DISPATCH, "1");
+    assert.equal(retRes.nextEnv.HERMES_ROUTE_MODE, "result_return");
+
+    const nestedDispatch = checkAndAdvanceRoute({
+      caller: "hermes-cloud",
+      target: "grokbot",
+      mode: "dispatch",
+      env: retRes.nextEnv,
+      freezeDir: dir,
+    });
+    assert.equal(nestedDispatch.allowed, false);
+    assert.equal(nestedDispatch.reason, "nested_dispatch_in_result_return");
+
+    const secondReturn = checkAndAdvanceRoute({
+      caller: "hermes-cloud",
+      target: "hermes-local",
+      mode: "result_return",
+      env: retRes.nextEnv,
+      freezeDir: dir,
+    });
+    assert.equal(secondReturn.allowed, false);
+    assert.equal(secondReturn.reason, "nested_dispatch_in_result_return");
+  });
+});
+
+test("parseRouteEnvelope supports env, X-Hermes-* headers, and Paperclip-wrapped prompt envelope", () => {
+  const fromHeaders = parseRouteEnvelope({
+    env: {},
+    headers: {
+      "X-Hermes-Correlation-Id": "corr_hdr111122223333",
+      "X-Hermes-Route-Hops": "2",
+      "X-Hermes-Route-Visited": "hermes-cloud,hermes-local",
+      "X-Hermes-Route-Mode": "dispatch",
+    },
+  });
+  assert.equal(fromHeaders.present, true);
+  assert.equal(fromHeaders.correlationId, "corr_hdr111122223333");
+  assert.equal(fromHeaders.hops, 2);
+  assert.deepEqual(fromHeaders.visited, ["hermes-cloud", "hermes-local"]);
+
+  const envLine = formatRouteEnvelope({
+    correlationId: "corr_prm111122223333",
+    hops: 1,
+    visited: ["hermes-cloud"],
+    mode: "dispatch",
+  });
+  const wrappedPrompt = `Paperclip Task JOSA-777: Synthetic\nStatus: todo\n\n${envLine}\nDo work.`;
+  const fromPrompt = parseRouteEnvelope({ env: {}, prompt: wrappedPrompt });
+  assert.equal(fromPrompt.present, true);
+  assert.equal(fromPrompt.correlationId, "corr_prm111122223333");
+  assert.equal(fromPrompt.hops, 1);
+  assert.deepEqual(fromPrompt.visited, ["hermes-cloud"]);
+});
+
+test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and ignores expired hold", () => {
+  withTempFreezeDir((dir) => {
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env: {} }).frozen, false);
+
+    const estop = path.join(dir, "ESTOP");
+    writeFileSync(estop, "manual stop", "utf8");
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env: {} }).frozen, true);
+    const blockedEstop = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env: {}, freezeDir: dir });
+    assert.equal(blockedEstop.allowed, false);
+    assert.equal(blockedEstop.reason, "estop_freeze_active");
+    rmSync(estop);
+
+    const stateDir = path.join(dir, "scripts", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const stateFile = path.join(stateDir, "stop-all-agents.json");
+
+    const futureIso = new Date(Date.now() + 20 * 60_000).toISOString();
+    writeFileSync(stateFile, JSON.stringify({ active: true, expires_at: futureIso }), "utf8");
+    const blockedHold = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env: {}, freezeDir: dir });
+    assert.equal(blockedHold.allowed, false);
+    assert.equal(blockedHold.reason, "stop_all_agents_freeze_active");
+
+    const pastIso = new Date(Date.now() - 5 * 60_000).toISOString();
+    writeFileSync(stateFile, JSON.stringify({ active: true, expires_at: pastIso }), "utf8");
+    const allowedExpired = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env: {}, freezeDir: dir });
+    assert.equal(allowedExpired.allowed, true);
+  });
+});
+
+test("run-codex.mjs and run-hermes-cloud.mjs exit 2 on route loop without spawning downstream CLI", () => {
+  withTempFreezeDir((dir) => {
+    const codexScript = "C:\\Users\\joshs\\.paperclip\\adapters\\run-codex.mjs";
+    const cloudScript = "C:\\Users\\joshs\\.paperclip\\adapters\\run-hermes-cloud.mjs";
+
+    const codexProc = spawnSync(
+      process.execPath,
+      [
+        codexScript,
+        "--prompt",
+        "[HERMES_ROUTE cid=corr_e2e000011112222 hops=1 visited=hermes-local,codex mode=dispatch]\nHello",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, HERMES_FREEZE_DIR: dir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(codexProc.status, 2);
+    assert.match(codexProc.stderr, /route_loop_blocked/);
+
+    const cloudProc = spawnSync(
+      process.execPath,
+      [
+        cloudScript,
+        "--prompt",
+        "[HERMES_ROUTE cid=corr_e2e000011112222 hops=1 visited=hermes-cloud,hermes-local mode=dispatch]\nHello",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, HERMES_FREEZE_DIR: dir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(cloudProc.status, 2);
+    assert.match(cloudProc.stderr, /route_loop_blocked/);
+  });
+});
+
+async function withMockPaperclipRouteServer(handler, fn) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, body });
+      const reply = handler(req.method, req.url, body);
+      res.statusCode = reply.status ?? 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(reply.body ?? null));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const prevEnv = {
+    PAPERCLIP_API_URL: process.env.PAPERCLIP_API_URL,
+    PAPERCLIP_API_KEY: process.env.PAPERCLIP_API_KEY,
+    PAPERCLIP_COMPANY_ID: process.env.PAPERCLIP_COMPANY_ID,
+    PAPERCLIP_RUN_ID: process.env.PAPERCLIP_RUN_ID,
+  };
+  process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${addr.port}`;
+  process.env.PAPERCLIP_API_KEY = "mock-route-key";
+  process.env.PAPERCLIP_COMPANY_ID = "comp-1";
+  process.env.PAPERCLIP_RUN_ID = "run-cloud-1";
+  try {
+    await fn(requests);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("tryRouteLocalCodingSpecialist posts comment before reassignment PATCH and skips admin/force-release and manual wakeup", async () => {
+  const issue = {
+    id: "issue-123",
+    companyId: "comp-1",
+    title: "Fix typescript unit test in psychsift",
+    description: "Run unit test and fix regression",
+    checkoutRunId: "run-cloud-1",
+    executionRunId: "run-cloud-1",
+  };
+  await withMockPaperclipRouteServer((method, url) => {
+    if (method === "GET" && url === "/api/companies/comp-1/agents") {
+      return { body: [{ id: "agent-codex", name: "codex" }] };
+    }
+    if (method === "POST" && url === "/api/issues/issue-123/comments") {
+      return { body: { id: "cmt-route" } };
+    }
+    if (method === "PATCH" && url === "/api/issues/issue-123") {
+      return { body: { ...issue, assigneeAgentId: "agent-codex", status: "todo" } };
+    }
+    return { status: 403, body: { error: "forbidden_or_unexpected" } };
+  }, async (requests) => {
+    const res = await tryRouteLocalCodingSpecialist({
+      issue,
+      prompt: issue.description,
+      comments: [],
+    });
+    assert.deepEqual(res, { worker: "codex", resumed: false });
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "GET /api/companies/comp-1/agents",
+        "POST /api/issues/issue-123/comments",
+        "PATCH /api/issues/issue-123",
+      ],
+    );
+    const patchReq = requests[2];
+    assert.deepEqual(patchReq.body, { assigneeAgentId: "agent-codex", status: "todo" });
+    assert.equal(requests.some((r) => r.url.includes("/admin/force-release")), false);
+    assert.equal(requests.some((r) => r.url.includes("/live-runs")), false);
+    assert.equal(requests.some((r) => r.url.includes("/wakeup")), false);
+  });
+});
+
+test("tryRouteLocalCodingSpecialist returns failed status when reassignment PATCH fails", async () => {
+  const issue = {
+    id: "issue-456",
+    companyId: "comp-1",
+    title: "Fix bug fix in local repo",
+    description: "Run unit test in local repo",
+    checkoutRunId: "run-cloud-1",
+  };
+  await withMockPaperclipRouteServer((method, url) => {
+    if (method === "GET" && url === "/api/companies/comp-1/agents") {
+      return { body: [{ id: "agent-codex", name: "codex" }] };
+    }
+    if (method === "POST" && url === "/api/issues/issue-456/comments") {
+      return { body: { id: "cmt-route" } };
+    }
+    if (method === "PATCH" && url === "/api/issues/issue-456") {
+      return { status: 409, body: { error: "conflict" } };
+    }
+    return { status: 404, body: { error: "unexpected" } };
+  }, async () => {
+    const res = await tryRouteLocalCodingSpecialist({
+      issue,
+      prompt: issue.description,
+      comments: [],
+    });
+    assert.deepEqual(res, { failed: true, worker: "codex", status: 409 });
+  });
+});

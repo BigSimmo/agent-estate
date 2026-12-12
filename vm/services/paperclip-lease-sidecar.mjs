@@ -1,0 +1,945 @@
+#!/usr/bin/env node
+// Paperclip Lease Sidecar (127.0.0.1:3102)
+// Polls todo, in_review (PC participant), and queued agentWakeupRequests.
+// Atomic lease checkout via paperclip-automation key, WIP limits, 60s heartbeat,
+// 15-20m TTL, and 409/410 lease_revoked fencing. Node 24 ESM, zero external deps.
+
+import http from 'node:http';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  WorkerKeyStore,
+  bearerFrom,
+  estopFile,
+  readEstop,
+  requireStrongSecret,
+  writeEstop,
+} from './paperclip-ops-common.mjs';
+
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_PORT = 3102;
+const DEFAULT_PAPERCLIP_HOST = '127.0.0.1';
+const DEFAULT_PAPERCLIP_PORT = 3101;
+const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
+
+export const DEFAULT_PC_AGENTS = new Set([
+  'codex',
+  'claude-cli',
+  'antigravity',
+  'grokbot',
+  'hermes-local',
+  'openclaw-local',
+]);
+
+// Agents the PC worker may execute when the cloud server creates the run (remote runs).
+// Superset of DEFAULT_PC_AGENTS; the extra three are never self-claimed from todo.
+export const REMOTE_RUN_PC_AGENTS = new Set([
+  ...DEFAULT_PC_AGENTS,
+  'claude-desktop',
+  'hermes-cloud',
+  'openclaw-cloud',
+]);
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function httpJson(host, port, method, reqPath, headers = {}, body = null) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== null ? JSON.stringify(body) : null;
+    const reqHeaders = { ...headers };
+    if (payload !== null) {
+      reqHeaders['content-type'] = 'application/json; charset=utf-8';
+      reqHeaders['content-length'] = String(Buffer.byteLength(payload));
+    }
+    const req = http.request(
+      { hostname: host, port, method, path: reqPath, headers: reqHeaders },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            // ignore
+          }
+          resolve({ statusCode: res.statusCode || 500, json, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function safeBearerMatch(authHeader, expectedToken) {
+  if (!expectedToken) return false;
+  const auth = String(authHeader || '');
+  if (!auth.startsWith('Bearer ')) return false;
+  const got = Buffer.from(auth.slice(7).trim());
+  const exp = Buffer.from(expectedToken);
+  return got.length === exp.length && timingSafeEqual(got, exp);
+}
+
+export class LeaseStore {
+  constructor(stateFile = null) {
+    this.stateFile = stateFile;
+    this.hadExistingState = false;
+    this.state = {
+      activeLeases: {}, // leaseId -> lease
+      revokedLeases: {}, // leaseId -> { reason, revokedAt }
+      consumedWakeups: {}, // wakeupId -> timestamp
+    };
+    if (this.stateFile && existsSync(this.stateFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.stateFile, 'utf8'));
+        if (raw && typeof raw === 'object') {
+          this.hadExistingState = true;
+          this.state.activeLeases = raw.activeLeases || {};
+          this.state.revokedLeases = raw.revokedLeases || {};
+          this.state.consumedWakeups = raw.consumedWakeups || {};
+        }
+      } catch {
+        // start fresh if corrupt
+      }
+    }
+  }
+
+  persist() {
+    if (!this.stateFile) return;
+    const dir = path.dirname(this.stateFile);
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+    renameSync(tmp, this.stateFile);
+  }
+
+  getActiveLeases(now = Date.now()) {
+    return Object.values(this.state.activeLeases).filter((l) => l.expiresAt > now);
+  }
+
+  hasActiveIssueLease(issueId, now = Date.now()) {
+    return this.getActiveLeases(now).some((l) => l.issueId === issueId);
+  }
+
+  isWakeupConsumed(wakeupId) {
+    return Boolean(this.state.consumedWakeups[wakeupId]);
+  }
+
+  markWakeupConsumed(wakeupId, now = Date.now()) {
+    if (!wakeupId) return;
+    this.state.consumedWakeups[wakeupId] = now;
+    this.persist();
+  }
+
+  addLease(lease) {
+    this.state.activeLeases[lease.leaseId] = lease;
+    this.persist();
+  }
+
+  getLease(leaseId) {
+    return this.state.activeLeases[leaseId] || null;
+  }
+
+  isRevoked(leaseId) {
+    return Boolean(this.state.revokedLeases[leaseId]);
+  }
+
+  revokeLease(leaseId, reason = 'force_released') {
+    const existing = this.state.activeLeases[leaseId];
+    if (existing) {
+      delete this.state.activeLeases[leaseId];
+    }
+    this.state.revokedLeases[leaseId] = {
+      reason,
+      revokedAt: Date.now(),
+      issueId: existing?.issueId || null,
+    };
+    this.persist();
+    return existing || null;
+  }
+
+  releaseLease(leaseId) {
+    const existing = this.state.activeLeases[leaseId];
+    if (existing) {
+      delete this.state.activeLeases[leaseId];
+      this.persist();
+    }
+    return existing || null;
+  }
+
+  touchLease(leaseId, ttlMs, now = Date.now()) {
+    const lease = this.state.activeLeases[leaseId];
+    if (!lease) return null;
+    lease.lastHeartbeatAt = now;
+    lease.expiresAt = now + ttlMs;
+    this.persist();
+    return lease;
+  }
+}
+
+export function createLeaseSidecarServer(userOptions = {}) {
+  const opts = {
+    host: userOptions.host ?? DEFAULT_HOST,
+    port: userOptions.port ?? DEFAULT_PORT,
+    paperclipHost: userOptions.paperclipHost ?? DEFAULT_PAPERCLIP_HOST,
+    paperclipPort: userOptions.paperclipPort ?? DEFAULT_PAPERCLIP_PORT,
+    automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
+    workerToken: userOptions.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? '',
+    // Optional expiry for the legacy shared worker token (ISO). Unset => no expiry (legacy behaviour).
+    workerTokenExpiresAt:
+      userOptions.workerTokenExpiresAt ?? process.env.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT ?? '',
+    // Set PAPERCLIP_WORKER_TOKEN_DISABLED=1 once every PC worker uses a per-agent key.
+    workerTokenDisabled:
+      userOptions.workerTokenDisabled ?? process.env.PAPERCLIP_WORKER_TOKEN_DISABLED === '1',
+    workerKeys: userOptions.workerKeys ?? new WorkerKeyStore(userOptions.workerKeysFile),
+    estopFile: userOptions.estopFile ?? estopFile(),
+    companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
+    stateFile: userOptions.stateFile ?? null,
+    ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
+    heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
+    pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
+    remotePcAgents: userOptions.remotePcAgents
+      ? new Set(userOptions.remotePcAgents)
+      : userOptions.pcAgents ? new Set(userOptions.pcAgents) : REMOTE_RUN_PC_AGENTS,
+    maxPcGlobalWip: userOptions.maxPcGlobalWip ?? 2,
+    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
+    maxRepoWip: userOptions.maxRepoWip ?? 1,
+    nowFn: userOptions.nowFn ?? (() => Date.now()),
+    // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
+    // shim), the shim registers it here, and the PC worker executes it with that run's identity.
+    // When on, the sidecar no longer self-claims todo issues (the server's run owns the checkout).
+    remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
+    verifyRunToken: userOptions.verifyRunToken ?? null,
+  };
+  // runId -> { runId, agentId, agentSlug, issueId, env, tokenHash, status, leaseId, exitCode, summary, updatedAt }
+  // Memory only: run tokens are never written to the state file. The shim re-registers after a sidecar restart.
+  const remoteRuns = new Map();
+  const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
+  const sha = (t) => createHash('sha256').update(String(t)).digest('hex');
+
+  const store = new LeaseStore(opts.stateFile);
+  let lockChain = Promise.resolve();
+  let bootReconciled = false;
+
+  // UUID <-> slug cache populated from /api/companies/:cid/agents (fallback /api/agents)
+  const agentCache = {
+    expiresAt: 0,
+    uuidToSlug: new Map(),
+    slugToUuid: new Map(),
+  };
+
+  function withLock(fn) {
+    const next = lockChain.then(fn, fn);
+    lockChain = next.catch(() => {});
+    return next;
+  }
+
+  function automationHeaders() {
+    return {
+      authorization: `Bearer ${opts.automationKey}`,
+    };
+  }
+
+  async function refreshAgentRoster() {
+    const now = opts.nowFn();
+    if (agentCache.expiresAt > now) return;
+    const hdrs = automationHeaders();
+    let res = await httpJson(
+      opts.paperclipHost,
+      opts.paperclipPort,
+      'GET',
+      `/api/companies/${encodeURIComponent(opts.companyId)}/agents`,
+      hdrs,
+    );
+    if (res.statusCode >= 400) {
+      res = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents', hdrs);
+    }
+    const list = Array.isArray(res.json)
+      ? res.json
+      : Array.isArray(res.json?.agents)
+        ? res.json.agents
+        : [];
+    const uuidToSlug = new Map();
+    const slugToUuid = new Map();
+    for (const a of list) {
+      if (!a || typeof a !== 'object') continue;
+      const slug = a.slug || a.name || a.id;
+      const id = a.id || slug;
+      if (id && slug) {
+        uuidToSlug.set(id, slug);
+        slugToUuid.set(slug, id);
+      }
+    }
+    agentCache.uuidToSlug = uuidToSlug;
+    agentCache.slugToUuid = slugToUuid;
+    agentCache.expiresAt = now + 60_000;
+  }
+
+  function resolveAgentSlug(idOrSlug) {
+    if (!idOrSlug) return null;
+    return agentCache.uuidToSlug.get(idOrSlug) || idOrSlug;
+  }
+
+  function resolveAgentUuid(idOrSlug) {
+    if (!idOrSlug) return null;
+    return agentCache.slugToUuid.get(idOrSlug) || idOrSlug;
+  }
+
+  async function fetchCompanyIssues(hdrs, statusFilter = '') {
+    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
+    if (opts.companyId && opts.companyId !== 'default') {
+      const compRes = await httpJson(
+        opts.paperclipHost,
+        opts.paperclipPort,
+        'GET',
+        `/api/companies/${encodeURIComponent(opts.companyId)}/issues${qs}`,
+        hdrs,
+      );
+      if (
+        compRes.statusCode < 400 &&
+        (Array.isArray(compRes.json) || Array.isArray(compRes.json?.issues))
+      ) {
+        return compRes;
+      }
+    }
+    return httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', `/api/issues${qs}`, hdrs);
+  }
+
+  async function reconcileOnBootIfEmpty() {
+    if (bootReconciled) return;
+    bootReconciled = true;
+    if (opts.remoteRunsOnly) return;
+    if (store.hadExistingState || Object.keys(store.state.activeLeases).length > 0) return;
+
+    const now = opts.nowFn();
+    const issuesRes = await fetchCompanyIssues(automationHeaders(), 'in_progress');
+    const issues = Array.isArray(issuesRes.json)
+      ? issuesRes.json
+      : Array.isArray(issuesRes.json?.issues)
+        ? issuesRes.json.issues
+        : [];
+
+    await refreshAgentRoster();
+    for (const issue of issues) {
+      if (issue?.status !== 'in_progress') continue;
+      const slug = resolveAgentSlug(issue.assigneeAgentId);
+      if (!slug || !opts.pcAgents.has(slug)) continue;
+      const leaseId = issue.checkedOutBy || randomUUID();
+      store.addLease({
+        leaseId,
+        issueId: issue.id,
+        identifier: issue.identifier || issue.id,
+        agentId: issue.assigneeAgentId || slug,
+        agentSlug: slug,
+        runId: null,
+        projectId: issue.projectId || null,
+        repo: issue.repo || issue.projectId || null,
+        status: 'in_progress',
+        kind: 'reconciled',
+        wakeupId: null,
+        claimedAt: now,
+        lastHeartbeatAt: now,
+        expiresAt: now + opts.ttlMs,
+        heartbeatIntervalMs: opts.heartbeatIntervalMs,
+      });
+    }
+  }
+
+  function canClaimUnderWip(candidate, agentFilterSlug, now) {
+    const active = store.getActiveLeases(now);
+    if (active.length >= opts.maxPcGlobalWip) {
+      return { ok: false, reason: 'wip_pc_global_limit' };
+    }
+    const targetSlug = agentFilterSlug || candidate.targetAgentSlug;
+    if (targetSlug === 'openclaw-local') {
+      const openclawCount = active.filter((l) => l.agentSlug === 'openclaw-local').length;
+      if (openclawCount >= opts.maxOpenclawLocalWip) {
+        return { ok: false, reason: 'wip_openclaw_local_limit' };
+      }
+    }
+    const repoKey = candidate.repo || candidate.projectId || null;
+    if (repoKey) {
+      const repoCount = active.filter((l) => (l.repo || l.projectId) === repoKey).length;
+      if (repoCount >= opts.maxRepoWip) {
+        return { ok: false, reason: 'wip_repo_limit' };
+      }
+    }
+    return { ok: true };
+  }
+
+  async function fetchCandidates(agentFilterSlug) {
+    await refreshAgentRoster();
+    const hdrs = automationHeaders();
+    const [issuesRes, wakeupsRes] = await Promise.all([
+      fetchCompanyIssues(hdrs, 'todo,in_review'),
+      httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agent-wakeup-requests?status=queued', hdrs),
+    ]);
+
+    const issues = Array.isArray(issuesRes.json)
+      ? issuesRes.json
+      : Array.isArray(issuesRes.json?.issues)
+        ? issuesRes.json.issues
+        : [];
+    const wakeups = Array.isArray(wakeupsRes.json)
+      ? wakeupsRes.json
+      : Array.isArray(wakeupsRes.json?.requests)
+        ? wakeupsRes.json.requests
+        : [];
+
+    const candidates = [];
+
+    // 1. Queued agentWakeupRequests first (skip already-consumed wakeups)
+    for (const w of wakeups) {
+      if (w.status && w.status !== 'queued') continue;
+      if (w.id && store.isWakeupConsumed(w.id)) continue;
+      const targetSlug = resolveAgentSlug(w.agentId);
+      if (targetSlug && !opts.pcAgents.has(targetSlug)) continue;
+      if (agentFilterSlug && targetSlug && targetSlug !== agentFilterSlug) continue;
+      const linkedIssue = issues.find((i) => i.id === w.issueId) || {
+        id: w.issueId,
+        identifier: w.issueId,
+        projectId: w.projectId || null,
+        repo: w.repo || null,
+        status: 'todo',
+      };
+      const resolvedSlug = targetSlug || agentFilterSlug || 'codex';
+      candidates.push({
+        kind: 'wakeup',
+        wakeupId: w.id,
+        issueId: linkedIssue.id,
+        identifier: linkedIssue.identifier || linkedIssue.id,
+        projectId: linkedIssue.projectId || null,
+        repo: linkedIssue.repo || linkedIssue.projectId || null,
+        targetAgentSlug: resolvedSlug,
+        targetAgentId: resolveAgentUuid(resolvedSlug),
+        issue: linkedIssue,
+      });
+    }
+
+    // 2. todo issues and in_review issues where currentParticipant is a PC agent
+    for (const issue of issues) {
+      if (!issue || !issue.id) continue;
+      if (issue.status === 'todo') {
+        const assigneeSlug = resolveAgentSlug(issue.assigneeAgentId);
+        const labels = Array.isArray(issue.labels) ? issue.labels : [];
+        const pcEligible =
+          (assigneeSlug && opts.pcAgents.has(assigneeSlug)) ||
+          labels.includes('needs-pc') ||
+          labels.includes('any-agent');
+        if (!pcEligible) continue;
+        if (agentFilterSlug && assigneeSlug && assigneeSlug !== agentFilterSlug) continue;
+        const resolvedSlug = assigneeSlug || agentFilterSlug || 'codex';
+        candidates.push({
+          kind: 'todo',
+          issueId: issue.id,
+          identifier: issue.identifier || issue.id,
+          projectId: issue.projectId || null,
+          repo: issue.repo || issue.projectId || null,
+          targetAgentSlug: resolvedSlug,
+          targetAgentId: resolveAgentUuid(resolvedSlug),
+          issue,
+        });
+      } else if (issue.status === 'in_review') {
+        const participantId = issue.executionState?.currentParticipant?.agentId || null;
+        const participantSlug = resolveAgentSlug(participantId);
+        if (!participantSlug || !opts.pcAgents.has(participantSlug)) continue;
+        if (agentFilterSlug && participantSlug !== agentFilterSlug) continue;
+        candidates.push({
+          kind: 'in_review',
+          issueId: issue.id,
+          identifier: issue.identifier || issue.id,
+          projectId: issue.projectId || null,
+          repo: issue.repo || issue.projectId || null,
+          targetAgentSlug: participantSlug,
+          targetAgentId: resolveAgentUuid(participantSlug),
+          issue,
+        });
+      }
+    }
+
+    return candidates;
+  }
+
+  async function tryClaimWork(agentFilter) {
+    return withLock(async () => {
+      await reconcileOnBootIfEmpty();
+      const now = opts.nowFn();
+      for (const [id, l] of Object.entries(store.state.activeLeases)) {
+        if (l.expiresAt <= now) {
+          store.revokeLease(id, 'ttl_expired');
+        }
+      }
+
+      const agentFilterSlug = resolveAgentSlug(agentFilter);
+      // 0. Server-created remote runs first (they already own a heartbeat run + checkout).
+      for (const rec of remoteRuns.values()) {
+        if (rec.status !== 'queued') continue;
+        if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
+        const leaseId = randomUUID();
+        const lease = {
+          leaseId,
+          issueId: rec.issueId,
+          identifier: rec.issueId,
+          agentId: rec.agentId,
+          agentSlug: rec.agentSlug,
+          runId: rec.runId,
+          projectId: null,
+          repo: null,
+          status: 'in_progress',
+          kind: 'remote_run',
+          wakeupId: null,
+          claimedAt: now,
+          lastHeartbeatAt: now,
+          expiresAt: now + opts.ttlMs,
+          heartbeatIntervalMs: opts.heartbeatIntervalMs,
+          timeoutMs: rec.timeoutMs || undefined,
+        };
+        store.addLease(lease);
+        rec.status = 'leased';
+        rec.leaseId = leaseId;
+        rec.updatedAt = now;
+        let issue = null;
+        if (!rec.issueId) {
+          // The process adapter does not export the task id; read it from the run's context snapshot.
+          const rr = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+            `/api/heartbeat-runs/${encodeURIComponent(rec.runId)}`, automationHeaders()).catch(() => null);
+          const snap = rr?.json?.contextSnapshot || rr?.json?.context_snapshot || {};
+          const iid = String(snap.issueId || snap.taskId || '').trim();
+          if (iid) {
+            rec.issueId = iid;
+            lease.issueId = iid;
+            lease.identifier = iid;
+            if (!rec.env.PAPERCLIP_TASK_ID) rec.env.PAPERCLIP_TASK_ID = iid;
+          }
+          if (!rec.env.PAPERCLIP_WAKE_REASON && snap.wakeReason) rec.env.PAPERCLIP_WAKE_REASON = String(snap.wakeReason);
+        }
+        if (rec.issueId) {
+          const ir = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+            `/api/issues/${encodeURIComponent(rec.issueId)}`, automationHeaders()).catch(() => null);
+          if (ir && ir.statusCode >= 200 && ir.statusCode < 300) issue = ir.json?.issue || ir.json || null;
+        }
+        if (issue?.identifier) lease.identifier = issue.identifier;
+        // runEnv rides only on this response; it is not persisted with the lease.
+        return { ok: true, lease: { ...lease, runEnv: rec.env }, issue };
+      }
+      if (opts.remoteRunsOnly) return { ok: true, lease: null, issue: null };
+      const candidates = await fetchCandidates(agentFilterSlug);
+      for (const cand of candidates) {
+        if (store.hasActiveIssueLease(cand.issueId, now)) continue;
+        const wip = canClaimUnderWip(cand, agentFilterSlug, now);
+        if (!wip.ok) continue;
+
+        const leaseId = randomUUID();
+        const checkoutBody = {
+          agentId: cand.targetAgentId,
+          leaseId,
+          kind: cand.kind,
+          wakeupId: cand.wakeupId || null,
+          expectedStatuses: [cand.issue.status || 'todo'],
+        };
+        let checkoutRes = await httpJson(
+          opts.paperclipHost,
+          opts.paperclipPort,
+          'POST',
+          `/api/issues/${encodeURIComponent(cand.issueId)}/checkout`,
+          automationHeaders(),
+          checkoutBody,
+        );
+
+        if (
+          checkoutRes.statusCode === 409 &&
+          checkoutRes.json?.details?.status === 'todo' &&
+          !checkoutRes.json?.details?.checkoutRunId &&
+          checkoutRes.json?.details?.executionRunId
+        ) {
+          await httpJson(
+            opts.paperclipHost,
+            opts.paperclipPort,
+            'POST',
+            `/api/issues/${encodeURIComponent(cand.issueId)}/admin/force-release`,
+            automationHeaders(),
+            { leaseId, reason: 'clear_unclaimed_todo_execution_run' },
+          );
+          checkoutRes = await httpJson(
+            opts.paperclipHost,
+            opts.paperclipPort,
+            'POST',
+            `/api/issues/${encodeURIComponent(cand.issueId)}/checkout`,
+            automationHeaders(),
+            checkoutBody,
+          );
+        }
+
+        if (checkoutRes.statusCode >= 200 && checkoutRes.statusCode < 300) {
+          if (cand.wakeupId) {
+            store.markWakeupConsumed(cand.wakeupId, now);
+            await httpJson(
+              opts.paperclipHost,
+              opts.paperclipPort,
+              'POST',
+              `/api/agent-wakeup-requests/${encodeURIComponent(cand.wakeupId)}/consume`,
+              automationHeaders(),
+              { leaseId },
+            ).catch(() => {});
+          }
+          const updatedIssue = checkoutRes.json?.issue || cand.issue;
+          const lease = {
+            leaseId,
+            issueId: cand.issueId,
+            identifier: cand.identifier,
+            agentId: cand.targetAgentId,
+            agentSlug: cand.targetAgentSlug,
+            runId: updatedIssue?.runId || null,
+            projectId: cand.projectId,
+            repo: cand.repo,
+            status: updatedIssue?.status || 'in_progress',
+            kind: cand.kind,
+            wakeupId: cand.wakeupId || null,
+            claimedAt: now,
+            lastHeartbeatAt: now,
+            expiresAt: now + opts.ttlMs,
+            heartbeatIntervalMs: opts.heartbeatIntervalMs,
+          };
+          store.addLease(lease);
+          return { ok: true, lease, issue: updatedIssue };
+        }
+      }
+      return { ok: true, lease: null, issue: null };
+    });
+  }
+
+  function authenticateWorker(authHeader) {
+    const token = bearerFrom(authHeader);
+    if (!token) return { ok: false, reason: 'missing_token' };
+    const keyRes = opts.workerKeys ? opts.workerKeys.match(token, opts.nowFn()) : { ok: false, reason: 'unknown_key' };
+    if (keyRes.ok || keyRes.reason !== 'unknown_key') return keyRes;
+    if (opts.workerTokenDisabled) return { ok: false, reason: 'shared_token_disabled' };
+    if (!safeBearerMatch(authHeader, opts.workerToken)) return { ok: false, reason: 'unknown_key' };
+    if (opts.workerTokenExpiresAt) {
+      const exp = Date.parse(opts.workerTokenExpiresAt);
+      if (!Number.isFinite(exp) || exp <= opts.nowFn()) return { ok: false, reason: 'shared_token_expired' };
+    }
+    return { ok: true, keyId: 'shared', agent: null, legacy: true };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const urlObj = new URL(req.url || '/', `http://${opts.host}:${opts.port}`);
+      const pathname = urlObj.pathname;
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'GET' && pathname === '/healthz') {
+        return sendJson(res, 200, { ok: true, service: 'paperclip-lease-sidecar' });
+      }
+
+      // Remote runs: authenticated by the live heartbeat-run token Paperclip minted for this run.
+      if (pathname === '/remote-runs' || pathname.startsWith('/remote-runs/')) {
+        const token = bearerFrom(req.headers.authorization);
+        if (!token) return sendJson(res, 401, { error: 'missing_run_token' });
+        if (method === 'POST' && pathname === '/remote-runs') {
+          const body = await readJsonBody(req).catch(() => ({}));
+          const runId = String(body?.runId || '');
+          if (!runId) return sendJson(res, 400, { error: 'runId_required' });
+          const existing = remoteRuns.get(runId);
+          if (existing) {
+            if (existing.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
+            return sendJson(res, 200, { ok: true, status: existing.status });
+          }
+          const ident = await (opts.verifyRunToken
+            ? opts.verifyRunToken(token, runId)
+            : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
+                { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
+                r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
+          if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
+          await refreshAgentRoster().catch(() => {});
+          const agentSlug = resolveAgentSlug(ident.agentId);
+          if (!agentSlug || !opts.remotePcAgents.has(agentSlug)) {
+            return sendJson(res, 422, { error: 'agent_not_pc_executable', agentSlug: agentSlug || null });
+          }
+          const env = {};
+          for (const [k, v] of Object.entries(body?.env || {})) {
+            if (REMOTE_ENV_KEYS.test(k) && typeof v === 'string') env[k] = v;
+          }
+          env.PAPERCLIP_RUN_ID = runId;
+          env.PAPERCLIP_API_KEY = token;
+          remoteRuns.set(runId, {
+            runId, agentId: ident.agentId, agentSlug,
+            issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
+            env, tokenHash: sha(token), status: 'queued', leaseId: null, exitCode: null, summary: '',
+            timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
+            updatedAt: opts.nowFn(),
+          });
+          return sendJson(res, 202, { ok: true, status: 'queued', agentSlug });
+        }
+        const m = pathname.match(/^\/remote-runs\/([^/]+)(\/cancel)?$/);
+        const rec = m ? remoteRuns.get(decodeURIComponent(m[1])) : null;
+        if (!rec) return sendJson(res, 404, { error: 'unknown_run' });
+        if (rec.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
+        if (method === 'POST' && m[2]) {
+          return await withLock(async () => {
+            if (rec.leaseId && store.getLease(rec.leaseId)) store.revokeLease(rec.leaseId, 'run_cancelled');
+            rec.status = 'cancelled';
+            rec.updatedAt = opts.nowFn();
+            return sendJson(res, 200, { ok: true, status: rec.status });
+          });
+        }
+        if (method === 'GET') {
+          if (rec.status === 'leased' && rec.leaseId && !store.getLease(rec.leaseId)) {
+            rec.status = 'failed';
+            rec.summary = rec.summary || 'lease lost (worker stopped heartbeating or ESTOP)';
+            rec.exitCode = rec.exitCode ?? 1;
+          }
+          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary };
+          if (['done', 'failed', 'cancelled'].includes(rec.status)) {
+            // keep briefly so a re-poll still sees the result, then forget the token
+            if (opts.nowFn() - rec.updatedAt > 10 * 60 * 1000) remoteRuns.delete(rec.runId);
+          }
+          return sendJson(res, 200, out);
+        }
+        return sendJson(res, 405, { error: 'method_not_allowed' });
+      }
+
+      // Require a worker credential on /worker-leases/* and /admin/*:
+      // per-agent key (hashed, with expiry) or the legacy shared token (optionally expiring).
+      let worker = null;
+      if (pathname.startsWith('/worker-leases') || pathname.startsWith('/admin/') || pathname === '/estop') {
+        worker = authenticateWorker(req.headers.authorization);
+        if (!worker.ok) {
+          return sendJson(res, 401, { error: 'unauthorized_worker_token', reason: worker.reason });
+        }
+      }
+
+      if (method === 'GET' && pathname === '/estop') {
+        return sendJson(res, 200, { ok: true, estop: readEstop(opts.estopFile) });
+      }
+
+      // Cloud-side emergency stop: any authenticated worker (or the PC relay) may SET it.
+      // Clearing is root-only on the VM (`sudo paperclip-estop off`), never over HTTP.
+      if (method === 'POST' && pathname === '/admin/estop') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile);
+        const revoked = await withLock(async () => {
+          const ids = Object.keys(store.state.activeLeases);
+          for (const id of ids) store.revokeLease(id, 'estop');
+          return ids.length;
+        });
+        console.warn(`[paperclip-lease-sidecar] ESTOP set by ${state.by}: ${state.reason} (revoked ${revoked} leases)`);
+        return sendJson(res, 200, { ok: true, estop: state, revokedLeases: revoked });
+      }
+
+      // While ESTOP is active: no new claims, no lease extensions. Release/complete stay allowed
+      // so workers can hand work back cleanly.
+      const estop = readEstop(opts.estopFile);
+      if (estop.active) {
+        if (method === 'GET' && pathname === '/worker-leases/poll') {
+          return sendJson(res, 503, { error: 'estop_active', estop });
+        }
+        if (method === 'POST' && /^\/worker-leases\/[^/]+\/heartbeat$/.test(pathname)) {
+          return sendJson(res, 409, { error: 'lease_revoked', reason: 'estop', estop });
+        }
+      }
+
+      if (method === 'GET' && pathname === '/worker-leases/status') {
+        await withLock(() => reconcileOnBootIfEmpty());
+        return sendJson(res, 200, {
+          ok: true,
+          activeLeases: Object.values(store.state.activeLeases),
+          revokedLeases: store.state.revokedLeases,
+        });
+      }
+
+      if (method === 'GET' && pathname === '/worker-leases/poll') {
+        let agentId = urlObj.searchParams.get('agentId') || null;
+        // A per-agent key may only claim work for its own agent.
+        if (worker.agent) {
+          if (!agentId) {
+            agentId = worker.agent;
+          } else if (agentId !== worker.agent) {
+            await refreshAgentRoster().catch(() => {});
+            if (resolveAgentSlug(agentId) !== worker.agent && resolveAgentUuid(worker.agent) !== agentId) {
+              return sendJson(res, 403, { error: 'agent_key_mismatch', keyAgent: worker.agent });
+            }
+          }
+        }
+        const waitParam = urlObj.searchParams.get('wait') || '0';
+        const waitMs = Math.min(
+          15000,
+          Math.max(0, waitParam.endsWith('s') ? parseFloat(waitParam) * 1000 : Number(waitParam) || 0),
+        );
+
+        let result = await tryClaimWork(agentId);
+        if (!result.lease && waitMs > 0) {
+          const pollStepMs = opts.pollIntervalMs ?? 1500;
+          const deadline = Date.now() + waitMs;
+          while (!result.lease && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, Math.min(pollStepMs, deadline - Date.now())));
+            result = await tryClaimWork(agentId);
+          }
+        }
+        return sendJson(res, 200, result);
+      }
+
+      const hbMatch = method === 'POST' && pathname.match(/^\/worker-leases\/([^/]+)\/heartbeat$/);
+      if (hbMatch) {
+        const leaseId = decodeURIComponent(hbMatch[1]);
+        return await withLock(async () => {
+          const now = opts.nowFn();
+          if (store.isRevoked(leaseId)) {
+            return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+          }
+          const existing = store.getLease(leaseId);
+          if (!existing) {
+            return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          }
+          if (existing.expiresAt <= now) {
+            store.revokeLease(leaseId, 'ttl_expired');
+            return sendJson(res, 409, { error: 'lease_revoked', reason: 'ttl_expired', leaseId });
+          }
+          const updated = store.touchLease(leaseId, opts.ttlMs, now);
+          return sendJson(res, 200, { ok: true, lease: updated });
+        });
+      }
+
+      const relOrCompleteMatch =
+        method === 'POST' && pathname.match(/^\/worker-leases\/([^/]+)\/(release|complete)$/);
+      if (relOrCompleteMatch) {
+        const leaseId = decodeURIComponent(relOrCompleteMatch[1]);
+        const action = relOrCompleteMatch[2];
+        const body = await readJsonBody(req);
+        return await withLock(async () => {
+          if (store.isRevoked(leaseId)) {
+            return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+          }
+          const released = store.releaseLease(leaseId);
+          if (!released) {
+            return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          }
+          if (released.kind === 'remote_run') {
+            const rec = released.runId ? remoteRuns.get(released.runId) : null;
+            if (rec) {
+              const code = Number.isInteger(body?.exitCode) ? body.exitCode : action === 'complete' ? 0 : 1;
+              rec.status = action === 'complete' && code === 0 ? 'done' : 'failed';
+              rec.exitCode = code;
+              rec.summary = String(body?.summary || body?.reason || '').slice(-4000);
+              rec.updatedAt = opts.nowFn();
+            }
+            // The server-side heartbeat run owns the issue lifecycle; do not PATCH/release here.
+            return sendJson(res, 200, { ok: true, action, lease: released });
+          }
+          if (action === 'release') {
+            await httpJson(
+              opts.paperclipHost,
+              opts.paperclipPort,
+              'POST',
+              `/api/issues/${encodeURIComponent(released.issueId)}/release`,
+              automationHeaders(),
+              { leaseId },
+            );
+          } else if (action === 'complete' && body?.status) {
+            await httpJson(
+              opts.paperclipHost,
+              opts.paperclipPort,
+              'PATCH',
+              `/api/issues/${encodeURIComponent(released.issueId)}`,
+              automationHeaders(),
+              { status: body.status },
+            );
+          }
+          return sendJson(res, 200, { ok: true, action, lease: released });
+        });
+      }
+
+      if (method === 'POST' && pathname === '/admin/force-release') {
+        const body = await readJsonBody(req);
+        return await withLock(async () => {
+          let targetLeaseId = body.leaseId || null;
+          let targetIssueId = body.issueId || null;
+
+          if (!targetLeaseId && targetIssueId) {
+            const match = Object.values(store.state.activeLeases).find(
+              (l) => l.issueId === targetIssueId,
+            );
+            if (match) targetLeaseId = match.leaseId;
+          }
+          const revoked = targetLeaseId
+            ? store.revokeLease(targetLeaseId, body.reason || 'admin_force_release')
+            : null;
+          const issueIdToRelease = targetIssueId || revoked?.issueId;
+          if (issueIdToRelease) {
+            await httpJson(
+              opts.paperclipHost,
+              opts.paperclipPort,
+              'POST',
+              `/api/issues/${encodeURIComponent(issueIdToRelease)}/admin/force-release`,
+              automationHeaders(),
+              { leaseId: targetLeaseId, reason: body.reason || 'admin_force_release' },
+            );
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            revokedLeaseId: targetLeaseId,
+            issueId: issueIdToRelease || null,
+          });
+        });
+      }
+
+      return sendJson(res, 404, { error: 'not_found' });
+    } catch (err) {
+      return sendJson(res, err.statusCode || 500, {
+        error: 'sidecar_error',
+        message: err.message,
+      });
+    }
+  });
+
+  return server;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = Number(process.env.PAPERCLIP_SIDECAR_PORT || DEFAULT_PORT);
+  const host = process.env.PAPERCLIP_SIDECAR_HOST || DEFAULT_HOST;
+  try {
+    requireStrongSecret('PAPERCLIP_AUTOMATION_KEY', process.env.PAPERCLIP_AUTOMATION_KEY);
+    const keys = new WorkerKeyStore();
+    if (process.env.PAPERCLIP_WORKER_TOKEN_DISABLED === '1') {
+      if (!keys.hasKeys()) throw new Error('PAPERCLIP_WORKER_TOKEN_DISABLED=1 but no per-agent worker keys are configured; refusing to start.');
+    } else {
+      requireStrongSecret('PAPERCLIP_WORKER_TOKEN', process.env.PAPERCLIP_WORKER_TOKEN);
+    }
+  } catch (err) {
+    console.error(`[paperclip-lease-sidecar] FATAL: ${err.message}`);
+    process.exit(78); // EX_CONFIG
+  }
+  const server = createLeaseSidecarServer({ host, port });
+  server.listen(port, host, () => {
+    console.log(`[paperclip-lease-sidecar] listening on http://${host}:${port}`);
+  });
+}

@@ -1,0 +1,214 @@
+import { existsSync } from "node:fs";
+import { runCliWrapper } from "./spawn-wrapper.mjs";
+import {
+  checkAndAdvanceRoute,
+  execChecked,
+  hasSensitiveContent,
+  isMentionWakeReason,
+  ownsActiveIssue,
+  parseWrapperArgs,
+  reportRunResult,
+  recordBridgeTelemetry,
+  resolvePaperclipMcpBypass,
+  resolvePaperclipTaskBrief,
+} from "./paperclip-run-helper.mjs";
+
+const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
+const CODEX_JS =
+  "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
+const DEFAULT_CODEX_MODEL = "gpt-6.2-sol";
+const DEFAULT_CODEX_REASONING_EFFORT = "medium";
+
+function hasCliFlag(args, flagNames) {
+  return args.some((arg) =>
+    flagNames.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
+  );
+}
+
+const rawArgs = process.argv.slice(2);
+const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--paperclip", "--help", "-h"]);
+const isPaperclipMode =
+  process.env.PAPERCLIP_WRAPPER_DRY_RUN !== "1" &&
+  (rawArgs.length === 0 ||
+    (rawArgs.some((a) => paperclipWrapperFlags.has(a)) && !rawArgs.includes("--version") && !rawArgs.includes("-v")));
+
+if (!isPaperclipMode) {
+  runCliWrapper({
+    executable: NODE_EXE,
+    prefixArgs: [CODEX_JS],
+  });
+} else {
+  const parsed = parseWrapperArgs(rawArgs.filter((a) => a !== "--paperclip"));
+  if (parsed.helpOnly) {
+    process.stdout.write("Usage: node run-codex.mjs [--prompt TEXT] [--dry-run] | [raw codex args]\n");
+    process.exit(0);
+  }
+
+  const model = process.env.PAPERCLIP_CODEX_MODEL?.trim() || DEFAULT_CODEX_MODEL;
+  const reasoningEffort =
+    process.env.PAPERCLIP_CODEX_REASONING_EFFORT?.trim() || DEFAULT_CODEX_REASONING_EFFORT;
+  const unsafeBypass = process.env.PAPERCLIP_CODEX_UNSAFE_BYPASS === "1";
+  const sandboxMode = process.env.PAPERCLIP_CODEX_SANDBOX?.trim() || "danger-full-access";
+  const sandboxFlags = unsafeBypass
+    ? ["--dangerously-bypass-approvals-and-sandbox"]
+    : ["-c", 'approval_policy="never"', "--sandbox", sandboxMode];
+  const buildCodexArgs = (promptText, forwardedArgs = []) => {
+    const args = [CODEX_JS, "exec"];
+    if (!hasCliFlag(forwardedArgs, ["-m", "--model"])) {
+      args.push("-m", model);
+    }
+    if (!forwardedArgs.some((a) => /model_reasoning_effort\s*=/.test(a))) {
+      args.push("-c", `model_reasoning_effort=${reasoningEffort}`);
+    }
+    if (!hasCliFlag(forwardedArgs, ["--sandbox", "-s", "--dangerously-bypass-approvals-and-sandbox"])) {
+      args.push(...sandboxFlags);
+    }
+    const bypass = resolvePaperclipMcpBypass({ env: process.env, envKey: "PAPERCLIP_AGENT_KEY_CODEX" });
+    if (bypass.bypassHub) {
+      args.push(...bypass.codexConfigArgs);
+    }
+    args.push(
+      "--skip-git-repo-check",
+      ...forwardedArgs,
+      promptText,
+    );
+    return args;
+  };
+
+  if (parsed.dryRun) {
+    const dryPrompt = parsed.promptArg || "<prompt>";
+    const forwardedArgs = parsed.promptArg ? parsed.extraArgs : [];
+    const res = await execChecked({
+      executable: NODE_EXE,
+      args: buildCodexArgs(dryPrompt, forwardedArgs),
+      defaultTimeoutMs: 600_000,
+      dryRun: true,
+      dryRunMeta: {
+        wrapper: "run-codex",
+        model,
+        reasoningEffort,
+        sandbox: unsafeBypass ? "unsafe-bypass" : sandboxMode,
+      },
+    });
+    process.exit(res.exitCode);
+  }
+
+  if (!existsSync(NODE_EXE) || !existsSync(CODEX_JS)) {
+    process.stderr.write(`Codex executable not found: ${NODE_EXE} / ${CODEX_JS}\n`);
+    process.exit(127);
+  }
+
+  const startedAt = Date.now();
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  if (!prompt) {
+    process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-codex", skipped: "no_assigned_issue" }) + "\n");
+    process.exit(0);
+  }
+
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+    process.stdout.write('{"ok":true,"wrapper":"run-codex","skipped":"issue_not_owned"}\n');
+    process.exit(0);
+  }
+
+  const guard = hasSensitiveContent(prompt);
+  if (guard.blocked) {
+    process.stderr.write(`[run-codex] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-codex",
+      model: `${model}:${reasoningEffort}`,
+      transport: "local_cli",
+      outcome: `blocked_${guard.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "codex",
+    });
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[codex] Dispatch blocked by safety guard (${guard.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const route = checkAndAdvanceRoute({
+    caller: "paperclip",
+    target: "codex",
+    prompt,
+    env: process.env,
+  });
+  if (!route.allowed) {
+    process.stderr.write(`[run-codex] Blocked dispatch by route guard: ${route.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-codex",
+      model: `${model}:${reasoningEffort}`,
+      transport: "route-guard",
+      outcome: `blocked_route_${route.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "codex",
+      ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+    });
+    if (brief.issue?.id) {
+      const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
+      await reportRunResult(
+        brief.issue,
+        `${prefix}[codex] Dispatch blocked by route guard (${route.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  const res = await execChecked({
+    executable: NODE_EXE,
+    args: buildCodexArgs(prompt, forwardedArgs),
+    env: childEnv,
+    cwd: brief.projectCwd,
+    defaultTimeoutMs: 600_000,
+  });
+
+  const silentFailure =
+    res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
+  const effectiveExitCode = silentFailure ? 1 : res.exitCode;
+
+  recordBridgeTelemetry({
+    adapter: "run-codex",
+    model: `${model}:${reasoningEffort}`,
+    transport: "local_cli",
+    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
+    exitCode: effectiveExitCode,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "codex",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+
+  if (brief.issue?.id) {
+    let summary = effectiveExitCode === 0
+      ? `[codex] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      : `[codex] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    if (hasSensitiveContent(summary).blocked) {
+      summary = "[codex] Run completed (output redacted by secret/PHI guard).";
+    }
+    if (route.routePresent && route.envelope) {
+      summary = `${route.envelope}\n${summary}`;
+    }
+    await reportRunResult(
+      brief.issue,
+      summary,
+      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      { wakeReason: brief.wakeReason },
+    );
+  }
+
+  process.exit(effectiveExitCode);
+}

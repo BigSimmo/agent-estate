@@ -1,0 +1,346 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { execChecked, hasSensitiveContent, reportRunResult, resolvePaperclipMcpBypass } from "./paperclip-run-helper.mjs";
+
+const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
+const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
+const RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
+const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
+
+function makeBaseIssue(overrides = {}) {
+  return {
+    id: ISSUE_ID,
+    identifier: "JOSA-999",
+    companyId: COMPANY_ID,
+    assigneeAgentId: AGENT_ID,
+    status: "in_progress",
+    executionRunId: RUN_ID,
+    checkoutRunId: RUN_ID,
+    ...overrides,
+  };
+}
+
+async function withMockPaperclip(handler, fn) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const parsedBody = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, body: parsedBody });
+      const reply = handler(req.method, req.url, parsedBody);
+      res.statusCode = reply.status ?? 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(reply.body ?? null));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const prevEnv = {
+    PAPERCLIP_API_URL: process.env.PAPERCLIP_API_URL,
+    PAPERCLIP_API_KEY: process.env.PAPERCLIP_API_KEY,
+    PAPERCLIP_COMPANY_ID: process.env.PAPERCLIP_COMPANY_ID,
+    PAPERCLIP_AGENT_ID: process.env.PAPERCLIP_AGENT_ID,
+    PAPERCLIP_RUN_ID: process.env.PAPERCLIP_RUN_ID,
+    PAPERCLIP_SKIP_APPROVAL_NOTIFY: process.env.PAPERCLIP_SKIP_APPROVAL_NOTIFY,
+  };
+
+  process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${addr.port}`;
+  process.env.PAPERCLIP_API_KEY = "mock-test-key";
+  process.env.PAPERCLIP_COMPANY_ID = COMPANY_ID;
+  process.env.PAPERCLIP_AGENT_ID = AGENT_ID;
+  process.env.PAPERCLIP_RUN_ID = RUN_ID;
+  process.env.PAPERCLIP_SKIP_APPROVAL_NOTIFY = "1";
+
+  try {
+    await fn(requests);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("done disposition patches status=done without creating Review adapter result", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Completed run", "done");
+    assert.equal(ok, true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/interactions")), false);
+    const patchReq = requests.find((r) => r.method === "PATCH" && r.url === `/api/issues/${ISSUE_ID}`);
+    assert.ok(patchReq);
+    assert.equal(patchReq.body.status, "done");
+    assert.equal(patchReq.body.comment, "[codex] Completed run");
+    assert.equal(patchReq.body.reviewInteractionId, undefined);
+  });
+});
+
+test("pending agent-created interaction routes to in_review without creating duplicate confirmation", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
+      return { body: [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] };
+    }
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Waiting for confirmation", "done");
+    assert.equal(ok, true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/interactions")), false);
+    const patchReq = requests.find((r) => r.method === "PATCH" && r.url === `/api/issues/${ISSUE_ID}`);
+    assert.ok(patchReq);
+    assert.equal(patchReq.body.status, "in_review");
+  });
+});
+
+test("Agent Chat conversation only posts comment with no PATCH and no interactions", async () => {
+  const convIssue = makeBaseIssue({
+    conversationAgentId: AGENT_ID,
+    conversationUserId: "user-123",
+  });
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: convIssue };
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-1" } };
+    return { status: 500, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(convIssue, "[codex] Reply in chat", "done");
+    assert.equal(ok, true);
+    assert.equal(requests.some((r) => r.method === "PATCH"), false);
+    assert.equal(requests.some((r) => r.url.endsWith("/interactions")), false);
+    const cmtReq = requests.find((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`);
+    assert.ok(cmtReq);
+    assert.equal(cmtReq.body.body, "[codex] Reply in chat");
+  });
+});
+
+test("HTTP 422 on PATCH status=done falls back to comment without calling /release and preserves assigneeAgentId", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 422, body: { error: "quality review required" } };
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-2" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Finished work", "done");
+    assert.equal(ok, false);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url.endsWith("/interactions")), false);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`), true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/release`), false);
+    assert.equal(
+      requests.some((r) => r.method === "PATCH" && Object.prototype.hasOwnProperty.call(r.body || {}, "assigneeAgentId") && r.body.assigneeAgentId === null),
+      false,
+    );
+  });
+});
+
+test("undefined disposition (error/timeout) posts comment without calling /release and preserves assigneeAgentId", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-err" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Transient timeout occurred", undefined);
+    assert.equal(ok, true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`), true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/release`), false);
+    assert.equal(requests.some((r) => r.method === "PATCH"), false);
+  });
+});
+
+test("failed blocked PATCH posts fallback comment without calling /release and preserves assigneeAgentId", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 500, body: { error: "db busy" } };
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-blk" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Blocked on external dependency", "blocked");
+    assert.equal(ok, false);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`), true);
+    assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/release`), false);
+    assert.equal(
+      requests.some((r) => r.method === "PATCH" && Object.prototype.hasOwnProperty.call(r.body || {}, "assigneeAgentId") && r.body.assigneeAgentId === null),
+      false,
+    );
+  });
+});
+
+test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and human interaction kinds", async () => {
+  const issue = makeBaseIssue();
+
+  // agent_only request_confirmation should NOT block completion
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
+      return {
+        body: [
+          {
+            id: "ix-agent",
+            kind: "request_confirmation",
+            status: "pending",
+            effectiveResolverPolicy: "agent_only",
+          },
+        ],
+      };
+    }
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Done with agent-only interaction", "done");
+    assert.equal(ok, true);
+    const patchReq = requests.find((r) => r.method === "PATCH");
+    assert.equal(patchReq?.body?.status, "done");
+  });
+
+  // human_only resolverPolicy on arbitrary kind SHOULD route to in_review
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
+      return {
+        body: [
+          {
+            id: "ix-human",
+            kind: "custom_signoff",
+            status: "pending",
+            resolverPolicy: "human_only",
+          },
+        ],
+      };
+    }
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[codex] Waiting for human signoff", "done");
+    assert.equal(ok, true);
+    const patchReq = requests.find((r) => r.method === "PATCH");
+    assert.equal(patchReq?.body?.status, "in_review");
+  });
+});
+
+test("blocked disposition preserves unblockDescriptor", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "blocked" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(issue, "[hermes-cloud] Did not return verified result", "blocked", { agentName: "hermes-cloud" });
+    assert.equal(ok, true);
+    const patchReq = requests.find((r) => r.method === "PATCH" && r.url === `/api/issues/${ISSUE_ID}`);
+    assert.ok(patchReq);
+    assert.equal(patchReq.body.status, "blocked");
+    assert.equal(patchReq.body.unblockDescriptor?.owner?.agentId, AGENT_ID);
+    assert.match(patchReq.body.unblockDescriptor?.action || "", /Reconcile the Cloud Hermes run/);
+  });
+});
+
+test("hasSensitiveContent allows WA Health governance discussions and policy prose while blocking real WA mail, patient IDs, and secrets", () => {
+  assert.deepEqual(
+    hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
+    { blocked: false, reason: null },
+  );
+  assert.deepEqual(
+    hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
+    { blocked: false, reason: null },
+  );
+  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, true);
+  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, true);
+  assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
+  assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, true);
+  assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, true);
+  assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
+});
+
+test("@mention wakeReason posts concise comment without changing issue status or ownership", async () => {
+  const unownedIssue = makeBaseIssue({
+    assigneeAgentId: "other-agent-id",
+    executionRunId: "other-run-id",
+    checkoutRunId: "other-run-id",
+    status: "todo",
+  });
+  for (const wakeReason of ["issue_comment_mentioned", "mention_peer"]) {
+    await withMockPaperclip((method, url) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: unownedIssue };
+      if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-mention" } };
+      return { status: 404, body: { error: "unexpected" } };
+    }, async (requests) => {
+      const ok = await reportRunResult(unownedIssue, `[codex] Reply for ${wakeReason}`, "done", { wakeReason });
+      assert.equal(ok, true);
+      assert.equal(requests.some((r) => r.method === "PATCH"), false);
+      const cmt = requests.find((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`);
+      assert.ok(cmt);
+      assert.equal(cmt.body.body, `[codex] Reply for ${wakeReason}`);
+    });
+  }
+
+  // Done/cancelled issues still never receive late @mention comments.
+  const doneIssue = makeBaseIssue({
+    assigneeAgentId: "other-agent-id",
+    executionRunId: "other-run-id",
+    status: "done",
+  });
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: doneIssue };
+    return { status: 500, body: { error: "should not post comment on terminal issue" } };
+  }, async (requests) => {
+    const ok = await reportRunResult(doneIssue, "[codex] Late reply", "done", { wakeReason: "issue_comment_mentioned" });
+    assert.equal(ok, true);
+    assert.equal(requests.some((r) => r.method === "POST"), false);
+  });
+});
+
+test("execChecked resolves bare executables via PATH and honors allowEnvTimeoutOverride=false", async () => {
+  const prevTimeout = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+  process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = "15";
+  try {
+    const res = await execChecked({
+      executable: "node",
+      args: ["-e", "setTimeout(() => process.stdout.write('ok'), 60)"],
+      defaultTimeoutMs: 5_000,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.timedOut, false);
+    assert.equal(res.stdout.trim(), "ok");
+  } finally {
+    if (prevTimeout === undefined) delete process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+    else process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = prevTimeout;
+  }
+});
+
+test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is set", () => {
+  const noRun = resolvePaperclipMcpBypass({ env: {} });
+  assert.equal(noRun.bypassHub, false);
+  assert.deepEqual(noRun.codexConfigArgs, []);
+
+  const withRun = resolvePaperclipMcpBypass({
+    env: { PAPERCLIP_RUN_ID: "31ac41ce-f6d4-4533-aa82-169fb93a90df" },
+    envKey: "PAPERCLIP_AGENT_KEY_CODEX",
+  });
+  assert.equal(withRun.bypassHub, true);
+  assert.ok(withRun.codexConfigArgs.includes("mcp_servers.paperclip.enabled=false"));
+  assert.ok(withRun.codexConfigArgs.some((a) => a.includes("launch-paperclip-mcp.mjs") && a.includes("PAPERCLIP_AGENT_KEY_CODEX")));
+  assert.ok(withRun.codexConfigArgs.some((a) => a.includes("PAPERCLIP_RUN_ID") && a.includes("PAPERCLIP_API_KEY")));
+});

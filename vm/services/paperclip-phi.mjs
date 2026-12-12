@@ -1,0 +1,260 @@
+// Shared Paperclip Option A PHI filter, strict store_send egress redaction,
+// and secret token detection (Node 24 ESM, zero external deps).
+
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
+
+// --- UMRN / MRN patterns (Option A) ---
+// Matches bare A1234567 (1 letter + 7 digits) even with underscore/hyphen boundaries (e.g. filenames)
+const BARE_UMRN_RE = /(?:^|[^A-Za-z0-9])[A-Za-z]\d{7}(?=$|[^A-Za-z0-9])/g;
+const LABELLED_UMRN_RE =
+  /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#_-]?\s*[A-Za-z]?\d{6,8}\b/gi;
+
+// --- Name-like signals for Option A Paperclip tier ---
+// 1. Labelled names (case-insensitive, e.g. "patient: jane citizen", "Re: Jane Smith", "From: jane citizen")
+const LABELLED_NAME_RE =
+  /\b(?:patient(?:\s*name)?|pt|name|client|surname|given\s+name|re|from|dear|attn)\s*[:#-]+\s*[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}){1,2}\b/gi;
+
+// 2. Titled names ("Mrs Jane Citizen", "Re Mrs Jane Citizen", "Dr. John Smith")
+const TITLED_NAME_RE =
+  /\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof)\.?\s+[A-Za-z][A-Za-z'’-]{1,24}(?:\s+[A-Za-z][A-Za-z'’-]{1,24}){1,2}\b/gi;
+
+// 3. SURNAME, Given ("CITIZEN, Jane")
+const SURNAME_FIRST_RE = /\b[A-Z]{2,20},\s*[A-Z][a-z'’-]{1,20}\b/g;
+
+// 4. Unlabelled capitalised name pair ("Jane Citizen") or underscore/hyphen-separated filename pair ("Citizen_Jane", "Citizen-Jane")
+const UNLABELLED_PAIR_RE =
+  /(?:^|[^A-Za-z0-9])([A-Z][a-z'’-]{1,24})[ _-]+([A-Z][a-z'’-]{1,24})(?=$|[^A-Za-z0-9])/g;
+
+// Common non-person capitalised bigrams to avoid false positives on standalone prose
+const NON_NAME_WORDS = new Set([
+  'WA', 'Health', 'Paperclip', 'Cloud', 'Hetzner', 'Execution', 'Policy',
+  'Tool', 'Gateway', 'Needs', 'Josh', 'Perth', 'Western', 'Australia',
+  'North', 'South', 'East', 'West', 'Mental', 'Unit', 'Ward', 'Flow',
+  'Psych', 'Sift', 'Caring', 'Contacts', 'Edge', 'Hub', 'Local', 'Host',
+  'Node', 'Service', 'Worker', 'Guard', 'Proxy', 'Lease', 'Sidecar',
+  'Orphan', 'Reconciler', 'Modern', 'Standby', 'Telegram', 'Crosswalk',
+  'Supermemory', 'Notion', 'GitHub', 'Pull', 'Request', 'Claude', 'Codex',
+  'Gemini', 'OpenClaw', 'Hermes', 'Monday', 'Tuesday', 'Wednesday',
+  'Thursday', 'Friday', 'Saturday', 'Sunday', 'January', 'February',
+  'March', 'April', 'May', 'June', 'July', 'August', 'September',
+  'October', 'November', 'December', 'Form', 'Act', 'Review', 'Approved',
+  'Status', 'Done', 'Todo', 'Backlog', 'Blocked', 'Urgent', 'Normal',
+  'Clinical', 'Summary', 'Discharge', 'Referral', 'Triage', 'Note',
+]);
+
+// --- Strict store_send patterns ---
+const STORE_SEND_PATTERNS = [
+  { id: 'labelled_umrn_mrn', re: /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#_-]?\s*[A-Z]?\d{5,10}\b/gi },
+  { id: 'medicare_number', re: /\bmedicare(?:\s*(?:no\.?|num|number|#|id|card))?\s*[:#-]?\s*[2-6]\d{3}[\s-]?\d{5}[\s-]?\d(?:[\s/-]?\d)?\b/gi },
+  { id: 'ihi_number', re: /\b(?:IHI\s*(?:no\.?|number|#)?\s*[:#-]?\s*)?800360(?:[\s-]?\d{4}){2}[\s-]?\d{2}\b/gi },
+  { id: 'ndis_id', re: /\bNDIS\s*(?:participant\s*)?(?:no\.?|number|id|#)?\s*[:#-]?\s*\d{9}\b/gi },
+  { id: 'dva_id', re: /\bDVA\s*(?:(?:file|card)\s*)?(?:no\.?|number|id|#)?\s*[:#-]?\s*[A-Z]{1,2}\d{5,8}[A-Z]?\b/gi },
+  { id: 'mha_patient_id', re: /\bMHA\s*(?:order\s+ref|order\s+no\.?|order\s+number|id|no\.?|number|order|ref)\s*[:#-]?\s*[A-Z0-9-]{4,14}\b/gi },
+];
+
+const CLINICAL_DETAIL_RE =
+  /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter|wa\s+health|health\.wa\.gov\.au)\b/i;
+
+const DOB_RE =
+  /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/i;
+
+// --- Secret token patterns ---
+const SECRET_PATTERNS = [
+  { id: 'openai_or_anthropic_key', re: /sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}/g },
+  { id: 'supermemory_key', re: /sm_[A-Za-z0-9_-]{20,}/g },
+  { id: 'github_token', re: /gh[pousr]_[A-Za-z0-9_]{20,}/g },
+  { id: 'github_fine_grained_pat', re: /github_pat_[A-Za-z0-9_]{20,}/g },
+  { id: 'slack_token', re: /xox[baprs]-[A-Za-z0-9-]{10,}/g },
+  { id: 'slack_app_token', re: /xapp-[A-Za-z0-9-]{10,}/g },
+  { id: 'aws_access_key', re: /(?:AKIA|ASIA)[A-Z0-9]{16}/g },
+  { id: 'google_api_key', re: /AIza[0-9A-Za-z_-]{35}/g },
+  { id: 'onepassword_service_account', re: /ops_[A-Za-z0-9_+/=-]{40,}/g },
+  { id: 'supabase_secret_key', re: /sb_secret_[A-Za-z0-9_-]{16,}/g },
+  { id: 'stripe_key', re: /(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g },
+  { id: 'gitlab_pat', re: /glpat-[A-Za-z0-9_-]{20,}/g },
+  { id: 'huggingface_token', re: /hf_[A-Za-z0-9]{20,}/g },
+  { id: 'npm_token', re: /npm_[A-Za-z0-9]{30,}/g },
+  { id: 'pypi_token', re: /pypi-[A-Za-z0-9_-]{30,}/g },
+  { id: 'paperclip_api_key', re: /\bpcp_[A-Za-z0-9_-]{6,}\b/g },
+  { id: 'pem_private_key', re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g },
+  { id: 'cli_secret_flag', re: /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)[^\s,;'"`<>]{6,}/gi },
+];
+
+export function normalizeForScan(text) {
+  return String(text ?? '').replace(ZERO_WIDTH_RE, '');
+}
+
+const EXPLICIT_NAME_KEYS = new Set([
+  'patient', 'patientname', 'patient_name', 'name', 'surname', 'givenname', 'given_name', 'client', 'pt',
+]);
+const EXPLICIT_UMRN_KEYS = new Set(['umrn', 'mrn', 'urn']);
+
+/**
+ * Flatten any JSON payload into a list of labelled strings so cross-field
+ * combinations like { title: "Jane Citizen", body: "UMRN A1234567" } are
+ * evaluated together as one payload.
+ */
+export function collectPayloadText(value, keyPath = [], out = []) {
+  if (value === null || value === undefined) return out;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    const str = String(value);
+    const lastKey = keyPath.length ? String(keyPath[keyPath.length - 1]) : '';
+    const normKey = lastKey.toLowerCase();
+    if (EXPLICIT_NAME_KEYS.has(normKey)) {
+      out.push(`patient: ${str}`);
+    } else if (EXPLICIT_UMRN_KEYS.has(normKey)) {
+      out.push(`UMRN: ${str}`);
+    } else {
+      out.push(str);
+    }
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      collectPayloadText(value[i], keyPath, out);
+    }
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      collectPayloadText(v, [...keyPath, k], out);
+    }
+    return out;
+  }
+  return out;
+}
+
+function hasUmrnSignal(text) {
+  BARE_UMRN_RE.lastIndex = 0;
+  LABELLED_UMRN_RE.lastIndex = 0;
+  return BARE_UMRN_RE.test(text) || LABELLED_UMRN_RE.test(text);
+}
+
+// 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case
+//    ("referral-jane-citizen-A1234567.pdf", "citizen_jane_A1234567"). Generic document words are ignored.
+const FILENAME_TOKEN_RE = /[A-Za-z0-9]+(?:[_.-][A-Za-z0-9]+){2,}/g;
+const FILENAME_GENERIC_WORDS = new Set([
+  'referral', 'letter', 'scan', 'scanned', 'pdf', 'doc', 'docx', 'txt', 'jpg', 'jpeg', 'png', 'tif', 'tiff',
+  'report', 'form', 'copy', 'final', 'draft', 'umrn', 'mrn', 'urn', 'discharge', 'summary', 'note', 'notes',
+  'clinical', 'review', 'mha', 'mental', 'health', 'wa', 'ward', 'unit', 'admission', 'transfer', 'result',
+  'results', 'path', 'pathology', 'bloods', 'ecg', 'xray', 'ct', 'mri', 'v1', 'v2', 'v3', 'signed', 'updated',
+  'new', 'old', 'attachment', 'file', 'image', 'page', 'pages', 'eform', 'email', 'msg', 'eml', 'html', 'xlsx', 'csv',
+]);
+function hasFilenameNameSignal(text) {
+  FILENAME_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = FILENAME_TOKEN_RE.exec(text)) !== null) {
+    const token = m[0];
+    const parts = token.split(/[_.-]+/);
+    const hasUmrn = parts.some((p) => /^[A-Za-z]\d{7}$/.test(p) || /^\d{6,8}$/.test(p));
+    if (!hasUmrn) continue;
+    const words = parts.filter(
+      (p) => /^[A-Za-zÀ-ɏ']{2,24}$/.test(p) && !FILENAME_GENERIC_WORDS.has(p.toLowerCase())
+        && !NON_NAME_WORDS.has(p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()),
+    );
+    if (words.length >= 2) return true;
+  }
+  return false;
+}
+
+function hasNameSignal(text) {
+  LABELLED_NAME_RE.lastIndex = 0;
+  if (LABELLED_NAME_RE.test(text)) return 'labelled_name';
+
+  TITLED_NAME_RE.lastIndex = 0;
+  if (TITLED_NAME_RE.test(text)) return 'titled_name';
+
+  SURNAME_FIRST_RE.lastIndex = 0;
+  if (SURNAME_FIRST_RE.test(text)) return 'surname_first_name';
+
+  if (hasFilenameNameSignal(text)) return 'filename_name_pair';
+
+  UNLABELLED_PAIR_RE.lastIndex = 0;
+  let m;
+  while ((m = UNLABELLED_PAIR_RE.exec(text)) !== null) {
+    const first = m[1];
+    const second = m[2];
+    if (!NON_NAME_WORDS.has(first) && !NON_NAME_WORDS.has(second)) {
+      return 'unlabelled_name_pair';
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluate Option A `paperclip` PHI tier on a payload (string or JSON object).
+ * Rejects UMRN/MRN paired ANYWHERE in the payload with ANY name-like signal.
+ * Allows standalone UMRN and Name + clinical prose without UMRN.
+ */
+export function checkPaperclipPhi(payload) {
+  const joined = normalizeForScan(
+    typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
+  );
+  if (!joined.trim()) return { blocked: false, tier: 'paperclip', reasons: [] };
+
+  const umrn = hasUmrnSignal(joined);
+  const nameKind = hasNameSignal(joined);
+
+  if (umrn && nameKind) {
+    return {
+      blocked: true,
+      tier: 'paperclip',
+      reasons: [`umrn_and_${nameKind}`],
+    };
+  }
+  return { blocked: false, tier: 'paperclip', reasons: [] };
+}
+
+/**
+ * Detect provider secrets, Paperclip API keys, PEM keys, or CLI secret flags.
+ */
+export function checkSecrets(payload) {
+  const joined = normalizeForScan(
+    typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
+  );
+  const reasons = [];
+  for (const { id, re } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(joined)) reasons.push(id);
+  }
+  return {
+    blocked: reasons.length > 0,
+    reasons,
+  };
+}
+
+/**
+ * Strict `store_send` egress check for anything leaving Paperclip
+ * (e.g. 08:30 AWST Telegram digest, Notion, Crosswalk).
+ */
+export function checkStoreSendEgress(text) {
+  const norm = normalizeForScan(text);
+  const reasons = [];
+
+  const phi = checkPaperclipPhi(norm);
+  if (phi.blocked) reasons.push(...phi.reasons);
+
+  for (const { id, re } of STORE_SEND_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(norm)) reasons.push(id);
+  }
+
+  const nameKind = hasNameSignal(norm);
+  if (nameKind && DOB_RE.test(norm)) reasons.push('name_plus_dob');
+  if (nameKind && CLINICAL_DETAIL_RE.test(norm)) reasons.push('name_plus_clinical_detail');
+  if (CLINICAL_DETAIL_RE.test(norm)) reasons.push('wa_health_or_clinical_prose');
+
+  return {
+    blocked: reasons.length > 0,
+    reasons: [...new Set(reasons)],
+  };
+}
+
+export const STORE_SEND_REDACTION_STUB = '[WA Health summary redacted — open in Paperclip UI]';
+
+export function redactForStoreSend(text) {
+  if (!text) return '';
+  const res = checkStoreSendEgress(text);
+  if (res.blocked) return STORE_SEND_REDACTION_STUB;
+  return String(text);
+}
