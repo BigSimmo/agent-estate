@@ -14,6 +14,15 @@ const LABELLED_UMRN_RE =
 const LABELLED_NAME_RE =
   /\b(?:patient(?:\s*name)?|pt|name|client|surname|given\s+name|re|from|dear|attn)\s*[:#-]+\s*[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}){1,2}\b/gi;
 
+// A Re: heading can introduce a task instead of a person. Match only the
+// heading's own candidate, leaving explicit name labels and other matches in play.
+const TOOL_LIST_ITEM = String.raw`[A-Za-z][A-Za-z0-9_-]*`;
+const TOOL_LIST = String.raw`${TOOL_LIST_ITEM}(?:[ \t]*,[ \t]*${TOOL_LIST_ITEM})+`;
+const RE_TOOL_LIST_HEADING_RE = new RegExp(
+  String.raw`[Rr][Ee][ \t]*:[ \t]*(?:Check|List|Test|Verify|Review)[ \t]+(?:agents?|connectors?|tools?)[ \t]*(?:\([ \t]*${TOOL_LIST}[ \t]*\)|\[[ \t]*${TOOL_LIST}[ \t]*\])`,
+  'y',
+);
+
 // 2. Titled names ("Mrs Jane Citizen", "Re Mrs Jane Citizen", "Dr. John Smith")
 const TITLED_NAME_RE =
   /\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof)\.?\s+[A-Za-z][A-Za-z'’-]{1,24}(?:\s+[A-Za-z][A-Za-z'’-]{1,24}){1,2}\b/gi;
@@ -159,7 +168,10 @@ function hasFilenameNameSignal(text) {
 
 function hasNameSignal(text) {
   LABELLED_NAME_RE.lastIndex = 0;
-  if (LABELLED_NAME_RE.test(text)) return 'labelled_name';
+  for (const match of text.matchAll(LABELLED_NAME_RE)) {
+    RE_TOOL_LIST_HEADING_RE.lastIndex = match.index;
+    if (!RE_TOOL_LIST_HEADING_RE.test(text)) return 'labelled_name';
+  }
 
   TITLED_NAME_RE.lastIndex = 0;
   if (TITLED_NAME_RE.test(text)) return 'titled_name';
