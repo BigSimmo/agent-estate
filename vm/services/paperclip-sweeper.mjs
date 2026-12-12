@@ -313,6 +313,19 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   return { action: 'rewake', reason: 'stale_agent_work' };
 }
 
+export function staleDigestLists(issues, nowMs) {
+  const stale = issues
+    .filter((i) => i.assigneeAgentId && ['todo', 'in_progress'].includes(i.status))
+    .map((i) => ({ identifier: i.identifier || i.id, age: hoursSince(i.updatedAt || i.createdAt, nowMs) }))
+    .filter((i) => Number.isFinite(i.age) && i.age >= 48)
+    .sort((a, b) => b.age - a.age);
+  return {
+    stale48h: stale.map((i) => i.identifier),
+    stale72h: stale.filter((i) => i.age >= 72).map((i) => i.identifier),
+    stale7d: stale.filter((i) => i.age >= 168).map((i) => i.identifier),
+  };
+}
+
 export function formatEscalationAlert(items) {
   const agentItems = items.filter((it) => String(it.identifier || '').startsWith('agent ')).length;
   const taskItems = items.length - agentItems;
@@ -441,6 +454,9 @@ export async function sweepOnce(options = {}) {
   // Filter client-side too, in case a server ignores the status query.
   const issues = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
 
+  Object.assign(report, staleDigestLists(issues, nowMs));
+  const digestOnly = new Set(report.stale48h);
+
   const agentsRes = companyId
     ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/agents`, authHeaders)
     : null;
@@ -521,6 +537,8 @@ export async function sweepOnce(options = {}) {
       }
     }
 
+    if (digestOnly.has(issue.identifier || issue.id)) continue;
+
     // 2c. Re-wake stale agent work / escalate everything else that is going stale.
     const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue);
     if (decision.action === 'rewake') {
@@ -588,6 +606,13 @@ export async function sweepOnce(options = {}) {
     report.digest = formatNeedsJoshDigest(needs, nowMs) + (joshOwned.length ? `\nAlso on your list: ${joshOwned.length} active task(s) assigned to you.` : '');
     if (report.usageRetryExhausted.length) {
       report.digest += `\nUsage-limit retry cap reached — ${report.usageRetryExhausted.join(', ')}`;
+    }
+    for (const [label, ids] of [
+      ['7 days stale — Josh’s list', report.stale7d],
+      ['72 hours stale — digest only (automation cannot comment)', report.stale72h],
+      ['48 hours stale', report.stale48h],
+    ]) {
+      if (ids.length) report.digest += `\n${label} — ${ids.join(', ')}`;
     }
     if (!dryRun && digestDue) {
       const r = await notify(report.digest);

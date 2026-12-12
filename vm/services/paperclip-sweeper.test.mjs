@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decideUsageRetry } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, staleDigestLists } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
@@ -21,4 +21,20 @@ test('usage retry skips an attempted run and caps a task at three', () => {
   assert.equal(decideUsageRetry(limited, { count: 2, runId: 'run-1' }, at('06:00:00')), 'already_attempted');
   assert.equal(decideUsageRetry(limited, { count: 2, runId: 'older' }, at('06:00:00')), 'retry');
   assert.equal(decideUsageRetry(limited, { count: 3, runId: 'older' }, at('06:00:00')), 'exhausted');
+});
+
+
+test('stale digest covers only agent-owned active tasks at 48, 72 and 168 hours', () => {
+  const now = at('06:00:00');
+  const issue = (identifier, hours, status = 'todo', assigneeAgentId = 'agent') => ({
+    identifier, status, assigneeAgentId, updatedAt: new Date(now - hours * 3_600_000).toISOString(),
+  });
+  assert.deepEqual(staleDigestLists([
+    issue('fresh', 47.99), issue('stale', 48), issue('digest-only', 72, 'in_progress'),
+    issue('josh-list', 168), issue('human', 170, 'todo', null), issue('blocked', 170, 'blocked'),
+  ], now), {
+    stale48h: ['josh-list', 'digest-only', 'stale'],
+    stale72h: ['josh-list', 'digest-only'],
+    stale7d: ['josh-list'],
+  });
 });
