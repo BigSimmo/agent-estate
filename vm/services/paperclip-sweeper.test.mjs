@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { decideUsageRetry } from './paperclip-sweeper.mjs';
+
+const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
+const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
+
+test('usage limits respect stated and fallback reset times', () => {
+  for (const error of ['Usage limit reached; resets 05:20Z', 'Rate limit; resets at 2026-12-12T05:20:00Z',
+    'Quota exceeded; retry after 20 minutes', "You've hit your limit; resets 1:20pm (Australia/Perth)"]) {
+    assert.equal(decideUsageRetry({ ...run, error }, undefined, at('05:19:59')), 'waiting');
+    assert.equal(decideUsageRetry({ ...run, error }, undefined, at('05:20:00')), 'retry');
+  }
+  assert.equal(decideUsageRetry({ ...run, errorCode: 'insufficient_quota' }, undefined, at('05:59:59')), 'waiting');
+  assert.equal(decideUsageRetry({ ...run, errorCode: 'insufficient_quota' }, undefined, at('06:00:00')), 'retry');
+  assert.equal(decideUsageRetry({ ...run, error: 'task timed out' }, undefined, at('06:00:00')), null);
+});
+
+test('usage retry skips an attempted run and caps a task at three', () => {
+  const limited = { ...run, error: 'rate_limit_exceeded' };
+  assert.equal(decideUsageRetry(limited, { count: 2, runId: 'run-1' }, at('06:00:00')), 'already_attempted');
+  assert.equal(decideUsageRetry(limited, { count: 2, runId: 'older' }, at('06:00:00')), 'retry');
+  assert.equal(decideUsageRetry(limited, { count: 3, runId: 'older' }, at('06:00:00')), 'exhausted');
+});

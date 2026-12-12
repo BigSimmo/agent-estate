@@ -237,6 +237,38 @@ export function agentDriftChanges(agents, prev = {}, nowMs = Date.now()) {
   return { changes, next };
 }
 
+const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*429\b/i;
+
+export function decideUsageRetry(run, prior, nowMs) {
+  if (!run?.id || !['failed', 'timed_out'].includes(run.status)) return null;
+  const error = [run.errorCode, run.error, run.errorMessage, run.stderrExcerpt, run.stdoutExcerpt]
+    .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
+  if (!USAGE_LIMIT_ERROR.test(error)) return null;
+  if (prior?.count >= 3) return 'exhausted';
+  if (prior?.runId === run.id) return 'already_attempted';
+  const failedAt = Date.parse(run.finishedAt || run.updatedAt || run.startedAt || run.createdAt);
+  if (!Number.isFinite(failedAt)) return 'waiting';
+
+  const reset = error.match(/\breset(?:s| time|_at)?["']?\s*(?:(?:at|on)\s+|[:=]\s*)?["']?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i);
+  const delay = error.match(/\b(?:reset(?:s)? in|retry[- ]after|try again in)\s*[:=]?\s*(\d+)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)?\b/i);
+  const clock = error.match(/\breset(?:s)?\s*(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(Z\b|UTC\b|\(UTC\)|AWST\b|\(Australia\/Perth\))/i);
+  let retryAt = reset ? Date.parse(reset[1]) : NaN;
+  if (!Number.isFinite(retryAt) && delay) {
+    const unit = delay[2]?.toLowerCase();
+    retryAt = failedAt + Number(delay[1]) * (unit?.startsWith('h') ? HOUR_MS : unit?.startsWith('m') ? 60_000 : 1000);
+  }
+  if (!Number.isFinite(retryAt) && clock) {
+    const offset = /AWST|Perth/i.test(clock[4]) ? AWST_OFFSET_MS : 0;
+    const hours = clock[3] ? Number(clock[1]) % 12 + (/pm/i.test(clock[3]) ? 12 : 0) : Number(clock[1]);
+    const minutes = Number(clock[2] || 0);
+    if (hours < 24 && minutes < 60) {
+      retryAt = Math.floor((failedAt + offset) / DAY_MS) * DAY_MS - offset + hours * HOUR_MS + minutes * 60_000;
+      if (retryAt < failedAt) retryAt += DAY_MS;
+    }
+  }
+  return nowMs >= (Number.isFinite(retryAt) ? retryAt : failedAt + HOUR_MS) ? 'retry' : 'waiting';
+}
+
 export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: {} }, lastRunByIssue = new Map()) {
   const age = hoursSince(issue.updatedAt || issue.createdAt, nowMs);
   const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
@@ -364,6 +396,8 @@ export async function sweepOnce(options = {}) {
   const report = {
     forceReleased: [],
     requeued: [],
+    usageRetries: [],
+    usageRetryExhausted: [],
     unsnoozed: [],
     canaryCancelled: [],
     escalated: [],
@@ -435,6 +469,30 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+
+    const latestRun = lastRunByIssue.get(issue.id);
+    const priorRetry = state.usageRetries?.[issue.id];
+    const usage = issue.status === 'blocked' ? decideUsageRetry(latestRun, priorRetry, nowMs) : null;
+    if (usage) {
+      const identifier = issue.identifier || issue.id;
+      if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
+      if (usage === 'retry') {
+        const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
+        report.usageRetries.push(entry);
+        if (!dryRun) {
+          // Persist before the write so an interrupted sweep cannot repeat this attempt.
+          state.usageRetries ??= {};
+          state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
+          saveSweeperState(stateFile, state);
+          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH',
+            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'todo' });
+          entry.httpStatus = result.statusCode;
+          if (result.statusCode >= 200 && result.statusCode < 300) report.requeued.push(issue.id);
+        }
+      }
+      continue;
+    }
+
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
     // 2a. deferred-until:YYYY-MM-DD unsnooze
@@ -528,6 +586,9 @@ export async function sweepOnce(options = {}) {
     const needs = Object.entries(state.escalations).map(([id, e]) => ({ id, identifier: e.identifier, title: e.title, needsJosh: true, summary: e.reason }));
     const joshOwned = issues.filter((i) => i.assigneeUserId && !i.assigneeAgentId && i.status !== 'backlog');
     report.digest = formatNeedsJoshDigest(needs, nowMs) + (joshOwned.length ? `\nAlso on your list: ${joshOwned.length} active task(s) assigned to you.` : '');
+    if (report.usageRetryExhausted.length) {
+      report.digest += `\nUsage-limit retry cap reached — ${report.usageRetryExhausted.join(', ')}`;
+    }
     if (!dryRun && digestDue) {
       const r = await notify(report.digest);
       report.notified.push({ kind: 'digest', result: r });
