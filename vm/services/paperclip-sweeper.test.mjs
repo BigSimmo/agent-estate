@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decideUsageRetry, staleDigestLists } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, hasAssigneeProofSinceCheckout, staleDigestLists } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
@@ -37,4 +37,20 @@ test('stale digest covers only agent-owned active tasks at 48, 72 and 168 hours'
     stale72h: ['josh-list', 'digest-only'],
     stale7d: ['josh-list'],
   });
+});
+
+
+test('blocked proof must come from the assignee after the latest recorded checkout', () => {
+  const issue = { status: 'blocked', assigneeAgentId: 'owner', createdAt: '2026-12-12T04:00:00Z' };
+  const activity = [
+    { action: 'issue.checked_out', createdAt: '2026-12-12T04:50:00Z' },
+    { action: 'issue.updated', details: { _previous: { checkoutRunId: 'cleared', executionLockedAt: '2026-12-12T05:05:00Z' } } },
+  ];
+  const oldProof = { authorAgentId: 'owner', createdAt: '2026-12-12T05:00:00Z', body: '[PROOF] passed' };
+  const newProof = { ...oldProof, createdAt: '2026-12-12T05:10:00Z' };
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [oldProof, { ...newProof, authorAgentId: 'other' }]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{ ...newProof, deletedAt: '2026-12-12T05:30:00Z' }]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout({ ...issue, status: 'todo' }, activity, [newProof]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), true);
 });

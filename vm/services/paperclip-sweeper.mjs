@@ -313,6 +313,24 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   return { action: 'rewake', reason: 'stale_agent_work' };
 }
 
+export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
+  if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
+  const checkoutTimes = [issue.createdAt, issue.executionLockedAt];
+  for (const event of activity) {
+    if (event.action === 'issue.checked_out') checkoutTimes.push(event.createdAt);
+    // A status change can clear the checkout and record its old lock timestamp.
+    const change = event.details?.changes?.executionLockedAt;
+    const previous = event.details?._previous;
+    if (previous?.checkoutRunId || event.details?.changes?.checkoutRunId?.from) {
+      checkoutTimes.push(change?.from, previous?.executionLockedAt);
+    }
+  }
+  const lastCheckout = Math.max(...checkoutTimes.map(Date.parse).filter(Number.isFinite));
+  return Number.isFinite(lastCheckout) && comments.some((comment) =>
+    !comment.deletedAt && comment.authorAgentId === issue.assigneeAgentId &&
+    Date.parse(comment.createdAt) >= lastCheckout && comment.body?.includes('[PROOF]'));
+}
+
 export function staleDigestLists(issues, nowMs) {
   const stale = issues
     .filter((i) => i.assigneeAgentId && ['todo', 'in_progress'].includes(i.status))
@@ -411,6 +429,8 @@ export async function sweepOnce(options = {}) {
     requeued: [],
     usageRetries: [],
     usageRetryExhausted: [],
+    provenButBlocked: [],
+    proofChecksUnavailable: [],
     unsnoozed: [],
     canaryCancelled: [],
     escalated: [],
@@ -485,6 +505,22 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+
+    if (issue.status === 'blocked' && issue.assigneeAgentId) {
+      const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const [activity, comments] = await Promise.all(['activity', 'comments'].map((endpoint) =>
+        httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null)));
+      const identifier = issue.identifier || issue.id;
+      if (![activity, comments].every((response) => response?.statusCode === 200 && Array.isArray(response.json))) {
+        report.proofChecksUnavailable.push(identifier);
+        continue;
+      }
+      if (hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
+        report.provenButBlocked.push(identifier);
+        continue;
+      }
+    }
+
 
     const latestRun = lastRunByIssue.get(issue.id);
     const priorRetry = state.usageRetries?.[issue.id];
@@ -608,6 +644,8 @@ export async function sweepOnce(options = {}) {
       report.digest += `\nUsage-limit retry cap reached — ${report.usageRetryExhausted.join(', ')}`;
     }
     for (const [label, ids] of [
+      ['Proven but blocked, needs a close', report.provenButBlocked],
+      ['Could not check proof', report.proofChecksUnavailable],
       ['7 days stale — Josh’s list', report.stale7d],
       ['72 hours stale — digest only (automation cannot comment)', report.stale72h],
       ['48 hours stale', report.stale48h],
