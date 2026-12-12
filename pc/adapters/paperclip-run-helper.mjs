@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
@@ -837,12 +838,29 @@ export function isMentionWakeReason(wakeReason) {
   return normalized === "issue_comment_mentioned" || normalized === "mention_peer";
 }
 
-export async function resolvePaperclipTaskBrief({ parsedArgs }) {
+function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegacyResult) {
+  return comments.find((comment) => {
+    if (!comment?.id || comment.deletedAt) return false;
+    const author = comment.derivedAuthorAgentId || comment.authorAgentId;
+    const run = comment.derivedCreatedByRunId || comment.createdByRunId;
+    const isFromCheckout = Date.parse(comment.createdAt) >= Date.parse(checkoutAt) &&
+      (!sourceRunId || run === sourceRunId);
+    if (author !== agentId || !isFromCheckout) return false;
+
+    const body = cleanComment(comment.body).replace(/^\[HERMES_ROUTE [^\n]*\]\n/, "");
+    return /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/i.test(body) ||
+      isLegacyResult?.(body);
+  });
+}
+
+const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
+
+export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
   const envWakeReason = (process.env.PAPERCLIP_WAKE_REASON || "").trim();
   const direct = (parsedArgs.promptArg || process.env.PAPERCLIP_PROMPT || "").trim();
-  if (direct) {
+  if (direct && envWakeReason !== DISPOSITION_REPAIR_WAKE) {
     return {
       issue: null,
       prompt: direct,
@@ -864,14 +882,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason: envWakeReason,
+      ...(envWakeReason === DISPOSITION_REPAIR_WAKE && { dispositionRecorded: false }),
     };
   }
 
   let targetIssueId = (process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID || "").trim();
   let wakeReason = envWakeReason;
   let wakeCommentId = "";
+  let retryOfRunId = "";
 
-  if (runId && (!targetIssueId || !wakeReason)) {
+  if (runId && (!targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE)) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
       const snap =
@@ -884,14 +904,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       if (!wakeReason) {
         wakeReason = String(snap.wakeReason || "").trim();
       }
+      retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
       if (!wakeCommentId) {
         wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
       }
     }
   }
 
+  const repairWake = wakeReason === DISPOSITION_REPAIR_WAKE;
   let active = null;
-  if (!targetIssueId) {
+  if (!targetIssueId && !repairWake) {
     let candidateIssues = [];
     const inbox = await paperclipFetch("/agents/me/inbox-lite");
     if (inbox.ok && Array.isArray(inbox.body)) {
@@ -917,6 +939,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
+      ...(repairWake && { dispositionRecorded: false }),
     };
   }
 
@@ -929,7 +952,22 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
+      ...(repairWake && { dispositionRecorded: fullRes.ok }),
     };
+  }
+
+  const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
+  const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
+
+  const canRecordDisposition = ownsActiveIssue(full) &&
+    !(full.conversationAgentId && full.conversationUserId);
+  const result = canRecordDisposition && (repairWake || (!isMentionWakeReason(wakeReason) && !wakeCommentId))
+    ? findCompletedResult(cmts, agentId, repairWake ? full.startedAt : full.executionLockedAt || full.startedAt, retryOfRunId, isLegacyResult)
+    : undefined;
+
+  if (result || (repairWake && !canRecordDisposition)) {
+    const dispositionRecorded = result ? await reportRunResult(full, result.body, "done") : true;
+    return { issue: full, prompt: null, dispositionRecorded, wakeReason };
   }
 
   let projectCwd = fallbackProjectCwd;
@@ -955,8 +993,6 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
       if (matched) projectCwd = matched.trim();
     }
   }
-  const cmtsRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments?order=desc&limit=5`);
-  const cmts = cmtsRes.ok && Array.isArray(cmtsRes.body) ? [...cmtsRes.body] : [];
 
   if (wakeCommentId && !cmts.some((c) => c && String(c.id || "") === wakeCommentId)) {
     const wakeRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}/comments/${encodeURIComponent(wakeCommentId)}`);
@@ -1026,9 +1062,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs }) {
   };
 }
 
+function cleanComment(body) {
+  return stripVTControlCharacters(String(body ?? ""))
+    .replace(/\r\n/g, "\n")
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "")
+    .trim();
+}
+
 export async function postRunComment(issueId, body) {
   if (!issueId || !process.env.PAPERCLIP_RUN_ID?.trim()) return null;
-  const trimmed = String(body ?? "").trim();
+  const trimmed = cleanComment(body);
   if (!trimmed) return null;
   return await paperclipFetch(`/issues/${encodeURIComponent(issueId)}/comments`, {
     method: "POST",
@@ -1163,6 +1206,35 @@ async function triggerPendingApprovalAlert() {
   }
 }
 
+function isInvalidDisposition(result) {
+  return result.status === 422 &&
+    (result.body?.error === "invalid_issue_disposition" || result.body?.code === "invalid_issue_disposition");
+}
+
+// Earlier adapters appended these lines themselves. They are not agent evidence.
+const LEGACY_ADAPTER_PROOF = /^\s*\[PROOF\]\s+command=(?:verify-adapter-completion|read-prior-adapter-result)(?=\s|$)/;
+const AGENT_PROOF_LINE = /^[ \t]*\[PROOF\].+/;
+
+function agentResultText(body) {
+  const cleaned = cleanComment(body);
+  if (hasSensitiveContent(body).blocked || hasSensitiveContent(cleaned).blocked) return null;
+  return cleaned.split("\n").filter((line) => !LEGACY_ADAPTER_PROOF.test(line)).join("\n").trimEnd();
+}
+
+async function findCurrentRunProof(route) {
+  const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
+  const runId = process.env.PAPERCLIP_RUN_ID?.trim();
+  const result = await paperclipFetch(`${route}/comments?order=desc&limit=5`);
+  if (!result.ok || !Array.isArray(result.body)) return undefined;
+  for (const comment of result.body) {
+    if (!comment?.id || comment.deletedAt ||
+      (comment.derivedAuthorAgentId || comment.authorAgentId) !== agentId ||
+      (comment.derivedCreatedByRunId || comment.createdByRunId) !== runId) continue;
+    const proof = agentResultText(comment.body)?.split("\n").find((line) => AGENT_PROOF_LINE.test(line));
+    if (proof) return proof;
+  }
+}
+
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
@@ -1172,9 +1244,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return false;
   }
 
-  const comment = hasSensitiveContent(summary).blocked
-    ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard."
-    : String(summary ?? "").slice(0, 4000);
+  const cleaned = agentResultText(summary);
+  const comment = (cleaned ?? "[paperclip-wrapper] Run output redacted by the secret/PHI guard.").slice(0, 4000);
 
   // Mentions and direct invocations do not own task status. Never publish a late
   // receipt to a task the operator cancelled, completed, paused, or reassigned,
@@ -1215,14 +1286,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return res?.ok === true;
   }
 
-  if (disposition === "blocked") {
-    const isHermesCloud =
-      options?.agentName === "hermes-cloud" ||
-      current.body?.assigneeAgentId === "c0ae8356-0fcb-4a9e-b0ee-261aac71383c";
-    const defaultUnblockAction = isHermesCloud
-      ? "Reconcile the Cloud Hermes run or inbox receipt before resuming."
-      : "Inspect the latest run error or receipt before resuming.";
-    const unblockAction = String(options?.unblockAction || defaultUnblockAction).trim();
+  const recordBlocked = async (owner, unblockAction) => {
     const result = await paperclipFetch(route, {
       method: "PATCH",
       includeRunId: true,
@@ -1230,7 +1294,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         status: "blocked",
         comment,
         unblockDescriptor: {
-          owner: { agentId: current.body.assigneeAgentId },
+          owner,
           action: unblockAction,
         },
       },
@@ -1240,52 +1304,63 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       await postRunComment(issue.id, comment);
     }
     return result.ok === true;
+  };
+
+  const blockForReviewer = () => recordBlocked("board", "Assign a reviewer or provide a review path before resuming.");
+
+  if (disposition === "blocked") {
+    const isHermesCloud =
+      options?.agentName === "hermes-cloud" ||
+      current.body?.assigneeAgentId === "c0ae8356-0fcb-4a9e-b0ee-261aac71383c";
+    const defaultUnblockAction = isHermesCloud
+      ? "Reconcile the Cloud Hermes run or inbox receipt before resuming."
+      : "Inspect the latest run error or receipt before resuming.";
+    const unblockAction = String(options?.unblockAction || defaultUnblockAction).trim();
+    return recordBlocked(options.unblockOwner || { agentId: current.body.assigneeAgentId }, unblockAction);
   }
 
   if (disposition === "done" || disposition === "in_review") {
     const pendingReview = await hasPendingHumanReview(issue.id);
-    if (pendingReview) {
-      const result = await paperclipFetch(route, {
-        method: "PATCH",
-        includeRunId: true,
-        body: { status: "in_review", comment },
-      });
-      if (result.ok) {
+    const moveToReview = (reviewComment) => paperclipFetch(route, {
+      method: "PATCH",
+      includeRunId: true,
+      body: { status: "in_review", comment: reviewComment },
+    });
+    if (pendingReview || disposition === "in_review") {
+      const result = await moveToReview(comment);
+      if (isInvalidDisposition(result)) return blockForReviewer();
+      if (result.ok && pendingReview) {
         await triggerPendingApprovalAlert();
-      } else {
+      } else if (!result.ok) {
         process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}).\n`);
       }
       return result.ok === true;
     }
 
-    const doneRes = await paperclipFetch(route, {
-      method: "PATCH",
-      includeRunId: true,
-      body: { status: "done", comment },
-    });
-    if (doneRes.ok) {
-      return true;
-    }
-
-    // 12 Dec 2026: the guard proxy refuses a final close without structured [PROOF] (HTTP 422). A plain
-    // fallback comment then re-woke the agent and the re-dispatch failed (409 -> blocked). Hand the finished
-    // run to review instead: the board shows it finished, nothing re-wakes, and the proof gate stays intact.
-    if (doneRes.status === 422) {
-      const reviewRes = await paperclipFetch(route, {
+    const proof = cleaned?.split("\n").find((line) => AGENT_PROOF_LINE.test(line)) ??
+      await findCurrentRunProof(route);
+    if (proof && proof.length <= 4000) {
+      const prefix = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
+      const doneComment = comment.split("\n").includes(proof) ? comment : [prefix, proof].filter(Boolean).join("\n\n");
+      const doneRes = await paperclipFetch(route, {
         method: "PATCH",
         includeRunId: true,
-        body: {
-          status: "in_review",
-          comment: `${comment}\n\n[paperclip-wrapper] Run finished OK. Paperclip needs structured [PROOF] to mark it done, so it is waiting for review.`,
-        },
+        body: { status: "done", comment: doneComment },
       });
-      if (reviewRes.ok) return true;
-      process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status}).\n`);
+      if (doneRes.ok) return true;
+      if (isInvalidDisposition(doneRes)) return blockForReviewer();
+      if (doneRes.status !== 422) {
+        process.stderr.write(`[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status}); posting comment.\n`);
+        await postRunComment(issue.id, comment);
+        return false;
+      }
     }
 
-    process.stderr.write(
-      `[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status}); posting comment.\n`,
-    );
+    const reviewNote = "[paperclip-wrapper] Run finished. Paperclip needs structured proof to mark it done, so it is waiting for review.";
+    const reviewRes = await moveToReview(`${comment.slice(0, 4000 - reviewNote.length - 2)}\n\n${reviewNote}`);
+    if (reviewRes.ok) return true;
+    if (isInvalidDisposition(reviewRes)) return blockForReviewer();
+    process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status}); posting comment.\n`);
     await postRunComment(issue.id, comment);
     return false;
   }

@@ -28,6 +28,7 @@ if (parsed.checkOnly || parsed.dryRun) {
 
 const startedAt = Date.now();
 const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
 if (!brief.issue?.id) {
   process.stdout.write(
     `${JSON.stringify({ ok: true, wrapper: "run-claude-desktop", skipped: "no_assigned_issue" })}\n`,

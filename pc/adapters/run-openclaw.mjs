@@ -150,7 +150,7 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         if (replyClass === "blocked") {
           reportsBlocked = true;
           explicitlyCompleted = false;
-        } else if (replyClass === "needs_input" || replyClass === "incomplete") {
+        } else if (replyClass !== "done" && replyClass !== "empty") {
           reportsBlocked = false;
           explicitlyCompleted = false;
         } else {
@@ -172,16 +172,15 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         : explicitlyCompleted
           ? "Completed"
           : "Reply received (not marked done)";
-      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${(replyStr || stdout).slice(0, 3000)}`;
+      const reply = replyStr || stdout;
+      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${explicitlyCompleted ? reply : reply.slice(0, 3000)}`;
     } else {
       const rawOut = (stdout || "").trim();
       const replyClass = classifyOpenClawReply(rawOut, issueIdentifier);
       reportsBlocked = replyClass === "blocked";
-      explicitlyCompleted =
-        !reportsBlocked &&
-        replyClass === "done" &&
-        /\b(?:DONE|COMPLETED|VERIFIED|PASS)\b/i.test(rawOut);
-      summary = `[openclaw-${target}] Run finished (no structured completion marker):\n${(rawOut || "(no stdout)").slice(0, 3000)}`;
+      explicitlyCompleted = replyClass === "done";
+      const outcomeLabel = reportsBlocked ? "Run reported blocked" : explicitlyCompleted ? "Completed" : "Reply received (not marked done)";
+      summary = `[openclaw-${target}] ${outcomeLabel}:\n${explicitlyCompleted ? rawOut : (rawOut || "(no stdout)").slice(0, 3000)}`;
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
@@ -218,6 +217,16 @@ if (parsed.helpOnly) {
   process.stdout.write("Usage: node run-openclaw.mjs [--target local|cloud] [--prompt TEXT] [--session SLUG] [--check] [--dry-run]\n");
   process.exit(0);
 }
+
+const startedAt = Date.now();
+const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
+  parsedArgs: parsed,
+  isLegacyResult: (body) => {
+    const oldReply = body.match(/^\[openclaw-(?:local|cloud)\] Run finished \(no structured completion marker\):\n([\s\S]+)$/i);
+    return Boolean(oldReply && oldReply[1] !== "(no stdout)" && classifyOpenClawReply(oldReply[1]) === "done");
+  },
+});
+if (brief?.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
 
 const hasTrayRoute = existsSync(OPENCLAW_TASK_JS) && existsSync(TRAY_GATEWAYS_JSON);
 const hasDpapiRoute = existsSync(DPAPI_TASK_PY) && existsSync(DPAPI_DEVICE_FILE) && existsSync(DPAPI_CLOUD_KEY);
@@ -304,8 +313,6 @@ if (parsed.dryRun) {
   process.exit(res.exitCode);
 }
 
-const startedAt = Date.now();
-const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
 if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(String(brief.issue.status).toLowerCase())) {
   recordBridgeTelemetry({
     adapter: "run-openclaw",

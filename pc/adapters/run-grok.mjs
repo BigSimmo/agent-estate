@@ -76,6 +76,7 @@ if (!isPaperclipMode) {
 
   const startedAt = Date.now();
   const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-grok", skipped: "no_assigned_issue" })}\n`);
@@ -170,7 +171,7 @@ if (!isPaperclipMode) {
 
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
-      ? `[grokbot] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      ? `[grokbot] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
       : `[grokbot] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[grokbot] Run completed (output redacted by secret/PHI guard).";

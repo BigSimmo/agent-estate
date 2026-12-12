@@ -91,6 +91,7 @@ if (!isPaperclipMode) {
 
   const startedAt = Date.now();
   const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-agy", skipped: "no_assigned_issue" }) + "\n");
@@ -209,7 +210,7 @@ if (!isPaperclipMode) {
   if (brief.issue?.id) {
     let summary =
       effectiveExitCode === 0 && !res.timedOut
-        ? `[antigravity] Completed run:\n${(trimmedStdout || "(no stdout)").slice(0, 3000)}`
+        ? `[antigravity] Completed run:\n${trimmedStdout || "(no stdout)"}`
         : silentHeadlessFailure
           ? `[antigravity] Run produced no stdout (exit 0; headless error):\n${trimmedStderr.slice(0, 1500)}`
           : `[antigravity] Run exited ${effectiveExitCode}:\n${(trimmedStderr || trimmedStdout || "(no output)").slice(0, 1500)}`;
