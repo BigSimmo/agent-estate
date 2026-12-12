@@ -1,0 +1,273 @@
+import { existsSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { runCliWrapper } from "./spawn-wrapper.mjs";
+import {
+  checkAndAdvanceRoute,
+  execChecked,
+  hasSensitiveContent,
+  isMentionWakeReason,
+  ownsActiveIssue,
+  parseWrapperArgs,
+  reportRunResult,
+  recordBridgeTelemetry,
+  resolvePaperclipTaskBrief,
+} from "./paperclip-run-helper.mjs";
+
+function parseSemverParts(name) {
+  const match = String(name || "").trim().match(/^v?(\d+(?:\.\d+)*)/i);
+  if (!match) return [0];
+  return match[1].split(".").map((part) => Number.parseInt(part, 10) || 0);
+}
+
+function compareSemverDesc(a, b) {
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const diff = (b[i] || 0) - (a[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function resolveClaudeExe() {
+  const candidates = [];
+  const direct = "C:\\Users\\joshs\\.local\\bin\\claude.exe";
+  if (existsSync(direct)) {
+    candidates.push({ path: direct, semver: [0], priority: 1 });
+  }
+
+  const desktopBase = "C:\\Users\\joshs\\AppData\\Roaming\\Claude\\claude-code";
+  if (existsSync(desktopBase)) {
+    try {
+      for (const ver of readdirSync(desktopBase, { withFileTypes: true })) {
+        if (!ver.isDirectory()) continue;
+        const verDir = path.join(desktopBase, ver.name);
+        const semver = parseSemverParts(ver.name);
+        const directExe = path.join(verDir, "claude.exe");
+        if (existsSync(directExe)) {
+          candidates.push({ path: directExe, semver, priority: 2 });
+        }
+        for (const sub of readdirSync(verDir, { withFileTypes: true })) {
+          if (!sub.isDirectory()) continue;
+          const nestedExe = path.join(verDir, sub.name, "claude.exe");
+          if (existsSync(nestedExe)) {
+            candidates.push({ path: nestedExe, semver, priority: 0 });
+          }
+        }
+      }
+    } catch {
+      // Fall back to PATH below if scanning desktop binaries fails.
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => compareSemverDesc(a.semver, b.semver) || b.priority - a.priority || b.path.localeCompare(a.path));
+    return candidates[0].path;
+  }
+  return "claude.exe";
+}
+
+const DEFAULT_CLAUDE_MODEL = "sonnet";
+
+function hasCliFlag(args, flagNames) {
+  return args.some((arg) =>
+    flagNames.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
+  );
+}
+
+const claudeExe = resolveClaudeExe();
+const rawArgs = process.argv.slice(2);
+const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--paperclip", "--help", "-h"]);
+const isPaperclipMode =
+  process.env.PAPERCLIP_WRAPPER_DRY_RUN !== "1" &&
+  (rawArgs.length === 0 ||
+    (rawArgs.some((a) => paperclipWrapperFlags.has(a)) && !rawArgs.includes("--version") && !rawArgs.includes("-v")));
+
+if (!isPaperclipMode) {
+  runCliWrapper({
+    executable: claudeExe,
+    prefixArgs: [],
+  });
+} else {
+  const parsed = parseWrapperArgs(rawArgs.filter((a) => a !== "--paperclip"));
+  if (parsed.helpOnly) {
+    process.stdout.write("Usage: node run-claude.mjs [--prompt TEXT] [--dry-run] | [raw claude args]\n");
+    process.exit(0);
+  }
+
+  const claudeModel = process.env.PAPERCLIP_CLAUDE_MODEL?.trim() || DEFAULT_CLAUDE_MODEL;
+  const claudeEffort = process.env.PAPERCLIP_CLAUDE_EFFORT?.trim() || "";
+  const modelLabel = claudeEffort ? `${claudeModel}:${claudeEffort}` : claudeModel;
+
+  const buildClaudeArgs = (promptText, forwardedArgs = []) => {
+    const safeForwarded = [];
+    for (let i = 0; i < forwardedArgs.length; i += 1) {
+      const arg = forwardedArgs[i];
+      if (arg === "--dangerously-skip-permissions") continue;
+      if (arg === "--permission-mode" && i + 1 < forwardedArgs.length) {
+        if (/^bypasspermissions$/i.test(forwardedArgs[i + 1])) {
+          i += 1;
+          continue;
+        }
+      }
+      if (/^--permission-mode=bypasspermissions$/i.test(arg)) continue;
+      safeForwarded.push(arg);
+    }
+    const args = ["-p", promptText, "--output-format", "text"];
+    if (!hasCliFlag(safeForwarded, ["--permission-mode"])) {
+      args.push("--permission-mode", "auto");
+    }
+    args.push(...safeForwarded);
+    if (!hasCliFlag(args, ["--model"])) {
+      args.push("--model", claudeModel);
+    }
+    if (claudeEffort && !hasCliFlag(args, ["--effort"])) {
+      args.push("--effort", claudeEffort);
+    }
+    return args;
+  };
+
+  if (parsed.dryRun) {
+    const dryPrompt = parsed.promptArg || "<prompt>";
+    const forwardedArgs = parsed.promptArg ? parsed.extraArgs : [];
+    const res = await execChecked({
+      executable: claudeExe,
+      args: buildClaudeArgs(dryPrompt, forwardedArgs),
+      defaultTimeoutMs: 600_000,
+      dryRun: true,
+      dryRunMeta: {
+        wrapper: "run-claude",
+        claudeExe,
+        model: claudeModel,
+        ...(claudeEffort ? { effort: claudeEffort } : {}),
+      },
+    });
+    process.exit(res.exitCode);
+  }
+
+  if (claudeExe !== "claude.exe" && !existsSync(claudeExe)) {
+    process.stderr.write(`Claude executable not found: ${claudeExe}\n`);
+    process.exit(127);
+  }
+
+  const startedAt = Date.now();
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  if (!prompt) {
+    process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-claude", skipped: "no_assigned_issue" }) + "\n");
+    process.exit(0);
+  }
+
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+    process.stdout.write('{"ok":true,"wrapper":"run-claude","skipped":"issue_not_owned"}\n');
+    process.exit(0);
+  }
+
+  // 12 Dec 2026 (ai-rules PR 312): exclusion-aware label check for the dispatch guard only.
+  // If the shared module cannot load, the guard stays strict.
+  let labelCheck = null;
+  try {
+    ({ firstBlocking: labelCheck } = await import("file:///C:/Users/joshs/ai-rules/cloud-dispatch-labels.mjs"));
+  } catch {
+    labelCheck = null;
+  }
+  const guard = hasSensitiveContent(prompt, { labelCheck });
+  if (guard.blocked) {
+    process.stderr.write(`[run-claude] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-claude",
+      model: modelLabel,
+      transport: "local_cli",
+      outcome: `blocked_${guard.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "claude-cli",
+    });
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[claude-cli] Dispatch blocked by safety guard (${guard.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const route = checkAndAdvanceRoute({
+    caller: "paperclip",
+    target: "claude-cli",
+    prompt,
+    env: process.env,
+  });
+  if (!route.allowed) {
+    process.stderr.write(`[run-claude] Blocked dispatch by route guard: ${route.reason}\n`);
+    recordBridgeTelemetry({
+      adapter: "run-claude",
+      model: modelLabel,
+      transport: "route-guard",
+      outcome: `blocked_route_${route.reason}`,
+      exitCode: 2,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "claude-cli",
+      ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+    });
+    if (brief.issue?.id) {
+      const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
+      await reportRunResult(
+        brief.issue,
+        `${prefix}[claude-cli] Dispatch blocked by route guard (${route.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  const res = await execChecked({
+    executable: claudeExe,
+    args: buildClaudeArgs(prompt, forwardedArgs),
+    env: childEnv,
+    cwd: brief.projectCwd,
+    defaultTimeoutMs: 600_000,
+  });
+
+  const silentFailure =
+    res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
+  const effectiveExitCode = silentFailure ? 1 : res.exitCode;
+
+  recordBridgeTelemetry({
+    adapter: "run-claude",
+    model: modelLabel,
+    transport: "local_cli",
+    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
+    exitCode: effectiveExitCode,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "claude-cli",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+
+  if (brief.issue?.id) {
+    let summary = effectiveExitCode === 0
+      ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim().slice(0, 3000)}`
+      : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    if (hasSensitiveContent(summary).blocked) {
+      summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
+    }
+    if (route.routePresent && route.envelope) {
+      summary = `${route.envelope}\n${summary}`;
+    }
+    await reportRunResult(
+      brief.issue,
+      summary,
+      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      { wakeReason: brief.wakeReason },
+    );
+  }
+
+  process.exit(effectiveExitCode);
+}
