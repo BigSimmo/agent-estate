@@ -150,7 +150,7 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         if (replyClass === "blocked") {
           reportsBlocked = true;
           explicitlyCompleted = false;
-        } else if (replyClass === "needs_input" || replyClass === "incomplete") {
+        } else if (replyClass !== "done" && replyClass !== "empty") {
           reportsBlocked = false;
           explicitlyCompleted = false;
         } else {
@@ -177,11 +177,9 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
       const rawOut = (stdout || "").trim();
       const replyClass = classifyOpenClawReply(rawOut, issueIdentifier);
       reportsBlocked = replyClass === "blocked";
-      explicitlyCompleted =
-        !reportsBlocked &&
-        replyClass === "done" &&
-        /\b(?:DONE|COMPLETED|VERIFIED|PASS)\b/i.test(rawOut);
-      summary = `[openclaw-${target}] Run finished (no structured completion marker):\n${(rawOut || "(no stdout)").slice(0, 3000)}`;
+      explicitlyCompleted = replyClass === "done";
+      const outcomeLabel = reportsBlocked ? "Run reported blocked" : explicitlyCompleted ? "Completed" : "Reply received (not marked done)";
+      summary = `[openclaw-${target}] ${outcomeLabel}:\n${(rawOut || "(no stdout)").slice(0, 3000)}`;
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
