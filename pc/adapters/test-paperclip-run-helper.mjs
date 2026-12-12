@@ -400,7 +400,7 @@ for (const [wakeReason, proof, expectedStatus] of [
   });
 }
 
-test("a repair without a result from this agent and checkout builds the normal dispatch prompt", async () => {
+test("a repair without a result from this agent and checkout never re-runs the job", async () => {
   const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z", description: "Dispatch this job again." });
   await withMockPaperclip((method, url) => {
     if (url === `/api/heartbeat-runs/${RUN_ID}`) {
@@ -419,10 +419,10 @@ test("a repair without a result from this agent and checkout builds the normal d
     return { status: 404 };
   }, async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
-    assert.match(brief.prompt, /Dispatch this job again/);
-    assert.equal(brief.dispositionRecorded, undefined);
-    assert.equal(requests.some(({ method }) => method === "PATCH"), false);
-    assert.equal(requests.some(({ url }) => url.endsWith("/documents")), true);
+    assert.equal(brief.prompt, null);
+    assert.equal(brief.dispositionRecorded, false);
+    assert.equal(requests.some(({ method }) => method === "PATCH" || method === "POST"), false);
+    assert.equal(requests.some(({ url }) => url.endsWith("/documents")), false);
   });
 });
 
@@ -465,7 +465,7 @@ test("passes through proof from a comment written by this agent in the current r
 });
 
 for (const pending of [false, true]) {
-  test(`invalid review disposition blocks with board ownership (pending=${pending})`, async () => {
+  test(`invalid review disposition blocks naming the agent itself (pending=${pending})`, async () => {
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url, body) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
@@ -481,7 +481,7 @@ for (const pending of [false, true]) {
       const patches = requests.filter(({ method }) => method === "PATCH").map(({ body }) => body);
       assert.deepEqual(patches.map(({ status }) => status), ["in_review", "blocked"]);
       const blocked = patches.at(-1);
-      assert.equal(blocked.unblockDescriptor.owner, "board");
+      assert.deepEqual(blocked.unblockDescriptor.owner, { agentId: AGENT_ID });
       assert.match(blocked.unblockDescriptor.action, /reviewer/i);
       assert.doesNotMatch(blocked.unblockDescriptor.action, /[\r\n]/);
       assert.match(blocked.comment, /Result is ready/);
@@ -516,3 +516,90 @@ test("an explicit repair wake never dispatches a forwarded prompt when the issue
     assert.equal(brief.dispositionRecorded, false);
   });
 });
+
+function repairHandler(issue, commentsReply, extra = () => undefined) {
+  return (method, url, body) => {
+    if (url === `/api/heartbeat-runs/${RUN_ID}`) {
+      return { body: { contextSnapshot: {
+        issueId: ISSUE_ID, wakeReason: "issue_disposition_repair", retryOfRunId: "earlier-run",
+      } } };
+    }
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (url.includes("/comments?")) return commentsReply(url);
+    return extra(method, url, body) ?? { status: 404 };
+  };
+}
+
+test("a repair wake fails closed when the comment list cannot be read", async () => {
+  const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z", description: "Dispatch this job again." });
+  await withMockPaperclip(repairHandler(issue, () => ({ status: 503, body: { error: "unavailable" } })), async (requests) => {
+    const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+    assert.equal(brief.prompt, null);
+    assert.equal(brief.dispositionRecorded, false);
+    assert.equal(requests.some(({ method }) => method === "PATCH" || method === "POST"), false);
+  });
+});
+
+test("a repair wake finds a receipt older than the newest five comments", async () => {
+  const checkedOutAt = "2026-12-12T01:00:00Z";
+  const issue = makeBaseIssue({ startedAt: checkedOutAt });
+  const result = `[hermes-local] Completed run:\nWork finished.\n${PROOF}`;
+  const chatter = Array.from({ length: 8 }, (_, i) => ({
+    id: `chatter-${i}`, authorAgentId: "another-agent", createdByRunId: "x",
+    createdAt: `2026-12-12T01:1${i}:00Z`, body: "progress note",
+  })).reverse();
+  await withMockPaperclip(repairHandler(issue, (url) => {
+    const limit = Number(new URL(url, "http://x").searchParams.get("limit"));
+    const all = [...chatter, { id: "result-1", authorAgentId: AGENT_ID, createdByRunId: "earlier-run",
+      createdAt: "2026-12-12T01:01:00Z", body: result }];
+    return { body: all.slice(0, limit) };
+  }, (method, url) => {
+    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (method === "PATCH") return { body: { ...issue, status: "done" } };
+  }), async (requests) => {
+    const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+    assert.equal(brief.prompt, null);
+    assert.equal(brief.dispositionRecorded, true);
+    const patches = requests.filter(({ method }) => method === "PATCH");
+    assert.equal(patches.length, 1);
+    assert.equal(patches[0].body.status, "done");
+  });
+});
+
+for (const proof of [
+  "[PROOF] command=node scripts/prod.mjs status verified_at=2026-12-12T12:03:01Z scope=preflight-only",
+  "[PROOF] command=deploy --check scope=dry-run exit_code=0",
+]) {
+  test(`a preflight or dry-run proof never marks done (${proof.slice(-24)})`, async () => {
+    const issue = makeBaseIssue();
+    await withMockPaperclip((method, url) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+      if (url.includes("/comments?")) return { body: [] };
+      if (method === "PATCH") return { body: {} };
+      return { status: 404 };
+    }, async (requests) => {
+      assert.equal(await reportRunResult(issue, `[hermes-local] Completed run:\nNot deployed.\n${proof}`, "done"), true);
+      const patches = requests.filter(({ method }) => method === "PATCH");
+      assert.deepEqual(patches.map(({ body }) => body.status), ["in_review"]);
+    });
+  });
+}
+
+for (const status of [403, 409]) {
+  test(`a ${status} refusal of a status change posts no fallback comment`, async () => {
+    const issue = makeBaseIssue();
+    for (const disposition of ["done", "blocked"]) {
+      await withMockPaperclip((method, url) => {
+        if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+        if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+        if (method === "PATCH") return { status, body: { error: "refused" } };
+        if (method === "POST") return { body: { id: "c" } };
+        return { status: 404 };
+      }, async (requests) => {
+        assert.equal(await reportRunResult(issue, `[codex] Finished\n${PROOF}`, disposition), false);
+        assert.equal(requests.some(({ method }) => method === "POST"), false);
+      });
+    }
+  });
+}
