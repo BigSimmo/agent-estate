@@ -413,3 +413,29 @@ test("a repair without an eligible result blocks without redispatching", async (
     assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
   });
 });
+
+for (const pending of [false, true]) {
+  test(`invalid review disposition blocks with board ownership (pending=${pending})`, async () => {
+    const issue = makeBaseIssue();
+    await withMockPaperclip((method, url, body) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (url.endsWith("/approvals")) return { body: [] };
+      if (url.endsWith("/interactions")) return { body: pending
+        ? [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] : [] };
+      if (body?.status === "done") return { status: 422, body: { error: "quality_review_required" } };
+      if (body?.status === "in_review") return { status: 422, body: { error: "invalid_issue_disposition" } };
+      if (body?.status === "blocked") return { body: { ...issue, status: "blocked" } };
+      return { status: 404 };
+    }, async (requests) => {
+      assert.equal(await reportRunResult(issue, "Result is ready", "done"), true);
+      const patches = requests.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+      assert.deepEqual(patches.map(({ status }) => status), pending ? ["in_review", "blocked"] : ["done", "in_review", "blocked"]);
+      const blocked = patches.at(-1);
+      assert.equal(blocked.unblockDescriptor.owner, "board");
+      assert.match(blocked.unblockDescriptor.action, /reviewer/i);
+      assert.doesNotMatch(blocked.unblockDescriptor.action, /[\r\n]/);
+      assert.match(blocked.comment, /Result is ready/);
+      assert.equal(requests.some(({ method }) => method === "POST"), false);
+    });
+  });
+}

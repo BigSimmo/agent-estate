@@ -1201,6 +1201,11 @@ async function triggerPendingApprovalAlert() {
   }
 }
 
+function isInvalidDisposition(result) {
+  return result.status === 422 &&
+    (result.body?.error === "invalid_issue_disposition" || result.body?.code === "invalid_issue_disposition");
+}
+
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
@@ -1253,14 +1258,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return res?.ok === true;
   }
 
-  if (disposition === "blocked") {
-    const isHermesCloud =
-      options?.agentName === "hermes-cloud" ||
-      current.body?.assigneeAgentId === "c0ae8356-0fcb-4a9e-b0ee-261aac71383c";
-    const defaultUnblockAction = isHermesCloud
-      ? "Reconcile the Cloud Hermes run or inbox receipt before resuming."
-      : "Inspect the latest run error or receipt before resuming.";
-    const unblockAction = String(options?.unblockAction || defaultUnblockAction).trim();
+  const recordBlocked = async (owner, unblockAction) => {
     const result = await paperclipFetch(route, {
       method: "PATCH",
       includeRunId: true,
@@ -1268,7 +1266,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         status: "blocked",
         comment,
         unblockDescriptor: {
-          owner: options.unblockOwner || { agentId: current.body.assigneeAgentId },
+          owner,
           action: unblockAction,
         },
       },
@@ -1278,6 +1276,19 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       await postRunComment(issue.id, comment);
     }
     return result.ok === true;
+  };
+
+  const blockForReviewer = () => recordBlocked("board", "Assign a reviewer or provide a review path before resuming.");
+
+  if (disposition === "blocked") {
+    const isHermesCloud =
+      options?.agentName === "hermes-cloud" ||
+      current.body?.assigneeAgentId === "c0ae8356-0fcb-4a9e-b0ee-261aac71383c";
+    const defaultUnblockAction = isHermesCloud
+      ? "Reconcile the Cloud Hermes run or inbox receipt before resuming."
+      : "Inspect the latest run error or receipt before resuming.";
+    const unblockAction = String(options?.unblockAction || defaultUnblockAction).trim();
+    return recordBlocked(options.unblockOwner || { agentId: current.body.assigneeAgentId }, unblockAction);
   }
 
   if (disposition === "done" || disposition === "in_review") {
@@ -1288,6 +1299,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         includeRunId: true,
         body: { status: "in_review", comment },
       });
+      if (isInvalidDisposition(result)) return blockForReviewer();
       if (result.ok) {
         await triggerPendingApprovalAlert();
       } else {
@@ -1309,9 +1321,9 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       return true;
     }
 
-    // 12 Dec 2026: the guard proxy refuses a final close without structured [PROOF] (HTTP 422). A plain
-    // fallback comment then re-woke the agent and the re-dispatch failed (409 -> blocked). Hand the finished
-    // run to review instead: the board shows it finished, nothing re-wakes, and the proof gate stays intact.
+    if (isInvalidDisposition(doneRes)) return blockForReviewer();
+
+    // Preserve the review handoff when the final close needs further evidence.
     if (doneRes.status === 422) {
       const reviewRes = await paperclipFetch(route, {
         method: "PATCH",
@@ -1322,6 +1334,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         },
       });
       if (reviewRes.ok) return true;
+      if (isInvalidDisposition(reviewRes)) return blockForReviewer();
       process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status}).\n`);
     }
 
