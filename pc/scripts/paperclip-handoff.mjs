@@ -16,6 +16,7 @@ const DEFAULT_API_URL = 'https://paperclip-mcp.joshsimpson.me';
 const AUTH_SCHEME = ['Bear', 'er'].join('');
 const PCP_TOKEN_PREFIX = ['pcp', '_'].join('');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REQUEST_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IDENTIFIER_RE = /^[A-Z][A-Z0-9]+-\d+$/i;
 const HANDOFF_UUID_NAMESPACE = 'a1e1d3e0-7ed8-4e12-9f0a-0c05e11ed8e4';
 
@@ -63,7 +64,7 @@ export function checkFourLineReceipt(text) {
 
 export function buildCreateClientRequestId({ fromAgent, toAgent, projectName, title, parent = '', handoffId = '', explicitId = '' } = {}) {
   if (explicitId) {
-    if (!UUID_RE.test(explicitId)) throw new Error('--client-request-id must be a valid UUID');
+    if (!REQUEST_UUID_RE.test(explicitId)) throw new Error('--client-request-id must be a valid UUID');
     return explicitId.toLowerCase();
   }
   if (handoffId) {
@@ -323,7 +324,8 @@ async function runHandoff(cfg, flags) {
   if (flags.resume !== undefined) {
     throw new Error('Wake-only recovery is disabled. Verify Paperclip’s assignment wake for this issue and generation.');
   }
-  if (!UUID_RE.test(attemptId) || (resume && (!flags['attempt-id'] || !/^(0|[1-9][0-9]*)$/.test(flags['source-version']) ||
+  if (!REQUEST_UUID_RE.test(attemptId)) throw new Error('--attempt-id must be a valid UUID');
+  if ((resume && (!flags['attempt-id'] || !/^(0|[1-9][0-9]*)$/.test(flags['source-version']) ||
         !Number.isSafeInteger(sourceVersion))) ||
       ((resumeCommentId || releasedAt) && !resume) ||
       (resumeCommentId && !UUID_RE.test(resumeCommentId)) ||
