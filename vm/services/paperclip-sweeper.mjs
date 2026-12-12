@@ -415,7 +415,8 @@ export async function sweepOnce(options = {}) {
   const automationKey = options.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? 'automation-key';
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
-  const dryRun = options.dryRun !== false;
+  const dryRun = Boolean(options.dryRun);
+  const applyUsageRetry = !dryRun && options.applyUsageRetry === true;
 
   const authHeaders = {
     authorization: `Bearer ${automationKey}`,
@@ -442,6 +443,16 @@ export async function sweepOnce(options = {}) {
   // 1. Check expired leases from sidecar -> POST /admin/force-release -> requeue
   const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders);
   const activeLeases = Array.isArray(statusRes.json?.activeLeases) ? statusRes.json.activeLeases : [];
+  const expiredLeases = activeLeases.filter((lease) => lease.expiresAt <= nowMs);
+  const releaseExpiredLease = async (lease) => {
+    report.forceReleased.push(lease.leaseId);
+    if (dryRun) return;
+    await httpJson(sidecarHost, sidecarPort, 'POST', '/admin/force-release', sidecarHeaders, {
+      leaseId: lease.leaseId,
+      issueId: lease.issueId,
+      reason: 'sweeper_expired_lease',
+    });
+  };
   // 2. Fetch OPEN issues only (done/cancelled are fetched separately, only for the Sunday spot-audit)
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
@@ -459,28 +470,20 @@ export async function sweepOnce(options = {}) {
   if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
   const issues = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
 
-  // Blocked issues use the proof and usage checks below before any status changes.
+  // Blocked issues use the proof and usage checks below before releasing leases.
   const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
-  for (const lease of activeLeases) {
+  for (const lease of expiredLeases) {
     if (blockedIds.has(lease.issueId)) continue;
-    if (lease.expiresAt <= nowMs) {
-      report.forceReleased.push(lease.leaseId);
-      if (!dryRun) {
-        await httpJson(sidecarHost, sidecarPort, 'POST', '/admin/force-release', sidecarHeaders, {
-          leaseId: lease.leaseId,
-          issueId: lease.issueId,
-          reason: 'sweeper_expired_lease',
-        });
-        await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
-          status: 'todo',
-        });
-        report.requeued.push(lease.issueId);
-      }
+    await releaseExpiredLease(lease);
+    if (!dryRun) {
+      await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
+        status: 'todo',
+      });
+      report.requeued.push(lease.issueId);
     }
   }
 
   Object.assign(report, staleDigestLists(issues, nowMs));
-  const digestOnly = new Set(report.stale48h);
 
   const agentsRes = companyId
     ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/agents`, authHeaders)
@@ -548,7 +551,7 @@ export async function sweepOnce(options = {}) {
       if (usage === 'retry') {
         const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
         report.usageRetries.push(entry);
-        if (!dryRun) {
+        if (applyUsageRetry) {
           // Persist before the write so an interrupted sweep cannot repeat this attempt.
           state.usageRetries ??= {};
           state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
@@ -556,10 +559,20 @@ export async function sweepOnce(options = {}) {
           const result = await httpJson(paperclipHost, paperclipPort, 'PATCH',
             `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'todo' });
           entry.httpStatus = result.statusCode;
-          if (result.statusCode >= 200 && result.statusCode < 300) report.requeued.push(issue.id);
+          if (result.statusCode >= 200 && result.statusCode < 300) {
+            report.requeued.push(issue.id);
+            continue;
+          }
         }
       }
-      continue;
+    }
+
+    if (issue.status === 'blocked') {
+      // Clear abandoned checkouts while preserving the blocked status.
+      for (const lease of expiredLeases) {
+        if (lease.issueId === issue.id) await releaseExpiredLease(lease);
+      }
+      if (usage) continue;
     }
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
@@ -589,8 +602,6 @@ export async function sweepOnce(options = {}) {
         continue;
       }
     }
-
-    if (digestOnly.has(issue.identifier || issue.id)) continue;
 
     // 2c. Re-wake stale agent work / escalate everything else that is going stale.
     const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue);
@@ -667,7 +678,7 @@ export async function sweepOnce(options = {}) {
       ['Could not check proof', report.proofChecksUnavailable],
       ['Could not check usage limits', report.usageChecksUnavailable],
       ['7 days stale — Josh’s list', report.stale7d],
-      ['72 hours stale — digest only (automation cannot comment)', report.stale72h],
+      ['72 hours stale', report.stale72h],
       ['48 hours stale', report.stale48h],
     ]) {
       if (ids.length) report.digest += `\n${label} — ${ids.join(', ')}`;
@@ -722,8 +733,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] ESTOP active (${estop.reason}); skipping sweep`);
       return Promise.resolve();
     }
-    const dry = !process.argv.includes('--apply') || process.argv.includes('--dry-run');
-    return sweepOnce({ dryRun: dry, forceDigest: process.argv.includes('--force-digest') && dry })
+    const dry = process.argv.includes('--dry-run');
+    return sweepOnce({
+      dryRun: dry,
+      forceDigest: process.argv.includes('--force-digest') && dry,
+      applyUsageRetry: process.argv.includes('--apply-usage-retry'),
+    })
       .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, digest: r.digest ? r.digest.slice(0, 600) : null })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
