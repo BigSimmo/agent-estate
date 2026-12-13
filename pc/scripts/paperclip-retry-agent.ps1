@@ -119,7 +119,10 @@ function Get-DeadCheckpointState {
 $bearer = 'Bear' + 'er'
 $headers = @{ Authorization = "$bearer $(Get-BoardKey)" }
 $companies = @((Invoke-RestMethod -Method Get -Uri "$apiBase/companies" -Headers $headers -TimeoutSec 10) | ForEach-Object { $_ })
-$cid = $companies[0].id
+# 13 Dec 2026: companies[0] was a stale company; prefer the configured id, then Josh Agents (JOSA), then the first.
+$cid = $env:PAPERCLIP_COMPANY_ID
+if (-not $cid) { $cid = ($companies | Where-Object { $_.issuePrefix -eq 'JOSA' -or $_.name -eq 'Josh Agents' } | Select-Object -First 1).id }
+if (-not $cid) { $cid = '9ce3e1b6-321c-44a2-9d62-f9a2956dbf01' }
 if (-not $cid) { throw 'No Paperclip company id returned.' }
 
 $agents = @((Invoke-RestMethod -Method Get -Uri "$apiBase/companies/$cid/agents" -Headers $headers -TimeoutSec 10) | ForEach-Object { $_ })
