@@ -1,5 +1,7 @@
 ' Notion -> Paperclip -> Hermes Cloud coding dispatch detached launcher (non-elevated, hidden window)
 Option Explicit
+' JOSA-501 (13 Dec 2026): dot Task Ledger archived read-only; ledger writes off.
+WScript.Quit 0
 Dim sh, fso, cmd, code, logDir, outLog, errRunLog, errArchive, stderrText, f, outStream
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
