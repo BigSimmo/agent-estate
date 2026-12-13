@@ -378,7 +378,7 @@ test("P1-2: run-claude uses --permission-mode auto (never bypassPermissions) and
   assert.ok(agyJson.args.includes("--new-project"));
 });
 
-test("P1-2: run-openclaw waits < 240s provision-org timeout and openclaw-dpapi-task handles 50-msg window slide & pending on poll error", () => {
+test("P1-2: run-openclaw waits < 900s provision-org timeout and openclaw-dpapi-task handles 50-msg window slide & pending on poll error", () => {
   const ocDry = spawnSync(process.execPath, [OPENCLAW_ADAPTER, "--dry-run", "--prompt", "ping", "--target", "cloud"], {
     encoding: "utf8",
     windowsHide: true,
@@ -387,8 +387,8 @@ test("P1-2: run-openclaw waits < 240s provision-org timeout and openclaw-dpapi-t
   const ocJson = JSON.parse(ocDry.stdout.trim());
   const waitIdx = ocJson.args.indexOf("--wait");
   assert.ok(waitIdx !== -1);
-  assert.ok(Number(ocJson.args[waitIdx + 1]) < 240);
-  assert.ok(ocJson.timeoutMs < 240_000);
+  assert.ok(Number(ocJson.args[waitIdx + 1]) < 900);
+  assert.ok(ocJson.timeoutMs < 900_000);
 
   const pyCode = [
     "import importlib.util, sys",

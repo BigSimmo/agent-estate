@@ -281,13 +281,14 @@ const DPAPI_CLOUD_KEY = "C:\\Users\\joshs\\Tools\\OpenClaw\\CloudConnection\\clo
 
 // Single relay gateway (ws://127.0.0.1:18889) serves both local and cloud OpenClaw
 // personas via --from/--session routing; downstream scripts do not take --target.
-// Keep --wait (180s) + wrapper timeout (210s) strictly below provision-org.mjs's
-// timeoutSec (240s) so Paperclip never kills the adapter before pending:true emits.
-const parsedWaitSec = Number(process.env.PAPERCLIP_OPENCLAW_WAIT_SEC || 180);
+// Keep --wait (780s) + wrapper timeout (840s) strictly below provision-org.mjs's
+// timeoutSec (900s, JOSA-397, josh 13 Dec) so Paperclip never kills the adapter before
+// pending:true emits. Longer runs are re-attached on the next wake by run token.
+const parsedWaitSec = Number(process.env.PAPERCLIP_OPENCLAW_WAIT_SEC || 780);
 const OPENCLAW_WAIT_SECONDS = Number.isFinite(parsedWaitSec)
-  ? Math.max(10, Math.min(Math.round(parsedWaitSec), 210))
-  : 180;
-const OPENCLAW_WRAPPER_TIMEOUT_MS = (OPENCLAW_WAIT_SECONDS + 30) * 1000;
+  ? Math.max(10, Math.min(Math.round(parsedWaitSec), 780))
+  : 780;
+const OPENCLAW_WRAPPER_TIMEOUT_MS = (OPENCLAW_WAIT_SECONDS + 60) * 1000;
 
 async function main() {
 const parsed = parseWrapperArgs();

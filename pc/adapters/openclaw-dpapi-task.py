@@ -418,7 +418,7 @@ def main():
             token = safe_name(get_opt(args, "--token", ""))
             if not token:
                 emit({"ok": False, "sessionKey": session_key, "error": "wait needs --token"}, 1, state["redact"])
-            wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 600))
+            wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
             marker_text = f"[run:{token}]"
 
             def select_after_token(msgs):
@@ -438,7 +438,7 @@ def main():
         if not task_text or task_text.startswith("--"):
             emit({"ok": False, "sessionKey": session_key, "error": "no task text"}, 1, state["redact"])
 
-        wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 600))
+        wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
         hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
         if not isinstance(hist_before, dict) or not hist_before.get("ok"):
