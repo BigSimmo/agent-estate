@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -230,11 +231,39 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
 // the same task re-attaches to that run (dpapi `wait --token`) instead of sending the task again.
 const PENDING_MAX_HOURS_DEFAULT = 48;
 
+// 13 Dec 2026 (JOSA-499): Paperclip escalates a run that exits 0 but leaves its task in_progress
+// ("unchanged_source_state_exhausted" after ~90 s of disposition repairs). A still-running OpenClaw job therefore
+// parks the task as blocked (owner: this agent, so no one is paged) and starts a detached re-waker that bounces it
+// blocked -> backlog -> todo later, which makes Paperclip wake this agent; that wake re-attaches by run token.
+export const PENDING_UNBLOCK_ACTION =
+  "Long OpenClaw run still working; this agent re-attaches automatically on its next wake. No action needed.";
+
+export function rewakeDelaySeconds(env = process.env) {
+  const n = Number(env.PAPERCLIP_OPENCLAW_REWAKE_SEC);
+  return Number.isFinite(n) && n >= 30 ? Math.min(n, 3600) : 600;
+}
+
+export function startRewaker(issueId, pendingFile, { env = process.env, spawnImpl = spawn } = {}) {
+  if (!issueId || env.PAPERCLIP_OPENCLAW_NO_REWAKE === "1") return false;
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "openclaw-rewake.mjs");
+  try {
+    const child = spawnImpl(
+      process.execPath,
+      [script, "--issue", String(issueId), "--after", String(rewakeDelaySeconds(env)), "--pending-file", pendingFile],
+      { detached: true, stdio: "ignore", windowsHide: true, env },
+    );
+    child.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function pendingRunDir(env = process.env) {
   return env.PAPERCLIP_OPENCLAW_PENDING_DIR || path.join(env.LOCALAPPDATA || os.homedir(), "paperclip", "openclaw-pending");
 }
 
-function pendingRunFile(target, issueId, env = process.env) {
+export function pendingRunFile(target, issueId, env = process.env) {
   const safeId = String(issueId || "").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 80);
   return path.join(pendingRunDir(env), `${target}-${safeId}.json`);
 }
@@ -499,6 +528,15 @@ const reportFinal = async (res, envelope = "") => {
   });
 };
 
+const parkPendingRun = async (summary) => {
+  await reportRunResult(brief.issue, summary, "blocked", {
+    wakeReason: brief.wakeReason,
+    agentName: `openclaw-${target}`,
+    unblockAction: PENDING_UNBLOCK_ACTION,
+  });
+  startRewaker(issueId, pendingRunFile(target, issueId));
+};
+
 let continueNote = "";
 const pendingRun = issueId ? readPendingRun(target, issueId) : null;
 if (pendingRun) {
@@ -538,6 +576,9 @@ if (pendingRun) {
     const kind = classifyRewait(waitRes);
     if (kind === "pending" || kind === "retry_later") {
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
+      await parkPendingRun(
+        `[openclaw-${target}] Still working on a long run (session ${pendingRun.sessionSlug}, started ${pendingRun.startedAt || "earlier"}). Re-attaching automatically.`,
+      );
       process.stdout.write(
         `${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true, rewait: kind, sessionSlug: pendingRun.sessionSlug })}\n`,
       );
@@ -689,11 +730,8 @@ if (stillRunning) {
     outcome: "pending_long_run",
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
-  await reportRunResult(
-    brief.issue,
-    `[openclaw-${target}] Still working on a long run (session ${brief.sessionSlug || `paperclip-${target}`}). The next wake re-attaches to the same run instead of resending the task.`,
-    undefined,
-    { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` },
+  await parkPendingRun(
+    `[openclaw-${target}] Still working on a long run (session ${brief.sessionSlug || `paperclip-${target}`}). The task is parked as blocked and re-attaches to the same run automatically; nothing is resent.`,
   );
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
   process.exit(0);
