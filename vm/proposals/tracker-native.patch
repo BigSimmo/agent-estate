@@ -1,0 +1,21 @@
+diff --git a/server/src/services/recovery/assigned-work-sweep.ts b/server/src/services/recovery/assigned-work-sweep.ts
+index e2d591a6..a3d9737c 100644
+--- a/server/src/services/recovery/assigned-work-sweep.ts
++++ b/server/src/services/recovery/assigned-work-sweep.ts
+@@ -94,2 +94,2 @@
+-type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
++type IssueRow = Pick<typeof issues.$inferSelect, "kvLabels" | "description" | "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
+   | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "originKind"
+@@ -513,2 +513,3 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
+   const issueColumns = {
++    kvLabels: issues.kvLabels, description: issues.description,
+     id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+@@ -657,2 +658,4 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
+   async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
++    if (issue.kvLabels?.["tracking-only"] === "true" || /tracking only, no automatic dispatch, retry or closure/i.test(issue.description ?? ""))
++      return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+     // A queued saved-work recovery is pending only for its bound: look again
+@@ -952,2 +955,3 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
+       if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
++      if (current.kvLabels?.["tracking-only"] === "true" || /tracking only, no automatic dispatch, retry or closure/i.test(current.description ?? "")) return false;
+       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
