@@ -16,6 +16,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
+import { reconcileShadow } from './paperclip-shadow.mjs';
+
+export { reconcileShadow };
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -410,6 +413,10 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
 }
 
 export async function sweepOnce(options = {}) {
+  // Shadow mode is disjoint from recovery: no API calls, state, or notifications.
+  if (Object.hasOwn(options, 'shadowSnapshot')) {
+    return { shadow: reconcileShadow(options.shadowSnapshot, options.nowMs ?? Date.now()) };
+  }
   const paperclipHost = options.paperclipHost ?? '127.0.0.1';
   const paperclipPort = options.paperclipPort ?? 3101;
   const sidecarHost = options.sidecarHost ?? '127.0.0.1';
