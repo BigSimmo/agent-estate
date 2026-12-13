@@ -446,7 +446,7 @@ async function main() {
   } = process.env;
   const handoff = brief.issue
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
-      "Only include a standalone [PROOF] command=... exit_code=0 or verified_at=... line for verified work that fulfills this issue. " +
+      "Only include a standalone [PROOF] command=... exit_code=0 or verified_at=... line ending with scope=assignment for verified work that fulfills the entire issue. " +
       "An acknowledgement, preflight or dispatch receipt is not completion evidence. " +
       "Do not post comments, wake agents, or change this Paperclip issue through another route.\n\n" + prompt
     : prompt;

@@ -55,6 +55,7 @@ export function openStarts(file) {
           if (!reserve.run(id).changes) return get(id).state;
           const created = await api('POST',`/companies/${companyId}/issues`,{
             projectId:e.projectId, assigneeAgentId:e.agentId, status:'backlog', title, clientRequestId:id,
+            kvLabels:{'tracking-only':'true'},
           });
           target = created?.id;
           if (uuid(target)) db.prepare("UPDATE starts SET linked=? WHERE id=? AND state='uncertain'").run(target,id);
@@ -64,6 +65,7 @@ export function openStarts(file) {
         const attempts = [issue?.executionRunId,issue?.checkoutRunId].filter(Boolean);
         const exact = e.issueId ? attempts.length > 0 && attempts.every(v => v === e.runId)
           : issue?.title === title && issue?.status === 'backlog' && !attempts.length &&
+            issue.kvLabels?.['tracking-only'] === 'true' && !issue.executionLockedAt &&
             (issue?.clientRequestId === id || row.linked === target || row.state === 'pending');
         if (exact && issue?.id === target && issue.companyId === companyId && issue.projectId === e.projectId &&
             issue.assigneeAgentId === e.agentId && (!issue.clientRequestId || e.issueId || issue.clientRequestId === id)) confirm.run(target,id);

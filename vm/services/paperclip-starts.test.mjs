@@ -28,6 +28,7 @@ test('outage survives restart; one tracking-only issue; exact readback before re
   const api=async(method,url,data)=>{
     if(url.endsWith('/agents/me')) return {id:e.agentId,companyId:company};
     if(method==='POST'){
+      assert.equal(data.kvLabels?.['tracking-only'],'true');
       assert.equal(data.status,'backlog'); assert.equal(data.clientRequestId,e.eventId);
       issue={...data,companyId:company,id:randomUUID()};posts++;return issue;
     }
@@ -48,6 +49,8 @@ test('lost POST response survives restart and is reconciled by exact ID without 
   q.record(e);assert.equal(await q.deliver(e.eventId,api,company),'uncertain');q.close();q=openStarts(db);
   assert.equal(await q.deliver(e.eventId,api,company),'uncertain');
   const original=issue; issue={...issue,projectId:randomUUID()};
+  assert.equal(await q.deliver(e.eventId,api,company,issue.id),'uncertain');
+  issue={...original,kvLabels:{}};
   assert.equal(await q.deliver(e.eventId,api,company,issue.id),'uncertain');
   issue=original;assert.equal(await q.deliver(e.eventId,api,company,issue.id),'verified');assert.equal(posts,1);q.close();
 });

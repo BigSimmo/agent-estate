@@ -143,7 +143,7 @@ test('replaying a lost write across SQLite restart verifies by readback without 
     assert.equal(await q.deliver(start.eventId, api, company, issueId), 'verified');
   } finally { q.close(); }
   assert.deepEqual(writes, [[`/companies/${company}/issues`, { status: 'backlog',
-    title: `Activity receipt: cli ${start.eventId}`, clientRequestId: start.eventId,
+    title: `Activity receipt: cli ${start.eventId}`, clientRequestId: start.eventId, kvLabels:{'tracking-only':'true'},
     assigneeAgentId: start.agentId, projectId: start.projectId }]]);
   assert.deepEqual(reads, ['/agents/me', '/agents/me', '/agents/me', `/issues/${issueId}`]);
 
