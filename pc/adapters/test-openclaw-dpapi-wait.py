@@ -160,6 +160,25 @@ class WaitModeTests(unittest.TestCase):
                                        "--started-at", str(now - 900)])
         self.assertTrue(out["pending"])
 
+    def test_wait_stays_pending_when_the_final_history_read_fails(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        FakeGW.uptime_ms = 120_000
+        real_read = self.mod.call_read_with_retry
+        calls = {"n": 0}
+
+        def flaky(state, method, params, **kw):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                return {"ok": False, "error": "socket closed"}
+            return real_read(state, method, params, **kw)
+
+        with mock.patch.object(self.mod.time, "time", lambda: now), \
+                mock.patch.object(self.mod, "call_read_with_retry", flaky):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                       "--started-at", str(now - 900)])
+        self.assertTrue(out["pending"])
+
     def test_wait_reports_stale_run_with_no_activity_for_hours(self):
         now = self.mod.time.time()
         FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
