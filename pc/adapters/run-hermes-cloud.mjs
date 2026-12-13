@@ -16,10 +16,13 @@ import {
   reportRunResult,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
 
 const POWERSHELL_EXE = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const DISPATCH_CLOUD_SCRIPT = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\dispatch-cloud.ps1";
 const ASK_CLOUD_SCRIPT = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\ask-cloud.ps1";
+const APPROVE_CLOUD_SCRIPT = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\approve-cloud.ps1";
+const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
 const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
@@ -196,8 +199,28 @@ function recheckableCloudRunId(receipt) {
   const runId = receipt?.run_id;
   if (typeof runId !== "string" || !/^run_[a-f0-9]{32}$/i.test(runId)) return null;
   const status = receipt.status;
-  if (["failed", "cancelled", "canceled", "denied", "waiting_for_approval", "aborted"].includes(status)) return null;
+  if (["failed", "cancelled", "canceled", "denied", "aborted"].includes(status)) return null;
   return runId;
+}
+
+// The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
+export function pendingApproval(receipt) {
+  if (receipt?.status !== "waiting_for_approval") return null;
+  const ev = receipt.approval || receipt.pending_approval || null;
+  return ev && typeof ev === "object" ? ev : null;
+}
+
+// One line for the issue: what the run is waiting for, and how Josh approves it from his Claude chat.
+export function waitingNote(event, issueIdentifier, reason) {
+  const pair = promptPair(event);
+  const what = pair ? `the MCP tool ${pair}` : "an approval prompt that is not an MCP tool call (not relayable; ask in a Claude chat)";
+  const how = pair
+    ? ` To approve it, Josh says yes in his Claude chat, which adds a comment on this issue as Josh:\n` +
+      `[JOSH-APPROVAL v1]\nplan: ${issueIdentifier || "<issue id>"}\nallow: ${pair}\nscope: <one line>\n` +
+      `words: "<Josh's exact words>"\nsaid_in: <app, project, thread>\nsaid_at: <ISO time +08:00>\n` +
+      "and then re-runs this issue."
+    : "";
+  return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${how}`;
 }
 
 async function main() {
@@ -411,10 +434,42 @@ async function main() {
 
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const acceptedRunId = useApi ? recheckableCloudRunId(receipt) : null;
+  let relayed = 0;
+  let relayRefusal = "";
+  // Josh's approval relayed from his Claude chat (13 Dec 2026): answer a waiting MCP prompt once when a comment he
+  // wrote on this issue covers it. Hermes's own prompt timeout still applies, so this happens while we are polling.
+  const relayIfCovered = async () => {
+    const event = pendingApproval(receipt);
+    if (!event || !acceptedRunId || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
+    const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
+    const ledger = defaultLedgerPath();
+    const found = findCoveringApproval(Array.isArray(list?.body) ? list.body : [], {
+      issueId: brief.issue.id, issueIdentifier: brief.issue.identifier, event, used: loadUsed(ledger),
+    });
+    if (!found.ok) { relayRefusal = found.reason; return false; }
+    const requestId = typeof event.request_id === "string" ? event.request_id : "";
+    const answer = await execChecked({
+      executable: POWERSHELL_EXE,
+      args: [...POWERSHELL_ARGS, APPROVE_CLOUD_SCRIPT, "-RunId", acceptedRunId, "-Choice", "once",
+        ...(requestId ? ["-RequestId", requestId] : []), "-From", "claude-chat-relay",
+        "-Words", found.approval.words.slice(0, 300), "-Json"],
+      env: cloudEnv,
+      defaultTimeoutMs: 30_000,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    });
+    const ok = answer.exitCode === 0 && parseReceipt(answer.stdout)?.ok !== false;
+    recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: acceptedRunId,
+      issue: brief.issue.identifier || brief.issue.id, ok, used_at: new Date().toISOString() });
+    if (!ok) { relayRefusal = `approve-cloud exit ${answer.exitCode}`; return false; }
+    relayed += 1;
+    return true;
+  };
+  if (pendingApproval(receipt)) await relayIfCovered();
   if (acceptedRunId && (res?.exitCode !== 0 || !successfulReceipt(receipt))) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
-    const deadline = Math.min(Date.now() + 45_000, startedAt + CLOUD_WRAPPER_TIMEOUT_MS);
-    for (let attempt = 0; attempt < 3 && Date.now() < deadline; attempt += 1) {
+    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS);
+    for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4000, Math.max(0, deadline - Date.now()))));
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -434,6 +489,7 @@ async function main() {
         break;
       }
       if (!recheckableCloudRunId(receipt)) break;
+      if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
@@ -441,17 +497,17 @@ async function main() {
   const runId = /^[a-z0-9_-]{1,100}$/i.test(receipt?.run_id || "") ? receipt.run_id : null;
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
   const diagnostic = receipt?.status === "waiting_for_approval"
-    ? " (waiting for approval)"
+    ? ` (waiting for approval).${waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal)}`
     : Number.isInteger(receipt?.http)
       ? ` (HTTP ${receipt.http})`
       : res?.timedOut ? " (wait deadline reached)" : "";
   const note = completed
-    ? `[hermes-cloud] ${reference} returned a result via ${transport}:\n${reply.slice(0, 3000)}\n\n` +
+    ? `[hermes-cloud] ${reference} returned a result via ${transport}${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n${reply.slice(0, 3000)}\n\n` +
       // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): a structured receipt line
       // from the verified cloud run, so Paperclip's [PROOF] gate accepts the close.
       `[PROOF] command=dispatch-cloud.ps1 ${runId ? `run_id=${runId} ` : ""}exit_code=0 ` +
       `reply_sha256=${createHash("sha256").update(reply).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`
-    : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}. ` +
+    : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
   // An unsuccessful transport may still have admitted work. Stop automatic
   // retries on owned issues and leave the handle for reconciliation.
