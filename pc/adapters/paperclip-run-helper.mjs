@@ -5,12 +5,26 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const BRIDGE_TELEMETRY_LOG = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl";
 const DEFAULT_HERMES_FREEZE_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
 const ESTOP_CLI = "C:\\Users\\joshs\\ai-rules\\scripts\\estop.mjs";
 const ESTOP_CHECK_TIMEOUT_MS = 10_000;
 const ESTOP_CHECK_RETRY_TIMEOUT_MS = 30_000;
+// 13 Dec 2026: spawning a second node.exe for every ESTOP check timed out under heavy PC load and refused every run.
+// Load the shared ESTOP logic (protect-ward-flow.mjs estopStatus, the same function `estop.mjs check` calls) once,
+// in this process, so the check is a few file reads with nothing to time out. Fall back to the spawned CLI if it fails to load.
+const ESTOP_LIB = path.join(path.dirname(ESTOP_CLI), "..", "protect-ward-flow.mjs");
+let inProcessEstopStatus = null;
+try {
+  if (existsSync(ESTOP_LIB)) {
+    const mod = await import(pathToFileURL(ESTOP_LIB).href);
+    if (typeof mod.estopStatus === "function") inProcessEstopStatus = mod.estopStatus;
+  }
+} catch {
+  inProcessEstopStatus = null;
+}
 
 export const CANONICAL_AGENT_IDS = new Set([
   "hermes-cloud",
@@ -205,6 +219,15 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   // 13 Dec 2026: under heavy PC load (144 node.exe, CPU 100%) the 10 s check timed out and every dispatch was refused
   // as "stop_all_agents_freeze_active" with no stop in place. Still fail closed, but retry a timeout once with a longer
   // limit and label it honestly.
+  if (inProcessEstopStatus) {
+    try {
+      const st = inProcessEstopStatus({ estopPath, now: Date.now() });
+      if (!st?.blocked) return { frozen: false, reason: "" };
+      return { frozen: true, reason: reasonCode, detail: String(st.reason ?? "estop active").slice(0, 500) };
+    } catch (err) {
+      return { frozen: true, reason: reasonCode, detail: `estop check failed: ${err?.message ?? err}` };
+    }
+  }
   let res;
   for (const timeout of [ESTOP_CHECK_TIMEOUT_MS, ESTOP_CHECK_RETRY_TIMEOUT_MS]) {
     try {
