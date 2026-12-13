@@ -11,6 +11,8 @@ import {
   isAckOnlyIssue,
   isMentionWakeReason,
   ownsActiveIssue,
+  isOwnReviewWake,
+  reviewerPreamble,
   paperclipFetch,
   parseWrapperArgs,
   postRunComment,
@@ -336,16 +338,18 @@ async function main() {
   const startedAt = Date.now();
   const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
-  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-hermes-cloud", skipped: "no_assigned_issue" })}\n`);
     process.exit(0);
   }
 
-  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+  const reviewWake = Boolean(brief.issue && isOwnReviewWake(brief.issue, brief.wakeReason));
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !reviewWake && !ownsActiveIssue(brief.issue)) {
     process.stdout.write('{"ok":true,"wrapper":"run-hermes-cloud","skipped":"issue_not_owned"}\n');
     process.exit(0);
   }
+  if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
 
   const guard = hasSensitiveContent(prompt);
   if (guard.blocked) {
@@ -444,7 +448,7 @@ async function main() {
     HERMES_ROUTE_MODE: _rMode,
     ...cloudEnv
   } = process.env;
-  const handoff = brief.issue
+  const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
       "Only include a standalone [PROOF] command=... exit_code=0 or verified_at=... line ending with scope=assignment for verified work that fulfills the entire issue. " +
       "An acknowledgement, preflight or dispatch receipt is not completion evidence. " +
