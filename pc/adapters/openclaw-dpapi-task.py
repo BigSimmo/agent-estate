@@ -563,6 +563,8 @@ def main():
             wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
             marker_text = f"[run:{token}]"
 
+            started_at = None
+
             def select_after_token(msgs):
                 dict_msgs = [m for m in msgs if isinstance(m, dict)]
                 for idx in range(len(dict_msgs) - 1, -1, -1):
@@ -572,6 +574,17 @@ def main():
                 # full window without the token means it scrolled out: everything shown came after it.
                 if len(dict_msgs) >= WAIT_HISTORY_LIMIT:
                     return dict_msgs
+                # OpenClaw archives a chat when its turn ends and the archived history can drop
+                # the user turn that carried the token (JOSA-540: 6 assistant/tool messages, no
+                # user message). With no user turn left, nothing else can have been sent here,
+                # so everything shown is this run's output.
+                if dict_msgs and not any(m.get("role") == "user" for m in dict_msgs):
+                    return dict_msgs
+                # Otherwise keep only messages stamped after the run started, if stamps exist.
+                if started_at is not None:
+                    later = [m for m in dict_msgs if (message_epoch(m) or 0) >= started_at - 5]
+                    if later and not any(m.get("role") == "user" for m in later):
+                        return later
                 return None
 
             started_raw = get_opt(args, "--started-at", "")
