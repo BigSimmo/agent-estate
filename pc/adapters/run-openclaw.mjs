@@ -10,6 +10,7 @@ import {
   hasSensitiveContent,
   isMentionWakeReason,
   ownsActiveIssue,
+  paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
   recordBridgeTelemetry,
@@ -257,6 +258,37 @@ export function readSessionChoice(file) {
   } catch {
     return null;
   }
+}
+
+export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attach on this wake (no resend).";
+
+/**
+ * Park a long OpenClaw run with a Paperclip issue monitor instead of a self-owned block.
+ * Paperclip reverses a self-owned "blocked" while a follow-on run is queued
+ * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
+ * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
+ * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
+ * "issue_monitor_due"), which re-attaches via the pending record. Monitors fire once, so
+ * every still-pending wake sets a new one. Existing executionPolicy fields are kept.
+ */
+export async function setLongRunMonitor(issueId, summary, delaySec, { fetchImpl = paperclipFetch, now = Date.now() } = {}) {
+  if (!issueId) return { ok: false, reason: "no_issue" };
+  const route = `/issues/${encodeURIComponent(issueId)}`;
+  const current = await fetchImpl(route);
+  if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
+  const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
+    ? current.body.executionPolicy
+    : {};
+  const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
+  const body = {
+    executionPolicy: {
+      ...policy,
+      monitor: { nextCheckAt, notes: LONG_RUN_MONITOR_NOTES, scheduledBy: "assignee" },
+    },
+  };
+  if (summary) body.comment = String(summary).slice(0, 4000);
+  const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
+  return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
 }
 
 export function rewakeDelaySeconds(env = process.env) {
@@ -550,6 +582,14 @@ const reportFinal = async (res, envelope = "") => {
 };
 
 const parkPendingRun = async (summary) => {
+  // Preferred: a Paperclip monitor (durable wait Paperclip accepts, wakes us itself).
+  const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds());
+  if (monitor.ok) {
+    process.stderr.write(`[run-openclaw] Long run parked with a Paperclip monitor (next check ${monitor.nextCheckAt}).\n`);
+    return;
+  }
+  // Fallback (monitor refused, e.g. no runtime:manage): self-owned block + detached re-waker.
+  process.stderr.write(`[run-openclaw] Monitor park failed (${monitor.reason}); falling back to block + re-waker.\n`);
   await reportRunResult(brief.issue, summary, "blocked", {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,

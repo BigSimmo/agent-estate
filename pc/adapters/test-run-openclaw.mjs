@@ -14,6 +14,8 @@ import {
   rewakeDelaySeconds,
   readSessionChoice,
   sessionSlugFromKey,
+  setLongRunMonitor,
+  LONG_RUN_MONITOR_NOTES,
   startRewaker,
   writePendingRun,
 } from "./run-openclaw.mjs";
@@ -163,4 +165,33 @@ test("the chat recorded on admission is read once and validated", async () => {
   writeFileSync(f, "../../evil");
   assert.equal(readSessionChoice(f), null);
   assert.equal(readSessionChoice(path.join(dir, "missing.txt")), null);
+});
+
+test("a long run is parked with a Paperclip monitor that keeps other policy fields", async () => {
+  const calls = [];
+  const fetchImpl = async (route, opts = {}) => {
+    calls.push({ route, ...opts });
+    if (!opts.method) return { ok: true, body: { executionPolicy: { review: { stage: "x" }, monitor: null } } };
+    return { ok: true, body: {} };
+  };
+  const r = await setLongRunMonitor("iss-1", "still working", 600, { fetchImpl, now: Date.parse("2026-12-14T00:00:00Z") });
+  assert.equal(r.ok, true);
+  assert.equal(r.nextCheckAt, "2026-12-14T00:10:00.000Z");
+  const patch = calls[1];
+  assert.equal(patch.method, "PATCH");
+  assert.equal(patch.includeRunId, true);
+  assert.deepEqual(patch.body.executionPolicy.review, { stage: "x" });
+  assert.equal(patch.body.executionPolicy.monitor.nextCheckAt, "2026-12-14T00:10:00.000Z");
+  assert.equal(patch.body.executionPolicy.monitor.notes, LONG_RUN_MONITOR_NOTES);
+  assert.equal(patch.body.executionPolicy.monitor.scheduledBy, "assignee");
+  assert.equal(patch.body.comment, "still working");
+  assert.equal("status" in patch.body, false);
+});
+
+test("a refused monitor reports why so the adapter can fall back", async () => {
+  const fetchImpl = async (_route, opts = {}) => (opts.method ? { ok: false, status: 403 } : { ok: true, body: {} });
+  assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl }), { ok: false, reason: "patch_http_403" });
+  const unreadable = async () => ({ ok: false, status: 0 });
+  assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: unreadable }), { ok: false, reason: "read_http_0" });
+  assert.deepEqual(await setLongRunMonitor(null, "", 600), { ok: false, reason: "no_issue" });
 });
