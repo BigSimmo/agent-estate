@@ -336,7 +336,7 @@ async function main() {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
@@ -412,7 +412,7 @@ async function main() {
     brief.issue?.id && !isMentionWakeReason(brief.wakeReason)
       ? await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=10`)
       : null;
-  const routed = !isMentionWakeReason(brief.wakeReason)
+  const routed = !reviewWake && !isMentionWakeReason(brief.wakeReason)
     ? await tryRouteLocalCodingSpecialist({
         issue: brief.issue,
         prompt,

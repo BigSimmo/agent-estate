@@ -874,17 +874,20 @@ export function isMentionWakeReason(wakeReason) {
 }
 
 function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegacyResult) {
-  return comments.find((comment) => {
+  // The API returns newest first; a non-final report must not revive older proof.
+  for (const comment of comments) {
     if (!isResultFromRun(comment, agentId, sourceRunId) ||
-        !(Date.parse(comment.createdAt) >= Date.parse(checkoutAt))) return false;
+        !(Date.parse(comment.createdAt) >= Date.parse(checkoutAt))) continue;
 
-    const body = cleanComment(comment.body).replace(/^\[HERMES_ROUTE [^\n]*\]\n/, "");
-    return completionProof(body) ||
+    const body = agentResultText(comment.body)?.replace(/^\[HERMES_ROUTE [^\n]*\]\n/, "");
+    if (!body || unfinished(body) || isNonFinalResult(body)) return undefined;
+    if (completionProof(body) ||
       /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/i.test(body) ||
-      isLegacyResult?.(body);
-  });
+      isLegacyResult?.(body)) return comment;
+  }
 }
 
+const REVIEW_WAKE = "execution_review_requested";
 const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
 const REPAIR_COMMENT_PAGE = 100;
 
@@ -893,13 +896,14 @@ function trackingOnly(issue) {
     /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
 }
 
-export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) {
+export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, supportsReview = false }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
   const envWakeReason = (process.env.PAPERCLIP_WAKE_REASON || "").trim();
   const direct = (parsedArgs.promptArg || process.env.PAPERCLIP_PROMPT || "").trim();
   const bound = process.env.PAPERCLIP_TASK_ID?.trim() || process.env.PAPERCLIP_ISSUE_ID?.trim() || process.env.PAPERCLIP_RUN_ID?.trim();
-  if (direct && !bound && envWakeReason !== DISPOSITION_REPAIR_WAKE) {
+  const envBoundWake = [DISPOSITION_REPAIR_WAKE, REVIEW_WAKE].includes(envWakeReason);
+  if (direct && !bound && !envBoundWake) {
     return {
       issue: null,
       prompt: direct,
@@ -921,7 +925,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason: envWakeReason,
-      ...((bound || envWakeReason === DISPOSITION_REPAIR_WAKE) && { dispositionRecorded: false }),
+      ...((bound || envBoundWake) && { dispositionRecorded: false }),
     };
   }
 
@@ -952,7 +956,8 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
 
   const repairWake = wakeReason === DISPOSITION_REPAIR_WAKE;
   let active = null;
-  if (!targetIssueId && !repairWake) {
+  const reviewWake = wakeReason === REVIEW_WAKE;
+  if (!targetIssueId && !repairWake && !reviewWake) {
     let candidateIssues = [];
     const inbox = await paperclipFetch("/agents/me/inbox-lite");
     if (inbox.ok && Array.isArray(inbox.body)) {
@@ -978,7 +983,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
-      ...((bound || repairWake) && { dispositionRecorded: false }),
+      ...((bound || repairWake || reviewWake) && { dispositionRecorded: false }),
     };
   }
 
@@ -996,6 +1001,10 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     };
   }
 
+  if (reviewWake && !(supportsReview && isOwnReviewWake(full, wakeReason))) {
+    return { issue: full, prompt: null, dispositionRecorded: true, wakeReason };
+  }
+
   // A repair wake only records the earlier run's result. It must see every comment since
   // checkout, so it reads a wide page; normal wakes keep the short context page.
   const cmtsRes = await paperclipFetch(
@@ -1007,7 +1016,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     return { issue: full, prompt: null, dispositionRecorded: false, wakeReason };
   }
 
-  const canRecordDisposition = ownsActiveIssue(full) &&
+  const canRecordDisposition = !reviewWake && ownsActiveIssue(full) &&
     !(full.conversationAgentId && full.conversationUserId);
   const result = canRecordDisposition && (repairWake || (!isMentionWakeReason(wakeReason) && !wakeCommentId))
     ? findCompletedResult(cmts, agentId, repairWake ? full.startedAt : full.executionLockedAt || full.startedAt,
@@ -1108,7 +1117,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     }
   }
 
-  lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
+  if (!reviewWake) lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
   const slug = String(full.identifier || full.id || "paperclip")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
@@ -1153,7 +1162,7 @@ export function isOwnReviewWake(issue, wakeReason) {
   const state = issue?.executionState;
   const participant = state?.currentParticipant;
   return Boolean(agentId && runId &&
-    String(wakeReason || "").trim() === "execution_review_requested" &&
+    String(wakeReason || "").trim() === REVIEW_WAKE &&
     issue?.status === "in_review" &&
     issue.companyId === process.env.PAPERCLIP_COMPANY_ID?.trim() &&
     issue.assigneeAgentId === agentId &&
@@ -1340,6 +1349,7 @@ export function isAckOnlyIssue(issue) {
 const unfinished = text => /\b(?:remains? (?:outstanding|in progress|unfinished|pending|incomplete)|not ready for acceptance|still (?:pending|outstanding|in progress)|rollout (?:is )?incomplete)\b/i.test(text);
 
 function isNonFinalResult(text) {
+  if (/^\[hermes-cloud\] (?:Cloud run \S+|Plan \S+) (?:returned a diagnostic receipt\b|is still running\b|did not return a verified result\b)/im.test(text)) return true;
   return /^[ \t]*(?:\[[a-z0-9-]+\][ \t]*)?(?:\[ack(?:[- ]only)?\]|ack(?:[- ]only)?(?=[\s:.,!;–—-]|$)|acknowledged\b|acknowledg(?:e)?ment[- ]only\b|(?:status\s*:\s*)(?:pending|running|waiting|blocked|failed|incomplete|cancelled|canceled|unverified)\b|no work (?:was )?(?:done|performed)\b|(?:i |we )?(?:did not|have not|could not) (?:complete|finish|perform)\b)/im.test(text);
 }
 
@@ -1433,6 +1443,9 @@ function completionReadbackFailure(result, before) {
 
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
+  // The reviewer sends its own decision PATCH. Process/transport results are not a decision.
+  const wakeReason = String(options?.wakeReason || issue?.wakeReason || process.env.PAPERCLIP_WAKE_REASON || "").trim();
+  if (wakeReason === REVIEW_WAKE) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
   const current = await paperclipFetch(route);
   if (!current.ok) {
@@ -1445,7 +1458,6 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   const diagnosticOnly = isAckOnlyIssue(issue) || isAckOnlyIssue(current.body) || isNonFinalResult(cleaned ?? "");
   const comment = (cleaned === null ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard." :
     withoutCompletionProof(cleaned)).slice(0, 4000);
-  const wakeReason = String(options?.wakeReason || issue?.wakeReason || process.env.PAPERCLIP_WAKE_REASON || "").trim();
   const post = async () => (await postRunComment(issue.id, comment || "[paperclip-wrapper] No publishable result text."))?.ok === true;
 
   // Mentions and direct invocations do not own task status. Never publish a late

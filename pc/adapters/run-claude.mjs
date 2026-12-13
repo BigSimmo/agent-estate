@@ -153,7 +153,7 @@ if (!isPaperclipMode) {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {

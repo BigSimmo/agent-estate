@@ -681,7 +681,6 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
 
 for (const [wakeReason, proof, expectedStatus] of [
   ["issue_disposition_repair", PROOF, "done"],
-  ["issue_disposition_repair", `${partial}\n${STEP}`, "in_review"],
   ["issue_assigned", PROOF, "done"],
   ["issue_disposition_repair", "", "in_review"],
   ["issue_disposition_repair", "[PROOF] command=verify-adapter-completion verified_at=2026-12-12T01:01:00Z", "in_review"],
@@ -835,6 +834,67 @@ test("an explicit repair wake never dispatches a forwarded prompt when the issue
   });
 });
 
+const REVIEW_WAKE = "execution_review_requested";
+
+test("only the review decision writes, even if a returned issue looks executor-owned", async () => {
+  const issue = makeBaseIssue({ status: "in_review", checkoutRunId: null, executionState: {
+    status: "pending", currentStageType: "review",
+    currentParticipant: { type: "agent", agentId: AGENT_ID }, returnAssignee: { type: "agent", agentId: "executor" },
+  } });
+  const route = `/api/issues/${ISSUE_ID}`;
+  for (const [status, marker] of [["in_progress", "CHANGES"], ["done", "APPROVE"]]) {
+    let current = issue;
+    let decision;
+    await withMockPaperclip((method, url, body) => {
+      if (url === `/api/heartbeat-runs/${RUN_ID}`) return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: REVIEW_WAKE } } };
+      if (url.includes("/comments?") || url.endsWith("/documents")) return { body: [] };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (method === "POST" && url.endsWith("/comments")) return { body: {} };
+      if (method === "GET" && url === route) return { body: current };
+      if (method === "PATCH" && url === route) {
+        decision = body.comment;
+        current = { ...current, status: body.status, statusVersion: current.statusVersion + 1 };
+        return { body: current };
+      }
+    }, async (requests) => {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {}, supportsReview: true });
+      assert.ok(brief.prompt);
+      const comment = `REVIEW: ${marker} - synthetic evidence checked`;
+      const result = await fetch(`${process.env.PAPERCLIP_API_URL}/api/issues/${ISSUE_ID}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", "X-Paperclip-Run-Id": RUN_ID },
+        body: JSON.stringify({ status, comment }),
+      });
+      assert.equal(result.ok, true);
+      for (const snapshot of [brief.issue, current]) {
+        for (const disposition of ["done", "blocked", undefined]) {
+          assert.equal(await reportRunResult(snapshot, `Completed wrapper output\n${PROOF}`, disposition, { wakeReason: brief.wakeReason }), true);
+        }
+      }
+      const after = await fetch(`${process.env.PAPERCLIP_API_URL}/api/issues/${ISSUE_ID}`);
+      assert.equal((await after.json()).status, status);
+      assert.equal(decision, comment);
+      assert.deepEqual(writes(requests).map(({ body, runId }) => ({ body, runId })), [{ body: { status, comment }, runId: RUN_ID }]);
+      assert.doesNotMatch(brief.prompt, /scope=assignment/);
+    });
+  }
+});
+
+test("a queued reviewer wake cannot dispatch when it sees an executor checkout", async () => {
+  const issue = makeBaseIssue({ description: "Do not dispatch this as a reviewer." });
+  await withMockPaperclip((method, url) => {
+    if (url === `/api/heartbeat-runs/${RUN_ID}`) return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: REVIEW_WAKE } } };
+    if (url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    return { body: [] };
+  }, async (requests) => {
+    for (const supportsReview of [true, false]) {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: { promptArg: "Forwarded executor prompt" }, supportsReview });
+      assert.equal(brief.prompt, null);
+      assert.equal(brief.dispositionRecorded, true);
+    }
+    assert.deepEqual(writes(requests), []);
+  });
+});
+
 function repairHandler(issue, commentsReply, extra = () => undefined) {
   return (method, url, body) => {
     if (url === `/api/heartbeat-runs/${RUN_ID}`) {
@@ -846,6 +906,37 @@ function repairHandler(issue, commentsReply, extra = () => undefined) {
     if (url.includes("/comments?")) return commentsReply(url);
     return extra(method, url, body) ?? { status: 404 };
   };
+}
+
+const receipt = (body, overrides = {}) => ({ id: "receipt", authorAgentId: AGENT_ID,
+  createdByRunId: "earlier-run", createdAt: "2026-12-12T01:02:00Z", body, ...overrides });
+const legacy = "[codex] Completed run:\nSaved the requested report.";
+const legacyWithProof = `${legacy}\n${PROOF}`;
+for (const [label, comments, expected] of [
+  ["stale", [receipt(legacyWithProof, { createdAt: "2026-12-12T00:59:59Z" })], []],
+  ["wrong run", [receipt(legacyWithProof, { createdByRunId: "different-run" })], []],
+  ["diagnostic", [receipt(`${legacy}\nACK: received only\n${PROOF}`)], []],
+  ["Cloud diagnostic with proof", [receipt(`[hermes-cloud] Plan demo returned a diagnostic receipt (not task completion):\n${PROOF}`)], []],
+  ["unfinished with substep proof", [receipt(`${legacy}\n${partial}\n${STEP}`)], []],
+  ["unfinished supersedes prior proof", [receipt(`[codex] Completed run:\n${partial}`), receipt(legacyWithProof, { id: "old", createdAt: "2026-12-12T01:01:00Z" })], []],
+  ["valid legacy with proof", [receipt(legacyWithProof)], ["done"]],
+  ["valid legacy without proof", [receipt(legacy)], ["in_review"]],
+  ["valid adapter-specific legacy", [receipt("[legacy-fixture] Finished: requested artifact saved.")], ["in_review"]],
+  ["adapter-specific unfinished", [receipt(`[legacy-fixture] Finished: ${partial}`)], []],
+]) {
+  test(`repair receipt: ${label}`, async () => {
+    const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
+    await withMockPaperclip(persistCompletion(issue, repairHandler(issue, () => ({ body: comments }), (method, url) => {
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (method === "PATCH" || method === "POST") return { body: {} };
+    })), async (requests) => {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {}, isLegacyResult: (body) => body.startsWith("[legacy-fixture] Finished:") });
+      assert.equal(brief.prompt, null);
+      assert.equal(brief.dispositionRecorded, true);
+      assert.deepEqual(statuses(requests), expected);
+      assert.deepEqual(writes(requests).map(({ method }) => method), expected.map(() => "PATCH"));
+    });
+  });
 }
 
 test("a repair wake fails closed when the comment list cannot be read", async () => {
