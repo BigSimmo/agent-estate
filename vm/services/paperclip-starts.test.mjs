@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {openStarts, routes} from './paperclip-starts.mjs';
 const path = () => join(mkdtempSync(join(tmpdir(),'josa-starts-')), 'queue.db');
+const unclaimed = {assigneeUserId:null,executionRunId:null,checkoutRunId:null,executionLockedAt:null};
 function sample(route='desktop') {
   return {eventId:randomUUID(),runId:randomUUID(),issueId:null,agentId:randomUUID(),projectId:randomUUID(),
     startedAt:new Date().toISOString(), route};
@@ -30,7 +31,7 @@ test('outage survives restart; one tracking-only issue; exact readback before re
     if(method==='POST'){
       assert.equal(data.kvLabels?.['tracking-only'],'true');
       assert.equal(data.status,'backlog'); assert.equal(data.clientRequestId,e.eventId);
-      issue={...data,companyId:company,id:randomUUID()};posts++;return issue;
+      issue={...data,...unclaimed,companyId:company,id:randomUUID()};posts++;return issue;
     }
     return issue;
   };
@@ -43,7 +44,7 @@ test('lost POST response survives restart and is reconciled by exact ID without 
   const db=path(), e=sample();let q=openStarts(db),issue,posts=0;
   const api=async(method,url,data)=>{
     if(url.endsWith('/agents/me'))return {id:e.agentId,companyId:company};
-    if(method==='POST'){posts++;issue={...data,id:randomUUID(),companyId:company};throw Error('reply lost');}
+    if(method==='POST'){posts++;issue={...data,...unclaimed,id:randomUUID(),companyId:company};throw Error('reply lost');}
     return issue;
   };
   q.record(e);assert.equal(await q.deliver(e.eventId,api,company),'uncertain');q.close();q=openStarts(db);
@@ -66,7 +67,7 @@ test('concurrent flush from two processes cannot duplicate a POST',async()=>{
   const file=path(), q=openStarts(file), q2=openStarts(file), e=sample();q.record(e);let posts=0, issue;
   const api=async(method,url,data)=>{
     if(url.endsWith('/agents/me'))return {id:e.agentId,companyId:company};
-    if(method==='POST'){posts++;issue={...data,id:randomUUID(),companyId:company};}
+    if(method==='POST'){posts++;issue={...data,...unclaimed,id:randomUUID(),companyId:company};}
     return issue;
   };
   await Promise.all([q.deliver(e.eventId,api,company),q2.deliver(e.eventId,api,company)]);

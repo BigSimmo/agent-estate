@@ -68,22 +68,31 @@ function readFeed(feed, since, through, nowMs, isReceipt) {
  * affected routes. Unknown routes have null counts; measured empty routes zero.
  */
 export function reportCoverage(snapshot, nowMs) {
+  return analyzeCoverage(snapshot, nowMs).coverage;
+}
+
+// Candidates are readback hints for uncertain queue rows, never authorization to write.
+export function analyzeCoverage(snapshot, nowMs) {
   const since = timestamp(snapshot?.since);
   const through = timestamp(snapshot?.through);
   const starts = readFeed(snapshot?.starts, since, through, nowMs, false);
   const receipts = readFeed(snapshot?.receipts, since, through, nowMs, true);
   const byRoute = Object.fromEntries(routes.map((route) => [route, { ...unknown }]));
+  const recoveryCandidates = [];
   for (const route of routes) {
     if (!starts.covered.has(route) || !receipts.covered.has(route)) continue;
     const declared = [...starts.rows.values()].filter((row) => row.route === route);
     const receiptCount = [...receipts.rows.values()].filter((row) => row.route === route).length;
     const confirmed = declared.filter((row) => {
       const receipt = receipts.rows.get(row.eventId);
-      return receipt?.confirmed === true && IDENTITY.every((key) => receipt[key] === row[key]) &&
-        (row.issueId === null || receipt.issueId === row.issueId);
+      if (!receipt || !IDENTITY.every((key) => receipt[key] === row[key]) ||
+          (row.issueId !== null && receipt.issueId !== row.issueId)) return false;
+      if (row.delivery === 'uncertain') recoveryCandidates.push({ eventId: row.eventId, issueId: receipt.issueId });
+      return true;
     }).length;
     byRoute[route] = { status: 'measured', declared: declared.length, confirmed,
       unconfirmed: declared.length - confirmed, unmatchedReceipts: receiptCount - confirmed };
   }
-  return { status: routes.every((route) => byRoute[route].status === 'measured') ? 'measured' : 'unknown', routes: byRoute };
+  const status = routes.every((route) => byRoute[route].status === 'measured') ? 'measured' : 'unknown';
+  return { coverage: { status, routes: byRoute }, recoveryCandidates };
 }

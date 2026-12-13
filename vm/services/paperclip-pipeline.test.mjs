@@ -42,6 +42,71 @@ function queuePath(t) {
 const validate = (queueFile, board, extra) => validatePipeline({ queueFile, since: at(-60), through: at(-2),
   startFeed: routeFeed([]), ...board, ...extra }, now);
 
+test('six confirmed starts cannot mask a missed sweep; late completion recovers the same incident', async t => {
+  const queueFile = queuePath(t);
+  const board = boardFixture();
+  await recordLinked(queueFile, board);
+  const opensAtMs = Date.parse(at(-8));
+  const deadlineAtMs = Date.parse(at(-3)); // A schedule start exists here, but is not completion evidence.
+  const sweep = { opensAtMs, deadlineAtMs, coverage: { fromMs: opensAtMs, throughMs: now }, receipts: [] };
+  const missed = validate(queueFile, board, { monitoring: { sweep } });
+  assert.equal(missed.coverage.status, 'measured');
+  assert.ok(routes.every(route => missed.coverage.routes[route].confirmed === 1));
+  assert.equal(missed.monitor?.sweep.status, 'missed');
+  assert.equal(missed.monitor.sweep.receiptCount, 0);
+  const late = { id: 'synthetic-sweep-completion', atMs: deadlineAtMs };
+  const recovered = validate(queueFile, board, { monitoring: { sweep: { ...sweep, receipts: [late, late] } } });
+  assert.equal(recovered.monitor.sweep.status, 'recovered');
+  assert.equal(recovered.monitor.sweep.incidentKey, missed.monitor.sweep.incidentKey);
+  assert.equal(recovered.monitor.sweep.receiptCount, 1);
+});
+
+test('Perth digest uses its intended date and independent completion evidence even if start receipts are missing', async t => {
+  const queueFile = queuePath(t);
+  const board = boardFixture();
+  await recordLinked(queueFile, board);
+  const perthDate = '2026-12-14';
+  const opensAtMs = Date.parse('2026-12-14T00:30:00Z');
+  const deadlineAtMs = Date.parse('2026-12-14T01:00:00Z');
+  const coverage = { fromMs: opensAtMs, throughMs: now };
+  const prior = { id: 'prior-day', perthDate: '2026-12-13', atMs: opensAtMs };
+  const missingReceiptFeed = { ...board, receipts: null };
+  const missed = validate(queueFile, missingReceiptFeed, { monitoring: { digest: { perthDate, coverage, receipts: [prior] } } });
+  assert.equal(missed.coverage.status, 'unknown');
+  assert.equal(missed.monitor?.digest.status, 'missed');
+  assert.equal(missed.monitor.digest.opensAtMs, opensAtMs);
+  assert.equal(missed.monitor.digest.deadlineAtMs, deadlineAtMs);
+  assert.equal(missed.monitor.digest.incidentKey, `paperclip:digest:${perthDate}`);
+  for (const [atMs, status] of [[deadlineAtMs - 1, 'ok'], [deadlineAtMs, 'recovered']]) {
+    const current = { id: 'current-day', perthDate, atMs };
+    const checked = validate(queueFile, missingReceiptFeed, { monitoring: { digest: { perthDate, coverage, receipts: [prior, current] } } });
+    assert.equal(checked.monitor.digest.status, status);
+    assert.equal(checked.monitor.digest.incidentKey, missed.monitor.digest.incidentKey);
+    assert.equal(checked.monitor.digest.receiptCount, 1);
+  }
+});
+
+test('incomplete evidence reports unknown, not measured zero or a missed completion', async t => {
+  const queueFile = queuePath(t);
+  const board = boardFixture();
+  await recordLinked(queueFile, board);
+  const opensAtMs = Date.parse(at(-8));
+  const deadlineAtMs = Date.parse(at(-3));
+  const sweep = { opensAtMs, deadlineAtMs, receipts: [], coverage: { fromMs: opensAtMs, throughMs: now + 1 } };
+  const digest = { perthDate: '2026-12-14', receipts: [],
+    coverage: { fromMs: Date.parse('2026-12-14T00:30:00Z'), throughMs: now - 1 } };
+  const receipts = routeFeed(board.receipts.rows, { coveredRoutes: routes.filter(route => route !== 'schedule') });
+  const result = validate(queueFile, { ...board, receipts }, { monitoring: { nowMs: now + 1, sweep, digest } });
+  assert.deepEqual(result.coverage.routes.schedule, unknown);
+  assert.deepEqual(result.coverage.routes.worker, measured(1));
+  assert.equal(result.shadow.status, 'healthy');
+  assert.deepEqual(result.recoveryCandidates, []);
+  for (const check of [result.monitor.sweep, result.monitor.digest]) {
+    assert.equal(check.status, 'unknown');
+    assert.equal(check.receiptCount, null);
+  }
+});
+
 async function recordLinked(queueFile, board) {
   const q = openStarts(queueFile);
   try {
@@ -65,7 +130,7 @@ test('six routes join durable declarations to independent board receipts and sha
   await recordLinked(queueFile, board);
   const result = validate(queueFile, board);
   assert.deepEqual(result, { coverage: { status: 'measured',
-    routes: Object.fromEntries(routes.map(route => [route, measured(1)])) }, shadow: healthy });
+    routes: Object.fromEntries(routes.map(route => [route, measured(1)])) }, shadow: healthy, recoveryCandidates: [] });
 
   const [telegram, ...otherReceipts] = board.receipts.rows;
   const wrongReceipt = { ...telegram, runId: id(9000) };
@@ -101,7 +166,7 @@ test('readback outage and a missing or corrupt local queue cannot look like meas
   assert.deepEqual(validate(missing, board), result);
 });
 
-test('replaying a lost write across SQLite restart verifies by readback without a second issue', async t => {
+test('a lost write ACK across SQLite restart is reconciled by readback without a second issue', async t => {
   const queueFile = queuePath(t);
   const board = boardFixture();
   await recordLinked(queueFile, board);
@@ -133,31 +198,72 @@ test('replaying a lost write across SQLite restart verifies by readback without 
   assert.deepEqual(unresolved.coverage.routes.cli, { ...measured(1), declared: 2, unconfirmed: 1 });
   assert.equal(unresolved.shadow.status, 'unknown');
   assert.equal(unresolved.shadow.coverage.starts, 'partial');
+  assert.deepEqual(unresolved.recoveryCandidates, []);
+
+  const issue = await api('GET', `/issues/${issueId}`);
+  const trackingReceipt = { eventId: issue.clientRequestId, issueId: issue.id, agentId: issue.assigneeAgentId,
+    projectId: issue.projectId, route: 'cli', runId: id(701), startedAt: at(-3), confirmed: true };
+  const boardAfterWrite = { ...board, issues: feed([...board.issues.rows, issue]),
+    receipts: routeFeed([...board.receipts.rows, trackingReceipt]) };
 
   q = openStarts(queueFile);
   try {
     q.record(start);
     assert.equal(q.rows().length, 7);
     assert.equal(await q.deliver(start.eventId, api, company), 'uncertain');
-    assert.equal(await q.deliver(start.eventId, api, company, issueId), 'verified');
+    const before = validate(queueFile, boardAfterWrite);
+    assert.deepEqual(before.recoveryCandidates, [{ eventId: start.eventId, issueId }]);
+    assert.equal(before.shadow.coverage.starts, 'partial');
+    assert.equal(q.rows().find(row => row.eventId === start.eventId).delivery, 'uncertain');
+    for (const receipts of [
+      routeFeed(boardAfterWrite.receipts.rows, { complete: false }),
+      routeFeed(boardAfterWrite.receipts.rows, { observedAt: at(-11) }),
+      routeFeed(boardAfterWrite.receipts.rows, { coveredRoutes: routes.filter(route => route !== 'cli') }),
+      routeFeed([...boardAfterWrite.receipts.rows, { ...trackingReceipt, issueId: id(703) }]),
+      routeFeed([...board.receipts.rows, { ...trackingReceipt, runId: id(704) }]),
+    ]) {
+      assert.deepEqual(validate(queueFile, { ...boardAfterWrite, receipts }).recoveryCandidates, []);
+    }
+    const [candidate] = before.recoveryCandidates;
+    // An older/restored queue can lack the durable reservation. A recovery hint must never turn into a POST.
+    const restored = openStarts(queuePath(t));
+    try {
+      restored.record(start);
+      const noCalls = [];
+      const staleHintApi = async (method, path) => {
+        noCalls.push([method, path]);
+        return { id: start.agentId, companyId: company };
+      };
+      const state = await restored.deliver(candidate.eventId, staleHintApi, company, candidate.issueId);
+      assert.equal(state, 'pending');
+      assert.deepEqual(noCalls, []);
+    } finally { restored.close(); }
+    for (const field of ['assigneeUserId', 'executionLockedAt', 'executionRunId', 'checkoutRunId', 'clientRequestId']) {
+      const incompleteReadback = async (method, path) => {
+        assert.equal(method, 'GET');
+        if (path === `/issues/${issueId}`) {
+          const { [field]: omitted, ...incomplete } = stored;
+          return incomplete;
+        }
+        return { id: start.agentId, companyId: company };
+      };
+      assert.equal(await q.deliver(candidate.eventId, incompleteReadback, company, candidate.issueId), 'uncertain', field);
+    }
+    assert.equal(await q.deliver(candidate.eventId, api, company, candidate.issueId), 'verified');
     assert.equal(await q.deliver(start.eventId, api, company, issueId), 'verified');
   } finally { q.close(); }
   assert.deepEqual(writes, [[`/companies/${company}/issues`, { status: 'backlog',
     title: `Activity receipt: cli ${start.eventId}`, clientRequestId: start.eventId, kvLabels:{'tracking-only':'true'},
     assigneeAgentId: start.agentId, projectId: start.projectId }]]);
-  assert.deepEqual(reads, ['/agents/me', '/agents/me', '/agents/me', `/issues/${issueId}`]);
+  assert.deepEqual(reads, ['/agents/me', `/issues/${issueId}`, '/agents/me', '/agents/me', `/issues/${issueId}`]);
 
-  const issue = await api('GET', `/issues/${issueId}`);
-  const trackingReceipt = { eventId: issue.clientRequestId, issueId: issue.id, agentId: issue.assigneeAgentId,
-    projectId: issue.projectId, route: 'cli', runId: id(701), startedAt: at(-3), confirmed: true };
-  const boardAfterReplay = { ...board, issues: feed([...board.issues.rows, issue]),
-    receipts: routeFeed([...board.receipts.rows, trackingReceipt]) };
-  const recovered = validate(queueFile, boardAfterReplay);
+  const recovered = validate(queueFile, boardAfterWrite);
+  assert.deepEqual(recovered.recoveryCandidates, []);
   assert.equal(recovered.coverage.status, 'measured');
   assert.deepEqual(recovered.coverage.routes.cli, { ...measured(2), declared: 2, unconfirmed: 0 });
   assert.deepEqual(recovered.shadow, { ...healthy, status: 'findings',
     findings: [{ issue: 'JOSA-700', code: 'untracked-start' }] });
-  assert.deepEqual(validate(queueFile, { ...boardAfterReplay, receipts: routeFeed([
-    ...boardAfterReplay.receipts.rows, trackingReceipt,
+  assert.deepEqual(validate(queueFile, { ...boardAfterWrite, receipts: routeFeed([
+    ...boardAfterWrite.receipts.rows, trackingReceipt,
   ]) }), recovered);
 });

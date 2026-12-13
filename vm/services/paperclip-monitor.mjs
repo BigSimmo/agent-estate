@@ -30,16 +30,18 @@ function evaluateWindow(nowMs, window, feed) {
     unique.set(receipt.id, { atMs: receipt.atMs, date });
   }
 
-  result.receiptCount = 0;
+  let receiptCount = 0;
   for (const { atMs, date } of unique.values()) {
     if (date !== perthDate || atMs < opensAtMs || atMs > nowMs) continue;
-    result.receiptCount++;
+    receiptCount++;
     if (result.receiptAtMs === null || atMs < result.receiptAtMs) result.receiptAtMs = atMs;
   }
 
   const { receiptAtMs } = result;
   const coversThrough = (throughMs) => isTimestamp(coverage?.fromMs) && isTimestamp(coverage?.throughMs)
-    && coverage.fromMs <= opensAtMs && coverage.throughMs >= throughMs;
+    && coverage.fromMs <= opensAtMs && coverage.fromMs <= coverage.throughMs &&
+    throughMs <= coverage.throughMs && coverage.throughMs <= nowMs;
+  if (receiptCount || (nowMs >= opensAtMs && coversThrough(nowMs))) result.receiptCount = receiptCount;
   if (receiptAtMs !== null && receiptAtMs < deadlineAtMs) result.status = 'ok';
   else if (receiptAtMs !== null && coversThrough(deadlineAtMs - 1)) result.status = 'recovered';
   else if (receiptAtMs === null && nowMs >= deadlineAtMs && coversThrough(nowMs)) result.status = 'missed';
@@ -55,6 +57,7 @@ function evaluateWindow(nowMs, window, feed) {
  * Digest receipts also carry perthDate, the date they were intended for, even when delivered late.
  * coverage: optional {fromMs, throughMs}, independently attesting a gap-free,
  * inclusive observation range. Missing/stale evidence is not evidence of a miss.
+ * Without coverage through now, an empty result has a null count rather than zero.
  * Keep the same expectation when checking for recovery; keys are stable across polls.
  * A late receipt proves recovery only if coverage excludes an on-time receipt.
  */

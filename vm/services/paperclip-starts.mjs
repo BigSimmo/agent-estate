@@ -38,12 +38,14 @@ export function openStarts(file) {
         return {...start, issueId:row.linked ?? start.issueId, delivery:row.state};
       });
     },
-    // The caller supplies its bounded non-retrying JSON client. Candidate is a separately
-    // reconciled issue ID, not permission to repeat an uncertain request.
+    // The caller supplies its bounded non-retrying JSON client. A candidate is
+    // a readback-only hint and requires an existing durable reservation.
     async deliver(id, api, companyId, candidate=null) {
       const row = get(id);
       if (!row) throw Error('unknown start');
       if (row.state === 'verified' || !uuid(companyId)) return row.state;
+      if (candidate !== null && (row.state !== 'uncertain' || !uuid(candidate) ||
+          (row.linked !== null && row.linked !== candidate))) return row.state;
       const e = JSON.parse(row.payload);
       const title = `Activity receipt: ${e.route} ${e.eventId}`;
       try {
@@ -64,8 +66,9 @@ export function openStarts(file) {
         const issue = await api('GET',`/issues/${target}`);
         const attempts = [issue?.executionRunId,issue?.checkoutRunId].filter(Boolean);
         const exact = e.issueId ? attempts.length > 0 && attempts.every(v => v === e.runId)
-          : issue?.title === title && issue?.status === 'backlog' && !attempts.length &&
-            issue.kvLabels?.['tracking-only'] === 'true' && !issue.executionLockedAt &&
+          : issue?.title === title && issue?.status === 'backlog' &&
+            issue.kvLabels?.['tracking-only'] === 'true' && issue.assigneeUserId === null &&
+            issue.executionRunId === null && issue.checkoutRunId === null && issue.executionLockedAt === null &&
             (issue?.clientRequestId === id || row.linked === target || row.state === 'pending');
         if (exact && issue?.id === target && issue.companyId === companyId && issue.projectId === e.projectId &&
             issue.assigneeAgentId === e.agentId && (!issue.clientRequestId || e.issueId || issue.clientRequestId === id)) confirm.run(target,id);

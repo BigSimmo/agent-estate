@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { reportCoverage } from './paperclip-coverage.mjs';
+import { analyzeCoverage } from './paperclip-coverage.mjs';
+import { evaluatePaperclipMonitor } from './paperclip-monitor.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { routes } from './paperclip-starts.mjs';
 
@@ -25,8 +26,12 @@ function readQueue(file) {
  * Supply independently observed `receipts`, `issues` and `runs` for the same
  * company, using the coverage and shadow feed contracts. No feed is fetched or
  * inferred from another. Receipt coverage and issue/run health are separate.
+ * Optional `monitoring: {sweep, digest}` supplies separate completion receipts
+ * and intervals; starts and board receipts never prove a sweep or a digest ran.
+ * `recoveryCandidates` are exact matches on covered routes in the request
+ * window, for readback via openStarts().deliver(), never for replaying a write.
  */
-export function validatePipeline({ queueFile, since, through, startFeed, receipts, issues, runs }, nowMs) {
+export function validatePipeline({ queueFile, since, through, startFeed, receipts, issues, runs, monitoring }, nowMs) {
   const rows = startFeed ? readQueue(queueFile) : null;
   const starts = rows && { ...startFeed, rows };
   let shadowStarts = null;
@@ -43,7 +48,8 @@ export function validatePipeline({ queueFile, since, through, startFeed, receipt
     };
   }
   return {
-    coverage: reportCoverage({ since, through, starts, receipts }, nowMs),
+    ...analyzeCoverage({ since, through, starts, receipts }, nowMs),
     shadow: reconcileShadow({ expectedRoutes: routes, starts: shadowStarts, issues, runs }, nowMs),
+    ...(monitoring === undefined ? {} : { monitor: evaluatePaperclipMonitor({ ...monitoring, nowMs }) }),
   };
 }
