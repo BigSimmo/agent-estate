@@ -210,7 +210,7 @@ function hasNonSelfPendingReviewPolicy(issue, caller) {
  * - PR merge proof (`pr_merged_url=` or `[github-webhook]`) is valid ONLY when allowWebhookProof=true.
  * - Non-PR proof MUST contain `command=` AND (`exit_code=0` OR `verified_at=`), rejecting bare `[PROOF] done`.
  */
-function textHasValidProof(text, { allowWebhookProof = false } = {}) {
+export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
   if (typeof text !== 'string' || !text.includes('[PROOF]')) {
     return { valid: false, forgedWebhookProof: false };
   }
