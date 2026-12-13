@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { textHasValidProof } from './paperclip-guard-proxy.mjs';
+import { createServer } from 'node:http';
+import { createGuardProxyServer, textHasValidProof } from './paperclip-guard-proxy.mjs';
 
 test('export preserves the guard validator decisions', () => {
   const cases = [
@@ -20,4 +21,61 @@ test('export preserves the guard validator decisions', () => {
   for (const [body, allowWebhookProof, valid, forgedWebhookProof] of cases) {
     assert.deepEqual(textHasValidProof(body, { allowWebhookProof }), { valid, forgedWebhookProof }, String(body));
   }
+});
+
+test('guard accepts status-only automation closure only with stored assignee evidence', async (t) => {
+  const issue = { id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent' };
+  const evidence = { authorAgentId: 'agent', body: 'ACK\n[PROOF] command=check exit_code=0' };
+  let comments = [evidence];
+  let children = [];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body;
+    if (req.method === 'PATCH') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push(JSON.parse(Buffer.concat(chunks)));
+      body = { status: 'done' };
+    } else if (url.pathname.endsWith('/comments')) {
+      body = comments;
+    } else if (url.searchParams.get('parentIds') === issue.id) {
+      body = children;
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else {
+      res.statusCode = 404;
+      body = {};
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, automationKey: 'fixture-key', estopFile: null,
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+
+  const close = (body = { status: 'done' }) => fetch(
+    `http://127.0.0.1:${proxy.address().port}/api/issues/issue`, {
+      method: 'PATCH', headers: { authorization: 'Bearer fixture-key', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  assert.equal((await close()).status, 200);
+  assert.equal((await close({ status: 'done', assigneeAgentId: 'other' })).status, 422);
+  children = [{ id: 'child', status: 'todo' }];
+  assert.equal((await close()).status, 422);
+  children = [];
+  for (const rejected of [
+    { ...evidence, authorAgentId: 'other' },
+    { ...evidence, body: 'ACK\n[PROOF] command=check exit_code=1' },
+    { ...evidence, body: '[PROOF] command=check exit_code=0' },
+    { ...evidence, deletedAt: '2026-12-12' },
+    { ...evidence, body: 'ACK\n[PROOF] pr_merged_url=example' },
+  ]) {
+    comments = [rejected];
+    assert.equal((await close()).status, 422);
+  }
+  assert.deepEqual(writes, [{ status: 'done' }]);
 });

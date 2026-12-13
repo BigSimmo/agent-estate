@@ -166,3 +166,44 @@ test('blocked leases release after successful checks without re-queuing blocked 
     assert.ok(index >= 0 && index < paths.indexOf('/admin/force-release'));
   }
 });
+
+test('proven closure defaults to preview and reuses stored proof without posting a comment', async (t) => {
+  const timestamp = '2026-12-12T04:00:00Z';
+  const comment = (authorAgentId, body) => ({ authorAgentId, body, createdAt: timestamp });
+  const recovery = {
+    authorType: 'system', createdAt: timestamp,
+    metadata: { recovery: {
+      kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
+    } },
+  };
+  const valid = '[agent] ACK\n[PROOF] command=check exit_code=0';
+  const fixtures = [
+    ['accepted', [recovery, comment('agent', valid)]],
+    ['invalid', [recovery, comment('agent', 'ACK\n[PROOF] command=check exit_code=1')]],
+    ['other-author', [recovery, comment('agent', 'ACK'), comment('other', valid)]],
+    ['no-ack', [recovery, comment('agent', '[PROOF] command=check exit_code=0')]],
+    ['no-stall', [comment('agent', valid)]],
+    ['refused', [comment('agent', valid + '\nClose was refused: missing_issue_wide_proof')]],
+  ];
+  const issues = fixtures.map(([id]) => ({ ...blockedIssue, id, identifier: id }));
+  const routes = {
+    '/api/companies/company/issues': issues,
+    '/api/issues/accepted': { status: 'done' },
+    '/api/issues/refused': { status: 'blocked' },
+  };
+  for (const [id, comments] of fixtures) routes[`/api/issues/${id}/comments`] = comments;
+  const { options, writes } = await mockSweep(t, routes);
+  const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
+  assert.deepEqual(preview.provenCloseCandidates, ['accepted', 'refused']);
+  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id));
+  assert.deepEqual(writes(), []);
+
+  const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
+  assert.deepEqual(result.provenClosed, ['accepted']);
+  assert.deepEqual(result.provenCloseRefused, [{ identifier: 'refused', httpStatus: 200 }]);
+  assert.deepEqual(result.provenButBlocked, fixtures.slice(1).map(([id]) => id));
+  assert.deepEqual(writes(), [
+    ['PATCH', '/api/issues/accepted', { status: 'done' }],
+    ['PATCH', '/api/issues/refused', { status: 'done' }],
+  ]);
+});
