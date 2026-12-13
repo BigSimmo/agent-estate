@@ -109,6 +109,7 @@ export function reconcileShadow(snapshot, nowMs) {
       const note = (code) => flag(code, issue.identifier);
       const uncertain = (code) => unknown(code, issue.identifier);
       const checkRuns = complete('runs');
+      if (issue.displayStatus && issue.displayStatus !== issue.status) note('display-status-mismatch');
       checkLocks(issue, checkRuns ? runs : null, feeds.issues.observed, note, uncertain);
       if (terminalIssue(issue)) {
         if (issue.status === 'done') {
@@ -121,6 +122,8 @@ export function reconcileShadow(snapshot, nowMs) {
       if (!checkRuns) continue;
       const issueRuns = runsByIssue.get(issue.id) ?? [];
       const active = issueRuns.filter(activeRun);
+      if (issue.status === 'blocked' && active.length) note('blocked-with-live-run');
+      if (issue.status === 'in_progress' && issue.destinationArchived && !active.length) note('archived-without-run');
       if (active.filter((run) => run.status === 'running').length > 1) note('overlap');
       if (!active.length) {
         const sinceStatus = pastTime(issue.statusSinceAt, feeds.issues.observed);
@@ -177,9 +180,13 @@ const nullableId = (id) => id === null || token(id);
 const START_KEYS = ['issueId', 'agentId', 'runId', 'startedAt', 'route', 'eventId'];
 
 function issueRow(row) {
+  if (('statusVersion' in row && (!Number.isSafeInteger(row.statusVersion) || row.statusVersion < 0)) ||
+      ('destinationArchived' in row && typeof row.destinationArchived !== 'boolean') ||
+      ('displayStatus' in row && !ISSUE_STATUSES.has(row.displayStatus))) return null;
   if (!token(row.id) || typeof row.identifier !== 'string' || !ISSUE_LABEL.test(row.identifier) ||
       !ISSUE_STATUSES.has(row.status) || !nullableId(row.assigneeAgentId) || !nullableId(row.assigneeUserId)) return null;
   const value = fields(row, ['id', 'identifier', 'status', 'assigneeAgentId', 'assigneeUserId', 'statusSinceAt',
+    'displayStatus', 'destinationArchived', 'statusVersion',
     'monitorNextCheckAt', 'hasBlockedTrigger', 'checkoutRunId', 'executionRunId', 'executionLockedAt', 'completionProof']);
   if (record(row.completionProof)) value.completionProof = fields(row.completionProof, ['verified', 'agentId', 'runId']);
   return value;

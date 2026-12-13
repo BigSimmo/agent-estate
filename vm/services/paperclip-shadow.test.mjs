@@ -41,6 +41,24 @@ const start = (fields = {}) => ({ eventId: 'event-1', issueId: 'issue-1', agentI
 const report = (input) => sweeper.reconcileShadow(input, NOW);
 const finding = (code, issue = 'JOSA-1') => ({ issue, code });
 
+test('a blocked issue with a queued or running attempt is not safe to retry', () => {
+  const blocked = issue({status:'blocked', monitorNextCheckAt:at(20), hasBlockedTrigger:true});
+  for (const attempt of [run(), run({status:'queued', queuedAt:at(-2)})]) {
+    assert.ok(report(runningSnapshot({issues:[blocked], runs:[attempt]})).findings
+      .some(f => f.code === 'blocked-with-live-run'));
+  }
+  assert.deepEqual(report(snapshot({issues:[blocked]})).findings, []);
+});
+
+test('stored state mismatches and version changes cannot be silently discarded', () => {
+  const archived = issue({statusSinceAt:at(-2), displayStatus:'blocked', destinationArchived:true});
+  const result = report(snapshot({ issues:[archived] }));
+  assert.ok(result.findings.some(f => f.code === 'display-status-mismatch'));
+  assert.ok(result.findings.some(f => f.code === 'archived-without-run'));
+  const versions = [1,2].map(statusVersion => issue({statusVersion}));
+  assert.equal(report(snapshot({issues:versions})).coverage.issues, 'partial');
+});
+
 function runningSnapshot(overrides) {
   return snapshot({ issues: [issue()], runs: [run()], starts: [start()], ...overrides });
 }
