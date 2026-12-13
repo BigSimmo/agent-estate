@@ -291,9 +291,75 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
 
 
 WAIT_HISTORY_LIMIT = 100
+# A run that has produced nothing new for longer than the longest single tool call (2 h exec
+# limit) plus margin is treated as gone, even when the gateway cannot report a restart.
+STALE_RUN_SECONDS = 9000
 
 
-def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50):
+def find_number(obj, key, depth=0):
+    """Return the first numeric value stored under `key` anywhere in a nested response."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        val = obj.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        for v in obj.values():
+            found = find_number(v, key, depth + 1)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = find_number(v, key, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def gateway_started_at(state):
+    """Wall-clock epoch seconds when the gateway process started, or None if it can't tell."""
+    for method in ("health", "status"):
+        try:
+            resp = state["g"].call(method, {}, time.monotonic() + 15)
+        except Exception:
+            continue
+        uptime_ms = find_number(resp, "uptimeMs")
+        if uptime_ms is not None and uptime_ms >= 0:
+            return time.time() - uptime_ms / 1000.0
+    return None
+
+
+def message_epoch(msg):
+    """Best-effort epoch seconds for a history message (ms or s numbers, or ISO text)."""
+    for key in ("timestamp", "createdAt", "ts"):
+        val = msg.get(key) if isinstance(msg, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val / 1000.0 if val > 1e11 else float(val)
+        if isinstance(val, str) and val:
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def run_looks_dead(state, new_msgs, started_at):
+    """True when the run can no longer finish: the gateway restarted after it began, or it is stale."""
+    if not started_at:
+        return None
+    times = [t for t in (message_epoch(m) for m in (new_msgs or [])) if t]
+    last_activity = max(times) if times else started_at
+    boot = gateway_started_at(state)
+    # A restart kills the run unless something (e.g. task auto-resume) carried it on afterwards.
+    if boot is not None and boot > started_at + 5 and last_activity < boot:
+        return "gateway_restarted"
+    if time.time() - last_activity > STALE_RUN_SECONDS:
+        return "stale"
+    return None
+
+
+def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
     """Poll chat history until the run's final assistant reply is stable, then emit it.
 
     Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
@@ -370,6 +436,17 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                 state["redact"],
             )
 
+    if started_at:
+        # Re-attach only: before reporting "still running", make sure the run can still finish.
+        last = None
+        poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
+        if isinstance(poll, dict) and poll.get("ok"):
+            last = select_new(unwrap_messages(poll))
+        # Only judge the run from a successful, fresh read; on a failed read stay pending.
+        reason = run_looks_dead(state, last, started_at) if last is not None else None
+        if reason:
+            emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
+                  "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
     emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
           "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
 
@@ -432,7 +509,13 @@ def main():
                     return dict_msgs
                 return None
 
-            poll_for_final(state, session_key, select_after_token, wait_s, token, history_limit=WAIT_HISTORY_LIMIT)
+            started_raw = get_opt(args, "--started-at", "")
+            try:
+                started_at = float(started_raw) if started_raw else None
+            except ValueError:
+                started_at = None
+            poll_for_final(state, session_key, select_after_token, wait_s, token,
+                           history_limit=WAIT_HISTORY_LIMIT, started_at=started_at)
 
         task_text = args[1] if len(args) > 1 else ""
         if not task_text or task_text.startswith("--"):
