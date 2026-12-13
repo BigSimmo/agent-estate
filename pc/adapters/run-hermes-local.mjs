@@ -164,7 +164,7 @@ async function main() {
       executable: HERMES_EXE,
       args: dryArgs,
       env,
-      defaultTimeoutMs: 600_000,
+      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-hermes-local",
@@ -293,7 +293,7 @@ async function main() {
       args: chatArgs,
       env: childEnv,
       cwd: brief.projectCwd,
-      defaultTimeoutMs: 600_000,
+      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
     });
   } finally {
     try {

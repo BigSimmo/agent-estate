@@ -81,7 +81,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: NODE_EXE,
       args: buildCodexArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 600_000,
+      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-codex",
@@ -174,7 +174,7 @@ if (!isPaperclipMode) {
     args: buildCodexArgs(prompt, forwardedArgs),
     env: childEnv,
     cwd: brief.projectCwd,
-    defaultTimeoutMs: 600_000,
+    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });
 
   const silentFailure =
