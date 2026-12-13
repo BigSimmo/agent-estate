@@ -482,7 +482,7 @@ export async function sweepOnce(options = {}) {
   // Blocked issues use the proof and usage checks below before releasing leases.
   const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
   for (const lease of expiredLeases) {
-    if (blockedIds.has(lease.issueId)) continue;
+    if (blockedIds.has(lease.issueId) || !issues.some(i => i.id === lease.issueId && i.status === 'in_progress')) continue;
     await releaseExpiredLease(lease);
     if (!dryRun) {
       await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
@@ -560,9 +560,27 @@ export async function sweepOnce(options = {}) {
       const identifier = issue.identifier || issue.id;
       if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
       if (usage === 'retry') {
+        // A past quota error cannot authorize a new wake. Legacy holds stay parked.
+        const matchesHold = row => row?.id === issue.id && row.status === 'blocked' &&
+          Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          row.statusVersion === issue.statusVersion && row.assigneeAgentId === issue.assigneeAgentId &&
+          Boolean(row.assigneeAgentId) && row.assigneeUserId === null && row.executionRunId === null &&
+          row.checkoutRunId === null && row.executionLockedAt === null &&
+          row.metadata?.usageHold?.statusVersion === issue.statusVersion &&
+          row.metadata.usageHold.runId === latestRun.id;
+        if (!matchesHold(issue)) {
+          report.usageChecksUnavailable.push(identifier);
+          continue;
+        }
         const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
         report.usageRetries.push(entry);
         if (applyUsageRetry) {
+          const fresh = await httpJson(paperclipHost, paperclipPort, 'GET',
+            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders).catch(() => null);
+          if (fresh?.statusCode !== 200 || !matchesHold(fresh.json)) {
+            report.usageChecksUnavailable.push(identifier);
+            continue;
+          }
           // Persist before the write so an interrupted sweep cannot repeat this attempt.
           state.usageRetries ??= {};
           state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
@@ -583,7 +601,8 @@ export async function sweepOnce(options = {}) {
       for (const lease of expiredLeases) {
         if (lease.issueId === issue.id) await releaseExpiredLease(lease);
       }
-      if (usage) continue;
+      // A label alone cannot lift a block or authorize canary cancellation.
+      continue;
     }
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];

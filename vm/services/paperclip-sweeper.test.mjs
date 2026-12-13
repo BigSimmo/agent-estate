@@ -83,9 +83,37 @@ async function mockSweep(t, routes = {}) {
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
+test('old quota failures and overdue labels cannot reopen unrelated or changed holds', async t => {
+  const quota = { ...run, error: 'Usage limit reached; resets 05:20Z' };
+  for (const runs of [[], [quota]]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [{ ...blockedIssue, labels:['deferred-until:2026-12-11'] }],
+      '/api/issues/task-1/runs': runs,
+      '/api/issues/task-1': { ...blockedIssue, statusVersion: 5 },
+    });
+    await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(writes(), []);
+  }
+});
+
+const held = { ...blockedIssue, statusVersion:4, executionRunId:null, checkoutRunId:null, executionLockedAt:null,
+  assigneeUserId:null, metadata:{ usageHold:{runId:run.id,statusVersion:4} } };
+
+test('changed version or active ownership supersedes even a matching usage hold', async t => {
+  for (const after of [{ ...held, statusVersion:5 }, { ...held, checkoutRunId:'new' }, {}]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [held], '/api/issues/task-1':after,
+      '/api/issues/task-1/runs': [{ ...run, error:'Usage limit reached; resets 05:20Z' }],
+    });
+    await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(writes(), []);
+  }
+});
+
 test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
   const { options, writes } = await mockSweep(t, {
-    '/api/companies/company/issues': [blockedIssue],
+    '/api/companies/company/issues': [held],
+    '/api/issues/task-1':held,
     '/api/issues/task-1/runs': [{ ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' }],
   });
   const preview = await sweepOnce({ ...options, dryRun: true, applyUsageRetry: true });
