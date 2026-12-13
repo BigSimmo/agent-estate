@@ -507,6 +507,36 @@ async function main() {
     }
   }
 
+  // 14 Dec 2026: the PC dispatch guard (_dispatch-cloud-api.py) refuses some briefs that pass the check above,
+  // because it reads the full handoff (with comments) and its own list. Say so plainly instead of the generic
+  // "did not return a verified result". The filter itself is unchanged: nothing more or less is blocked.
+  if (useApi && receipt?.transport === "guard" && receipt?.blocked) {
+    const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
+    process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);
+    // Mark the issue blocked and exit 0 once reported, like the normal failure path: a failed (non-zero) run
+    // locks the issue (legacy_execution_requires_reconciliation), which would stop the reworded re-dispatch.
+    const reported = brief.issue?.id
+      ? await reportRunResult(
+          brief.issue,
+          `[hermes-cloud] Dispatch blocked by the PC dispatch guard (${why}): the brief or its recent comments contain a patient-identifier or secret term. Nothing was sent. Reword without it (comments included) and re-dispatch.`,
+          "blocked",
+          { wakeReason: brief.wakeReason },
+        )
+      : false;
+    const exitCode = reported ? 0 : 2;
+    recordBridgeTelemetry({
+      adapter: "run-hermes-cloud",
+      model: "hermes-cloud",
+      transport: "dispatch-guard",
+      outcome: `blocked_${why}`,
+      exitCode,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "hermes-cloud",
+    });
+    process.exit(exitCode);
+  }
+
   const acceptedRunId = useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
