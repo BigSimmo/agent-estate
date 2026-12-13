@@ -441,8 +441,31 @@ async function main() {
       streamOutput: false,
     });
     const status = parseReceipt(observed.stdout);
-    if (observed.exitCode === 0 && status?.run_id === pendingRunId) {
-      if (successfulReceipt(status) || recheckableCloudRunId(status)) collectedReceipt = { res: observed, receipt: status };
+    const read = observed.exitCode === 0 && status?.run_id === pendingRunId;
+    if (read && (successfulReceipt(status) || recheckableCloudRunId(status))) {
+      collectedReceipt = { res: observed, receipt: status };
+    } else if (!read && status?.http !== 404) {
+      // Only a terminal status or an authoritative not-found allows a new send. A failed read proves nothing about
+      // the earlier run, so keep its marker, mark the issue blocked and send nothing.
+      const why = observed.timedOut ? "timed out" : `exit ${observed.exitCode}`;
+      const reported = await reportRunResult(
+        brief.issue,
+        `[hermes-cloud] Could not read the status of Cloud run ${pendingRunId} (${why}). Not sending it again: ` +
+          "unblock this issue later to retry the check.",
+        "blocked",
+        { wakeReason: brief.wakeReason },
+      );
+      recordBridgeTelemetry({
+        adapter: "run-hermes-cloud",
+        model: "hermes-cloud",
+        transport: "ssh-api-8642",
+        outcome: "pending_unverified",
+        exitCode: reported ? 0 : 1,
+        durationMs: Date.now() - startedAt,
+        issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+        worker: "hermes-cloud",
+      });
+      process.exit(reported ? 0 : 1);
     }
   }
 
