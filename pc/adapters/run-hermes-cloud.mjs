@@ -545,7 +545,9 @@ async function main() {
       "Check the existing run or inbox receipt before dispatching again.";
   // An unsuccessful transport may still have admitted work. Stop automatic
   // retries on owned issues and leave the handle for reconciliation.
-  const disposition = completed ? "done" : res ? "blocked" : undefined;
+  // A stale inbox skipped dispatch on purpose: record the outage as blocked (exit 0) rather than leave the run
+  // failed, which would lock the issue for reconciliation.
+  const disposition = completed ? "done" : (res || inboxStale) ? "blocked" : undefined;
   const reportedNote = route.routePresent && route.envelope ? `${route.envelope}\n${note}` : note;
   const reported = await reportRunResult(brief.issue, reportedNote, disposition, { wakeReason: brief.wakeReason });
 

@@ -8,6 +8,8 @@ server the killed run's provider has stopped and what it did.
 
 This tool only ever reports "not_performed", so it refuses unless all of these hold:
   - the blocker cause is legacy_execution_requires_reconciliation;
+  - the assignee is not a remote-provider agent (hermes-cloud, openclaw-cloud), unless a person has
+    checked the cloud run stopped (--remote-checked);
   - the blocked run has finished (timed_out, failed or cancelled), i.e. the provider stopped;
   - nobody but a board user commented on the issue after that run started (no PROOF, no
     partial work, no agent output).
@@ -22,6 +24,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CAUSE = "legacy_execution_requires_reconciliation"
 STOPPED = {"timed_out", "failed", "cancelled"}
+# Agents whose PC run only hands work to a remote provider. A killed PC run does not prove the remote run
+# stopped (run-hermes-cloud.mjs keeps cloud runs alive across wait failures and asks them not to comment),
+# so these need a person to check the cloud run or inbox receipt first (--remote-checked).
+REMOTE_AGENTS = ("hermes-cloud", "openclaw-cloud")
 
 
 def load():
@@ -32,11 +38,17 @@ def load():
     return m, u, k
 
 
-def assess(m, u, k, ident, outcome="not_performed"):
+def assess(m, u, k, ident, outcome="not_performed", remote_checked=False):
     i = m.paperclip_request(u, k, "GET", f"/issues/{ident}")
     eb = i.get("executionBlocker") or {}
     if eb.get("cause") != CAUSE:
         return i, None, f"not locked (cause={eb.get('cause')!r}, status={i.get('status')})"
+    if not remote_checked and i.get("assigneeAgentId"):
+        agent = m.paperclip_request(u, k, "GET", f"/agents/{i['assigneeAgentId']}")
+        names = " ".join(str(agent.get(f) or "") for f in ("name", "urlKey", "slug")).lower()
+        if any(r in names for r in REMOTE_AGENTS):
+            return i, None, ("assignee hands work to a remote provider; check the cloud run or inbox receipt has "
+                             "stopped and did nothing, then rerun with --remote-checked")
     run = m.paperclip_request(u, k, "GET", f"/heartbeat-runs/{eb['runId']}")
     if run.get("status") not in STOPPED:
         return i, None, f"run {eb['runId'][:8]} is {run.get('status')!r}, not stopped"
@@ -63,13 +75,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("issues", nargs="+")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--remote-checked", action="store_true",
+                    help="a person has confirmed the remote (cloud) run stopped and did nothing")
     ap.add_argument("--mixed", action="store_true", help="record mixed (use for build/code tasks that may have touched a workspace)")
     a = ap.parse_args()
     m, u, k = load()
     rc = 0
     for ident in a.issues:
         try:
-            i, body, why = assess(m, u, k, ident, "mixed" if a.mixed else "not_performed")
+            i, body, why = assess(m, u, k, ident, "mixed" if a.mixed else "not_performed", a.remote_checked)
             res = {"issue": ident, "verdict": why}
             if body and a.apply:
                 m.paperclip_request(u, k, "POST", f"/issues/{i['id']}/recovery-actions/resolve", body)
