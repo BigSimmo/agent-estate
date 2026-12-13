@@ -243,6 +243,22 @@ export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
   return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
 }
 
+export function findStoredAssigneeProof(issue, comments) {
+  const assignee = issue?.assigneeAgentId;
+  if (issue?.status !== 'blocked' || !assignee) return null;
+
+  const lines = comments
+    .filter((comment) => comment?.authorAgentId === assignee && !comment.authorUserId &&
+      !comment.deletedAt && typeof comment.body === 'string')
+    .flatMap((comment) => comment.body.split(/\r?\n/));
+
+  if (!lines.some((line) => /^[ \t]*(?:\[[\w-]+\][ \t]+)?(?:\[ACK\](?=$|[ \t:])|ACK(?=$|[ \t:]))/.test(line))) {
+    return null;
+  }
+  return lines.find((line) =>
+    /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/.test(line) && textHasValidProof(line).valid) ?? null;
+}
+
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
@@ -600,7 +616,33 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       if (bodyObj.status === 'done') {
-        if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+        if (caller.role === 'paperclip-automation') {
+          const proof = Object.keys(bodyObj).length === 1 && findStoredAssigneeProof(ctx.issue, ctx.comments);
+          if (!proof) {
+            return {
+              status: 422,
+              payload: {
+                error: 'missing_stored_assignee_proof',
+                message: 'Automation requires a status-only close of a blocked issue with a stored assignee ACK and valid proof',
+              },
+            };
+          }
+          if (hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+            return { status: 422, payload: { error: 'pending_issue_review' } };
+          }
+          // The live API exposes children through the company list, not the legacy children route.
+          const { companyId, id } = ctx.issue;
+          if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
+          const children = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
+            { authorization: reqHeaders.authorization });
+          if (children.statusCode !== 200 || !Array.isArray(children.json)) {
+            return { status: 422, payload: { error: 'issue_children_unavailable' } };
+          }
+          const proofCheck = checkIssueWideProofAndChildren(
+            { comments: [], children: children.json }, { proof }, caller);
+          if (!proofCheck.ok) return { status: 422, payload: proofCheck };
+        } else if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
