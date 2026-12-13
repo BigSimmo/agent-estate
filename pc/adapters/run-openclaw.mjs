@@ -271,11 +271,21 @@ export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attac
  * "issue_monitor_due"), which re-attaches via the pending record. Monitors fire once, so
  * every still-pending wake sets a new one. Existing executionPolicy fields are kept.
  */
-export async function setLongRunMonitor(issueId, summary, delaySec, { fetchImpl = paperclipFetch, now = Date.now() } = {}) {
+export async function setLongRunMonitor(
+  issueId,
+  summary,
+  delaySec,
+  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim() } = {},
+) {
   if (!issueId) return { ok: false, reason: "no_issue" };
   const route = `/issues/${encodeURIComponent(issueId)}`;
   const current = await fetchImpl(route);
   if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
+  // Only the current assignee of an active task may replace its monitor: a mention run on
+  // someone else's task, or a task reassigned mid-run, must not get our re-attach wake.
+  if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
+    return { ok: false, reason: "not_owner" };
+  }
   const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
     ? current.body.executionPolicy
     : {};
