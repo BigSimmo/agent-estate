@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -178,7 +178,7 @@ export async function tryRouteLocalCodingSpecialist({ issue, prompt, comments })
   return { worker, resumed };
 }
 
-function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null) {
+function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null, waitSeconds = CLOUD_WAIT_SECONDS) {
   const extraRoute = [];
   if (routeOpts?.correlationId) {
     extraRoute.push("-CorrelationId", routeOpts.correlationId);
@@ -191,7 +191,7 @@ function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null) {
   return [
     ...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-From", CLOUD_SENDER,
     "-PlanId", planId, "-Session", session, "-File", file, "-Wait", "-Json",
-    "-TimeoutSec", String(CLOUD_WAIT_SECONDS), "-NoFallback",
+    "-TimeoutSec", String(waitSeconds), "-NoFallback",
     ...(receiptFile ? ["-ReceiptFile", receiptFile] : []),
     ...extraRoute,
   ];
@@ -220,6 +220,49 @@ function recheckableCloudRunId(receipt) {
   return runId;
 }
 
+export function selectCloudReceipt(stdoutReceipt, savedReceipt) {
+  if (stdoutReceipt?.http && stdoutReceipt.http !== 409) return stdoutReceipt;
+  return stdoutReceipt?.run_id || !recheckableCloudRunId(savedReceipt) ? stdoutReceipt : savedReceipt;
+}
+
+export function completedCloudDispatch(receipt, result, useApi) {
+  return useApi ? successfulReceipt(receipt) : result?.exitCode === 0 && Boolean(result.stdout?.trim());
+}
+
+function readReceiptFile(file) {
+  try {
+    return parseReceipt(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function planReceiptFile(issue, planId) {
+  const identity = [issue.companyId, issue.assigneeAgentId, issue.id, issue.statusVersion, planId];
+  const name = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const dir = join(homedir(), ".paperclip", "hermes-cloud-receipts");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return join(dir, `${name}.json`);
+}
+
+async function invokeCloudBridge(bridge, payload, env, timeoutMs) {
+  const dir = mkdtempSync(join(tmpdir(), "paperclip-cloud-request-"));
+  try {
+    const request = join(dir, "request.json");
+    writeFileSync(request, JSON.stringify(payload), { mode: 0o600 });
+    return await execChecked({
+      executable: bridge[0],
+      args: [...bridge.slice(1), request],
+      env,
+      defaultTimeoutMs: timeoutMs,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
 export function pendingApproval(receipt) {
   if (receipt?.status !== "waiting_for_approval") return null;
@@ -240,16 +283,20 @@ export function waitingNote(event, issueIdentifier, reason) {
   return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${how}`;
 }
 
-async function main() {
-  const parsed = parseWrapperArgs();
+export async function main({ bridge = null, mayDispatch = () => false } = {}) {
+  if (bridge && (!bridge[0] || !path.isAbsolute(bridge[0]))) {
+    process.stderr.write("[run-hermes-cloud] An absolute guarded bridge executable is required.\n");
+    return 2;
+  }
+  const parsed = bridge ? { extraArgs: [] } : parseWrapperArgs();
 
   if (parsed.helpOnly) {
     process.stdout.write("Usage: node run-hermes-cloud.mjs [--prompt TEXT] [--check] [--dry-run]\n");
     process.exit(0);
   }
 
-  const dispatchAvailable = existsSync(DISPATCH_CLOUD_SCRIPT);
-  const fallbackAvailable = existsSync(ASK_CLOUD_SCRIPT);
+  const dispatchAvailable = !bridge && existsSync(DISPATCH_CLOUD_SCRIPT);
+  const fallbackAvailable = !bridge && existsSync(ASK_CLOUD_SCRIPT);
 
   if (parsed.checkOnly) {
     const ok = existsSync(POWERSHELL_EXE) && (dispatchAvailable || fallbackAvailable);
@@ -275,12 +322,21 @@ async function main() {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({
+    parsedArgs: parsed,
+    suppressFallbackComment: true,
+    isLegacyResult: (body) => /^\[hermes-cloud\] Cloud run run_[a-f0-9]{32} returned a result via /i.test(body) &&
+      /^\[PROOF\] command=(?:dispatch-cloud\.ps1|hermes-cloud-bridge) .*reply_sha256=[a-f0-9]{16}/m.test(body),
+  });
   const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-hermes-cloud", skipped: "no_assigned_issue" })}\n`);
-    process.exit(0);
+    return brief.dispositionRecorded === false ? 1 : 0;
   }
+
+  if (bridge && !brief.issue) return 2;
+
+  if (bridge && !mayDispatch()) return 2;
 
   if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
     process.stdout.write('{"ok":true,"wrapper":"run-hermes-cloud","skipped":"issue_not_owned"}\n');
@@ -384,17 +440,27 @@ async function main() {
     HERMES_ROUTE_MODE: _rMode,
     ...cloudEnv
   } = process.env;
+  const bridgeEnv = Object.fromEntries(Object.entries(cloudEnv).filter(([key]) => !key.startsWith("PAPERCLIP_")));
+  const persistentReceipt = brief.issue && !isMentionWakeReason(brief.wakeReason)
+    ? planReceiptFile(brief.issue, planId)
+    : null;
+  const priorReceipt = persistentReceipt ? readReceiptFile(persistentReceipt) : null;
+  const priorRunId = recheckableCloudRunId(priorReceipt);
   const handoff = brief.issue
-    ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
+    ? "Return the result and evidence in this reply. The Hermes Cloud adapter owns the Paperclip issue update. " +
       "Do not post comments, wake agents, or change this Paperclip issue through another route.\n\n" + prompt
     : prompt;
+  const handoffText = bridge
+    ? "Start the final reply with PAPERCLIP-DONE only if the requested work and its verification are complete. " +
+      "Otherwise start with PAPERCLIP-REVIEW and give the remaining action.\n\n" + handoff
+    : handoff;
 
   // Check connectivity before dispatch so the inbox fallback is used only when
   // this invocation has not submitted work. An uncertain submit is reconciled.
   // 13 Dec 2026: under 100% CPU one 25 s health check timed out while the API itself was fine (it answers in
   // about 2 s when the PC is not starved), sending work to the inbox fallback. Try twice before falling back.
-  let useApi = false;
-  for (const healthTimeoutMs of dispatchAvailable ? [25_000, 45_000] : []) {
+  let useApi = Boolean(bridge || priorRunId);
+  for (const healthTimeoutMs of !useApi && dispatchAvailable ? [25_000, 45_000] : []) {
     const preflight = await execChecked({
       executable: POWERSHELL_EXE,
       args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Health", "-Json"],
@@ -419,27 +485,48 @@ async function main() {
 
   let res;
   let receipt;
-  if (useApi) {
+  if (priorRunId) {
+    receipt = priorReceipt;
+  } else if (bridge) {
+    if (!mayDispatch()) {
+      process.stderr.write("[run-hermes-cloud] Cloud dispatch stopped by ESTOP.\n");
+      return 2;
+    }
+    const request = {
+      mode: "run",
+      sender: CLOUD_SENDER,
+      message: handoffText,
+      session: brief.sessionSlug,
+      plan_id: planId,
+      route_meta: {
+        correlation_id: route.correlationId,
+        hops: route.hops,
+        visited: route.visited.join(","),
+        mode: "dispatch",
+      },
+    };
+    res = await invokeCloudBridge(bridge, request, bridgeEnv, 35_000);
+    receipt = parseReceipt(res.stdout);
+    if (persistentReceipt && recheckableCloudRunId(receipt)) {
+      writeFileSync(persistentReceipt, JSON.stringify({ run_id: receipt.run_id, status: "running" }), { mode: 0o600 });
+    }
+  } else if (useApi) {
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
     try {
       const taskFile = join(taskDir, "prompt.txt");
-      const receiptFile = join(taskDir, "receipt.json");
+      const receiptFile = persistentReceipt || join(taskDir, "receipt.json");
       writeFileSync(taskFile, handoff, "utf8");
+      const remainingMs = startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now();
+      const waitSeconds = Math.max(5, Math.min(CLOUD_WAIT_SECONDS, Math.floor((remainingMs - 80_000) / 1000)));
       res = await execChecked({
         executable: POWERSHELL_EXE,
-        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts),
+        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, waitSeconds),
         env: cloudEnv,
-        defaultTimeoutMs: CLOUD_WRAPPER_TIMEOUT_MS,
+        defaultTimeoutMs: Math.max(1000, remainingMs - 50_000),
+        allowEnvTimeoutOverride: false,
         streamOutput: false,
       });
-      receipt = parseReceipt(res.stdout);
-      if (!receipt && existsSync(receiptFile)) {
-        try {
-          receipt = JSON.parse(readFileSync(receiptFile, "utf8"));
-        } catch {
-          receipt = null;
-        }
-      }
+      receipt = selectCloudReceipt(parseReceipt(res.stdout), readReceiptFile(receiptFile));
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
     }
@@ -465,7 +552,7 @@ async function main() {
     }
   }
 
-  const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
+  const transport = bridge ? "hermes-cloud-bridge" : useApi ? "ssh-api-8642" : "inbox-fallback";
   const acceptedRunId = useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
@@ -473,7 +560,7 @@ async function main() {
   // wrote on this issue covers it. Hermes's own prompt timeout still applies, so this happens while we are polling.
   const relayIfCovered = async () => {
     const event = pendingApproval(receipt);
-    if (!event || !acceptedRunId || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
+    if (bridge || !event || !acceptedRunId || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
     const ledger = defaultLedgerPath();
     const found = findCoveringApproval(Array.isArray(list?.body) ? list.body : [], {
@@ -499,14 +586,16 @@ async function main() {
     return true;
   };
   if (pendingApproval(receipt)) await relayIfCovered();
-  if (acceptedRunId && (res?.exitCode !== 0 || !successfulReceipt(receipt))) {
+  if (acceptedRunId && !successfulReceipt(receipt)) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
-    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS);
-    for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
+    const deadline = Math.min(Date.now() + (bridge ? 450_000 : relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS - 30_000);
+    for (let attempt = 0; attempt < (bridge || relayed ? 120 : 3) && Date.now() < deadline; attempt += 1) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4000, Math.max(0, deadline - Date.now()))));
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      const observed = await execChecked({
+      const observed = bridge
+        ? await invokeCloudBridge(bridge, { mode: "status", run_id: acceptedRunId }, bridgeEnv, Math.min(15_000, remaining))
+        : await execChecked({
         executable: POWERSHELL_EXE,
         args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", acceptedRunId, "-Json"],
         env: cloudEnv,
@@ -515,18 +604,19 @@ async function main() {
         streamOutput: false,
       });
       const reconciled = parseReceipt(observed.stdout);
-      if (observed.exitCode !== 0 || reconciled?.run_id !== acceptedRunId) continue;
+      if (reconciled?.run_id !== acceptedRunId) continue;
       receipt = reconciled;
       if (successfulReceipt(receipt)) {
         res = observed;
         break;
       }
       if (!recheckableCloudRunId(receipt)) break;
-      if (pendingApproval(receipt) && !(await relayIfCovered())) break;
+      if (receipt.status === "waiting_for_approval" && !(await relayIfCovered())) break;
     }
   }
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
-  const completed = res?.exitCode === 0 && (useApi ? successfulReceipt(receipt) : Boolean(reply));
+  const completed = completedCloudDispatch(receipt, res, useApi);
+  const issueComplete = completed && (!bridge || /^PAPERCLIP-DONE(?:[ \t]*\r?\n|$)/.test(reply));
   const runId = /^[a-z0-9_-]{1,100}$/i.test(receipt?.run_id || "") ? receipt.run_id : null;
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
   const diagnostic = receipt?.status === "waiting_for_approval"
@@ -539,7 +629,7 @@ async function main() {
     ? `[hermes-cloud] ${reference} returned a result via ${transport}${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n${reply.slice(0, 3000)}\n\n` +
       // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): a structured receipt line
       // from the verified cloud run, so Paperclip's [PROOF] gate accepts the close.
-      `[PROOF] command=dispatch-cloud.ps1 ${runId ? `run_id=${runId} ` : ""}exit_code=0 ` +
+      `[PROOF] command=${bridge ? "hermes-cloud-bridge" : "dispatch-cloud.ps1"} ${runId ? `run_id=${runId} ` : ""}exit_code=0 ` +
       `reply_sha256=${createHash("sha256").update(reply).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
@@ -547,9 +637,13 @@ async function main() {
   // retries on owned issues and leave the handle for reconciliation.
   // A stale inbox skipped dispatch on purpose: record the outage as blocked (exit 0) rather than leave the run
   // failed, which would lock the issue for reconciliation.
-  const disposition = completed ? "done" : (res || inboxStale) ? "blocked" : undefined;
+  const disposition = completed ? (issueComplete ? "done" : "in_review") : (res || inboxStale || priorRunId) ? "blocked" : undefined;
   const reportedNote = route.routePresent && route.envelope ? `${route.envelope}\n${note}` : note;
-  const reported = await reportRunResult(brief.issue, reportedNote, disposition, { wakeReason: brief.wakeReason });
+  const reported = await reportRunResult(brief.issue, reportedNote, disposition, {
+    wakeReason: brief.wakeReason,
+    suppressFallbackComment: true,
+    ...(bridge && { reviewInstructions: "Review the Hermes Cloud result and its remaining action." }),
+  });
 
   recordBridgeTelemetry({
     adapter: "run-hermes-cloud",
@@ -568,7 +662,7 @@ async function main() {
     ? "[hermes-cloud] Cloud result redacted by the secret/PHI guard."
     : output;
   process.stdout.write(`${sanitized}\n`);
-  process.exit(completed || (brief.issue && disposition === "blocked" && reported) ? 0 : 1);
+  return reported && (completed || (brief.issue && disposition === "blocked")) ? 0 : 1;
 }
 
 const isDirectRun =
@@ -576,5 +670,5 @@ const isDirectRun =
   path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 
 if (isDirectRun) {
-  await main();
+  process.exitCode = await main();
 }

@@ -78,3 +78,46 @@ The following source paths were omitted because they refer to private infrastruc
 - `pc/scripts/test-paperclip-broadcast.mjs`
 - `pc/scripts/test-paperclip-watchdog-alerts.ps1`
 - `pc/scripts/verify-all.mjs`
+
+## JOSA-306 Hermes Cloud result recording
+
+The optional VM process adapter at `vm/services/run-hermes-cloud.mjs` replaces
+the PC lease for Hermes Cloud only. Install the candidate under a dedicated release
+directory with its repository paths intact. It imports the existing runner, helper
+and owner-approval modules from `pc/adapters` and the ESTOP reader from
+`vm/services`. Paperclip keeps its run token on the VM and submits the status and
+result together through its guarded API. The bridge sends only the Hermes request
+and route metadata. The runner keeps the admitted run ID in its own service
+account's `~/.paperclip/hermes-cloud-receipts` for disposition retries.
+
+Activation requires the Hermes Cloud process adapter's **command arguments** to
+point to the new VM entry point and its guarded bridge, using the current run
+identity and guarded Paperclip API URL. Example argument order for the VM entry
+point:
+
+```text
+/usr/bin/python3 <release>/vm/services/paperclip-hermes-bridge.py --ssh <approved-hermes-ssh-target>
+```
+
+That target must already be authenticated from the Paperclip service account,
+have a pinned host key and be permitted to invoke the fixed Hermes host command
+`/opt/data/bin/paperclip-hermes-bridge.py`. Install that command from the same
+candidate revision. It uses the incumbent `api-run` and its caller signing and
+read-only run status interfaces. Verify that the command has an approved Hermes
+caller identity before cutover. This change does not provision an identity or a
+network route. The PC-based approval relay is available on the legacy adapter.
+The VM adapter reports a pending owner prompt for manual handling.
+
+### Test and rollout
+
+- Run `node --test pc/adapters/test-run-hermes-cloud.mjs` on the candidate. The VM
+  test uses a synthetic bridge, a stopped PC route and a failed first disposition
+  to verify one dispatch, read-only reattachment and a single successful close.
+- Verify the configured cloud route and ESTOP as the actual service account.
+  Drain active Hermes Cloud runs before switching adapters. Reconcile older
+  accepted runs with their original run IDs. A bare 409 carries no run ID.
+- After approval, save the previous Hermes Cloud process arguments and verify a
+  synthetic Paperclip task through the candidate with the PC worker route
+  unavailable to that task. Require one Hermes execution and one native Done
+  update with the result comment and proof. Restore the previous process
+  arguments if that check fails. Keep the existing PC route for other agents.
