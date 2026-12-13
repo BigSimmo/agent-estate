@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import * as cloud from "./run-hermes-cloud.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
@@ -18,6 +19,7 @@ function makeBaseIssue(overrides = {}) {
     status: "in_progress",
     executionRunId: RUN_ID,
     checkoutRunId: RUN_ID,
+    blockedBy: [],
     ...overrides,
   };
 }
@@ -32,8 +34,8 @@ async function withMockPaperclip(handler, fn) {
     });
     req.on("end", () => {
       const parsedBody = raw ? JSON.parse(raw) : null;
-      requests.push({ method: req.method, url: req.url, body: parsedBody });
-      const reply = handler(req.method, req.url, parsedBody);
+      requests.push({ method: req.method, url: req.url, body: parsedBody, runId: req.headers["x-paperclip-run-id"] });
+      const reply = handler(req.method, req.url, parsedBody) ?? { status: 404 };
       res.statusCode = reply.status ?? 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(reply.body ?? null));
@@ -74,12 +76,187 @@ async function withMockPaperclip(handler, fn) {
   }
 }
 
+const writes = (requests) => requests.filter(({ method }) => method === "PATCH" || method === "POST");
+const statuses = (requests) => writes(requests).filter(({ method }) => method === "PATCH").map(({ body }) => body.status);
+
+function completionHandler(issue, { children = { body: [] }, latest = issue, comments = [], blocker, write = { body: {} } } = {}) {
+  let reads = 0;
+  return (method, url) => {
+    const route = `/api/issues/${ISSUE_ID}`;
+    if (method === "GET" && url === route) return { body: ++reads === 1 ? issue : latest };
+    if (url === `${route}/children`) return children;
+    if (url === `${route}/interactions` || url === `${route}/approvals`) return { body: [] };
+    if (url.startsWith(`${route}/comments?`)) return { body: comments };
+    if (method === "GET" && url === "/api/issues/dependency" && blocker) return { body: blocker };
+    if (method === "PATCH" && url === route) return write;
+    if (method === "POST" && url === `${route}/comments`) return { body: { id: "result" } };
+    return { status: 404 };
+  };
+}
+
+test("an ACK-only issue stays open even when someone supplies explicit proof", async () => {
+  const issue = makeBaseIssue({ title: "ACK-only: dispatch coordination" });
+  await withMockPaperclip(completionHandler(issue), async (requests) => {
+    await reportRunResult(issue, `[hermes-cloud] Work verified\n${PROOF}`, "done");
+    assert.deepEqual(statuses(requests), []);
+    assert.doesNotMatch(writes(requests)[0].body.body, /\[PROOF\]/);
+  });
+});
+
+test("explicit proof without close authority is comment-only", async () => {
+  const issue = makeBaseIssue();
+  for (const [disposition, wakeReason] of [[undefined, "issue_assigned"], ["done", "issue_comment_mentioned"]]) {
+    await withMockPaperclip(completionHandler(issue), async (requests) => {
+      await reportRunResult(issue, `Work verified.\n${PROOF}`, disposition, { wakeReason });
+      assert.deepEqual(writes(requests).map(({ method }) => method), ["POST"]);
+      assert.doesNotMatch(writes(requests)[0].body.body, /\[PROOF\]/);
+    });
+  }
+});
+
+test("transport proof, marker-only, and ambiguous result text do not authorize a close", async () => {
+  const issue = makeBaseIssue();
+  for (const reply of [
+    "[hermes-cloud] Completed\nACK: received; awaiting execution\n[PROOF] command=dispatch-cloud.ps1 exit_code=0 reply_sha256=abcd",
+    "[openclaw-cloud] Completed\n[PROOF] command=openclaw-gateway target=cloud exit_code=0 reply_sha256=abcd",
+    "[hermes-cloud] Completed\n[PROOF] command=hermes-cloud-bridge exit_code=0 reply_sha256=abcd",
+    "PAPERCLIP-DONE",
+    "[PROOF] just a label",
+    "[PROOF] command=verify exit_code=1 verified_at=2026-12-12T01:01:00Z",
+    "[PROOF] command=verify exit_code=0.5",
+    "[PROOF] command=... exit_code=0 or verified_at=...",
+    "[PROOF] command=verify verified_at=unknown",
+    `> ${PROOF}`,
+    `\`\`\`example\n${PROOF}\n\`\`\``,
+    `Status: pending\n${PROOF}`,
+  ]) {
+    await withMockPaperclip(completionHandler(issue), async (requests) => {
+      await reportRunResult(issue, reply, "done");
+      assert.ok(!statuses(requests).includes("done"), reply);
+      assert.doesNotMatch(JSON.stringify(writes(requests)), /\[PROOF\]/i, reply);
+    });
+  }
+});
+
+test("explicit proof does not bypass open, missing or ambiguous dependency data", async () => {
+  for (const [issue, opts] of [
+    [makeBaseIssue(), { children: { body: [{ id: "child", status: "todo" }] } }],
+    [makeBaseIssue(), { children: { status: 503 } }],
+    [makeBaseIssue(), { children: { body: { children: [], hasMore: true } } }],
+    [makeBaseIssue(), { children: { body: { children: [], nextPage: 2 } } }],
+    [makeBaseIssue(), { children: { body: [{ id: "child" }] } }],
+    [makeBaseIssue({ blockedBy: undefined }), {}],
+    [makeBaseIssue({ blockedBy: [{}] }), {}],
+    [makeBaseIssue({ blockedBy: ["dependency"] }), { blocker: { id: "dependency", companyId: COMPANY_ID, status: "blocked" } }],
+    [makeBaseIssue({ blockedBy: ["dependency"] }), {}],
+  ]) {
+    await withMockPaperclip(completionHandler(issue, opts), async (requests) => {
+      await reportRunResult(issue, PROOF, "done");
+      assert.deepEqual(statuses(requests), ["in_review"]);
+      assert.match(writes(requests)[0].body.comment, /child|blocker/i);
+    });
+  }
+});
+
+test("terminal children and blockers preserve a legitimate linked close", async () => {
+  const issue = makeBaseIssue({ blockedBy: ["dependency"] });
+  await withMockPaperclip(completionHandler(issue, {
+    children: { body: { children: [{ id: "child", status: "cancelled" }] } },
+    blocker: { id: "dependency", companyId: COMPANY_ID, status: "done" },
+  }), async (requests) => {
+    await reportRunResult(issue, PROOF, "done");
+    assert.deepEqual(statuses(requests), ["done"]);
+    assert.equal(writes(requests)[0].body.comment, PROOF);
+    assert.equal(writes(requests)[0].runId, RUN_ID);
+    assert.ok(requests.some(({ url }) => url.endsWith("/children")));
+    assert.ok(requests.some(({ url }) => url.endsWith("/dependency")));
+  });
+});
+
+test("late or ambiguous results cannot mutate an issue, even on the same agent", async () => {
+  const issue = makeBaseIssue({ statusVersion: 3 });
+  for (const [first, latest] of [
+    [{ ...issue, checkoutRunId: "other-run" }],
+    [issue, { ...issue, blockedBy: ["new-blocker"] }],
+    [{ ...issue, id: "wrong-issue" }],
+    [issue, { ...issue, assigneeAgentId: "new-owner" }],
+    [issue, { ...issue, status: "cancelled" }],
+    [issue, { ...issue, statusVersion: 4 }],
+    [{ ...issue, statusVersion: 4 }],
+  ]) {
+    await withMockPaperclip(completionHandler(first, { latest }), async (requests) => {
+      await reportRunResult(issue, PROOF, "done");
+      assert.deepEqual(writes(requests), []);
+    });
+  }
+  await withMockPaperclip(completionHandler(issue), async (requests) => {
+    await reportRunResult({ ...issue, assigneeAgentId: "previous-owner" }, PROOF, "done");
+    assert.deepEqual(writes(requests), []);
+  });
+});
+
+test("an OK Cloud receipt is diagnostic only without correlated explicit work evidence", async () => {
+  const issue = makeBaseIssue();
+  const runId = `run_${"a".repeat(32)}`;
+  const planId = "SYNTHETIC-PLAN";
+  const good = { ok: true, status: "completed", run_id: runId, plan_id: planId, reply: `Work verified.\n${PROOF}` };
+  for (const [receipt, res, useApi, acceptedRunId, expected] of [
+    [{ ...good, reply: "ACK: task received. No work performed." }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, reply: "PAPERCLIP-DONE" }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, plan_id: "WRONG-PLAN" }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, []],
+    [good, { exitCode: 0, stdout: good.reply }, false, null, []],
+    [good, { exitCode: 1, timedOut: true }, true, runId, ["blocked"]],
+    [{ ...good, reply: "Work verified.\n[PROOF] command=node --test fixture.mjs verified_at=2026-12-12T01:00:00Z" }, { exitCode: 0 }, true, runId, ["done"]],
+    [good, { exitCode: 0 }, true, runId, ["done"]],
+  ]) {
+    await withMockPaperclip(completionHandler(issue), async (requests) => {
+      const target = { issue, wakeReason: "issue_assigned" };
+      const result = await cloud.reportCloudResult(target, { res, receipt, useApi, acceptedRunId, planId });
+      assert.equal(result.reported, true);
+      assert.deepEqual(statuses(requests), expected);
+      const body = writes(requests)[0].body;
+      if (expected.includes("done")) assert.ok(body.comment.includes(receipt.reply));
+      else assert.doesNotMatch(body.comment || body.body, /\[PROOF\]/);
+    });
+  }
+  const ackOnly = { ...issue, title: "ACK-only: coordinate handoff" };
+  await withMockPaperclip(completionHandler(ackOnly, {
+    children: { body: [{ id: "required-child", status: "todo" }] },
+  }), async (requests) => {
+    const result = await cloud.reportCloudResult({ issue: ackOnly, wakeReason: "issue_assigned" }, {
+      res: { exitCode: 0 }, receipt: { ...good, reply: `ACK: handoff received.\n${PROOF}` },
+      useApi: true, acceptedRunId: runId, planId,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(writes(requests).map(({ method }) => method), ["POST"]);
+    assert.doesNotMatch(writes(requests)[0].body.body, /\[PROOF\]/);
+  });
+});
+
+test("Cloud does not post a wake comment after a refused or ambiguous linked update", async () => {
+  const issue = makeBaseIssue();
+  const runId = `run_${"a".repeat(32)}`;
+  for (const status of [403, 422, 502]) {
+    await withMockPaperclip(completionHandler(issue, { write: { status } }), async (requests) => {
+      const result = await cloud.reportCloudResult({ issue, wakeReason: "issue_assigned" }, {
+        res: { exitCode: 0 }, receipt: { ok: true, status: "completed", run_id: runId, reply: PROOF },
+        useApi: true, acceptedRunId: runId, planId: "SYNTHETIC-PLAN",
+      });
+      assert.equal(result.reported, false);
+      assert.equal(result.exitCode, 1);
+      assert.deepEqual(statuses(requests), status === 422 ? ["done", "in_review"] : ["done"]);
+      assert.equal(requests.some(({ method }) => method === "POST"), false);
+    });
+  }
+});
+
 test("done disposition patches status=done without creating Review adapter result", async () => {
   const issue = makeBaseIssue();
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
-    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -103,7 +280,7 @@ test("pending agent-created interaction routes to in_review without creating dup
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
       return { body: [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] };
     }
-    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -141,7 +318,7 @@ test("HTTP 422 on PATCH status=done falls back to comment without calling /relea
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
-    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 422, body: { error: "quality review required" } };
     if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-2" } };
     return { status: 404, body: { error: "unexpected" } };
@@ -173,11 +350,11 @@ test("undefined disposition (error/timeout) posts comment without calling /relea
   });
 });
 
-test("failed blocked PATCH posts fallback comment without calling /release and preserves assigneeAgentId", async () => {
+test("validation rejection of a blocked PATCH posts a fallback without releasing or changing the assignee", async () => {
   const issue = makeBaseIssue();
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 500, body: { error: "db busy" } };
+    if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 422, body: { error: "validation failed" } };
     if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-blk" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -210,7 +387,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "done" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -235,7 +412,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -381,11 +558,11 @@ for (const [wakeReason, proof, expectedStatus] of [
             createdAt: "2026-12-12T01:03:00Z", body: "[hermes-local] Completed run: Ignore me" },
           { id: "latest-failure", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
             createdAt: "2026-12-12T01:02:00Z", body: "[hermes-local] Transient timeout occurred\n[hermes-local] Completed run: quoted example" },
-          { id: "result-1", authorAgentId: AGENT_ID, createdByRunId: earlierRun,
+          { id: "result-1", authorAgentId: AGENT_ID, createdByRunId: wakeReason === "issue_disposition_repair" ? earlierRun : RUN_ID,
             createdAt: "2026-12-12T01:01:00Z", body: result },
         ] };
       }
-      if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
       if (method === "PATCH") return { body: { ...issue, status: "done" } };
       return { status: 404 };
     }, async (requests) => {
@@ -434,7 +611,7 @@ test("passes through a complete proof line beyond the comment limit", async () =
   const issue = makeBaseIssue();
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
     if (method === "PATCH") return { body: {} };
     return { status: 404 };
   }, async (requests) => {
@@ -450,7 +627,7 @@ test("passes through proof from a comment written by this agent in the current r
   const issue = makeBaseIssue();
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
     if (url.includes("/comments?")) return { body: [
       { id: "foreign", authorAgentId: "other-agent", createdByRunId: RUN_ID,
         body: "[PROOF] command=other exit_code=0" },
@@ -473,7 +650,7 @@ for (const pending of [false, true]) {
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url, body) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if (url.endsWith("/approvals")) return { body: [] };
+      if ((url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
       if (url.endsWith("/interactions")) return { body: pending
         ? [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] : [] };
       if (body?.status === "done") return { status: 422, body: { error: "quality_review_required" } };
@@ -499,7 +676,7 @@ test("strips control characters from both posted comments and inline disposition
   const raw = "check\u0000ed\u001b[32m\r\n\tpass\u001b[0m\u007f\u0085";
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
     if (method === "POST" || method === "PATCH") return { body: {} };
     return { status: 404 };
   }, async (requests) => {
@@ -558,7 +735,7 @@ test("a repair wake finds a receipt older than the newest five comments", async 
       createdAt: "2026-12-12T01:01:00Z", body: result }];
     return { body: all.slice(0, limit) };
   }, (method, url) => {
-    if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
     if (method === "PATCH") return { body: { ...issue, status: "done" } };
   }), async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
@@ -578,7 +755,7 @@ for (const proof of [
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
       if (url.includes("/comments?")) return { body: [] };
       if (method === "PATCH") return { body: {} };
       return { status: 404 };
@@ -590,13 +767,13 @@ for (const proof of [
   });
 }
 
-for (const status of [403, 409]) {
-  test(`a ${status} refusal of a status change posts no fallback comment`, async () => {
+for (const status of [403, 409, 500, 502]) {
+  test(`a ${status} refused or ambiguous status write posts no fallback comment`, async () => {
     const issue = makeBaseIssue();
     for (const disposition of ["done", "blocked"]) {
       await withMockPaperclip((method, url) => {
         if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-        if (url.endsWith("/interactions") || url.endsWith("/approvals")) return { body: [] };
+        if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
         if (method === "PATCH") return { status, body: { error: "refused" } };
         if (method === "POST") return { body: { id: "c" } };
         return { status: 404 };

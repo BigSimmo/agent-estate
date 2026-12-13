@@ -1,12 +1,14 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  completionProof,
   execChecked,
   hasSensitiveContent,
+  isAckOnlyIssue,
   isMentionWakeReason,
   ownsActiveIssue,
   paperclipFetch,
@@ -15,6 +17,7 @@ import {
   recordBridgeTelemetry,
   reportRunResult,
   resolvePaperclipTaskBrief,
+  withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
 
@@ -220,6 +223,43 @@ function recheckableCloudRunId(receipt) {
   return runId;
 }
 
+// A successful launcher/receipt only says Cloud returned. Only a reply from the
+// accepted API run can carry work proof; a fallback text receipt cannot.
+export async function reportCloudResult(brief, {
+  res, receipt, useApi, acceptedRunId, planId, inboxStale, relayRefusal, relayed, envelope,
+}) {
+  const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
+  const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
+  const received = res?.exitCode === 0 && !res.timedOut && (useApi ? successfulReceipt(receipt) : Boolean(reply));
+  const correlated = useApi && acceptedRunId && receipt?.run_id === acceptedRunId &&
+    (receipt.plan_id == null || receipt.plan_id === planId);
+  const evidence = received && correlated && !isAckOnlyIssue(brief.issue) && completionProof(reply);
+  const reference = acceptedRunId ? `Cloud run ${acceptedRunId}` : `Plan ${planId}`;
+  const diagnostic = receipt?.status === "waiting_for_approval"
+    ? ` (waiting for approval).${waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal)}`
+    : Number.isInteger(receipt?.http)
+      ? ` (HTTP ${receipt.http})`
+      : inboxStale ? ` (not sent: the API health check failed twice and the ${inboxStale})`
+      : res?.timedOut ? " (wait deadline reached)" : "";
+  const note = received
+    ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}` +
+      `${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n` +
+      (evidence ? reply : useApi && !correlated ? "The receipt could not be correlated to this dispatch." : withoutCompletionProof(reply).slice(0, 3000))
+    : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
+      "Check the existing run or inbox receipt before dispatching again.";
+  // An unsuccessful dispatch may still have admitted work. Park it without
+  // redispatch; a usable but non-final reply is comment-only.
+  const disposition = received ? (evidence ? "done" : undefined) : (res || inboxStale) ? "blocked" : undefined;
+  const reported = await reportRunResult(brief.issue, envelope ? `${envelope}\n${note}` : note, disposition, {
+    wakeReason: brief.wakeReason,
+    agentName: "hermes-cloud",
+    inlineProofOnly: true,
+    suppressFallbackComment: true,
+  });
+  const exitCode = (received && (!brief.issue || reported)) || (brief.issue && disposition === "blocked" && reported) ? 0 : 1;
+  return { note, transport, reported, exitCode, outcome: received ? "result_received" : res?.timedOut ? "timed_out" : "unverified" };
+}
+
 // The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
 export function pendingApproval(receipt) {
   if (receipt?.status !== "waiting_for_approval") return null;
@@ -386,6 +426,8 @@ async function main() {
   } = process.env;
   const handoff = brief.issue
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
+      "Only include a standalone [PROOF] command=... exit_code=0 or verified_at=... line for verified work that fulfills this issue. " +
+      "An acknowledgement, preflight or dispatch receipt is not completion evidence. " +
       "Do not post comments, wake agents, or change this Paperclip issue through another route.\n\n" + prompt
     : prompt;
 
@@ -465,7 +507,6 @@ async function main() {
     }
   }
 
-  const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const acceptedRunId = useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
@@ -525,38 +566,17 @@ async function main() {
       if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
-  const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
-  const completed = res?.exitCode === 0 && (useApi ? successfulReceipt(receipt) : Boolean(reply));
-  const runId = /^[a-z0-9_-]{1,100}$/i.test(receipt?.run_id || "") ? receipt.run_id : null;
-  const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
-  const diagnostic = receipt?.status === "waiting_for_approval"
-    ? ` (waiting for approval).${waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal)}`
-    : Number.isInteger(receipt?.http)
-      ? ` (HTTP ${receipt.http})`
-      : inboxStale ? ` (not sent: the API health check failed twice and the ${inboxStale})`
-      : res?.timedOut ? " (wait deadline reached)" : "";
-  const note = completed
-    ? `[hermes-cloud] ${reference} returned a result via ${transport}${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n${reply.slice(0, 3000)}\n\n` +
-      // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): a structured receipt line
-      // from the verified cloud run, so Paperclip's [PROOF] gate accepts the close.
-      `[PROOF] command=dispatch-cloud.ps1 ${runId ? `run_id=${runId} ` : ""}exit_code=0 ` +
-      `reply_sha256=${createHash("sha256").update(reply).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`
-    : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
-      "Check the existing run or inbox receipt before dispatching again.";
-  // An unsuccessful transport may still have admitted work. Stop automatic
-  // retries on owned issues and leave the handle for reconciliation.
-  // A stale inbox skipped dispatch on purpose: record the outage as blocked (exit 0) rather than leave the run
-  // failed, which would lock the issue for reconciliation.
-  const disposition = completed ? "done" : (res || inboxStale) ? "blocked" : undefined;
-  const reportedNote = route.routePresent && route.envelope ? `${route.envelope}\n${note}` : note;
-  const reported = await reportRunResult(brief.issue, reportedNote, disposition, { wakeReason: brief.wakeReason });
+  const { note, transport, exitCode, outcome } = await reportCloudResult(brief, {
+    res, receipt, useApi, acceptedRunId, planId, inboxStale, relayRefusal, relayed,
+    envelope: route.routePresent ? route.envelope : undefined,
+  });
 
   recordBridgeTelemetry({
     adapter: "run-hermes-cloud",
     model: "hermes-cloud",
     transport,
-    outcome: completed ? "completed" : res?.timedOut ? "timed_out" : "unverified",
-    exitCode: completed ? 0 : 1,
+    outcome,
+    exitCode,
     durationMs: Date.now() - startedAt,
     issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
     worker: "hermes-cloud",
@@ -568,7 +588,7 @@ async function main() {
     ? "[hermes-cloud] Cloud result redacted by the secret/PHI guard."
     : output;
   process.stdout.write(`${sanitized}\n`);
-  process.exit(completed || (brief.issue && disposition === "blocked" && reported) ? 0 : 1);
+  process.exit(exitCode);
 }
 
 const isDirectRun =
