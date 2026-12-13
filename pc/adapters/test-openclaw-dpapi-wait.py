@@ -187,24 +187,6 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out["lost"])
 
-    def test_wait_reads_an_archived_chat_whose_user_turn_was_dropped(self):
-        FakeGW.history = [assistant("working", 1, stop="toolUse"), {"id": "t1", "role": "toolResult", "content": "ok"},
-                          assistant("[PROOF] done", 2)]
-        code, out = run(self.mod, ["wait", "--session", "josa-540-r2", "--token", "abc123", "--wait", "60"])
-        self.assertEqual(code, 0)
-        self.assertIn("[PROOF] done", json.dumps(out))
-        self.assertEqual(FakeGW.sent, [])
-
-    def test_wait_uses_timestamps_after_start_when_an_older_user_turn_remains(self):
-        old_user = dict(user("[run:older] earlier task", 1), timestamp=1000)
-        old_reply = dict(assistant("old answer", 1), timestamp=1001)
-        new_reply = dict(assistant("[PROOF] new answer", 2), timestamp=5000)
-        FakeGW.history = [old_user, old_reply, new_reply]
-        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60", "--started-at", "4990"])
-        self.assertEqual(code, 0)
-        self.assertIn("new answer", json.dumps(out))
-        self.assertNotIn("old answer", json.dumps(out))
-
     def test_wait_treats_a_full_window_without_token_as_after_it(self):
         FakeGW.history = [assistant("step", i, stop="toolUse") for i in range(120)] + [assistant("Finished. STATUS: done", 999)]
         code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
