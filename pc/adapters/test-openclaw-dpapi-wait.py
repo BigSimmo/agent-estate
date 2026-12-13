@@ -14,6 +14,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 class FakeGW:
     history = []
     sent = []
+    uptime_ms = None
 
     def __init__(self):
         self.red = lambda text: text
@@ -24,6 +25,8 @@ class FakeGW:
     def call(self, method, params, _deadline):
         if method == "chat.history":
             return {"ok": True, "payload": {"messages": list(FakeGW.history[-params.get("limit", 50):])}}
+        if method in ("health", "status"):
+            return {"ok": True, "payload": {"uptimeMs": FakeGW.uptime_ms}} if FakeGW.uptime_ms is not None else {"ok": True}
         if method == "chat.send":
             FakeGW.sent.append(params["message"])
             return {"ok": True}
@@ -79,6 +82,7 @@ class WaitModeTests(unittest.TestCase):
         self.mod = load_module()
         FakeGW.history = []
         FakeGW.sent = []
+        FakeGW.uptime_ms = None
 
     def test_send_tags_message_with_run_token_and_reports_it_when_pending(self):
         code, out = run(self.mod, ["send", "do the thing", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
@@ -124,6 +128,47 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--token", out["error"])
         self.assertEqual(FakeGW.sent, [])
+
+    def test_wait_reports_lost_when_gateway_restarted_after_the_run_began(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        FakeGW.history[-1]["timestamp"] = int((now - 600) * 1000)
+        FakeGW.uptime_ms = 120_000  # restarted 2 minutes ago; run began 15 minutes ago
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                       "--started-at", str(now - 900)])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["lost"])
+        self.assertEqual(out["reason"], "gateway_restarted")
+
+    def test_wait_stays_pending_when_the_run_carried_on_after_a_restart(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        FakeGW.history[-1]["timestamp"] = int((now - 30) * 1000)  # activity after the restart
+        FakeGW.uptime_ms = 120_000
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                       "--started-at", str(now - 900)])
+        self.assertTrue(out["pending"])
+
+    def test_wait_stays_pending_for_a_live_run_when_gateway_did_not_restart(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        FakeGW.uptime_ms = 86_400_000
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                       "--started-at", str(now - 900)])
+        self.assertTrue(out["pending"])
+
+    def test_wait_reports_stale_run_with_no_activity_for_hours(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        FakeGW.history[-1]["timestamp"] = int((now - 10_000) * 1000)
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                       "--started-at", str(now - 11_000)])
+        self.assertTrue(out["lost"])
+        self.assertEqual(out["reason"], "stale")
 
 
 if __name__ == "__main__":

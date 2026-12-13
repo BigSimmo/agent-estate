@@ -495,6 +495,10 @@ if (pendingRun) {
         pendingRun.token,
         "--wait",
         String(OPENCLAW_WAIT_SECONDS),
+        // Lets the re-attach notice a gateway restart (or hours of silence) that killed the run.
+        ...(Number.isFinite(Date.parse(pendingRun.startedAt || ""))
+          ? ["--started-at", String(Math.floor(Date.parse(pendingRun.startedAt) / 1000))]
+          : []),
       ],
       env: baseChildEnv,
       defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
