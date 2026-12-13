@@ -214,35 +214,31 @@ test("the monitor is never set on a task this agent does not own", async () => {
   assert.equal(patched, false);
 });
 
-test("a pending run whose chat stops moving is treated as stalled", () => {
-  let rec = { token: "t", sessionSlug: "josa-547" };
-  // first leg: new signature, not stalled
-  let r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+test("a yielded chat counts as stalled only after its command deadline has passed", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const deadline = Math.floor((t0 + 27 * 60 * 1000) / 1000);
+  let rec = { token: "t" };
+  let r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0);
   assert.equal(r.stalled, false);
-  assert.equal(r.fields.stallLegs, 0);
   rec = { ...rec, ...r.fields };
-  // unchanged once: still waiting
-  r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+  // unchanged but before deadline + grace: keep waiting (short leg settings cannot rush it)
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 30 * 60 * 1000);
   assert.equal(r.stalled, false);
-  assert.equal(r.fields.stallLegs, 1);
-  rec = { ...rec, ...r.fields };
-  // unchanged twice after a yield: stalled
-  r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+  assert.equal(r.fields.unchangedSince, t0);
+  // past deadline + grace and still unchanged: stalled
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 38 * 60 * 1000);
   assert.equal(r.stalled, true);
-  // progress resets the count
-  r = assessPendingProgress(rec, { pending: true, lastSig: "bbb", lastYielded: true });
+  // any change resets the clock
+  r = assessPendingProgress(rec, { lastSig: "bbb", lastYielded: true, yieldDeadline: deadline }, t0 + 60 * 60 * 1000);
   assert.equal(r.stalled, false);
-  assert.equal(r.fields.stallLegs, 0);
+  assert.equal(r.fields.unchangedSince, t0 + 60 * 60 * 1000);
 });
 
-test("a quiet run that did not yield gets more legs before it counts as stalled", () => {
-  let rec = { lastSig: "x", stallLegs: 0 };
-  for (let leg = 1; leg <= 5; leg += 1) {
-    const r = assessPendingProgress(rec, { lastSig: "x", lastYielded: false });
-    assert.equal(r.stalled, false, `leg ${leg}`);
-    rec = { ...rec, ...r.fields };
-  }
-  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }).stalled, true);
+test("without a stated deadline a quiet chat waits longer than OpenClaw's longest command", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const rec = { lastSig: "x", unchangedSince: t0 };
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: true }, t0 + 2 * 3600 * 1000).stalled, false);
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }, t0 + 2 * 3600 * 1000 + 21 * 60 * 1000).stalled, true);
   // no signature (old helper or empty window): never stalled
-  assert.equal(assessPendingProgress({ lastSig: null, stallLegs: 9 }, { pending: true }).stalled, false);
+  assert.equal(assessPendingProgress({ lastSig: null, unchangedSince: 0 }, { pending: true }, t0).stalled, false);
 });

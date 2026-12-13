@@ -384,26 +384,33 @@ export function parseLastJsonLine(stdout) {
  * Classify a `wait --token` result: "pending" (keep waiting next wake), "lost" (resend with a
  * continue note), "retry_later" (transport trouble, keep the record) or "final" (report it).
  */
-export const STALL_LEGS_YIELDED = 2;
-export const STALL_LEGS_ANY = 6;
+// A chat counts as stalled only after it has been unchanged for long enough that the command
+// it waits on can no longer be running: past the command's own stated deadline (from the
+// yielded tool result) plus a grace period, or, with no deadline, past the longest command
+// OpenClaw allows (tools.exec.timeoutSeconds 7200) plus a margin. Time-based, so short wait
+// or re-wake settings cannot trigger an early resend.
+export const STALL_GRACE_MS = 10 * 60 * 1000;
+export const STALL_NO_DEADLINE_MS = (2 * 60 + 20) * 60 * 1000;
 
 /**
- * Track whether a pending run's chat is still moving between re-attach legs.
- * Returns the updated record fields and whether the run should be treated as stalled
- * (and so as lost: resend with the "check what is already done" note). A chat that ended
- * on a yielded background command and did not change for STALL_LEGS_YIELDED legs, or that
- * did not change at all for STALL_LEGS_ANY legs, is stalled. JOSA-547: the background job
- * finished but OpenClaw never delivered the exit wake, so the run could never finish.
+ * Track whether a pending run's chat is still moving between re-attach legs and decide
+ * whether it has stalled (treat as lost: resend once with the "check what is already done"
+ * note). JOSA-547: the background job finished but OpenClaw never delivered the exit wake.
  */
-export function assessPendingProgress(record, waitOut) {
+export function assessPendingProgress(record, waitOut, now = Date.now()) {
   const sig = typeof waitOut?.lastSig === "string" ? waitOut.lastSig : null;
   const yielded = waitOut?.lastYielded === true;
   const sameAsBefore = Boolean(sig) && sig === record?.lastSig;
-  const stallLegs = sameAsBefore ? (Number(record?.stallLegs) || 0) + 1 : 0;
-  const stalled = sameAsBefore && (
-    (yielded && stallLegs >= STALL_LEGS_YIELDED) || stallLegs >= STALL_LEGS_ANY
-  );
-  return { stalled, fields: { lastSig: sig, stallLegs, lastYielded: yielded } };
+  const unchangedSince = sameAsBefore && Number.isFinite(Number(record?.unchangedSince))
+    ? Number(record.unchangedSince)
+    : now;
+  const deadlineMs = Number.isFinite(Number(waitOut?.yieldDeadline)) ? Number(waitOut.yieldDeadline) * 1000 : null;
+  let stalled = false;
+  if (sameAsBefore) {
+    if (yielded && deadlineMs !== null) stalled = now >= deadlineMs + STALL_GRACE_MS;
+    else stalled = now - unchangedSince >= STALL_NO_DEADLINE_MS;
+  }
+  return { stalled, fields: { lastSig: sig, unchangedSince, lastYielded: yielded } };
 }
 
 export function classifyRewait(res) {
@@ -671,7 +678,7 @@ if (pendingRun) {
       const progress = assessPendingProgress(pendingRun, parseLastJsonLine(waitRes.stdout));
       if (progress.stalled) {
         process.stderr.write(
-          `[run-openclaw] Long run stalled (chat unchanged for ${progress.fields.stallLegs} legs${progress.fields.lastYielded ? ", last turn yielded" : ""}); resending with a continue note.\n`,
+          `[run-openclaw] Long run stalled (chat unchanged since ${new Date(progress.fields.unchangedSince).toISOString()}${progress.fields.lastYielded ? ", last turn yielded past its command deadline" : ""}); resending with a continue note.\n`,
         );
         recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_stalled" });
         kind = "lost";

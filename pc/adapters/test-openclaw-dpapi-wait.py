@@ -163,11 +163,13 @@ class WaitModeTests(unittest.TestCase):
 
     def test_pending_reports_what_the_chat_ended_on(self):
         FakeGW.history = [user("[run:abc123] task", 1), assistant("started", 1, stop="toolUse"),
-                          {"id": "t9", "role": "toolResult", "content": '{"status": "yielded", "message": "running"}'}]
+                          {"id": "t9", "role": "toolResult", "timestamp": 1000,
+                           "content": '{"status": "yielded", "message": "Command still running; times out in 27m29s."}'}]
         code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
         self.assertTrue(out["pending"])
         self.assertTrue(out["lastYielded"])
         self.assertEqual(len(out["lastSig"]), 16)
+        self.assertEqual(out["yieldDeadline"], 1000 + 27 * 60 + 29)
         FakeGW.history.append(assistant("still going", 2, stop="toolUse"))
         code, out2 = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
         self.assertFalse(out2["lastYielded"])

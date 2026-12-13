@@ -484,11 +484,24 @@ def progress_marker(window):
         return {}
     last = window[-1]
     sig = json.dumps(message_signature(last), ensure_ascii=False, default=str)
-    return {
+    text = extract_text(last) or ""
+    out = {
         "lastSig": hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16],
-        "lastYielded": bool(YIELDED_RE.search(extract_text(last) or "")),
+        "lastYielded": bool(YIELDED_RE.search(text)),
         "windowSize": len(window),
     }
+    # The yielded tool result says how long the command may still run ("times out in 27m29s");
+    # past that point its exit wake can no longer come, so the wrapper may safely recover.
+    if out["lastYielded"]:
+        m = TIMES_OUT_RE.search(text)
+        at = message_epoch(last)
+        if m and at is not None:
+            secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+            out["yieldDeadline"] = int(at + secs)
+    return out
+
+
+TIMES_OUT_RE = re.compile(r"times out in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?", re.IGNORECASE)
 
 
 ARCHIVED_RE = re.compile(r"\bis archived\b|\bsession[^\n]{0,80}\barchived\b", re.IGNORECASE)
