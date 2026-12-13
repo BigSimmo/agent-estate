@@ -323,6 +323,22 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
   });
 });
 
+test('pending marker survives a wait timeout and clears on the actual result', async () => {
+  const issue = makeBaseIssue();
+  const run = `run_${'a'.repeat(32)}`;
+  await withMockPaperclip(completionHandler(issue), async () => {
+    const notes = [];
+    for (const status of ['running', 'completed']) {
+      const {note} = await cloud.reportCloudResult({issue, wakeReason:'issue_assigned'}, {
+        res:{exitCode:status === 'running' ? 1 : 0}, useApi:true, acceptedRunId:run,
+        receipt:{ok:true, status, run_id:run, reply:status === 'completed' ? PROOF : ''},
+      });
+      notes.unshift({authorAgentId:'worker',body:note});
+      assert.equal(cloud.pendingCloudRunFromComments(notes,'worker'), status === 'running' ? run : null);
+    }
+  });
+});
+
 test("Cloud does not post a wake comment after a refused or ambiguous linked update", async () => {
   const issue = makeBaseIssue();
   const runId = `run_${"a".repeat(32)}`;

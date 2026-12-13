@@ -241,10 +241,13 @@ export async function reportCloudResult(brief, {
       ? ` (HTTP ${receipt.http})`
       : inboxStale ? ` (not sent: the API health check failed twice and the ${inboxStale})`
       : res?.timedOut ? " (wait deadline reached)" : "";
+  const pending = !received && correlated && recheckableCloudRunId(receipt) &&
+    ['running','queued','pending','accepted'].includes(receipt.status);
   const note = received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}` +
       `${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n` +
       (evidence ? reply : useApi && !correlated ? "The receipt could not be correlated to this dispatch." : withoutCompletionProof(reply).slice(0, 3000))
+    : pending ? `[hermes-cloud] ${reference} is still running on Hermes Cloud. Collect the existing run before retrying.`
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
   // An unsuccessful dispatch may still have admitted work. Park it without
@@ -258,6 +261,22 @@ export async function reportCloudResult(brief, {
   });
   const exitCode = (received && (!brief.issue || reported)) || (brief.issue && disposition === "blocked" && reported) ? 0 : 1;
   return { note, transport, reported, exitCode, outcome: received ? "result_received" : res?.timedOut ? "timed_out" : "unverified" };
+}
+
+// 14 Dec 2026 (JOSA-546): a cloud run can outlast this wrapper's wait (6-8 min jobs). We then leave a "still running"
+// marker naming the run, and the next wake collects that run's result instead of sending the same plan again.
+const STILL_RUNNING_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) is still running/im;
+const RESULT_RE = /^\[hermes-cloud\] Cloud run run_[a-f0-9]{32} returned (?:a result|work evidence|a diagnostic receipt)/im;
+// Only this agent's own comments count (newest first), so a pasted marker cannot redirect the collection.
+export function pendingCloudRunFromComments(comments, agentId = process.env.PAPERCLIP_AGENT_ID?.trim() || "") {
+  for (const c of Array.isArray(comments) ? comments : []) {
+    if (!agentId || c?.authorAgentId !== agentId) continue;
+    const body = String(c?.body ?? "");
+    if (RESULT_RE.test(body)) return null;
+    const m = body.match(STILL_RUNNING_RE);
+    if (m) return m[1];
+  }
+  return null;
 }
 
 // The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
@@ -451,6 +470,59 @@ async function main() {
   }
   const inboxStale = useApi ? "" : staleInboxReason();
 
+  // Collect an earlier run that was still running when its wrapper stopped waiting, rather than send the plan again.
+  let pendingRunId = null;
+  if (brief.issue?.id) {
+    const recent = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=20`);
+    if (!recent?.ok || !Array.isArray(recent.body)) {
+      process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
+      process.exit(1);
+    }
+    pendingRunId = pendingCloudRunFromComments(recent.body);
+    if (pendingRunId && !useApi) {
+      process.stderr.write('Pending Cloud run cannot be checked; inbox fallback deferred.\n');
+      process.exit(1);
+    }
+  }
+  let collectedReceipt = null;
+  if (pendingRunId) {
+    const observed = await execChecked({
+      executable: POWERSHELL_EXE,
+      args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", pendingRunId, "-Json"],
+      env: cloudEnv,
+      defaultTimeoutMs: 30_000,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    });
+    const status = parseReceipt(observed.stdout);
+    const read = observed.exitCode === 0 && status?.run_id === pendingRunId;
+    if (read && (successfulReceipt(status) || recheckableCloudRunId(status))) {
+      collectedReceipt = { res: observed, receipt: status };
+    } else {
+      // Even a missing or failed run may have produced effects. Keep the reference to
+      // the earlier run, so keep its marker, mark the issue blocked and send nothing.
+      const why = observed.timedOut ? "timed out" : `exit ${observed.exitCode}`;
+      const reported = await reportRunResult(
+        brief.issue,
+        `[hermes-cloud] Could not read the status of Cloud run ${pendingRunId} (${why}). Not sending it again: ` +
+          "unblock this issue later to retry the check.",
+        "blocked",
+        { wakeReason: brief.wakeReason },
+      );
+      recordBridgeTelemetry({
+        adapter: "run-hermes-cloud",
+        model: "hermes-cloud",
+        transport: "ssh-api-8642",
+        outcome: "pending_unverified",
+        exitCode: reported ? 0 : 1,
+        durationMs: Date.now() - startedAt,
+        issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+        worker: "hermes-cloud",
+      });
+      process.exit(reported ? 0 : 1);
+    }
+  }
+
   const cloudRouteOpts = route.routePresent
     ? {
         correlationId: route.preState.correlationId,
@@ -460,9 +532,11 @@ async function main() {
       }
     : null;
 
-  let res;
-  let receipt;
-  if (useApi) {
+  let res = collectedReceipt?.res;
+  let receipt = collectedReceipt?.receipt;
+  if (collectedReceipt) {
+    // Nothing sent: we only read the earlier run (completed, or still running and re-checked below).
+  } else if (useApi) {
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
     try {
       const taskFile = join(taskDir, "prompt.txt");
