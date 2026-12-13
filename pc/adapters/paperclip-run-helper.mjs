@@ -1375,6 +1375,25 @@ async function dependencyHold(route, issue, ids) {
   return null;
 }
 
+function completionReadbackFailure(result, before) {
+  const after = result.body;
+  if (!result.ok || after?.id !== before.id || after.companyId !== before.companyId) return "unknown";
+  const { status, statusVersion, assigneeAgentId, assigneeUserId, executionRunId, checkoutRunId, executionLockedAt } = after;
+  const references = [assigneeAgentId, assigneeUserId, executionRunId, checkoutRunId];
+  if (!references.every((id) => id === null || (typeof id === "string" && id.trim())) ||
+      (executionLockedAt !== null && (typeof executionLockedAt !== "string" || !Number.isFinite(Date.parse(executionLockedAt)))) ||
+      typeof status !== "string" || !status.trim() ||
+      ![before.statusVersion, statusVersion].every((version) => Number.isSafeInteger(version) && version >= 0)) return "unknown";
+
+  const runId = before.executionRunId ?? before.checkoutRunId;
+  // A terminal issue keeps its agent assignment; only the run ownership is released.
+  if (assigneeAgentId !== before.assigneeAgentId || assigneeUserId !== null ||
+      [executionRunId, checkoutRunId].some((id) => id !== null && id !== runId)) return "reassigned";
+  if (status !== "done" || statusVersion !== before.statusVersion + 1) return "stale or not done";
+  if (executionRunId !== null || checkoutRunId !== null || executionLockedAt !== null) return "still locked";
+  return null;
+}
+
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
@@ -1513,7 +1532,13 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         includeRunId: true,
         body: { status: "done", comment: doneComment },
       });
-      if (doneRes.ok) return true;
+      if (doneRes.ok) {
+        // Acknowledgement is not proof of the terminal transition or run-lock release.
+        // Verify the board snapshot with the bounded GET policy; never write again here.
+        const failure = completionReadbackFailure(await paperclipFetch(route), current.body);
+        if (failure) process.stderr.write(`[paperclip-wrapper] Completion readback unverified: ${failure}.\n`);
+        return failure === null;
+      }
       if (isInvalidDisposition(doneRes)) return blockForReviewer();
       if (!isValidationRejection(doneRes)) {
         process.stderr.write(`[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status}); not posting a fallback comment.\n`);
