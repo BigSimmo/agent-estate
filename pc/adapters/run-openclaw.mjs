@@ -15,21 +15,36 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 
-// 13 Dec 2026 (Lane 2, ai-rules docs/hermes-cloud-pc-shell-approval-spec.md, route openclaw-node): OpenClaw cannot
-// show Josh's approval card, so work marked as not his (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or
-// the Hermes bridge) is never started here. Josh's own work is unchanged.
-export function cloudOriginRefusal(env = process.env) {
-  // Every non-empty marker is read: an owner value on one cannot hide a Cloud value on the other.
+// 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
+// work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
+// runs on OpenClaw. OpenClaw still cannot show Josh's approval card, so an agent-origin task is refused only when
+// its text asks for a vital-set action: deleting, secrets/credentials, sending WA Health mail, money, or ESTOP.
+// Josh's own work is unchanged. Patient data stays with hasSensitiveContent below.
+const OWNER_ORIGIN_RE = /^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i;
+const VITAL_ACTIONS = [
+  ["delete", /\b(?:delet(?:e|es|ed|ing)|destroy|wipe|purge|erase|shred|rm\s+-[a-z]*[rf]|rmdir|remove-item|del\s+\/[sfq]|drop\s+(?:table|database|schema)|truncate\s+table|force[- ]push|push\s+--force|git\s+reset\s+--hard|empty\s+(?:the\s+)?(?:trash|bin|recycle))\b/i],
+  ["secrets", /\b(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|1password|op\s+(?:read|item)|dpapi|auth-profiles?|keychain|vault)\b|(?:^|[^\w.])\.env\b/i],
+  ["wa_health_mail", /\b(?:send|reply|forward|email|mail)\b[\s\S]{0,120}\b(?:wa\s*health|health\.wa\.gov\.au|nmhs|smhs|emhs|cahs|wacha)\b|\b(?:wa\s*health|health\.wa\.gov\.au)\b[\s\S]{0,120}\b(?:send|reply|forward)\b/i],
+  ["money", /\b(?:pay(?:ment|ments|ing)?|purchase|buy|refund|invoice|transfer\s+(?:money|funds|\$)|bank(?:ing)?|credit\s+card|top[\s-]?up|subscribe|billing|checkout|crypto|stripe)\b/i],
+  ["estop", /\b(?:clear|lift|reset|disable|remove|override)\b[\s\S]{0,40}\bestop\b|\bestop\b[\s\S]{0,40}\b(?:clear|lift|off|disable)\b/i],
+];
+
+export function isAgentOrigin(env = process.env) {
+  // Every non-empty marker is read: an owner value on one cannot hide an agent value on the other.
   const markers = [env.PC_TASK_ORIGIN, env.HERMES_TASK_ORIGIN].map((v) => String(v ?? "").trim()).filter(Boolean);
-  if (!markers.some((m) => !/^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i.test(m))) return null;
-  return "This task came from Hermes Cloud (or another agent), and OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.";
+  return markers.some((m) => !OWNER_ORIGIN_RE.test(m));
 }
-{
-  const refusal = cloudOriginRefusal();
-  if (refusal) {
-    process.stderr.write(`${refusal}\n`);
-    process.exit(3);
-  }
+
+export function vitalActionsIn(text) {
+  const s = String(text ?? "");
+  return VITAL_ACTIONS.filter(([, re]) => re.test(s)).map(([name]) => name);
+}
+
+export function agentOriginRefusal(text, env = process.env) {
+  if (!isAgentOrigin(env)) return null;
+  const hits = vitalActionsIn(text);
+  if (!hits.length) return null;
+  return `This task came from another agent and asks for a vital-set action (${hits.join(", ")}). OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.`;
 }
 
 const BLOCKED_STATUSES = new Set(["blocked", "error", "failed", "refused", "denied"]);
@@ -540,6 +555,25 @@ if (pendingRun) {
   }
   continueNote =
     "Note: an earlier run of this task in this session could not be re-attached. Check what is already done in this session first, then continue to the end without redoing finished steps.\n\n";
+}
+
+const originRefusal = agentOriginRefusal(`${brief?.issue?.title ?? ""}\n${prompt}`);
+if (originRefusal) {
+  process.stderr.write(`[run-openclaw] ${originRefusal}\n`);
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model: `openclaw-${target}`,
+    transport: routeMode,
+    outcome: "blocked_agent_origin_vital",
+    exitCode: 3,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief?.issue?.identifier || brief?.issue?.id || null,
+    worker: `openclaw-${target}`,
+  });
+  if (brief?.issue?.id) {
+    await reportRunResult(brief.issue, `[openclaw-${target}] ${originRefusal}`, undefined, { wakeReason: brief.wakeReason });
+  }
+  process.exit(3);
 }
 
 const guard = hasSensitiveContent(prompt);
