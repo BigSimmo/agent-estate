@@ -983,8 +983,11 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     // Close-only request with no receipt from this agent since checkout. Never re-run or
     // enqueue the original job here: Paperclip's own recovery leaves the task for review,
     // and ordinary retry wakes (other wake reasons) still dispatch normally.
+    // 13 Dec 2026: exit 0 here. A non-zero exit made Paperclip mark the run failed and lock the
+    // issue (legacy_execution_requires_reconciliation), so /retry never started a new run
+    // (JOSA-432, JOSA-317). Nothing was recorded or re-run; the next ordinary wake dispatches.
     process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
-    return { issue: full, prompt: null, dispositionRecorded: false, wakeReason };
+    return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
   }
 
   let projectCwd = fallbackProjectCwd;

@@ -422,7 +422,9 @@ test("a repair without a result from this agent and checkout never re-runs the j
   }, async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
     assert.equal(brief.prompt, null);
-    assert.equal(brief.dispositionRecorded, false);
+    // Exits 0 so Paperclip does not lock the issue; nothing is written or re-run.
+    assert.equal(brief.dispositionRecorded, true);
+    assert.equal(brief.repairSkipped, true);
     assert.equal(requests.some(({ method }) => method === "PATCH" || method === "POST"), false);
     assert.equal(requests.some(({ url }) => url.endsWith("/documents")), false);
   });
