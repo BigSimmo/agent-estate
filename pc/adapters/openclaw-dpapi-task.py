@@ -461,6 +461,9 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
         if isinstance(poll, dict) and poll.get("ok"):
             last = select_new(unwrap_messages(poll))
+            if last:
+                # The final read is the freshest view; report progress from it, not the older poll.
+                last_window = last
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         reason = run_looks_dead(state, last, started_at) if last is not None else None
         if reason:
