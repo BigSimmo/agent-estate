@@ -1,3 +1,5 @@
+// Test prerequisite: stage the canonical ai-rules patient-filter.mjs and
+// sensitive-patterns.json under vm/services/vendor/ (excluded from the deployment snapshot).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';

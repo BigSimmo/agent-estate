@@ -78,8 +78,3 @@ The following source paths were omitted because they refer to private infrastruc
 - `pc/scripts/test-paperclip-broadcast.mjs`
 - `pc/scripts/test-paperclip-watchdog-alerts.ps1`
 - `pc/scripts/verify-all.mjs`
-
-To run the guard and sweeper tests, stage the canonical ai-rules
-`patient-filter.mjs` and `sensitive-patterns.json` under
-`vm/services/vendor/` as local dependencies. Then run
-`node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-sweeper.test.mjs vm/services/paperclip-phi.test.mjs`.
