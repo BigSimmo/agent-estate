@@ -15,6 +15,23 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 
+// 13 Dec 2026 (Lane 2, ai-rules docs/hermes-cloud-pc-shell-approval-spec.md, route openclaw-node): OpenClaw cannot
+// show Josh's approval card, so work marked as not his (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or
+// the Hermes bridge) is never started here. Josh's own work is unchanged.
+export function cloudOriginRefusal(env = process.env) {
+  // Every non-empty marker is read: an owner value on one cannot hide a Cloud value on the other.
+  const markers = [env.PC_TASK_ORIGIN, env.HERMES_TASK_ORIGIN].map((v) => String(v ?? "").trim()).filter(Boolean);
+  if (!markers.some((m) => !/^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i.test(m))) return null;
+  return "This task came from Hermes Cloud (or another agent), and OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.";
+}
+{
+  const refusal = cloudOriginRefusal();
+  if (refusal) {
+    process.stderr.write(`${refusal}\n`);
+    process.exit(3);
+  }
+}
+
 const BLOCKED_STATUSES = new Set(["blocked", "error", "failed", "refused", "denied"]);
 const NON_CLOSING_STATUSES = new Set([
   "pending",
