@@ -15,6 +15,13 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 
+const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
+
+export function shouldRetryStartFailure(res) {
+  if (!res || res.exitCode === 0 || res.timedOut) return false;
+  return !/session_id:/i.test(`${res.stdout || ""}\n${res.stderr || ""}`);
+}
+
 const HERMES_EXE = "C:\\Users\\joshs\\AppData\\Local\\hermes\\bin\\hermes.exe";
 const HERMES_HOME_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
 const ACTIVE_RUNS_ROOT = "C:\\Users\\joshs\\.paperclip\\adapters\\.active-runs";
@@ -288,13 +295,22 @@ async function main() {
   );
   let res;
   try {
-    res = await execChecked({
+    const runHermes = () => execChecked({
       executable: HERMES_EXE,
       args: chatArgs,
       env: childEnv,
       cwd: brief.projectCwd,
       defaultTimeoutMs: 600_000,
     });
+    res = await runHermes();
+    // 13 Dec 2026 (JOSA-445): Hermes's client gives a new session a fixed 30 s to start. When the
+    // gateway is busy it quits before reaching the model, with no "session_id:" printed. That run
+    // never started, so one retry after a short pause cannot duplicate any work.
+    if (shouldRetryStartFailure(res)) {
+      process.stderr.write("[run-hermes-local] Hermes session never started; retrying once in 20 s.\n");
+      await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
+      res = await runHermes();
+    }
   } finally {
     try {
       if (existsSync(queryFile)) unlinkSync(queryFile);
