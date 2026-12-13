@@ -5,6 +5,17 @@ import { pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCl
 
 const RUN = "run_" + "a".repeat(32);
 const ME = "agent-me";
+
+test('older Cloud work survives a full first page; incomplete or repeating pages defer', async () => {
+  const { readCloudHistory } = await import('../run-hermes-cloud.mjs');
+  const first = Array.from({length:100}, (_,i) => ({id:`c${i}`, ...c('progress')}));
+  const marker = {id:'older', ...c(`[hermes-cloud] Cloud run ${RUN} is still running.`)};
+  const load = second => readCloudHistory('task', async path => path.endsWith('&after=c98') ? second : {ok:true,body:first});
+  const all = await load({ok:true,body:[first[99],marker]});
+  assert.equal(all.length,101);
+  assert.equal(pendingCloudRunFromComments(all,ME),RUN);
+  for (const second of [{ok:false},{ok:true,body:[]},{ok:true,body:first}]) assert.equal(await load(second),null);
+});
 const c = (body, authorAgentId = ME) => ({ body, authorAgentId });
 
 test("finds this agent's still-running marker", () => {

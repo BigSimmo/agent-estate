@@ -313,6 +313,27 @@ export function pendingCloudDispatchFromComments(comments, agentId = process.env
   return pending;
 }
 
+// Overlap one comment: Paperclip returns an empty page for a lost cursor.
+// Incomplete history is not permission to submit the assignment again.
+export async function readCloudHistory(issueId, request = paperclipFetch) {
+  const path = `/issues/${encodeURIComponent(issueId)}/comments?order=desc&limit=100`;
+  const history = [];
+  const seen = new Set();
+  for (let page = 0; page < 10; page++) {
+    const after = page ? `&after=${encodeURIComponent(history.at(-2).id)}` : '';
+    const res = await request(path + after);
+    if (!res?.ok || !Array.isArray(res.body) || res.body.length > 100) return null;
+    if (page && res.body[0]?.id !== history.at(-1).id) return null;
+    for (const row of res.body.slice(page ? 1 : 0)) {
+      if (!row?.id || seen.has(row.id)) return null;
+      seen.add(row.id);
+      history.push(row);
+    }
+    if (res.body.length < 100) return history;
+  }
+  return null;
+}
+
 export function pendingCloudRunFromComments(comments, agentId) {
   return pendingCloudDispatchFromComments(comments, agentId)?.runId ?? null;
 }
@@ -445,12 +466,12 @@ async function main() {
   // Check earlier Cloud work before any route that could submit new work.
   let recentComments = [];
   if (brief.issue?.id) {
-    const recent = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
-    if (!recent?.ok || !Array.isArray(recent.body)) {
+    recentComments = await readCloudHistory(brief.issue.id);
+    if (!recentComments) {
       process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
       process.exit(1);
     }
-    recentComments = recent.body;
+
   }
   const pendingDispatch = pendingCloudDispatchFromComments(recentComments);
   const routed = !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason)
