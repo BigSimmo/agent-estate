@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenClaw task/history helper using the paired DPAPI operator identity (watchdog_gw)."""
 
+import hashlib
 import json
 import pathlib
 import re
@@ -386,6 +387,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     candidate = None
     stable_since = 0.0
     seen_window = False
+    last_window = []
 
     while time.monotonic() < deadline:
         time.sleep(3)
@@ -402,6 +404,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         seen_window = True
         if not new_msgs:
             continue
+        last_window = new_msgs
         last_msg = new_msgs[-1]
         if last_msg.get("role") == "custom":
             err_text = extract_text(last_msg).strip()
@@ -458,13 +461,50 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
         if isinstance(poll, dict) and poll.get("ok"):
             last = select_new(unwrap_messages(poll))
+            if last:
+                # The final read is the freshest view; report progress from it, not the older poll.
+                last_window = last
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         reason = run_looks_dead(state, last, started_at) if last is not None else None
         if reason:
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
     emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
-          "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+          "error": f"no final reply within {wait_s}s", **progress_marker(last_window)}, 1, state["redact"])
+
+
+YIELDED_RE = re.compile(r'"status"\s*:\s*"yielded"', re.IGNORECASE)
+
+
+def progress_marker(window):
+    """What the run's chat ended on, so the wrapper can spot a run that stopped moving.
+
+    lastSig changes whenever anything new lands in the chat; yielded means the agent handed
+    the turn to a background command and is waiting for an exit wake (which OpenClaw does not
+    always deliver, e.g. for `nohup ... &`).
+    """
+    if not window:
+        return {}
+    last = window[-1]
+    sig = json.dumps(message_signature(last), ensure_ascii=False, default=str)
+    text = extract_text(last) or ""
+    out = {
+        "lastSig": hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16],
+        "lastYielded": bool(YIELDED_RE.search(text)),
+        "windowSize": len(window),
+    }
+    # The yielded tool result says how long the command may still run ("times out in 27m29s");
+    # past that point its exit wake can no longer come, so the wrapper may safely recover.
+    if out["lastYielded"]:
+        m = TIMES_OUT_RE.search(text)
+        at = message_epoch(last)
+        if m and at is not None:
+            secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+            out["yieldDeadline"] = int(at + secs)
+    return out
+
+
+TIMES_OUT_RE = re.compile(r"times out in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?", re.IGNORECASE)
 
 
 ARCHIVED_RE = re.compile(r"\bis archived\b|\bsession[^\n]{0,80}\barchived\b", re.IGNORECASE)
