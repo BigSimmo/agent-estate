@@ -1,0 +1,130 @@
+"""Offline tests for openclaw-dpapi-task.py send/wait run tokens (fake gateway, no network)."""
+import importlib.util
+import io
+import json
+import pathlib
+import sys
+import types
+import unittest
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+class FakeGW:
+    history = []
+    sent = []
+
+    def __init__(self):
+        self.red = lambda text: text
+
+    def connect(self, _deadline):
+        return {"ok": True}
+
+    def call(self, method, params, _deadline):
+        if method == "chat.history":
+            return {"ok": True, "payload": {"messages": list(FakeGW.history[-params.get("limit", 50):])}}
+        if method == "chat.send":
+            FakeGW.sent.append(params["message"])
+            return {"ok": True}
+        return {"ok": False}
+
+    def close(self):
+        pass
+
+
+def load_module():
+    sys.modules["watchdog_gw"] = types.SimpleNamespace(GW=FakeGW)
+    spec = importlib.util.spec_from_file_location("openclaw_dpapi_task", HERE / "openclaw-dpapi-task.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run(mod, argv):
+    out = io.BytesIO()
+    fake_stdout = types.SimpleNamespace(buffer=out)
+    with mock.patch.object(sys, "argv", ["x", *argv]), mock.patch.object(sys, "stdout", fake_stdout), \
+            mock.patch.object(mod.time, "sleep", lambda _s: None):
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(mod.time, "monotonic", lambda: next(clock)):
+            with self_raises() as ctx:
+                mod.main()
+    return ctx.code, json.loads(out.getvalue().decode().strip().splitlines()[-1])
+
+
+class self_raises:
+    code = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, _tb):
+        if exc_type is SystemExit:
+            self.code = exc.code
+            return True
+        return False
+
+
+def user(text, i):
+    return {"id": f"u{i}", "role": "user", "content": text}
+
+
+def assistant(text, i, stop="stop"):
+    return {"id": f"a{i}", "role": "assistant", "content": text, "stopReason": stop}
+
+
+class WaitModeTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_module()
+        FakeGW.history = []
+        FakeGW.sent = []
+
+    def test_send_tags_message_with_run_token_and_reports_it_when_pending(self):
+        code, out = run(self.mod, ["send", "do the thing", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["pending"])
+        self.assertEqual(out["runToken"], "abc123")
+        self.assertIn("[run:abc123]", FakeGW.sent[0])
+
+    def test_wait_returns_final_reply_after_the_token(self):
+        FakeGW.history = [
+            user("[From x] [run:old111] earlier task", 1),
+            assistant("old answer", 1),
+            user("[From x] [run:abc123] new task", 2),
+            assistant("working", 2, stop="toolUse"),
+            assistant("All done. STATUS: done", 3),
+        ]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["reply"], "All done. STATUS: done")
+        self.assertEqual(out["runToken"], "abc123")
+
+    def test_wait_stays_pending_while_the_run_is_still_using_tools(self):
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("", 1, stop="toolUse")]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["pending"])
+
+    def test_wait_reports_lost_when_token_is_not_in_a_short_history(self):
+        FakeGW.history = [user("[run:other] task", 1), assistant("hi", 1)]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["lost"])
+
+    def test_wait_treats_a_full_window_without_token_as_after_it(self):
+        FakeGW.history = [assistant("step", i, stop="toolUse") for i in range(120)] + [assistant("Finished. STATUS: done", 999)]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out["reply"], "Finished. STATUS: done")
+
+    def test_wait_needs_a_token_and_never_sends(self):
+        code, out = run(self.mod, ["wait", "--session", "josa-1"])
+        self.assertEqual(code, 1)
+        self.assertIn("--token", out["error"])
+        self.assertEqual(FakeGW.sent, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

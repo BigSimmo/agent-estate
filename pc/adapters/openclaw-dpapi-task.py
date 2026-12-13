@@ -290,17 +290,101 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
     return {"ok": False, "error": last_err}
 
 
+WAIT_HISTORY_LIMIT = 100
+
+
+def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50):
+    """Poll chat history until the run's final assistant reply is stable, then emit it.
+
+    Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
+    the gateway and a later `wait --token` call can pick it up without resending the task.
+    """
+    state["token"] = token
+    deadline = time.monotonic() + wait_s
+    candidate = None
+    stable_since = 0.0
+    seen_window = False
+
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
+        if not isinstance(poll, dict) or not poll.get("ok"):
+            continue
+        msgs = unwrap_messages(poll)
+        new_msgs = select_new(msgs)
+        if new_msgs is None:
+            if not seen_window:
+                emit({"ok": False, "lost": True, "sessionKey": session_key, "runToken": token,
+                      "error": "run token not found in session history"}, 1, state["redact"])
+            continue
+        seen_window = True
+        if not new_msgs:
+            continue
+        last_msg = new_msgs[-1]
+        if last_msg.get("role") == "custom":
+            err_text = extract_text(last_msg).strip()
+            if err_text:
+                emit({"ok": False, "sessionKey": session_key, "runToken": token, "gatewayError": True, "error": err_text[:2000]}, 1, state["redact"])
+        new_assistants = [m for m in new_msgs if m.get("role") == "assistant"]
+        if not new_assistants or last_msg.get("role") != "assistant":
+            continue
+        stop = str(last_msg.get("stopReason") or last_msg.get("stop_reason") or "").strip().lower()
+        if "tool" in stop:
+            continue
+        reply_text = extract_text(last_msg)
+        if not reply_text.strip():
+            if stop in {"error", "aborted", "refusal", "content_filter"} or last_msg.get("error") or last_msg.get("errorMessage"):
+                err_detail = str(last_msg.get("errorMessage") or last_msg.get("error") or stop or "assistant error").strip()
+                emit(
+                    {
+                        "ok": False,
+                        "sessionKey": session_key,
+                        "runToken": token,
+                        "gatewayError": True,
+                        "status": "blocked",
+                        "model": last_msg.get("model"),
+                        "error": err_detail[:2000],
+                    },
+                    1,
+                    state["redact"],
+                )
+            continue
+        marker = json.dumps([last_msg.get("id") or last_msg.get("messageId"), last_msg.get("timestamp") or last_msg.get("createdAt"), reply_text], ensure_ascii=False)
+        now = time.monotonic()
+        if marker != candidate:
+            candidate = marker
+            stable_since = now
+            continue
+        if now - stable_since >= 12.0:
+            reply_status = classify_reply_status(reply_text, stop_reason=stop, msg=last_msg)
+            emit(
+                {
+                    "ok": True,
+                    "sessionKey": session_key,
+                    "runToken": token,
+                    "model": last_msg.get("model"),
+                    "status": reply_status,
+                    "reply": reply_text[:8000],
+                },
+                0,
+                state["redact"],
+            )
+
+    emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
+          "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+
+
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("send", "history"):
-        emit({"ok": False, "error": 'usage: send "<text>" [--from name] [--session name] [--wait s] | history --session name'}, 1)
+    if not args or args[0] not in ("send", "history", "wait"):
+        emit({"ok": False, "error": 'usage: send "<text>" [--from name] [--session name] [--wait s] [--token t] | history --session name | wait --session name --token t [--wait s]'}, 1)
 
     mode = args[0]
     from_slug = safe_name(get_opt(args, "--from", "pc")) or "pc"
     session_slug = safe_name(get_opt(args, "--session", from_slug)) or "pc"
     session_key = f"agent:main:peer-{session_slug}"
 
-    state = {"g": None, "redact": None}
+    state = {"g": None, "redact": None, "token": None}
     send_succeeded = False
     try:
         g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
@@ -329,18 +413,40 @@ def main():
                 ],
             }, 0, state["redact"])
 
+        if mode == "wait":
+            # Re-attach to a run started earlier (same session, same run token) without resending.
+            token = safe_name(get_opt(args, "--token", ""))
+            if not token:
+                emit({"ok": False, "sessionKey": session_key, "error": "wait needs --token"}, 1, state["redact"])
+            wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 600))
+            marker_text = f"[run:{token}]"
+
+            def select_after_token(msgs):
+                dict_msgs = [m for m in msgs if isinstance(m, dict)]
+                for idx in range(len(dict_msgs) - 1, -1, -1):
+                    if dict_msgs[idx].get("role") == "user" and marker_text in extract_text(dict_msgs[idx]):
+                        return dict_msgs[idx + 1:]
+                # The session is per task and no other send happens while a run is pending, so a
+                # full window without the token means it scrolled out: everything shown came after it.
+                if len(dict_msgs) >= WAIT_HISTORY_LIMIT:
+                    return dict_msgs
+                return None
+
+            poll_for_final(state, session_key, select_after_token, wait_s, token, history_limit=WAIT_HISTORY_LIMIT)
+
         task_text = args[1] if len(args) > 1 else ""
         if not task_text or task_text.startswith("--"):
             emit({"ok": False, "sessionKey": session_key, "error": "no task text"}, 1, state["redact"])
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 600))
+        token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
         hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
         if not isinstance(hist_before, dict) or not hist_before.get("ok"):
             emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
         before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
         before_sigs = [message_signature(m) for m in before_msgs]
 
-        body = f"[From {from_slug} via Paperclip DPAPI route] {task_text}"
+        body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
         send_res = state["g"].call(
             "chat.send",
             {
@@ -354,75 +460,17 @@ def main():
         if not isinstance(send_res, dict) or not send_res.get("ok"):
             emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
         send_succeeded = True
+        state["token"] = token
 
-        deadline = time.monotonic() + wait_s
-        candidate = None
-        stable_since = 0.0
-
-        while time.monotonic() < deadline:
-            time.sleep(3)
-            poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
-            if not isinstance(poll, dict) or not poll.get("ok"):
-                continue
-            msgs = unwrap_messages(poll)
-            new_msgs = find_new_messages(msgs, before_sigs)
-            if not new_msgs:
-                continue
-            last_msg = new_msgs[-1]
-            if last_msg.get("role") == "custom":
-                err_text = extract_text(last_msg).strip()
-                if err_text:
-                    emit({"ok": False, "sessionKey": session_key, "gatewayError": True, "error": err_text[:2000]}, 1, state["redact"])
-            new_assistants = [m for m in new_msgs if m.get("role") == "assistant"]
-            if not new_assistants or last_msg.get("role") != "assistant":
-                continue
-            stop = str(last_msg.get("stopReason") or last_msg.get("stop_reason") or "").strip().lower()
-            if "tool" in stop:
-                continue
-            reply_text = extract_text(last_msg)
-            if not reply_text.strip():
-                if stop in {"error", "aborted", "refusal", "content_filter"} or last_msg.get("error") or last_msg.get("errorMessage"):
-                    err_detail = str(last_msg.get("errorMessage") or last_msg.get("error") or stop or "assistant error").strip()
-                    emit(
-                        {
-                            "ok": False,
-                            "sessionKey": session_key,
-                            "gatewayError": True,
-                            "status": "blocked",
-                            "model": last_msg.get("model"),
-                            "error": err_detail[:2000],
-                        },
-                        1,
-                        state["redact"],
-                    )
-                continue
-            marker = json.dumps([last_msg.get("id") or last_msg.get("messageId"), last_msg.get("timestamp") or last_msg.get("createdAt"), reply_text], ensure_ascii=False)
-            now = time.monotonic()
-            if marker != candidate:
-                candidate = marker
-                stable_since = now
-                continue
-            if now - stable_since >= 12.0:
-                reply_status = classify_reply_status(reply_text, stop_reason=stop, msg=last_msg)
-                emit(
-                    {
-                        "ok": True,
-                        "sessionKey": session_key,
-                        "model": last_msg.get("model"),
-                        "status": reply_status,
-                        "reply": reply_text[:8000],
-                    },
-                    0,
-                    state["redact"],
-                )
-
-        emit({"ok": False, "pending": True, "sessionKey": session_key, "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+        poll_for_final(state, session_key, lambda msgs: find_new_messages(msgs, before_sigs), wait_s, token)
     except SystemExit:
         raise
     except Exception as exc:
         payload = {"ok": False, "sessionKey": session_key, "error": str(exc)[:300]}
-        if send_succeeded:
+        if send_succeeded or mode == "wait":
             payload["pending"] = True
+            if state.get("token"):
+                payload["runToken"] = state["token"]
         emit(payload, 1, state["redact"])
     finally:
         safe_close(state["g"])

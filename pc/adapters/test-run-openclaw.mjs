@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evaluateOpenClawOutput } from "./run-openclaw.mjs";
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  classifyRewait,
+  clearPendingRun,
+  evaluateOpenClawOutput,
+  planPendingAction,
+  readPendingRun,
+  writePendingRun,
+} from "./run-openclaw.mjs";
 
 const answer = "The report is available in the requested folder.";
 
@@ -39,4 +49,33 @@ test("plain OpenClaw output keeps empty, pending, clarification, blocked, failed
   ]) {
     assert.equal(evaluateOpenClawOutput({ exitCode: 0, ...result }).disposition, expected, result.stdout);
   }
+});
+
+test("remembers, reads and clears a pending long run per target and task", () => {
+  const env = { PAPERCLIP_OPENCLAW_PENDING_DIR: mkdtempSync(path.join(os.tmpdir(), "oc-pending-")) };
+  assert.equal(readPendingRun("cloud", "issue-1", env), null);
+  writePendingRun("cloud", "issue-1", { token: "abc123", sessionSlug: "josa-1", startedAt: "2026-12-13T00:00:00Z" }, env);
+  assert.equal(readPendingRun("cloud", "issue-1", env).token, "abc123");
+  assert.equal(readPendingRun("local", "issue-1", env), null);
+  clearPendingRun("cloud", "issue-1", env);
+  assert.equal(readPendingRun("cloud", "issue-1", env), null);
+});
+
+test("a pending run is re-attached until it is older than the limit", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z");
+  assert.equal(planPendingAction(null, now), "none");
+  assert.equal(planPendingAction({ startedAt: "2026-12-13T12:00:00Z" }, now, 48), "rewait");
+  assert.equal(planPendingAction({ startedAt: "2026-12-11T00:00:00Z" }, now, 48), "expired");
+  assert.equal(planPendingAction({ startedAt: "not a date" }, now, 48), "expired");
+});
+
+test("re-attach results: still running waits, transport trouble retries, lost resends, replies report", () => {
+  const j = (o) => JSON.stringify(o);
+  assert.equal(classifyRewait({ exitCode: 1, timedOut: true, stdout: "" }), "pending");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, pending: true }) }), "pending");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, error: "gateway connect failed" }) }), "retry_later");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: "" }), "retry_later");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, lost: true }) }), "lost");
+  assert.equal(classifyRewait({ exitCode: 0, stdout: j({ ok: true, reply: "done" }) }), "final");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, gatewayError: true, error: "x" }) }), "final");
 });

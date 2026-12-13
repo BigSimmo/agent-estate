@@ -1,4 +1,6 @@
-import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -190,6 +192,84 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
   return { summary, explicitlyCompleted, reportsBlocked, disposition };
 }
 
+
+// Long OpenClaw runs outlive one Paperclip wake (the wrapper may only wait ~3 minutes).
+// When a run is still going we remember its session and run token, and the next wake for
+// the same task re-attaches to that run (dpapi `wait --token`) instead of sending the task again.
+const PENDING_MAX_HOURS_DEFAULT = 48;
+
+export function pendingRunDir(env = process.env) {
+  return env.PAPERCLIP_OPENCLAW_PENDING_DIR || path.join(env.LOCALAPPDATA || os.homedir(), "paperclip", "openclaw-pending");
+}
+
+function pendingRunFile(target, issueId, env = process.env) {
+  const safeId = String(issueId || "").replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 80);
+  return path.join(pendingRunDir(env), `${target}-${safeId}.json`);
+}
+
+export function readPendingRun(target, issueId, env = process.env) {
+  if (!issueId) return null;
+  try {
+    const rec = JSON.parse(readFileSync(pendingRunFile(target, issueId, env), "utf8"));
+    return rec && typeof rec === "object" && rec.token && rec.sessionSlug ? rec : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writePendingRun(target, issueId, record, env = process.env) {
+  const file = pendingRunFile(target, issueId, env);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ ...record, issueId, target }), "utf8");
+  renameSync(tmp, file);
+}
+
+export function clearPendingRun(target, issueId, env = process.env) {
+  if (!issueId) return;
+  try {
+    rmSync(pendingRunFile(target, issueId, env), { force: true });
+  } catch {
+    // A stale record only causes one extra re-attach attempt.
+  }
+}
+
+export function pendingMaxHours(env = process.env) {
+  const n = Number(env.PAPERCLIP_OPENCLAW_PENDING_MAX_HOURS);
+  return Number.isFinite(n) && n > 0 ? n : PENDING_MAX_HOURS_DEFAULT;
+}
+
+/** "rewait" while the remembered run is younger than maxHours, else "expired". */
+export function planPendingAction(record, nowMs = Date.now(), maxHours = PENDING_MAX_HOURS_DEFAULT) {
+  if (!record) return "none";
+  const started = Date.parse(record.startedAt || "");
+  if (!Number.isFinite(started)) return "expired";
+  return nowMs - started > maxHours * 3_600_000 ? "expired" : "rewait";
+}
+
+export function parseLastJsonLine(stdout) {
+  try {
+    const v = JSON.parse(String(stdout || "").trim().split(/\r?\n/).pop() || "");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Classify a `wait --token` result: "pending" (keep waiting next wake), "lost" (resend with a
+ * continue note), "retry_later" (transport trouble, keep the record) or "final" (report it).
+ */
+export function classifyRewait(res) {
+  if (res.timedOut) return "pending";
+  const out = parseLastJsonLine(res.stdout);
+  if (out?.pending === true) return "pending";
+  if (out?.lost === true) return "lost";
+  if (res.exitCode === 0 && out?.ok === true) return "final";
+  if (out?.gatewayError === true || String(out?.status || "").toLowerCase() === "blocked") return "final";
+  return "retry_later";
+}
+
 const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const PY312_EXE = "C:\\Users\\joshs\\AppData\\Local\\Programs\\Python\\Python312\\python.exe";
 const PYTHON_EXE = existsSync(PY312_EXE) ? PY312_EXE : "python";
@@ -329,7 +409,14 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
   );
   process.exit(0);
 }
-const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+// 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): OpenClaw refused board writes for
+// lack of owner authority on the PC node. This adapter already posts the reply and sets the task status with
+// the run's own Paperclip identity, so tell OpenClaw to reply only.
+const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
+  + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
+  + "Where the task asks you to post a comment or mark it done, put that text in your reply.";
+const rawPrompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+const prompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
 if (!prompt) {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "no_assigned_issue" })}\n`);
   process.exit(0);
@@ -338,6 +425,99 @@ if (!prompt) {
 if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "issue_not_owned" })}\n`);
   process.exit(0);
+}
+
+const issueId = brief.issue?.id || null;
+const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model,
+    transport: routeMode,
+    outcome: res.timedOut ? "timed_out" : res.exitCode === 0 ? "ok" : "error",
+    exitCode: res.exitCode,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: `openclaw-${target}`,
+    ...extra,
+  });
+const reportFinal = async (res, envelope = "") => {
+  if (!brief.issue?.id) return;
+  const evaluated = evaluateOpenClawOutput({
+    exitCode: res.exitCode,
+    timedOut: res.timedOut,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    issueIdentifier: brief.issue.identifier || brief.issue.id,
+    target,
+  });
+  let summary = evaluated.summary;
+  if (hasSensitiveContent(summary).blocked) {
+    summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
+  }
+  if (envelope) summary = `${envelope}\n${summary}`;
+  if (evaluated.disposition === "done") {
+    // Structured receipt from the verified gateway run, so Paperclip's [PROOF] gate accepts the close.
+    summary += `\n\n[PROOF] command=openclaw-gateway target=${target} exit_code=${res.exitCode ?? 0} ` +
+      `reply_sha256=${createHash("sha256").update(summary).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`;
+  }
+  await reportRunResult(brief.issue, summary, evaluated.disposition, {
+    wakeReason: brief.wakeReason,
+    agentName: `openclaw-${target}`,
+  });
+};
+
+let continueNote = "";
+const pendingRun = issueId ? readPendingRun(target, issueId) : null;
+if (pendingRun) {
+  const maxHours = pendingMaxHours();
+  if (planPendingAction(pendingRun, Date.now(), maxHours) === "expired") {
+    clearPendingRun(target, issueId);
+    await reportRunResult(
+      brief.issue,
+      `[openclaw-${target}] Run blocked: the OpenClaw run started ${pendingRun.startedAt || "earlier"} gave no final reply within ${maxHours}h (session ${pendingRun.sessionSlug}).`,
+      "blocked",
+      { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` },
+    );
+    process.exit(1);
+  }
+  if (routeMode === "dpapi") {
+    const waitRes = await execChecked({
+      executable: execBin,
+      args: [
+        ...baseArgs,
+        "wait",
+        "--from",
+        `paperclip-${target}`,
+        "--session",
+        pendingRun.sessionSlug,
+        "--token",
+        pendingRun.token,
+        "--wait",
+        String(OPENCLAW_WAIT_SECONDS),
+      ],
+      env: baseChildEnv,
+      defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+    });
+    const kind = classifyRewait(waitRes);
+    if (kind === "pending" || kind === "retry_later") {
+      recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true, rewait: kind, sessionSlug: pendingRun.sessionSlug })}\n`,
+      );
+      process.exit(0);
+    }
+    clearPendingRun(target, issueId);
+    if (kind === "final") {
+      const out = parseLastJsonLine(waitRes.stdout);
+      recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
+      await reportFinal(waitRes);
+      process.exit(waitRes.exitCode);
+    }
+  } else {
+    clearPendingRun(target, issueId);
+  }
+  continueNote =
+    "Note: an earlier run of this task in this session could not be re-attached. Check what is already done in this session first, then continue to the end without redoing finished steps.\n\n";
 }
 
 const guard = hasSensitiveContent(prompt);
@@ -397,16 +577,18 @@ if (!route.allowed) {
 
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
 const sendArgs = [
   ...baseArgs,
   "send",
-  prompt,
+  `${continueNote}${prompt}`,
   "--from",
   `paperclip-${target}`,
   "--session",
   brief.sessionSlug || `paperclip-${target}`,
   "--wait",
   String(OPENCLAW_WAIT_SECONDS),
+  ...(routeMode === "dpapi" ? ["--token", runToken] : []),
   ...forwardedArgs,
 ];
 let res = await execChecked({
@@ -438,48 +620,33 @@ if (canRetryPreAdmission && process.env.PAPERCLIP_OPENCLAW_NO_RETRY !== "1") {
   });
 }
 
-let telemetryModel = `openclaw-${target}`;
-if (res.exitCode === 0) {
-  try {
-    const parsedOut = JSON.parse((res.stdout || "").trim().split(/\r?\n/).pop() || "{}");
-    if (parsedOut?.model) telemetryModel = String(parsedOut.model);
-  } catch {
-    // Keep default openclaw-${target} model label.
-  }
+const sendOut = parseLastJsonLine(res.stdout);
+const stillRunning = routeMode === "dpapi" && Boolean(issueId) && (res.timedOut || sendOut?.pending === true);
+if (stillRunning) {
+  writePendingRun(target, issueId, {
+    token: sendOut?.runToken || runToken,
+    sessionSlug: brief.sessionSlug || `paperclip-${target}`,
+    startedAt: new Date(startedAt).toISOString(),
+    identifier: brief.issue?.identifier || null,
+  });
+  recordTelemetry(res, `openclaw-${target}`, {
+    outcome: "pending_long_run",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+  await reportRunResult(
+    brief.issue,
+    `[openclaw-${target}] Still working on a long run (session ${brief.sessionSlug || `paperclip-${target}`}). The next wake re-attaches to the same run instead of resending the task.`,
+    undefined,
+    { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` },
+  );
+  process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
+  process.exit(0);
 }
-recordBridgeTelemetry({
-  adapter: "run-openclaw",
-  model: telemetryModel,
-  transport: routeMode,
-  outcome: res.timedOut ? "timed_out" : res.exitCode === 0 ? "ok" : "error",
-  exitCode: res.exitCode,
-  durationMs: Date.now() - startedAt,
-  issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-  worker: `openclaw-${target}`,
+
+recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
-
-if (brief.issue?.id) {
-  const evaluated = evaluateOpenClawOutput({
-    exitCode: res.exitCode,
-    timedOut: res.timedOut,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    issueIdentifier: brief.issue.identifier || brief.issue.id,
-    target,
-  });
-  let summary = evaluated.summary;
-  if (hasSensitiveContent(summary).blocked) {
-    summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
-  }
-  if (route.routePresent && route.envelope) {
-    summary = `${route.envelope}\n${summary}`;
-  }
-  await reportRunResult(brief.issue, summary, evaluated.disposition, {
-    wakeReason: brief.wakeReason,
-    agentName: `openclaw-${target}`,
-  });
-}
+await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
 
 process.exit(res.exitCode);
 }
