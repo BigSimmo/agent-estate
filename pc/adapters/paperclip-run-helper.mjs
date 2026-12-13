@@ -888,12 +888,18 @@ function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegac
 const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
 const REPAIR_COMMENT_PAGE = 100;
 
+function trackingOnly(issue) {
+  return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
 export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
   const envWakeReason = (process.env.PAPERCLIP_WAKE_REASON || "").trim();
   const direct = (parsedArgs.promptArg || process.env.PAPERCLIP_PROMPT || "").trim();
-  if (direct && envWakeReason !== DISPOSITION_REPAIR_WAKE) {
+  const bound = process.env.PAPERCLIP_TASK_ID?.trim() || process.env.PAPERCLIP_ISSUE_ID?.trim() || process.env.PAPERCLIP_RUN_ID?.trim();
+  if (direct && !bound && envWakeReason !== DISPOSITION_REPAIR_WAKE) {
     return {
       issue: null,
       prompt: direct,
@@ -915,7 +921,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason: envWakeReason,
-      ...(envWakeReason === DISPOSITION_REPAIR_WAKE && { dispositionRecorded: false }),
+      ...((bound || envWakeReason === DISPOSITION_REPAIR_WAKE) && { dispositionRecorded: false }),
     };
   }
 
@@ -972,20 +978,21 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
-      ...(repairWake && { dispositionRecorded: false }),
+      ...((bound || repairWake) && { dispositionRecorded: false }),
     };
   }
 
   const fullRes = await paperclipFetch(`/issues/${encodeURIComponent(targetIssueId)}`);
   const full = fullRes.ok && fullRes.body ? fullRes.body : active || { id: targetIssueId };
-  if (!fullRes.ok || full.id !== targetIssueId || ["done", "cancelled"].includes(full.status)) {
+  const readable = fullRes.ok && fullRes.body?.id === targetIssueId && !!full.status;
+  if (!readable || trackingOnly(full) || ["done", "cancelled"].includes(full.status)) {
     return {
       issue: full,
       prompt: null,
       sessionSlug: parsedArgs.session || "paperclip",
       projectCwd: fallbackProjectCwd,
       wakeReason,
-      ...(repairWake && { dispositionRecorded: fullRes.ok }),
+      dispositionRecorded: Boolean(readable),
     };
   }
 
@@ -1402,7 +1409,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     process.stderr.write(`[paperclip-wrapper] Could not read issue before reporting (HTTP ${current.status}).\n`);
     return false;
   }
-  if (current.body?.id !== issue.id) return false;
+  if (current.body?.id !== issue.id || trackingOnly(issue) || trackingOnly(current.body)) return false;
 
   const cleaned = agentResultText(summary);
   const diagnosticOnly = isAckOnlyIssue(issue) || isAckOnlyIssue(current.body) || isNonFinalResult(cleaned ?? "");
@@ -1518,7 +1525,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {
         const latest = await stillOwns();
-        if (!latest || isAckOnlyIssue(latest) || JSON.stringify(blockerIds(latest)) !== JSON.stringify(ids)) return false;
+        if (!latest || trackingOnly(latest) || isAckOnlyIssue(latest) || JSON.stringify(blockerIds(latest)) !== JSON.stringify(ids)) return false;
       }
     }
     if (proof && !hold) {

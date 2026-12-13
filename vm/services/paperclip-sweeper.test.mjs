@@ -134,6 +134,16 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
   assert.equal(writes().length, 1);
 });
 
+test('a tracking-only issue is not requeued after correction or lease expiry',async t=>{
+  const {options,writes}=await mockSweep(t,{
+    '/worker-leases/status':{activeLeases:[{leaseId:'expired',issueId:'held',expiresAt:0}]},
+    '/api/companies/company/issues':[{id:'held',status:'in_progress',assigneeAgentId:'agent',kvLabels:{'tracking-only':'true'},updatedAt:'2026-12-05T00:30:00Z'}],
+    '/api/companies/company/agents':[{id:'agent',status:'idle'}],
+  });
+  await sweepOnce({...options,nowMs:at('00:30:00'),notify:()=>({sent:true})});
+  assert.deepEqual(writes(),[]);
+});
+
 test('default sweep sends the due digest once and still re-wakes and escalates stale work', async (t) => {
   const issue = { id: 'stale', identifier: 'JOSA-2', assigneeAgentId: 'agent', status: 'in_progress', updatedAt: '2026-12-05T00:30:00Z' };
   const activeLeases = [{ leaseId: 'expired', issueId: 'leased', expiresAt: 0 }];

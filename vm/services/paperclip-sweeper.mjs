@@ -18,6 +18,12 @@ import { readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 
+function trackingOnly(issue) {
+  return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
+
 export { reconcileShadow };
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -480,9 +486,10 @@ export async function sweepOnce(options = {}) {
   const issues = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
 
   // Blocked issues use the proof and usage checks below before releasing leases.
+  const held = new Set(issues.filter(trackingOnly).map(i => i.id));
   const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
   for (const lease of expiredLeases) {
-    if (blockedIds.has(lease.issueId) || !issues.some(i => i.id === lease.issueId && i.status === 'in_progress')) continue;
+    if (held.has(lease.issueId) || blockedIds.has(lease.issueId) || !issues.some(i => i.id === lease.issueId && i.status === 'in_progress')) continue;
     await releaseExpiredLease(lease);
     if (!dryRun) {
       await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
@@ -522,6 +529,7 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+    if (held.has(issue.id)) continue;
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
@@ -563,7 +571,7 @@ export async function sweepOnce(options = {}) {
         // A past quota error cannot authorize a new wake. Legacy holds stay parked.
         const matchesHold = row => row?.id === issue.id && row.status === 'blocked' &&
           Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
-          row.statusVersion === issue.statusVersion && row.assigneeAgentId === issue.assigneeAgentId &&
+          !trackingOnly(row) && row.statusVersion === issue.statusVersion && row.assigneeAgentId === issue.assigneeAgentId &&
           Boolean(row.assigneeAgentId) && row.assigneeUserId === null && row.executionRunId === null &&
           row.checkoutRunId === null && row.executionLockedAt === null &&
           row.metadata?.usageHold?.statusVersion === issue.statusVersion &&

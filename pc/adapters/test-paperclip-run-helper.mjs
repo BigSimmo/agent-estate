@@ -138,6 +138,33 @@ test("explicit proof without close authority is comment-only", async () => {
   }
 });
 
+const tracking = {description: 'Tracking only, no automatic dispatch, retry or closure.'};
+test('a queued correction or repair never dispatches a tracker even with forwarded input', async () => {
+  for (const status of ['blocked','todo','in_progress']) for (const wake of ['issue_assigned','issue_disposition_repair']) {
+    const issue = makeBaseIssue({status,...tracking});
+    await withMockPaperclip(completionHandler(issue), async requests => {
+      process.env.PAPERCLIP_TASK_ID = ISSUE_ID;
+      process.env.PAPERCLIP_WAKE_REASON = wake;
+      const brief = await resolvePaperclipTaskBrief({parsedArgs:{promptArg:'forwarded job'}});
+      assert.equal(brief.prompt,null);
+      assert.equal(brief.dispositionRecorded,true);
+      assert.deepEqual(writes(requests),[]);
+    });
+  }
+});
+test('late tracker hold stops even an apparently valid assignment result before writing', async () => {
+  const issue = makeBaseIssue();
+  for (const mark of [tracking,{kvLabels:{'tracking-only':'true'}}]) {
+    const held = {...issue,...mark};
+    for (const handler of [completionHandler(held),completionHandler(issue,{latest:held})]) {
+      await withMockPaperclip(handler,async requests => {
+        await reportRunResult(issue,`Verified.\n${PROOF}`,'done');
+        assert.deepEqual(writes(requests),[]);
+      });
+    }
+  }
+});
+
 test("transport proof, marker-only, and ambiguous result text do not authorize a close", async () => {
   const issue = makeBaseIssue();
   for (const reply of [
