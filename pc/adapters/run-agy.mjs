@@ -73,7 +73,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable,
       args: buildAgyArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 600_000,
+      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-agy",
@@ -168,7 +168,7 @@ if (!isPaperclipMode) {
       args: buildAgyArgs(prompt, forwardedArgs),
       env: childEnv,
       cwd: brief.projectCwd,
-      defaultTimeoutMs: 600_000,
+      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
     });
     const hasStdout = Boolean((res.stdout || "").trim());
     const combined = `${res.stderr || ""}\n${res.stdout || ""}`;
