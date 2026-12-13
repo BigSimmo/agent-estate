@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  assessPendingProgress,
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
@@ -211,4 +212,37 @@ test("the monitor is never set on a task this agent does not own", async () => {
   }
   assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: mk({ assigneeAgentId: "me", status: "in_progress" }), agentId: "" }), { ok: false, reason: "not_owner" });
   assert.equal(patched, false);
+});
+
+test("a pending run whose chat stops moving is treated as stalled", () => {
+  let rec = { token: "t", sessionSlug: "josa-547" };
+  // first leg: new signature, not stalled
+  let r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.stallLegs, 0);
+  rec = { ...rec, ...r.fields };
+  // unchanged once: still waiting
+  r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.stallLegs, 1);
+  rec = { ...rec, ...r.fields };
+  // unchanged twice after a yield: stalled
+  r = assessPendingProgress(rec, { pending: true, lastSig: "aaa", lastYielded: true });
+  assert.equal(r.stalled, true);
+  // progress resets the count
+  r = assessPendingProgress(rec, { pending: true, lastSig: "bbb", lastYielded: true });
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.stallLegs, 0);
+});
+
+test("a quiet run that did not yield gets more legs before it counts as stalled", () => {
+  let rec = { lastSig: "x", stallLegs: 0 };
+  for (let leg = 1; leg <= 5; leg += 1) {
+    const r = assessPendingProgress(rec, { lastSig: "x", lastYielded: false });
+    assert.equal(r.stalled, false, `leg ${leg}`);
+    rec = { ...rec, ...r.fields };
+  }
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }).stalled, true);
+  // no signature (old helper or empty window): never stalled
+  assert.equal(assessPendingProgress({ lastSig: null, stallLegs: 9 }, { pending: true }).stalled, false);
 });

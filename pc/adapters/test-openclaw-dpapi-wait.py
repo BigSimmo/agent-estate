@@ -161,6 +161,18 @@ class WaitModeTests(unittest.TestCase):
         self.assertFalse(self.mod.is_archived_error({"ok": False, "error": "rate limited"}))
         self.assertTrue(self.mod.is_archived_error({"error": {"message": "Session agent:main:peer-josa-1 is archived."}}))
 
+    def test_pending_reports_what_the_chat_ended_on(self):
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("started", 1, stop="toolUse"),
+                          {"id": "t9", "role": "toolResult", "content": '{"status": "yielded", "message": "running"}'}]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
+        self.assertTrue(out["pending"])
+        self.assertTrue(out["lastYielded"])
+        self.assertEqual(len(out["lastSig"]), 16)
+        FakeGW.history.append(assistant("still going", 2, stop="toolUse"))
+        code, out2 = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
+        self.assertFalse(out2["lastYielded"])
+        self.assertNotEqual(out["lastSig"], out2["lastSig"])
+
     def test_wait_returns_final_reply_after_the_token(self):
         FakeGW.history = [
             user("[From x] [run:old111] earlier task", 1),

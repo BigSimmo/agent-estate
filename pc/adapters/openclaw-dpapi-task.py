@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenClaw task/history helper using the paired DPAPI operator identity (watchdog_gw)."""
 
+import hashlib
 import json
 import pathlib
 import re
@@ -386,6 +387,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     candidate = None
     stable_since = 0.0
     seen_window = False
+    last_window = []
 
     while time.monotonic() < deadline:
         time.sleep(3)
@@ -402,6 +404,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         seen_window = True
         if not new_msgs:
             continue
+        last_window = new_msgs
         last_msg = new_msgs[-1]
         if last_msg.get("role") == "custom":
             err_text = extract_text(last_msg).strip()
@@ -464,7 +467,28 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
     emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
-          "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+          "error": f"no final reply within {wait_s}s", **progress_marker(last_window)}, 1, state["redact"])
+
+
+YIELDED_RE = re.compile(r'"status"\s*:\s*"yielded"', re.IGNORECASE)
+
+
+def progress_marker(window):
+    """What the run's chat ended on, so the wrapper can spot a run that stopped moving.
+
+    lastSig changes whenever anything new lands in the chat; yielded means the agent handed
+    the turn to a background command and is waiting for an exit wake (which OpenClaw does not
+    always deliver, e.g. for `nohup ... &`).
+    """
+    if not window:
+        return {}
+    last = window[-1]
+    sig = json.dumps(message_signature(last), ensure_ascii=False, default=str)
+    return {
+        "lastSig": hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16],
+        "lastYielded": bool(YIELDED_RE.search(extract_text(last) or "")),
+        "windowSize": len(window),
+    }
 
 
 ARCHIVED_RE = re.compile(r"\bis archived\b|\bsession[^\n]{0,80}\barchived\b", re.IGNORECASE)

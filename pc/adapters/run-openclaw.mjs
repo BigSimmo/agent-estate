@@ -384,6 +384,28 @@ export function parseLastJsonLine(stdout) {
  * Classify a `wait --token` result: "pending" (keep waiting next wake), "lost" (resend with a
  * continue note), "retry_later" (transport trouble, keep the record) or "final" (report it).
  */
+export const STALL_LEGS_YIELDED = 2;
+export const STALL_LEGS_ANY = 6;
+
+/**
+ * Track whether a pending run's chat is still moving between re-attach legs.
+ * Returns the updated record fields and whether the run should be treated as stalled
+ * (and so as lost: resend with the "check what is already done" note). A chat that ended
+ * on a yielded background command and did not change for STALL_LEGS_YIELDED legs, or that
+ * did not change at all for STALL_LEGS_ANY legs, is stalled. JOSA-547: the background job
+ * finished but OpenClaw never delivered the exit wake, so the run could never finish.
+ */
+export function assessPendingProgress(record, waitOut) {
+  const sig = typeof waitOut?.lastSig === "string" ? waitOut.lastSig : null;
+  const yielded = waitOut?.lastYielded === true;
+  const sameAsBefore = Boolean(sig) && sig === record?.lastSig;
+  const stallLegs = sameAsBefore ? (Number(record?.stallLegs) || 0) + 1 : 0;
+  const stalled = sameAsBefore && (
+    (yielded && stallLegs >= STALL_LEGS_YIELDED) || stallLegs >= STALL_LEGS_ANY
+  );
+  return { stalled, fields: { lastSig: sig, stallLegs, lastYielded: yielded } };
+}
+
 export function classifyRewait(res) {
   if (res.timedOut) return "pending";
   const out = parseLastJsonLine(res.stdout);
@@ -644,7 +666,19 @@ if (pendingRun) {
       env: baseChildEnv,
       defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
     });
-    const kind = classifyRewait(waitRes);
+    let kind = classifyRewait(waitRes);
+    if (kind === "pending") {
+      const progress = assessPendingProgress(pendingRun, parseLastJsonLine(waitRes.stdout));
+      if (progress.stalled) {
+        process.stderr.write(
+          `[run-openclaw] Long run stalled (chat unchanged for ${progress.fields.stallLegs} legs${progress.fields.lastYielded ? ", last turn yielded" : ""}); resending with a continue note.\n`,
+        );
+        recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_stalled" });
+        kind = "lost";
+      } else {
+        writePendingRun(target, issueId, { ...pendingRun, ...progress.fields });
+      }
+    }
     if (kind === "pending" || kind === "retry_later") {
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
       await parkPendingRun(
@@ -666,7 +700,8 @@ if (pendingRun) {
     clearPendingRun(target, issueId);
   }
   continueNote =
-    "Note: an earlier run of this task in this session could not be re-attached. Check what is already done in this session first, then continue to the end without redoing finished steps.\n\n";
+    `Note: an earlier run of this task (OpenClaw chat peer-${pendingRun.sessionSlug}) could not be re-attached or stopped making progress. ` +
+    "Check what is already done first (files, background jobs, outputs), then continue to the end without redoing finished steps.\n\n";
 }
 
 const originRefusal = agentOriginRefusal(`${brief?.issue?.title ?? ""}\n${prompt}`);
@@ -810,7 +845,7 @@ if (stillRunning) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
   await parkPendingRun(
-    `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). The task is parked as blocked and re-attaches to the same run automatically; nothing is resent.`,
+    `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). Paperclip checks back automatically and re-attaches to the same run; nothing is resent.`,
   );
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
   process.exit(0);
