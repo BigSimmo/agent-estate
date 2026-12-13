@@ -10,6 +10,7 @@ const BRIDGE_TELEMETRY_LOG = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemet
 const DEFAULT_HERMES_FREEZE_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
 const ESTOP_CLI = "C:\\Users\\joshs\\ai-rules\\scripts\\estop.mjs";
 const ESTOP_CHECK_TIMEOUT_MS = 10_000;
+const ESTOP_CHECK_RETRY_TIMEOUT_MS = 30_000;
 
 export const CANONICAL_AGENT_IDS = new Set([
   "hermes-cloud",
@@ -201,15 +202,25 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   // anything else (3 corrupt, crash, timeout, missing script) = stopped (fail closed).
   const estopPath = path.join(baseDir, "ESTOP");
   const reasonCode = existsSync(estopPath) ? "estop_freeze_active" : "stop_all_agents_freeze_active";
+  // 13 Dec 2026: under heavy PC load (144 node.exe, CPU 100%) the 10 s check timed out and every dispatch was refused
+  // as "stop_all_agents_freeze_active" with no stop in place. Still fail closed, but retry a timeout once with a longer
+  // limit and label it honestly.
   let res;
-  try {
-    res = spawnSync(process.execPath, [ESTOP_CLI, "check", "--json", "--path", estopPath], {
-      encoding: "utf8",
-      timeout: ESTOP_CHECK_TIMEOUT_MS,
-      windowsHide: true,
-    });
-  } catch (err) {
-    return { frozen: true, reason: reasonCode, detail: `estop check failed: ${err?.message ?? err}` };
+  for (const timeout of [ESTOP_CHECK_TIMEOUT_MS, ESTOP_CHECK_RETRY_TIMEOUT_MS]) {
+    try {
+      res = spawnSync(process.execPath, [ESTOP_CLI, "check", "--json", "--path", estopPath], {
+        encoding: "utf8",
+        timeout,
+        windowsHide: true,
+      });
+    } catch (err) {
+      return { frozen: true, reason: reasonCode, detail: `estop check failed: ${err?.message ?? err}` };
+    }
+    const timedOut = res.error?.code === "ETIMEDOUT" || (res.signal && res.status === null);
+    if (!timedOut) break;
+    if (timeout === ESTOP_CHECK_RETRY_TIMEOUT_MS) {
+      return { frozen: true, reason: "estop_check_timeout", detail: `estop check timed out twice (${ESTOP_CHECK_TIMEOUT_MS} ms, ${ESTOP_CHECK_RETRY_TIMEOUT_MS} ms); PC may be overloaded` };
+    }
   }
   let parsed = null;
   try { parsed = JSON.parse(String(res.stdout ?? "").trim().split(/\r?\n/).pop() || "null"); } catch { parsed = null; }
