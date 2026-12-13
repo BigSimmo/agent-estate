@@ -161,6 +161,42 @@ class WaitModeTests(unittest.TestCase):
         self.assertFalse(self.mod.is_archived_error({"ok": False, "error": "rate limited"}))
         self.assertTrue(self.mod.is_archived_error({"error": {"message": "Session agent:main:peer-josa-1 is archived."}}))
 
+    def test_pending_reports_what_the_chat_ended_on(self):
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("started", 1, stop="toolUse"),
+                          {"id": "t9", "role": "toolResult", "timestamp": 1000,
+                           "content": '{"status": "yielded", "message": "Command still running; times out in 27m29s."}'}]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
+        self.assertTrue(out["pending"])
+        self.assertTrue(out["lastYielded"])
+        self.assertEqual(len(out["lastSig"]), 16)
+        self.assertEqual(out["yieldDeadline"], 1000 + 27 * 60 + 29)
+        FakeGW.history.append(assistant("still going", 2, stop="toolUse"))
+        code, out2 = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20"])
+        self.assertFalse(out2["lastYielded"])
+        self.assertNotEqual(out["lastSig"], out2["lastSig"])
+
+    def test_pending_marker_comes_from_the_final_history_read(self):
+        now = self.mod.time.time()
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("started", 1, stop="toolUse"),
+                          {"id": "t9", "role": "toolResult", "timestamp": int(now - 60),
+                           "content": '{"status": "yielded", "message": "Command still running; times out in 1m0s."}'}]
+        FakeGW.uptime_ms = 86_400_000
+        real_read = self.mod.call_read_with_retry
+
+        def read(state, method, params, **kw):
+            # The chat moves on just before the re-attach's final read (only that frame has `last`).
+            if "last" in sys._getframe(1).f_locals and method == "chat.history":
+                FakeGW.history.append(assistant("back at it", 2, stop="toolUse"))
+            return real_read(state, method, params, **kw)
+
+        with mock.patch.object(self.mod, "call_read_with_retry", read), \
+                mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "20",
+                                       "--started-at", str(now - 300)])
+        self.assertTrue(out["pending"])
+        self.assertFalse(out["lastYielded"])
+        self.assertNotIn("yieldDeadline", out)
+
     def test_wait_returns_final_reply_after_the_token(self):
         FakeGW.history = [
             user("[From x] [run:old111] earlier task", 1),

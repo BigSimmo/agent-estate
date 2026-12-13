@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  assessPendingProgress,
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
@@ -211,4 +212,33 @@ test("the monitor is never set on a task this agent does not own", async () => {
   }
   assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: mk({ assigneeAgentId: "me", status: "in_progress" }), agentId: "" }), { ok: false, reason: "not_owner" });
   assert.equal(patched, false);
+});
+
+test("a yielded chat counts as stalled only after its command deadline has passed", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const deadline = Math.floor((t0 + 27 * 60 * 1000) / 1000);
+  let rec = { token: "t" };
+  let r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0);
+  assert.equal(r.stalled, false);
+  rec = { ...rec, ...r.fields };
+  // unchanged but before deadline + grace: keep waiting (short leg settings cannot rush it)
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 30 * 60 * 1000);
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.unchangedSince, t0);
+  // past deadline + grace and still unchanged: stalled
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 38 * 60 * 1000);
+  assert.equal(r.stalled, true);
+  // any change resets the clock
+  r = assessPendingProgress(rec, { lastSig: "bbb", lastYielded: true, yieldDeadline: deadline }, t0 + 60 * 60 * 1000);
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.unchangedSince, t0 + 60 * 60 * 1000);
+});
+
+test("without a stated deadline a quiet chat waits longer than OpenClaw's longest command", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const rec = { lastSig: "x", unchangedSince: t0 };
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: true }, t0 + 2 * 3600 * 1000).stalled, false);
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }, t0 + 2 * 3600 * 1000 + 21 * 60 * 1000).stalled, true);
+  // no signature (old helper or empty window): never stalled
+  assert.equal(assessPendingProgress({ lastSig: null, unchangedSince: 0 }, { pending: true }, t0).stalled, false);
 });
