@@ -12,6 +12,8 @@ import {
   pendingRunFile,
   readPendingRun,
   rewakeDelaySeconds,
+  readSessionChoice,
+  sessionSlugFromKey,
   startRewaker,
   writePendingRun,
 } from "./run-openclaw.mjs";
@@ -142,4 +144,23 @@ test("re-waker bounces only a task parked by this flow, and resumes a stranded b
   r = await run({ status: "backlog" });
   assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
   assert.equal(r.result.woke, true);
+});
+
+test("pending runs remember the follow-on chat used when the task chat was archived", () => {
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449-r2"), "josa-449-r2");
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449"), "josa-449");
+  assert.equal(sessionSlugFromKey("agent:other:peer-x"), null);
+  assert.equal(sessionSlugFromKey(undefined), null);
+});
+
+test("the chat recorded on admission is read once and validated", async () => {
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oc-sess-"));
+  const f = path.join(dir, "s.txt");
+  writeFileSync(f, "josa-525-r2\n");
+  assert.equal(readSessionChoice(f), "josa-525-r2");
+  assert.equal(existsSync(f), false);
+  writeFileSync(f, "../../evil");
+  assert.equal(readSessionChoice(f), null);
+  assert.equal(readSessionChoice(path.join(dir, "missing.txt")), null);
 });

@@ -238,6 +238,27 @@ const PENDING_MAX_HOURS_DEFAULT = 48;
 // blocked -> backlog -> todo later, which makes Paperclip wake this agent; that wake re-attaches by run token.
 export { PENDING_UNBLOCK_ACTION };
 
+/**
+ * Session slug actually used by openclaw-dpapi-task.py, from its "agent:main:peer-<slug>" key.
+ * Differs from the brief's slug when the task's chat was archived and a follow-on chat was used.
+ */
+export function sessionSlugFromKey(sessionKey) {
+  const m = /^agent:main:peer-([a-z0-9-]{1,40})$/.exec(String(sessionKey || ""));
+  return m ? m[1] : null;
+}
+
+/** Read (and remove) the chat slug the helper recorded on admission; null if none or invalid. */
+export function readSessionChoice(file) {
+  try {
+    if (!file || !existsSync(file)) return null;
+    const slug = readFileSync(file, "utf8").trim();
+    rmSync(file, { force: true });
+    return /^[a-z0-9-]{1,40}$/.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
 export function rewakeDelaySeconds(env = process.env) {
   const n = Number(env.PAPERCLIP_OPENCLAW_REWAKE_SEC);
   return Number.isFinite(n) && n >= 30 ? Math.min(n, 3600) : 600;
@@ -675,6 +696,9 @@ if (!route.allowed) {
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
 const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
+// The helper writes the chat that took the run here as soon as it is admitted, so a wrapper
+// timeout still re-attaches to the right chat when the task's own chat was archived.
+const sessionOutFile = path.join(os.tmpdir(), `openclaw-session-${runToken}.txt`);
 const sendArgs = [
   ...baseArgs,
   "send",
@@ -685,7 +709,7 @@ const sendArgs = [
   brief.sessionSlug || `paperclip-${target}`,
   "--wait",
   String(OPENCLAW_WAIT_SECONDS),
-  ...(routeMode === "dpapi" ? ["--token", runToken] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, "--session-out", sessionOutFile] : []),
   ...forwardedArgs,
 ];
 let res = await execChecked({
@@ -718,11 +742,16 @@ if (canRetryPreAdmission && process.env.PAPERCLIP_OPENCLAW_NO_RETRY !== "1") {
 }
 
 const sendOut = parseLastJsonLine(res.stdout);
+const usedSessionSlug =
+  sessionSlugFromKey(sendOut?.sessionKey) ||
+  readSessionChoice(sessionOutFile) ||
+  brief.sessionSlug ||
+  `paperclip-${target}`;
 const stillRunning = routeMode === "dpapi" && Boolean(issueId) && (res.timedOut || sendOut?.pending === true);
 if (stillRunning) {
   writePendingRun(target, issueId, {
     token: sendOut?.runToken || runToken,
-    sessionSlug: brief.sessionSlug || `paperclip-${target}`,
+    sessionSlug: usedSessionSlug,
     startedAt: new Date(startedAt).toISOString(),
     identifier: brief.issue?.identifier || null,
   });
@@ -731,7 +760,7 @@ if (stillRunning) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
   await parkPendingRun(
-    `[openclaw-${target}] Still working on a long run (session ${brief.sessionSlug || `paperclip-${target}`}). The task is parked as blocked and re-attaches to the same run automatically; nothing is resent.`,
+    `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). The task is parked as blocked and re-attaches to the same run automatically; nothing is resent.`,
   );
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
   process.exit(0);
