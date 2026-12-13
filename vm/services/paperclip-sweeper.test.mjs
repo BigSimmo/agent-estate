@@ -67,7 +67,7 @@ async function mockSweep(t, routes = {}) {
     for await (const chunk of req) parts.push(chunk);
     const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
     requests.push([req.method, req.url, body]);
-    const data = routes[req.url.split('?')[0]] ?? [];
+    const data = routes[req.url.split('?')[0]] ?? (req.url === '/worker-leases/status' ? { activeLeases: [] } : []);
     res.end(JSON.stringify(data));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -162,8 +162,6 @@ test('default sweep sends the due digest once and still re-wakes and escalates s
   }, notify: (message) => { messages.push(message); return { sent: true }; } };
   const report = await sweepOnce(input);
   assert.deepEqual(writes(), [
-    ['POST', '/admin/force-release', { leaseId: 'expired', issueId: 'leased', reason: 'sweeper_expired_lease' }],
-    ['PATCH', '/api/issues/leased', { status: 'todo' }],
     ['PATCH', '/api/issues/stale', { status: 'backlog' }],
     ['PATCH', '/api/issues/stale', { status: 'todo' }],
   ]);
@@ -178,7 +176,22 @@ test('default sweep sends the due digest once and still re-wakes and escalates s
   assert.equal(messages.length, 2);
 });
 
-test('blocked leases release after successful checks without re-queuing blocked work', async (t) => {
+test('expired lease cannot disturb a replacement run, even via stale or deferred wake', async t => {
+  for (const status of [{activeLeases:[{issueId:'task-1',leaseId:'A',runId:'A',expiresAt:1}]},{}]) {
+    const {options,writes}=await mockSweep(t,{
+      '/worker-leases/status':status,
+      '/api/companies/company/issues':[{...blockedIssue,status:'in_progress',executionRunId:'B',labels:['deferred-until:2026-12-10']}],
+    });
+    const report=await sweepOnce(options);
+    assert.deepEqual(writes(),[]);
+    assert.deepEqual(report.forceReleased,[]);
+    assert.deepEqual(report.requeued,[]);
+    assert.equal(report.leaseStatusUnknown,!status.activeLeases);
+    assert.deepEqual(report.expiredLeaseIssues,status.activeLeases ? ['task-1'] : []);
+  }
+});
+
+test('blocked leases remain parked even after successful checks', async (t) => {
   const proofIssue = { ...blockedIssue, id: 'proven' };
   const unavailableIssue = { ...blockedIssue, id: 'unavailable' };
   const { options, requests, writes } = await mockSweep(t, {
@@ -193,14 +206,12 @@ test('blocked leases release after successful checks without re-queuing blocked 
     '/api/issues/unavailable/runs': {},
   });
   const report = await sweepOnce(options);
-  assert.deepEqual(report.forceReleased, ['expired']);
+  assert.deepEqual(report.forceReleased, []);
   assert.deepEqual(report.requeued, []);
-  assert.deepEqual(writes(), [['POST', '/admin/force-release', {
-    leaseId: 'expired', issueId: blockedIssue.id, reason: 'sweeper_expired_lease',
-  }]]);
+  assert.deepEqual(writes(), []);
   const paths = requests.map(([, url]) => url);
   for (const check of ['activity', 'comments', 'runs']) {
     const index = paths.indexOf(`/api/issues/task-1/${check}`);
-    assert.ok(index >= 0 && index < paths.indexOf('/admin/force-release'));
+    assert.ok(index >= 0);
   }
 });

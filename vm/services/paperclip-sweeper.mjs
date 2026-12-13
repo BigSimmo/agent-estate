@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
-// - Expired lease -> POST /admin/force-release -> requeue
+// - Expired lease -> report for ownership reconciliation, never force release
 // - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - deferred-until:YYYY-MM-DD unsnooze
@@ -455,19 +455,15 @@ export async function sweepOnce(options = {}) {
     spotAuditIds: [],
   };
 
-  // 1. Check expired leases from sidecar -> POST /admin/force-release -> requeue
-  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders);
-  const activeLeases = Array.isArray(statusRes.json?.activeLeases) ? statusRes.json.activeLeases : [];
-  const expiredLeases = activeLeases.filter((lease) => lease.expiresAt <= nowMs);
-  const releaseExpiredLease = async (lease) => {
-    report.forceReleased.push(lease.leaseId);
-    if (dryRun) return;
-    await httpJson(sidecarHost, sidecarPort, 'POST', '/admin/force-release', sidecarHeaders, {
-      leaseId: lease.leaseId,
-      issueId: lease.issueId,
-      reason: 'sweeper_expired_lease',
-    });
-  };
+  // Expiry is evidence for reconciliation, not authority to release a newer run.
+  // Only a recovery transaction that locks and checks ownership can safely do that.
+  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders).catch(() => null);
+  const rows = statusRes?.json?.activeLeases;
+  report.leaseStatusUnknown = statusRes?.statusCode !== 200 || !Array.isArray(rows) ||
+    rows.some(row => !row?.issueId || !Number.isFinite(row.expiresAt));
+  const activeLeases = report.leaseStatusUnknown ? [] : rows;
+  const leased = new Set(activeLeases.map(row => row.issueId));
+  report.expiredLeaseIssues = [...new Set(activeLeases.filter(row => row.expiresAt <= nowMs).map(row => row.issueId))];
   // 2. Fetch OPEN issues only (done/cancelled are fetched separately, only for the Sunday spot-audit)
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
@@ -485,19 +481,7 @@ export async function sweepOnce(options = {}) {
   if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
   const issues = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
 
-  // Blocked issues use the proof and usage checks below before releasing leases.
   const held = new Set(issues.filter(trackingOnly).map(i => i.id));
-  const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
-  for (const lease of expiredLeases) {
-    if (held.has(lease.issueId) || blockedIds.has(lease.issueId) || !issues.some(i => i.id === lease.issueId && i.status === 'in_progress')) continue;
-    await releaseExpiredLease(lease);
-    if (!dryRun) {
-      await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
-        status: 'todo',
-      });
-      report.requeued.push(lease.issueId);
-    }
-  }
 
   Object.assign(report, staleDigestLists(issues, nowMs));
 
@@ -560,6 +544,11 @@ export async function sweepOnce(options = {}) {
       const id = current?.runId || current?.id;
       latestRun = id ? { ...(latestRun?.id === id ? latestRun : {}), ...current, id } : null;
     }
+    if (report.leaseStatusUnknown || leased.has(issue.id) || issue.executionRunId ||
+        issue.checkoutRunId || issue.executionLockedAt || issue.assigneeUserId) {
+      if (issue.status === 'blocked') report.usageChecksUnavailable.push(issue.identifier || issue.id);
+      continue;
+    }
     const priorRetry = state.usageRetries?.[issue.id];
     const usage = issue.status === 'blocked'
       ? decideUsageRetry(latestRun, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name)
@@ -604,14 +593,8 @@ export async function sweepOnce(options = {}) {
       }
     }
 
-    if (issue.status === 'blocked') {
-      // Clear abandoned checkouts while preserving the blocked status.
-      for (const lease of expiredLeases) {
-        if (lease.issueId === issue.id) await releaseExpiredLease(lease);
-      }
-      // A label alone cannot lift a block or authorize canary cancellation.
-      continue;
-    }
+    // A label alone cannot lift a block or authorize canary cancellation.
+    if (issue.status === 'blocked') continue;
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
