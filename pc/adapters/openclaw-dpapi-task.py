@@ -467,6 +467,30 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
           "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
 
 
+ARCHIVED_RE = re.compile(r"\bis archived\b|\bsession[^\n]{0,80}\barchived\b", re.IGNORECASE)
+ARCHIVED_FALLBACKS = 5
+
+
+def is_archived_error(res):
+    """True when the gateway refused because the chat session is archived."""
+    try:
+        text = res if isinstance(res, str) else json.dumps(res, default=str)
+    except Exception:
+        text = str(res)
+    return bool(ARCHIVED_RE.search(text or ""))
+
+
+def archived_fallback_slugs(session_slug):
+    """The task's own chat first, then deterministic follow-on chats."""
+    base = re.sub(r"-r\d+$", "", session_slug)
+    slugs = [session_slug]
+    for n in range(2, 2 + ARCHIVED_FALLBACKS):
+        cand = safe_name(f"{base}-r{n}")
+        if cand and cand not in slugs:
+            slugs.append(cand)
+    return slugs
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] not in ("send", "history", "wait"):
@@ -540,25 +564,36 @@ def main():
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
-        hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
-        if not isinstance(hist_before, dict) or not hist_before.get("ok"):
-            emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
-        before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
-        before_sigs = [message_signature(m) for m in before_msgs]
-
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
-        send_res = state["g"].call(
-            "chat.send",
-            {
-                "sessionKey": session_key,
-                "message": body,
-                "deliver": False,
-                "idempotencyKey": str(uuid.uuid4()),
-            },
-            time.monotonic() + 30,
-        )
-        if not isinstance(send_res, dict) or not send_res.get("ok"):
+        # OpenClaw archives idle task chats; a send to an archived chat is refused. Move to the
+        # next follow-on chat for the same task (slug-r2, -r3, ...) so later runs land in the same one.
+        for candidate in archived_fallback_slugs(session_slug):
+            session_key = f"agent:main:peer-{candidate}"
+            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            if not isinstance(hist_before, dict) or not hist_before.get("ok"):
+                if is_archived_error(hist_before):
+                    continue
+                emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
+            before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+            before_sigs = [message_signature(m) for m in before_msgs]
+            send_res = state["g"].call(
+                "chat.send",
+                {
+                    "sessionKey": session_key,
+                    "message": body,
+                    "deliver": False,
+                    "idempotencyKey": str(uuid.uuid4()),
+                },
+                time.monotonic() + 30,
+            )
+            if isinstance(send_res, dict) and send_res.get("ok"):
+                break
+            if is_archived_error(send_res):
+                continue
             emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
+        else:
+            emit({"ok": False, "sessionKey": session_key, "archived": True,
+                  "error": f"every follow-on chat for {session_slug} is archived"}, 1, state["redact"])
         send_succeeded = True
         state["token"] = token
 

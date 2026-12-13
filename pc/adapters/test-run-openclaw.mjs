@@ -12,6 +12,7 @@ import {
   pendingRunFile,
   readPendingRun,
   rewakeDelaySeconds,
+  sessionSlugFromKey,
   startRewaker,
   writePendingRun,
 } from "./run-openclaw.mjs";
@@ -142,4 +143,11 @@ test("re-waker bounces only a task parked by this flow, and resumes a stranded b
   r = await run({ status: "backlog" });
   assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
   assert.equal(r.result.woke, true);
+});
+
+test("pending runs remember the follow-on chat used when the task chat was archived", () => {
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449-r2"), "josa-449-r2");
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449"), "josa-449");
+  assert.equal(sessionSlugFromKey("agent:other:peer-x"), null);
+  assert.equal(sessionSlugFromKey(undefined), null);
 });
