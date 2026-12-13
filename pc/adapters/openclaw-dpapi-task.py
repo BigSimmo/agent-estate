@@ -287,6 +287,7 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
             if g is None:
                 return conn
             state["g"] = g
+            state["boot_at"] = hello_boot_at(conn)
     return {"ok": False, "error": last_err}
 
 
@@ -316,8 +317,23 @@ def find_number(obj, key, depth=0):
     return None
 
 
+def hello_boot_at(conn):
+    """Gateway start time (epoch seconds) from the connect reply's snapshot.uptimeMs, or None.
+
+    The live gateway (2026.11.10) reports uptime only in the hello frame; health/status carry none.
+    """
+    payload = conn.get("payload") if isinstance(conn, dict) else None
+    snapshot = payload.get("snapshot") if isinstance(payload, dict) else None
+    uptime_ms = find_number(snapshot, "uptimeMs") if isinstance(snapshot, dict) else None
+    if uptime_ms is not None and uptime_ms >= 0:
+        return time.time() - uptime_ms / 1000.0
+    return None
+
+
 def gateway_started_at(state):
     """Wall-clock epoch seconds when the gateway process started, or None if it can't tell."""
+    if state.get("boot_at") is not None:
+        return state["boot_at"]
     for method in ("health", "status"):
         try:
             resp = state["g"].call(method, {}, time.monotonic() + 15)
@@ -467,6 +483,7 @@ def main():
         g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
         state["g"] = g
         state["redact"] = redact
+        state["boot_at"] = hello_boot_at(conn)
         if g is None:
             emit({"ok": False, "sessionKey": session_key, "error": f"gateway connect failed: {conn.get('error')}"}, 1, state["redact"])
 
