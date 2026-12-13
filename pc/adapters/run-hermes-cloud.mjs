@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,23 @@ const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
 const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
+const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
+const INBOX_STALE_MS = 15 * 60_000;
+
+// 13 Dec 2026: the cloud collector stopped taking jobs from the PC inbox (last pickup 12 Dec 10:52 AWST), so every
+// inbox fallback waited out its whole budget and the killed run locked its issue. A job left in new\ for over
+// 15 minutes means nobody is collecting; say so at once instead of queueing another job that will never be read.
+export function staleInboxReason(dir = CLOUD_INBOX_DIR, now = Date.now(), staleMs = INBOX_STALE_MS) {
+  let names;
+  try { names = readdirSync(join(dir, "new")); } catch { return ""; }
+  let oldest = Infinity;
+  for (const name of names) {
+    if (!/\.md$/i.test(name)) continue;
+    try { oldest = Math.min(oldest, statSync(join(dir, "new", name)).mtimeMs); } catch { /* raced with the collector */ }
+  }
+  if (!Number.isFinite(oldest) || now - oldest < staleMs) return "";
+  return `cloud inbox collector is not picking up jobs (oldest waiting job is ${Math.round((now - oldest) / 60_000)} min old)`;
+}
 const CLOUD_SENDER = "Paperclip (CEO dispatch)";
 const POWERSHELL_ARGS = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
 
@@ -374,15 +391,22 @@ async function main() {
 
   // Check connectivity before dispatch so the inbox fallback is used only when
   // this invocation has not submitted work. An uncertain submit is reconciled.
-  const preflight = dispatchAvailable ? await execChecked({
-    executable: POWERSHELL_EXE,
-    args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Health", "-Json"],
-    env: cloudEnv,
-    defaultTimeoutMs: 25_000,
-    allowEnvTimeoutOverride: false,
-    streamOutput: false,
-  }) : null;
-  const useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
+  // 13 Dec 2026: under 100% CPU one 25 s health check timed out while the API itself was fine (it answers in
+  // about 2 s when the PC is not starved), sending work to the inbox fallback. Try twice before falling back.
+  let useApi = false;
+  for (const healthTimeoutMs of dispatchAvailable ? [25_000, 45_000] : []) {
+    const preflight = await execChecked({
+      executable: POWERSHELL_EXE,
+      args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Health", "-Json"],
+      env: cloudEnv,
+      defaultTimeoutMs: healthTimeoutMs,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    });
+    useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
+    if (useApi) break;
+  }
+  const inboxStale = useApi ? "" : staleInboxReason();
 
   const cloudRouteOpts = route.routePresent
     ? {
@@ -419,7 +443,7 @@ async function main() {
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
     }
-  } else if (fallbackAvailable) {
+  } else if (fallbackAvailable && !inboxStale) {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
@@ -509,6 +533,7 @@ async function main() {
     ? ` (waiting for approval).${waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal)}`
     : Number.isInteger(receipt?.http)
       ? ` (HTTP ${receipt.http})`
+      : inboxStale ? ` (not sent: the API health check failed twice and the ${inboxStale})`
       : res?.timedOut ? " (wait deadline reached)" : "";
   const note = completed
     ? `[hermes-cloud] ${reference} returned a result via ${transport}${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n${reply.slice(0, 3000)}\n\n` +
@@ -520,7 +545,9 @@ async function main() {
       "Check the existing run or inbox receipt before dispatching again.";
   // An unsuccessful transport may still have admitted work. Stop automatic
   // retries on owned issues and leave the handle for reconciliation.
-  const disposition = completed ? "done" : res ? "blocked" : undefined;
+  // A stale inbox skipped dispatch on purpose: record the outage as blocked (exit 0) rather than leave the run
+  // failed, which would lock the issue for reconciliation.
+  const disposition = completed ? "done" : (res || inboxStale) ? "blocked" : undefined;
   const reportedNote = route.routePresent && route.envelope ? `${route.envelope}\n${note}` : note;
   const reported = await reportRunResult(brief.issue, reportedNote, disposition, { wakeReason: brief.wakeReason });
 
