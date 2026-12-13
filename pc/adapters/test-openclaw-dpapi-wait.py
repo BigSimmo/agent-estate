@@ -118,9 +118,15 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(out["sessionKey"], "agent:main:peer-josa-9-r4")
         self.assertEqual(len(FakeGW.sent), 1)
 
-    def test_send_gives_up_clearly_when_every_chat_is_archived(self):
+    def test_send_uses_a_chat_unique_to_the_run_when_the_chain_is_used_up(self):
         FakeGW.archived = {"agent:main:peer-josa-9"} | {f"agent:main:peer-josa-9-r{n}" for n in range(2, 7)}
-        code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "t1", "--wait", "10"])
+        code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "abcdef1234", "--wait", "10"])
+        self.assertTrue(out["pending"])
+        self.assertEqual(out["sessionKey"], "agent:main:peer-josa-9-uabcdef12")
+
+    def test_send_gives_up_clearly_when_every_chat_is_archived(self):
+        FakeGW.archived = {"agent:main:peer-josa-9"} | {f"agent:main:peer-josa-9-r{n}" for n in range(2, 7)} | {"agent:main:peer-josa-9-uabcdef12"}
+        code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "abcdef1234", "--wait", "10"])
         self.assertEqual(code, 1)
         self.assertTrue(out.get("archived"))
         self.assertNotIn("pending", out)
