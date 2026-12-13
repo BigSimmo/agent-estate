@@ -1,0 +1,49 @@
+import { execFileSync } from 'node:child_process';
+import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { reportCoverage } from './paperclip-coverage.mjs';
+import { reconcileShadow } from './paperclip-shadow.mjs';
+import { routes } from './paperclip-starts.mjs';
+
+const exporter = fileURLToPath(new URL('./paperclip-starts.mjs', import.meta.url));
+
+function readQueue(file) {
+  if (typeof file !== 'string' || !isAbsolute(file)) return null;
+  try {
+    // Use the read-only exporter so a missing or invalid queue is not created or repaired.
+    return JSON.parse(execFileSync(process.execPath, [exporter, 'export', file], {
+      encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Offline validation only. `startFeed` supplies the local collection envelope
+ * (since, observedAt, complete, coveredRoutes); rows come only from `queueFile`.
+ * Supply independently observed `receipts`, `issues` and `runs` for the same
+ * company, using the coverage and shadow feed contracts. No feed is fetched or
+ * inferred from another. Receipt coverage and issue/run health are separate.
+ */
+export function validatePipeline({ queueFile, since, through, startFeed, receipts, issues, runs }, nowMs) {
+  const rows = startFeed ? readQueue(queueFile) : null;
+  const starts = rows && { ...startFeed, rows };
+  let shadowStarts = null;
+  if (starts) {
+    const from = Date.parse(starts.since);
+    const inScope = rows.filter(row => !(Date.parse(row.startedAt) < from));
+    const linked = inScope.filter(row => row.issueId !== null);
+    shadowStarts = {
+      ...starts,
+      // Unresolved links are incomplete evidence, not proof that a run lacked a start.
+      complete: starts.complete === true && linked.length === inScope.length,
+      rows: linked.map(({ eventId, issueId, runId, agentId, startedAt, route }) =>
+        ({ eventId, issueId, runId, agentId, startedAt, route })),
+    };
+  }
+  return {
+    coverage: reportCoverage({ since, through, starts, receipts }, nowMs),
+    shadow: reconcileShadow({ expectedRoutes: routes, starts: shadowStarts, issues, runs }, nowMs),
+  };
+}
