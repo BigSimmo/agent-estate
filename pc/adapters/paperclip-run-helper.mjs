@@ -1135,6 +1135,36 @@ export async function postRunComment(issueId, body) {
 }
 
 
+// 14 Dec 2026 (Josh: agents, not Josh, clear routine review gates). A review wake sends
+// the stage's agent participant to an in_review task it does not execute. Run it only when
+// Paperclip made this run the current participant and this agent is not the executor.
+export function isOwnReviewWake(issue, wakeReason) {
+  const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
+  const runId = process.env.PAPERCLIP_RUN_ID?.trim();
+  const state = issue?.executionState;
+  const participant = state?.currentParticipant;
+  return Boolean(agentId && runId &&
+    String(wakeReason || "").trim() === "execution_review_requested" &&
+    issue?.status === "in_review" &&
+    issue.companyId === process.env.PAPERCLIP_COMPANY_ID?.trim() &&
+    issue.assigneeAgentId === agentId &&
+    issue.executionRunId === runId &&
+    state?.status === "pending" && state?.currentStageType === "review" &&
+    participant?.type === "agent" && participant.agentId === agentId &&
+    state?.returnAssignee?.agentId !== agentId);
+}
+
+export function reviewerPreamble(issue) {
+  const ref = issue?.identifier || issue?.id || "this task";
+  return [
+    `[Paperclip review] You are the REVIEWER of ${ref}, not its executor. Do not redo or extend the work.`,
+    "Check the task's goal and acceptance criteria against the evidence in its comments and linked PRs.",
+    `Approve: PATCH /api/issues/${issue?.id} with {"status":"done","comment":"REVIEW: APPROVE - <one-line reason>"}.`,
+    `Request changes: PATCH /api/issues/${issue?.id} with {"status":"in_progress","comment":"REVIEW: CHANGES - <what to fix>"}.`,
+    "Send the decision comment in the same PATCH. An approval here closes the Paperclip task only; merges, deploys and other hard lines still need Josh's own words.",
+  ].join("\n");
+}
+
 export function ownsActiveIssue(issue) {
   const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
   const runId = process.env.PAPERCLIP_RUN_ID?.trim();
