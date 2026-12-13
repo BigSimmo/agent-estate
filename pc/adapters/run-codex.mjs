@@ -6,6 +6,8 @@ import {
   hasSensitiveContent,
   isMentionWakeReason,
   ownsActiveIssue,
+  isOwnReviewWake,
+  reviewerPreamble,
   parseWrapperArgs,
   reportRunResult,
   recordBridgeTelemetry,
@@ -101,16 +103,18 @@ if (!isPaperclipMode) {
   const startedAt = Date.now();
   const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
-  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-codex", skipped: "no_assigned_issue" }) + "\n");
     process.exit(0);
   }
 
-  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+  const reviewWake = Boolean(brief.issue && isOwnReviewWake(brief.issue, brief.wakeReason));
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !reviewWake && !ownsActiveIssue(brief.issue)) {
     process.stdout.write('{"ok":true,"wrapper":"run-codex","skipped":"issue_not_owned"}\n');
     process.exit(0);
   }
+  if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
 
   const guard = hasSensitiveContent(prompt);
   if (guard.blocked) {
