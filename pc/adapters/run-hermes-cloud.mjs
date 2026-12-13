@@ -420,16 +420,25 @@ async function main() {
       rmSync(taskDir, { recursive: true, force: true });
     }
   } else if (fallbackAvailable) {
-    res = await execChecked({
-      executable: POWERSHELL_EXE,
-      args: [
-        ...POWERSHELL_ARGS, ASK_CLOUD_SCRIPT, "-From", CLOUD_SENDER,
-        "-PlanId", planId, "-Task", handoff, "-Wait", "-TimeoutMin", "7",
-      ],
-      env: cloudEnv,
-      defaultTimeoutMs: 445_000,
-      streamOutput: false,
-    });
+    // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
+    // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
+    // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
+    const remainingMs = startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now();
+    const fallbackMs = Math.min(445_000, remainingMs - 30_000);
+    if (fallbackMs >= 90_000) {
+      const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
+      res = await execChecked({
+        executable: POWERSHELL_EXE,
+        args: [
+          ...POWERSHELL_ARGS, ASK_CLOUD_SCRIPT, "-From", CLOUD_SENDER,
+          "-PlanId", planId, "-Task", handoff, "-Wait", "-TimeoutMin", String(fallbackMin),
+        ],
+        env: cloudEnv,
+        defaultTimeoutMs: fallbackMs,
+        allowEnvTimeoutOverride: false,
+        streamOutput: false,
+      });
+    }
   }
 
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
