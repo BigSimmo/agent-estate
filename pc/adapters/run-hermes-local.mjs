@@ -341,6 +341,7 @@ async function main() {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
       ? `[hermes-local] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
@@ -351,7 +352,7 @@ async function main() {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    reported = await reportRunResult(
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
@@ -359,7 +360,7 @@ async function main() {
     );
   }
 
-  process.exit(effectiveExitCode);
+  process.exit(effectiveExitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =

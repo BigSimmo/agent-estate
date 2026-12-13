@@ -566,7 +566,7 @@ const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
     ...extra,
   });
 const reportFinal = async (res, envelope = "") => {
-  if (!brief.issue?.id) return;
+  if (!brief.issue?.id) return true;
   const evaluated = evaluateOpenClawOutput({
     exitCode: res.exitCode,
     timedOut: res.timedOut,
@@ -585,7 +585,7 @@ const reportFinal = async (res, envelope = "") => {
     summary += `\n\n[PROOF] command=openclaw-gateway target=${target} exit_code=${res.exitCode ?? 0} ` +
       `reply_sha256=${createHash("sha256").update(summary).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`;
   }
-  await reportRunResult(brief.issue, summary, evaluated.disposition, {
+  return reportRunResult(brief.issue, summary, evaluated.disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
   });
@@ -596,16 +596,17 @@ const parkPendingRun = async (summary) => {
   const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds());
   if (monitor.ok) {
     process.stderr.write(`[run-openclaw] Long run parked with a Paperclip monitor (next check ${monitor.nextCheckAt}).\n`);
-    return;
+    return true;
   }
   // Fallback (monitor refused, e.g. no runtime:manage): self-owned block + detached re-waker.
   process.stderr.write(`[run-openclaw] Monitor park failed (${monitor.reason}); falling back to block + re-waker.\n`);
-  await reportRunResult(brief.issue, summary, "blocked", {
+  const reported = await reportRunResult(brief.issue, summary, "blocked", {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
     unblockAction: PENDING_UNBLOCK_ACTION,
   });
   startRewaker(issueId, pendingRunFile(target, issueId));
+  return reported;
 };
 
 let continueNote = "";
@@ -647,9 +648,10 @@ if (pendingRun) {
     const kind = classifyRewait(waitRes);
     if (kind === "pending" || kind === "retry_later") {
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
-      await parkPendingRun(
+      const parked = await parkPendingRun(
         `[openclaw-${target}] Still working on a long run (session ${pendingRun.sessionSlug}, started ${pendingRun.startedAt || "earlier"}). Re-attaching automatically.`,
       );
+      if (!parked) process.exit(waitRes.exitCode || 1);
       process.stdout.write(
         `${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true, rewait: kind, sessionSlug: pendingRun.sessionSlug })}\n`,
       );
@@ -659,8 +661,8 @@ if (pendingRun) {
     if (kind === "final") {
       const out = parseLastJsonLine(waitRes.stdout);
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
-      await reportFinal(waitRes);
-      process.exit(waitRes.exitCode);
+      const reported = await reportFinal(waitRes);
+      process.exit(waitRes.exitCode || (reported ? 0 : 1));
     }
   } else {
     clearPendingRun(target, issueId);
@@ -809,9 +811,10 @@ if (stillRunning) {
     outcome: "pending_long_run",
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
-  await parkPendingRun(
+  const parked = await parkPendingRun(
     `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). The task is parked as blocked and re-attaches to the same run automatically; nothing is resent.`,
   );
+  if (!parked) process.exit(res.exitCode || 1);
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
   process.exit(0);
 }
@@ -819,9 +822,9 @@ if (stillRunning) {
 recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
-await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
+const reported = await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
 
-process.exit(res.exitCode);
+process.exit(res.exitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =
