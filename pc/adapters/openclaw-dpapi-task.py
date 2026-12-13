@@ -480,13 +480,24 @@ def is_archived_error(res):
     return bool(ARCHIVED_RE.search(text or ""))
 
 
-def archived_fallback_slugs(session_slug):
-    """The task's own chat first, then deterministic follow-on chats."""
-    base = re.sub(r"-r\d+$", "", session_slug)
+def archived_fallback_slugs(session_slug, token=None):
+    """The task's own chat first, then deterministic follow-on chats, then one chat unique to this run.
+
+    OpenClaw archives a task chat about a second after each turn ends, so every later run of the
+    same task finds its chat archived; the unique last chat means the chain can never run out.
+    """
+    base = re.sub(r"-(?:r\d+|u[0-9a-f]+)$", "", session_slug)
     slugs = [session_slug]
     for n in range(2, 2 + ARCHIVED_FALLBACKS):
         suffix = f"-r{n}"
         # Keep room for the whole suffix within safe_name's 40 chars, and no hyphen before it.
+        head = base[: 40 - len(suffix)].rstrip("-") or "pc"
+        cand = safe_name(f"{head}{suffix}")
+        if cand and cand not in slugs:
+            slugs.append(cand)
+    unique = re.sub(r"[^0-9a-f]", "", str(token or "").lower())[:8]
+    if unique:
+        suffix = f"-u{unique}"
         head = base[: 40 - len(suffix)].rstrip("-") or "pc"
         cand = safe_name(f"{head}{suffix}")
         if cand and cand not in slugs:
@@ -580,7 +591,7 @@ def main():
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
         # OpenClaw archives idle task chats; a send to an archived chat is refused. Move to the
         # next follow-on chat for the same task (slug-r2, -r3, ...) so later runs land in the same one.
-        for candidate in archived_fallback_slugs(session_slug):
+        for candidate in archived_fallback_slugs(session_slug, token):
             session_key = f"agent:main:peer-{candidate}"
             hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
