@@ -439,9 +439,10 @@ const HARD_SENSITIVE_PATTERNS = [
   { name: "patient_identifier_ihi", regex: /\bihi\s*(?:number|id|#|:)/i },
 ];
 
+// Josh, 13 Dec 2026 (ai-rules PR 336, batch A): the bare "WA Health" label no longer blocks. WA Health content may go to
+// cloud agents; only patient identifiers (above) and real WA Health mail addresses stay blocked.
 const WA_HEALTH_PATTERNS = [
   { name: "wa_health_domain", regex: /\bhealth\.wa\.gov\.au\b/i },
-  { name: "wa_health_label", regex: /\b(?:wa\s+health|healthwa)\b/i },
 ];
 
 const WA_MAIL_OR_PATIENT_SIGNAL_RE =
@@ -452,7 +453,7 @@ const WA_GOVERNANCE_CONTEXT_RE =
 /**
  * labelCheck (optional, 12 Dec 2026, ai-rules PR 312): the shared exclusion-aware check
  * firstBlocking(text, [[name, RegExp], ...]) from ai-rules cloud-dispatch-labels.mjs. When given,
- * a guarded label (wa_health_label) mentioned only inside an exclusion rule ("no WA Health mail")
+ * a guarded label (e.g. wa_health_domain) mentioned only inside an exclusion rule ("no WA Health mail")
  * does not count as a hit; every other mention still does. Without it the search is strict, as before.
  */
 export function hasSensitiveContent(text, { labelCheck = null } = {}) {
