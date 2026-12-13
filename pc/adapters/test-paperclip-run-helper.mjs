@@ -8,7 +8,10 @@ const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
 const RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
 const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
-const PROOF = "[PROOF] command=node --test fixture.mjs exit_code=0";
+import { evaluateOpenClawOutput } from "./run-openclaw.mjs";
+const STEP = "[PROOF] command=node --test fixture.mjs exit_code=0";
+const PROOF = `${STEP} scope=assignment`;
+const partial = "Dry run passed. Production rollout remains outstanding.";
 
 function makeBaseIssue(overrides = {}) {
   return {
@@ -158,6 +161,32 @@ test("explicit proof does not bypass open, missing or ambiguous dependency data"
   }
 });
 
+test("unfinished inline and latest same-run reports cannot borrow earlier completion", async () => {
+  const issue = makeBaseIssue();
+  for (const [summary, newest] of [[`${partial}\n${PROOF}`, PROOF], ["Completed run", `${partial}\n${STEP}`], [STEP, null]]) {
+    const comments = newest ? [newest, PROOF].map((body, i) => ({ id: `c${i}`, authorAgentId: AGENT_ID, createdByRunId: RUN_ID, body })) : [];
+    await withMockPaperclip(completionHandler(issue, { comments }), async requests => {
+      await reportRunResult(issue, summary, "done");
+      assert.deepEqual(statuses(requests), ["in_review"]);
+    });
+  }
+});
+
+test("OpenClaw and Codex summaries need assignment proof, not gateway or exit success", async () => {
+  const issue = makeBaseIssue();
+  for (const proof of ["", STEP, PROOF]) {
+    const stdout = `Report saved.\n${proof}`;
+    const evaluated = evaluateOpenClawOutput({ exitCode: 0, stdout });
+    assert.equal(evaluated.disposition, "done");
+    for (const summary of [`${evaluated.summary}\n[PROOF] command=openclaw-gateway exit_code=0 reply_sha256=abcd`, `[codex] Completed run:\n${stdout}`]) {
+      await withMockPaperclip(completionHandler(issue), async requests => {
+        await reportRunResult(issue, summary, "done");
+        assert.deepEqual(statuses(requests), [proof === PROOF ? "done" : "in_review"]);
+      });
+    }
+  }
+});
+
 test("terminal children and blockers preserve a legitimate linked close", async () => {
   const issue = makeBaseIssue({ blockedBy: ["dependency"] });
   await withMockPaperclip(completionHandler(issue, {
@@ -207,7 +236,9 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
     [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, []],
     [good, { exitCode: 0, stdout: good.reply }, false, null, []],
     [good, { exitCode: 1, timedOut: true }, true, runId, ["blocked"]],
-    [{ ...good, reply: "Work verified.\n[PROOF] command=node --test fixture.mjs verified_at=2026-12-12T01:00:00Z" }, { exitCode: 0 }, true, runId, ["done"]],
+    [{ ...good, reply: `${partial}\n${STEP}` }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, reply: `JOSA-543 remains in progress. The rollout is not ready for acceptance.\n${PROOF}` }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, reply: "Work verified.\n[PROOF] command=node --test fixture.mjs verified_at=2026-12-12T01:00:00Z scope=assignment" }, { exitCode: 0 }, true, runId, ["done"]],
     [good, { exitCode: 0 }, true, runId, ["done"]],
   ]) {
     await withMockPaperclip(completionHandler(issue), async (requests) => {
@@ -221,6 +252,16 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
     });
   }
   const ackOnly = { ...issue, title: "ACK-only: coordinate handoff" };
+  for (const parent of [issue, ackOnly]) {
+    await withMockPaperclip(completionHandler(parent, { children: { body: [{ id: "child", status: parent === issue ? "todo" : "done" }] } }), async requests => {
+      await cloud.reportCloudResult({ issue: parent, wakeReason: "issue_assigned" }, {
+        res: { exitCode: 0 }, receipt: { ...good, reply: `Received; child created.\n${PROOF}` }, useApi: true, acceptedRunId: runId, planId,
+      });
+      assert.deepEqual(writes(requests).map(r => r.method), [parent === issue ? "PATCH" : "POST"]);
+      assert.deepEqual(statuses(requests), parent === issue ? ["in_review"] : []);
+      if (parent === issue) assert.ok(requests.some(r => r.url.endsWith("/children")));
+    });
+  }
   await withMockPaperclip(completionHandler(ackOnly, {
     children: { body: [{ id: "required-child", status: "todo" }] },
   }), async (requests) => {
@@ -534,6 +575,7 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
 
 for (const [wakeReason, proof, expectedStatus] of [
   ["issue_disposition_repair", PROOF, "done"],
+  ["issue_disposition_repair", `${partial}\n${STEP}`, "in_review"],
   ["issue_assigned", PROOF, "done"],
   ["issue_disposition_repair", "", "in_review"],
   ["issue_disposition_repair", "[PROOF] command=verify-adapter-completion verified_at=2026-12-12T01:01:00Z", "in_review"],

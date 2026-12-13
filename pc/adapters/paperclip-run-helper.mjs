@@ -1101,6 +1101,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     }
   }
 
+  lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
   const slug = String(full.identifier || full.id || "paperclip")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
@@ -1277,6 +1278,8 @@ const NON_COMPLETION_SCOPE = /\bscope=(?:["'])?(?:preflight|dry[-_ ]?run|ack(?:[
 const isValidationRejection = (result) => result.status === 422;
 
 function isCompletionProof(line) {
+  if (!/\sscope=assignment\s*$/i.test(line) ||
+      [...line.matchAll(/\bscope\s*=/gi)].length !== 1) return false;
   if (!PROOF_LINE.test(line) || NON_COMPLETION_SCOPE.test(line) || /\bpr_merged_url\s*=/i.test(line) ||
       /\[PROOF\]/i.test(line.replace(PROOF_LINE, ""))) return false;
   const commands = [...line.matchAll(/\bcommand\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))/gi)];
@@ -1297,6 +1300,8 @@ export function isAckOnlyIssue(issue) {
   return /^[ \t]*(?:#+[ \t]+)?(?:\[ack[- ]only\]|ack[- ]only\b|(?:this is an? |mode:[ \t]*)ack[- ]only\b|(?:reply|respond) (?:with )?(?:an? )?(?:ack|acknowledg(?:e)?ment) only\b)/im.test(text);
 }
 
+const unfinished = text => /\b(?:remains? (?:outstanding|in progress|unfinished|pending|incomplete)|not ready for acceptance|still (?:pending|outstanding|in progress)|rollout (?:is )?incomplete)\b/i.test(text);
+
 function isNonFinalResult(text) {
   return /^[ \t]*(?:\[[a-z0-9-]+\][ \t]*)?(?:\[ack(?:[- ]only)?\]|ack(?:[- ]only)?(?=[\s:.,!;–—-]|$)|acknowledged\b|acknowledg(?:e)?ment[- ]only\b|(?:status\s*:\s*)(?:pending|running|waiting|blocked|failed|incomplete|cancelled|canceled|unverified)\b|no work (?:was )?(?:done|performed)\b|(?:i |we )?(?:did not|have not|could not) (?:complete|finish|perform)\b)/im.test(text);
 }
@@ -1315,7 +1320,7 @@ export function withoutCompletionProof(body) {
 
 export function completionProof(body) {
   const text = agentResultText(body);
-  if (!text || isNonFinalResult(text)) return undefined;
+  if (!text || unfinished(text) || isNonFinalResult(text)) return undefined;
   let fence;
   for (const line of text.split("\n")) {
     const marker = line.match(/^\s*(`{3,}|~{3,})/);
@@ -1340,8 +1345,8 @@ async function findCurrentRunProof(route) {
   if (!result.ok || !Array.isArray(result.body)) return undefined;
   for (const comment of result.body) {
     if (!isResultFromRun(comment, agentId, runId)) continue;
-    const proof = completionProof(comment.body);
-    if (proof) return proof;
+    // A newer same-run report supersedes older evidence, even if inconclusive.
+    return completionProof(comment.body);
   }
 }
 
@@ -1486,7 +1491,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     }
 
     const proof = cleaned !== null ? completionProof(cleaned) ??
-      (options.inlineProofOnly ? undefined : await findCurrentRunProof(route)) : undefined;
+      (options.inlineProofOnly || unfinished(cleaned) || /\[PROOF\]/i.test(cleaned)
+        ? undefined : await findCurrentRunProof(route)) : undefined;
     let hold;
     if (proof) {
       const ids = blockerIds(current.body);
