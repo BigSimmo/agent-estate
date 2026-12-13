@@ -105,31 +105,41 @@ test("a parked long run starts one detached re-waker with the configured delay",
   assert.equal(pendingRunFile("cloud", "abc", { PAPERCLIP_OPENCLAW_PENDING_DIR: dir }), path.join(dir, "cloud-abc.json"));
 });
 
-test("re-waker bounces only a still-parked task through backlog to todo", async () => {
+test("re-waker bounces only a task parked by this flow, and resumes a stranded backlog bounce", async () => {
   assert.deepEqual(parseRewakeArgs(["--issue", "i1", "--after", "30", "--pending-file", "f"]), { issue: "i1", after: 30, pendingFile: "f" });
-  assert.equal(shouldRewake({ status: "blocked" }).wake, true);
+  const parked = { status: "blocked", unblockDescriptor: { action: PENDING_UNBLOCK_ACTION } };
+  assert.equal(shouldRewake(parked).wake, true);
+  assert.equal(shouldRewake({ status: "blocked", unblockDescriptor: { action: "Needs Josh's approval" } }).wake, false);
+  assert.equal(shouldRewake({ status: "blocked" }).wake, false);
+  assert.equal(shouldRewake({ status: "backlog" }).fromBacklog, true);
   assert.equal(shouldRewake({ status: "done" }).wake, false);
   assert.equal(shouldRewake({ status: "in_progress" }).wake, false);
-  assert.equal(shouldRewake({ status: "blocked" }, { pendingFileExists: false }).wake, false);
+  assert.equal(shouldRewake(parked, { pendingFileExists: false }).wake, false);
   assert.equal(shouldRewake(null).wake, false);
 
-  const run = async (status, failAt = "") => {
+  const run = async (issue, failures = {}) => {
     const seen = [];
+    const left = { ...failures };
     const fetchImpl = async (route, opts = {}) => {
       seen.push(opts.method ? `${opts.method} ${opts.body.status}` : "GET");
-      if (!opts.method) return { ok: true, status: 200, body: { status } };
-      if (opts.body.status === failAt) return { ok: false, status: 403, body: null };
+      if (!opts.method) return { ok: true, status: 200, body: issue };
+      const f = left[opts.body.status];
+      if (f && f.times > 0) { f.times -= 1; return { ok: false, status: f.status, body: null }; }
       return { ok: true, status: 200, body: {} };
     };
-    return { result: await rewakeOnce({ issue: "i1", fetchImpl }), seen };
+    return { result: await rewakeOnce({ issue: "i1", fetchImpl, delayMs: 0 }), seen };
   };
-  let r = await run("blocked");
+  let r = await run(parked);
   assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo"]);
   assert.equal(r.result.woke, true);
-  r = await run("done");
+  r = await run({ status: "done" });
   assert.deepEqual(r.seen, ["GET"]);
-  assert.equal(r.result.woke, false);
-  r = await run("blocked", "todo");
-  assert.equal(r.result.ok, false);
+  r = await run(parked, { todo: { times: 1, status: 502 } });
+  assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo", "PATCH todo"]);
+  assert.equal(r.result.woke, true);
+  r = await run(parked, { todo: { times: 9, status: 403 } });
   assert.equal(r.result.reason, "todo_http_403");
+  r = await run({ status: "backlog" });
+  assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
+  assert.equal(r.result.woke, true);
 });

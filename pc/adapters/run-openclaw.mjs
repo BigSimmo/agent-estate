@@ -15,6 +15,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -235,8 +236,7 @@ const PENDING_MAX_HOURS_DEFAULT = 48;
 // ("unchanged_source_state_exhausted" after ~90 s of disposition repairs). A still-running OpenClaw job therefore
 // parks the task as blocked (owner: this agent, so no one is paged) and starts a detached re-waker that bounces it
 // blocked -> backlog -> todo later, which makes Paperclip wake this agent; that wake re-attaches by run token.
-export const PENDING_UNBLOCK_ACTION =
-  "Long OpenClaw run still working; this agent re-attaches automatically on its next wake. No action needed.";
+export { PENDING_UNBLOCK_ACTION };
 
 export function rewakeDelaySeconds(env = process.env) {
   const n = Number(env.PAPERCLIP_OPENCLAW_REWAKE_SEC);
