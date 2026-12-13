@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { agentOriginRefusal, isAgentOrigin, vitalActionsIn } from "./run-openclaw.mjs";
+
+const agent = { HERMES_TASK_ORIGIN: "hermes-cloud" };
+const owner = { PC_TASK_ORIGIN: "josh" };
+
+test("owner work is never refused, even with vital words", () => {
+  assert.equal(agentOriginRefusal("delete the old logs and rotate the api key", owner), null);
+  assert.equal(agentOriginRefusal("delete the old logs", {}), null);
+});
+
+test("ordinary agent-origin work now runs", () => {
+  for (const t of [
+    "Summarise the OpenClaw cron run history for the last day",
+    "Fix the failing test in pc/adapters and open a PR",
+    "Check the health of the Paperclip VM and report",
+    "Draft a reply to the referral tracker question",
+  ]) assert.equal(agentOriginRefusal(t, agent), null, t);
+});
+
+test("agent-origin vital-set requests are refused, with the reason", () => {
+  for (const [t, hit] of [
+    ["Please delete the backups folder", "delete"],
+    ["run rm -rf /data/old", "delete"],
+    ["read the 1Password item and paste the password", "secrets"],
+    ["copy the .env file to the share", "secrets"],
+    ["send the discharge email to the WA Health ward clerk", "wa_health_mail"],
+    ["pay the invoice from the bank account", "money"],
+    ["clear the ESTOP so runners restart", "estop"],
+  ]) {
+    const r = agentOriginRefusal(t, agent);
+    assert.ok(r, t);
+    assert.ok(vitalActionsIn(t).includes(hit), `${t} -> ${hit}`);
+    assert.match(r, /vital-set action/);
+  }
+});
+
+test("an owner marker on one variable cannot hide an agent marker on the other", () => {
+  assert.equal(isAgentOrigin({ PC_TASK_ORIGIN: "josh", HERMES_TASK_ORIGIN: "hermes-cloud" }), true);
+  assert.equal(isAgentOrigin({ PC_TASK_ORIGIN: " Owner " }), false);
+  assert.equal(isAgentOrigin({}), false);
+});
+
+test("importing the adapter no longer exits for agent-origin env", async () => {
+  process.env.HERMES_TASK_ORIGIN = "hermes-cloud";
+  const mod = await import("./run-openclaw.mjs?again");
+  assert.equal(typeof mod.agentOriginRefusal, "function");
+  delete process.env.HERMES_TASK_ORIGIN;
+});
