@@ -126,6 +126,31 @@ class WaitModeTests(unittest.TestCase):
         self.assertNotIn("pending", out)
         self.assertEqual(FakeGW.sent, [])
 
+    def test_follow_on_slugs_stay_distinct_for_long_slugs(self):
+        for n in (38, 39, 40):
+            slug = ("a" * (n - 1)) + "b"
+            slugs = self.mod.archived_fallback_slugs(slug)
+            self.assertEqual(len(slugs), len(set(slugs)))
+            self.assertEqual(len(slugs), 6)
+            for cand in slugs[1:]:
+                self.assertLessEqual(len(cand), 40)
+                self.assertEqual(self.mod.safe_name(cand), cand)
+                self.assertRegex(cand, r"[a-z0-9]-r\d$")
+        dashy = ("a" * 36) + "-xyz"
+        for cand in self.mod.archived_fallback_slugs(dashy)[1:]:
+            self.assertNotIn("--", cand)
+
+    def test_send_records_the_chosen_chat_on_admission(self):
+        import tempfile, os
+        FakeGW.archived = {"agent:main:peer-josa-9"}
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        os.remove(path)
+        run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "t1", "--wait", "10", "--session-out", path])
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "josa-9-r2")
+        os.remove(path)
+
     def test_other_send_errors_are_not_treated_as_archived(self):
         self.assertFalse(self.mod.is_archived_error({"ok": False, "error": "rate limited"}))
         self.assertTrue(self.mod.is_archived_error({"error": {"message": "Session agent:main:peer-josa-1 is archived."}}))

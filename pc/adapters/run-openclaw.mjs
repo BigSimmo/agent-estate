@@ -247,6 +247,18 @@ export function sessionSlugFromKey(sessionKey) {
   return m ? m[1] : null;
 }
 
+/** Read (and remove) the chat slug the helper recorded on admission; null if none or invalid. */
+export function readSessionChoice(file) {
+  try {
+    if (!file || !existsSync(file)) return null;
+    const slug = readFileSync(file, "utf8").trim();
+    rmSync(file, { force: true });
+    return /^[a-z0-9-]{1,40}$/.test(slug) ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
 export function rewakeDelaySeconds(env = process.env) {
   const n = Number(env.PAPERCLIP_OPENCLAW_REWAKE_SEC);
   return Number.isFinite(n) && n >= 30 ? Math.min(n, 3600) : 600;
@@ -684,6 +696,9 @@ if (!route.allowed) {
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
 const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
+// The helper writes the chat that took the run here as soon as it is admitted, so a wrapper
+// timeout still re-attaches to the right chat when the task's own chat was archived.
+const sessionOutFile = path.join(os.tmpdir(), `openclaw-session-${runToken}.txt`);
 const sendArgs = [
   ...baseArgs,
   "send",
@@ -694,7 +709,7 @@ const sendArgs = [
   brief.sessionSlug || `paperclip-${target}`,
   "--wait",
   String(OPENCLAW_WAIT_SECONDS),
-  ...(routeMode === "dpapi" ? ["--token", runToken] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, "--session-out", sessionOutFile] : []),
   ...forwardedArgs,
 ];
 let res = await execChecked({
@@ -727,7 +742,11 @@ if (canRetryPreAdmission && process.env.PAPERCLIP_OPENCLAW_NO_RETRY !== "1") {
 }
 
 const sendOut = parseLastJsonLine(res.stdout);
-const usedSessionSlug = sessionSlugFromKey(sendOut?.sessionKey) || brief.sessionSlug || `paperclip-${target}`;
+const usedSessionSlug =
+  sessionSlugFromKey(sendOut?.sessionKey) ||
+  readSessionChoice(sessionOutFile) ||
+  brief.sessionSlug ||
+  `paperclip-${target}`;
 const stillRunning = routeMode === "dpapi" && Boolean(issueId) && (res.timedOut || sendOut?.pending === true);
 if (stillRunning) {
   writePendingRun(target, issueId, {

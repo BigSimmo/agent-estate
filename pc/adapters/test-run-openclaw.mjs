@@ -12,6 +12,7 @@ import {
   pendingRunFile,
   readPendingRun,
   rewakeDelaySeconds,
+  readSessionChoice,
   sessionSlugFromKey,
   startRewaker,
   writePendingRun,
@@ -150,4 +151,16 @@ test("pending runs remember the follow-on chat used when the task chat was archi
   assert.equal(sessionSlugFromKey("agent:main:peer-josa-449"), "josa-449");
   assert.equal(sessionSlugFromKey("agent:other:peer-x"), null);
   assert.equal(sessionSlugFromKey(undefined), null);
+});
+
+test("the chat recorded on admission is read once and validated", async () => {
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oc-sess-"));
+  const f = path.join(dir, "s.txt");
+  writeFileSync(f, "josa-525-r2\n");
+  assert.equal(readSessionChoice(f), "josa-525-r2");
+  assert.equal(existsSync(f), false);
+  writeFileSync(f, "../../evil");
+  assert.equal(readSessionChoice(f), null);
+  assert.equal(readSessionChoice(path.join(dir, "missing.txt")), null);
 });

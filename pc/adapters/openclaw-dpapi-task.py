@@ -485,10 +485,23 @@ def archived_fallback_slugs(session_slug):
     base = re.sub(r"-r\d+$", "", session_slug)
     slugs = [session_slug]
     for n in range(2, 2 + ARCHIVED_FALLBACKS):
-        cand = safe_name(f"{base}-r{n}")
+        suffix = f"-r{n}"
+        # Keep room for the whole suffix within safe_name's 40 chars, and no hyphen before it.
+        head = base[: 40 - len(suffix)].rstrip("-") or "pc"
+        cand = safe_name(f"{head}{suffix}")
         if cand and cand not in slugs:
             slugs.append(cand)
     return slugs
+
+
+def record_session_choice(path, slug):
+    """Best effort: tell the wrapper which chat took the run, even if it later kills us."""
+    if not path:
+        return
+    try:
+        pathlib.Path(path).write_text(slug, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def main():
@@ -587,6 +600,7 @@ def main():
                 time.monotonic() + 30,
             )
             if isinstance(send_res, dict) and send_res.get("ok"):
+                record_session_choice(get_opt(args, "--session-out", ""), candidate)
                 break
             if is_archived_error(send_res):
                 continue
