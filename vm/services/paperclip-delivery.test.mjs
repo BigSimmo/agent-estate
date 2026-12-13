@@ -9,18 +9,27 @@ async function fixture(t, options = {}) {
   let now = 10000;
   const agent = {id: randomUUID(), name:'codex', status:'running'};
   const issues = new Map(), runs = new Map();
+  const listed = [], wakeups = [], writes = [];
   async function listen(server) {
     server.listen(0, '127.0.0.1'); await once(server,'listening');
     t.after(() => server.close()); return server.address().port;
   }
   const api = await listen(http.createServer((req,res) => {
-    const key = req.url.split('/').pop();
-    const row = key === 'agents' ? [agent] : issues.get(key) || runs.get(key);
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const key = url.pathname.split('/').pop();
+    if (req.method !== 'GET') writes.push(url.pathname);
+    const row = key === 'agents' ? [agent] : key === 'issues'
+      ? listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status))
+      : key === 'agent-wakeup-requests' ? wakeups
+        : key === 'checkout' ? {issue:issues.get(url.pathname.split('/').at(-2))}
+          : key === 'force-release' ? {} : issues.get(key) || runs.get(key);
     res.writeHead(row ? 200 : 404); res.end(JSON.stringify(row || {}));
   }));
-  const synthetic = randomUUID();
+  const synthetic = randomUUID(), companyId = randomUUID();
   const port = await listen(createLeaseSidecarServer({
     paperclipHost:'127.0.0.1', paperclipPort:api, workerToken:synthetic,
+    companyId, automationKey:synthetic, workerTokenDisabled:false,
+    workerTokenExpiresAt:'', estopFile:new URL(`./absent-estop-${randomUUID()}`,import.meta.url).pathname,
     workerKeys:{match:()=>({ok:false, reason:'unknown_key'})},
     verifyRunToken:async()=>({agentId:agent.id}), nowFn:()=>now,
     remoteRunsOnly:true, maxQueueMs:1000, ttlMs:2000, ...options,
@@ -32,16 +41,118 @@ async function fixture(t, options = {}) {
     });
     return {code:res.status, ...await res.json()};
   }
-  async function queue(projectId=randomUUID(), timeoutMs=4000) {
-    const runId = randomUUID(), id = randomUUID();
-    const issue = {id,projectId,status:'in_progress',executionRunId:runId,assigneeAgentId:agent.id};
+  async function queue(projectId=randomUUID(), timeoutMs=4000, env={}, id=randomUUID()) {
+    const runId = randomUUID();
+    const issue = {id,companyId,projectId,status:'in_progress',executionRunId:runId,assigneeAgentId:agent.id};
     issues.set(id,issue); runs.set(runId,{id:runId,agentId:agent.id,issueId:id,status:'running'});
-    const reg = await request('remote-runs',{runId,timeoutMs,env:{PAPERCLIP_TASK_ID:id}});
+    const reg = await request('remote-runs',{runId,timeoutMs,env:{PAPERCLIP_TASK_ID:id,...env}});
     assert.equal(reg.code,202); return issue;
   }
   const poll = async()=>{ const r=await request('worker-leases/poll'); assert.equal(r.code,200,r.error);return r.lease; };
-  return {queue,request,poll,agent,advance:ms=>{now+=ms;}};
+  return {queue,request,poll,agent,issues,runs,listed,wakeups,writes,advance:ms=>{now+=ms;}};
 }
+
+const trackerMarkers = [
+  {kvLabels:{'tracking-only':'true'}},
+  {description:'Tracking only, no automatic dispatch, retry or closure.'},
+];
+
+test('held and legacy trackers never get a remote lease',async t=>{
+  const f=await fixture(t);
+  for (const marker of trackerMarkers) Object.assign(await f.queue(),marker);
+  assert.equal((await f.poll())?.kind ?? null,null);
+});
+
+test('legacy checkout rechecks trackers, including wakeups absent from the issue list',async t=>{
+  const f=await fixture(t,{remoteRunsOnly:false});
+  const [held,legacy,work] = [
+    {...trackerMarkers[0]}, {...trackerMarkers[1]}, {},
+  ].map(fields=>({id:randomUUID(),status:'todo',assigneeAgentId:f.agent.id,...fields}));
+  for (const i of [held,legacy,work]) f.issues.set(i.id,i);
+  f.listed.push(held,work);
+  f.wakeups.push({id:randomUUID(),issueId:legacy.id,agentId:f.agent.id,status:'queued'});
+  assert.equal((await f.poll())?.issueId,work.id);
+  assert.deepEqual(f.writes,[`/api/issues/${work.id}/checkout`]);
+});
+
+const reviewWake = 'execution_review_requested';
+async function queueReview(f, env) {
+  const issue = await f.queue(undefined,undefined,env);
+  const run = f.runs.get(issue.executionRunId);
+  run.contextSnapshot = {issueId:issue.id, wakeReason:reviewWake};
+  issue.status = 'in_review';
+  issue.executionState = {
+    status:'pending', currentStageType:'review', currentParticipant:{type:'agent',agentId:f.agent.id},
+    returnAssignee:{type:'agent',agentId:randomUUID()},
+  };
+  return {issue,run};
+}
+
+test('a board-verified review wake leases the exact reviewer/run with the board wake reason',async t=>{
+  const f=await fixture(t);
+  const {issue,run}=await queueReview(f,{PAPERCLIP_WAKE_REASON:'issue_assigned'});
+  const lease=await f.poll();
+  assert.deepEqual(lease && [lease.issueId,lease.agentId,lease.runId,lease.status,lease.runEnv.PAPERCLIP_WAKE_REASON],
+    [issue.id,f.agent.id,run.id,'in_review',reviewWake]);
+});
+
+test('stale review wakes and self-claimed legacy reviews do not run',async t=>{
+  const f=await fixture(t,{remoteRunsOnly:false});
+  for (const invalidate of [
+    (i,r)=>{r.contextSnapshot.wakeReason='issue_assigned';},
+    (i,r)=>{r.status='succeeded';},
+    i=>{i.executionRunId=randomUUID();},
+    i=>{i.checkoutRunId=randomUUID();},
+    i=>{i.checkoutRunId=i.executionRunId;i.executionRunId=null;},
+    i=>{i.executionState.currentParticipant.agentId=randomUUID();},
+    i=>{i.executionState.currentParticipant.type='user';},
+    i=>{i.executionState.returnAssignee.agentId=f.agent.id;},
+    i=>{i.executionState.currentStageType='approval';},
+    i=>{i.executionState.status='changes_requested';},
+    i=>{i.assigneeUserId=randomUUID();},
+    i=>{i.companyId=randomUUID();},
+  ]) {
+    const {issue,run}=await queueReview(f,{PAPERCLIP_WAKE_REASON:reviewWake});
+    invalidate(issue,run);
+    f.listed.push(issue);
+    f.wakeups.push({id:randomUUID(),issueId:issue.id,agentId:f.agent.id,status:'queued'});
+  }
+  assert.equal((await f.poll())?.kind ?? null,null);
+  assert.deepEqual(f.writes,[]);
+});
+
+test('admin force-release fences only an exact local lease and never forwards to the board',async t=>{
+  const f=await fixture(t);
+  const issue=await f.queue();
+  const old=await f.poll();
+  const release=body=>f.request('admin/force-release',body);
+  assert.equal((await release({issueId:issue.id})).code,400);
+  assert.equal((await release({leaseId:old.leaseId,issueId:randomUUID()})).code,409);
+  assert.equal((await release({leaseId:old.leaseId,runId:randomUUID()})).code,409);
+  const replacement=await f.queue(issue.projectId,undefined,undefined,issue.id);
+  // The board already points to the replacement, even though the old local lease remains.
+  assert.equal((await release({leaseId:old.leaseId,issueId:issue.id,runId:old.runId})).revokedLeaseId,old.leaseId);
+  assert.equal((await f.request(`worker-leases/${old.leaseId}/heartbeat`,{})).code,409);
+
+  const current=await f.poll();
+  assert.equal(current.runId,replacement.executionRunId);
+  assert.equal((await release({leaseId:old.leaseId,issueId:issue.id})).code,404);
+  assert.equal((await release({issueId:issue.id})).code,400);
+  assert.deepEqual((await f.request('worker-leases/status')).activeLeases.map(l=>l.leaseId),[current.leaseId]);
+  assert.deepEqual(f.writes,[]);
+});
+
+test('boot reconciliation skips trackers and does not treat checkedOutBy as an exact attempt',async t=>{
+  const f=await fixture(t,{remoteRunsOnly:false});
+  const rows = [{},...trackerMarkers].map(marker=>({
+    id:randomUUID(),status:'in_progress',assigneeAgentId:f.agent.id,checkedOutBy:randomUUID(),...marker,
+  }));
+  f.listed.push(...rows);
+  const [work]=rows;
+  assert.deepEqual((await f.request('worker-leases/status')).activeLeases.map(l=>l.issueId),[work.id]);
+  assert.equal((await f.request('admin/force-release',{leaseId:work.checkedOutBy,issueId:work.id})).code,409);
+  assert.deepEqual(f.writes,[]);
+});
 
 test('a stale queued run is not executable even without a status poll',async t=>{
   const f=await fixture(t); const i=await f.queue(); f.advance(1001);
