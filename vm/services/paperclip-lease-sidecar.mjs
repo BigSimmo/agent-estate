@@ -745,7 +745,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // Clearing is root-only on the VM (`sudo paperclip-estop off`), never over HTTP.
       if (method === 'POST' && pathname === '/admin/estop') {
         const body = await readJsonBody(req).catch(() => ({}));
-        const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile);
+        const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile, body?.expires_at);
         const revoked = await withLock(async () => {
           const ids = Object.keys(store.state.activeLeases);
           for (const id of ids) store.revokeLease(id, 'estop');

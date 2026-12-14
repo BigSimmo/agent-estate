@@ -1,0 +1,81 @@
+// Relay of temporary local stops to the cloud, and sanitized failure on rejected output.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const { PaperclipPcWorker } = await import("../paperclip-pc-worker.mjs");
+const { readEstop, writeEstop } = await import("../../../vm/services/paperclip-ops-common.mjs");
+
+function tmp() { return mkdtempSync(path.join(os.tmpdir(), "w43-")); }
+function makeWorker(dir, fetchFn) {
+  return new PaperclipPcWorker({
+    sidecarUrl: "http://sidecar.test", workerToken: "t", freezeDir: dir, worktreeBase: path.join(dir, "wt"),
+    activeRunsDir: path.join(dir, "ar"), fetchFn, logFn: () => {}, heartbeatMs: 3_600_000,
+  });
+}
+
+test("relay carries expires_at of a temporary local stop", async () => {
+  const dir = tmp();
+  try {
+    const exp = new Date(Date.now() + 3_600_000).toISOString();
+    writeFileSync(path.join(dir, "ESTOP"), JSON.stringify({ active: true, expires_at: exp }));
+    const calls = [];
+    const w = makeWorker(dir, async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; });
+    const r = await w.pollOnce();
+    assert.equal(r.status, "frozen");
+    assert.equal(calls[0].body.expires_at, exp);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("relay omits expires_at when expiry unknown or invalid (stays permanent)", async () => {
+  for (const content of ["", JSON.stringify({ active: true, expires_at: "garbage" })]) {
+    const dir = tmp();
+    try {
+      writeFileSync(path.join(dir, "ESTOP"), content);
+      const calls = [];
+      const w = makeWorker(dir, async (url, init) => { calls.push(JSON.parse(init.body)); return { ok: true, status: 200 }; });
+      await w.pollOnce();
+      assert.equal("expires_at" in calls[0], false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("cloud marker: expiry honoured by readEstop; missing/invalid/past stays safe", () => {
+  const dir = tmp();
+  const f = path.join(dir, "estop");
+  try {
+    writeEstop("x", "w", f, new Date(Date.now() + 3_600_000).toISOString());
+    assert.equal(readEstop(f).active, true);
+    writeFileSync(f, JSON.stringify({ reason: "x", expires_at: new Date(Date.now() - 1000).toISOString() }));
+    assert.equal(readEstop(f).active, false);
+    writeEstop("x", "w", f, null);
+    assert.equal(readEstop(f).active, true);
+    assert.equal(JSON.parse(readFileSync_(f)).expires_at, undefined);
+    writeEstop("x", "w", f, "garbage");
+    assert.equal(readEstop(f).active, true);
+    writeEstop("x", "w", f, new Date(Date.now() - 1000).toISOString()); // already past on write: not stored, stays permanent
+    assert.equal(readEstop(f).active, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+import { readFileSync as readFileSync_ } from "node:fs";
+
+test("PHI validation failure completes the lease as a sanitized failure", async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    const w = makeWorker(dir, async (url, init) => { calls.push({ url, body: init?.body ? JSON.parse(init.body) : null }); return { ok: true, status: 200 }; });
+    const secret = "Patient: Jane Citizen UMRN A1234567";
+    const r = await w.executeLease(
+      { leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
+      { runnerOverride: async () => ({ exitCode: 0, stdout: secret, stderr: "" }) },
+    );
+    assert.equal(r.status, "failed");
+    const done = calls.find((c) => c.url.endsWith("/worker-leases/L1/complete"));
+    assert.ok(done, "complete was called");
+    assert.equal(done.body.exitCode, 1);
+    assert.equal(done.body.summary, "output withheld: patient identifier check failed");
+    assert.equal(JSON.stringify(calls).includes("A1234567"), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

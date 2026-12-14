@@ -167,6 +167,17 @@ try {
   estopStatusFn = null;
 }
 
+/** Expiry (ISO string) of a temporary local stop, or null when absent/invalid (caller then keeps a permanent stop). */
+function readEstopExpiry(file) {
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8"));
+    const ms = Date.parse(String(j?.expires_at ?? ""));
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Check ESTOP and stop-all-agents.json freeze markers.
  * ESTOP path: HERMES_ESTOP_PATH if set, else <freeze dir>/ESTOP.
@@ -186,7 +197,7 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs =
         estopBlocked = true;
       }
     }
-    if (estopBlocked) return { frozen: true, reason: "estop_freeze_active", path: estopPath };
+    if (estopBlocked) return { frozen: true, reason: "estop_freeze_active", path: estopPath, expiresAt: readEstopExpiry(estopPath) };
   }
 
   const statePath = path.join(baseDir, "scripts", "state", "stop-all-agents.json");
@@ -200,7 +211,13 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs =
             return { frozen: false, reason: "" };
           }
         }
-        return { frozen: true, reason: "stop_all_agents_freeze_active", path: statePath };
+        const expMs = Date.parse(String(data.expires_at ?? ""));
+        return {
+          frozen: true,
+          reason: "stop_all_agents_freeze_active",
+          path: statePath,
+          expiresAt: Number.isFinite(expMs) ? new Date(expMs).toISOString() : null,
+        };
       }
     } catch {
       return { frozen: true, reason: "stop_all_agents_freeze_active", path: statePath };
@@ -575,14 +592,14 @@ export class PaperclipPcWorker {
    * so cloud-side jobs (sweeper, reconciler, lease claims) stop too. Best effort: the local
    * freeze already stops this worker even if the cloud is unreachable.
    */
-  async relayEstopToCloud(reason) {
+  async relayEstopToCloud(reason, expiresAt = null) {
     if (this._estopRelayed) return { relayed: false, reason: "already_relayed" };
     if (!this.workerToken) return { relayed: false, reason: "no_worker_token" };
     try {
       const res = await this.fetchFn(`${this.sidecarUrl}/admin/estop`, {
         method: "POST",
         headers: this._headers(),
-        body: JSON.stringify({ reason: `pc_${reason}`.slice(0, 120) }),
+        body: JSON.stringify({ reason: `pc_${reason}`.slice(0, 120), ...(expiresAt ? { expires_at: expiresAt } : {}) }),
       });
       if (res && res.ok) {
         this._estopRelayed = true;
@@ -605,7 +622,7 @@ export class PaperclipPcWorker {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
     if (freeze.frozen) {
       this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
-      const relay = await this.relayEstopToCloud(freeze.reason);
+      const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
       return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
     }
     this._estopRelayed = false;
@@ -787,7 +804,18 @@ export class PaperclipPcWorker {
       body: String(runResult?.stdout || ""),
       exitCode: runResult?.exitCode ?? 1,
     };
-    validatePaperclipWritePayload(summaryPayload);
+    // A validation failure must still end the lease through the normal completion path (as a failure), otherwise
+    // the run hangs until lease expiry. The rejected content is never sent or logged.
+    let outputWithheld = false;
+    try {
+      validatePaperclipWritePayload(summaryPayload);
+    } catch {
+      outputWithheld = true;
+      summaryPayload.body = "output withheld: patient identifier check failed";
+      summaryPayload.exitCode = 1;
+      this.logFn(`[pc-worker] Lease ${leaseId}: output withheld (patient identifier check failed)`);
+    }
+    const finalExitCode = outputWithheld ? 1 : runResult?.exitCode ?? 1;
 
     const completeUrl = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
     const completeRes = await this.fetchFn(completeUrl, {
@@ -795,7 +823,7 @@ export class PaperclipPcWorker {
       headers: this._headers(),
       body: JSON.stringify({
         workerId: this.workerId,
-        exitCode: runResult?.exitCode ?? 1,
+        exitCode: finalExitCode,
         worktreePath,
         summary: summaryPayload.body,
       }),
@@ -815,10 +843,10 @@ export class PaperclipPcWorker {
     }
 
     return {
-      status: runResult?.exitCode === 0 ? "completed" : "failed",
+      status: finalExitCode === 0 ? "completed" : "failed",
       leaseId,
       worktreePath,
-      exitCode: runResult?.exitCode ?? 1,
+      exitCode: finalExitCode,
       pushed: false,
       closed: completeRes.ok,
     };
