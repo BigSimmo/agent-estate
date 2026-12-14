@@ -114,15 +114,28 @@ const checkout = { action: 'issue.checked_out', createdAt: '2026-12-12T04:00:00Z
 const receipt = { authorAgentId: 'agent', createdByRunId: run.id, createdAt: '2026-12-12T04:10:00Z',
   body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
 
-function blockedSweep(t, { activity = [], comments = [], issue = held } = {}) {
+function blockedSweep(t, { activity = [], comments = [], issue = held, detail = issue, runs } = {}) {
   return mockSweep(t, {
     '/api/companies/company/issues': [issue],
-    '/api/issues/task-1': issue,
+    '/api/issues/task-1': detail,
     '/api/issues/task-1/activity': activity,
     '/api/issues/task-1/comments': comments,
-    '/api/issues/task-1/runs': [{ ...run, error: 'Usage limit reached; resets 05:20Z' }],
+    '/api/issues/task-1/runs': runs ?? [{ ...run, error: 'Usage limit reached; resets 05:20Z' }],
   });
 }
+for (const [label, input] of Object.entries({
+  rotated: {runs:[{id:'new'},run]}, missing:{runs:[]}, malformed:{runs:[{}]},
+  version:{detail:{...held,statusVersion:5}}, unknown:{detail:{...held,statusVersion:null}},
+  reassigned:{detail:{...held,assigneeAgentId:'other'}}, locked:{detail:{...held,executionRunId:'other'}},
+  edited:{detail:{...held,title:'New assignment'}},
+})) test(`blocked stale proof: ${label}`, async t => {
+  const { options, writes } = blockedSweep(t, {activity:[checkout],comments:[receipt],...input});
+  const report = await sweepOnce({...options,applyUsageRetry:true});
+  assert.deepEqual(report.proofChecksUnavailable,[held.identifier]);
+  assert.deepEqual(report.provenButBlocked,[]);
+  assert.deepEqual(report.usageRetries,[]);
+  assert.deepEqual(writes(),[]);
+});
 
 test('blocked sweep holds unknown checkout provenance before issue run lookup', async t => {
   for (const [name, evidence] of Object.entries({
@@ -178,7 +191,7 @@ test('blocked sweep recognizes proof from complete arrays, items and comments li
       const report = await sweepOnce({ ...options, applyUsageRetry: true });
       assert.deepEqual(report.provenButBlocked, [held.identifier]);
       assert.deepEqual(report.proofChecksUnavailable, []);
-      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(requests.map(([, path]) => path).filter(p => /^\/api\/issues\/task-1(\/runs)?$/.test(p)), ['/api/issues/task-1/runs','/api/issues/task-1']);
       assert.deepEqual(writes(), []);
     });
   }

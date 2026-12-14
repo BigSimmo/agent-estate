@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
-import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
+import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -327,7 +327,7 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
-  return checkAssigneeProof(issue, activity, comments) === true;
+  return Boolean(checkAssigneeProof(issue, activity, comments));
 }
 
 // null means the latest checkout cannot be established, not that proof is absent.
@@ -365,7 +365,7 @@ function checkAssigneeProof(issue, activity, comments) {
       origins.length && origins.every(id => id === runId) && Date.parse(comment.createdAt) >= lastCheckout;
   }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   return newest.length > 0 && newest.filter(comment => Date.parse(comment.createdAt) === Date.parse(newest[0].createdAt))
-    .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId));
+    .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId)) ? runId : false;
 }
 
 function completeProofList(response, endpoint) {
@@ -573,7 +573,16 @@ export async function sweepOnce(options = {}) {
         continue;
       }
       if (proof) {
-        report.provenButBlocked.push(identifier);
+        const read = path => httpJson(paperclipHost, paperclipPort, 'GET', path, authHeaders).catch(() => null);
+        const runs = await read(`${issuePath}/runs`);
+        const latest = runs?.statusCode === 200 && Array.isArray(runs.json) ? runs.json[0] : null;
+        const detail = (latest?.runId ?? latest?.id) === proof ? await read(issuePath) : null;
+        const row = detail?.statusCode === 200 ? detail.json : null;
+        const same = row && !trackingOnly(row) && Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          ['id','companyId','status','statusVersion','assigneeAgentId','assigneeUserId','executionRunId',
+           'checkoutRunId','executionLockedAt','title','description'].every(key => row[key] === issue[key]) &&
+          assignmentEvidencePlan(row, proof).digest === assignmentEvidencePlan(issue, proof).digest;
+        (same ? report.provenButBlocked : report.proofChecksUnavailable).push(identifier);
         continue;
       }
     }

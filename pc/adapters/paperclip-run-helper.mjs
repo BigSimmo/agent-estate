@@ -1570,10 +1570,14 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       }
     }
     if (hasPublishableProof && !hold) {
+      const { companyId, id: issueId, assigneeAgentId: agentId, statusVersion } = current.body;
+      if (!Number.isSafeInteger(statusVersion) || statusVersion < 0) return false;
+      const runId = current.body.executionRunId ?? current.body.checkoutRunId;
+      const expectedAssignment = { companyId, issueId, agentId, runId, statusVersion };
       const doneRes = await paperclipFetch(route, {
         method: "PATCH",
         includeRunId: true,
-        body: { status: "done", comment: doneComment },
+        body: { status: "done", comment: doneComment, expectedAssignment },
       });
       if (doneRes.ok) {
         // Acknowledgement is not proof of the terminal transition or run-lock release.

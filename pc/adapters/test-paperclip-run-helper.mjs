@@ -396,6 +396,10 @@ for (const [reason, postWrite, readAttempts = 1] of [
       }
       assert.deepEqual(writes(requests).map(({ method, url }) => [method, url]), [["PATCH", route]]);
       const patchIndex = requests.findIndex(({ method }) => method === "PATCH");
+      assert.deepEqual(requests[patchIndex].body.expectedAssignment, {
+        issueId: issue.id, companyId: COMPANY_ID, agentId: AGENT_ID,
+        runId: RUN_ID, statusVersion: issue.statusVersion,
+      });
       assert.deepEqual(requests.slice(patchIndex + 1).map(({ method, url }) => [method, url]),
         Array.from({ length: readAttempts }, () => ["GET", route]));
       assert.deepEqual(diagnostic.mock.calls.map(({ arguments: [line] }) => line),

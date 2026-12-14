@@ -108,6 +108,7 @@ async function assertSweep(t, { title, comment, expectedEvidence }) {
   const { requests, port } = await loopback(t, ({ path }) => ({
     [`/api/companies/${issue.companyId}/issues`]: [blocked],
     [`${route}/comments`]: [comment],
+    [`${route}/runs`]: [{id:run}], [route]: blocked,
     '/worker-leases/status': { activeLeases: [] },
   })[path] ?? []);
   const report = await sweepOnce({ paperclipPort: port, sidecarPort: port, companyId: issue.companyId,
@@ -117,7 +118,7 @@ async function assertSweep(t, { title, comment, expectedEvidence }) {
   assert.deepEqual(requests.filter(r => r.method !== 'GET'), []);
   assert.deepEqual(report.proofChecksUnavailable, []);
   assert.deepEqual({ flagged: report.provenButBlocked, runsRead: requests.some(r => r.path === `${route}/runs`) },
-    { flagged: expectedEvidence ? [issue.identifier] : [], runsRead: !expectedEvidence });
+    { flagged: expectedEvidence ? [issue.identifier] : [], runsRead: true });
 }
 
 for (const [name, fixture] of [
