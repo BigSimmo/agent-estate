@@ -293,7 +293,7 @@ test("preload exits (fail closed) when it cannot find the ws module", (t) => {
 });
 
 test("preload does nothing in processes that are not the OpenClaw entrypoint", () => {
-  assert.equal(guard.isOpenClawEntrypoint(["node", "C:\\x\\node_modules\\openclaw\\openclaw.mjs"]), true);
-  assert.equal(guard.isOpenClawEntrypoint(["node", "C:\\x\\other.mjs"]), false);
+  assert.equal(guard.isOpenClawEntrypoint(["node", path.join("x", "node_modules", "openclaw", "openclaw.mjs")]), true);
+  assert.equal(guard.isOpenClawEntrypoint(["node", path.join("x", "other.mjs")]), false);
   assert.equal(guard.isOpenClawEntrypoint(["node"]), false);
 });
