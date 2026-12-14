@@ -31,17 +31,24 @@ export function readEstop(file = estopFile()) {
     if (!existsSync(file)) return { active: false, reason: null, since: null };
     let reason = 'estop';
     let since = null;
+    let expiresMs = null;
     try {
       const raw = readFileSync(file, 'utf8').trim();
       if (raw.startsWith('{')) {
         const j = JSON.parse(raw);
         reason = String(j.reason || reason).slice(0, 200);
         since = j.since || null;
+        // Optional expiry (temporary stop relayed from a PC). Missing/invalid => permanent (fail closed).
+        const e = j.expires_at ? Date.parse(String(j.expires_at)) : NaN;
+        if (Number.isFinite(e)) expiresMs = e;
       } else if (raw) {
         reason = raw.slice(0, 200);
       }
     } catch {
       // Exists but unparsable: still an ESTOP.
+    }
+    if (expiresMs !== null && Date.now() >= expiresMs) {
+      return { active: false, reason: null, since: null, expired: true };
     }
     if (!since) {
       try {
@@ -50,14 +57,14 @@ export function readEstop(file = estopFile()) {
         /* ignore */
       }
     }
-    return { active: true, reason, since };
+    return { active: true, reason, since, ...(expiresMs !== null ? { expires_at: new Date(expiresMs).toISOString() } : {}) };
   } catch {
     return { active: true, reason: 'estop_unreadable', since: null };
   }
 }
 
 /** Writes the ESTOP marker atomically. Clearing is deliberately NOT exposed over HTTP. */
-export function writeEstop(reason, by, file = estopFile()) {
+export function writeEstop(reason, by, file = estopFile(), expiresAt = null) {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   const payload = {
@@ -65,6 +72,15 @@ export function writeEstop(reason, by, file = estopFile()) {
     by: String(by || 'unknown').slice(0, 80),
     since: new Date().toISOString(),
   };
+  let expMs = expiresAt ? Date.parse(String(expiresAt)) : NaN;
+  // Never weaken a stop that is already active: a permanent stop stays permanent,
+  // and a temporary one keeps whichever expiry is later.
+  const prev = readEstop(file);
+  if (prev.active) {
+    if (!prev.expires_at) expMs = NaN;
+    else if (Number.isFinite(expMs)) expMs = Math.max(expMs, Date.parse(prev.expires_at));
+  }
+  if (Number.isFinite(expMs) && expMs > Date.now()) payload.expires_at = new Date(expMs).toISOString();
   writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
   renameSync(tmp, file);
   return { active: true, ...payload };
