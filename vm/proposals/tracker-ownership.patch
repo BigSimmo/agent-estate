@@ -1,0 +1,244 @@
+diff --git a/server/src/services/issues.ts b/server/src/services/issues.ts
+--- a/server/src/services/issues.ts
++++ b/server/src/services/issues.ts
+@@ -7222,6 +7222,34 @@
+   return Boolean(issue);
+ }
+ 
++export type ExpectedIssueAssignment = {
++  companyId: string;
++  issueId: string;
++  agentId: string;
++  runId: string;
++  statusVersion: number;
++};
++
++export function assertExpectedIssueAssignment(
++  expected: ExpectedIssueAssignment,
++  actor: { companyId?: string | null; agentId?: string | null; runId?: string | null },
++  issue: Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "assigneeUserId" |
++    "status" | "statusVersion" | "executionRunId" | "checkoutRunId"> | null,
++) {
++  if (!issue ||
++    expected.companyId !== actor.companyId || expected.agentId !== actor.agentId || expected.runId !== actor.runId ||
++    expected.companyId !== issue.companyId || expected.issueId !== issue.id ||
++    expected.agentId !== issue.assigneeAgentId || issue.assigneeUserId != null ||
++    issue.status !== "in_progress" || issue.statusVersion !== expected.statusVersion ||
++    (issue.executionRunId == null && issue.checkoutRunId == null) ||
++    (issue.executionRunId != null && issue.executionRunId !== expected.runId) ||
++    (issue.checkoutRunId != null && issue.checkoutRunId !== expected.runId)) {
++    throw conflict("The task assignment changed. Read the task again before completing it.", {
++      code: "issue_assignment_changed",
++    });
++  }
++}
++
+ export function issueService(db: Db) {
+   const instanceSettings = instanceSettingsService(db);
+   const treeControlSvc = issueTreeControlService(db);
+@@ -11838,6 +11866,8 @@
+          * tree changed since that check) is rejected instead of written.
+          */
+         expectedParentId?: string | null;
++        expectedAssignment?: ExpectedIssueAssignment;
++        actorCompanyId?: string | null;
+       },
+       dbOrTx: any = db,
+       postCommitActivityPublications?: ActivityPublication[],
+@@ -11864,6 +11894,14 @@
+         .from(issues)
+         .where(idPredicate)
+         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
++      const assertAssignment = (row: typeof issues.$inferSelect | null) => {
++        if (data.expectedAssignment !== undefined) {
++          assertExpectedIssueAssignment(data.expectedAssignment, {
++            companyId: data.actorCompanyId, agentId: data.actorAgentId, runId: data.actorRunId,
++          }, row);
++        }
++      };
++      assertAssignment(existing);
+       if (!existing) return null;
+       let parentAdjustment: IssueParentAdjustment | null = null;
+       // A move placed beside its requested parent still inherits that parent's privacy.
+@@ -11930,6 +11968,8 @@
+         workspaceSelectionActor,
+         expectedExecutionPolicy,
+         expectedStatusVersion,
++        expectedAssignment: _expectedAssignment,
++        actorCompanyId: _actorCompanyId,
+         expectedExecutionLock,
+         parentDepthPolicy: _parentDepthPolicy,
+         expectedParentId: _expectedParentId,
+@@ -12204,6 +12244,8 @@
+           .where(idPredicate)
+           .for("update")
+           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
++        // The earlier snapshot is only a fast rejection; this check fences the write.
++        assertAssignment(receiptExisting);
+         if (!receiptExisting) return null;
+         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
+           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
+diff --git a/server/src/services/cross-issue-influence-limit.ts b/server/src/services/cross-issue-influence-limit.ts
+--- a/server/src/services/cross-issue-influence-limit.ts
++++ b/server/src/services/cross-issue-influence-limit.ts
+@@ -77,6 +77,7 @@
+     targetIssueId: string;
+     targetIssueIdentifier?: string | null;
+     kind: CrossIssueInfluenceKind;
++    requireSameIssue?: boolean;
+     now?: Date;
+   },
+ ): Promise<CrossIssueInfluenceDecision | null> {
+@@ -123,6 +124,9 @@
+       return null;
+     }
+ 
++    // A guarded completion cannot spend cross-issue budget before its issue lock.
++    if (input.requireSameIssue) throw crossIssueInfluenceRunContextError();
++
+     const priorCount = await tx
+       .select({ count: count() })
+       .from(activityLog)
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -233,6 +233,7 @@
+   ISSUE_LIST_DEFAULT_LIMIT,
+   ISSUE_LIST_MAX_LIMIT,
+   issueReferenceService,
++  assertExpectedIssueAssignment,
+   issueService,
+   type ActivityPublication,
+   type IssueFilters,
+@@ -461,7 +462,15 @@
+ } from "../services/issue-queued-comment-queue.js";
+ 
+ const MAX_ISSUE_COMMENT_LIMIT = 500;
++const expectedIssueAssignmentSchema = z.object({
++  companyId: z.string().uuid(),
++  issueId: z.string().uuid(),
++  agentId: z.string().uuid(),
++  runId: z.string().uuid(),
++  statusVersion: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
++}).strict();
+ const updateIssueRouteSchema = updateIssueSchema.extend({
++  expectedAssignment: expectedIssueAssignmentSchema.optional(),
+   interrupt: z.boolean().optional(),
+ });
+ function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
+@@ -4022,6 +4031,7 @@
+     res: Response,
+     issue: { id: string; identifier?: string | null; companyId: string },
+     kind: CrossIssueInfluenceKind,
++    requireSameIssue = false,
+   ) {
+     if (req.actor.type !== "agent") return true;
+     if (!req.actor.agentId || !req.actor.runId)
+@@ -4037,6 +4047,7 @@
+       targetIssueId: issue.id,
+       targetIssueIdentifier: issue.identifier ?? null,
+       kind,
++      requireSameIssue,
+     });
+     if (!decision || decision.allowed) return true;
+ 
+@@ -15102,6 +15113,12 @@
+   router.patch(
+     "/issues/:id",
+     (req, _res, next) => {
++      if (req.body?.expectedAssignment !== undefined && (
++        req.body.status !== "done" ||
++        Object.keys(req.body).some(key => !["expectedAssignment", "status", "comment"].includes(key))
++      )) {
++        throw unprocessable("expectedAssignment requires a done update with only an optional comment");
++      }
+       if (req.body?.expectedStatusVersion !== undefined && (
+         req.body.status !== "todo" ||
+         Object.keys(req.body).some(key => key !== "status" && key !== "expectedStatusVersion")
+@@ -15129,6 +15146,9 @@
+       );
+       if (!existing) return;
+       if (!(await assertIssueReadAllowed(req, res, existing))) return;
++      const expectedAssignment = req.body.expectedAssignment as z.infer<typeof expectedIssueAssignmentSchema> | undefined;
++      const assignmentActor = req.actor.type === "agent" ? req.actor : undefined;
++      if (expectedAssignment) assertExpectedIssueAssignment(expectedAssignment, assignmentActor ?? {}, existing);
+       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
+       if (req.body.expectedStatusVersion !== undefined && (
+         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
+@@ -15223,6 +15243,7 @@
+         hiddenAt: hiddenAtRaw,
+         expectedExecutionPolicy,
+         expectedStatusVersion,
++        expectedAssignment: _expectedAssignment,
+         onBehalfOfUserId: _requestedOnBehalfOfUserId,
+         ...updateFields
+       } = req.body;
+@@ -15601,6 +15622,11 @@
+           reviewRequest !== undefined ||
+           hiddenAtRaw !== undefined);
+ 
++      if (expectedAssignment && closedExecutionWorkspace) {
++        throw conflict("Guarded completion cannot reopen a closed execution workspace", {
++          code: "issue_assignment_completion_requires_workspace_reopen",
++        });
++      }
+       if (
+         isAgentWorkUpdate &&
+         !(await assertCrossIssueInfluenceWithinRunCap(
+@@ -15608,6 +15634,7 @@
+           res,
+           existing,
+           "update",
++          expectedAssignment !== undefined,
+         ))
+       )
+         return;
+@@ -15618,6 +15645,7 @@
+           res,
+           existing,
+           "comment",
++          expectedAssignment !== undefined,
+         ))
+       )
+         return;
+@@ -15794,6 +15822,13 @@
+         deferredNativeStageApproval = true;
+       }
+ 
++      if (expectedAssignment && (
++        updateFields.status !== "done" ||
++        (updateFields.assigneeAgentId !== undefined && updateFields.assigneeAgentId !== existing.assigneeAgentId) ||
++        (updateFields.assigneeUserId !== undefined && updateFields.assigneeUserId !== existing.assigneeUserId)
++      )) {
++        throw unprocessable("Guarded completion must finish the task without reassigning it");
++      }
+       const nextStatus = updateFields.status ?? existing.status;
+       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
+       const completesTaskOrFinalStage =
+@@ -16144,8 +16179,17 @@
+         typeof updateFields.status === "string" &&
+         updateFields.status !== existing.status &&
+         isClosedIssueStatus(updateFields.status);
++      // Do not stop runner goals or the run ahead of a conditional update.
++      if (expectedAssignment && existing.assigneeAgentId) {
++        const goal = await runnerGoals.projection(existing.companyId, existing.id, existing.assigneeAgentId);
++        if (goal?.pendingAction || (goal?.goal && goal.goal.status !== "complete")) {
++          throw conflict("Guarded completion cannot stop a runner goal", {
++            code: "issue_assignment_completion_requires_goal_stop",
++          });
++        }
++      }
+       if (
+-        req.actor.source !== "mcp_oauth" && !assigneeWillChange &&
++        !expectedAssignment && req.actor.source !== "mcp_oauth" && !assigneeWillChange &&
+         terminalizingIssue &&
+         existing.assigneeAgentId
+       ) {
+@@ -16298,6 +16342,7 @@
+         workspaceSelectionActor: req.actor,
+         expectedExecutionPolicy,
+         expectedStatusVersion,
++        ...(expectedAssignment ? { expectedAssignment, actorCompanyId: assignmentActor?.companyId } : {}),
+         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+         actorAgentId: actor.agentId ?? null,
+         actorRunId: actor.agentId ? actor.runId : null,
