@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+
+const wrapper = fileURLToPath(new URL("../run-hermes-cloud.mjs", import.meta.url));
+const runner = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const dispatch = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\dispatch-cloud.ps1";
+const fallback = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\ask-cloud.ps1";
+const issuePath = "/api/issues/synthetic-issue";
+const cloudRun = "run_" + "a".repeat(32);
+
+async function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "cloud-journal-test-"));
+  const cwd = join(root, "child");
+  mkdirSync(cwd);
+  // Isolated stand-in for the external PC ESTOP library, not a production guard change.
+  writeFileSync(join(root, "protect-ward-flow.mjs"), `import { existsSync } from "node:fs";
+export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) });\n`);
+  writeFileSync(join(cwd, dispatch), "synthetic");
+  writeFileSync(join(cwd, fallback), "synthetic");
+  writeFileSync(join(cwd, runner), `#!${process.execPath}
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes('-Health') ? 'health' : args.includes('-Status') ? 'status' :
+    args.includes('-ReceiptFile') ? 'submit' : 'fallback';
+  const res = await fetch(process.env.PAPERCLIP_API_URL + '/fixture/' + kind, {
+    method: 'POST', body: JSON.stringify({ plan: args[args.indexOf('-PlanId') + 1] })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  const issue = { id: "synthetic-issue", identifier: "TEST-1", title: "Synthetic assignment", description: "Synthetic task body",
+    status: "in_progress", statusVersion: 9, companyId: "synthetic-company", assigneeAgentId: "synthetic-agent", executionRunId: "wake-1" };
+  const cloud = [];
+  const writes = [];
+  const comments = [];
+  const reply = (res, body) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  const state = {
+    cwd, issue, cloud, writes, comments, health: true,
+    journal: join(cwd, ".paperclip", "cloud-dispatch-journal"),
+    status: () => ({ exitCode: 1 }),
+    send: ({ plan }) => ({ ok: true, status: "completed", run_id: cloudRun, plan_id: plan, reply: "Synthetic diagnostic" }),
+  };
+  const server = createServer(async (req, res) => {
+    if (req.url.startsWith("/fixture/")) {
+      const kind = req.url.split("/").at(-1);
+      let data = "";
+      for await (const chunk of req) data += chunk;
+      const args = JSON.parse(data);
+      cloud.push({ kind, ...args });
+      const body = kind === "health" ? { ok: state.onHealth ? state.onHealth() : state.health } :
+        kind === "status" ? state.status(args) : await state.send({ kind, ...args });
+      return reply(res, body);
+    }
+    if (req.method === "GET") {
+      return reply(res, req.url === issuePath ? issue : req.url.startsWith(`${issuePath}/comments?`) ? comments : []);
+    }
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    writes.push({ method: req.method, body });
+    if (state.rejectWrites) return res.writeHead(503).end();
+    if (body.comment || body.body) comments.unshift({ id: `c${writes.length}`, authorAgentId: issue.assigneeAgentId, body: body.comment || body.body });
+    return reply(res, {});
+  });
+  await new Promise((resolve, reject) => server.listen(0, "127.0.0.1", resolve).once("error", reject));
+  const children = new Set();
+  t.after(async () => {
+    for (const child of children) child.kill("SIGKILL");
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  });
+  state.start = (reason = "issue_assigned") => {
+    const child = spawn(process.execPath, [wrapper], { cwd, env: {
+      PATH: `${cwd}${delimiter}/usr/bin${delimiter}/bin`, HOME: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd,
+      PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic-key",
+      PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_AGENT_ID: issue.assigneeAgentId,
+      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+    } });
+    children.add(child);
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    const result = new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code, signal) => { children.delete(child); resolve({ code, signal, stderr }); });
+    });
+    return { child, result };
+  };
+  return state;
+}
+
+for (const kind of ["submit", "fallback"]) {
+  test(`a crash after ${kind} acceptance parks the next wake across issue versions`, { timeout: 45_000, skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.health = kind === "submit";
+    let accept, release;
+    const accepted = new Promise(resolve => { accept = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    const normalSend = f.send;
+    f.send = async args => { accept(); await gate; return normalSend(args); };
+    const original = f.start();
+    await Promise.race([accepted, original.result.then(result => assert.fail(`exited before send: ${JSON.stringify(result)}`))]);
+    const [reservation, ...others] = readdirSync(f.journal);
+    assert.deepEqual(others, []);
+    assert.match(reservation, /^[0-9a-f]{64}\.json$/);
+    const metadata = JSON.parse(readFileSync(join(f.journal, reservation), "utf8"));
+    assert.deepEqual(Object.keys(metadata).sort(), ["issueVersion", "planHash", "reservedAt", "role", "transport"]);
+    assert.equal(metadata.role, "execution");
+    assert.equal(metadata.transport, kind === "submit" ? "api" : "inbox");
+    assert.equal(metadata.issueVersion, 9);
+    assert.match(metadata.planHash, /^[0-9a-f]{64}$/);
+    const overlap = await f.start().result;
+    assert.equal(overlap.code, 1);
+    assert.match(overlap.stderr, /parked/);
+    original.child.kill("SIGKILL");
+    release();
+    assert.equal((await original.result).signal, "SIGKILL");
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.cloud.filter(call => call.kind === kind).length, 1);
+    f.issue.statusVersion += 1;
+    f.issue.executionRunId = "wake-2";
+    const restart = await f.start().result;
+    assert.equal(f.cloud.filter(call => call.kind === kind).length, 1, "restart must not send again");
+    assert.notEqual(restart.code, 0);
+    assert.match(restart.stderr, /parked|reconcil/i);
+    if (kind === "submit") {
+      const oldPlan = f.cloud.find(call => call.kind === "submit").plan;
+      f.issue.status = "in_review";
+      f.issue.executionState = { status: "pending", currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: f.issue.assigneeAgentId },
+        returnAssignee: { agentId: "synthetic-other-executor" } };
+      f.comments.push({ id: "old-executor", authorAgentId: f.issue.assigneeAgentId,
+        body: `[hermes-cloud] Cloud run ${cloudRun} is still running.\n[hermes-cloud-dispatch] plan=${oldPlan} issueVersion=9` });
+      f.send = args => ({ ...normalSend(args), run_id: "run_" + "b".repeat(32) });
+      const review = await f.start("execution_review_requested").result;
+      assert.equal(review.code, 0, review.stderr);
+      const reviewPlan = f.cloud.filter(call => call.kind === "submit").at(-1).plan;
+      assert.match(reviewPlan, /^PAPERCLIP-REVIEW-/);
+      assert.notEqual(reviewPlan, oldPlan);
+      assert.equal(f.cloud.some(call => call.kind === "status"), false);
+      assert.equal(f.writes.length, 0, "transport output is not a review decision");
+      assert.deepEqual(readdirSync(f.journal), [reservation]);
+    }
+  });
+}
+
+for (const kind of ["submit", "fallback"]) {
+  test(`failed ${kind} exits nonzero after a successful blocked write`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.health = kind === "submit";
+    f.send = () => ({ exitCode: 7 });
+    const result = await f.start().result;
+    assert.equal(result.code, 1, result.stderr);
+    assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
+    assert.equal(f.cloud.filter(call => call.kind === kind).length, 1);
+    assert.equal(readdirSync(f.journal).length, 1);
+  });
+}
+
+test("a correlated completed receipt releases the reservation after reporting", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  const result = await f.start().result;
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(readdirSync(f.journal), []);
+});
+
+test("a refused board write retains the reservation and parks the next wake", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = true;
+  assert.equal((await f.start().result).code, 1);
+  assert.equal(f.writes.length, 1);
+  f.issue.statusVersion += 1;
+  f.issue.executionRunId = "wake-2";
+  const restart = await f.start().result;
+  assert.match(restart.stderr, /parked/);
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+});
+
+test("a pending marker that appears during health check prevents a fresh send", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.onHealth = () => {
+    f.comments.push({ id: "c1", authorAgentId: f.issue.assigneeAgentId,
+      body: `[hermes-cloud] Cloud run ${cloudRun} is still running.\n[hermes-cloud-dispatch] plan=ORIGINAL issueVersion=9` });
+    return true;
+  };
+  const result = await f.start().result;
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /parked/);
+  assert.deepEqual(f.cloud.map(call => call.kind), ["health"]);
+  assert.deepEqual(readdirSync(f.journal), []);
+});
+
+test("a logical API failure with process exit zero still exits nonzero after recording", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.send = () => ({ ok: false, http: 503 });
+  const result = await f.start().result;
+  assert.equal(result.code, 1);
+  assert.equal(f.writes[0].body.status, "blocked");
+  assert.equal(readdirSync(f.journal).length, 1);
+});
+
+test("a readable pending marker hands off to status-only reconciliation", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  let originalPlan;
+  f.send = ({ plan }) => {
+    originalPlan = plan;
+    return { ok: true, status: "running", run_id: cloudRun, plan_id: plan };
+  };
+  let completed = false;
+  f.status = () => ({ ok: true, status: completed ? "completed" : "running", run_id: cloudRun,
+    plan_id: originalPlan, reply: completed ? "Synthetic diagnostic" : "" });
+  const first = await f.start().result;
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(f.comments[0].body, /still running/);
+  assert.deepEqual(readdirSync(f.journal), []);
+  const before = f.cloud.length;
+  f.issue.statusVersion += 1;
+  f.issue.executionRunId = "wake-2";
+  completed = true;
+  const second = await f.start().result;
+  assert.equal(second.code, 0, second.stderr);
+  assert.deepEqual(f.cloud.slice(before).map(call => call.kind), ["status"]);
+  assert.match(f.comments[0].body, /diagnostic receipt/);
+});

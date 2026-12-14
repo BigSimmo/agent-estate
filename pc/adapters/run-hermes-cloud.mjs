@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
@@ -22,6 +22,7 @@ import {
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
+import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
 
 const POWERSHELL_EXE = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const DISPATCH_CLOUD_SCRIPT = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\dispatch-cloud.ps1";
@@ -463,9 +464,40 @@ async function main() {
     process.exit(2);
   }
 
-  // Check earlier Cloud work before any route that could submit new work.
+  // A missing receipt is not evidence of no submission. Check before routing.
+  let journal;
+  let releaseReservation;
+  const park = () => {
+    process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
+    process.exit(1);
+  };
+  try {
+    if (brief.issue?.id) {
+      journal = cloudDispatchJournal(brief.issue, reviewWake);
+      if (journal.occupied()) park();
+    }
+  } catch { park(); }
+  const reserve = async (transport, planId) => {
+    if (!journal) return;
+    try {
+      releaseReservation = journal.reserve(transport, planId);
+      if (!releaseReservation) park();
+      if (!reviewWake) {
+        // A concurrent wrapper may have handed off a pending run while this
+        // wake was checking transport health. Recheck under our reservation.
+        const currentHistory = await readCloudHistory(brief.issue.id);
+        if (!currentHistory || pendingCloudDispatchFromComments(currentHistory)) {
+          releaseReservation(); // This wake has not attempted submission.
+          process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
+          process.exit(1);
+        }
+      }
+    } catch { park(); }
+  };
+
+  // Executor comments never pick the run for a reviewer.
   let recentComments = [];
-  if (brief.issue?.id) {
+  if (brief.issue?.id && !reviewWake) {
     recentComments = await readCloudHistory(brief.issue.id);
     if (!recentComments) {
       process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
@@ -502,7 +534,10 @@ async function main() {
     process.exit(0);
   }
 
-  const planId = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
+  const executionPlan = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
+  const planId = reviewWake ? `PAPERCLIP-REVIEW-${createHash("sha256")
+    .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
+    .digest("hex")}` : executionPlan;
   const {
     PAPERCLIP_API_KEY: _runKey,
     HERMES_ROUTE_HOPS: _rHops,
@@ -566,6 +601,7 @@ async function main() {
     const observed = parseReceipt(res.stdout);
     if (res.exitCode === 0 && !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId)) receipt = observed;
   } else if (useApi) {
+    await reserve("api", planId);
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
     try {
       const taskFile = join(taskDir, "prompt.txt");
@@ -597,6 +633,7 @@ async function main() {
     const fallbackMs = Math.min(445_000, remainingMs - 30_000);
     if (fallbackMs >= 90_000) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
+      await reserve("inbox", planId);
       res = await execChecked({
         executable: POWERSHELL_EXE,
         args: [
@@ -615,9 +652,11 @@ async function main() {
   // because it reads the full handoff (with comments) and its own list. Say so plainly instead of the generic
   // "did not return a verified result". The filter itself is unchanged: nothing more or less is blocked.
   if (!pendingDispatch && useApi && receipt?.transport === "guard" && receipt?.blocked) {
+    // Explicit pre-submit refusal, not an ambiguous transport failure.
+    try { releaseReservation?.(); } catch { park(); }
     const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
     process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);
-    // Mark the issue blocked and exit 0 once reported, like the normal failure path: a failed (non-zero) run
+    // Mark the issue blocked and exit 0 once reported for this explicit guard disposition: a failed (non-zero) run
     // locks the issue (legacy_execution_requires_reconciliation), which would stop the reworded re-dispatch.
     const reported = brief.issue?.id
       ? await reportRunResult(
@@ -642,6 +681,7 @@ async function main() {
   }
 
   const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
+  const transportFailed = res?.exitCode !== 0 || res?.timedOut;
   let relayed = 0;
   let relayRefusal = "";
   // Josh's approval relayed from his Claude chat (13 Dec 2026): answer a waiting MCP prompt once when a comment he
@@ -693,16 +733,36 @@ async function main() {
       if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
-  const { note, transport, exitCode, outcome } = await reportCloudResult(brief, {
+  const { note, transport, exitCode: reportExitCode, outcome, reported } = await reportCloudResult(brief, {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, relayRefusal, relayed,
     envelope: route.routePresent ? route.envelope : undefined,
   });
+  const provedReceipt = res?.exitCode === 0 && !res.timedOut && (useApi
+    ? successfulReceipt(receipt) && matchesCloudDispatch(receipt, acceptedRunId, planId)
+    : Boolean(res.stdout?.trim()));
+  if (releaseReservation && reported) {
+    let handedOff = false;
+    if (!provedReceipt && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
+      // Reporting may return success without writing if ownership changed.
+      const history = await readCloudHistory(brief.issue.id);
+      const observed = pendingCloudDispatchFromComments(history);
+      handedOff = observed?.runId === acceptedRunId && observed.planId === planId &&
+        observed.statusVersion === brief.issue.statusVersion;
+    }
+    if (provedReceipt || handedOff) {
+      try { releaseReservation(); } catch { park(); }
+    }
+  }
+  const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&
+    ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(receipt.status);
+  const failed = transportFailed || !(provedReceipt || receivedPending);
+  const exitCode = failed ? 1 : reportExitCode;
 
   recordBridgeTelemetry({
     adapter: "run-hermes-cloud",
     model: "hermes-cloud",
     transport,
-    outcome,
+    outcome: failed && outcome !== "timed_out" && outcome !== "report_failed" ? "transport_failed" : outcome,
     exitCode,
     durationMs: Date.now() - startedAt,
     issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
