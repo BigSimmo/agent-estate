@@ -85,12 +85,12 @@ export function assignmentEvidencePlan(issue, runId = issue?.checkoutRunId ?? is
   const acceptance = declared.length ? undefined : acceptanceItems(description);
   const listedCriteria = declared.length ? declared : acceptance?.items;
   // A shorter rubric cannot account for every explicit step in the title.
-  if (declared.length || listedCriteria?.length > 1) {
+  if (listedCriteria?.length > 1) {
     return { criteria: listedCriteria, ambiguous: Boolean(acceptance?.numberingGap) || listedCriteria.length < titlePlan.criteria.length, digest };
   }
-  if (acceptance) {
+  if (declared.length || acceptance) {
     const plan = coordinatedTitle(listedCriteria[0] ?? '');
-    return { criteria: plan.criteria, ambiguous: !listedCriteria.length || acceptance.numberingGap ||
+    return { criteria: plan.criteria, ambiguous: !listedCriteria.length || acceptance?.numberingGap ||
       plan.criteria.length < titlePlan.criteria.length || plan.ambiguous || titlePlan.ambiguous, digest };
   }
 

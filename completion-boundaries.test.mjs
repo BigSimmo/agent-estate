@@ -76,6 +76,12 @@ function check(name, issueFields, commands, expected) {
   });
 }
 check('control: current routine repair closes with one receipt', {title: 'Repair the sample menu'}, null, 'done');
+const compound = 'Compile the index and archive the report';
+for (const [format, fields] of Object.entries({structured: {acceptanceCriteria: [compound]}, markdown: {description: acceptance(compound)}})) {
+  const audit = {title: 'Nightly audit', ...fields};
+  check(`${format}: compound singleton cannot close on one receipt`, audit, null, 'in_review');
+  check(`${format}: compound singleton accepts two bound receipts`, audit, ['compile-index','archive-report'], 'done');
+}
 check('control: truly ambiguous either/or title goes to review', {title: 'Rebuild the index or archive the report'}, null, 'in_review');
 check('routine regression: one menu with a coordinated modifier', {title: 'Repair the login and logout menu'}, null, 'done');
 check('control: all three explicit steps close with three current receipts', {title: title3, description: acceptance(build, archive, backup)},
