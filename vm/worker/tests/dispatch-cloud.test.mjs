@@ -239,10 +239,19 @@ test("flow: -Status and -Health use the right payloads", async () => {
     const hl = await dispatch({ health: true, json: true }, h.opts);
     assert.deepEqual(h.sent[1], { mode: "health" });
     assert.equal(hl.result.mode, "health");
-    assert.equal(hl.result.cloud_health, "ok");
-    const direct = await dispatch({ health: true, json: true }, { ...h.opts, probeHealth: async () => ({ ok: true, status: "ok" }) });
-    assert.equal(direct.result.transport, "tailscale-https-443");
-    assert.equal(h.sent.length, 2);
+    assert.equal(hl.result.ok, false, "HTTPS unreachable fails the health check even when ssh answers");
+    assert.equal(hl.result.ssh_health, "ok");
+    assert.equal(hl.result.https_health, "fail");
+    const both = await dispatch({ health: true, json: true }, { ...h.opts, probeHealth: async () => ({ ok: true, status: "ok" }) });
+    assert.equal(h.sent.length, 3, "HTTPS ok still runs the ssh check with the dedicated key");
+    assert.equal(both.result.ok, true);
+    assert.equal(both.result.cloud_health, "ok");
+    assert.equal(both.result.ssh_health, "ok");
+    assert.equal(both.result.https_health, "ok");
+    const sshDown = await dispatch({ health: true, json: true }, { ...h.opts, probeHealth: async () => ({ ok: true, status: "ok" }),
+      runSsh: async () => ({ lines: [], stderr: "Permission denied (publickey).", accepted: null, rc: 255 }) });
+    assert.equal(sshDown.code, 1, "HTTPS ok but ssh denied must not pass");
+    assert.equal(sshDown.result.ok, false);
   } finally { h.done(); }
 });
 

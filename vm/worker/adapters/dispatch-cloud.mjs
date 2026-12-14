@@ -351,12 +351,11 @@ export async function dispatch(args, {
     if (args.file) promptText = readFile(args.file).trim();
   }
 
+  let httpsHealth = null;
   if (args.health) {
-    const direct = await probeHealth(env);
-    if (direct) {
-      const { ok: _o, transport: _t, elapsed_ms: _e, ...rest } = direct;
-      return finish({ ok: true, transport: "tailscale-https-443", elapsed_ms: elapsed(), ...rest, mode: "health", cloud_health: "ok" }, 0);
-    }
+    // The HTTPS check alone is not enough: runs go over SSH with the dedicated key, so -Health always exercises that
+    // path too (as whichever user runs this: the service user in the runbook) and fails if SSH fails.
+    httpsHealth = await probeHealth(env);
     payload = { mode: "health" };
   } else if (args.status) {
     payload = { mode: "status", run_id: String(args.status).trim() };
@@ -442,7 +441,12 @@ export async function dispatch(args, {
   }
   if (remote && typeof remote === "object") {
     const result = { transport: "ssh-api-8642", elapsed_ms: elapsed(), ...remote };
-    if (args.health) { result.mode = "health"; result.cloud_health = result.ok ? "ok" : "fail"; }
+    if (args.health) {
+      result.mode = "health"; result.cloud_health = result.ok ? "ok" : "fail";
+      result.ssh_health = result.ok ? "ok" : "fail";
+      result.https_health = httpsHealth ? "ok" : "fail";
+      if (!httpsHealth) { result.ok = false; result.cloud_health = "fail"; }
+    }
     if (result.status === "waiting_for_approval" || result.pending_controls) {
       return finish({ ...result, ok: true, needs_approval: true, waiting_for_approval: true, status: "waiting_for_approval" }, 0);
     }

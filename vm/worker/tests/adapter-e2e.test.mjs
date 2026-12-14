@@ -2,7 +2,7 @@
 // tailnet /health. Proves the VM path works with the unmodified PC adapter file. Linux only (the PC path is covered by
 // pc/adapters/tests); skipped on Windows.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -45,11 +45,21 @@ async function withFixture(fakeSshBody, fn) {
   }
 }
 
-const run = (env, prompt) => spawnSync(process.execPath, [ADAPTER, "--prompt", prompt], { env, encoding: "utf8", timeout: 60_000 });
+// Async on purpose: the fake tailnet /health server lives in this process's event loop, so a blocking spawnSync would
+// starve it and the child's health probe would time out.
+const run = (env, prompt) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, [ADAPTER, "--prompt", prompt], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = ""; let stderr = "";
+  child.stdout.on("data", (c) => { stdout += c; });
+  child.stderr.on("data", (c) => { stderr += c; });
+  const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("adapter timed out after 60s")); }, 60_000);
+  child.on("error", (err) => { clearTimeout(timer); reject(err); });
+  child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+});
 
 test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh and the reply comes back", linuxOnly, async () => {
   await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\necho '{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"E2E reply"}'`, async ({ env, dir, sshLog }) => {
-    const res = run(env, "Summarise the open pull requests for the estate repo.");
+    const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /Cloud run run_f{32} returned a result via ssh-api-8642/);
     const sent = JSON.parse(readFileSync(join(dir, "ssh.stdin"), "utf8"));
@@ -67,7 +77,7 @@ test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh an
 
 test("adapter + Linux dispatcher: the dispatch guard refusal is reported and nothing is sent", linuxOnly, async () => {
   await withFixture(`echo '{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"must not happen"}'`, async ({ env, dir }) => {
-    const res = run(env, "Please check the UMRN for this patient and report back.");
+    const res = await run(env, "Please check the UMRN for this patient and report back.");
     assert.equal(res.status, 2);
     assert.match(res.stderr, /PC dispatch guard refused the brief: patient_umrn/);
     assert.throws(() => readFileSync(join(dir, "ssh.stdin"), "utf8"), /ENOENT/, "ssh was never invoked with a payload");
@@ -79,7 +89,7 @@ test("adapter + Linux dispatcher: an ESTOP marker refuses before any network cal
     const control = join(dir, "control");
     spawnSync("mkdir", ["-p", control]);
     writeFileSync(join(control, "ESTOP"), '{"reason":"test"}');
-    const res = run(env, "Summarise the open pull requests for the estate repo.");
+    const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.notEqual(res.status, 0);
     assert.match(res.stderr + res.stdout, /route guard \(estop_freeze_active\)|estop/i);
     assert.throws(() => readFileSync(join(dir, "ssh.stdin"), "utf8"), /ENOENT/);
@@ -88,7 +98,7 @@ test("adapter + Linux dispatcher: an ESTOP marker refuses before any network cal
 
 test("adapter + Linux dispatcher: a run still going when ssh drops is reported as still running, never re-sent", linuxOnly, async () => {
   await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nexit 255`, async ({ env }) => {
-    const res = run(env, "Summarise the open pull requests for the estate repo.");
+    const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.notEqual(res.status, 0);
     assert.match(res.stdout + res.stderr, /still running|did not return a verified result|post_admission/i);
   });

@@ -23,34 +23,45 @@ Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset
 2. Josh's approval in his Claude chat (JOSH-APPROVAL v1, 14 Dec 2026, valid 7 days) covers: deploy of the worker and updated sidecar, a dedicated Hermes Cloud key, an OpenClaw Cloud device pairing for the VM, and switching the two seats. Anything outside that, including any Hermes Cloud guard change, needs a fresh yes.
 3. New secrets live only in the 1Password agent vault and, at runtime, in `/run/paperclip-secrets` (tmpfs, owned by `paperclip-worker`, mode 0400; the directory is `root:paperclip-worker` 0750. The reader refuses any group or other bit). They never go in code, env files, logs or comments.
 
+## Drain (before install, cutover and rollback)
+
+Restarting `paperclip-lease-sidecar` discards its in-memory remote-run records for **every** seat, not just the two cloud seats: a shim still polling gets `unknown_run` (404) and that run is lost. So before install step 6, the cutover and the rollback, drain all seats:
+
+1. Stop new submissions: pause the company's agents in Paperclip (or hold wakeups) so nothing new is queued. Do this for all seats, not only `hermes-cloud` and `openclaw-cloud`.
+2. Wait until nothing is leased: `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires) must show `"activeLeases": []`. Check every entry, whatever its agent. Recheck after a minute to make sure nothing was claimed in between.
+3. Make the change (install, cutover or rollback), then resume the agents.
+
+If a run cannot finish in reasonable time, wait; do not restart over it. Emergency only: restarting with a run in flight fails that run (see Roll back, step 4).
+
 ## Install (after approval)
 
-1. `sudo vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
+1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
 2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
 3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_USER`, `OPENCLAW_UPSTREAM_HOST`.
 4. Create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.
+   **Hermes Cloud side (key and config): signed bundle only.** The Hermes Cloud authorised-key entry and any config for the new dedicated key go to Hermes Cloud ONLY as a signed bundle from Josh's Claude chat, applied with the exact Apply line he gives. No live edits on Hermes Cloud, no always-allow, no Telegram or Desktop approval. If the cutover needs this and the bundle has not been applied, stop and set the issue blocked on Josh with the prepared bundle and Apply line.
 5. Add a worker key to the sidecar key store with `"profile": "cloud"` and agent `"*"` (hash only; the key value goes to the vault). Cloud-profile keys can claim only the two cloud seats.
-6. Deploy the updated sidecar files (step 1 does) and restart `paperclip-lease-sidecar`. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
+6. Drain all seats (section above), then deploy the updated sidecar files (step 1 does) and restart `paperclip-lease-sidecar`. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
 7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault.
 
 ## Verify (before cutover)
 
 - `systemctl start paperclip-cloud-worker`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
 - `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
-- `node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json`: tailnet health and SSH ping both ok.
+- `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key): `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
 - ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
 
 ## Cut over
 
-Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart the sidecar. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
+Drain all seats (section above). Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart the sidecar, then resume the agents. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
 
 ## Roll back (one setting)
 
 In-flight runs are not requeued. Releasing a remote-run lease marks that run `failed` (exit 1), and restarting the sidecar discards its in-memory remote-run records, so a shim still polling gets `unknown_run` (404) and the run is lost. Drain first:
 
-1. Pause new work for the two cloud seats in Paperclip (or wait for a quiet moment), then check no `hermes-cloud` or `openclaw-cloud` run is active (`GET /worker-leases` on the sidecar, or the Paperclip run list).
-2. Once idle: set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`. The PC worker claims the cloud seats again.
+1. Drain all seats (section above): stop new submissions and wait for `/worker-leases/status` to show no active leases, for every agent.
+2. Once idle: set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`. The PC worker claims the cloud seats again. Resume the agents.
 3. Then `systemctl stop paperclip-cloud-worker`. Stopping it releases any lease it still holds.
 4. If you must roll back with a run in flight (an emergency), accept that run fails; re-open or re-wake the affected issues afterwards. Check each for a half-finished Hermes Cloud or OpenClaw action before re-running.
 

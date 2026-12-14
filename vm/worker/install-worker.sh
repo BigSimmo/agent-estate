@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the cloud worker files on the Paperclip VM (JOSA-560). NOT run by the build: deploying is a separate step
 # that needs Josh's approval and an independent review of this change first (see docs/paperclip-cloud-worker-runbook.md).
-# Usage (from the repository root, as root):  vm/worker/install-worker.sh [--dry-run]
+# Usage (from the repository root, as root):  sudo vm/worker/install-worker.sh [--dry-run]   (or: sudo bash vm/worker/install-worker.sh)
 set -euo pipefail
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 run() { if [ "$DRY" = 1 ]; then echo "+ $*"; else "$@"; fi; }
@@ -16,7 +16,7 @@ run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$W/"
 run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$W/adapters/"
 # The shared PC adapters run unchanged on Linux (platform branches inside them).
-for f in paperclip-run-helper.mjs run-hermes-cloud.mjs run-openclaw.mjs owner-approval.mjs openclaw-dpapi-task.py; do
+for f in paperclip-run-helper.mjs run-hermes-cloud.mjs run-openclaw.mjs openclaw-rewake.mjs owner-approval.mjs openclaw-dpapi-task.py; do
   run install -m 0644 "$ROOT/pc/adapters/$f" "$W/adapters/"
 done
 # The worker imports ../services/*, which resolves to /opt/paperclip/services (already deployed beside the sidecar).
