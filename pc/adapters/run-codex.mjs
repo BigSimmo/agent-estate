@@ -19,6 +19,8 @@ const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
   "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
 const DEFAULT_CODEX_MODEL = "gpt-6.2-sol";
+// Preserve JOSA-636 installed routing for review and read-only tasks.
+const LIGHT_CODEX_MODEL = "gpt-6-luna";
 const DEFAULT_CODEX_REASONING_EFFORT = "medium";
 
 function hasCliFlag(args, flagNames) {
@@ -46,7 +48,7 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
 
-  const model = process.env.PAPERCLIP_CODEX_MODEL?.trim() || DEFAULT_CODEX_MODEL;
+  let model = process.env.PAPERCLIP_CODEX_MODEL?.trim() || DEFAULT_CODEX_MODEL;
   const reasoningEffort =
     process.env.PAPERCLIP_CODEX_REASONING_EFFORT?.trim() || DEFAULT_CODEX_REASONING_EFFORT;
   const unsafeBypass = process.env.PAPERCLIP_CODEX_UNSAFE_BYPASS === "1";
@@ -115,6 +117,10 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
+  const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
+  if (lightRun && !process.env.PAPERCLIP_CODEX_MODEL?.trim()) {
+    model = LIGHT_CODEX_MODEL;
+  }
 
   const guard = hasSensitiveContent(prompt);
   if (guard.blocked) {
