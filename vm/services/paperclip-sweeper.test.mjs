@@ -176,7 +176,9 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   const task = (id, fields = {}) => ({ id, identifier: `JOSA-${id}`, title: `Task ${id}`, status: 'backlog', ...fields });
   const issues = [
     task('daily', { title: 'Daily brief', projectId }),
-    task('1', { assigneeUserId: 'josh', description: 'Recommended answer: Approve this draft\nPrivate raw description' }),
+    task('1', { assigneeUserId: 'josh', kvLabels: { recommended: 'Approve this draft' }, description: 'Private raw description' }),
+    task('15', { kvLabels: { needs: 'josh' }, description: 'Recommended answer: Leaky free text' }),
+    task('16', { kvLabels: { needs: 'josh', recommended: 'x'.repeat(300) } }),
     task('2', { status: 'blocked', unblockDescriptor: { owner: 'board' }, updatedAt: '2026-12-06T00:00:00Z' }),
     ...['3', '4', '5', '6'].map((id) => task(id, { kvLabels: { needs: 'josh' } })),
     task('8', { assigneeUserId: 'other-user', blockedByIssueIds: ['2', '2'] }),
@@ -187,14 +189,16 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
     task('13', { title: 'Patient: Jane Citizen A1234567', kvLabels: { needs: 'josh' }, blockedByIssueIds: [] }),
   ];
   const done = task('14', { status: 'done', assigneeAgentId: 'agent', completedAt: '2026-12-12T22:00:00Z' });
+  const noProof = task('17', { status: 'done', assigneeAgentId: 'agent', completedAt: '2026-12-12T22:30:00Z' });
   const proofId = '99999999-0000-4000-8000-000000000001';
   const { options, writes } = await mockSweep(t, {
-    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done] : issues,
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done, noProof] : issues,
     '/api/companies/company/projects': [{ id: projectId, name: 'Agent Ops' }],
     '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }],
     '/api/companies/company/heartbeat-runs': [{ agentId: 'agent', status: 'failed', finishedAt: '2026-12-12T22:00:00Z' }],
     '/api/issues/14/comments': [{ id: proofId, authorAgentId: 'agent', createdAt: '2026-12-12T21:00:00Z',
       body: '[PROOF] command=node exit_code=0\nRaw evidence must stay on the issue' }],
+    '/api/issues/17/comments': [{ authorAgentId: 'agent', createdAt: '2026-12-12T21:00:00Z', body: 'finished, no proof line' }],
     [route]: ({ method }) => method === 'GET' ? { statusCode: 404 } : { statusCode: 200 },
   });
   const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
@@ -209,10 +213,14 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   const body = first.morningBrief;
   assert.match(body, /Needs you\n1\. JOSA-2/);
   assert.match(body, /Recommended answer: Approve this draft/);
-  assert.match(body, /2 more/);
+  assert.match(body, /\d+ more/);
+  assert.doesNotMatch(body, /Leaky free text/);
+  assert.doesNotMatch(body, /x{141}/);
+  assert.match(body, /Recommended answer: x{140}\n/);
+  assert.match(body, /JOSA-17 .*\(no proof\)/);
   assert.match(body, /Deferred due\n- JOSA-9 .*2026-12-13/);
-  assert.match(body, new RegExp(`Done since yesterday\\n- JOSA-14 .*proof comment ${proofId}`));
-  assert.match(body, /codex — 1 \/ 1 \/ 0/);
+  assert.match(body, new RegExp(`Done since yesterday\\n- JOSA-17 .*\\(no proof\\)\\n- JOSA-14 .*proof comment ${proofId}`));
+  assert.match(body, /codex — 2 \/ 1 \/ 0/);
   assert.match(body, /Blocked more than 3 days\n- JOSA-2/);
   assert.match(body, /Useful idea/);
   assert.match(body, /AUD 45\.00 \/ AUD 60\.00 — 75% warning/);

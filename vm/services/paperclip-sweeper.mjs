@@ -421,11 +421,11 @@ function expiredTest(issue, nowMs) {
     (issueLabels(issue).includes('test') || /^\[test\]/i.test(issue.title || ''));
 }
 
-function briefText(value) {
+function briefText(value, max = 180) {
   const line = String(value ?? '').split(/\r?\n/, 1)[0];
   // Free-form mail and links belong on the original issue.
   if (/https?:\/\/|@|\b(?:mail|email|patient|subject|bearer|password|secret|api[_ -]?key)\b/i.test(line)) return '';
-  return redactForStoreSend(line).slice(0, 180).replace(/[<>&\[\]\\`*_~]/g, (ch) => '\\' + ch);
+  return redactForStoreSend(line).slice(0, max).replace(/[<>&\[\]\\`*_~]/g, (ch) => '\\' + ch);
 }
 
 function issueLine(issue) {
@@ -459,12 +459,13 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
     Number.isFinite(Date.parse(i.kvLabels.revisit)) &&
     new Date(i.kvLabels.revisit).toISOString().slice(0, 10) === i.kvLabels.revisit &&
     i.kvLabels.revisit <= dateStr);
-  const doneLine = ({ issue, proof }) => `${issueLine(issue)} — proof comment ${proof.id}`;
+  const doneLine = ({ issue, proof }) => `${issueLine(issue)} — ${proof ? `proof comment ${proof.id}` : '(no proof)'}`;
   const lines = [`# Morning brief — ${dateStr}`];
   const section = (title, entries) => lines.push('', `## ${title}`, ...(entries.length ? entries : ['- None']));
   const needsLines = needs.slice(0, 5).map((issue, index) => {
-    const answer = issue.visibility !== 'private' && briefText(issue.kvLabels?.recommendedAnswer ??
-      issue.description?.match(/^\s*(?:[-*]\s+)?(?:\*\*)?Recommended answer(?:\*\*)?\s*:\s*(?:\*\*)?([^\r\n]+)/im)?.[1]);
+    // Only structured kvLabels may supply a recommendation; never mine free-text descriptions.
+    const answer = issue.visibility !== 'private' &&
+      briefText(issue.kvLabels?.recommended ?? issue.kvLabels?.recommendedAnswer, 140);
     return `${index + 1}. ${issueLine(issue)}${answer ? ` — Recommended answer: ${answer}` : ''}`;
   });
   if (needs.length > 5) needsLines.push(`- ${needs.length - 5} more`);
@@ -522,7 +523,7 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
       throw new Error(`Morning brief proof lookup failed (HTTP ${comments.statusCode})`);
     }
     const proof = proofReference(comments.json, issue, Math.max(cutoff, Date.parse(issue.createdAt) || 0), nowMs);
-    if (proof) completed.push({ issue, proof, at });
+    completed.push({ issue, proof: proof || null, at });
   }
   completed.sort((a, b) => b.at - a.at || issueLine(a.issue).localeCompare(issueLine(b.issue)));
   const current = issues.filter((issue) => issue.id !== target.id);
