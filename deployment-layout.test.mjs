@@ -1,0 +1,34 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, copyFileSync, constants, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const shared = 'paperclip-completion-evidence.mjs';
+const source = name => new URL(`./vm/services/${name}`, import.meta.url);
+function stage(label, files) {
+  const dir = mkdtempSync(join(tmpdir(), `${label}-`));
+  for (const [name, src] of files) copyFileSync(src, join(dir, name), constants.COPYFILE_EXCL);
+  return name => pathToFileURL(join(dir, name));
+}
+
+test('detached Windows adapter and VM sweeper both load the shipped evidence parser, not a repository fallback', async () => {
+  const helper = 'paperclip-run-helper.mjs';
+  const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], [shared,source(shared)]]);
+  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs'].map(name=>[name,source(name)]));
+  assert.deepEqual(readFileSync(pc(shared)),readFileSync(vm(shared)));
+  const { completionProof } = await import(pc(helper));
+  const { hasAssigneeProofSinceCheckout } = await import(vm('paperclip-sweeper.mjs'));
+  const issue = { id:'test', status:'blocked', title:'Check one result', assigneeAgentId:'a', checkoutRunId:'r' };
+  const receipt = '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment';
+  const activity = [{ action:'issue.checked_out', details:{checkoutRunId:'r'}, createdAt:'2026-01-01T00:00:00Z' }];
+  const proof = body => hasAssigneeProofSinceCheckout(issue, activity, [{authorAgentId:'a', createdByRunId:'r',createdAt:'2026-01-01T00:01:00Z', body}]);
+  assert.ok(completionProof(receipt,issue));
+  assert.equal(proof(receipt),true);
+  const pending = `Status: pending\n${receipt}`;
+  assert.ok(!completionProof(pending,issue));
+  assert.equal(proof(pending),false);
+  activity[0].details.checkoutRunId = 'prior';
+  assert.equal(proof(receipt),false);
+});
