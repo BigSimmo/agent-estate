@@ -423,14 +423,30 @@ export function classifyRewait(res) {
   return "retry_later";
 }
 
-const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
+// JOSA-560: the same adapter also runs on the Linux cloud VM (target cloud). The Windows paths below are unchanged.
+// On Linux there is no tray route; the gateway helper sits beside this file (openclaw-dpapi-task.py with the Linux
+// watchdog_gw.py) and the paired device key and cloud token are root-only files, loaded at boot from the
+// 1Password agent vault (see docs/paperclip-cloud-worker-runbook.md), not DPAPI blobs.
+const IS_WINDOWS = process.platform === "win32";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const NODE_EXE = IS_WINDOWS ? "C:\\Program Files\\nodejs\\node.exe" : process.execPath;
 const PY312_EXE = "C:\\Users\\joshs\\AppData\\Local\\Programs\\Python\\Python312\\python.exe";
-const PYTHON_EXE = existsSync(PY312_EXE) ? PY312_EXE : "python";
-const OPENCLAW_TASK_JS = "C:\\Users\\joshs\\Tools\\OpenClaw\\Integrations\\gateway\\openclaw_task.mjs";
-const TRAY_GATEWAYS_JSON = "C:\\Users\\joshs\\AppData\\Roaming\\OpenClawTray\\gateways.json";
-const DPAPI_TASK_PY = "C:\\Users\\joshs\\.paperclip\\adapters\\openclaw-dpapi-task.py";
-const DPAPI_DEVICE_FILE = "C:\\Users\\joshs\\Tools\\OpenClaw\\CloudConnection\\watchdog_device.dpapi";
-const DPAPI_CLOUD_KEY = "C:\\Users\\joshs\\Tools\\OpenClaw\\CloudConnection\\cloud-key.dpapi";
+const PYTHON_EXE = IS_WINDOWS ? (existsSync(PY312_EXE) ? PY312_EXE : "python") : "python3";
+const OPENCLAW_TASK_JS = IS_WINDOWS
+  ? "C:\\Users\\joshs\\Tools\\OpenClaw\\Integrations\\gateway\\openclaw_task.mjs"
+  : path.join(HERE, "openclaw_task.unavailable");
+const TRAY_GATEWAYS_JSON = IS_WINDOWS
+  ? "C:\\Users\\joshs\\AppData\\Roaming\\OpenClawTray\\gateways.json"
+  : path.join(HERE, "gateways.unavailable");
+const DPAPI_TASK_PY = IS_WINDOWS
+  ? "C:\\Users\\joshs\\.paperclip\\adapters\\openclaw-dpapi-task.py"
+  : path.join(HERE, "openclaw-dpapi-task.py");
+const DPAPI_DEVICE_FILE = IS_WINDOWS
+  ? "C:\\Users\\joshs\\Tools\\OpenClaw\\CloudConnection\\watchdog_device.dpapi"
+  : process.env.OPENCLAW_DEVICE_KEY_FILE || "/run/paperclip-secrets/openclaw-device.key";
+const DPAPI_CLOUD_KEY = IS_WINDOWS
+  ? "C:\\Users\\joshs\\Tools\\OpenClaw\\CloudConnection\\cloud-key.dpapi"
+  : process.env.OPENCLAW_CLOUD_TOKEN_FILE || "/run/paperclip-secrets/openclaw-cloud.token";
 
 // Single relay gateway (ws://127.0.0.1:18889) serves both local and cloud OpenClaw
 // personas via --from/--session routing; downstream scripts do not take --target.

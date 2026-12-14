@@ -7,8 +7,12 @@ import https from "node:https";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const BRIDGE_TELEMETRY_LOG = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl";
-const DEFAULT_HERMES_FREEZE_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
+// JOSA-560: the same file also runs on the Linux cloud VM (paperclip-cloud-worker). The Windows defaults below are
+// unchanged; on Linux the telemetry log and the emergency stop come from the VM's own paths / environment.
+const IS_WINDOWS = process.platform === "win32";
+const BRIDGE_TELEMETRY_LOG = process.env.PAPERCLIP_BRIDGE_TELEMETRY_LOG ||
+  (IS_WINDOWS ? "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl" : "/var/log/paperclip-worker/bridge-telemetry.jsonl");
+const DEFAULT_HERMES_FREEZE_DIR = IS_WINDOWS ? "C:\\Users\\joshs\\AppData\\Local\\hermes" : "/var/lib/paperclip-control";
 const ESTOP_CLI = "C:\\Users\\joshs\\ai-rules\\scripts\\estop.mjs";
 const ESTOP_CHECK_TIMEOUT_MS = 10_000;
 const ESTOP_CHECK_RETRY_TIMEOUT_MS = 30_000;
@@ -216,6 +220,32 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   // anything else (3 corrupt, crash, timeout, missing script) = stopped (fail closed).
   const estopPath = path.join(baseDir, "ESTOP");
   const reasonCode = existsSync(estopPath) ? "estop_freeze_active" : "stop_all_agents_freeze_active";
+  if (!IS_WINDOWS) {
+    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker is a plain file (paperclip-ops-common.mjs
+    // readEstop): any file there, readable or not, is a stop. HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
+    const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
+    try {
+      if (existsSync(cloudEstop)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+    } catch (err) {
+      return { frozen: true, reason: "estop_freeze_active", detail: `estop check failed: ${err?.message ?? err}` };
+    }
+    // The Hermes stop-all-agents hold, same rules as the PC: active holds block until expires_at; unreadable blocks.
+    const holdPath = path.join(baseDir, "scripts", "state", "stop-all-agents.json");
+    if (existsSync(holdPath)) {
+      try {
+        const hold = JSON.parse(readFileSync(holdPath, "utf8"));
+        if (hold && typeof hold === "object" && hold.active === true) {
+          const expMs = hold.expires_at ? Date.parse(String(hold.expires_at)) : NaN;
+          if (!(Number.isFinite(expMs) && Date.now() >= expMs)) {
+            return { frozen: true, reason: "stop_all_agents_freeze_active", detail: "stop-all-agents hold active" };
+          }
+        }
+      } catch {
+        return { frozen: true, reason: "stop_all_agents_freeze_active", detail: "stop-all-agents hold unreadable" };
+      }
+    }
+    return { frozen: false, reason: "" };
+  }
   // 13 Dec 2026: under heavy PC load (144 node.exe, CPU 100%) the 10 s check timed out and every dispatch was refused
   // as "stop_all_agents_freeze_active" with no stop in place. Still fail closed, but retry a timeout once with a longer
   // limit and label it honestly.

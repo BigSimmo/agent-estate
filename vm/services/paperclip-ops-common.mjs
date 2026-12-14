@@ -104,6 +104,8 @@ function hexEqual(a, b) {
  * Worker key store. File format (JSON, root:paperclip-auto 0640):
  * { "keys": [ { "id": "codex-2026-12", "agent": "codex", "sha256": "<hex>",
  *               "createdAt": "...", "expiresAt": "ISO", "revoked": false } ] }
+ * Optional "profile": "cloud" marks the VM cloud worker's key (it may claim only the cloud agents,
+ * see CLOUD_RUN_AGENTS in paperclip-lease-sidecar.mjs). Any other key is a PC worker key.
  * Reloaded automatically when the file's mtime changes.
  */
 export class WorkerKeyStore {
@@ -152,7 +154,13 @@ export class WorkerKeyStore {
       if (!Number.isFinite(exp)) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_without_expiry' };
       if (exp <= nowMs) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_expired' };
       // agent '*' = a whole-worker key (e.g. the PC worker serving several seats).
-      return { ok: true, keyId: k.id, agent: k.agent && k.agent !== '*' ? k.agent : null, expiresAt: k.expiresAt };
+      return {
+        ok: true,
+        keyId: k.id,
+        agent: k.agent && k.agent !== '*' ? k.agent : null,
+        profile: k.profile === 'cloud' ? 'cloud' : 'pc',
+        expiresAt: k.expiresAt,
+      };
     }
     return { ok: false, reason: 'unknown_key' };
   }

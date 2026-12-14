@@ -16,7 +16,9 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-CLOUD_CONNECTION_DIR = pathlib.Path(r"C:\Users\joshs\Tools\OpenClaw\CloudConnection")
+# JOSA-560: on the Linux cloud VM the gateway client (watchdog_gw.py) is deployed beside this file.
+CLOUD_CONNECTION_DIR = (pathlib.Path(r"C:\Users\joshs\Tools\OpenClaw\CloudConnection") if sys.platform == "win32"
+                        else pathlib.Path(__file__).resolve().parent)
 if str(CLOUD_CONNECTION_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUD_CONNECTION_DIR))
 

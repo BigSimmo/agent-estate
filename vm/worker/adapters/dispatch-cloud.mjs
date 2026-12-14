@@ -1,0 +1,471 @@
+#!/usr/bin/env node
+// Linux hand-off to Hermes Cloud: SSH over the tailnet -> /opt/data/bin/api-run (the :8642 API), for the VM cloud
+// worker (JOSA-560). Node port of the PC's dispatch-cloud.ps1 + _dispatch-cloud-api.py, with the same flags
+// (PowerShell style, case-insensitive), the same JSON receipt, and the same guard refusals, so the shared
+// run-hermes-cloud.mjs adapter drives it unchanged:
+//
+//   dispatch-cloud.mjs -From "Paperclip (CEO dispatch)" -PlanId id -Session slug -File prompt.txt -Wait -Json -TimeoutSec 450 -NoFallback
+//   dispatch-cloud.mjs -Status <run_id> -Json        poll an accepted run
+//   dispatch-cloud.mjs -Health -Json                 tailnet /health check, then an SSH ping
+//
+// Differences from the PC copy, all deliberate:
+//   * its own SSH key (HERMES_CLOUD_SSH_KEY_FILE) and its own caller-identity key (HERMES_CALLER_KEY_FILE): never the PC's;
+//   * the inbox fallback (ask-cloud) is not ported: -AllowInboxFallback is ignored, a pre-admission failure is reported;
+//   * the ESTOP check reads the cloud ESTOP marker (PAPERCLIP_ESTOP_FILE / HERMES_FREEZE_DIR) and fails closed.
+// No secret is read into a log line or a receipt. The prompt, the reply and the keys are never echoed on stderr.
+
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+// Deployed, the shared PC adapter files sit beside this one (install-adapters.sh copies them). In the repository
+// they live under pc/adapters, so fall back to that path for tests and local runs.
+const sharedHelper = existsSync(new URL("./paperclip-run-helper.mjs", import.meta.url))
+  ? "./paperclip-run-helper.mjs"
+  : "../../../pc/adapters/paperclip-run-helper.mjs";
+const { checkAndAdvanceRoute, checkFreezeMarker, normalizeAgentId } = await import(sharedHelper);
+
+export const DEFAULT_HEALTH_URL = "https://hermes-cloud-pc-persistent.tail24aece.ts.net/health";
+export const REMOTE_COMMAND = "/opt/data/bin/api-run";
+const PROTOCOL_VERSION = "hermes-id-v1";
+const DOMAIN_SEPARATOR = "HERMES-CALLER-IDENTITY-V1\n";
+const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
+
+// ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
+
+// _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
+const PCP = "pcp" + "_";
+const BEARER = "Bear" + "er";
+export const SENSITIVE_PATTERNS = [
+  ["paperclip_token", new RegExp(PCP, "i")],
+  ["bearer_literal", new RegExp(`${BEARER}\\s+[A-Za-z0-9._~+/=-]{6,}`, "i")],
+  ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
+  ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
+  ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
+  ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+  ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
+  ["patient_umrn", /\bumrn\b/i],
+  ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
+];
+
+// ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
+// rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
+export const LABEL_SPEC = {
+  patterns: { patient_umrn: String.raw`\bumrns?\b` },
+  patternFlags: "i",
+  clauseBoundary: String.raw`[.;:!?\n]`,
+  maxClauseChars: 240,
+  cueWindowWords: 8,
+  exclusionCue: String.raw`\b(?:no|never|not|nor|without|exclud(?:e|es|ed|ing)|except|avoid(?:s|ing)?|don['’]t|do\s+not|must\s+not)\b`,
+  dataVeto: String.raw`\d{4,}|@|https?://|["“”]|\b(?:from|says|said|wrote|writes|subject|re|regarding|attached|dear)\b`,
+  nameVeto: String.raw`\b(?:Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z]|\b[A-Z][A-Za-z'’-]*\s+[A-Z][A-Za-z'’-]*\b`,
+};
+
+function labelContext(spec = LABEL_SPEC) {
+  return {
+    names: new Set(Object.keys(spec.patterns)),
+    patterns: Object.values(spec.patterns).map((src) => new RegExp(src, `g${spec.patternFlags.includes("i") ? "i" : ""}`)),
+    boundary: new RegExp(spec.clauseBoundary, "g"),
+    maxClause: spec.maxClauseChars,
+    window: spec.cueWindowWords,
+    cue: new RegExp(spec.exclusionCue, "i"),
+    dataVeto: new RegExp(spec.dataVeto, "i"),
+    nameVeto: new RegExp(spec.nameVeto),
+  };
+}
+
+function isExclusionMention(ctx, text, start, end) {
+  let left = 0;
+  for (const m of text.slice(0, start).matchAll(ctx.boundary)) left = m.index + m[0].length;
+  const rest = text.slice(end).search(new RegExp(ctx.boundary.source));
+  const right = rest === -1 ? text.length : end + rest;
+  const clause = text.slice(left, right);
+  if (!clause.trim() || clause.length > ctx.maxClause) return false;
+  let stripped = clause;
+  for (const rx of ctx.patterns) stripped = stripped.replace(rx, " ");
+  if (ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
+  const words = clause.slice(0, start - left).match(/[\p{L}\p{N}_'’-]+/gu) || [];
+  if (!words.length) return false;
+  return ctx.cue.test(words.slice(-ctx.window).join(" "));
+}
+
+/** Name of the first pattern that blocks `text`, or null. Any internal error falls back to the strict search. */
+export function checkSensitive(text, patterns = SENSITIVE_PATTERNS) {
+  const input = String(text ?? "");
+  try {
+    const ctx = labelContext();
+    for (const [name, rx] of patterns) {
+      const g = new RegExp(rx.source, rx.flags.includes("g") ? rx.flags : `${rx.flags}g`);
+      for (const m of input.matchAll(g)) {
+        if (ctx.names.has(name) && isExclusionMention(ctx, input, m.index, m.index + m[0].length)) continue;
+        return name;
+      }
+    }
+    return null;
+  } catch {
+    for (const [name, rx] of patterns) if (new RegExp(rx.source, rx.flags.replace("g", "")).test(input)) return name;
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- caller identity (hermes-id-v1 HMAC envelope)
+
+export class CallerIdentityError extends Error {
+  constructor(statusCode, reason, message = "") {
+    super(`[${statusCode}:${reason}] ${message || reason}`);
+    this.statusCode = statusCode;
+    this.reason = reason;
+  }
+}
+
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** Python json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=True) for a flat object. */
+export function canonicalSigningBytes(fields) {
+  const sorted = Object.fromEntries(Object.keys(fields).sort().map((k) => [k, fields[k]]));
+  return Buffer.from(DOMAIN_SEPARATOR + asciiJson(sorted), "utf8");
+}
+
+export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Date.now() } = {}) {
+  const norm = normalizeAgentId(sender);
+  if (!norm) throw new CallerIdentityError(403, "missing_sender", "Sender label is required");
+  const file = String(keyFile || env.HERMES_CALLER_KEY_FILE || "").trim();
+  if (!file) throw new CallerIdentityError(401, "missing_caller_key", "Configure HERMES_CALLER_KEY_FILE");
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    throw new CallerIdentityError(401, existsSync(file) ? "malformed_keyring" : "missing_keyring_file", "Caller keyring unreadable");
+  }
+  const ring = data && typeof data === "object" ? (data.keys && typeof data.keys === "object" ? data.keys : data) : {};
+  for (const [kid, entry] of Object.entries(ring)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.active === false) continue;
+    if (entry.expires_at != null && Math.floor(nowMs / 1000) >= Number(entry.expires_at)) continue;
+    const senders = Array.isArray(entry.allowed_senders) ? entry.allowed_senders : entry.sender ? [entry.sender] : [];
+    if (!senders.map(normalizeAgentId).includes(norm)) continue;
+    let secret;
+    if (typeof entry.secret_hex === "string") {
+      if (!HEX_SECRET_RE.test(entry.secret_hex.trim())) throw new CallerIdentityError(401, "invalid_key_format", "Malformed hex key");
+      secret = Buffer.from(entry.secret_hex.trim(), "hex");
+    } else {
+      secret = Buffer.from(String(entry.secret ?? "").trim(), "utf8");
+    }
+    if (secret.length < 16) throw new CallerIdentityError(401, "weak_or_empty_key", "Caller HMAC key must be at least 16 bytes");
+    return { keyId: String(kid).trim(), secret };
+  }
+  throw new CallerIdentityError(403, "sender_key_not_found", `No active signing key bound to sender ${JSON.stringify(norm)}`);
+}
+
+export function signDispatchPayload({ sender, promptText, correlationId = "", idempotencyKey = "", target = "hermes-cloud",
+  transport = "ssh-api-8642", key, nowMs = Date.now(), nonce = null }) {
+  const claimedFrom = String(sender || "").trim();
+  const normSender = normalizeAgentId(claimedFrom);
+  if (!normSender) throw new CallerIdentityError(403, "missing_sender", "Sender label is required");
+  const nonceVal = nonce ?? randomBytes(18).toString("base64url");
+  if (!NONCE_RE.test(nonceVal)) throw new CallerIdentityError(401, "malformed_nonce", "Nonce must match ^[A-Za-z0-9_-]{16,128}$");
+  const fields = {
+    version: PROTOCOL_VERSION,
+    sender: normSender,
+    claimed_from: claimedFrom,
+    key_id: key.keyId,
+    timestamp: Math.floor(nowMs / 1000),
+    nonce: nonceVal,
+    body_sha256: createHash("sha256").update(String(promptText), "utf8").digest("hex"),
+    target: String(target || "").trim(),
+    transport: String(transport || "").trim(),
+    correlation_id: String(correlationId || "").trim(),
+    idempotency_key: String(idempotencyKey || "").trim(),
+  };
+  const signature = createHmac("sha256", key.secret).update(canonicalSigningBytes(fields)).digest("hex");
+  return { ...fields, signature };
+}
+
+// ---------------------------------------------------------------- argument parsing (PowerShell-style flags)
+
+const VALUE_FLAGS = new Set(["task", "prompt", "file", "from", "planid", "session", "idempotencykey", "receiptfile", "status",
+  "correlationid", "routehops", "routevisited", "routemode", "timeoutsec", "budgetsec"]);
+const SWITCH_FLAGS = new Set(["wait", "nowait", "dryrun", "health", "json", "nofallback", "allowinboxfallback"]);
+
+export function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const m = /^-{1,2}([A-Za-z]+)$/.exec(arg);
+    if (!m) throw new Error(`unexpected argument: ${arg}`);
+    const key = m[1].toLowerCase();
+    if (SWITCH_FLAGS.has(key)) out[key] = true;
+    else if (VALUE_FLAGS.has(key)) {
+      if (i + 1 >= argv.length) throw new Error(`missing value for -${m[1]}`);
+      out[key] = argv[(i += 1)];
+    } else throw new Error(`unknown flag: ${arg}`);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- transport
+
+function atomicWrite(file, data) {
+  if (!file) return;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(data), "utf8");
+    renameSync(tmp, file);
+  } catch (err) {
+    process.stderr.write(`[warn] write_receipt failed: ${err?.code || "error"}\n`);
+  }
+}
+
+export function sshArgs(env = process.env) {
+  const host = String(env.HERMES_CLOUD_SSH_HOST || "hermes-cloud").trim() || "hermes-cloud";
+  const user = String(env.HERMES_CLOUD_SSH_USER || "").trim();
+  const keyFile = String(env.HERMES_CLOUD_SSH_KEY_FILE || "").trim();
+  const known = String(env.HERMES_CLOUD_SSH_KNOWN_HOSTS || "").trim();
+  const args = [
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "Compression=no", "-o", "GSSAPIAuthentication=no",
+    "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
+  ];
+  // The VM's own key only: never an agent, never a default identity from the service user's home.
+  if (keyFile) args.push("-i", keyFile, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none");
+  if (known) args.push("-o", `UserKnownHostsFile=${known}`, "-o", "StrictHostKeyChecking=yes");
+  args.push(user ? `${user}@${host}` : host, REMOTE_COMMAND);
+  return args;
+}
+
+async function probeDirectHealth(env, timeoutMs = 5000) {
+  let url = String(env.HERMES_CLOUD_HEALTH_URL || env.HERMES_CLOUD_LOOPBACK_URL || DEFAULT_HEALTH_URL).trim().replace(/\/+$/, "");
+  if (!url) return null;
+  if (!url.endsWith("/health")) url += "/health";
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (res.status !== 200) return null;
+    const raw = (await res.text()).trim();
+    const body = raw ? JSON.parse(raw) : {};
+    if (body && typeof body === "object" && (body.ok === true || ["ok", "healthy"].includes(String(body.status ?? "").toLowerCase()))) return body;
+  } catch {
+    /* unreachable or not JSON: not healthy */
+  }
+  return null;
+}
+
+/** Run /opt/data/bin/api-run over ssh with `payload` on stdin; returns the lines it printed. */
+export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn, onAccepted = () => {} }) {
+  return new Promise((resolve) => {
+    const lines = [];
+    let stderr = "";
+    let accepted = null;
+    let settled = false;
+    let timedOut = false;
+    const child = spawnFn(env.HERMES_CLOUD_SSH_EXE || "ssh", sshArgs(env), { stdio: ["pipe", "pipe", "pipe"], shell: false });
+    const finish = (extra) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ lines, stderr: stderr.trim(), accepted, timedOut, ...extra });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      finish({ rc: null });
+    }, timeoutSec * 1000);
+    timer.unref?.();
+    let buf = "";
+    child.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const s = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (s.startsWith("RUN_ACCEPTED:")) {
+          try {
+            const parsed = JSON.parse(s.slice("RUN_ACCEPTED:".length));
+            if (parsed && typeof parsed === "object") { accepted = parsed; onAccepted(parsed); }
+          } catch { /* ignore a malformed marker */ }
+        } else if (s) lines.push(s);
+      }
+    });
+    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+    child.on("error", (err) => finish({ rc: null, error: err }));
+    child.on("close", (code) => {
+      const tail = buf.trim();
+      if (tail && !tail.startsWith("RUN_ACCEPTED:")) lines.push(tail);
+      finish({ rc: code });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+// ---------------------------------------------------------------- main flow (mirrors _dispatch-cloud-api.py main)
+
+function lastJson(lines) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try { return JSON.parse(lines[i]); } catch { /* try the previous line */ }
+  }
+  return null;
+}
+
+/**
+ * Returns { result, code }. `result` is the receipt object; `code` the process exit code.
+ * Everything that talks to the network or reads a secret is injectable so the guard paths are testable offline.
+ */
+export async function dispatch(args, {
+  env = process.env,
+  nowMs = Date.now,
+  runSsh = sshRun,
+  probeHealth = probeDirectHealth,
+  readFile = (f) => readFileSync(f, "utf8"),
+  freezeCheck = checkFreezeMarker,
+  routeCheck = checkAndAdvanceRoute,
+} = {}) {
+  const started = nowMs();
+  const elapsed = () => nowMs() - started;
+  const timeoutSec = Number.parseInt(args.timeoutsec ?? "180", 10) || 180;
+  const waitMode = !args.dryrun && !args.health && !args.status && (
+    args.wait ? true : args.nowait ? false : !(args.task && !args.prompt && !args.file));
+  const noWait = !waitMode;
+  const finish = (result, code = 0) => ({ result: { ...result, ms: elapsed() }, code });
+
+  let promptText = String(args.prompt ?? args.task ?? "").trim();
+  let payload;
+  let routeMeta = null;
+
+  if (!args.health && !args.status) {
+    const hasMsg = Boolean(String(args.prompt ?? "").trim() || String(args.task ?? "").trim() || args.file);
+    const mode = args.dryrun ? "dry-run" : "dispatch";
+    if (!hasMsg) return finish({ ok: false, mode, note: "rejected: -Prompt, -Task, or -File is required" }, 2);
+    if (!args.from || args.from.trim().length < 3) return finish({ ok: false, mode, note: 'rejected: -From "<agent>" is required' }, 2);
+    if (args.planid && !/^[A-Za-z0-9-]+$/.test(args.planid)) {
+      return finish({ ok: false, mode, note: "rejected: -PlanId may only contain letters, digits and hyphen" }, 2);
+    }
+    const freeze = freezeCheck({ env });
+    if (freeze.frozen) {
+      return finish({ ok: false, mode, estop: "active", note: `refused: emergency stop (ESTOP) - nothing sent to Hermes Cloud. ${freeze.detail || freeze.reason}` }, 10);
+    }
+    if (args.file) promptText = readFile(args.file).trim();
+  }
+
+  if (args.health) {
+    const direct = await probeHealth(env);
+    if (direct) {
+      const { ok: _o, transport: _t, elapsed_ms: _e, ...rest } = direct;
+      return finish({ ok: true, transport: "tailscale-https-443", elapsed_ms: elapsed(), ...rest, mode: "health", cloud_health: "ok" }, 0);
+    }
+    payload = { mode: "health" };
+  } else if (args.status) {
+    payload = { mode: "status", run_id: String(args.status).trim() };
+  } else {
+    if (!promptText) return finish({ ok: false, transport: "none", error: "Provide --health, --status, --prompt, or --file" }, 2);
+    const hit = checkSensitive(promptText);
+    if (hit) return finish({ ok: false, transport: "guard", blocked: true, reason: hit, error: `Blocked sensitive marker: ${hit}` }, 2);
+
+    const routeEnv = { ...env };
+    if ((args.correlationid ?? "").trim()) routeEnv.HERMES_CORRELATION_ID = args.correlationid.trim();
+    if ((args.routehops ?? "").trim() !== "") routeEnv.HERMES_ROUTE_HOPS = args.routehops.trim();
+    if ((args.routevisited ?? "").trim()) routeEnv.HERMES_ROUTE_VISITED = args.routevisited.trim();
+    const route = routeCheck({ caller: args.from, target: "hermes-cloud", mode: (args.routemode || "dispatch").trim().toLowerCase(), env: routeEnv, prompt: promptText });
+    if (!route.allowed) {
+      return finish({ ok: false, transport: "route-guard", blocked: true, reason: route.reason, error: `Blocked by route guard: ${route.reason}` }, 2);
+    }
+    routeMeta = {
+      correlation_id: route.nextEnv.HERMES_CORRELATION_ID,
+      hops: Number.parseInt(route.nextEnv.HERMES_ROUTE_HOPS, 10),
+      visited: String(route.nextEnv.HERMES_ROUTE_VISITED).split(",").map((v) => v.trim()).filter(Boolean).join(","),
+      mode: route.nextEnv.HERMES_ROUTE_MODE,
+      envelope: route.envelope,
+      ...(route.nextEnv.HERMES_NO_FURTHER_DISPATCH === "1" ? { no_further_dispatch: true } : {}),
+    };
+    if (args.dryrun) {
+      payload = { mode: "health" };
+    } else {
+      const idem = (args.idempotencykey ?? "").trim() || (args.planid?.trim() ? `plan-${args.planid.trim()}` : `pc-${randomUUID().replace(/-/g, "")}`);
+      let envelope;
+      try {
+        envelope = signDispatchPayload({
+          sender: args.from, promptText, correlationId: routeMeta.correlation_id, idempotencyKey: idem,
+          key: loadSigningKey(args.from, { env, nowMs: nowMs() }), nowMs: nowMs(),
+        });
+      } catch (err) {
+        if (!(err instanceof CallerIdentityError)) throw err;
+        return finish({ ok: false, transport: "caller-identity", blocked: true, status_code: err.statusCode, reason: err.reason, error: `Blocked by caller identity guard: ${err.reason}` }, 2);
+      }
+      payload = {
+        mode: "run", sender: envelope.sender, message: promptText, caller_identity: envelope,
+        session: String(args.session ?? "").trim(), idempotency_key: idem, wait: !noWait,
+        timeout_sec: Math.max(5, timeoutSec), route_meta: routeMeta,
+      };
+    }
+  }
+
+  const quick = args.health || args.status || noWait || args.dryrun;
+  const sshTimeout = quick ? 25 : Math.max(30, timeoutSec + 20);
+  const run = await runSsh(payload, {
+    timeoutSec: sshTimeout, env,
+    onAccepted: (acc) => atomicWrite(args.receiptfile, {
+      ok: false, transport: "ssh-api-8642", run_id: acc.run_id, session_id: acc.session_id, status: "running",
+    }),
+  });
+  const accepted = run.accepted;
+  const remote = lastJson(run.lines);
+  const transportErr = run.timedOut ? `TimeoutExpired: ssh timed out after ${sshTimeout}s` : run.error ? `${run.error.name}: ${run.error.message}` : null;
+
+  if (transportErr && accepted) {
+    return finish({
+      ok: false, transport: "ssh-api-8642", run_id: accepted.run_id, session_id: accepted.session_id, status: "running", reply: "",
+      elapsed_ms: elapsed(), error: `post_admission_transport_interrupted: ${transportErr}`,
+      note: "Run already accepted on Hermes Cloud; check with -Status <run_id> (inbox fallback suppressed to prevent duplicate execution).",
+    }, 1);
+  }
+  if (transportErr) return finish({ ok: false, transport: "ssh-api-8642", elapsed_ms: elapsed(), error: transportErr }, 1);
+
+  if (remote && typeof remote.reply === "string" && remote.reply) {
+    const replyHit = checkSensitive(remote.reply);
+    if (replyHit) remote.reply = `[redacted by local secret/PHI guard (${replyHit})]`;
+  }
+  if (args.dryrun) {
+    const ok = Boolean(remote?.ok);
+    return finish({ ok, mode: "dry-run", transport: "ssh-api-8642", cloud_health: ok ? "ok" : "fail", elapsed_ms: elapsed() }, ok ? 0 : 1);
+  }
+  if (run.rc !== 0 && accepted) {
+    if (remote && typeof remote === "object") return finish({ transport: "ssh-api-8642", elapsed_ms: elapsed(), ...remote }, 1);
+    return finish({
+      ok: false, transport: "ssh-api-8642", run_id: accepted.run_id, session_id: accepted.session_id, status: "running", reply: "",
+      elapsed_ms: elapsed(), error: run.stderr.slice(0, 300) || `ssh exit ${run.rc}`,
+      note: "Run already accepted on Hermes Cloud; check with -Status <run_id> (inbox fallback suppressed to prevent duplicate execution).",
+    }, 1);
+  }
+  if (remote && typeof remote === "object") {
+    const result = { transport: "ssh-api-8642", elapsed_ms: elapsed(), ...remote };
+    if (args.health) { result.mode = "health"; result.cloud_health = result.ok ? "ok" : "fail"; }
+    if (result.status === "waiting_for_approval" || result.pending_controls) {
+      return finish({ ...result, ok: true, needs_approval: true, waiting_for_approval: true, status: "waiting_for_approval" }, 0);
+    }
+    return finish(result, result.ok ? 0 : 1);
+  }
+  return finish({ ok: false, transport: "ssh-api-8642", elapsed_ms: elapsed(), error: (run.stderr || `ssh exit ${run.rc}`).slice(0, 400) }, 1);
+}
+
+async function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stdout.write(`${asciiJson({ ok: false, note: `rejected: ${err.message}` })}\n`);
+    process.exit(2);
+  }
+  const { result, code } = await dispatch(args);
+  const text = args.json
+    ? asciiJson(result)
+    : Object.entries(result).map(([k, v]) => `${k.padEnd(14)} ${typeof v === "object" ? JSON.stringify(v) : v}`).join("\n");
+  process.stdout.write(`${text}\n`);
+  process.exitCode = code;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) await main();

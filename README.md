@@ -52,6 +52,17 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
+| `vm/worker/fetch-cloud-secrets.sh` | `/opt/paperclip/worker/fetch-cloud-secrets.sh` |
+| `vm/worker/adapters/dispatch-cloud.mjs` | `/opt/paperclip/worker/adapters/dispatch-cloud.mjs` |
+| `vm/worker/adapters/watchdog_gw.py` | `/opt/paperclip/worker/adapters/watchdog_gw.py` |
+| `vm/worker/systemd/paperclip-cloud-worker.service` | `/etc/systemd/system/paperclip-cloud-worker.service` |
+| `vm/worker/systemd/cloud-worker.env.example` | `/etc/paperclip/cloud-worker.env (first install only)` |
+| `vm/worker/cloud-secrets.map.example` | `template for /etc/paperclip/cloud-secrets.map (not installed)` |
+| `vm/worker/install-worker.sh` | `run once from the repository; not deployed` |
+| pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC paths above` |
+
+The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
 
 ## Import exclusions
 

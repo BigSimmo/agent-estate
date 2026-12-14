@@ -1,0 +1,59 @@
+# Paperclip cloud worker: install, verify, roll back (JOSA-560, phase 1)
+
+Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only. Nothing here has been deployed.
+
+## What changed
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Cloud worker | `vm/worker/paperclip-cloud-worker.mjs` | Same lease protocol as the PC worker: poll, 60 s heartbeat, 409/410 fencing kills the child, run timeout (exit 124), ESTOP check, stop (exit 143), sanitised run env, origin marking. Claims only the two seats; any other lease is handed back. |
+| systemd unit | `vm/worker/systemd/paperclip-cloud-worker.service` | Runs as `paperclip-worker`; secrets loaded by `ExecStartPre`. |
+| Sidecar | `vm/services/paperclip-lease-sidecar.mjs`, `paperclip-ops-common.mjs` | Worker keys carry `profile`. `cloud` keys claim only `hermes-cloud` and `openclaw-cloud`; all other keys are PC keys. |
+| Rollback switch | sidecar env `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` | `1` (default, also when unset) = the PC worker still claims the cloud seats. `0` = it does not. |
+| Hermes Cloud transport | `vm/worker/adapters/dispatch-cloud.mjs` | Node port of `dispatch-cloud.ps1` + `_dispatch-cloud-api.py`: same guard words and patterns, same still-running/collect logic (PRs 31, 34). SSH over the tailnet to `/opt/data/bin/api-run` with a new dedicated key. No inbox fallback. |
+| OpenClaw Cloud transport | `vm/worker/adapters/watchdog_gw.py` + `pc/adapters/openclaw-dpapi-task.py` | Linux gateway client. Device key and token are root-only files, not DPAPI. |
+| Shared adapters | `pc/adapters/run-hermes-cloud.mjs`, `run-openclaw.mjs`, `paperclip-run-helper.mjs` | Windows paths unchanged; Linux branches added. |
+| Install and secrets | `vm/worker/install-worker.sh`, `fetch-cloud-secrets.sh`, `cloud-secrets.map.example`, `systemd/cloud-worker.env.example` | |
+
+Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset) behaviour is exactly as before this change. The PC worker keeps the cloud seats until the cutover step below.
+
+## Preconditions (hard-line steps, each needs Josh's approval)
+
+1. An independent `REVIEW: APPROVE <sha>` from a non-author agent on this PR.
+2. Josh's approval in his Claude chat (JOSH-APPROVAL v1, 14 Dec 2026, valid 7 days) covers: deploy of the worker and updated sidecar, a dedicated Hermes Cloud key, an OpenClaw Cloud device pairing for the VM, and switching the two seats. Anything outside that, including any Hermes Cloud guard change, needs a fresh yes.
+3. New secrets live only in the 1Password agent vault and, at runtime, in `/run/paperclip-secrets` (tmpfs, `root:paperclip-worker` 0440). They never go in code, env files, logs or comments.
+
+## Install (after approval)
+
+1. `sudo vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
+2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
+3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_USER`, `OPENCLAW_UPSTREAM_HOST`.
+4. Create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.
+5. Add a worker key to the sidecar key store with `"profile": "cloud"` and agent `"*"` (hash only; the key value goes to the vault). Cloud-profile keys can claim only the two cloud seats.
+6. Deploy the updated sidecar files (step 1 does) and restart `paperclip-lease-sidecar`. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
+7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault.
+
+## Verify (before cutover)
+
+- `systemctl start paperclip-cloud-worker`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
+- `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
+- `node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json`: tailnet health and SSH ping both ok.
+- With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
+- ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
+
+## Cut over
+
+Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart the sidecar. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
+
+## Roll back (one setting)
+
+Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`; the PC worker claims the cloud seats again. Then `systemctl stop paperclip-cloud-worker`. A run in flight is released on stop and requeued by the sidecar. No data migration is involved.
+
+## Tests
+
+```
+node --test vm/worker/tests/*.test.mjs vm/services/*.test.mjs pc/adapters/tests/*.test.mjs
+python -I -m unittest discover -s vm/worker/tests -p "test_*.py"
+```
+
+Windows-only tests skip on Linux. The Python tests skip on Windows where they need Linux paths.

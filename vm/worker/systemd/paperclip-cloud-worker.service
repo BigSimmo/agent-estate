@@ -1,0 +1,26 @@
+[Unit]
+Description=Paperclip cloud worker (hermes-cloud + openclaw-cloud seats only; JOSA-560)
+After=network-online.target paperclip-lease-sidecar.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=paperclip-worker
+Group=paperclip-worker
+# Secrets are written to /run/paperclip-secrets (tmpfs, root-only) at every boot by fetch-cloud-secrets.sh.
+ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+ExecStart=/usr/bin/node /opt/paperclip/worker/paperclip-cloud-worker.mjs
+Restart=always
+RestartSec=5
+# Give a running agent time to hand its lease back on stop (the worker releases it on SIGTERM).
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperclip-worker /var/log/paperclip-worker
+ReadOnlyPaths=/run/paperclip-secrets /var/lib/paperclip-control
+
+[Install]
+WantedBy=multi-user.target
