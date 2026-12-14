@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,29 +55,39 @@ test('blocked proof must come from the assignee after the latest recorded checko
   const newProof = { ...oldProof, createdAt: '2026-12-12T05:10:00Z' };
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [oldProof, { ...newProof, authorAgentId: 'other' }]), false);
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{ ...newProof, deletedAt: '2026-12-12T05:30:00Z' }]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), false);
+  const verified = { ...newProof, createdByRunId: 'cleared', body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [verified]), true);
+  for (const change of [{authorAgentId:'other'}, {createdByRunId:'prior'}, {createdAt:oldProof.createdAt}, {deletedAt:newProof.createdAt}, {body:'[PROOF] passed'}]) {
+    assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{...verified, ...change}]), false);
+  }
   assert.equal(hasAssigneeProofSinceCheckout({ ...issue, status: 'todo' }, activity, [newProof]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [verified]), false);
 });
 
 
-async function mockSweep(t, routes = {}) {
+function mockSweep(t, routes = {}) {
   const requests = [];
-  const server = createServer(async (req, res) => {
-    const parts = [];
-    for await (const chunk of req) parts.push(chunk);
-    const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
-    requests.push([req.method, req.url, body]);
-    const data = routes[req.url.split('?')[0]] ?? (req.url === '/worker-leases/status' ? { activeLeases: [] } : []);
-    res.end(JSON.stringify(data));
+  t.mock.method(http, 'request', ({ method, path }, callback) => {
+    const req = new EventEmitter();
+    let body;
+    req.write = (payload) => { body = JSON.parse(payload); };
+    req.end = () => queueMicrotask(() => {
+      requests.push([method, path, body]);
+      const route = path.split('?')[0];
+      const data = Object.hasOwn(routes, route) ? routes[route] : path === '/worker-leases/status' ? { activeLeases: [] } : [];
+      const res = Object.assign(new EventEmitter(), { statusCode: 200 });
+      callback(res);
+      res.emit('data', Buffer.from(JSON.stringify(data)));
+      res.emit('end');
+    });
+    return req;
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-sweeper-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const port = server.address().port;
   const stateFile = join(dir, 'state.json');
-  const options = { paperclipPort: port, sidecarPort: port, companyId: 'company', stateFile,
+  const options = { automationKey: 'fixture', workerToken: 'fixture', companyId: 'company', stateFile,
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
@@ -98,6 +109,98 @@ test('old quota failures and overdue labels cannot reopen unrelated or changed h
 
 const held = { ...blockedIssue, statusVersion:4, executionRunId:null, checkoutRunId:null, executionLockedAt:null,
   assigneeUserId:null, metadata:{ usageHold:{runId:run.id,statusVersion:4} } };
+
+const checkout = { action: 'issue.checked_out', createdAt: '2026-12-12T04:00:00Z', runId: run.id };
+const receipt = { authorAgentId: 'agent', createdByRunId: run.id, createdAt: '2026-12-12T04:10:00Z',
+  body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
+
+function blockedSweep(t, { activity = [], comments = [], issue = held } = {}) {
+  return mockSweep(t, {
+    '/api/companies/company/issues': [issue],
+    '/api/issues/task-1': issue,
+    '/api/issues/task-1/activity': activity,
+    '/api/issues/task-1/comments': comments,
+    '/api/issues/task-1/runs': [{ ...run, error: 'Usage limit reached; resets 05:20Z' }],
+  });
+}
+
+test('blocked sweep holds unknown checkout provenance before issue run lookup', async t => {
+  for (const [name, evidence] of Object.entries({
+    latest: { activity: [checkout, { ...checkout, createdAt: '2026-12-12T04:05:00Z', runId: null }] },
+    tied: { activity: [checkout, { ...checkout, runId: null }] },
+    undated: { activity: [checkout, { ...checkout, createdAt: null }] },
+    conflicting: { activity: [checkout, { ...checkout, details: { checkoutRunId: 'other-run' } }] },
+    'conflicting tied checkouts': { activity: [checkout, { ...checkout, runId: 'other-run' }] },
+    'undated board lock': { issue: { ...held, checkoutRunId: run.id }, activity: [checkout] },
+    'undated historical lock': { activity: [checkout, { action: 'issue.updated', details: { _previous: { checkoutRunId: 'other-run' } } }] },
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = blockedSweep(t, evidence);
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
+      assert.deepEqual(report.provenButBlocked, []);
+      assert.deepEqual(report.usageRetries, []);
+      assert.deepEqual(report.usageRetryReconciliation, []);
+      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep rejects incomplete proof lists before issue run lookup', async t => {
+  for (const [name, evidence] of Object.entries({
+    'missing activity list': { activity: {} },
+    'more activity': { activity: { items: [checkout], hasMore: true } },
+    'next activity cursor': { activity: { items: [checkout], nextCursor: 'another-page' } },
+    'incomplete comments': { comments: { items: [], complete: false } },
+    'short comments list': { comments: { items: [], totalCount: 1 } },
+    'paged comments': { comments: { items: [], pagination: { page: 2 } } },
+    'partially fetched comments': { comments: { comments: [], meta: { partial: true } } },
+    'last comments page only': { comments: { items: [], hasPreviousPage: true, hasNextPage: false } },
+    'different comment lists': { comments: { items: [], comments: [receipt] } },
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = blockedSweep(t, evidence);
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
+      assert.deepEqual(report.usageRetries, []);
+      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep recognizes proof from complete arrays, items and comments lists', async t => {
+  const olderUnknown = { ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null };
+  for (const [name, comments] of Object.entries({ array: [receipt], items: { items: [receipt] }, comments: { comments: [receipt], total: 1 } })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = blockedSweep(t, { activity: { items: [olderUnknown, checkout] }, comments });
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.provenButBlocked, [held.identifier]);
+      assert.deepEqual(report.proofChecksUnavailable, []);
+      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep preserves valid retry controls when no assignment proof is found', async t => {
+  for (const [name, activity] of Object.entries({
+    'no recorded checkout': [],
+    'older unknown checkout': [{ ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null }, checkout],
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = blockedSweep(t, { activity, comments: { comments: [] } });
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, []);
+      assert.ok(requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(report.usageRetries, [{ identifier: held.identifier, attempt: 1 }]);
+      assert.deepEqual(report.usageRetryReconciliation, [{ identifier: held.identifier, issueId: held.id,
+        runId: run.id, statusVersion: held.statusVersion, reason: 'legacy_usage_retry_requires_atomic_hold' }]);
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
 
 test('changed version or active ownership supersedes even a matching usage hold', async t => {
   for (const after of [{ ...held, statusVersion:5 }, { ...held, checkoutRunId:'new' }, {}]) {
