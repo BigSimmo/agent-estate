@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  CLOUD_AGENT_SLUGS, PaperclipCloudWorker, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
+  resolveAgentAdapterScript, resolveRunDir, runIsolatedChild,
+} from "../paperclip-cloud-worker.mjs";
+
+const SECRET_TOKEN = "worker-secret-" + "x".repeat(24);
+
+function sandbox() {
+  const root = mkdtempSync(join(tmpdir(), "cloud-worker-test-"));
+  const adapters = join(root, "adapters");
+  const runs = join(root, "runs");
+  mkdirSync(adapters);
+  return { root, adapters, runs, done: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+/** Fake adapter: prints what the worker handed it, so tests can assert on the environment and arguments. */
+function writeAdapter(dir, name, body) {
+  writeFileSync(join(dir, name), body);
+}
+const ECHO_ADAPTER = `
+const keep = ["PAPERCLIP_RUN_ID","PAPERCLIP_API_KEY","PAPERCLIP_WORKER_LEASE_ID","PAPERCLIP_WORKER_TOKEN","PAPERCLIP_TASK_ID","PC_TASK_ORIGIN","PC_TASK_VIA","PAPERCLIP_API_URL","PAPERCLIP_PROMPT","PAPERCLIP_WRAPPER_TIMEOUT_MS","ANTHROPIC_API_KEY","OP_SERVICE_ACCOUNT_TOKEN"];
+console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(keep.filter(k => k in process.env).map(k => [k, process.env[k]])) }));
+`;
+
+/** A fetch stub for the sidecar: records calls, answers heartbeat/complete/release from the supplied handlers. */
+function fakeSidecar({ heartbeat = () => 200, complete = () => 200, release = () => 200 } = {}) {
+  const calls = [];
+  const fetchFn = async (url, init = {}) => {
+    const u = new URL(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method: init.method || "GET", path: u.pathname, search: u.search, body, auth: init.headers?.authorization });
+    const hit = /\/worker-leases\/[^/]+\/(heartbeat|complete|release)$/.exec(u.pathname)?.[1];
+    const status = hit === "heartbeat" ? heartbeat() : hit === "complete" ? complete() : hit === "release" ? release() : 200;
+    return { status, ok: status >= 200 && status < 300, json: async () => ({}) };
+  };
+  return { calls, fetchFn, of: (kind) => calls.filter((c) => c.path.endsWith(`/${kind}`)) };
+}
+
+function makeWorker(sb, over = {}) {
+  const logs = [];
+  const worker = new PaperclipCloudWorker({
+    sidecarUrl: "http://sidecar.test",
+    workerToken: SECRET_TOKEN,
+    runsDir: sb.runs,
+    adaptersDir: sb.adapters,
+    estopPath: join(sb.root, "ESTOP"),
+    cloudIntakePath: join(sb.root, "no-such-intake.mjs"),
+    heartbeatMs: 40,
+    postExitMs: 50,
+    logFn: (m) => logs.push(m),
+    baseEnv: { PATH: process.env.PATH, PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN, ANTHROPIC_API_KEY: "sk-test", OP_SERVICE_ACCOUNT_TOKEN: "op-test", KEEP_ME: "1" },
+    ...over,
+  });
+  worker.logs = logs;
+  return worker;
+}
+
+const remoteLease = (over = {}) => ({
+  leaseId: "lease-1", kind: "remote_run", agentSlug: "hermes-cloud", runId: "run-1", identifier: "JOSA-560",
+  runEnv: { PAPERCLIP_RUN_ID: "run-1", PAPERCLIP_API_KEY: "run-token-1", PAPERCLIP_TASK_ID: "task-9", PAPERCLIP_API_URL: "http://evil.test", NOT_PAPERCLIP: "x" },
+  ...over,
+});
+
+test("the worker runs exactly the two cloud seats", () => {
+  assert.deepEqual([...CLOUD_AGENT_SLUGS].sort(), ["hermes-cloud", "openclaw-cloud"]);
+  assert.throws(() => resolveAgentAdapterScript("codex"));
+  assert.throws(() => resolveAgentAdapterScript(""));
+  assert.match(resolveAgentAdapterScript("openclaw-cloud", "/a"), /run-openclaw\.mjs$/);
+});
+
+test("child env: secrets and the worker key are stripped, the lease id is added", () => {
+  const env = buildSanitizedChildEnv({ baseEnv: Object.fromEntries(STRIPPED_ENV_KEYS.map((k) => [k, "v"]).concat([["KEEP", "1"]])), leaseId: "L", extraEnv: { X: "2" } });
+  for (const k of STRIPPED_ENV_KEYS) assert.equal(k in env, false, k);
+  assert.equal(env.KEEP, "1");
+  assert.equal(env.X, "2");
+  assert.equal(env.PAPERCLIP_WORKER_LEASE_ID, "L");
+  assert.throws(() => buildSanitizedChildEnv({ baseEnv: {} }));
+});
+
+test("origin: with no intake module the run is marked as not Josh's (fail closed)", async () => {
+  const r = await originForLease({ issue: { createdByUserId: "u1" }, intakePath: "/nonexistent/intake.mjs" });
+  assert.equal(r.cloud, true);
+  assert.equal(r.env.PC_TASK_ORIGIN, "hermes-cloud");
+  assert.equal(r.env.PC_TASK_VIA, "paperclip");
+  const viaCrosswalk = await originForLease({ issue: { description: "pc-task-origin: grok" }, intakePath: "/nonexistent/intake.mjs" });
+  assert.equal(viaCrosswalk.env.PC_TASK_VIA, "crosswalk");
+});
+
+test("origin: the intake module decides when present (Josh's own task runs unmarked)", async () => {
+  const r = await originForLease({
+    issue: { createdByUserId: "u1" },
+    importFn: async () => ({ originEnv: (task) => (task.createdBy.includes("josh") ? {} : { PC_TASK_ORIGIN: "x" }) }),
+  });
+  assert.equal(r.cloud, false);
+});
+
+test("a remote run executes the adapter with the run's identity and a clean env, then completes", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", ECHO_ADAPTER);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease(), { issue: { identifier: "JOSA-560" } });
+    assert.equal(r.status, "completed");
+    assert.equal(r.exitCode, 0);
+    const complete = side.of("complete")[0];
+    assert.equal(complete.auth, `Bearer ${SECRET_TOKEN}`);
+    assert.equal(complete.body.exitCode, 0);
+    const seen = JSON.parse(complete.body.summary);
+    assert.equal(seen.env.PAPERCLIP_RUN_ID, "run-1");
+    assert.equal(seen.env.PAPERCLIP_API_KEY, "run-token-1"); // the run's own token, not the worker key
+    assert.equal(seen.env.PAPERCLIP_TASK_ID, "task-9");
+    assert.equal(seen.env.PAPERCLIP_WORKER_LEASE_ID, "lease-1");
+    assert.equal(seen.env.PAPERCLIP_API_URL, "http://127.0.0.1:3101"); // a server-supplied API url is ignored
+    assert.equal("PAPERCLIP_PROMPT" in seen.env, false); // the adapter reads the task itself
+    assert.equal(seen.env.PC_TASK_ORIGIN, "hermes-cloud");
+    for (const k of ["PAPERCLIP_WORKER_TOKEN", "ANTHROPIC_API_KEY", "OP_SERVICE_ACCOUNT_TOKEN"]) assert.equal(k in seen.env, false, k);
+    assert.deepEqual(seen.args, []);
+    assert.equal(existsSync(r.runDir), false, "scratch dir removed after a clean run");
+    assert.ok(!worker.logs.join("\n").includes(SECRET_TOKEN));
+  } finally { sb.done(); }
+});
+
+test("openclaw-cloud gets --target cloud; its lease args are appended", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-openclaw.mjs", ECHO_ADAPTER);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    await worker.executeLease(remoteLease({ agentSlug: "openclaw-cloud", args: ["--session", "s1"] }));
+    const seen = JSON.parse(side.of("complete")[0].body.summary);
+    assert.deepEqual(seen.args, ["--target", "cloud", "--session", "s1"]);
+  } finally { sb.done(); }
+});
+
+test("a lease for any other seat is released unrun", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `require("node:fs").writeFileSync(${JSON.stringify(join(sb.root, "RAN"))}, "x")`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease({ agentSlug: "codex" }));
+    assert.equal(r.status, "released");
+    assert.equal(side.of("release").length, 1);
+    assert.equal(side.of("release")[0].body.reason, "agent_not_cloud_executable");
+    assert.equal(side.of("complete").length, 0);
+    assert.equal(existsSync(join(sb.root, "RAN")), false);
+  } finally { sb.done(); }
+});
+
+test("a non-zero adapter exit is reported as that exit code and the dir is kept", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `console.log("boom"); process.exit(4);`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease());
+    assert.equal(r.status, "failed");
+    assert.equal(r.exitCode, 4);
+    assert.equal(side.of("complete")[0].body.exitCode, 4);
+    assert.equal(existsSync(r.runDir), true);
+  } finally { sb.done(); }
+});
+
+test("a run past its timeout is killed and reported as 124", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease({ timeoutMs: 300 }));
+    assert.equal(r.exitCode, 124);
+    assert.equal(side.of("complete")[0].body.exitCode, 124);
+  } finally { sb.done(); }
+});
+
+test("a fenced lease (heartbeat 409) kills the child, reports nothing, keeps the dir", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+    const side = fakeSidecar({ heartbeat: () => 409 });
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease());
+    assert.equal(r.status, "fenced");
+    assert.equal(r.fencedStatus, 409);
+    assert.equal(r.runDirPreserved, true);
+    assert.equal(existsSync(r.runDir), true);
+    assert.equal(side.of("complete").length, 0);
+  } finally { sb.done(); }
+});
+
+test("a 410 on complete is treated as fenced", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `console.log("ok")`);
+    const side = fakeSidecar({ complete: () => 410 });
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn, heartbeatMs: 60_000 });
+    const r = await worker.executeLease(remoteLease());
+    assert.equal(r.status, "fenced");
+    assert.equal(r.fencedStatus, 410);
+  } finally { sb.done(); }
+});
+
+test("ESTOP appearing mid-run stops the child without waiting for the sidecar", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    setTimeout(() => writeFileSync(join(sb.root, "ESTOP"), '{"reason":"test"}'), 80);
+    const r = await worker.executeLease(remoteLease());
+    assert.equal(r.status, "fenced");
+    assert.equal(r.fencedStatus, "estop");
+    assert.equal(side.of("complete").length, 0);
+  } finally { sb.done(); }
+});
+
+test("ESTOP active: no claim is made", async () => {
+  const sb = sandbox();
+  try {
+    writeFileSync(join(sb.root, "ESTOP"), "stop");
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.pollOnce();
+    assert.equal(r.status, "frozen");
+    assert.equal(side.calls.length, 0);
+  } finally { sb.done(); }
+});
+
+test("poll: 204 is idle, an error status is reported, a lease is executed", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `console.log("hi")`);
+    const responses = [{ status: 204 }, { status: 503 }, { status: 200, body: { lease: remoteLease(), issue: { identifier: "JOSA-560" } } }];
+    const calls = [];
+    const fetchFn = async (url, init = {}) => {
+      calls.push(url);
+      if (/\/worker-leases\/poll/.test(url)) {
+        const r = responses.shift();
+        return { status: r.status, ok: r.status < 300, json: async () => r.body };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
+    };
+    const worker = makeWorker(sb, { fetchFn });
+    assert.equal((await worker.pollOnce()).status, "idle");
+    const err = await worker.pollOnce();
+    assert.deepEqual([err.status, err.statusCode], ["poll_error", 503]);
+    assert.equal((await worker.pollOnce()).status, "completed");
+    assert.match(calls[0], /\/worker-leases\/poll\?wait=15s&workerId=cloud-/);
+  } finally { sb.done(); }
+});
+
+test("a result that matches the patient-details filter is withheld and the run does not report success", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `console.log("Patient name: Jane Citizen, UMRN A1234567")`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease());
+    assert.equal(r.status, "withheld");
+    const body = side.of("complete")[0].body;
+    assert.equal(body.exitCode, 1);
+    assert.doesNotMatch(body.summary, /Citizen|A1234567/);
+  } finally { sb.done(); }
+});
+
+test("shutdown stops a running child and hands the lease back as released", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn, heartbeatMs: 60_000 });
+    const run = worker.executeLease(remoteLease());
+    await new Promise((r) => setTimeout(r, 250));
+    await worker.shutdown(5000);
+    const r = await run;
+    assert.equal(r.status, "released");
+    assert.equal(side.of("release")[0].body.reason, "worker_shutdown");
+    assert.equal(side.of("release")[0].body.exitCode, 143);
+    assert.equal((await worker.pollOnce()).status, "stopping");
+  } finally { sb.done(); }
+});
+
+test("runIsolatedChild: spawn failure is exit 1 with a clear note, abort is 143", async () => {
+  const missing = await runIsolatedChild({ executable: "/nonexistent/binary", args: [], env: {}, postExitMs: 20 });
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.stderr, /spawn error/);
+  const ac = new AbortController();
+  const p = runIsolatedChild({ executable: process.execPath, args: ["-e", "setInterval(()=>{},1000)"], env: process.env, abortSignal: ac.signal, postExitMs: 20 });
+  setTimeout(() => ac.abort(), 150);
+  assert.equal((await p).exitCode, 143);
+});
+
+test("run dirs: names are sanitised and old ones are reaped", () => {
+  const sb = sandbox();
+  try {
+    assert.equal(resolveRunDir({ runsDir: "/r", issueKey: "JOSA 560/../x", runId: "a b" }), join("/r", "JOSA-560-..-x-a-b"));
+    const fresh = join(sb.runs, "fresh");
+    const stale = join(sb.runs, "stale");
+    mkdirSync(fresh, { recursive: true });
+    mkdirSync(stale, { recursive: true });
+    const old = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    utimesSync(stale, old, old);
+    const reaped = reapOldRunDirs({ runsDir: sb.runs });
+    assert.deepEqual(reaped, [stale]);
+    assert.equal(existsSync(fresh), true);
+  } finally { sb.done(); }
+});
