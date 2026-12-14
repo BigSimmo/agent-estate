@@ -52,6 +52,12 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
+| `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
+
+## Completion evidence deployment
+
+Stage the same parser revision beside both consumers before updating either consumer. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
 
 ## Import exclusions
 
