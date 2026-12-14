@@ -9,6 +9,7 @@ import { join } from 'node:path';
 const revision = '89c6e38ad182962d6deb99f58580b822131316f2';
 const reference = 'server/src/__tests__/issue-update-lock-contention-postgres.test.ts';
 const pins = {
+  'server/src/services/index.ts': 'cc516e31ae6c8c3f9d99d6e91a14b1d3baa3e2e8fc65564b671f95ab9c97d114',
   [reference]: '32724b90b827901652a87f407779941c089888ec1b1809ffce24c6e96ffcb8f1',
   'server/src/routes/issues.ts': '1914ee547d46950f532a80c4c33a9e1ab869e19b7264b3a3a8c71407118ff2cc',
   'server/src/services/issues.ts': '370f4c26cf885fe609f7c76fc4c3d88cd8c1f82d6bd91dfac316750af57b55ff',
