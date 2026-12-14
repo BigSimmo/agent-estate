@@ -16,7 +16,7 @@ import { join } from 'node:path';
 const revision = '89c6e38ad182962d6deb99f58580b822131316f2';
 const referencePath = 'server/src/__tests__/issue-update-lock-contention-postgres.test.ts';
 const middlewarePath = 'server/src/middleware/error-handler.ts';
-const patchedHash = 'bdc8fc7463327c42b278acb9c589cc0dc77984a5eac2a89e5c50e47c0db3bca5';
+const patchedHash = '2e8715a2a4d9e6b19719f8d512ef959ca2bd5b412ab9bbc682ec887205c704aa';
 
 function pinned(path, expected, label) {
   const bytes = readFileSync(path);
@@ -69,7 +69,9 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 ${imports}describe("tracker hold issue PATCH over HTTP and embedded PostgreSQL", () => {
-${setup}  it.each(["in_review", "done", "todo"])("persists ordinary %s but refuses a held issue", async status => {
+${setup}  const cases = ["in_review", "done", "todo"].flatMap(status =>
+    ["", "?fixture=1", "/", "/?fixture=1"].map(suffix => ({ status, suffix })));
+  it.each(cases)("persists ordinary $status but refuses a held issue at /api/issues/:id$suffix", async ({ status, suffix }) => {
     const companyId = randomUUID(), ordinaryId = randomUUID(), heldId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Synthetic tracker HTTP test", issuePrefix: \`T\${companyId.slice(0, 7)}\` });
     await db.insert(issues).values([
@@ -101,7 +103,7 @@ ${setup}  it.each(["in_review", "done", "todo"])("persists ordinary %s but refus
       if (!address || typeof address === "string") throw new Error("Missing loopback test listener");
       const body = { status, comment: "Synthetic tracker HTTP PATCH" };
       const patch = (id: string) => request(\`http://127.0.0.1:\${address.port}\`)
-        .patch(\`/api/issues/\${id}\`).send(body).timeout({ deadline: 5_000 });
+        .patch(\`/api/issues/\${id}\${suffix}\`).send(body).timeout({ deadline: 5_000 });
 
       const ordinary = await patch(ordinaryId);
       expect(ordinary.status, JSON.stringify(ordinary.body)).toBe(200);

@@ -17,14 +17,19 @@ const invoke = Function('isTrackerHoldConflict', `${stripTypeScriptTypes(branch.
 for (const [method, originalUrl, headersSent, thrown, expected] of [
   ['PATCH', '/api/issues/fixture', false, {cause:error}, 409],
   ['PATCH', '/api/issues/fixture?q=1', false, error, 409],
+  ['PATCH', '/api/issues/fixture/', false, error, 409],
+  ['PATCH', '/api/issues/fixture/?q=1', false, error, 409],
   ['PATCH', '/api/issues/fixture/comments', false, error, null],
+  ['PATCH', '/api/issues/fixture/comments/?q=1', false, error, null],
+  ['PATCH', '/api/issues/fixture//?q=1', false, error, null],
+  ['PATCH', '/api/issues/?q=1', false, error, null],
   ['GET', '/api/issues/fixture', false, error, null],
   ['PATCH', '/api/issues/fixture', true, error, null],
   ['PATCH', '/api/issues/fixture', false, new Error('unrelated'), null],
 ]) {
   let code = null, body;
   invoke(thrown, {method, originalUrl}, {headersSent, status(n) {code=n; return this;}, json(value) { body=value; }});
-  assert.equal(code, expected);
+  assert.equal(code, expected, `${method} ${originalUrl} (headersSent=${headersSent})`);
   if (expected) assert.equal(body.code, 'tracking_only'); else assert.equal(body, undefined);
 }
-console.log('PASS: direct and nested hold conflicts; 409 only for issue PATCH; unrelated, malformed, cyclic and release errors excluded');
+console.log('PASS: issue PATCH hold conflicts map to 409 with or without a trailing slash or query; subpaths, double slashes and other errors excluded');
