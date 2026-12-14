@@ -25,6 +25,9 @@ test('detached Windows adapter and VM sweeper both load the shipped evidence par
   const activity = [{ action:'issue.checked_out', details:{checkoutRunId:'r'}, createdAt:'2026-01-01T00:00:00Z' }];
   const proof = body => hasAssigneeProofSinceCheckout(issue, activity, [{authorAgentId:'a', createdByRunId:'r',createdAt:'2026-01-01T00:01:00Z', body}]);
   assert.ok(completionProof(receipt,issue));
+  // A board run with no lock time must not be inferred from activity alone.
+  assert.equal(proof(receipt),false);
+  issue.executionLockedAt = activity[0].createdAt;
   assert.equal(proof(receipt),true);
   const pending = `Status: pending\n${receipt}`;
   assert.ok(!completionProof(pending,issue));
