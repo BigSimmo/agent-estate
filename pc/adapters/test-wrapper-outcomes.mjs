@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -26,8 +26,9 @@ const dataModule = (source) => `data:text/javascript,${encodeURIComponent(source
 
 // Run the actual wrapper entrypoint and reporter. Replace only brief, provider execution,
 // local I/O and telemetry in the subprocess; the reporter talks to the loopback fixture.
-async function run(wrapper, { child = success, brief = {}, patch = "verified", reattached = false, pending = {}, tray = false, args = [], scenario } = {}) {
-  let snapshot = issue;
+async function run(wrapper, { child = success, brief = {}, patch = "verified", reattached = false, pending = {}, tray = false, args = [], scenario,
+  currentIssue = brief.issue ?? issue, context = {}, lateIssue } = {}) {
+  let snapshot = currentIssue;
   const requests = [];
   const dir = scenario?.dir || mkdtempSync(path.join(os.tmpdir(), "wrapper-outcomes-"));
   const server = http.createServer(async (req, res) => {
@@ -46,6 +47,10 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
         if (body.status === "in_review" && patch !== "refused") snapshot = { ...issue, status: "in_review" };
       }
       response = snapshot;
+    } else if (method === "GET" && /^\/api\/heartbeat-runs\//.test(url)) {
+      response = { contextSnapshot: { issueId: currentIssue?.id } };
+    } else if (url === "/fixture/late-issue") {
+      snapshot = lateIssue;
     } else if (method === "POST" && url === "/api/issues/fixture/comments") {
       res.statusCode = patch === "refused" ? 403 : 201;
     }
@@ -61,7 +66,12 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       export const recordBridgeTelemetry = () => {};
       export const cleanupStaleActiveRuns = () => {};
       export const checkAndAdvanceRoute = () => ({ allowed: true, routePresent: false });
-      export const resolvePaperclipTaskBrief = async () => (${JSON.stringify({ issue, prompt: "Synthetic job", ...brief })});
+      export const resolvePaperclipTaskBrief = async () => {
+        ${scenario?.recoverReceipt ? `await fetch(new URL("/api/issues/fixture", process.env.PAPERCLIP_API_URL), {
+          method: "PATCH", body: JSON.stringify({ status: "done", comment: "recovered earlier receipt" }),
+        });` : ""}
+        return ${JSON.stringify({ issue, prompt: "Synthetic job", ...brief })};
+      };
       export const execChecked = async ({ args }) => {
         ${scenario ? `
           const log = ${JSON.stringify(path.join(dir, "calls.ndjson"))};
@@ -97,6 +107,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
             throw new Error("must reattach to the same run without resending");
           }
           process.stderr.write("fixture: waited on original run\\n");` : ""}
+        ${lateIssue ? 'await fetch(new URL("/fixture/late-issue", process.env.PAPERCLIP_API_URL));' : ''}
         return ${JSON.stringify(child)};
       };
     `);
@@ -105,7 +116,12 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       export * from "node:fs";
       export const existsSync = (path) => /^[A-Z]:/i.test(path) || fs.existsSync(path);
       export const readFileSync = (path) => {
-        ${reattached ? `if (path.endsWith("local-fixture.json")) return JSON.stringify({ token: "synthetic", sessionSlug: "fixture-r2", startedAt: new Date().toISOString(), ...${JSON.stringify(pending)} });` : ""}
+        ${reattached ? `if (path.endsWith("local-fixture.json")) return JSON.stringify({
+          token: "synthetic", sessionSlug: "fixture-r2", startedAt: new Date().toISOString(),
+          origin: { issueId: "fixture", companyId: "company", agentId: "agent", statusVersion: 7,
+            runId: "run", executionRunId: "run", checkoutRunId: "run" },
+          ...${JSON.stringify(pending)}
+        });` : ""}
         return fs.readFileSync(path, "utf8");
       };
       export const rmSync = (path, opts) => {
@@ -140,6 +156,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", PAPERCLIP_OPENCLAW_NO_REWAKE: "1",
       PAPERCLIP_OPENCLAW_NO_RETRY: scenario ? "0" : "1", PAPERCLIP_OPENCLAW_PENDING_DIR: dir,
       ...(tray ? { PAPERCLIP_OPENCLAW_ROUTE: "tray" } : {}),
+      ...context,
     };
     const result = await execNode(process.execPath, ["--input-type=module", "--eval", source], {
       env, timeout: 5000, windowsHide: true,
@@ -156,6 +173,102 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
 
 const calls = (dir) => readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const finalReply = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
+const pendingReply = { ...success, stdout: JSON.stringify({ pending: true }) };
+const reassigned = { ...issue, assigneeAgentId: "agent-b", executionRunId: "run-b", checkoutRunId: "run-b", statusVersion: 8 };
+const reopened = { ...issue, executionRunId: "run-b", checkoutRunId: "run-b", statusVersion: 10 };
+const newRun = { ...issue, executionRunId: "run-b", checkoutRunId: "run-b" };
+
+for (const [name, newer, context, legacy] of [
+  ["reassignment", reassigned, { PAPERCLIP_AGENT_ID: "agent-b", PAPERCLIP_RUN_ID: "run-b" }],
+  ["same-seat reopen", reopened, { PAPERCLIP_RUN_ID: "run-b" }],
+  ["monitor label without run lineage", newRun, { PAPERCLIP_RUN_ID: "run-b" }],
+  ["version change within the same run", { ...issue, statusVersion: 9 }],
+  ["legacy reservation", issue, {}, "reservation"],
+  ["legacy pending record", issue, {}, "pending"],
+]) {
+  test(`OpenClaw never consumes or clears an original receipt after ${name}`, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-stale-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const first = await run("openclaw", { child: pendingReply, scenario: { dir } });
+    assert.match(first.stdout, /"pending":true/, first.stderr);
+    const dispatchDir = path.join(dir, "dispatch");
+    const reservation = path.join(dispatchDir, readdirSync(dispatchDir).find((name) => name.endsWith(".json")));
+    const pending = path.join(dir, "local-fixture.json");
+    if (legacy) {
+      const { token, sessionSlug, startedAt, target, route } = JSON.parse(readFileSync(reservation, "utf8"));
+      writeFileSync(pending, JSON.stringify({ token, sessionSlug, startedAt }));
+      if (legacy === "reservation") writeFileSync(reservation, JSON.stringify({ token, sessionSlug, startedAt, target, route }));
+      else rmSync(reservation);
+    }
+    const receipt = readFileSync(pending, "utf8");
+    const reserved = legacy === "pending" ? null : readFileSync(reservation, "utf8");
+    const next = await run("openclaw", { child: finalReply, scenario: { dir },
+      brief: { issue: newer, wakeReason: "issue_monitor_due" }, context });
+    assert.deepEqual(next.writes, [], next.stderr);
+    assert.deepEqual(calls(dir).map(({ mode }) => mode), ["send"]);
+    assert.equal(readFileSync(pending, "utf8"), receipt);
+    if (reserved !== null) assert.equal(readFileSync(reservation, "utf8"), reserved);
+    assert.match(next.stderr, /reconcil/i);
+  });
+}
+
+for (const [name, newer] of [["ownership", reassigned], ["version", { ...issue, statusVersion: 9 }]]) {
+  test(`OpenClaw retains the receipt when ${name} changes during wait`, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-late-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const first = await run("openclaw", { child: pendingReply, scenario: { dir } });
+    assert.match(first.stdout, /"pending":true/, first.stderr);
+    const pending = path.join(dir, "local-fixture.json");
+    const receipt = readFileSync(pending, "utf8");
+    const next = await run("openclaw", { child: finalReply, scenario: { dir }, lateIssue: newer });
+    assert.deepEqual(calls(dir).map(({ mode }) => mode), ["send", "wait"]);
+    assert.deepEqual(next.writes, [], next.stderr);
+    assert.equal(readFileSync(pending, "utf8"), receipt);
+    assert.match(next.stderr, /reconcil/i);
+  });
+}
+
+test("OpenClaw safely reattaches a monitor wake with an unchanged original dispatch", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-bound-monitor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = await run("openclaw", { child: pendingReply, scenario: { dir } });
+  assert.match(first.stdout, /"pending":true/, first.stderr);
+  const pending = path.join(dir, "local-fixture.json");
+  const { token } = JSON.parse(readFileSync(pending, "utf8"));
+  const next = await run("openclaw", { child: finalReply, scenario: { dir },
+    brief: { wakeReason: "issue_monitor_due" } });
+  assert.deepEqual(calls(dir).map(({ mode, token }) => [mode, token]), [["send", token], ["wait", token]]);
+  assert.deepEqual(next.writes.map(({ body }) => body.status), ["done"], next.stderr);
+  assert.match(next.writes[0].body.comment, /\[PROOF\] command=node --test fixture\.mjs/);
+  assert.throws(() => readFileSync(pending), { code: "ENOENT" });
+  assert.equal(next.code, 0, next.stderr);
+});
+
+for (const [name, child] of [["pending", pendingReply], ["final", finalReply]]) {
+  test(`OpenClaw does not publish or park a late ${name} fresh send after a same-seat reopen`, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-late-send-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const first = await run("openclaw", { child, scenario: { dir }, lateIssue: reopened });
+    assert.deepEqual(calls(dir).map(({ mode }) => mode), ["send"]);
+    assert.deepEqual(first.writes, [], first.stderr);
+    assert.equal(readdirSync(path.join(dir, "dispatch")).filter((name) => name.endsWith(".json")).length, 1);
+    assert.doesNotMatch(first.stdout, /Verified fixture|"pending":true/);
+    assert.match(first.stderr, /reconcil/i);
+  });
+}
+
+test("OpenClaw fences a stale reservation before brief resolution can recover an earlier receipt", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-stale-recovery-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = await run("openclaw", { child: pendingReply, scenario: { dir } });
+  assert.match(first.stdout, /"pending":true/, first.stderr);
+  const next = await run("openclaw", { child: finalReply, scenario: { dir, recoverReceipt: true },
+    brief: { issue: reopened, wakeReason: "issue_disposition_repair" },
+    context: { PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_RUN_ID: "run-b" } });
+  assert.deepEqual(next.writes, [], next.stderr);
+  assert.deepEqual(calls(dir).map(({ mode }) => mode), ["send"]);
+  assert.match(next.stderr, /needs reconciliation/);
+});
 
 for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous result", "overlapping wakes"]) {
   test(`OpenClaw never resends after ${mode}`, async (t) => {
@@ -262,7 +375,6 @@ for (const [name, output, pending] of [
   ["gateway restarted", { lost: true, reason: "gateway_restarted" }],
   ["gateway error", { gatewayError: true, ok: false }],
   ["pending age limit exceeded", {}, { startedAt: "2000-01-01T00:00:00Z" }],
-  ["unusable receipt", {}, { token: null }],
 ]) {
   test(`OpenClaw escalates ${name} without resending`, async () => {
     const child = { ...success, exitCode: 1, stdout: JSON.stringify(output) };
@@ -274,6 +386,13 @@ for (const [name, output, pending] of [
     assert.equal(code, 0, stderr);
   });
 }
+
+test("OpenClaw leaves an unreadable receipt for manual reconciliation", async () => {
+  const { writes, stderr } = await run("openclaw", { reattached: true, pending: { token: null } });
+  assert.deepEqual(writes, []);
+  assert.match(stderr, /needs reconciliation/);
+  assert.doesNotMatch(stderr, /waited on original run|cleared run receipt/);
+});
 
 test("OpenClaw records a proven final reply from the original token", async () => {
   const child = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
