@@ -11,22 +11,89 @@ export const isNonFinalEvidence = text => isNonFinalResult(text) || UNFINISHED.t
 const TRANSPORT = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 
+function acceptanceItems(description) {
+  const items = [];
+  let found = false, acceptanceDepth, fence;
+  const lines = description.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const marker = line.match(/^\s*(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    const heading = line.match(/^ {0,3}(#{1,6})\s+/);
+    const underline = /^\w/.test(line.trim()) && lines[index + 1]?.match(/^ {0,3}(=+|-+)\s*$/);
+    const depth = heading?.[1].length ?? (underline ? (underline[1][0] === '=' ? 1 : 2) : undefined);
+    const label = line.trim().replace(/^#{1,6}\s+|\s+#+$/g, '').replace(/\*\*|__/g, '');
+    if (/^acceptance(?: criteria| checks| requirements)?(?:\s*:.*)?$/i.test(label)) {
+      found = true;
+      acceptanceDepth = depth ?? 7;
+    } else if (depth <= acceptanceDepth || (acceptanceDepth === 7 && /^[\w -]+:$/.test(label))) {
+      acceptanceDepth = undefined;
+    } else if (acceptanceDepth !== undefined) {
+      const item = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(\S.*)$/);
+      if (item) items.push(item[1].trim());
+    }
+  }
+  return found ? items : undefined;
+}
+
+function coordinatedTitle(title) {
+  // Quoted labels are opaque. Only infer structure from conjunctions outside them.
+  const separators = [...title.matchAll(/`[^`]*`|"[^"]*"|(?<!\w)'[^']*'|\s*;\s*|,?\s+(?:(?:and\s+)?then|and|or)\s+/gi)]
+    .filter(match => !/^[`"']/.test(match[0]));
+  const parts = separators.map((match, index) => title.slice(index ? separators[index - 1].index + separators[index - 1][0].length : 0, match.index).trim());
+  const last = separators.at(-1);
+  parts.push(title.slice(last ? last.index + last[0].length : 0).trim());
+
+  const criteria = [parts[0]];
+  let ambiguous = false;
+  for (const [index, match] of separators.entries()) {
+    const left = criteria.at(-1), right = parts[index + 1];
+    const separator = match[0].trim().toLowerCase();
+    const action = /^[a-z][\w-]*\s+(?:the|an?|this|that|these|those|our|your|its)\s+\S/i.test(right);
+    const object = /^\S+\s+\S/.test(left) && (
+      /^(?:the|an?|this|that|these|those|our|your|its)\s+\S+(?:\s+\S+)?$/i.test(right) ||
+      /^(?:`[^`]+`|"[^"]+"|'[^']+')$/.test(right));
+    const namedObject = /^\S+\s+(?:the|an?|this|that)\s+[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*$/.test(left) &&
+      /^[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*\s+(?:page|screen|view|panel|menu|tab|dialog|section|dashboard|file|folder)$/.test(right);
+    if (!left || !right || separator === 'or') ambiguous = true;
+    else if (separator !== 'and' || action) {
+      criteria.push(right);
+    } else if (object || namedObject) {
+      criteria[criteria.length - 1] = `${left} and ${right}`;
+    } else ambiguous = true;
+  }
+  return { criteria, ambiguous };
+}
+
 export function assignmentEvidencePlan(issue, runId = issue?.checkoutRunId ?? issue?.executionRunId) {
   const title = String(issue?.title ?? '');
   const description = String(issue?.description ?? '');
   const declared = Array.isArray(issue?.acceptanceCriteria)
     ? issue.acceptanceCriteria.filter(value => typeof value === 'string' && value.trim()).map(value => value.trim()) : [];
-  // Unstructured assignments have no reliable semantic rubric. Recognize structural
-  // enumeration and coordination, not business verbs, filenames or result prose.
+  const digest = createHash('sha256').update(JSON.stringify([issue?.id, title, description, declared, runId])).digest('hex');
+  if (declared.length) return { criteria: declared, digest };
+  const acceptance = acceptanceItems(description);
+  if (acceptance?.length > 1) return { criteria: acceptance, digest };
+  const titlePlan = coordinatedTitle(title);
+  if (acceptance) {
+    const plan = coordinatedTitle(acceptance[0] ?? '');
+    const criteria = plan.criteria.length >= titlePlan.criteria.length ? plan.criteria : titlePlan.criteria;
+    return { criteria, ambiguous: !acceptance.length || plan.ambiguous || titlePlan.ambiguous, digest };
+  }
+
+  // Unstructured prose has no reliable semantic rubric; infer only structural steps.
   const enumeration = /(?:^|[\s.;])(?:milestone|step|criterion)\s+\d+\s*:\s*|^\s*(?:[-*]\s+\[[ xX]\]|\d+[.)])\s+/gim;
   const listed = [...description.matchAll(enumeration)];
   const numbered = listed.length > 1 ? listed.map((match, index) => description
     .slice(match.index + match[0].length, listed[index + 1]?.index ?? description.length).trim()) : [];
-  const titleParts = title.split(/\s+and\s+|\s*;\s*|,?\s+then\s+/i).map(part => part.trim()).filter(Boolean);
   const ordered = description.split(/[,;]\s*(?:and\s+)?then\s+/i).map(part => part.trim()).filter(Boolean);
-  const criteria = declared.length ? declared : [numbered, titleParts, ordered].reduce((best, parts) => parts.length > best.length ? parts : best, []);
-  const digest = createHash('sha256').update(JSON.stringify([issue?.id, title, description, declared, runId])).digest('hex');
-  return { criteria, digest };
+  const explicit = numbered.length >= ordered.length ? numbered : ordered;
+  if (explicit.length > 1 && explicit.length >= titlePlan.criteria.length) return { criteria: explicit, digest };
+  return { ...titlePlan, digest };
 }
 
 function parseProof(line, checkoutAt) {
@@ -68,7 +135,8 @@ export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.pars
   // The transport can preflight the receipt shape without issue context; the
   // authoritative wrapper and sweeper always validate against the board snapshot.
   if (!issue) return bundle;
-  const { criteria, digest } = assignmentEvidencePlan(issue, runId);
+  const { criteria, ambiguous, digest } = assignmentEvidencePlan(issue, runId);
+  if (ambiguous) return;
   if (criteria.length < 2 && lines.every(receipt => !receipt.digest)) return lines.length === 1 ? bundle : undefined;
   const count = Math.max(1, criteria.length);
   if (!runId || !Number.isFinite(checkoutAt) || lines.length !== count || new Set(lines.map(r => r.command)).size !== count ||
