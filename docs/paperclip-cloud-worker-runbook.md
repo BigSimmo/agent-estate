@@ -25,23 +25,24 @@ Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset
 
 ## Drain (before install, cutover and rollback)
 
-Restarting `paperclip-lease-sidecar` discards its in-memory remote-run records for **every** seat, not just the two cloud seats: a shim still polling gets `unknown_run` (404) and that run is lost. So before install step 6, the cutover and the rollback, drain all seats:
+Restarting `paperclip-lease-sidecar` discards its in-memory remote-run records for **every** seat, not just the two cloud seats: a shim still polling gets `unknown_run` (404) and that run is lost, and install step 1 also replaces the sidecar files. So drain all seats before the **first** action of the install (before step 1, which runs `install-worker.sh`), the cutover and the rollback. No install, cutover or rollback step starts until submissions are stopped and `/worker-leases/status` is empty and rechecked:
 
 1. Stop new submissions: pause the company's agents in Paperclip (or hold wakeups) so nothing new is queued. Do this for all seats, not only `hermes-cloud` and `openclaw-cloud`.
 2. Wait until nothing is leased: `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires) must show `"activeLeases": []`. Check every entry, whatever its agent. Recheck after a minute to make sure nothing was claimed in between.
-3. Make the change (install, cutover or rollback), then resume the agents.
+3. Make the change (the whole install, the cutover or the rollback) with submissions still stopped, then resume the agents once the sidecar is back up and healthy.
 
 If a run cannot finish in reasonable time, wait; do not restart over it. Emergency only: restarting with a run in flight fails that run (see Roll back, step 4).
 
 ## Install (after approval)
 
+0. Drain all seats (section above). Do not start step 1 until submissions are stopped and `/worker-leases/status` shows no active leases on a recheck. Keep submissions stopped until step 6 is done.
 1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
 2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
 3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_USER`, `OPENCLAW_UPSTREAM_HOST`.
 4. Create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.
    **Hermes Cloud side (key and config): signed bundle only.** The Hermes Cloud authorised-key entry and any config for the new dedicated key go to Hermes Cloud ONLY as a signed bundle from Josh's Claude chat, applied with the exact Apply line he gives. No live edits on Hermes Cloud, no always-allow, no Telegram or Desktop approval. If the cutover needs this and the bundle has not been applied, stop and set the issue blocked on Josh with the prepared bundle and Apply line.
 5. Add a worker key to the sidecar key store with `"profile": "cloud"` and agent `"*"` (hash only; the key value goes to the vault). Cloud-profile keys can claim only the two cloud seats.
-6. Drain all seats (section above), then deploy the updated sidecar files (step 1 does) and restart `paperclip-lease-sidecar`. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
+6. Confirm `/worker-leases/status` is still empty (nothing may have been claimed since step 0), then restart `paperclip-lease-sidecar` (step 1 already deployed the files) and resume the agents. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
 7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault.
 
 ## Verify (before cutover)
