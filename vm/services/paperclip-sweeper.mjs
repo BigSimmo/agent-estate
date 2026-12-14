@@ -328,22 +328,29 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
   if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
-  const checkouts = [[issue.createdAt], [issue.executionLockedAt, issue.checkoutRunId]];
+  const boardRuns = [issue.executionRunId, issue.checkoutRunId].filter(id => id != null);
+  const checkouts = [];
+  const addCheckout = (at, ...ids) => checkouts.push([Date.parse(at), ids.filter(id => id != null)]);
+  if (issue.executionLockedAt != null) addCheckout(issue.executionLockedAt, ...boardRuns);
   for (const event of activity) {
-    if (event.action === 'issue.checked_out') checkouts.push([event.createdAt, event.details?.checkoutRunId]);
+    if (event?.action === 'issue.checked_out') addCheckout(event.createdAt, event.details?.checkoutRunId, event.runId);
     // A status change can clear the checkout and record its old lock timestamp.
-    const change = event.details?.changes?.executionLockedAt;
-    const previous = event.details?._previous;
-    for (const previousRun of [previous?.checkoutRunId, event.details?.changes?.checkoutRunId?.from].filter(Boolean)) {
-      checkouts.push([change?.from, previousRun], [previous?.executionLockedAt, previousRun]);
+    const changes = event?.details?.changes;
+    const previous = event?.details?._previous;
+    for (const at of [changes?.executionLockedAt?.from, previous?.executionLockedAt]) {
+      if (at != null) addCheckout(at, previous?.checkoutRunId, changes?.checkoutRunId?.from);
     }
   }
-  const lastCheckout = Math.max(...checkouts.map(([at]) => Date.parse(at)).filter(Number.isFinite));
-  const runs = new Set(checkouts.filter(([at, run]) => Date.parse(at) === lastCheckout && run).map(([, run]) => run));
+  if (!checkouts.length || checkouts.some(([at]) => !Number.isFinite(at))) return false;
+  const lastCheckout = Math.max(...checkouts.map(([at]) => at));
+  if (Date.parse(issue.createdAt) > lastCheckout) return false;
+  const latest = checkouts.filter(([at]) => at === lastCheckout);
+  // An unidentified latest checkout may be a different run, even when its timestamp ties the board lock.
+  if (latest.some(([, ids]) => !ids.length)) return false;
+  const runs = new Set(latest.flatMap(([, ids]) => ids));
   if (runs.size !== 1) return false;
   const [runId] = runs;
-  if (typeof runId !== 'string' || !runId.trim() ||
-      [issue.executionRunId, issue.checkoutRunId].some(id => id != null && id !== runId)) return false;
+  if (typeof runId !== 'string' || !runId.trim() || boardRuns.some(id => id !== runId)) return false;
   const newest = comments.filter(comment => {
     const authors = [comment?.authorAgentId, comment?.derivedAuthorAgentId].filter(id => id != null);
     const origins = [comment?.createdByRunId, comment?.derivedCreatedByRunId].filter(id => id != null);
@@ -530,14 +537,17 @@ export async function sweepOnce(options = {}) {
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const [activity, comments] = await Promise.all(['activity', 'comments'].map((endpoint) =>
-        httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null)));
+      const [activity, comments] = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
+        const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null);
+        if (response?.statusCode !== 200) return null;
+        return Array.isArray(response.json) ? response.json : response.json?.items;
+      }));
       const identifier = issue.identifier || issue.id;
-      if (![activity, comments].every((response) => response?.statusCode === 200 && Array.isArray(response.json))) {
+      if (![activity, comments].every(Array.isArray)) {
         report.proofChecksUnavailable.push(identifier);
         continue;
       }
-      if (hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
+      if (hasAssigneeProofSinceCheckout(issue, activity, comments)) {
         report.provenButBlocked.push(identifier);
         continue;
       }
