@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -23,9 +26,10 @@ const dataModule = (source) => `data:text/javascript,${encodeURIComponent(source
 
 // Run the actual wrapper entrypoint and reporter. Replace only brief, provider execution,
 // local I/O and telemetry in the subprocess; the reporter talks to the loopback fixture.
-async function run(wrapper, { child = success, brief = {}, patch = "verified", reattached = false, pending = {}, tray = false, args = [] } = {}) {
+async function run(wrapper, { child = success, brief = {}, patch = "verified", reattached = false, pending = {}, tray = false, args = [], scenario } = {}) {
   let snapshot = issue;
   const requests = [];
+  const dir = scenario?.dir || mkdtempSync(path.join(os.tmpdir(), "wrapper-outcomes-"));
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -51,12 +55,42 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
   try {
     const entry = new URL(`./run-${wrapper}.mjs`, import.meta.url);
     const helper = dataModule(`
+      import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+      import path from "node:path";
       export * from ${JSON.stringify(new URL("./paperclip-run-helper.mjs", import.meta.url).href)};
       export const recordBridgeTelemetry = () => {};
       export const cleanupStaleActiveRuns = () => {};
       export const checkAndAdvanceRoute = () => ({ allowed: true, routePresent: false });
       export const resolvePaperclipTaskBrief = async () => (${JSON.stringify({ issue, prompt: "Synthetic job", ...brief })});
       export const execChecked = async ({ args }) => {
+        ${scenario ? `
+          const log = ${JSON.stringify(path.join(dir, "calls.ndjson"))};
+          const value = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+          const current = { mode: args[${tray ? 1 : 2}], token: value("--token"), slug: value("--session"), from: value("--from") };
+          if (current.mode === "wait") {
+            const first = JSON.parse(readFileSync(log, "utf8").split("\\n")[0]);
+            if (first.token !== current.token || (first.acceptedSlug || first.slug) !== current.slug || first.from !== current.from) {
+              throw new Error("wait did not use the accepted run identity");
+            }
+          } else if (current.mode !== "send") {
+            throw new Error("unexpected transport action");
+          } else {
+            const directory = path.join(path.dirname(log), "dispatch");
+            const files = readdirSync(directory).filter((name) => name.endsWith(".json"));
+            const claim = JSON.parse(readFileSync(path.join(directory, files[0]), "utf8"));
+            if (files.length !== 1 || (!${tray} && (claim.token !== current.token || claim.sessionSlug !== current.slug)) ||
+                claim.route !== ${JSON.stringify(tray ? "tray" : "dpapi")} || JSON.stringify(claim).includes("Synthetic job")) {
+              throw new Error("reservation not present at first send or contains unexpected fields");
+            }
+          }
+          if (current.mode === "send" && ${Boolean(scenario.followOn)} && value("--session-out")) {
+            current.acceptedSlug = "fixture-r2";
+            writeFileSync(value("--session-out"), current.acceptedSlug);
+          }
+          appendFileSync(log, JSON.stringify(current) + "\\n");
+          if (current.mode === "send" && ${Boolean(scenario.crash)}) process.exit(73);
+          if (current.mode === "send" && ${Boolean(scenario.delay)}) await new Promise((r) => setTimeout(r, 800));
+        ` : ""}
         ${reattached ? `
           if (args[2] !== "wait" || args[args.indexOf("--token") + 1] !== "synthetic" ||
               args[args.indexOf("--session") + 1] !== "fixture-r2") {
@@ -67,21 +101,23 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       };
     `);
     const fs = dataModule(`
-      export const existsSync = (path) => /^[A-Z]:/i.test(path);
+      import * as fs from "node:fs";
+      export * from "node:fs";
+      export const existsSync = (path) => /^[A-Z]:/i.test(path) || fs.existsSync(path);
       export const readFileSync = (path) => {
         ${reattached ? `if (path.endsWith("local-fixture.json")) return JSON.stringify({ token: "synthetic", sessionSlug: "fixture-r2", startedAt: new Date().toISOString(), ...${JSON.stringify(pending)} });` : ""}
-        throw Object.assign(new Error("No fixture for " + path), { code: "ENOENT" });
+        return fs.readFileSync(path, "utf8");
       };
-      export const mkdirSync = () => {};
-      export const readdirSync = () => [];
-      export const renameSync = () => {};
-      export const rmSync = (path) => { if (String(path).endsWith("local-fixture.json")) process.stderr.write("fixture: cleared run receipt\\n"); };
-      export const unlinkSync = () => {};
-      export const writeFileSync = (_path, text) => {
-        if (${reattached}) {
+      export const rmSync = (path, opts) => {
+        if (String(path).endsWith("local-fixture.json")) process.stderr.write("fixture: cleared run receipt\\n");
+        return fs.rmSync(path, opts);
+      };
+      export const writeFileSync = (path, text, ...args) => {
+        if (${reattached} && typeof path === "string" && path.includes("local-fixture.json")) {
           const { token, sessionSlug } = JSON.parse(text);
           if (token !== "synthetic" || sessionSlug !== "fixture-r2") throw new Error("replaced run receipt");
         }
+        return fs.writeFileSync(path, text, ...args);
       };
     `);
     const source = `
@@ -102,7 +138,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       PAPERCLIP_API_KEY: "synthetic",
       PAPERCLIP_AGENT_ID: "agent", PAPERCLIP_COMPANY_ID: "company", PAPERCLIP_RUN_ID: "run",
       PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", PAPERCLIP_OPENCLAW_NO_REWAKE: "1",
-      PAPERCLIP_OPENCLAW_NO_RETRY: "1", PAPERCLIP_OPENCLAW_PENDING_DIR: "synthetic-pending",
+      PAPERCLIP_OPENCLAW_NO_RETRY: scenario ? "0" : "1", PAPERCLIP_OPENCLAW_PENDING_DIR: dir,
       ...(tray ? { PAPERCLIP_OPENCLAW_ROUTE: "tray" } : {}),
     };
     const result = await execNode(process.execPath, ["--input-type=module", "--eval", source], {
@@ -114,7 +150,38 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
     return { ...result, requests, writes: requests.filter(({ method }) => method !== "GET") };
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    if (!scenario) rmSync(dir, { recursive: true, force: true });
   }
+}
+
+const calls = (dir) => readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+const finalReply = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
+
+for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous result", "overlapping wakes"]) {
+  test(`OpenClaw never resends after ${mode}`, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-reservation-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const crash = mode === "crash after admission";
+    const tray = mode === "tray ambiguous result";
+    const delay = mode === "overlapping wakes";
+    const firstRun = run("openclaw", {
+      tray, scenario: { dir, crash, followOn: crash, delay },
+      child: delay ? finalReply : { ...success, stdout: "", exitCode: 1 },
+    });
+    const otherWake = () => run("openclaw", {
+      tray, child: finalReply, scenario: { dir }, args: mode === "no JSON/nonzero" ? ["--target", "cloud"] : [],
+    });
+    const [first, next] = delay ? await Promise.all([firstRun, otherWake()]) : [await firstRun, await otherWake()];
+    assert.equal(calls(dir).filter(({ mode }) => mode === "send").length, 1);
+    if (crash) assert.equal(first.code, 73, first.stderr);
+    if (delay) {
+      assert.ok([first, next].some(({ writes }) => writes.some(({ body }) => body.status === "done")));
+    } else {
+      assert.deepEqual(calls(dir).map(({ mode }) => mode), tray ? ["send"] : ["send", "wait"]);
+      assert.deepEqual(next.writes.map(({ body }) => body.status), tray ? ["blocked"] : ["done"], next.stderr);
+      if (!tray) assert.match(next.writes[0].body.comment, /\[PROOF\] command=node --test fixture\.mjs/);
+    }
+  });
 }
 
 for (const wrapper of ["agy", "claude", "codex", "grok", "hermes-local"]) {
