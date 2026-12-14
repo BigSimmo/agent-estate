@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -20,6 +21,9 @@ const unknown = { status: 'unknown', declared: null, confirmed: null, unconfirme
 const healthy = {
   status: 'healthy', coverage: { issues: 'complete', runs: 'complete', starts: 'complete' }, findings: [], unknowns: [],
 };
+const routeProofs = (status, overrides = {}) => ({
+  ...Object.fromEntries(routes.map(route => [route, status])), ...overrides,
+});
 
 // Both producers know the synthetic identities; board observations never read SQLite or use delivery status.
 const manifest = routes.map((route, i) => ({ route, eventId: id(i + 1), runId: id(i + 101),
@@ -41,6 +45,16 @@ function queuePath(t) {
 }
 const validate = (queueFile, board, extra) => validatePipeline({ queueFile, since: at(-60), through: at(-2),
   startFeed: routeFeed([]), ...board, ...extra }, now);
+const launcher = fileURLToPath(new URL('./paperclip-starts.mjs', import.meta.url));
+function recordWithLauncher(queueFile, starts) {
+  for (const start of starts) {
+    const ack = execFileSync(process.execPath, [launcher, 'record', queueFile], {
+      encoding: 'utf8', input: JSON.stringify(start), timeout: 5_000, env: {},
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    assert.deepEqual(JSON.parse(ack), { eventId: start.eventId, recorded: true });
+  }
+}
 
 test('six confirmed starts cannot mask a missed sweep; late completion recovers the same incident', async t => {
   const queueFile = queuePath(t);
@@ -124,18 +138,22 @@ async function recordLinked(queueFile, board) {
   } finally { q.close(); }
 }
 
-test('six routes join durable declarations to independent board receipts and shadow readbacks', async t => {
+test('six routes join durable declarations to independent board receipts and shadow readbacks', t => {
   const queueFile = queuePath(t);
   const board = boardFixture();
-  await recordLinked(queueFile, board);
+  recordWithLauncher(queueFile, manifest);
   const result = validate(queueFile, board);
   assert.deepEqual(result, { coverage: { status: 'measured',
-    routes: Object.fromEntries(routes.map(route => [route, measured(1)])) }, shadow: healthy, recoveryCandidates: [] });
+    routes: Object.fromEntries(routes.map(route => [route, measured(1)])) },
+    startProof: { status: 'confirmed', routes: routeProofs('confirmed') }, shadow: healthy, recoveryCandidates: [] });
 
   const [telegram, ...otherReceipts] = board.receipts.rows;
   const wrongReceipt = { ...telegram, runId: id(9000) };
   const mismatch = validate(queueFile, { ...board, receipts: routeFeed([wrongReceipt, ...otherReceipts]) });
   assert.deepEqual(mismatch.coverage.routes.telegram, measured(0, 1));
+  assert.deepEqual(mismatch.startProof, { status: 'unconfirmed', routes: routeProofs('confirmed', {
+    telegram: 'receipt-mismatch',
+  }) });
   assert.deepEqual(mismatch.shadow, healthy);
 
   const wrongRun = structuredClone(board);
@@ -146,6 +164,52 @@ test('six routes join durable declarations to independent board receipts and sha
   assert.ok(findings.shadow.findings.some(row => row.issue === 'JOSA-1' && row.code === 'untracked-start'));
 });
 
+test('a silently empty initialized queue cannot prove that all six routes collected starts', t => {
+  const queueFile = queuePath(t);
+  openStarts(queueFile).close();
+  const board = { issues: feed([]), runs: feed([]), receipts: routeFeed([]) };
+  const result = validate(queueFile, board, { startFeed: routeFeed(manifest) }); // Only SQLite supplies starts.
+  assert.equal(result.coverage.status, 'measured');
+  assert.deepEqual(result.shadow, healthy);
+  assert.deepEqual(result.startProof, { status: 'unconfirmed', routes: routeProofs('no-start') });
+  recordWithLauncher(queueFile, manifest.map(start => ({ ...start, startedAt: at(-61) })));
+  assert.deepEqual(validate(queueFile, board).startProof, result.startProof);
+});
+
+test('an absent route cannot be proven by a complete coverage envelope', t => {
+  const queueFile = queuePath(t);
+  const board = boardFixture();
+  const omitSubagent = row => row.route !== 'subagent';
+  recordWithLauncher(queueFile, manifest.filter(omitSubagent));
+  board.receipts = routeFeed(board.receipts.rows.filter(omitSubagent));
+
+  const claimed = validate(queueFile, board);
+  assert.equal(claimed.coverage.status, 'measured');
+  assert.deepEqual(claimed.startProof, { status: 'unconfirmed', routes: routeProofs('confirmed', {
+    subagent: 'no-start',
+  }) });
+  const missing = validate(queueFile, board, { startFeed: routeFeed([], { coveredRoutes: routes.slice(0, -1) }) });
+  assert.deepEqual(missing.coverage.routes.subagent, unknown);
+  assert.deepEqual(missing.startProof, { status: 'unconfirmed', routes: routeProofs('confirmed', {
+    subagent: 'unknown',
+  }) });
+  assert.equal(missing.shadow.status, 'unknown');
+});
+
+test('a verified queue delivery cannot replace a missing independent receipt', async t => {
+  const queueFile = queuePath(t);
+  const board = boardFixture();
+  await recordLinked(queueFile, board);
+  board.receipts = routeFeed(board.receipts.rows.filter(row => row.route !== 'worker'));
+  const result = validate(queueFile, board);
+  assert.deepEqual(result.coverage.routes.worker, measured(0));
+  assert.deepEqual(result.shadow, healthy);
+  assert.deepEqual(result.startProof, { status: 'unconfirmed', routes: routeProofs('confirmed', {
+    worker: 'receipt-mismatch',
+  }) });
+  assert.deepEqual(result.recoveryCandidates, []);
+});
+
 test('readback outage and a missing or corrupt local queue cannot look like measured zero', async t => {
   const queueFile = queuePath(t);
   const board = boardFixture();
@@ -153,12 +217,14 @@ test('readback outage and a missing or corrupt local queue cannot look like meas
   const outage = validate(queueFile, { receipts: null, issues: null, runs: null });
   assert.equal(outage.coverage.status, 'unknown');
   for (const route of routes) assert.deepEqual(outage.coverage.routes[route], unknown);
+  assert.deepEqual(outage.startProof, { status: 'unconfirmed', routes: routeProofs('unknown') });
   assert.deepEqual(outage.shadow, { ...healthy, status: 'unknown',
     coverage: { issues: 'missing', runs: 'missing', starts: 'complete' } });
 
   const missing = queuePath(t);
   const result = validate(missing, board);
   assert.deepEqual(result.coverage, outage.coverage);
+  assert.deepEqual(result.startProof, outage.startProof);
   assert.equal(result.shadow.coverage.starts, 'missing');
   assert.equal(result.shadow.status, 'unknown');
   assert.equal(existsSync(missing), false);

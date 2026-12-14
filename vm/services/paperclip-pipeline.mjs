@@ -26,6 +26,10 @@ function readQueue(file) {
  * Supply independently observed `receipts`, `issues` and `runs` for the same
  * company, using the coverage and shadow feed contracts. No feed is fetched or
  * inferred from another. Receipt coverage and issue/run health are separate.
+ * `startProof` confirms collection only when each route has at least one
+ * declaration in the requested window and all declarations and receipts match.
+ * Measured zero is useful telemetry but is not positive collection proof.
+ * This is not a shadow health verdict or proof of release.
  * Optional `monitoring: {sweep, digest}` supplies separate completion receipts
  * and intervals; starts and board receipts never prove a sweep or a digest ran.
  * `recoveryCandidates` are exact matches on covered routes in the request
@@ -47,8 +51,17 @@ export function validatePipeline({ queueFile, since, through, startFeed, receipt
         ({ eventId, issueId, runId, agentId, startedAt, route })),
     };
   }
+  const coverageResult = analyzeCoverage({ since, through, starts, receipts }, nowMs);
+  const routeProofs = Object.fromEntries(routes.map(route => {
+    const { status, declared, unconfirmed, unmatchedReceipts } = coverageResult.coverage.routes[route];
+    if (status !== 'measured') return [route, 'unknown'];
+    if (unconfirmed !== 0 || unmatchedReceipts !== 0) return [route, 'receipt-mismatch'];
+    return [route, declared > 0 ? 'confirmed' : 'no-start'];
+  }));
   return {
-    ...analyzeCoverage({ since, through, starts, receipts }, nowMs),
+    ...coverageResult,
+    startProof: { status: routes.every(route => routeProofs[route] === 'confirmed') ? 'confirmed' : 'unconfirmed',
+      routes: routeProofs },
     shadow: reconcileShadow({ expectedRoutes: routes, starts: shadowStarts, issues, runs }, nowMs),
     ...(monitoring === undefined ? {} : { monitor: evaluatePaperclipMonitor({ ...monitoring, nowMs }) }),
   };
