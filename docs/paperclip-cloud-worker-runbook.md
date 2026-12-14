@@ -21,7 +21,7 @@ Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset
 
 1. An independent `REVIEW: APPROVE <sha>` from a non-author agent on this PR.
 2. Josh's approval in his Claude chat (JOSH-APPROVAL v1, 14 Dec 2026, valid 7 days) covers: deploy of the worker and updated sidecar, a dedicated Hermes Cloud key, an OpenClaw Cloud device pairing for the VM, and switching the two seats. Anything outside that, including any Hermes Cloud guard change, needs a fresh yes.
-3. New secrets live only in the 1Password agent vault and, at runtime, in `/run/paperclip-secrets` (tmpfs, `root:paperclip-worker` 0440). They never go in code, env files, logs or comments.
+3. New secrets live only in the 1Password agent vault and, at runtime, in `/run/paperclip-secrets` (tmpfs, owned by `paperclip-worker`, mode 0400; the directory is `root:paperclip-worker` 0750. The reader refuses any group or other bit). They never go in code, env files, logs or comments.
 
 ## Install (after approval)
 
@@ -47,7 +47,14 @@ Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart 
 
 ## Roll back (one setting)
 
-Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`; the PC worker claims the cloud seats again. Then `systemctl stop paperclip-cloud-worker`. A run in flight is released on stop and requeued by the sidecar. No data migration is involved.
+In-flight runs are not requeued. Releasing a remote-run lease marks that run `failed` (exit 1), and restarting the sidecar discards its in-memory remote-run records, so a shim still polling gets `unknown_run` (404) and the run is lost. Drain first:
+
+1. Pause new work for the two cloud seats in Paperclip (or wait for a quiet moment), then check no `hermes-cloud` or `openclaw-cloud` run is active (`GET /worker-leases` on the sidecar, or the Paperclip run list).
+2. Once idle: set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`. The PC worker claims the cloud seats again.
+3. Then `systemctl stop paperclip-cloud-worker`. Stopping it releases any lease it still holds.
+4. If you must roll back with a run in flight (an emergency), accept that run fails; re-open or re-wake the affected issues afterwards. Check each for a half-finished Hermes Cloud or OpenClaw action before re-running.
+
+No data migration is involved.
 
 ## Tests
 

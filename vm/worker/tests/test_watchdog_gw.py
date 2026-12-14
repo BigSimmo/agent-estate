@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import pathlib
 import socket
 import struct
@@ -99,6 +100,45 @@ class SecretFiles(unittest.TestCase):
             if old is not None:
                 os.environ['OPENCLAW_ALLOW_KEY_CREATE'] = old
             os.rmdir(d)
+
+
+class InstalledCredentialHandoff(unittest.TestCase):
+    """fetch-cloud-secrets.sh writes the files the service reads: its owner and mode must pass read_secret_file."""
+
+    @staticmethod
+    def fetch_script():
+        with open(os.path.join(os.path.dirname(__file__), '..', 'fetch-cloud-secrets.sh'), encoding='utf-8') as f:
+            return f.read()
+
+    def test_installed_mode_is_accepted_by_the_reader(self):
+        m = re.search(r'chmod (0[0-7]{3}) "\$tmp"', self.fetch_script())
+        self.assertIsNotNone(m)
+        mode = int(m.group(1), 8)
+        self.assertEqual(mode & 0o077, 0, 'installed mode must carry no group/other bits')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'openclaw-cloud.token')
+        with open(p, 'wb') as f:
+            f.write(b'tok-123')
+        if POSIX:
+            os.chmod(p, mode)  # same owner as the reader here, as the service user owns its files in production
+        self.addCleanup(lambda: (os.remove(p), os.rmdir(d)))
+        self.assertEqual(gw.read_token(p), 'tok-123')
+
+    def test_files_are_owned_by_the_service_user_not_root_group_readable(self):
+        s = self.fetch_script()
+        self.assertIn('chown "$OWNER:$GROUP"', s)
+        self.assertNotIn('chmod 0440', s)
+
+    @unittest.skipUnless(POSIX, 'file modes are POSIX')
+    def test_old_root_group_0440_layout_is_refused(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'k')
+        with open(p, 'wb') as f:
+            f.write(b'tok')
+        os.chmod(p, 0o440)
+        self.addCleanup(lambda: (os.chmod(p, 0o600), os.remove(p), os.rmdir(d)))
+        with self.assertRaises(PermissionError):
+            gw.read_token(p)
 
 
 @unittest.skipUnless(HAVE_CRYPTO, 'cryptography not installed')
