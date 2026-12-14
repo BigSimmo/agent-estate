@@ -8,6 +8,10 @@ Use a disposable source checkout at the pinned revision. Check and apply tracker
 
 Copy vm/verification/tracker-replay.mjs and vm/proposals/tracker-hold.sql preserving sibling directories into a disposable package with @electric-sql/pglite 0.6.3. Run `node verification/tracker-replay.mjs`. The in-memory control must reproduce v6 before the protected cases pass. `--control` deliberately omits the guard and must fail the first denial. This is a reduced schema, not a concurrency or API test.
 
+## Distinguish refusal from a server error
+
+In the same disposable checkout, check and apply `tracker-conflict.patch` separately. Run `node vm/verification/tracker-conflict.mjs <checkout>/server/src/middleware/error-handler.ts` against the trusted pinned source. This checks the extracted classifier and HTTP branch, not the entire server. The SQL guard alone can yield HTTP 500. Require 409 with `code: tracking_only` for forbidden issue PATCH operations, unchanged blocked state and no locks, and 200 with persisted changes for an ordinary control. Neither an arbitrary 4xx/5xx nor a successful test launcher proves those assertions. Unexpected errors must retain normal handling.
+
 ## Release gates
 
 - Compare installed sources, role memberships, trigger order, schema and queued work against a private staging copy. Inventory legacy text matches, existing terminal/locked rows and label types. A terminal or locked held row can reject even unrelated updates. No blanket backfill. Reconcile those records separately without wakes.

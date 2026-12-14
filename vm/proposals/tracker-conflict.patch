@@ -1,0 +1,24 @@
+diff --git a/server/src/middleware/error-handler.ts b/server/src/middleware/error-handler.ts
+index 72dc2c93..5a116c67 100644
+--- a/server/src/middleware/error-handler.ts
++++ b/server/src/middleware/error-handler.ts
+@@ -162,2 +162,12 @@ function clientToolGatewayErrorAsHttpError(err: unknown): unknown {
+
++function isTrackerHoldConflict(value: unknown): boolean {
++  for (let depth = 0; depth < 5 && value && typeof value === "object"; depth++) {
++    const e = value as { code?: unknown; message?: unknown; where?: unknown; cause?: unknown };
++    if (e.code === "23514" && e.message === "tracking-only issue cannot run, change owner or close" &&
++        typeof e.where === "string" && /\bpaperclip_tracker_hold\(\)/.test(e.where)) return true;
++    value = e.cause;
++  }
++  return false;
++}
++
+ export function errorHandler(
+@@ -168,2 +178,6 @@ export function errorHandler(
+ ) {
++  if (!res.headersSent && req.method === "PATCH" && /^\/api\/issues\/[^/?]+(?:\?|$)/.test(req.originalUrl) && isTrackerHoldConflict(thrown)) {
++    res.status(409).json({ error: "Tracking-only issue cannot change state or owner", code: "tracking_only" });
++    return;
++  }
+   const err = clientToolGatewayErrorAsHttpError(thrown);
