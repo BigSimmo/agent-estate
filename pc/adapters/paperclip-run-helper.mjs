@@ -1544,10 +1544,17 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const proof = cleaned !== null && !fromPriorRun ? completionProof(cleaned, current.body) ??
       (options.inlineProofOnly || isNonFinalEvidence(cleaned) || /\[PROOF\]/i.test(cleaned)
         ? undefined : await findCurrentRunProof(route, current.body)) : undefined;
-    // Put evidence before display text so a log fence cannot swallow the receipt.
-    const doneComment = proof && [proof, comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd()]
-      .filter(Boolean).join("\n\n");
-    const hasPublishableProof = doneComment && assignmentCompletionEvidence(doneComment, current.body) === proof;
+    // Preserve existing receipts where possible, but never bury evidence in a log fence.
+    let doneComment;
+    if (proof) {
+      const display = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
+      const original = !proof.includes("\n") && cleaned.length <= 4000 && cleaned.split("\n").includes(proof)
+        ? cleaned.split("\n").filter(line => line === proof || !PROOF_LINE.test(line))
+            .map(line => line === proof ? line : neutralizeInlineProof(line)).join("\n") : undefined;
+      doneComment = [original, [display, proof].filter(Boolean).join("\n\n"), [proof, display].filter(Boolean).join("\n\n")]
+        .find(body => body && body.length <= 4000 && assignmentCompletionEvidence(body, current.body) === proof);
+    }
+    const hasPublishableProof = Boolean(doneComment);
     let hold;
     if (hasPublishableProof) {
       const ids = blockerIds(current.body);

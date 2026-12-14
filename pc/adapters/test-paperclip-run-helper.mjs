@@ -680,7 +680,8 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
 });
 
 for (const [wakeReason, proof, expectedStatus] of [
-  ["issue_disposition_repair", PROOF, "done"],
+  // An earlier run's proof prevents redispatch, but cannot close this checkout.
+  ["issue_disposition_repair", PROOF, "in_review"],
   ["issue_assigned", PROOF, "done"],
   ["issue_disposition_repair", "", "in_review"],
   ["issue_disposition_repair", "[PROOF] command=verify-adapter-completion verified_at=2026-12-12T01:01:00Z", "in_review"],
@@ -919,7 +920,7 @@ for (const [label, comments, expected] of [
   ["Cloud diagnostic with proof", [receipt(`[hermes-cloud] Plan demo returned a diagnostic receipt (not task completion):\n${PROOF}`)], []],
   ["unfinished with substep proof", [receipt(`${legacy}\n${partial}\n${STEP}`)], []],
   ["unfinished supersedes prior proof", [receipt(`[codex] Completed run:\n${partial}`), receipt(legacyWithProof, { id: "old", createdAt: "2026-12-12T01:01:00Z" })], []],
-  ["valid legacy with proof", [receipt(legacyWithProof)], ["done"]],
+  ["prior-run legacy proof avoids redispatch but requires review", [receipt(legacyWithProof)], ["in_review"]],
   ["valid legacy without proof", [receipt(legacy)], ["in_review"]],
   ["valid adapter-specific legacy", [receipt("[legacy-fixture] Finished: requested artifact saved.")], ["in_review"]],
   ["adapter-specific unfinished", [receipt(`[legacy-fixture] Finished: ${partial}`)], []],
@@ -971,7 +972,7 @@ test("a repair wake finds a receipt older than the newest five comments", async 
     assert.equal(brief.dispositionRecorded, true);
     const patches = requests.filter(({ method }) => method === "PATCH");
     assert.equal(patches.length, 1);
-    assert.equal(patches[0].body.status, "done");
+    assert.equal(patches[0].body.status, "in_review");
   });
 });
 
