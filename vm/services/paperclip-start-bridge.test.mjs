@@ -75,7 +75,7 @@ test('all six origins get one tracking-only POST and exact independent readback'
       ['GET', '/agents/me', undefined],
       ['POST', `/companies/${companyId}/issues`, { projectId: start.projectId,
         assigneeAgentId: start.agentId, status: 'backlog', title: `Activity receipt: ${route} ${start.eventId}`,
-        clientRequestId: start.eventId, kvLabels: { 'tracking-only': 'true' } }],
+        kvLabels: { 'tracking-only': 'true', 'start-event': start.eventId } }],
       ['GET', `/issues/${board.issueId}`, undefined],
     ]);
     assert.deepEqual(rows(queueFile).find(row => row.eventId === start.eventId),
@@ -90,13 +90,13 @@ test('a POST target is not proof: require marker, identity and inactive tracking
   const board = fakeBoard(start);
   const options = delivery(queueFile, start, async (method, path, body) => {
     const response = await board.api(method, path, body);
-    if (path.startsWith('/issues/')) delete response.clientRequestId;
+    if (path.startsWith('/issues/')) response.kvLabels = { 'tracking-only': 'true' };
     return response;
   });
   assert.equal(await bridge.deliverStart(options), 'uncertain');
   const exact = board.issue;
   for (const wrong of [
-    { clientRequestId: null }, { clientRequestId: randomUUID() }, { id: randomUUID() },
+    { kvLabels: { 'tracking-only': 'true', 'start-event': randomUUID() } }, { id: randomUUID() },
     { companyId: randomUUID() }, { assigneeAgentId: randomUUID() }, { projectId: randomUUID() },
     { title: 'synthetic mismatch' }, { status: 'todo' }, { kvLabels: {} },
     { assigneeUserId: randomUUID() }, { executionRunId: start.runId },

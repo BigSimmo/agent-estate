@@ -30,7 +30,7 @@ test('outage survives restart; one tracking-only issue; exact readback before re
     if(url.endsWith('/agents/me')) return {id:e.agentId,companyId:company};
     if(method==='POST'){
       assert.equal(data.kvLabels?.['tracking-only'],'true');
-      assert.equal(data.status,'backlog'); assert.equal(data.clientRequestId,e.eventId);
+      assert.equal(data.status,'backlog'); assert.equal(data.kvLabels['start-event'],e.eventId); assert.equal('clientRequestId' in data,false);
       issue={...data,...unclaimed,companyId:company,id:randomUUID()};posts++;return issue;
     }
     return issue;

@@ -50,10 +50,6 @@ export async function deliverStart({ queueFile, eventId, companyId, api, candida
       remaining();
       const result = await Promise.race([api(method, path, body, { signal }), expired]);
       remaining();
-      // A remembered POST target is not the event marker: require the actual
-      // board read to carry it, even if creation returned that issue ID.
-      if (method === 'GET' && path.startsWith('/issues/') &&
-          result?.kvLabels?.['tracking-only'] === 'true' && result.clientRequestId !== eventId) return null;
       return result;
     }, companyId, candidateIssueId);
   } finally {
