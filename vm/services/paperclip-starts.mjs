@@ -26,6 +26,10 @@ export function openStarts(file) {
   const reserve = db.prepare("UPDATE starts SET state='uncertain' WHERE id=? AND state='pending'");
   const confirm = db.prepare("UPDATE starts SET state='verified', linked=? WHERE id=? AND state!='verified'");
   return {
+    firstObservedAt(id) {
+      const row = get(id);
+      return row ? JSON.parse(row.payload).startedAt : null;
+    },
     record(event) {
       const payload = encode(event);
       db.prepare('INSERT INTO starts(id,run,payload) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING')
@@ -84,10 +88,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [, , command, file] = process.argv;
   let queue;
   try {
-    if (command === 'record') {
+    if (command === 'record' || command === 'observe') {
       const event = JSON.parse(readFileSync(0,'utf8'));
       encode(event);
       queue = openStarts(file);
+      if (command === 'observe') {
+        // Repeated hook for the same turn: retain the first observed time only.
+        const first = queue.firstObservedAt(event.eventId);
+        if (first) event.startedAt = first;
+      }
       queue.record(event);
       console.log(JSON.stringify({eventId:event.eventId,recorded:true}));
     } else if (command === 'export' && existsSync(file)) {
