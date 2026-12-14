@@ -226,7 +226,8 @@ test('usage-limit retry previews by default and parks even a matching readback o
   assert.deepEqual(writes(), []);
   assert.equal(existsSync(options.stateFile), false);
 
-  const defaultRun = await sweepOnce(options);
+  const defaultRun = await sweepOnce({ ...options, forceDigest: true });
+  assert.match(defaultRun.digest, /Usage retry candidate \(not retried\) — JOSA-1/);
   assert.deepEqual(defaultRun.usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
   assert.deepEqual(writes(), []);
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);

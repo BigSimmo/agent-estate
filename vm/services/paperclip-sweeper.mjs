@@ -740,6 +740,7 @@ export async function sweepOnce(options = {}) {
       ['Assignment evidence reported while blocked, needs review', report.provenButBlocked],
       ['Could not check proof', report.proofChecksUnavailable],
       ['Could not check usage limits', report.usageChecksUnavailable],
+      ['Usage retry candidate (not retried)', applyUsageRetry ? [] : report.usageRetries.map(entry => entry.identifier)],
       ['Usage retry held for reconciliation', report.usageRetryReconciliation.map(entry => entry.identifier)],
       ['7 days stale — Josh’s list', report.stale7d],
       ['72 hours stale', report.stale72h],

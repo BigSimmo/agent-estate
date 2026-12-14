@@ -287,22 +287,26 @@ export async function reportCloudResult(brief, {
   return { note, transport, reported, exitCode, outcome };
 }
 
-// A run can outlast the wrapper or wait for approval. The next wake collects it under
-// its original dispatch identity. Only this agent's own headers count (newest first).
-export function pendingCloudDispatchFromComments(comments, agentId = process.env.PAPERCLIP_AGENT_ID?.trim() || "") {
-  const cleared = new Set();
+// Headers can block a new send across seats, but only the originating seat's
+// terminal header can clear its marker. Inspect history newest first.
+function findPendingCloudDispatch(comments, includeAuthor) {
+  const closed = new Set();
   let pending = null;
+  let pendingKey;
   for (const c of Array.isArray(comments) ? comments : []) {
-    if (!agentId || c?.authorAgentId !== agentId) continue;
+    const author = c?.authorAgentId;
+    if (typeof author !== "string" || !author.trim() || !includeAuthor(author)) continue;
     const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const header = lines.shift();
     const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: \([^\r\n]*\))?:$/i);
-    if (result && lines[0] !== "The receipt could not be correlated to this dispatch.") cleared.add(result[1]);
+    if (result && lines[0] !== "The receipt could not be correlated to this dispatch.") closed.add(JSON.stringify([author, result[1]]));
     const marker = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) (?:is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)|did not return a verified result via ssh-api-8642 \(waiting for approval\))/i);
     const unread = header?.match(/^\[hermes-cloud\] Could not read the status of Cloud run (run_[a-f0-9]{32}) \(/i);
     const runId = (marker || unread)?.[1];
-    if (!runId || cleared.has(runId) || (pending && pending.runId !== runId)) continue;
+    if (!runId) continue;
+    const key = JSON.stringify([author, runId]);
+    if (closed.has(key) || (pending && pendingKey !== key)) continue;
     const fields = lines[0]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+|\?) issueVersion=(\d+|\?)$/);
     const version = fields && fields[2] !== "?" ? Number(fields[2]) : null;
     const identity = { runId, planId: fields && fields[1] !== "?" ? fields[1] : null,
@@ -310,8 +314,15 @@ export function pendingCloudDispatchFromComments(comments, agentId = process.env
     if (fields) return identity;
     // An old-format status note can follow a structured marker for the same run.
     pending ??= identity;
+    pendingKey ??= key;
   }
   return pending;
+}
+
+const currentCloudSeat = () => process.env.PAPERCLIP_AGENT_ID?.trim() || "";
+
+export function pendingCloudDispatchFromComments(comments, agentId = currentCloudSeat()) {
+  return findPendingCloudDispatch(comments, author => author === agentId);
 }
 
 // Overlap one comment: Paperclip returns an empty page for a lost cursor.
@@ -486,7 +497,7 @@ async function main() {
         // A concurrent wrapper may have handed off a pending run while this
         // wake was checking transport health. Recheck under our reservation.
         const currentHistory = await readCloudHistory(brief.issue.id);
-        if (!currentHistory || pendingCloudDispatchFromComments(currentHistory)) {
+        if (!currentHistory || findPendingCloudDispatch(currentHistory, () => true)) {
           releaseReservation(); // This wake has not attempted submission.
           process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
           process.exit(1);
@@ -501,6 +512,11 @@ async function main() {
     recentComments = await readCloudHistory(brief.issue.id);
     if (!recentComments) {
       process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
+      process.exit(1);
+    }
+    const seat = currentCloudSeat();
+    if (findPendingCloudDispatch(recentComments, author => author !== seat)) {
+      process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
       process.exit(1);
     }
 
@@ -681,7 +697,6 @@ async function main() {
   }
 
   const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
-  const transportFailed = res?.exitCode !== 0 || res?.timedOut;
   let relayed = 0;
   let relayRefusal = "";
   // Josh's approval relayed from his Claude chat (13 Dec 2026): answer a waiting MCP prompt once when a comment he
@@ -714,7 +729,7 @@ async function main() {
     return true;
   };
   if (pendingApproval(receipt)) await relayIfCovered();
-  if (acceptedRunId && (res?.exitCode !== 0 || !successfulReceipt(receipt))) {
+  if (acceptedRunId && (res?.exitCode !== 0 || res?.timedOut || !successfulReceipt(receipt))) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
     const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS);
     for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
@@ -755,6 +770,8 @@ async function main() {
   }
   const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&
     ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(receipt.status);
+  // A successful, correlated terminal poll replaces the failed submit/wait transport.
+  const transportFailed = res?.exitCode !== 0 || res?.timedOut;
   const failed = transportFailed || !(provedReceipt || receivedPending);
   const exitCode = failed ? 1 : reportExitCode;
 
