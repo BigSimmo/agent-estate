@@ -53,6 +53,20 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
 
+## OpenClaw PC node ESTOP guard (on merge; not installed yet)
+
+Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for the Windows Browser node once installed. Until then that row stays "Pending".
+
+| Repository path | Deployed path |
+| --- | --- |
+| `pc/openclaw/browsernode-estop-guard.cjs` | `C:\Users\joshs\Tools\OpenClaw\BrowserNode\estop-guard.cjs` |
+| `pc/patches/openclaw-browsernode-supervisor-estop.patch` | applied to `C:\Users\joshs\Tools\OpenClaw\BrowserNode\supervisor.py` (local repo `C:\Users\joshs\Tools\OpenClaw`, `git apply`) |
+
+- **What it does:** the supervisor starts the node with `--require estop-guard.cjs` (forwarded by the OpenClaw launcher to the worker). The guard wraps the `ws` WebSocket the gateway client uses. Each `node.invoke.request` frame (every exec, file, dir, browser, screen and canvas action the gateway routes to this node) first runs `node C:\Users\joshs\ai-rules\scripts\estop.mjs check --json` (the shared parser; `HERMES_ESTOP_CHECK_SCRIPT` overrides the path, `HERMES_ESTOP_PATH` the ESTOP file). Exit 0 passes the frame unchanged (no stop, released or lapsed). Exit 10 (active) or 3 (corrupt), or any other result (missing script, crash, 15 s timeout), refuses it: the gateway gets `node.invoke.result` `ok:false`, code `ESTOP_ACTIVE`, and the node host sees a renamed, ignored frame with the same `seq`. If the guard cannot attach it exits (code 78). If `estop-guard.cjs` is missing, the patched supervisor does not start the worker (`node_estop_guard_missing`). Both paths fail closed.
+- **Install (Josh or an agent with his OK, at a quiet moment):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
+- **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
+- **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.
+
 ## Import exclusions
 
 Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. The proxy still uses its installed vendor dependency.
