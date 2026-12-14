@@ -47,6 +47,10 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
         if (body.status === "in_review" && patch !== "refused") snapshot = { ...issue, status: "in_review" };
       }
       response = snapshot;
+      if (scenario?.rotateAfterPreflight) snapshot = { ...snapshot, statusVersion: 8 };
+    } else if (scenario?.realResolver && url.startsWith('/api/issues/fixture/comments?')) {
+      response = [{ id: 'receipt', authorAgentId: 'agent', createdByRunId: 'run',
+        createdAt: '2026-01-02T00:00:00Z', body: '[openclaw-local] Completed run:\n' + success.stdout }];
     } else if (method === "GET" && /^\/api\/heartbeat-runs\//.test(url)) {
       response = { contextSnapshot: { issueId: currentIssue?.id } };
     } else if (url === "/fixture/late-issue") {
@@ -66,7 +70,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       export const recordBridgeTelemetry = () => {};
       export const cleanupStaleActiveRuns = () => {};
       export const checkAndAdvanceRoute = () => ({ allowed: true, routePresent: false });
-      export const resolvePaperclipTaskBrief = async () => {
+      export const ${scenario?.realResolver ? "unusedBrief" : "resolvePaperclipTaskBrief"} = async () => {
         ${scenario?.recoverReceipt ? `await fetch(new URL("/api/issues/fixture", process.env.PAPERCLIP_API_URL), {
           method: "PATCH", body: JSON.stringify({ status: "done", comment: "recovered earlier receipt" }),
         });` : ""}
@@ -254,6 +258,21 @@ for (const [name, child] of [["pending", pendingReply], ["final", finalReply]]) 
     assert.equal(readdirSync(path.join(dir, "dispatch")).filter((name) => name.endsWith(".json")).length, 1);
     assert.doesNotMatch(first.stdout, /Verified fixture|"pending":true/);
     assert.match(first.stderr, /reconcil/i);
+  });
+}
+
+for (const rotateAfterPreflight of [false, true]) {
+  test(`OpenClaw real receipt recovery: version changed after preflight=${rotateAfterPreflight}`, async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'openclaw-real-recovery-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const first = await run('openclaw', { child: pendingReply, scenario: { dir } });
+    assert.match(first.stdout, /"pending":true/, first.stderr);
+    const next = await run('openclaw', { scenario: { dir, realResolver: true, rotateAfterPreflight },
+      context: { PAPERCLIP_TASK_ID: issue.id } });
+    assert.deepEqual(next.writes.map(r => r.method), rotateAfterPreflight ? [] : ['PATCH'], next.stderr);
+    if (rotateAfterPreflight) assert.match(next.stderr, /needs reconciliation/);
+    else assert.equal(next.writes[0].body.status, 'done');
+    assert.deepEqual(calls(dir).map(({ mode }) => mode), ['send']);
   });
 }
 

@@ -896,7 +896,7 @@ function trackingOnly(issue) {
     /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
 }
 
-export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, supportsReview = false }) {
+export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, supportsReview = false, verifyIssueSnapshot }) {
   const envWorkspaceCwd = process.env.PAPERCLIP_WORKSPACE_CWD?.trim();
   const fallbackProjectCwd = envWorkspaceCwd && existsSync(envWorkspaceCwd) ? envWorkspaceCwd : undefined;
   const envWakeReason = (process.env.PAPERCLIP_WAKE_REASON || "").trim();
@@ -1001,6 +1001,8 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     };
   }
 
+  // Recovery can write before returning a brief. Recheck the original dispatch first.
+  verifyIssueSnapshot?.(full);
   if (reviewWake && !(supportsReview && isOwnReviewWake(full, wakeReason))) {
     return { issue: full, prompt: null, dispositionRecorded: true, wakeReason };
   }

@@ -529,6 +529,7 @@ const stopForReconciliation = (reason) => {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "dispatch_needs_reconciliation" })}\n`);
   process.exit(0);
 };
+let originalDispatch = null;
 const readIssue = (id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`);
 if (!parsed.checkOnly && !parsed.dryRun) {
   // The brief resolver can write an earlier result during disposition repair.
@@ -546,11 +547,18 @@ if (!parsed.checkOnly && !parsed.dryRun) {
     if (!current.ok || current.body?.id !== wakeIssueId || !current.body.companyId) {
       stopForReconciliation("the wake issue could not be verified");
     }
-    readDispatch(current.body, target, stopForReconciliation);
+    const saved = readDispatch(current.body, target, stopForReconciliation);
+    originalDispatch = saved.reservation?.origin ?? saved.savedRun?.origin ?? null;
   }
 }
 const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
   parsedArgs: parsed,
+  verifyIssueSnapshot: (full) => {
+    if (originalDispatch && !matchesOrigin(originalDispatch, full)) {
+      stopForReconciliation("the issue changed before receipt recovery");
+    }
+    if (full.companyId) readDispatch(full, target, stopForReconciliation);
+  },
   isLegacyResult: (body) => {
     const oldReply = body.match(/^\[openclaw-(?:local|cloud)\] Run finished \(no structured completion marker\):\n([\s\S]+)$/i);
     return Boolean(oldReply && oldReply[1] !== "(no stdout)" && classifyOpenClawReply(oldReply[1]) === "done");
