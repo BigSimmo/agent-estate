@@ -11,6 +11,7 @@ const wrapper = fileURLToPath(new URL("../run-hermes-cloud.mjs", import.meta.url
 const runner = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const dispatch = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\dispatch-cloud.ps1";
 const fallback = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\ask-cloud.ps1";
+const telemetry = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl";
 const issuePath = "/api/issues/synthetic-issue";
 const cloudRun = "run_" + "a".repeat(32);
 
@@ -45,6 +46,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
   const state = {
     cwd, issue, cloud, writes, comments, health: true,
     journal: join(cwd, ".paperclip", "cloud-dispatch-journal"),
+    latestTelemetry: () => JSON.parse(readFileSync(join(cwd, telemetry), "utf8").trimEnd().split("\n").at(-1)),
     status: () => ({ exitCode: 1 }),
     send: ({ plan }) => ({ ok: true, status: "completed", run_id: cloudRun, plan_id: plan, reply: "Synthetic diagnostic" }),
   };
@@ -173,6 +175,36 @@ test("a correlated completed receipt releases the reservation after reporting", 
   assert.deepEqual(readdirSync(f.journal), []);
 });
 
+for (const [scenario, status, samePlan, expected] of [
+  ["a correlated success", "completed", true, 0],
+  ["a correlated Cloud failure", "failed", true, 1],
+  ["a different plan's completion", "completed", false, 1],
+]) {
+  test(`failed submit followed by ${scenario} on status poll exits ${expected}`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    let submittedPlan;
+    f.send = ({ plan }) => {
+      submittedPlan = plan;
+      return { exitCode: 7, ok: true, status: "running", run_id: cloudRun, plan_id: plan };
+    };
+    f.status = () => ({ ok: status === "completed", status, run_id: cloudRun,
+      plan_id: samePlan ? submittedPlan : "different-plan", reply: "Synthetic result" });
+    const result = await f.start().result;
+    assert.equal(result.code, expected, result.stderr);
+    const recorded = f.latestTelemetry();
+    assert.equal(recorded.exit_code, expected);
+    assert.equal(recorded.outcome, expected ? "transport_failed" : "result_received");
+    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+    assert.equal(f.cloud.some(call => call.kind === "status"), true);
+    assert.equal(f.cloud.some(call => call.kind === "fallback"), false);
+    assert.equal(f.writes.length, 1);
+    if (!expected) {
+      assert.match(f.comments[0].body, /diagnostic receipt/);
+      assert.deepEqual(readdirSync(f.journal), []);
+    }
+  });
+}
+
 test("a refused board write retains the reservation and parks the next wake", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
   f.rejectWrites = true;
@@ -230,4 +262,59 @@ test("a readable pending marker hands off to status-only reconciliation", { skip
   assert.equal(second.code, 0, second.stderr);
   assert.deepEqual(f.cloud.slice(before).map(call => call.kind), ["status"]);
   assert.match(f.comments[0].body, /diagnostic receipt/);
+});
+
+test("a reassigned seat cannot dispatch or collect the previous seat's unresolved run", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  const seatA = f.issue.assigneeAgentId;
+  f.send = ({ plan }) => ({ ok: true, status: "running", run_id: cloudRun, plan_id: plan });
+  f.status = () => ({ ok: true, status: "running", run_id: cloudRun });
+  assert.equal((await f.start().result).code, 0);
+  assert.match(f.comments[0].body, /still running/);
+  assert.deepEqual(readdirSync(f.journal), []);
+  f.issue.assigneeAgentId = "synthetic-seat-b";
+  f.issue.statusVersion += 1;
+  f.issue.executionRunId = "wake-2";
+  const terminal = `[hermes-cloud] Cloud run ${cloudRun} returned a diagnostic receipt via ssh-api-8642:\nSynthetic diagnostic`;
+  f.comments.unshift({ id: "wrong-author", authorAgentId: f.issue.assigneeAgentId, body: terminal });
+  const priorCalls = f.cloud.length;
+  const priorWrites = f.writes.length;
+  const blocked = await f.start().result;
+  assert.equal(f.cloud.length, priorCalls, "seat B must neither submit nor query A's run");
+  assert.equal(f.writes.length, priorWrites);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stderr, /parked/);
+
+  f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "b".repeat(32), plan_id: plan, reply: "New diagnostic" });
+  f.issue.status = "in_review";
+  f.issue.executionState = { status: "pending", currentStageType: "review",
+    currentParticipant: { type: "agent", agentId: f.issue.assigneeAgentId },
+    returnAssignee: { agentId: seatA } };
+  const review = await f.start("execution_review_requested").result;
+  assert.equal(review.code, 0, review.stderr);
+  assert.deepEqual(f.cloud.slice(priorCalls).map(call => call.kind), ["health", "submit"]);
+  assert.match(f.cloud.at(-1).plan, /^PAPERCLIP-REVIEW-/);
+  assert.equal(f.writes.length, priorWrites);
+
+  f.issue.status = "in_progress";
+  delete f.issue.executionState;
+  f.comments.unshift({ id: "own-terminal", authorAgentId: seatA, body: terminal });
+  const beforeRetry = f.cloud.length;
+  assert.equal((await f.start().result).code, 0);
+  assert.deepEqual(f.cloud.slice(beforeRetry).map(call => call.kind), ["health", "submit"]);
+});
+
+test("a prior seat's marker arriving during preflight prevents submission", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.onHealth = () => {
+    f.comments.unshift({ id: "late-marker", authorAgentId: "synthetic-prior-seat",
+      body: `[hermes-cloud] Cloud run ${cloudRun} is still running.\n[hermes-cloud-dispatch] plan=prior-plan issueVersion=8` });
+    return true;
+  };
+  const result = await f.start().result;
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /parked/);
+  assert.deepEqual(f.cloud.map(call => call.kind), ["health"]);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(readdirSync(f.journal), []);
 });
