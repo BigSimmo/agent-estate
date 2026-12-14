@@ -1541,11 +1541,15 @@ export async function reportRunResult(issue, summary, disposition, options = {})
 
     const plan = assignmentEvidencePlan(current.body);
     const fromPriorRun = options.evidenceSourceRunId !== undefined && options.evidenceSourceRunId !== process.env.PAPERCLIP_RUN_ID?.trim();
-    const proof = cleaned !== null && !(fromPriorRun && plan.criteria.length > 1) ? completionProof(cleaned, current.body) ??
+    const proof = cleaned !== null && !fromPriorRun ? completionProof(cleaned, current.body) ??
       (options.inlineProofOnly || isNonFinalEvidence(cleaned) || /\[PROOF\]/i.test(cleaned)
         ? undefined : await findCurrentRunProof(route, current.body)) : undefined;
+    // Put evidence before display text so a log fence cannot swallow the receipt.
+    const doneComment = proof && [proof, comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd()]
+      .filter(Boolean).join("\n\n");
+    const hasPublishableProof = doneComment && assignmentCompletionEvidence(doneComment, current.body) === proof;
     let hold;
-    if (proof) {
+    if (hasPublishableProof) {
       const ids = blockerIds(current.body);
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {
@@ -1556,12 +1560,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
             latest.description !== current.body.description) return false;
       }
     }
-    if (proof && !hold) {
-      const prefix = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
-      const doneComment = !proof.includes("\n") && cleaned.length <= 4000 && cleaned.split("\n").includes(proof)
-        ? cleaned.split("\n").filter((line) => line === proof || !PROOF_LINE.test(line))
-            .map((line) => line === proof ? line : neutralizeInlineProof(line)).join("\n")
-        : [prefix, proof].filter(Boolean).join("\n\n");
+    if (hasPublishableProof && !hold) {
       const doneRes = await paperclipFetch(route, {
         method: "PATCH",
         includeRunId: true,
