@@ -54,9 +54,15 @@ test('blocked proof must come from the assignee after the latest recorded checko
   const newProof = { ...oldProof, createdAt: '2026-12-12T05:10:00Z' };
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [oldProof, { ...newProof, authorAgentId: 'other' }]), false);
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{ ...newProof, deletedAt: '2026-12-12T05:30:00Z' }]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), false);
+  const verified = { ...newProof, createdByRunId: 'cleared', body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [verified]), true);
+  for (const change of [{authorAgentId:'other'}, {createdByRunId:'prior'}, {createdAt:oldProof.createdAt}, {deletedAt:newProof.createdAt}, {body:'[PROOF] passed'}]) {
+    assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{...verified, ...change}]), false);
+  }
   assert.equal(hasAssigneeProofSinceCheckout({ ...issue, status: 'todo' }, activity, [newProof]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [verified]), false);
 });
 
 

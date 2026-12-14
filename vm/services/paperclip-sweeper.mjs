@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
+import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -324,22 +325,33 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   return { action: 'rewake', reason: 'stale_agent_work' };
 }
 
+
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
   if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
-  const checkoutTimes = [issue.createdAt, issue.executionLockedAt];
+  const checkouts = [[issue.createdAt], [issue.executionLockedAt, issue.checkoutRunId]];
   for (const event of activity) {
-    if (event.action === 'issue.checked_out') checkoutTimes.push(event.createdAt);
+    if (event.action === 'issue.checked_out') checkouts.push([event.createdAt, event.details?.checkoutRunId]);
     // A status change can clear the checkout and record its old lock timestamp.
     const change = event.details?.changes?.executionLockedAt;
     const previous = event.details?._previous;
-    if (previous?.checkoutRunId || event.details?.changes?.checkoutRunId?.from) {
-      checkoutTimes.push(change?.from, previous?.executionLockedAt);
+    for (const previousRun of [previous?.checkoutRunId, event.details?.changes?.checkoutRunId?.from].filter(Boolean)) {
+      checkouts.push([change?.from, previousRun], [previous?.executionLockedAt, previousRun]);
     }
   }
-  const lastCheckout = Math.max(...checkoutTimes.map(Date.parse).filter(Number.isFinite));
-  return Number.isFinite(lastCheckout) && comments.some((comment) =>
-    !comment.deletedAt && comment.authorAgentId === issue.assigneeAgentId &&
-    Date.parse(comment.createdAt) >= lastCheckout && comment.body?.includes('[PROOF]'));
+  const lastCheckout = Math.max(...checkouts.map(([at]) => Date.parse(at)).filter(Number.isFinite));
+  const runs = new Set(checkouts.filter(([at, run]) => Date.parse(at) === lastCheckout && run).map(([, run]) => run));
+  if (runs.size !== 1) return false;
+  const [runId] = runs;
+  if (typeof runId !== 'string' || !runId.trim() ||
+      [issue.executionRunId, issue.checkoutRunId].some(id => id != null && id !== runId)) return false;
+  const newest = comments.filter(comment => {
+    const authors = [comment?.authorAgentId, comment?.derivedAuthorAgentId].filter(id => id != null);
+    const origins = [comment?.createdByRunId, comment?.derivedCreatedByRunId].filter(id => id != null);
+    return !comment?.deletedAt && !comment?.authorUserId && authors.length && authors.every(id => id === issue.assigneeAgentId) &&
+      origins.length && origins.every(id => id === runId) && Date.parse(comment.createdAt) >= lastCheckout;
+  }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return newest.length > 0 && newest.filter(comment => Date.parse(comment.createdAt) === Date.parse(newest[0].createdAt))
+    .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId));
 }
 
 export function staleDigestLists(issues, nowMs) {
@@ -690,7 +702,7 @@ export async function sweepOnce(options = {}) {
       report.digest += `\nUsage-limit retry cap reached — ${report.usageRetryExhausted.join(', ')}`;
     }
     for (const [label, ids] of [
-      ['Proven but blocked, needs a close', report.provenButBlocked],
+      ['Assignment evidence reported while blocked, needs review', report.provenButBlocked],
       ['Could not check proof', report.proofChecksUnavailable],
       ['Could not check usage limits', report.usageChecksUnavailable],
       ['Usage retry held for reconciliation', report.usageRetryReconciliation.map(entry => entry.identifier)],
