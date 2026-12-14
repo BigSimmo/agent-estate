@@ -242,3 +242,21 @@ diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
          ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
          actorAgentId: actor.agentId ?? null,
          actorRunId: actor.agentId ? actor.runId : null,
+@@ -16461,6 +16507,7 @@
+         ? await sourceTrustForActorWrite(existing, actor)
+         : undefined;
+       const shouldUseTransactionalIssueUpdate =
++        expectedAssignment !== undefined ||
+         Boolean(commentAttachmentIds?.length) ||
+         agentCommentUpdate ||
+         commentWithAdapterOverrides ||
+@@ -16477,6 +16524,9 @@
+               // locks the destination conversation row so concurrent peer PATCH and
+               // POST comment requests follow the same global lock order.
+               await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
++            }
++            if (expectedAssignment) {
++              assertExpectedIssueAssignment(expectedAssignment, assignmentActor ?? {}, await svc.getByIdForUpdate(id, tx));
+             }
+             if (agentCommentUpdate) await assertAgentInteraction(tx, {
+               companyId: existing.companyId, actorAgentId: actor.agentId,

@@ -29,7 +29,7 @@ function excerpt(text, start, end) {
   return text.slice(from, to);
 }
 function compile(params, body) {
-  return Function(`return (${stripTypeScriptTypes(`function excerptRunner(${params.join(',')}) {\n${body}\n}`)});`)();
+  return Function(`return ${stripTypeScriptTypes(`(function(${params.join(',')}) {\n${body}\n})`)};`)();
 }
 try {
   for (const path of [routePath, servicePath, capPath, 'server/src/errors.ts']) {
@@ -89,6 +89,24 @@ try {
   const lockedUpdate = compile(['conflict', 'data', 'existing', 'transaction', 'issues', 'idPredicate', 'write'],
     `${checkSource}\n${bindSource}\nreturn transaction(async (tx) => {\n${lockSource}\nreturn write(receiptExisting);\n});`);
   const mismatch = e => e.status === 409 && e.details?.code === 'issue_assignment_changed';
+  const routeFence = excerpt(route, '            if (expectedAssignment) {\n              assertExpectedIssueAssignment(', '            if (agentCommentUpdate) await assertAgentInteraction');
+  const runRouteFence = compile(['conflict', 'expectedAssignment', 'assignmentActor', 'id', 'tx', 'svc', 'update'],
+    `${checkSource}\nreturn (async () => {\n${routeFence}\nreturn update();\n})();`);
+  const tx = {};
+  let routeWrites = 0;
+  for (const [locked, reject] of [[row, false], [{ ...row, statusVersion: 8 }, true], [null, true]]) {
+    const request = runRouteFence(conflict, expected, actor, issueId, tx, {
+      getByIdForUpdate: async (id, currentTx) => {
+        assert.equal(id, issueId);
+        assert.equal(currentTx, tx);
+        return locked;
+      },
+    }, () => ++routeWrites);
+    if (reject) await assert.rejects(request, mismatch);
+    else await request;
+  }
+  assert.equal(routeWrites, 1);
+  console.log('PASS route transaction fence rejects a changed or deleted row before mutation');
   let cases = 0;
   async function useLock({ initial = row, locked = row, acting = actor, token = expected, reject = false, fast = false } = {}) {
     const events = [];
