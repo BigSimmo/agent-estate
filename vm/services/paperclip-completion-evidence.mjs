@@ -13,7 +13,7 @@ const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\
 
 function acceptanceItems(description) {
   const items = [];
-  let found = false, acceptanceDepth, fence;
+  let found = false, numberingGap = false, nextNumber = 1, acceptanceDepth, fence;
   const lines = description.split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
     const marker = line.match(/^\s*(`{3,}|~{3,})/);
@@ -30,14 +30,19 @@ function acceptanceItems(description) {
     if (/^acceptance(?: criteria| checks| requirements)?(?:\s*:.*)?$/i.test(label)) {
       found = true;
       acceptanceDepth = depth ?? 7;
+      nextNumber = 1;
     } else if (depth <= acceptanceDepth || (acceptanceDepth === 7 && /^[\w -]+:$/.test(label))) {
       acceptanceDepth = undefined;
     } else if (acceptanceDepth !== undefined) {
-      const item = line.match(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(\S.*)$/);
-      if (item) items.push(item[1].trim());
+      const item = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(?:\[[ xX]\]\s+)?(\S.*)$/);
+      if (item) {
+        if (item[1] === undefined) nextNumber = 1;
+        else if (Number(item[1]) !== nextNumber++) numberingGap = true;
+        items.push(item[2].trim());
+      }
     }
   }
-  return found ? items : undefined;
+  return found ? { items, numberingGap } : undefined;
 }
 
 function coordinatedTitle(title) {
@@ -59,10 +64,11 @@ function coordinatedTitle(title) {
       /^(?:`[^`]+`|"[^"]+"|'[^']+')$/.test(right));
     const namedObject = /^\S+\s+(?:the|an?|this|that)\s+[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*$/.test(left) &&
       /^[A-Z][\w-]*(?:\s+[A-Z][\w-]*)*\s+(?:page|screen|view|panel|menu|tab|dialog|section|dashboard|file|folder)$/.test(right);
+    const sharedMenu = /^\S+\s+(?:the|an?|this|that)\s+[a-z][\w-]*$/i.test(left) && /^[a-z][\w-]*\s+menu$/i.test(right);
     if (!left || !right || separator === 'or') ambiguous = true;
     else if (separator !== 'and' || action) {
       criteria.push(right);
-    } else if (object || namedObject) {
+    } else if (object || namedObject || sharedMenu) {
       criteria[criteria.length - 1] = `${left} and ${right}`;
     } else ambiguous = true;
   }
@@ -75,14 +81,17 @@ export function assignmentEvidencePlan(issue, runId = issue?.checkoutRunId ?? is
   const declared = Array.isArray(issue?.acceptanceCriteria)
     ? issue.acceptanceCriteria.filter(value => typeof value === 'string' && value.trim()).map(value => value.trim()) : [];
   const digest = createHash('sha256').update(JSON.stringify([issue?.id, title, description, declared, runId])).digest('hex');
-  if (declared.length) return { criteria: declared, digest };
-  const acceptance = acceptanceItems(description);
-  if (acceptance?.length > 1) return { criteria: acceptance, digest };
   const titlePlan = coordinatedTitle(title);
+  const acceptance = declared.length ? undefined : acceptanceItems(description);
+  const listedCriteria = declared.length ? declared : acceptance?.items;
+  // A shorter rubric cannot account for every explicit step in the title.
+  if (declared.length || listedCriteria?.length > 1) {
+    return { criteria: listedCriteria, ambiguous: Boolean(acceptance?.numberingGap) || listedCriteria.length < titlePlan.criteria.length, digest };
+  }
   if (acceptance) {
-    const plan = coordinatedTitle(acceptance[0] ?? '');
-    const criteria = plan.criteria.length >= titlePlan.criteria.length ? plan.criteria : titlePlan.criteria;
-    return { criteria, ambiguous: !acceptance.length || plan.ambiguous || titlePlan.ambiguous, digest };
+    const plan = coordinatedTitle(listedCriteria[0] ?? '');
+    return { criteria: plan.criteria, ambiguous: !listedCriteria.length || acceptance.numberingGap ||
+      plan.criteria.length < titlePlan.criteria.length || plan.ambiguous || titlePlan.ambiguous, digest };
   }
 
   // Unstructured prose has no reliable semantic rubric; infer only structural steps.
