@@ -20,7 +20,7 @@ async function withFixture(fakeSshBody, fn) {
   const dir = mkdtempSync(join(tmpdir(), "adapter-e2e-"));
   const sshLog = join(dir, "ssh.log");
   const ssh = join(dir, "ssh");
-  writeFileSync(ssh, `#!/bin/sh\necho "$@" >> ${sshLog}\ncat > ${join(dir, "ssh.stdin")}\n${fakeSshBody}\n`);
+  writeFileSync(ssh, `#!/bin/sh\necho "$@" >> ${sshLog}\ncat > ${join(dir, "ssh.stdin")}\ncat ${join(dir, "ssh.stdin")} >> ${join(dir, "ssh.all")}\necho >> ${join(dir, "ssh.all")}\n${fakeSshBody}\n`);
   chmodSync(ssh, 0o755);
   writeFileSync(join(dir, "caller-identity.json"), JSON.stringify({ "paperclip-cloud-e2e": { secret_hex: "cd".repeat(32), allowed_senders: ["paperclip"], active: true } }));
   const health = http.createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end('{"ok":true,"status":"ok"}'); });
@@ -80,7 +80,13 @@ test("adapter + Linux dispatcher: the dispatch guard refusal is reported and not
     const res = await run(env, "Please check the UMRN for this patient and report back.");
     assert.equal(res.status, 2);
     assert.match(res.stderr, /PC dispatch guard refused the brief: patient_umrn/);
-    assert.throws(() => readFileSync(join(dir, "ssh.stdin"), "utf8"), /ENOENT/, "ssh was never invoked with a payload");
+    // The health preflight may legitimately reach ssh; the refused run and its brief must not.
+    let all = "";
+    try { all = readFileSync(join(dir, "ssh.all"), "utf8"); } catch { /* no ssh call at all is fine */ }
+    for (const line of all.split("\n").filter(Boolean)) {
+      assert.equal(JSON.parse(line).mode, "health", "only health probes may reach ssh");
+    }
+    assert.doesNotMatch(all, /UMRN|patient|"mode":"run"|must not happen/i, "no run payload or brief was sent");
   });
 });
 
