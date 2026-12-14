@@ -267,7 +267,7 @@ test('a lost write ACK across SQLite restart is reconciled by readback without a
   assert.deepEqual(unresolved.recoveryCandidates, []);
 
   const issue = await api('GET', `/issues/${issueId}`);
-  const trackingReceipt = { eventId: issue.clientRequestId, issueId: issue.id, agentId: issue.assigneeAgentId,
+  const trackingReceipt = { eventId: issue.kvLabels['start-event'], issueId: issue.id, agentId: issue.assigneeAgentId,
     projectId: issue.projectId, route: 'cli', runId: id(701), startedAt: at(-3), confirmed: true };
   const boardAfterWrite = { ...board, issues: feed([...board.issues.rows, issue]),
     receipts: routeFeed([...board.receipts.rows, trackingReceipt]) };
@@ -304,7 +304,7 @@ test('a lost write ACK across SQLite restart is reconciled by readback without a
       assert.equal(state, 'pending');
       assert.deepEqual(noCalls, []);
     } finally { restored.close(); }
-    for (const field of ['assigneeUserId', 'executionLockedAt', 'executionRunId', 'checkoutRunId', 'clientRequestId']) {
+    for (const field of ['assigneeUserId', 'executionLockedAt', 'executionRunId', 'checkoutRunId', 'kvLabels']) {
       const incompleteReadback = async (method, path) => {
         assert.equal(method, 'GET');
         if (path === `/issues/${issueId}`) {
@@ -319,7 +319,7 @@ test('a lost write ACK across SQLite restart is reconciled by readback without a
     assert.equal(await q.deliver(start.eventId, api, company, issueId), 'verified');
   } finally { q.close(); }
   assert.deepEqual(writes, [[`/companies/${company}/issues`, { status: 'backlog',
-    title: `Activity receipt: cli ${start.eventId}`, clientRequestId: start.eventId, kvLabels:{'tracking-only':'true'},
+    title: `Activity receipt: cli ${start.eventId}`, kvLabels:{'tracking-only':'true','start-event':start.eventId},
     assigneeAgentId: start.agentId, projectId: start.projectId }]]);
   assert.deepEqual(reads, ['/agents/me', `/issues/${issueId}`, '/agents/me', '/agents/me', `/issues/${issueId}`]);
 
