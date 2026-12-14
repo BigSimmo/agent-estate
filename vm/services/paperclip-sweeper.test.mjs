@@ -129,7 +129,8 @@ test('usage-limit retry previews by default and parks even a matching readback o
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 
   for (const pass of [1, 2]) {
-    const applied = await sweepOnce({ ...options, applyUsageRetry: true });
+    const applied = await sweepOnce({ ...options, applyUsageRetry: true, forceDigest: true });
+    assert.match(applied.digest, /Usage retry held for reconciliation — JOSA-1/);
     assert.deepEqual(writes(), []);
     assert.deepEqual(applied.usageRetryReconciliation, [{
       identifier: 'JOSA-1', issueId: held.id, runId: run.id, statusVersion: held.statusVersion,

@@ -693,6 +693,7 @@ export async function sweepOnce(options = {}) {
       ['Proven but blocked, needs a close', report.provenButBlocked],
       ['Could not check proof', report.proofChecksUnavailable],
       ['Could not check usage limits', report.usageChecksUnavailable],
+      ['Usage retry held for reconciliation', report.usageRetryReconciliation.map(entry => entry.identifier)],
       ['7 days stale — Josh’s list', report.stale7d],
       ['72 hours stale', report.stale72h],
       ['48 hours stale', report.stale48h],
