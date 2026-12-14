@@ -31,7 +31,7 @@ function generate(checkout) {
     '32724b90b827901652a87f407779941c089888ec1b1809ffce24c6e96ffcb8f1', `${referencePath} at ${revision}`);
   pinned(join(checkout, middlewarePath), patchedHash, `${middlewarePath} with tracker-conflict.patch applied`);
   const hold = pinned(new URL('../proposals/tracker-hold.sql', import.meta.url),
-    '4cb1b152f4328dbc3f7ebea0acbabbf3d770258e9fa1cee40ca9da2a996d45b2', 'tracker-hold.sql');
+    '6cc765591b453cdded098c10594209321939df476452e1acce7b28c05c7e5dc9', 'tracker-hold.sql');
   const ddl = hold.match(/^--[^\n]*\nBEGIN;\n([\s\S]+)\nCOMMIT;\n?$/)?.[1];
   if (!ddl) throw new Error('Expected tracker-hold.sql with one outer transaction');
 

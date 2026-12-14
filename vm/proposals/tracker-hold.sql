@@ -10,6 +10,10 @@ BEGIN
   IF TG_OP = 'UPDATE' THEN
     prior := coalesce(OLD.kv_labels->>'tracking-only' = 'true', false)
       OR coalesce(OLD.description ILIKE '%tracking only, no automatic dispatch, retry or closure%', false);
+    -- Terminal holds predate this trigger. No ordinary reopen, including via the release role.
+    IF prior AND OLD.status IN ('done','cancelled') THEN
+      RAISE EXCEPTION 'tracking-only issue cannot run, change owner or close' USING ERRCODE = '23514';
+    END IF;
     IF prior AND NOT marked AND NOT legacy AND current_user = 'paperclip_tracker_releaser'
       AND NEW.status = 'backlog' AND NEW.execution_run_id IS NULL AND NEW.checkout_run_id IS NULL
       AND NEW.execution_locked_at IS NULL AND OLD.execution_run_id IS NULL
