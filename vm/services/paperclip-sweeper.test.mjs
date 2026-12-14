@@ -105,13 +105,15 @@ test('changed version or active ownership supersedes even a matching usage hold'
       '/api/companies/company/issues': [held], '/api/issues/task-1':after,
       '/api/issues/task-1/runs': [{ ...run, error:'Usage limit reached; resets 05:20Z' }],
     });
-    await sweepOnce({ ...options, applyUsageRetry:true });
+    const report = await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(report.usageChecksUnavailable, ['JOSA-1']);
+    assert.deepEqual(report.usageRetryReconciliation, []);
     assert.deepEqual(writes(), []);
   }
 });
 
-test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
-  const { options, writes } = await mockSweep(t, {
+test('usage-limit retry previews by default and parks even a matching readback on opt-in', async (t) => {
+  const { options, requests, writes } = await mockSweep(t, {
     '/api/companies/company/issues': [held],
     '/api/issues/task-1':held,
     '/api/issues/task-1/runs': [{ ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' }],
@@ -126,12 +128,18 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
   assert.deepEqual(writes(), []);
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 
-  const applied = await sweepOnce({ ...options, applyUsageRetry: true });
-  assert.deepEqual(applied.requeued, [blockedIssue.id]);
-  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
-  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries[blockedIssue.id].count, 1);
-  assert.deepEqual((await sweepOnce({ ...options, applyUsageRetry: true })).usageRetries, []);
-  assert.equal(writes().length, 1);
+  for (const pass of [1, 2]) {
+    const applied = await sweepOnce({ ...options, applyUsageRetry: true });
+    assert.deepEqual(writes(), []);
+    assert.deepEqual(applied.usageRetryReconciliation, [{
+      identifier: 'JOSA-1', issueId: held.id, runId: run.id, statusVersion: held.statusVersion,
+      reason: 'legacy_usage_retry_requires_atomic_hold',
+    }]);
+    assert.deepEqual(applied.usageChecksUnavailable, []);
+    assert.deepEqual(applied.requeued, []);
+    assert.equal(requests.filter(([method, path]) => method === 'GET' && path === '/api/issues/task-1').length, pass);
+    assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
+  }
 });
 
 test('a tracking-only issue is not requeued after correction or lease expiry',async t=>{

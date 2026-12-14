@@ -444,6 +444,7 @@ export async function sweepOnce(options = {}) {
     forceReleased: [],
     requeued: [],
     usageRetries: [],
+    usageRetryReconciliation: [],
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
     provenButBlocked: [],
@@ -578,17 +579,11 @@ export async function sweepOnce(options = {}) {
             report.usageChecksUnavailable.push(identifier);
             continue;
           }
-          // Persist before the write so an interrupted sweep cannot repeat this attempt.
-          state.usageRetries ??= {};
-          state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
-          saveSweeperState(stateFile, state);
-          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH',
-            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'todo' });
-          entry.httpStatus = result.statusCode;
-          if (result.statusCode >= 200 && result.statusCode < 300) {
-            report.requeued.push(issue.id);
-            continue;
-          }
+          // expectedStatusVersion only fences backlog -> todo, not this blocked hold.
+          report.usageRetryReconciliation.push({
+            identifier, issueId: issue.id, runId: latestRun.id, statusVersion: issue.statusVersion,
+            reason: 'legacy_usage_retry_requires_atomic_hold',
+          });
         }
       }
     }
@@ -760,7 +755,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       forceDigest: process.argv.includes('--force-digest') && dry,
       applyUsageRetry: process.argv.includes('--apply-usage-retry'),
     })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, digest: r.digest ? r.digest.slice(0, 600) : null })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, digest: r.digest ? r.digest.slice(0, 600) : null })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

@@ -22,7 +22,7 @@ async function fixture(t, options = {}) {
       ? listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status))
       : key === 'agent-wakeup-requests' ? wakeups
         : key === 'checkout' ? {issue:issues.get(url.pathname.split('/').at(-2))}
-          : key === 'force-release' ? {} : issues.get(key) || runs.get(key);
+          : key === 'force-release' || key === 'release' ? {} : issues.get(key) || runs.get(key);
     res.writeHead(row ? 200 : 404); res.end(JSON.stringify(row || {}));
   }));
   const synthetic = randomUUID(), companyId = randomUUID();
@@ -73,6 +73,40 @@ test('legacy checkout rechecks trackers, including wakeups absent from the issue
   f.wakeups.push({id:randomUUID(),issueId:legacy.id,agentId:f.agent.id,status:'queued'});
   assert.equal((await f.poll())?.issueId,work.id);
   assert.deepEqual(f.writes,[`/api/issues/${work.id}/checkout`]);
+});
+
+test('legacy status completion defers even when ownership appears current or has changed',async t=>{
+  const f=await fixture(t,{remoteRunsOnly:false});
+  const id=randomUUID(), runId=randomUUID();
+  const issue={id,status:'todo',assigneeAgentId:f.agent.id,runId};
+  f.issues.set(id,issue);
+  f.listed.push(issue);
+  const lease=await f.poll();
+  assert.equal(lease.runId,runId);
+  Object.assign(issue,{status:'in_progress',checkoutRunId:runId});
+  const complete=()=>f.request(`worker-leases/${lease.leaseId}/complete`,{status:'done'});
+  const expected={code:409,error:'reconciliation_required',reason:'legacy_completion_requires_atomic_ownership',issueId:id,leaseId:lease.leaseId};
+  assert.deepEqual(await complete(),expected);
+  Object.assign(issue,{assigneeAgentId:randomUUID(),checkoutRunId:randomUUID()});
+  assert.deepEqual(await complete(),expected);
+  assert.deepEqual(f.writes,[`/api/issues/${id}/checkout`]);
+  assert.deepEqual((await f.request('worker-leases/status')).activeLeases.map(l=>l.leaseId),[lease.leaseId]);
+});
+
+test('legacy statusless completion and explicit release retain their existing behavior',async t=>{
+  const f=await fixture(t,{remoteRunsOnly:false});
+  for (const action of ['complete','release']) {
+    const id=randomUUID(), issue={id,status:'todo',assigneeAgentId:f.agent.id};
+    f.issues.set(id,issue);
+    f.listed.push(issue);
+    const lease=await f.poll();
+    assert.equal(lease.issueId,id);
+    issue.status='in_progress';
+    assert.equal((await f.request(`worker-leases/${lease.leaseId}/${action}`,{})).code,200);
+    assert.deepEqual((await f.request('worker-leases/status')).activeLeases,[]);
+    assert.deepEqual(f.writes.splice(0),[`/api/issues/${id}/checkout`,
+      ...(action==='release' ? [`/api/issues/${id}/release`] : [])]);
+  }
 });
 
 const reviewWake = 'execution_review_requested';
@@ -151,6 +185,9 @@ test('boot reconciliation skips trackers and does not treat checkedOutBy as an e
   const [work]=rows;
   assert.deepEqual((await f.request('worker-leases/status')).activeLeases.map(l=>l.issueId),[work.id]);
   assert.equal((await f.request('admin/force-release',{leaseId:work.checkedOutBy,issueId:work.id})).code,409);
+  const completion=await f.request(`worker-leases/${work.checkedOutBy}/complete`,{status:'done'});
+  assert.equal(completion.code,409);
+  assert.equal(completion.error,'reconciliation_required');
   assert.deepEqual(f.writes,[]);
 });
 
@@ -163,7 +200,8 @@ test('same project serialises, independent work fits capacity, release restores 
   const f=await fixture(t); const i=await f.queue(); const a=await f.poll(); assert.equal(a.issueId,i.id);
   const j=await f.queue(i.projectId); const k=await f.queue(); assert.equal((await f.poll()).issueId,k.id);
   assert.equal(await f.poll(),null);
-  assert.equal((await f.request(`worker-leases/${a.leaseId}/complete`,{exitCode:0})).code,200);
+  assert.equal((await f.request(`worker-leases/${a.leaseId}/complete`,{exitCode:0,status:'done'})).code,200);
+  assert.deepEqual(f.writes,[]);
   assert.equal((await f.poll()).issueId,j.id);
 });
 test('old attempt, wrong owner and paused seat do not get a lease',async t=>{

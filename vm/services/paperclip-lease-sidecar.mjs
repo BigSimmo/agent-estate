@@ -873,6 +873,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
               store.revokeLease(leaseId, 'reconcile_attempt');
               return sendJson(res, 409, {error:'reconcile_attempt'});
             }
+          } else if (current && action === 'complete' && body?.status) {
+            // A legacy status PATCH cannot atomically verify checkout ownership.
+            return sendJson(res, 409, {
+              error: 'reconciliation_required',
+              reason: 'legacy_completion_requires_atomic_ownership',
+              issueId: current.issueId,
+              leaseId,
+            });
           }
           const released = store.releaseLease(leaseId);
           if (!released) {
@@ -898,15 +906,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
               `/api/issues/${encodeURIComponent(released.issueId)}/release`,
               automationHeaders(),
               { leaseId },
-            );
-          } else if (action === 'complete' && body?.status) {
-            await httpJson(
-              opts.paperclipHost,
-              opts.paperclipPort,
-              'PATCH',
-              `/api/issues/${encodeURIComponent(released.issueId)}`,
-              automationHeaders(),
-              { status: body.status },
             );
           }
           return sendJson(res, 200, { ok: true, action, lease: released });
