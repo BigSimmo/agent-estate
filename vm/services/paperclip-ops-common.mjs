@@ -57,7 +57,7 @@ export function readEstop(file = estopFile()) {
         /* ignore */
       }
     }
-    return { active: true, reason, since };
+    return { active: true, reason, since, ...(expiresMs !== null ? { expires_at: new Date(expiresMs).toISOString() } : {}) };
   } catch {
     return { active: true, reason: 'estop_unreadable', since: null };
   }
@@ -72,7 +72,14 @@ export function writeEstop(reason, by, file = estopFile(), expiresAt = null) {
     by: String(by || 'unknown').slice(0, 80),
     since: new Date().toISOString(),
   };
-  const expMs = expiresAt ? Date.parse(String(expiresAt)) : NaN;
+  let expMs = expiresAt ? Date.parse(String(expiresAt)) : NaN;
+  // Never weaken a stop that is already active: a permanent stop stays permanent,
+  // and a temporary one keeps whichever expiry is later.
+  const prev = readEstop(file);
+  if (prev.active) {
+    if (!prev.expires_at) expMs = NaN;
+    else if (Number.isFinite(expMs)) expMs = Math.max(expMs, Date.parse(prev.expires_at));
+  }
   if (Number.isFinite(expMs) && expMs > Date.now()) payload.expires_at = new Date(expMs).toISOString();
   writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
   renameSync(tmp, file);
