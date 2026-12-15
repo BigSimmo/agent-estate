@@ -29,14 +29,19 @@ test('export preserves the guard validator decisions', () => {
   }
 });
 
-test('guard accepts status-only automation closure only with stored assignee evidence', {
+test('guard accepts status-only automation closure only with stored assignee evidence since the latest checkout', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
-  const issue = { id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent' };
+  const issue = {
+    id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z',
+  };
   let issueReads = [];
-  const evidence = { authorAgentId: 'agent', body: 'ACK\n[PROOF] command=check exit_code=0' };
+  const evidence = {
+    authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0',
+  };
   let comments = [evidence];
+  let activity = [];
   let children = [];
   const writes = [];
   const upstream = createServer(async (req, res) => {
@@ -49,6 +54,9 @@ test('guard accepts status-only automation closure only with stored assignee evi
       body = { status: 'done' };
     } else if (url.pathname.endsWith('/comments')) {
       body = comments;
+    } else if (url.pathname.endsWith('/activity')) {
+      if (activity === null) res.statusCode = 503;
+      body = activity ?? {};
     } else if (url.searchParams.get('parentIds') === issue.id) {
       body = children;
     } else if (url.pathname === '/api/issues/issue') {
@@ -88,6 +96,24 @@ test('guard accepts status-only automation closure only with stored assignee evi
     assert.equal((await close()).status, 422);
   }
   comments = [evidence];
+  // ACK and proof from before the latest checkout or reassignment belong to an earlier assignment.
+  for (const later of [
+    [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:30:00Z' }],
+    [{ action: 'issue.updated', createdAt: '2026-12-12T05:30:00Z',
+      details: { changes: { assigneeAgentId: { from: 'previous', to: 'agent' } } } }],
+    [{ action: 'issue.updated', createdAt: '2026-12-12T05:30:00Z', details: { _previous: { assigneeAgentId: 'previous' } } }],
+  ]) {
+    activity = later;
+    assert.equal((await close()).status, 422);
+  }
+  activity = null;
+  const unavailable = await close();
+  assert.equal(unavailable.status, 422);
+  assert.equal((await unavailable.json()).error, 'issue_activity_unavailable');
+  activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
+  issueReads = [issue, issue];
+  assert.equal((await close()).status, 200);
+  activity = [];
   for (const changed of [
     { ...issue, status: 'in_progress' },
     { ...issue, assigneeAgentId: 'other' },
@@ -96,5 +122,5 @@ test('guard accepts status-only automation closure only with stored assignee evi
     issueReads = [issue, changed];
     assert.equal((await close()).status, 409);
   }
-  assert.deepEqual(writes, [{ status: 'done' }]);
+  assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }]);
 });
