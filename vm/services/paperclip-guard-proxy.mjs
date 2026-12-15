@@ -7,13 +7,13 @@ import net from 'node:net';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
-  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof,
+  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
-export { textHasValidProof, findStoredAssigneeProof };
+export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout };
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3101;
@@ -568,13 +568,20 @@ export function createGuardProxyServer(userOptions = {}) {
 
       if (bodyObj.status === 'done') {
         if (caller.role === 'paperclip-automation') {
-          const proof = Object.keys(bodyObj).length === 1 && findStoredAssigneeProof(ctx.issue, ctx.comments);
+          // Only ACK and proof posted since the latest checkout or reassignment count, as in the sweeper.
+          const activity = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/issues/${encodeURIComponent(issueId)}/activity`, { authorization: reqHeaders.authorization });
+          if (activity.statusCode !== 200 || !Array.isArray(activity.json)) {
+            return { status: 422, payload: { error: 'issue_activity_unavailable' } };
+          }
+          const proof = Object.keys(bodyObj).length === 1 &&
+            findStoredAssigneeProof(ctx.issue, commentsSinceCheckout(ctx.issue, activity.json, ctx.comments));
           if (!proof) {
             return {
               status: 422,
               payload: {
                 error: 'missing_stored_assignee_proof',
-                message: 'Automation requires a status-only close of a blocked issue with a stored assignee ACK and valid proof',
+                message: 'Automation requires a status-only close of a blocked issue with a stored assignee ACK and valid proof posted since the latest checkout',
               },
             };
           }

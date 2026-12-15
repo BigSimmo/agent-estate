@@ -238,6 +238,35 @@ export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
   return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
 }
 
+/**
+ * Comments posted at or after the issue's latest checkout or assignment change.
+ * Proof or ACK from an earlier checkout or an earlier assignee must not close the current one.
+ * Returns [] when no boundary can be established, so callers fail closed.
+ */
+export function commentsSinceCheckout(issue, activity, comments) {
+  const checkoutTimes = [issue?.createdAt, issue?.executionLockedAt];
+  for (const event of Array.isArray(activity) ? activity : []) {
+    if (event?.action === 'issue.checked_out') checkoutTimes.push(event.createdAt);
+    // A status change can clear the checkout and record its old lock timestamp.
+    const changes = event?.details?.changes;
+    const previous = event?.details?._previous;
+    if (previous?.checkoutRunId || changes?.checkoutRunId?.from) {
+      checkoutTimes.push(changes?.executionLockedAt?.from, previous?.executionLockedAt);
+    }
+    // A reassignment starts a new assignment: only comments after it can prove the current one.
+    const assigneeChange = changes?.assigneeAgentId;
+    if ((assigneeChange !== undefined &&
+         !(assigneeChange && typeof assigneeChange === 'object' && assigneeChange.from === assigneeChange.to)) ||
+        (previous && Object.hasOwn(previous, 'assigneeAgentId') && previous.assigneeAgentId !== issue?.assigneeAgentId)) {
+      checkoutTimes.push(event.createdAt);
+    }
+  }
+  const lastCheckout = Math.max(...checkoutTimes.map(Date.parse).filter(Number.isFinite));
+  return Number.isFinite(lastCheckout) && Array.isArray(comments)
+    ? comments.filter((comment) => !comment?.deletedAt && Date.parse(comment?.createdAt) >= lastCheckout)
+    : [];
+}
+
 export function findStoredAssigneeProof(issue, comments) {
   const assignee = issue?.assigneeAgentId;
   if (issue?.status !== 'blocked' || !assignee) return null;

@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { findStoredAssigneeProof, readEstop } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -313,23 +313,6 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (rw.count >= STALE_HOURS.maxRewakes) return { action: 'escalate', reason: 'no_progress_after_3_rewakes' };
   if (nowMs - (rw.lastAt || 0) < STALE_HOURS.rewakeEvery * HOUR_MS) return { action: null };
   return { action: 'rewake', reason: 'stale_agent_work' };
-}
-
-function commentsSinceCheckout(issue, activity, comments) {
-  const checkoutTimes = [issue.createdAt, issue.executionLockedAt];
-  for (const event of activity) {
-    if (event.action === 'issue.checked_out') checkoutTimes.push(event.createdAt);
-    // A status change can clear the checkout and record its old lock timestamp.
-    const change = event.details?.changes?.executionLockedAt;
-    const previous = event.details?._previous;
-    if (previous?.checkoutRunId || event.details?.changes?.checkoutRunId?.from) {
-      checkoutTimes.push(change?.from, previous?.executionLockedAt);
-    }
-  }
-  const lastCheckout = Math.max(...checkoutTimes.map(Date.parse).filter(Number.isFinite));
-  return Number.isFinite(lastCheckout)
-    ? comments.filter((comment) => !comment.deletedAt && Date.parse(comment.createdAt) >= lastCheckout)
-    : [];
 }
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
@@ -958,6 +941,29 @@ export async function sweepOnce(options = {}) {
   return report;
 }
 
+const ACTION_FLAG_HINT = 'Pass --daemon or --apply-usage-retry for normal sweep actions, or --apply to close proven issues only.';
+
+/**
+ * Command-line options. A one-shot run (no --daemon) with no action flag is a preview, so an
+ * unflagged manual run never writes. Normal actions need --daemon or --apply-usage-retry.
+ */
+export function parseSweeperArgs(argv) {
+  const daemon = argv.includes('--daemon');
+  const apply = argv.includes('--apply');
+  const applyUsageRetry = argv.includes('--apply-usage-retry');
+  const explicitDry = argv.includes('--dry-run');
+  const defaultedToPreview = !explicitDry && !daemon && !apply && !applyUsageRetry;
+  const dryRun = explicitDry || defaultedToPreview;
+  return {
+    dryRun,
+    defaultedToPreview,
+    forceDigest: argv.includes('--force-digest') && dryRun,
+    applyUsageRetry,
+    applyProvenClose: apply,
+    closeOnly: apply && !daemon && !applyUsageRetry,
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const intervalMs = 5 * 60 * 1000;
   const daemon = process.argv.includes('--daemon');
@@ -967,17 +973,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] ESTOP active (${estop.reason}); skipping sweep`);
       return Promise.resolve();
     }
-    const apply = process.argv.includes('--apply');
-    const applyUsageRetry = process.argv.includes('--apply-usage-retry');
-    const dry = process.argv.includes('--dry-run') || (!daemon && !apply && !applyUsageRetry);
-    return sweepOnce({
-      dryRun: dry,
-      forceDigest: process.argv.includes('--force-digest') && dry,
-      applyUsageRetry,
-      applyProvenClose: apply,
-      closeOnly: apply && !daemon && !applyUsageRetry,
-    })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+    const { defaultedToPreview, ...sweepOptions } = parseSweeperArgs(process.argv);
+    const dry = sweepOptions.dryRun;
+    if (defaultedToPreview) {
+      // A one-shot run with no action flag only previews. Say so, so a timer that drops its flag is noticed.
+      console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
+    }
+    return sweepOnce(sweepOptions)
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
