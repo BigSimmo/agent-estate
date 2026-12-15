@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideUsageRetry, hasAssigneeProofSinceCheckout, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, hasAssigneeProofSinceCheckout, parseSweeperArgs, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
@@ -265,6 +265,64 @@ test('proven closure defaults to preview and reuses stored proof without posting
     ['PATCH', '/api/issues/accepted', { status: 'done' }],
     ['PATCH', '/api/issues/refused', { status: 'done' }],
   ]);
+});
+
+test('proven closure ignores ACK and proof from before the latest checkout or reassignment', async (t) => {
+  const recovery = (createdAt) => ({
+    authorType: 'system', createdAt,
+    metadata: { recovery: {
+      kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
+    } },
+  });
+  const evidence = (createdAt) => ({ authorAgentId: 'agent', createdAt, body: 'ACK\n[PROOF] command=check exit_code=0' });
+  const fixtures = [
+    ['current', [], [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T05:00:00Z')]],
+    ['old-checkout', [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }],
+      [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { changes: { assigneeAgentId: { from: 'previous', to: 'agent' } } } }],
+    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned-previous', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { _previous: { assigneeAgentId: 'previous' } } }],
+    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
+    ['unrelated-update', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { _previous: { assigneeAgentId: 'agent', status: 'in_progress' } } }],
+    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
+  ];
+  const routes = {
+    '/api/companies/company/issues': fixtures.map(([id]) => ({ ...blockedIssue, id, identifier: id })),
+  };
+  for (const [id, activity, comments] of fixtures) {
+    routes[`/api/issues/${id}/activity`] = activity;
+    routes[`/api/issues/${id}/comments`] = comments;
+  }
+  const { options, writes } = await mockSweep(t, routes);
+  const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
+  assert.deepEqual(preview.provenCloseCandidates, ['current', 'unrelated-update']);
+  assert.deepEqual(writes(), []);
+});
+
+test('a one-shot run with no action flag is a flagged preview; explicit flags keep their actions', () => {
+  const node = ['node', 'paperclip-sweeper.mjs'];
+  assert.deepEqual(parseSweeperArgs(node), {
+    dryRun: true, defaultedToPreview: true, forceDigest: false,
+    applyUsageRetry: false, applyProvenClose: false, closeOnly: false,
+  });
+  // The deployed systemd start line passes --apply-usage-retry, which keeps normal sweep actions.
+  assert.deepEqual(parseSweeperArgs([...node, '--apply-usage-retry']), {
+    dryRun: false, defaultedToPreview: false, forceDigest: false,
+    applyUsageRetry: true, applyProvenClose: false, closeOnly: false,
+  });
+  assert.equal(parseSweeperArgs([...node, '--daemon']).dryRun, false);
+  assert.equal(parseSweeperArgs([...node, '--daemon']).defaultedToPreview, false);
+  assert.deepEqual(parseSweeperArgs([...node, '--apply']), {
+    dryRun: false, defaultedToPreview: false, forceDigest: false,
+    applyUsageRetry: false, applyProvenClose: true, closeOnly: true,
+  });
+  const explicit = parseSweeperArgs([...node, '--dry-run', '--force-digest', '--apply-usage-retry']);
+  assert.equal(explicit.dryRun, true);
+  assert.equal(explicit.defaultedToPreview, false);
+  assert.equal(explicit.forceDigest, true);
 });
 
 test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof and Sunday costs', async (t) => {
