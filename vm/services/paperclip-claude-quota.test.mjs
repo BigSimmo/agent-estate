@@ -90,7 +90,11 @@ test("exact weekly reset reaches the process adapter and prevents a second sweep
   const run = handle(claudeQuotaNotice(failed, instant));
   assert.equal(run.retryNotBefore, "2026-12-17T00:00:00.000Z");
   assert.equal(run.errorCode, "provider_quota");
-  assert.equal(decideUsageRetry({ ...run, status: "failed" }, null, instant, "claude-cli"), null);
+  const record = { ...run, id: "weekly-run", status: "failed", finishedAt: new Date(instant).toISOString() };
+  const afterReset = Date.parse(run.retryNotBefore) + 3600_000;
+  assert.equal(decideUsageRetry(record, null, instant, "claude-cli"), null);
+  assert.equal(decideUsageRetry(record, null, afterReset, "claude-cli"), null);
+  assert.equal(decideUsageRetry(record, null, afterReset, "another-agent"), "retry");
   for (const invalid of ["2026-12-15T23:04:00.000Z", "2026-12-32T00:00:00.000Z", "2027-12-17T00:00:00.000Z"]) {
     assert.equal(handle(invalid).retryNotBefore, undefined);
   }
