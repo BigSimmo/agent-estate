@@ -1,0 +1,899 @@
+#!/usr/bin/env node
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkPaperclipPhiTier, redactForStoreSend } from "./phi-filter.mjs";
+
+// Per-worker key file (written once from the cloud key store; user-only ACL). Never logged.
+export const DEFAULT_WORKER_TOKEN_FILE = path.join(os.homedir(), ".paperclip", "secrets", "pc-worker.key");
+
+export function readTokenFile(file) {
+  if (!file) return "";
+  try {
+    return readFileSync(file, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+export const DEFAULT_SIDECAR_URL = "https://paperclip-cloud.tail24aece.ts.net:443";
+export const DEFAULT_WORKTREE_BASE = "D:\\Worktrees\\_paperclip";
+export const DEFAULT_ACTIVE_RUNS_DIR = "C:\\Users\\joshs\\.paperclip\\adapters\\.active-runs";
+export const DEFAULT_ADAPTERS_DIR = "C:\\Users\\joshs\\.paperclip\\adapters";
+export const DEFAULT_FREEZE_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
+export const DEFAULT_POLL_WAIT_SEC = 15;
+export const DEFAULT_HEARTBEAT_MS = 60_000;
+export const DEFAULT_POST_EXIT_MS = 3_000;
+export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
+
+export const PC_AGENT_SLUGS = new Set([
+  "claude-cli",
+  "codex",
+  "antigravity",
+  "grokbot",
+  "hermes-local",
+  "openclaw-local",
+  "claude-desktop",
+  "hermes-cloud",
+  "openclaw-cloud",
+]);
+
+// Live Dec 9 adapter filenames in C:\Users\joshs\.paperclip\adapters\ (verified read-only).
+// Slugs and filenames differ for 4 of the 6 seats.
+export const AGENT_ADAPTER_FILES = Object.freeze({
+  "claude-cli": "run-claude.mjs",
+  codex: "run-codex.mjs",
+  antigravity: "run-agy.mjs",
+  grokbot: "run-grok.mjs",
+  "hermes-local": "run-hermes-local.mjs",
+  "openclaw-local": "run-openclaw.mjs",
+  // Remote-run only (the cloud server creates the run; the sidecar never self-claims these).
+  "claude-desktop": "run-claude-desktop.mjs",
+  "hermes-cloud": "run-hermes-cloud.mjs",
+  "openclaw-cloud": "run-openclaw.mjs",
+});
+
+/** Extra fixed adapter args, as in each agent's original Paperclip process config. */
+export const AGENT_ADAPTER_ARGS = Object.freeze({
+  "openclaw-cloud": ["--target", "cloud"],
+});
+
+export function resolveAgentAdapterScript(agentSlug, adaptersDir = DEFAULT_ADAPTERS_DIR) {
+  const slug = String(agentSlug ?? "").trim().toLowerCase();
+  if (!PC_AGENT_SLUGS.has(slug) || !AGENT_ADAPTER_FILES[slug]) {
+    throw new Error(`Unsupported PC agent slug: ${slug || "(empty)"}`);
+  }
+  return path.join(adaptersDir, AGENT_ADAPTER_FILES[slug]);
+}
+
+/**
+ * The live adapters (paperclip-run-helper.mjs resolvePaperclipTaskBrief) only act when they get a
+ * prompt: via PAPERCLIP_PROMPT, or by fetching the issue with PAPERCLIP_API_KEY + PAPERCLIP_RUN_ID.
+ * The worker deliberately strips those two, so it hands the brief over via PAPERCLIP_PROMPT
+ * plus the non-secret context vars the adapters read.
+ */
+export function buildAdapterTaskEnv({ lease, issue, worktreePath, apiUrl, companyId }) {
+  const identifier = lease?.identifier || issue?.identifier || "";
+  const title = lease?.issueTitle || issue?.title || "";
+  const description = String(issue?.description || "");
+  const prompt = [
+    `Paperclip task ${identifier}: ${title}`.trim(),
+    description ? `\n${description}` : "",
+    `\nWork ONLY inside ${worktreePath}. Do not push or close the issue; the PC worker reports the result.`,
+  ].join("\n");
+  const env = {
+    PAPERCLIP_PROMPT: prompt,
+    PAPERCLIP_WORKSPACE_CWD: worktreePath,
+    PAPERCLIP_WAKE_REASON: lease?.wakeReason || "issue_assigned",
+  };
+  if (lease?.issueId || issue?.id) env.PAPERCLIP_ISSUE_ID = String(lease?.issueId || issue?.id);
+  if (lease?.agentId) env.PAPERCLIP_AGENT_ID = String(lease.agentId);
+  if (companyId || issue?.companyId) env.PAPERCLIP_COMPANY_ID = String(companyId || issue?.companyId);
+  if (apiUrl) env.PAPERCLIP_API_URL = String(apiUrl);
+  return env;
+}
+
+// 13 Dec 2026 (Lane 2, docs/hermes-cloud-pc-shell-approval-spec.md "Other routes in", route paperclip): every task an
+// agent made (Hermes Cloud or any other) starts its PC agent marked PC_TASK_ORIGIN=hermes-cloud, so the agent's
+// cloud-origin shell guard sends risky commands to Josh's approval card. Only an issue Josh made himself
+// (createdByUserId, no createdByAgentId: the board's only user is Josh) runs unmarked. A Crosswalk task bridged into
+// Paperclip carries a "pc-task-origin:" line naming who posted it (crosswalk-to-paperclip.py), which can only add a
+// mark, never clear one. Anything unreadable fails closed. OpenClaw seats get Cloud work marked; run-openclaw.mjs refuses only
+// vital-set requests. The rules live in ai-rules/cloud-intake.mjs.
+export const ORIGIN_ENV_KEYS = Object.freeze(["PC_TASK_ORIGIN", "PC_TASK_VIA", "PC_TASK_APPROVED_ID", "HERMES_TASK_ORIGIN"]);
+export const DEFAULT_CLOUD_INTAKE = path.join(process.env.AI_RULES_DIR || path.join(os.homedir(), "ai-rules"), "cloud-intake.mjs");
+const FAIL_CLOSED_ORIGIN = Object.freeze({ PC_TASK_ORIGIN: "hermes-cloud", PC_TASK_VIA: "paperclip" });
+
+export function paperclipOriginTask(issue) {
+  if (!issue || typeof issue !== "object") return null;
+  const creators = [];
+  if (issue.createdByAgentId) creators.push(`agent ${issue.createdByAgentId}`);
+  else if (issue.createdByUserId) creators.push("josh");
+  const markers = [...String(issue.description || "").matchAll(/^\s*pc-task-origin:\s*(.+?)\s*$/gim)].map((m) => m[1]);
+  return { createdBy: [...creators, ...markers], crosswalk: markers.length > 0 };
+}
+
+export async function originForLease({ lease, issue, intakePath = DEFAULT_CLOUD_INTAKE, importFn = (u) => import(u) } = {}) {
+  const task = paperclipOriginTask(issue);
+  const via = task?.crosswalk ? "crosswalk" : "paperclip";
+  let env;
+  try {
+    const intake = await importFn(pathToFileURL(intakePath).href);
+    env = intake.originEnv(task ?? undefined, { board: "paperclip", via });
+    if (!env || typeof env !== "object") throw new Error("no answer");
+  } catch {
+    env = { ...FAIL_CLOSED_ORIGIN, PC_TASK_VIA: via };
+  }
+  const cloud = Boolean(env.PC_TASK_ORIGIN);
+  // 13 Dec 2026 (Josh's decision card 03:49Z "Yes, all four": agent-sent PC tasks allowed): agent-made work is no
+  // longer refused for OpenClaw seats here. It starts marked, and run-openclaw.mjs refuses only vital-set requests
+  // (delete, secrets, WA Health mail send, money, ESTOP).
+  return { env, cloud, refuse: null };
+}
+
+export const STRIPPED_ENV_KEYS = [
+  "PAPERCLIP_RUN_ID",
+  "PAPERCLIP_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "XAI_API_KEY",
+  "MINIMAX_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "COHERE_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "TOGETHER_API_KEY",
+  "PERPLEXITY_API_KEY",
+];
+
+// ESTOP: use the canonical estopStatus (ai-rules/protect-ward-flow.mjs, the function `estop.mjs check` calls), so an ESTOP
+// that is released (active:false), lapsed, or past the 7-day hold cap no longer freezes the worker. Corrupt, tampered,
+// unreadable or empty-and-recent files still freeze (fail closed). If the library cannot be loaded, any ESTOP file freezes.
+export const ESTOP_LIB = process.env.PC_WORKER_ESTOP_LIB
+  || path.join(process.env.AI_RULES_DIR || "C:\\Users\\joshs\\ai-rules", "protect-ward-flow.mjs");
+let estopStatusFn = null;
+try {
+  if (existsSync(ESTOP_LIB)) {
+    const mod = await import(pathToFileURL(ESTOP_LIB).href);
+    if (typeof mod.estopStatus === "function") estopStatusFn = mod.estopStatus;
+  }
+} catch {
+  estopStatusFn = null;
+}
+
+/** Expiry (ISO string) of a temporary local stop, or null when absent/invalid (caller then keeps a permanent stop). */
+function readEstopExpiry(file) {
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8"));
+    const ms = Date.parse(String(j?.expires_at ?? ""));
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check ESTOP and stop-all-agents.json freeze markers.
+ * ESTOP path: HERMES_ESTOP_PATH if set, else <freeze dir>/ESTOP.
+ */
+export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs = Date.now() } = {}) {
+  const envMap = env && typeof env === "object" ? env : {};
+  const overrideDir = String(envMap.HERMES_FREEZE_DIR ?? "").trim();
+  const baseDir = freezeDir ? String(freezeDir) : overrideDir || DEFAULT_FREEZE_DIR;
+
+  const estopPath = String(envMap.HERMES_ESTOP_PATH ?? "").trim() || path.join(baseDir, "ESTOP");
+  if (existsSync(estopPath)) {
+    let estopBlocked = true;
+    if (estopStatusFn) {
+      try {
+        estopBlocked = estopStatusFn({ estopPath, now: nowMs })?.blocked !== false;
+      } catch {
+        estopBlocked = true;
+      }
+    }
+    if (estopBlocked) return { frozen: true, reason: "estop_freeze_active", path: estopPath, expiresAt: readEstopExpiry(estopPath) };
+  }
+
+  const statePath = path.join(baseDir, "scripts", "state", "stop-all-agents.json");
+  if (existsSync(statePath)) {
+    try {
+      const data = JSON.parse(readFileSync(statePath, "utf8"));
+      if (data && typeof data === "object" && data.active === true) {
+        if (data.expires_at) {
+          const expMs = Date.parse(String(data.expires_at));
+          if (Number.isFinite(expMs) && nowMs >= expMs) {
+            return { frozen: false, reason: "" };
+          }
+        }
+        const expMs = Date.parse(String(data.expires_at ?? ""));
+        return {
+          frozen: true,
+          reason: "stop_all_agents_freeze_active",
+          path: statePath,
+          expiresAt: Number.isFinite(expMs) ? new Date(expMs).toISOString() : null,
+        };
+      }
+    } catch {
+      return { frozen: true, reason: "stop_all_agents_freeze_active", path: statePath };
+    }
+  }
+  return { frozen: false, reason: "" };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Reap stale `.active-runs/<agent>/*.json` lockfiles on boot.
+ */
+export function reapStaleActiveRuns({
+  activeRunsDir = DEFAULT_ACTIVE_RUNS_DIR,
+  isPidAliveFn = isPidAlive,
+  maxAgeMs = 12 * 60 * 60 * 1000,
+  nowMs = Date.now(),
+} = {}) {
+  const reaped = [];
+  const kept = [];
+  if (!existsSync(activeRunsDir)) {
+    return { reaped, kept };
+  }
+
+  for (const agentEntry of readdirSync(activeRunsDir, { withFileTypes: true })) {
+    if (!agentEntry.isDirectory()) continue;
+    const agentDir = path.join(activeRunsDir, agentEntry.name);
+    for (const fileEntry of readdirSync(agentDir, { withFileTypes: true })) {
+      if (!fileEntry.isFile() || !fileEntry.name.endsWith(".json")) continue;
+      const fullPath = path.join(agentDir, fileEntry.name);
+      let shouldReap = false;
+      let reason = "unknown";
+      try {
+        const raw = JSON.parse(readFileSync(fullPath, "utf8"));
+        const pid = Number.parseInt(String(raw?.pid ?? ""), 10);
+        const startedAtMs = raw?.startedAt ? Date.parse(String(raw.startedAt)) : NaN;
+        if (!Number.isInteger(pid) || pid <= 0) {
+          shouldReap = true;
+          reason = "missing_pid";
+        } else if (!isPidAliveFn(pid)) {
+          shouldReap = true;
+          reason = "dead_pid";
+        } else if (Number.isFinite(startedAtMs) && nowMs - startedAtMs > maxAgeMs) {
+          shouldReap = true;
+          reason = "expired_age";
+        }
+      } catch {
+        shouldReap = true;
+        reason = "corrupt_json";
+      }
+
+      if (shouldReap) {
+        try {
+          unlinkSync(fullPath);
+          reaped.push({ path: fullPath, reason });
+        } catch {
+          // Best-effort reap
+        }
+      } else {
+        kept.push({ path: fullPath });
+      }
+    }
+  }
+  return { reaped, kept };
+}
+
+/**
+ * Parse Windows `query user` output to check whether an Active interactive session exists.
+ */
+export function parseQueryUserActiveSession(stdout) {
+  const lines = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length <= 1) return false;
+  for (let i = 1; i < lines.length; i += 1) {
+    // Typical columns: USERNAME  SESSIONNAME  ID  STATE  IDLE TIME  LOGON TIME
+    if (/\bActive\b/i.test(lines[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function defaultQueryUserRunner() {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      resolve({ ok: true, stdout: "USERNAME SESSIONNAME ID STATE\nuser console 1 Active\n", exitCode: 0 });
+      return;
+    }
+    execFile("query.exe", ["user"], { windowsHide: true, timeout: 5000 }, (err, stdout, stderr) => {
+      if (err) {
+        // `query user` exits non-zero when no sessions exist on some builds
+        resolve({ ok: false, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: err.code ?? 1 });
+        return;
+      }
+      resolve({ ok: true, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: 0 });
+    });
+  });
+}
+
+/**
+ * Detect Modern Standby S0 login screen using `query user` (no active interactive session)
+ * combined with recent boot (NOT tailnet ping).
+ */
+export async function detectModernStandbyLoginScreen({
+  queryUserRunner = defaultQueryUserRunner,
+  uptimeSecondsFn = () => os.uptime(),
+  bootThresholdSeconds = DEFAULT_BOOT_THRESHOLD_SEC,
+} = {}) {
+  const res = await queryUserRunner();
+  const hasActiveSession = parseQueryUserActiveSession(res.stdout);
+  const uptimeSeconds = Number(uptimeSecondsFn()) || 0;
+  const recentBoot = uptimeSeconds <= bootThresholdSeconds;
+
+  if (!hasActiveSession && recentBoot) {
+    return {
+      isLoginScreen: true,
+      hasActiveSession: false,
+      uptimeSeconds,
+      reason: "no_active_session_recent_boot",
+    };
+  }
+  return {
+    isLoginScreen: false,
+    hasActiveSession,
+    uptimeSeconds,
+    reason: hasActiveSession ? "active_session_present" : "no_active_session_non_recent_boot",
+  };
+}
+
+/**
+ * Build sanitized child environment: strips PAPERCLIP_RUN_ID, PAPERCLIP_API_KEY,
+ * and raw LLM API keys; injects PAPERCLIP_WORKER_LEASE_ID=<leaseId>.
+ */
+export function buildSanitizedChildEnv({ baseEnv = process.env, leaseId, extraEnv = {} } = {}) {
+  if (!leaseId || typeof leaseId !== "string") {
+    throw new Error("leaseId is required for child env");
+  }
+  const childEnv = { ...baseEnv, ...extraEnv };
+  for (const key of STRIPPED_ENV_KEYS) {
+    delete childEnv[key];
+  }
+  childEnv.PAPERCLIP_WORKER_LEASE_ID = leaseId;
+  return childEnv;
+}
+
+export function forceKillWindowsTree(pid, execFileFn = execFile) {
+  if (process.platform !== "win32" || !pid || pid <= 0) return;
+  try {
+    execFileFn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+  } catch {
+    // Best-effort tree termination
+  }
+}
+
+export function sanitizeWorktreeSegment(raw, fallback = "task") {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || fallback;
+}
+
+export function resolveWorktreePath({ worktreeBase = DEFAULT_WORKTREE_BASE, issueKey, runId }) {
+  const safeIssue = sanitizeWorktreeSegment(issueKey, "JOSA-0");
+  const safeRun = sanitizeWorktreeSegment(runId, "run");
+  return path.join(worktreeBase, `${safeIssue}-${safeRun}`);
+}
+
+/**
+ * Validate outbound Paperclip payload with Option A `paperclip` PHI tier.
+ */
+export function validatePaperclipWritePayload(payload) {
+  const check = checkPaperclipPhiTier(payload);
+  if (!check.allowed) {
+    const err = new Error(`Option A paperclip PHI tier blocked write: ${check.reason}`);
+    err.statusCode = 422;
+    err.phiCheck = check;
+    throw err;
+  }
+  return check;
+}
+
+/**
+ * Redact any string bound for external logs or non-Paperclip surfaces.
+ */
+export function formatExternalLog(message) {
+  return redactForStoreSend(String(message ?? ""));
+}
+
+/**
+ * Execute an isolated child CLI process with:
+ * - shell: false, windowsHide: true
+ * - stripped env + PAPERCLIP_WORKER_LEASE_ID
+ * - 3s postExitTimer for Windows inherited stdio handles
+ * - taskkill /T /F on abort/fencing/timeout
+ */
+export function runIsolatedChild({
+  executable,
+  args = [],
+  cwd,
+  env,
+  timeoutMs = 15 * 60 * 1000,
+  postExitMs = DEFAULT_POST_EXIT_MS,
+  spawnFn = spawn,
+  execFileFn = execFile,
+  abortSignal = null,
+}) {
+  return new Promise((resolve) => {
+    const child = spawnFn(executable, args, {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let fenced = false;
+    let postExitTimer = null;
+
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const killTree = () => {
+      if (process.platform === "win32") {
+        forceKillWindowsTree(child.pid, execFileFn);
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore if already dead
+      }
+    };
+
+    const onAbort = () => {
+      fenced = true;
+      killTree();
+    };
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        onAbort();
+      } else {
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    const clearTimers = () => {
+      clearTimeout(timeoutTimer);
+      if (postExitTimer) clearTimeout(postExitTimer);
+      if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      resolve(result);
+    };
+
+    child.on("error", (err) => {
+      finish({
+        exitCode: 1,
+        stdout,
+        stderr: `${stderr}\n[pc-worker] spawn error: ${err.message}`.trim(),
+        timedOut: false,
+        fenced,
+        pid: child.pid ?? null,
+      });
+    });
+
+    child.on("exit", (code) => {
+      if (settled) return;
+      postExitTimer = setTimeout(() => {
+        if (settled) return;
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish({
+          exitCode: fenced ? 143 : timedOut ? 124 : (typeof code === "number" ? code : 1),
+          stdout,
+          stderr,
+          timedOut,
+          fenced,
+          pid: child.pid ?? null,
+        });
+      }, postExitMs);
+      postExitTimer.unref?.();
+    });
+
+    child.on("close", (code) => {
+      finish({
+        exitCode: fenced ? 143 : timedOut ? 124 : (typeof code === "number" ? code : 1),
+        stdout,
+        stderr,
+        timedOut,
+        fenced,
+        pid: child.pid ?? null,
+      });
+    });
+  });
+}
+
+function defaultExecGit(args, cwd) {
+  return new Promise((resolve, reject) => {
+    execFile("git.exe", args, { cwd, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(`git ${args.join(" ")} failed: ${stderr || err.message}`));
+        return;
+      }
+      resolve(String(stdout ?? ""));
+    });
+  });
+}
+
+export class PaperclipPcWorker {
+  constructor(options = {}) {
+    this.sidecarUrl = String(options.sidecarUrl || process.env.PAPERCLIP_LEASE_SIDECAR_URL || DEFAULT_SIDECAR_URL).replace(/\/+$/, "");
+    this.workerToken = String(options.workerToken || process.env.PAPERCLIP_WORKER_TOKEN || readTokenFile(options.workerTokenFile ?? process.env.PAPERCLIP_WORKER_TOKEN_FILE ?? DEFAULT_WORKER_TOKEN_FILE) || "").trim();
+    this.workerId = String(options.workerId || os.hostname());
+    this.worktreeBase = options.worktreeBase || DEFAULT_WORKTREE_BASE;
+    this.activeRunsDir = options.activeRunsDir || DEFAULT_ACTIVE_RUNS_DIR;
+    this.adaptersDir = options.adaptersDir || DEFAULT_ADAPTERS_DIR;
+    this.freezeDir = options.freezeDir || DEFAULT_FREEZE_DIR;
+    this.pollWaitSec = options.pollWaitSec ?? DEFAULT_POLL_WAIT_SEC;
+    this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    this.postExitMs = options.postExitMs ?? DEFAULT_POST_EXIT_MS;
+    this.fetchFn = options.fetchFn || globalThis.fetch;
+    this.spawnFn = options.spawnFn || spawn;
+    this.cloudIntakePath = options.cloudIntakePath || DEFAULT_CLOUD_INTAKE;
+    this.importFn = options.importFn;
+    this.execFileFn = options.execFileFn || execFile;
+    this.execGitFn = options.execGitFn || defaultExecGit;
+    this.queryUserRunner = options.queryUserRunner || defaultQueryUserRunner;
+    this.uptimeSecondsFn = options.uptimeSecondsFn || (() => os.uptime());
+    this.logFn = options.logFn || ((msg) => process.stdout.write(`${formatExternalLog(msg)}\n`));
+    this.preservedWorktrees = [];
+  }
+
+  _headers() {
+    const h = { "content-type": "application/json" };
+    if (this.workerToken) {
+      h.authorization = `Bearer ${this.workerToken}`;
+    }
+    return h;
+  }
+
+  /**
+   * Relay a local ESTOP / stop-all freeze to the cloud sidecar once per freeze episode,
+   * so cloud-side jobs (sweeper, reconciler, lease claims) stop too. Best effort: the local
+   * freeze already stops this worker even if the cloud is unreachable.
+   */
+  async relayEstopToCloud(reason, expiresAt = null) {
+    if (this._estopRelayed) return { relayed: false, reason: "already_relayed" };
+    if (!this.workerToken) return { relayed: false, reason: "no_worker_token" };
+    try {
+      const res = await this.fetchFn(`${this.sidecarUrl}/admin/estop`, {
+        method: "POST",
+        headers: this._headers(),
+        body: JSON.stringify({ reason: `pc_${reason}`.slice(0, 120), ...(expiresAt ? { expires_at: expiresAt } : {}) }),
+      });
+      if (res && res.ok) {
+        this._estopRelayed = true;
+        this.logFn("[pc-worker] Local ESTOP relayed to cloud sidecar");
+        return { relayed: true };
+      }
+      return { relayed: false, reason: `http_${res ? res.status : "none"}` };
+    } catch (err) {
+      return { relayed: false, reason: "unreachable" };
+    }
+  }
+
+  boot() {
+    const reapResult = reapStaleActiveRuns({ activeRunsDir: this.activeRunsDir });
+    this.logFn(`[pc-worker] Booted workerId=${this.workerId}; reaped=${reapResult.reaped.length}`);
+    return reapResult;
+  }
+
+  async pollOnce({ runnerOverride = null } = {}) {
+    const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (freeze.frozen) {
+      this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
+      const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
+      return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
+    }
+    this._estopRelayed = false;
+
+    const standby = await detectModernStandbyLoginScreen({
+      queryUserRunner: this.queryUserRunner,
+      uptimeSecondsFn: this.uptimeSecondsFn,
+    });
+    if (standby.isLoginScreen) {
+      this.logFn(`[pc-worker] Modern Standby login screen detected (${standby.reason}); skipping claim`);
+      return { status: "waiting_for_pc", standby };
+    }
+
+    const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
+    const res = await this.fetchFn(pollUrl, {
+      method: "GET",
+      headers: this._headers(),
+    });
+
+    if (res.status === 204) {
+      return { status: "idle" };
+    }
+    if (!res.ok) {
+      return { status: "poll_error", statusCode: res.status };
+    }
+
+    const payload = await res.json();
+    const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
+    const issue = payload?.issue ?? null;
+    if (!lease || !lease.leaseId) {
+      return { status: "idle" };
+    }
+
+    return await this.executeLease(lease, { issue, runnerOverride });
+  }
+
+  async sendHeartbeat(leaseId) {
+    const url = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`;
+    const res = await this.fetchFn(url, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
+    });
+    return { status: res.status, fenced: res.status === 409 || res.status === 410 };
+  }
+
+  async prepareWorktree(lease, issue = null) {
+    const issueKey = lease.identifier || lease.issueKey || issue?.identifier || "JOSA-0";
+    const worktreePath = resolveWorktreePath({
+      worktreeBase: this.worktreeBase,
+      issueKey,
+      runId: lease.runId || lease.leaseId,
+    });
+    mkdirSync(path.dirname(worktreePath), { recursive: true });
+    if (lease.repoDir && existsSync(lease.repoDir) && !lease.skipGitWorktree) {
+      const branchName = `paperclip/${sanitizeWorktreeSegment(issueKey, "task")}-${sanitizeWorktreeSegment(lease.runId || lease.leaseId, "run")}`;
+      if (!existsSync(worktreePath)) {
+        await this.execGitFn(["worktree", "add", "-b", branchName, worktreePath, lease.baseRef || "HEAD"], lease.repoDir);
+      }
+    } else {
+      mkdirSync(worktreePath, { recursive: true });
+    }
+    return worktreePath;
+  }
+
+  async executeLease(lease, { issue = null, runnerOverride = null } = {}) {
+    const leaseId = lease.leaseId;
+    const worktreePath = await this.prepareWorktree(lease, issue);
+    const childEnv = buildSanitizedChildEnv({
+      baseEnv: process.env,
+      leaseId,
+      extraEnv: {
+        ...buildAdapterTaskEnv({
+          lease,
+          issue,
+          worktreePath,
+          apiUrl: this.sidecarUrl,
+          companyId: lease.companyId,
+        }),
+        ...Object.fromEntries(Object.entries(lease.extraEnv || {}).filter(([k]) => !ORIGIN_ENV_KEYS.includes(k))),
+      },
+    });
+    const origin = await originForLease({ lease, issue, intakePath: this.cloudIntakePath, importFn: this.importFn });
+
+    // Server-created remote run: hand the adapter that run's own identity (run id + run token) so its
+    // comments/updates are attributed exactly as if Paperclip had spawned it locally. The adapter then
+    // reads the task itself, so the worker's "do not close the issue" prompt is dropped.
+    if (lease.kind === "remote_run" && lease.runEnv && typeof lease.runEnv === "object") {
+      for (const [k, v] of Object.entries(lease.runEnv)) {
+        if (/^PAPERCLIP_[A-Z_]+$/.test(k) && k !== "PAPERCLIP_API_URL" && typeof v === "string") childEnv[k] = v;
+      }
+      delete childEnv.PAPERCLIP_PROMPT;
+    }
+    // 12 Dec 2026: a longer per-agent run limit (adapter env PAPERCLIP_REMOTE_RUN_TIMEOUT_MS -> lease.timeoutMs)
+    // must also reach the PC wrapper, whose own default is 10 min. Leave 60 s for it to report before the worker kills it.
+    if (Number(lease.timeoutMs) > 15 * 60 * 1000 && !childEnv.PAPERCLIP_WRAPPER_TIMEOUT_MS) {
+      childEnv.PAPERCLIP_WRAPPER_TIMEOUT_MS = String(Number(lease.timeoutMs) - 60 * 1000);
+    }
+
+    // Applied last, so nothing from the lease or the server can clear or replace the mark.
+    if (origin.cloud) {
+      delete childEnv.PC_TASK_APPROVED_ID;
+      Object.assign(childEnv, origin.env);
+    }
+
+    let executable = lease.executable || process.execPath;
+    let args = Array.isArray(lease.args) ? lease.args : [];
+    if (!lease.executable && lease.agentSlug) {
+      const adapterScript = resolveAgentAdapterScript(lease.agentSlug, this.adaptersDir);
+      executable = process.execPath;
+      args = [adapterScript, ...(AGENT_ADAPTER_ARGS[String(lease.agentSlug).toLowerCase()] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
+    }
+
+    const abortController = new AbortController();
+    let fencedStatus = null;
+
+    const hbTimer = setInterval(async () => {
+      try {
+        const hb = await this.sendHeartbeat(leaseId);
+        if (hb.fenced) {
+          fencedStatus = hb.status;
+          this.logFn(`[pc-worker] Lease ${leaseId} fenced (${hb.status}); killing child & preserving dirty worktree ${worktreePath}`);
+          abortController.abort();
+        }
+      } catch (err) {
+        this.logFn(`[pc-worker] Heartbeat error for ${leaseId}: ${err.message}`);
+      }
+    }, this.heartbeatMs);
+    hbTimer.unref?.();
+
+    let runResult;
+    try {
+      if (origin.refuse) {
+        this.logFn(`[pc-worker] Lease ${leaseId}: ${origin.refuse}`);
+        runResult = { exitCode: 1, stdout: origin.refuse, stderr: "", refused: true };
+      } else if (runnerOverride) {
+        runResult = await runnerOverride({
+          lease,
+          issue,
+          worktreePath,
+          childEnv,
+          executable,
+          args,
+          abortSignal: abortController.signal,
+        });
+      } else {
+        runResult = await runIsolatedChild({
+          executable,
+          args,
+          cwd: worktreePath,
+          env: childEnv,
+          timeoutMs: lease.timeoutMs || 15 * 60 * 1000,
+          postExitMs: this.postExitMs,
+          spawnFn: this.spawnFn,
+          execFileFn: this.execFileFn,
+          abortSignal: abortController.signal,
+        });
+      }
+    } finally {
+      clearInterval(hbTimer);
+    }
+
+    if (fencedStatus || runResult?.fenced) {
+      this.preservedWorktrees.push(worktreePath);
+      return {
+        status: "fenced",
+        fencedStatus: fencedStatus || 409,
+        leaseId,
+        worktreePath,
+        worktreePreserved: true,
+        pushed: false,
+        closed: false,
+      };
+    }
+
+    // Validate Paperclip deliverable with Option A `paperclip` PHI tier (preserve WA Health prose!)
+    const summaryPayload = {
+      title: lease.issueTitle || issue?.title || "",
+      body: String(runResult?.stdout || ""),
+      exitCode: runResult?.exitCode ?? 1,
+    };
+    // A validation failure must still end the lease through the normal completion path (as a failure), otherwise
+    // the run hangs until lease expiry. The rejected content is never sent or logged.
+    let outputWithheld = false;
+    try {
+      validatePaperclipWritePayload(summaryPayload);
+    } catch {
+      outputWithheld = true;
+      summaryPayload.body = "output withheld: patient identifier check failed";
+      summaryPayload.exitCode = 1;
+      this.logFn(`[pc-worker] Lease ${leaseId}: output withheld (patient identifier check failed)`);
+    }
+    const finalExitCode = outputWithheld ? 1 : runResult?.exitCode ?? 1;
+
+    const completeUrl = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
+    const completeRes = await this.fetchFn(completeUrl, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({
+        workerId: this.workerId,
+        exitCode: finalExitCode,
+        worktreePath,
+        summary: summaryPayload.body,
+      }),
+    });
+
+    if (completeRes.status === 409 || completeRes.status === 410) {
+      this.preservedWorktrees.push(worktreePath);
+      return {
+        status: "fenced",
+        fencedStatus: completeRes.status,
+        leaseId,
+        worktreePath,
+        worktreePreserved: true,
+        pushed: false,
+        closed: false,
+      };
+    }
+
+    return {
+      status: finalExitCode === 0 ? "completed" : "failed",
+      leaseId,
+      worktreePath,
+      exitCode: finalExitCode,
+      pushed: false,
+      closed: completeRes.ok,
+    };
+  }
+}
+
+async function main() {
+  const args = new Set(process.argv.slice(2));
+  const worker = new PaperclipPcWorker();
+  worker.boot();
+
+  if (args.has("--dry-run")) {
+    const standby = await detectModernStandbyLoginScreen();
+    const freeze = checkFreezeMarker();
+    process.stdout.write(`${JSON.stringify({ ok: true, mode: "dry-run", standby, freeze })}\n`);
+    return;
+  }
+
+  if (args.has("--once")) {
+    const result = await worker.pollOnce();
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+
+  // Continuous poll loops. 12 Dec 2026: several slots, so one long run (up to 30 min) no longer
+  // holds every other PC agent's task in the queue. PAPERCLIP_PC_WORKER_SLOTS=1 restores the old serial worker.
+  const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_PC_WORKER_SLOTS) || 4));
+  worker.logFn(`[pc-worker] starting ${slots} poll slot(s)`);
+  const loop = async (slot) => {
+    if (slot > 0) await new Promise((r) => setTimeout(r, slot * 700)); // stagger the first claims
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      try {
+        await worker.pollOnce();
+      } catch (err) {
+        worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  };
+  await Promise.all(Array.from({ length: slots }, (_, i) => loop(i)));
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    process.stderr.write(`[pc-worker] Fatal: ${formatExternalLog(err.message)}\n`);
+    process.exit(1);
+  });
+}

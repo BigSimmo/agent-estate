@@ -4,7 +4,7 @@
 // - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - deferred-until:YYYY-MM-DD unsnooze
-// - store_send-redacted 08:30 AWST Needs-Josh digest formatter
+// - 07:00 AWST morning brief and Sunday review saved in Paperclip
 // - >24h canary auto-cancel
 // - Weekly 10% Done spot-audit
 // Node 24 ESM, zero external deps.
@@ -430,6 +430,160 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
   });
 }
 
+
+const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
+
+function issueLabels(issue) {
+  return (Array.isArray(issue.labels) ? issue.labels : []).map((label) => typeof label === 'string' ? label : label?.name);
+}
+
+function expiredTest(issue, nowMs) {
+  return OPEN_STATUSES.includes(issue.status) && nowMs - Date.parse(issue.createdAt) >= DAY_MS &&
+    (issueLabels(issue).includes('test') || /^\[test\]/i.test(issue.title || ''));
+}
+
+function briefText(value, max = 180) {
+  const line = String(value ?? '').split(/\r?\n/, 1)[0];
+  // Free-form mail and links belong on the original issue.
+  if (/https?:\/\/|@|\b(?:mail|email|patient|subject|bearer|password|secret|api[_ -]?key)\b/i.test(line)) return '';
+  return redactForStoreSend(line).slice(0, max).replace(/[<>&\[\]\\`*_~]/g, (ch) => '\\' + ch);
+}
+
+function issueLine(issue) {
+  const id = /^[A-Z0-9-]+$/i.test(issue.identifier || '') ? issue.identifier : issue.id;
+  return [id, issue.visibility !== 'private' && briefText(issue.title)].filter(Boolean).join(' — ');
+}
+
+function proofReference(comments, issue, since, nowMs) {
+  return comments.find((comment) => {
+    const date = Date.parse(comment.createdAt);
+    return !comment.deletedAt && date >= since && date <= nowMs &&
+      (comment.authorAgentId && comment.authorAgentId === issue.assigneeAgentId || comment.authorUserId) &&
+      /^\s*(?:\[[\w-]+\]\s*)?\[PROOF\](?=[ \t]).*\bcommand=\S+.*\b(?:exit_code=0\b|verified_at=\S+)/m.test(comment.body || '') &&
+      /^[a-f0-9-]{36}$/i.test(comment.id || '');
+  });
+}
+
+export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs }) {
+  const { dateStr, dayOfWeek } = toAwstParts(nowMs);
+  const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
+  const counts = new Map();
+  for (const issue of issues) {
+    for (const id of new Set(issue.blockedByIssueIds || [])) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  const needs = issues.filter((i) =>
+    (joshUserId && i.assigneeUserId === joshUserId) || i.kvLabels?.needs === 'josh' ||
+    issueLabels(i).includes('needs=josh') || (i.status === 'blocked' && i.unblockDescriptor?.owner === 'board'))
+    .sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || issueLine(a).localeCompare(issueLine(b)));
+  const deferred = issues.filter((i) => issueLabels(i).includes('deferred') &&
+    /^\d{4}-\d{2}-\d{2}$/.test(i.kvLabels?.revisit || '') &&
+    Number.isFinite(Date.parse(i.kvLabels.revisit)) &&
+    new Date(i.kvLabels.revisit).toISOString().slice(0, 10) === i.kvLabels.revisit &&
+    i.kvLabels.revisit <= dateStr);
+  const doneLine = ({ issue, proof }) => `${issueLine(issue)} — ${proof ? `proof comment ${proof.id}` : '(no proof)'}`;
+  const lines = [`# Morning brief — ${dateStr}`];
+  const section = (title, entries) => lines.push('', `## ${title}`, ...(entries.length ? entries : ['- None']));
+  const needsLines = needs.slice(0, 5).map((issue, index) => {
+    // Only structured kvLabels may supply a recommendation; never mine free-text descriptions.
+    const answer = issue.visibility !== 'private' &&
+      briefText(issue.kvLabels?.recommended ?? issue.kvLabels?.recommendedAnswer, 140);
+    return `${index + 1}. ${issueLine(issue)}${answer ? ` — Recommended answer: ${answer}` : ''}`;
+  });
+  if (needs.length > 5) needsLines.push(`- ${needs.length - 5} more`);
+  section('Needs you', needsLines);
+  section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
+    .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
+  section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
+  section('Done since yesterday', completed.filter((item) => item.at >= yesterday).map((item) => `- ${doneLine(item)}`));
+
+  if (dayOfWeek === 0) {
+    lines.push('', '# Sunday review');
+    section('Agent scorecard (done / failed / blocked)', agents.map(({ agent, done, failed, blocked }) =>
+      `- ${briefText(agent.name) || agent.id} — ${done} / ${failed} / ${blocked}`));
+    section('Done log for the week', completed.map((item) => `- ${doneLine(item)}`));
+    section('Blocked more than 3 days', issues.filter((i) => i.status === 'blocked' &&
+      nowMs - Date.parse(i.blockedAt || i.updatedAt) > 3 * DAY_MS).map((i) => `- ${issueLine(i)}`));
+    section('Ideas', issues.filter((i) => issueLabels(i).includes('idea')).map((i) => `- ${issueLine(i)}`));
+    const amount = cost?.month === dateStr.slice(0, 7) && Number.isFinite(cost.aud) && cost.aud >= 0 ? cost.aud : null;
+    const vm = amount === null ? 'not connected (AUD 60 cap)' :
+      `AUD ${amount.toFixed(2)} / AUD 60.00${amount >= 45 ? ' — 75% warning threshold reached' : ''}`;
+    section('Costs month to date', [`- Paperclip VM — ${vm}`, '- Other sources — not connected']);
+  }
+  return lines.join('\n') + '\n';
+}
+
+async function publishMorningBrief({ call, companyPath, readIssues, issues, state, report, agentsById,
+  lastRunByIssue, briefing, nowMs, dryRun }) {
+  const { dateStr, dayOfWeek } = toAwstParts(nowMs);
+  const documentPath = `/api/issues/${encodeURIComponent(briefing.issueId)}/documents/morning-brief-${dateStr}`;
+  const existing = await call('GET', documentPath);
+  if (existing.statusCode === 200) {
+    if (!dryRun) state.lastMorningBriefDate = dateStr;
+    return;
+  }
+  if (existing.statusCode !== 404) throw new Error(`Morning brief lookup failed (HTTP ${existing.statusCode})`);
+  const target = issues.find((issue) => issue.id === briefing.issueId);
+  if (target?.title !== 'Daily brief' || !briefing.projectId || target.projectId !== briefing.projectId) {
+    throw new Error('Morning brief requires the standing Daily brief issue in Agent Ops');
+  }
+  const projects = await call('GET', `${companyPath}/projects`);
+  if (projects.statusCode !== 200 || !Array.isArray(projects.json) ||
+      !projects.json.some((project) => project.id === briefing.projectId && project.name === 'Agent Ops')) {
+    throw new Error('Could not verify the Agent Ops project for the morning brief');
+  }
+
+  const cutoff = dayOfWeek === 0 ? nowMs - 7 * DAY_MS :
+    Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
+  const candidates = (await readIssues('done')).filter((issue) => issue.status === 'done' &&
+    Date.parse(issue.completedAt) >= cutoff && Date.parse(issue.completedAt) <= nowMs);
+  const completed = [];
+  for (const issue of candidates) {
+    const at = Date.parse(issue.completedAt);
+    const comments = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`);
+    if (comments.statusCode !== 200 || !Array.isArray(comments.json)) {
+      throw new Error(`Morning brief proof lookup failed (HTTP ${comments.statusCode})`);
+    }
+    const proof = proofReference(comments.json, issue, Math.max(cutoff, Date.parse(issue.createdAt) || 0), nowMs);
+    completed.push({ issue, proof: proof || null, at });
+  }
+  completed.sort((a, b) => b.at - a.at || issueLine(a.issue).localeCompare(issueLine(b.issue)));
+  const current = issues.filter((issue) => issue.id !== target.id);
+  const failed = (run) => ['failed', 'timed_out'].includes(run?.status);
+  const activeFailures = new Set([...Object.keys(state.escalations || {}), ...report.escalated.map((i) => i.issueId)]);
+  const requeued = new Set([...report.requeued, ...report.rewoken.map((i) => i.issueId)]);
+  const failures = current.filter((issue) => !requeued.has(issue.id) && (
+    activeFailures.has(issue.id) || (issue.status === 'blocked' && failed(lastRunByIssue.get(issue.id)))))
+    .map(issueLine);
+
+  const agents = [];
+  if (dayOfWeek === 0) {
+    for (const agent of agentsById.values()) {
+      const runs = await call('GET', `${companyPath}/heartbeat-runs?agentId=${encodeURIComponent(agent.id)}&limit=200`);
+      if (runs.statusCode !== 200 || !Array.isArray(runs.json)) throw new Error('Could not read runs for the Sunday scorecard');
+      const recent = runs.json.filter((run) => run.agentId === agent.id &&
+        Date.parse(run.finishedAt) >= cutoff && Date.parse(run.finishedAt) <= nowMs);
+      const failureCount = recent.filter(failed).length;
+      agents.push({ agent, done: candidates.filter((i) => i.assigneeAgentId === agent.id).length,
+        failed: runs.json.length === 200 && recent.length === 200 ? `≥${failureCount}` : failureCount,
+        blocked: current.filter((i) => i.assigneeAgentId === agent.id && i.status === 'blocked').length });
+    }
+  }
+  report.morningBrief = formatMorningBrief({ issues: current, completed, failures, agents,
+    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs });
+  if (dryRun) return;
+
+  // A date-specific key and create-only revision reconcile retries after an uncertain response.
+  const saved = await call('PUT', documentPath, {
+    title: `Morning brief — ${dateStr}`, format: 'markdown', body: report.morningBrief, baseRevisionId: null,
+  });
+  if (saved.statusCode === 409 && (await call('GET', documentPath)).statusCode === 200 ||
+      saved.statusCode >= 200 && saved.statusCode < 300) {
+    state.lastMorningBriefDate = dateStr;
+    return;
+  }
+  throw new Error(`Morning brief write failed (HTTP ${saved.statusCode})`);
+}
+
 export async function sweepOnce(options = {}) {
   const paperclipHost = options.paperclipHost ?? '127.0.0.1';
   const paperclipPort = options.paperclipPort ?? 3101;
@@ -463,7 +617,9 @@ export async function sweepOnce(options = {}) {
     unsnoozed: [],
     canaryCancelled: [],
     escalated: [],
-    digest: null,
+    morningBrief: null,
+    expiredTests: [],
+    testExpiryFailures: [],
     spotAuditIds: [],
   };
 
@@ -495,12 +651,45 @@ export async function sweepOnce(options = {}) {
   const asList = (res) => (Array.isArray(res?.json) ? res.json : Array.isArray(res?.json?.issues) ? res.json.issues : []);
   // Filter client-side too, in case a server ignores the status query.
   if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
-  const issues = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
+  const companyPath = `/api/companies/${encodeURIComponent(companyId)}`;
+  // The existing automation credential is scoped to status and lease operations.
+  const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
+  const call = (method, route, body) => httpJson(paperclipHost, paperclipPort, method, route,
+    writerKey ? { authorization: `Bearer ${writerKey}` } : authHeaders, body);
+  const readIssues = async (status) => {
+    const result = await call('GET', `${companyPath}/issues?status=${status}`);
+    if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
+    return asList(result);
+  };
+  const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
+  const expiring = open.filter((issue) => expiredTest(issue, nowMs));
+  const expiringIds = new Set(expiring.map((issue) => issue.id));
+  const issues = open.filter((issue) => !expiringIds.has(issue.id));
+  for (const issue of expiring) {
+    if (dryRun) {
+      report.expiredTests.push(issue.id);
+      continue;
+    }
+    try {
+      if (!writerKey) throw new Error('writer credential required');
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const current = await call('GET', route);
+      if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
+      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs)) continue;
+      // Paperclip accepts the status and its audit comment in one request.
+      const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
+      if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
+      report.expiredTests.push(issue.id);
+    } catch (error) {
+      report.testExpiryFailures.push({ id: issue.id, reason: /^HTTP \d+$/.test(error.message) ?
+        error.message : writerKey ? 'request failed' : 'writer credential required' });
+    }
+  }
 
   // Blocked issues use the proof and usage checks below before releasing leases.
   const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
   for (const lease of expiredLeases) {
-    if (blockedIds.has(lease.issueId)) continue;
+    if (blockedIds.has(lease.issueId) || expiringIds.has(lease.issueId)) continue;
     await releaseExpiredLease(lease);
     if (!dryRun) {
       await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
@@ -531,15 +720,19 @@ export async function sweepOnce(options = {}) {
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
   const state = options.state ?? loadSweeperState(stateFile);
+  const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
+  const briefIssueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID ??
+    issues.find((issue) => issue.projectId === projectId && issue.title === 'Daily brief')?.id;
   const notify = options.notify ?? ((text) => sendTelegram(text));
   report.rewoken = [];
   report.notified = [];
 
-  const { dateStr: todayAwst, hour, minute } = toAwstParts(nowMs);
+  const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
   const openIds = new Set(issues.map((i) => i.id));
   const newEscalations = [];
 
   for (const issue of issues) {
+    if (issue.id === briefIssueId) continue;
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
@@ -708,29 +901,27 @@ export async function sweepOnce(options = {}) {
     }
   }
 
-  // 3. 08:30 AWST Needs-Josh digest: once per day, sent from the VM (works with the PC asleep).
-  const digestDue = hour === 8 && minute >= 30 && state.lastDigestDate !== todayAwst;
-  if (options.forceDigest || digestDue) {
-    const needs = Object.entries(state.escalations).map(([id, e]) => ({ id, identifier: e.identifier, title: e.title, needsJosh: true, summary: e.reason }));
-    const joshOwned = issues.filter((i) => i.assigneeUserId && !i.assigneeAgentId && i.status !== 'backlog');
-    report.digest = formatNeedsJoshDigest(needs, nowMs) + (joshOwned.length ? `\nAlso on your list: ${joshOwned.length} active task(s) assigned to you.` : '');
-    if (report.usageRetryExhausted.length) {
-      report.digest += `\nUsage-limit retry cap reached — ${report.usageRetryExhausted.join(', ')}`;
-    }
-    for (const [label, ids] of [
-      ['Proven but blocked, needs a close', report.provenButBlocked],
-      ['Could not check proof', report.proofChecksUnavailable],
-      ['Could not check usage limits', report.usageChecksUnavailable],
-      ['7 days stale — Josh’s list', report.stale7d],
-      ['72 hours stale', report.stale72h],
-      ['48 hours stale', report.stale48h],
-    ]) {
-      if (ids.length) report.digest += `\n${label} — ${ids.join(', ')}`;
-    }
-    if (!dryRun && digestDue) {
-      const r = await notify(report.digest);
-      report.notified.push({ kind: 'digest', result: r });
-      if (r.sent) state.lastDigestDate = todayAwst;
+  // Run at 07:00 Perth, with same-day catch-up after downtime.
+  if ((options.forceDigest || hour >= 7 && state.lastMorningBriefDate !== todayAwst) &&
+      (briefIssueId || projectId || writerKey)) {
+    try {
+      if (!briefIssueId || !companyId || !writerKey && !dryRun) {
+        throw new Error('Morning brief requires the standing issue and a writer credential');
+      }
+      let cost = options.vmCost;
+      if (!cost && process.env.PAPERCLIP_VM_COST_FILE) {
+        try {
+          cost = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_VM_COST_FILE, 'utf8'));
+        } catch {
+          // Missing or invalid billing data is displayed as not connected.
+        }
+      }
+      await publishMorningBrief({ call, companyPath, readIssues, issues, state, report, agentsById,
+        lastRunByIssue, briefing: { issueId: briefIssueId, projectId, cost,
+          joshUserId: options.joshUserId ?? process.env.PAPERCLIP_JOSH_USER_ID }, nowMs, dryRun });
+    } catch (error) {
+      report.morningBriefError = error.message.startsWith('Morning brief') || error.message.startsWith('Could not') ||
+        error.message.startsWith('Issue lookup failed') ? error.message : 'Morning brief request failed';
     }
   }
 
@@ -787,7 +978,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       applyProvenClose: apply,
       closeOnly: apply && !daemon && !applyUsageRetry,
     })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, digest: r.digest ? r.digest.slice(0, 600) : null })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  assessPendingProgress,
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
@@ -12,6 +13,10 @@ import {
   pendingRunFile,
   readPendingRun,
   rewakeDelaySeconds,
+  readSessionChoice,
+  sessionSlugFromKey,
+  setLongRunMonitor,
+  LONG_RUN_MONITOR_NOTES,
   startRewaker,
   writePendingRun,
 } from "./run-openclaw.mjs";
@@ -142,4 +147,98 @@ test("re-waker bounces only a task parked by this flow, and resumes a stranded b
   r = await run({ status: "backlog" });
   assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
   assert.equal(r.result.woke, true);
+});
+
+test("pending runs remember the follow-on chat used when the task chat was archived", () => {
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449-r2"), "josa-449-r2");
+  assert.equal(sessionSlugFromKey("agent:main:peer-josa-449"), "josa-449");
+  assert.equal(sessionSlugFromKey("agent:other:peer-x"), null);
+  assert.equal(sessionSlugFromKey(undefined), null);
+});
+
+test("the chat recorded on admission is read once and validated", async () => {
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oc-sess-"));
+  const f = path.join(dir, "s.txt");
+  writeFileSync(f, "josa-525-r2\n");
+  assert.equal(readSessionChoice(f), "josa-525-r2");
+  assert.equal(existsSync(f), false);
+  writeFileSync(f, "../../evil");
+  assert.equal(readSessionChoice(f), null);
+  assert.equal(readSessionChoice(path.join(dir, "missing.txt")), null);
+});
+
+test("a long run is parked with a Paperclip monitor that keeps other policy fields", async () => {
+  const calls = [];
+  const fetchImpl = async (route, opts = {}) => {
+    calls.push({ route, ...opts });
+    if (!opts.method) return { ok: true, body: { assigneeAgentId: "me", status: "in_progress", executionPolicy: { review: { stage: "x" }, monitor: null } } };
+    return { ok: true, body: {} };
+  };
+  const r = await setLongRunMonitor("iss-1", "still working", 600, { fetchImpl, now: Date.parse("2026-12-14T00:00:00Z"), agentId: "me" });
+  assert.equal(r.ok, true);
+  assert.equal(r.nextCheckAt, "2026-12-14T00:10:00.000Z");
+  const patch = calls[1];
+  assert.equal(patch.method, "PATCH");
+  assert.equal(patch.includeRunId, true);
+  assert.deepEqual(patch.body.executionPolicy.review, { stage: "x" });
+  assert.equal(patch.body.executionPolicy.monitor.nextCheckAt, "2026-12-14T00:10:00.000Z");
+  assert.equal(patch.body.executionPolicy.monitor.notes, LONG_RUN_MONITOR_NOTES);
+  assert.equal(patch.body.executionPolicy.monitor.scheduledBy, "assignee");
+  assert.equal(patch.body.comment, "still working");
+  assert.equal("status" in patch.body, false);
+});
+
+test("a refused monitor reports why so the adapter can fall back", async () => {
+  const owned = { assigneeAgentId: "me", status: "in_progress" };
+  const fetchImpl = async (_route, opts = {}) => (opts.method ? { ok: false, status: 403 } : { ok: true, body: owned });
+  assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl, agentId: "me" }), { ok: false, reason: "patch_http_403" });
+  const unreadable = async () => ({ ok: false, status: 0 });
+  assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: unreadable }), { ok: false, reason: "read_http_0" });
+  assert.deepEqual(await setLongRunMonitor(null, "", 600), { ok: false, reason: "no_issue" });
+});
+
+test("the monitor is never set on a task this agent does not own", async () => {
+  let patched = false;
+  const mk = (body) => async (_route, opts = {}) => {
+    if (opts.method) patched = true;
+    return { ok: true, body };
+  };
+  for (const body of [
+    { assigneeAgentId: "someone-else", status: "in_progress" },
+    { assigneeAgentId: "me", status: "in_review" },
+  ]) {
+    assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: mk(body), agentId: "me" }), { ok: false, reason: "not_owner" });
+  }
+  assert.deepEqual(await setLongRunMonitor("iss-1", "", 600, { fetchImpl: mk({ assigneeAgentId: "me", status: "in_progress" }), agentId: "" }), { ok: false, reason: "not_owner" });
+  assert.equal(patched, false);
+});
+
+test("a yielded chat counts as stalled only after its command deadline has passed", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const deadline = Math.floor((t0 + 27 * 60 * 1000) / 1000);
+  let rec = { token: "t" };
+  let r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0);
+  assert.equal(r.stalled, false);
+  rec = { ...rec, ...r.fields };
+  // unchanged but before deadline + grace: keep waiting (short leg settings cannot rush it)
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 30 * 60 * 1000);
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.unchangedSince, t0);
+  // past deadline + grace and still unchanged: stalled
+  r = assessPendingProgress(rec, { lastSig: "aaa", lastYielded: true, yieldDeadline: deadline }, t0 + 38 * 60 * 1000);
+  assert.equal(r.stalled, true);
+  // any change resets the clock
+  r = assessPendingProgress(rec, { lastSig: "bbb", lastYielded: true, yieldDeadline: deadline }, t0 + 60 * 60 * 1000);
+  assert.equal(r.stalled, false);
+  assert.equal(r.fields.unchangedSince, t0 + 60 * 60 * 1000);
+});
+
+test("without a stated deadline a quiet chat waits longer than OpenClaw's longest command", () => {
+  const t0 = Date.parse("2026-12-14T05:00:00Z");
+  const rec = { lastSig: "x", unchangedSince: t0 };
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: true }, t0 + 2 * 3600 * 1000).stalled, false);
+  assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }, t0 + 2 * 3600 * 1000 + 21 * 60 * 1000).stalled, true);
+  // no signature (old helper or empty window): never stalled
+  assert.equal(assessPendingProgress({ lastSig: null, unchangedSince: 0 }, { pending: true }, t0).stalled, false);
 });

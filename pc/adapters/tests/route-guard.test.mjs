@@ -186,7 +186,8 @@ test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and igno
   });
 });
 
-test("run-codex.mjs and run-hermes-cloud.mjs exit 2 on route loop without spawning downstream CLI", () => {
+// Drives the deployed Windows adapters by their C:\ paths, so it runs on the PC only.
+test("run-codex.mjs and run-hermes-cloud.mjs exit 2 on route loop without spawning downstream CLI", { skip: process.platform !== "win32" }, () => {
   withTempFreezeDir((dir) => {
     const codexScript = "C:\\Users\\joshs\\.paperclip\\adapters\\run-codex.mjs";
     const cloudScript = "C:\\Users\\joshs\\.paperclip\\adapters\\run-hermes-cloud.mjs";

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenClaw task/history helper using the paired DPAPI operator identity (watchdog_gw)."""
 
+import hashlib
 import json
 import pathlib
 import re
@@ -15,7 +16,9 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-CLOUD_CONNECTION_DIR = pathlib.Path(r"C:\Users\joshs\Tools\OpenClaw\CloudConnection")
+# JOSA-560: on the Linux cloud VM the gateway client (watchdog_gw.py) is deployed beside this file.
+CLOUD_CONNECTION_DIR = (pathlib.Path(r"C:\Users\joshs\Tools\OpenClaw\CloudConnection") if sys.platform == "win32"
+                        else pathlib.Path(__file__).resolve().parent)
 if str(CLOUD_CONNECTION_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUD_CONNECTION_DIR))
 
@@ -386,6 +389,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     candidate = None
     stable_since = 0.0
     seen_window = False
+    last_window = []
 
     while time.monotonic() < deadline:
         time.sleep(3)
@@ -402,6 +406,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         seen_window = True
         if not new_msgs:
             continue
+        last_window = new_msgs
         last_msg = new_msgs[-1]
         if last_msg.get("role") == "custom":
             err_text = extract_text(last_msg).strip()
@@ -458,13 +463,98 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
         if isinstance(poll, dict) and poll.get("ok"):
             last = select_new(unwrap_messages(poll))
+            if last:
+                # The final read is the freshest view; report progress from it, not the older poll.
+                last_window = last
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         reason = run_looks_dead(state, last, started_at) if last is not None else None
         if reason:
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
     emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
-          "error": f"no final reply within {wait_s}s"}, 1, state["redact"])
+          "error": f"no final reply within {wait_s}s", **progress_marker(last_window)}, 1, state["redact"])
+
+
+YIELDED_RE = re.compile(r'"status"\s*:\s*"yielded"', re.IGNORECASE)
+
+
+def progress_marker(window):
+    """What the run's chat ended on, so the wrapper can spot a run that stopped moving.
+
+    lastSig changes whenever anything new lands in the chat; yielded means the agent handed
+    the turn to a background command and is waiting for an exit wake (which OpenClaw does not
+    always deliver, e.g. for `nohup ... &`).
+    """
+    if not window:
+        return {}
+    last = window[-1]
+    sig = json.dumps(message_signature(last), ensure_ascii=False, default=str)
+    text = extract_text(last) or ""
+    out = {
+        "lastSig": hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16],
+        "lastYielded": bool(YIELDED_RE.search(text)),
+        "windowSize": len(window),
+    }
+    # The yielded tool result says how long the command may still run ("times out in 27m29s");
+    # past that point its exit wake can no longer come, so the wrapper may safely recover.
+    if out["lastYielded"]:
+        m = TIMES_OUT_RE.search(text)
+        at = message_epoch(last)
+        if m and at is not None:
+            secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+            out["yieldDeadline"] = int(at + secs)
+    return out
+
+
+TIMES_OUT_RE = re.compile(r"times out in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?", re.IGNORECASE)
+
+
+ARCHIVED_RE = re.compile(r"\bis archived\b|\bsession[^\n]{0,80}\barchived\b", re.IGNORECASE)
+ARCHIVED_FALLBACKS = 5
+
+
+def is_archived_error(res):
+    """True when the gateway refused because the chat session is archived."""
+    try:
+        text = res if isinstance(res, str) else json.dumps(res, default=str)
+    except Exception:
+        text = str(res)
+    return bool(ARCHIVED_RE.search(text or ""))
+
+
+def archived_fallback_slugs(session_slug, token=None):
+    """The task's own chat first, then deterministic follow-on chats, then one chat unique to this run.
+
+    OpenClaw archives a task chat about a second after each turn ends, so every later run of the
+    same task finds its chat archived; the unique last chat means the chain can never run out.
+    """
+    base = re.sub(r"-(?:r\d+|u[0-9a-f]+)$", "", session_slug)
+    slugs = [session_slug]
+    for n in range(2, 2 + ARCHIVED_FALLBACKS):
+        suffix = f"-r{n}"
+        # Keep room for the whole suffix within safe_name's 40 chars, and no hyphen before it.
+        head = base[: 40 - len(suffix)].rstrip("-") or "pc"
+        cand = safe_name(f"{head}{suffix}")
+        if cand and cand not in slugs:
+            slugs.append(cand)
+    unique = re.sub(r"[^0-9a-f]", "", str(token or "").lower())[:8]
+    if unique:
+        suffix = f"-u{unique}"
+        head = base[: 40 - len(suffix)].rstrip("-") or "pc"
+        cand = safe_name(f"{head}{suffix}")
+        if cand and cand not in slugs:
+            slugs.append(cand)
+    return slugs
+
+
+def record_session_choice(path, slug):
+    """Best effort: tell the wrapper which chat took the run, even if it later kills us."""
+    if not path:
+        return
+    try:
+        pathlib.Path(path).write_text(slug, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def main():
@@ -540,25 +630,37 @@ def main():
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
-        hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
-        if not isinstance(hist_before, dict) or not hist_before.get("ok"):
-            emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
-        before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
-        before_sigs = [message_signature(m) for m in before_msgs]
-
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
-        send_res = state["g"].call(
-            "chat.send",
-            {
-                "sessionKey": session_key,
-                "message": body,
-                "deliver": False,
-                "idempotencyKey": str(uuid.uuid4()),
-            },
-            time.monotonic() + 30,
-        )
-        if not isinstance(send_res, dict) or not send_res.get("ok"):
+        # OpenClaw archives idle task chats; a send to an archived chat is refused. Move to the
+        # next follow-on chat for the same task (slug-r2, -r3, ...) so later runs land in the same one.
+        for candidate in archived_fallback_slugs(session_slug, token):
+            session_key = f"agent:main:peer-{candidate}"
+            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            if not isinstance(hist_before, dict) or not hist_before.get("ok"):
+                if is_archived_error(hist_before):
+                    continue
+                emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
+            before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+            before_sigs = [message_signature(m) for m in before_msgs]
+            send_res = state["g"].call(
+                "chat.send",
+                {
+                    "sessionKey": session_key,
+                    "message": body,
+                    "deliver": False,
+                    "idempotencyKey": str(uuid.uuid4()),
+                },
+                time.monotonic() + 30,
+            )
+            if isinstance(send_res, dict) and send_res.get("ok"):
+                record_session_choice(get_opt(args, "--session-out", ""), candidate)
+                break
+            if is_archived_error(send_res):
+                continue
             emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
+        else:
+            emit({"ok": False, "sessionKey": session_key, "archived": True,
+                  "error": f"every follow-on chat for {session_slug} is archived"}, 1, state["redact"])
         send_succeeded = True
         state["token"] = token
 

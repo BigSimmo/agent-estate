@@ -1,0 +1,24 @@
+--- a/BrowserNode/supervisor.py
++++ b/BrowserNode/supervisor.py
+@@ -331,6 +331,12 @@
+     if not preload.is_file():
+         logger.error('node_heartbeat_preload_missing')
+         return False
++    # ESTOP guard (agent-estate pc/openclaw/browsernode-estop-guard.cjs): refuses every gateway-routed
++    # node action while an ESTOP is active. Fail closed: never start the worker without it.
++    estop_guard = ROOT / 'estop-guard.cjs'
++    if not estop_guard.is_file():
++        logger.error('node_estop_guard_missing')
++        return False
+     if not wait_for_relay_ready(logger=logger):
+         return True
+ 
+@@ -344,7 +350,7 @@
+             'BROWSER_NODE_HEARTBEAT_PORT': str(receiver.getsockname()[1]),
+             'BROWSER_NODE_HEARTBEAT_TOKEN': token,
+         }
+-        child = Child([cfg['node'], '--require', str(preload), cfg['entrypoint'], *ARGS],
++        child = Child([cfg['node'], '--require', str(estop_guard), '--require', str(preload), cfg['entrypoint'], *ARGS],
+                       worker_env, ROOT)
+         try:
+             logger.info('node_started')
