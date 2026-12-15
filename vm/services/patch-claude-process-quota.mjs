@@ -7,7 +7,7 @@ const anchor = "    if ((proc.exitCode ?? 0) !== 0) {\n";
 const imports = `import { parseProviderQuotaClockReset } from "../../services/provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../../services/system-recovery-state.js";
 `;
-const handler = String.raw`    // JOSA-413: Claude PC quota refusal
+const legacyHandler = String.raw`    // JOSA-413: Claude PC quota refusal
     if (agent.name === "claude-cli" &&
         args[0] === "/opt/paperclip/services/paperclip-remote-run.mjs" &&
         proc.exitCode === 75 && !proc.signal) {
@@ -31,11 +31,28 @@ const handler = String.raw`    // JOSA-413: Claude PC quota refusal
     }
 `;
 
+// Older installations are upgraded only when the complete known handler matches.
+const handler = legacyHandler.replace("(unknown|", String.raw`(unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z|`).replace(
+  'const reset = parseProviderQuotaClockReset("resets " + marker[1], now);',
+  `const dated = marker[1].endsWith("Z");
+            const reset = dated ? new Date(marker[1]) : parseProviderQuotaClockReset("resets " + marker[1], now);
+            if (dated && (!Number.isFinite(reset.getTime()) || reset.toISOString() !== marker[1] ||
+                reset <= now || reset.getTime() - now.getTime() > 8 * 86400_000)) {
+                return { exitCode: proc.exitCode, signal: proc.signal, errorMessage: "Invalid or elapsed Claude quota deadline" };
+            }`,
+);
+
 export function patchProcessAdapter(source) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const normalized = source.replaceAll("\r\n", "\n");
   if (normalized.includes(marker)) {
-    if (normalized.startsWith(imports) && normalized.includes(handler + anchor)) return source;
+    if (normalized.startsWith(imports) && normalized.split(marker).length === 2 &&
+        normalized.split(anchor).length === 2) {
+      if (normalized.includes(handler + anchor)) return source;
+      if (normalized.includes(legacyHandler + anchor)) {
+        return normalized.replace(legacyHandler + anchor, handler + anchor).replaceAll("\n", newline);
+      }
+    }
     throw new Error("Claude quota patch is incomplete");
   }
   if (normalized.split(anchor).length !== 2 || !normalized.includes("Process exited with code")) {
