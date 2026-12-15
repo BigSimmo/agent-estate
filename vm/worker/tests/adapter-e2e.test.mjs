@@ -48,7 +48,9 @@ async function withFixture(fakeSshBody, fn) {
 // Async on purpose: the fake tailnet /health server lives in this process's event loop, so a blocking spawnSync would
 // starve it and the child's health probe would time out.
 const run = (env, prompt) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, [ADAPTER, "--prompt", prompt], { env, stdio: ["ignore", "pipe", "pipe"] });
+  // A null prompt leaves the brief to the Paperclip issue named in the environment.
+  const args = prompt == null ? [ADAPTER] : [ADAPTER, "--prompt", prompt];
+  const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = ""; let stderr = "";
   child.stdout.on("data", (c) => { stdout += c; });
   child.stderr.on("data", (c) => { stderr += c; });
@@ -57,11 +59,13 @@ const run = (env, prompt) => new Promise((resolve, reject) => {
   child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
 });
 
-test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh and the reply comes back", linuxOnly, async () => {
+// A plain Hermes reply is only a diagnostic receipt (JOSA-543): it reaches the caller but never counts as completion.
+test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh and the reply comes back as a diagnostic receipt", linuxOnly, async () => {
   await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\necho '{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"E2E reply"}'`, async ({ env, dir, sshLog }) => {
     const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout, /Cloud run run_f{32} returned a result via ssh-api-8642/);
+    assert.match(res.stdout, /Cloud run run_f{32} returned a diagnostic receipt \(not task completion\) via ssh-api-8642:\nE2E reply/);
+    assert.doesNotMatch(res.stdout, /returned (?:a result|work evidence)/);
     const sent = JSON.parse(readFileSync(join(dir, "ssh.stdin"), "utf8"));
     assert.equal(sent.mode, "run");
     assert.equal(sent.sender, "paperclip");
@@ -71,7 +75,95 @@ test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh an
     assert.match(sshArgs, /-i .*vm-only\.key/);
     assert.match(sshArgs, /IdentitiesOnly=yes/);
     assert.match(sshArgs, /\/opt\/data\/bin\/api-run/);
-    assert.match(readFileSync(join(dir, "telemetry.jsonl"), "utf8"), /"outcome":"completed"/);
+    assert.match(readFileSync(join(dir, "telemetry.jsonl"), "utf8"), /"outcome":"result_received"/);
+  });
+});
+
+// Issue-bound runs against a loopback Paperclip API: only a reply carrying assignment-scoped proof closes the issue.
+const ISSUE = {
+  id: "fixture", identifier: "TEST-1", companyId: "company", title: "Summarise the open pull requests",
+  description: "Summarise the open pull requests for the estate repo.", assigneeAgentId: "agent", assigneeUserId: null,
+  status: "in_progress", statusVersion: 7, executionRunId: "run", checkoutRunId: "run",
+  executionLockedAt: "2026-01-01T00:00:00Z", startedAt: "2026-01-01T00:00:00Z", blockedBy: [],
+};
+
+async function withPaperclip(fn) {
+  let snapshot = ISSUE;
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
+    requests.push({ method: req.method, url: req.url, body });
+    res.setHeader("content-type", "application/json");
+    let response = [];
+    if (req.url === "/api/issues/fixture") {
+      if (req.method === "PATCH" && body?.status) {
+        snapshot = { ...snapshot, status: body.status, statusVersion: snapshot.statusVersion + 1,
+          ...(body.status === "done" ? { executionRunId: null, checkoutRunId: null, executionLockedAt: null } : {}) };
+      }
+      response = snapshot;
+    } else if (/^\/api\/heartbeat-runs\//.test(req.url)) {
+      response = { contextSnapshot: { issueId: ISSUE.id } };
+    } else if (req.method === "POST") {
+      res.statusCode = 201;
+      response = { id: "comment" };
+    }
+    res.end(JSON.stringify(response));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    await fn({
+      env: {
+        PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic",
+        PAPERCLIP_AGENT_ID: "agent", PAPERCLIP_COMPANY_ID: "company", PAPERCLIP_RUN_ID: "run",
+        PAPERCLIP_TASK_ID: ISSUE.id, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+      },
+      requests,
+      final: () => snapshot,
+    });
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+}
+
+// printf, not echo: /bin/sh's echo would turn the JSON's \n escapes into real line breaks.
+const replyFixture = (reply) =>
+  `echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nprintf '%s\\n' '${JSON.stringify({ ok: true, status: "completed", run_id: RUN_ID, reply })}'`;
+const doneWrites = (requests) => requests.filter(({ method, body }) => method !== "GET" && body?.status === "done");
+
+test("adapter + Linux dispatcher: a plain Hermes reply on an issue is a diagnostic receipt and does not complete it", linuxOnly, async () => {
+  for (const reply of [
+    "Looked at the pull requests. Nothing else to report.",
+    // Older unscoped proof is intentionally insufficient for automatic completion.
+    "Summary written.\n[PROOF] command=node --test fixture.mjs exit_code=0",
+  ]) {
+    await withFixture(replyFixture(reply), async ({ env }) => {
+      await withPaperclip(async ({ env: paperclip, requests, final }) => {
+        const res = await run({ ...env, ...paperclip }, null);
+        assert.equal(res.status, 0, res.stderr);
+        assert.deepEqual(doneWrites(requests), [], `a reply without assignment-scoped proof must not close the issue: ${reply}`);
+        assert.notEqual(final().status, "done");
+        const reported = requests.filter(({ method }) => method !== "GET").map(({ body }) => JSON.stringify(body)).join("\n");
+        assert.match(reported, /returned a diagnostic receipt \(not task completion\) via ssh-api-8642/);
+        assert.doesNotMatch(reported, /\[PROOF\]/, "an unscoped proof line is not passed on as proof");
+      });
+    });
+  }
+});
+
+test("adapter + Linux dispatcher: a reply with assignment-scoped proof completes the issue", linuxOnly, async () => {
+  const proof = "[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment";
+  await withFixture(replyFixture(`Summary written.\n${proof}`), async ({ env }) => {
+    await withPaperclip(async ({ env: paperclip, requests, final }) => {
+      const res = await run({ ...env, ...paperclip }, null);
+      assert.equal(res.status, 0, res.stderr);
+      const done = doneWrites(requests);
+      assert.equal(done.length, 1, JSON.stringify(requests.filter(({ method }) => method !== "GET")));
+      assert.match(JSON.stringify(done[0].body), /returned work evidence via ssh-api-8642/);
+      assert.ok(JSON.stringify(done[0].body).includes(proof));
+      assert.equal(final().status, "done");
+    });
   });
 });
 
