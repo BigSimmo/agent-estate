@@ -31,17 +31,24 @@ export function readEstop(file = estopFile()) {
     if (!existsSync(file)) return { active: false, reason: null, since: null };
     let reason = 'estop';
     let since = null;
+    let expiresMs = null;
     try {
       const raw = readFileSync(file, 'utf8').trim();
       if (raw.startsWith('{')) {
         const j = JSON.parse(raw);
         reason = String(j.reason || reason).slice(0, 200);
         since = j.since || null;
+        // Optional expiry (temporary stop relayed from a PC). Missing/invalid => permanent (fail closed).
+        const e = j.expires_at ? Date.parse(String(j.expires_at)) : NaN;
+        if (Number.isFinite(e)) expiresMs = e;
       } else if (raw) {
         reason = raw.slice(0, 200);
       }
     } catch {
       // Exists but unparsable: still an ESTOP.
+    }
+    if (expiresMs !== null && Date.now() >= expiresMs) {
+      return { active: false, reason: null, since: null, expired: true };
     }
     if (!since) {
       try {
@@ -50,14 +57,14 @@ export function readEstop(file = estopFile()) {
         /* ignore */
       }
     }
-    return { active: true, reason, since };
+    return { active: true, reason, since, ...(expiresMs !== null ? { expires_at: new Date(expiresMs).toISOString() } : {}) };
   } catch {
     return { active: true, reason: 'estop_unreadable', since: null };
   }
 }
 
 /** Writes the ESTOP marker atomically. Clearing is deliberately NOT exposed over HTTP. */
-export function writeEstop(reason, by, file = estopFile()) {
+export function writeEstop(reason, by, file = estopFile(), expiresAt = null) {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   const payload = {
@@ -65,6 +72,15 @@ export function writeEstop(reason, by, file = estopFile()) {
     by: String(by || 'unknown').slice(0, 80),
     since: new Date().toISOString(),
   };
+  let expMs = expiresAt ? Date.parse(String(expiresAt)) : NaN;
+  // Never weaken a stop that is already active: a permanent stop stays permanent,
+  // and a temporary one keeps whichever expiry is later.
+  const prev = readEstop(file);
+  if (prev.active) {
+    if (!prev.expires_at) expMs = NaN;
+    else if (Number.isFinite(expMs)) expMs = Math.max(expMs, Date.parse(prev.expires_at));
+  }
+  if (Number.isFinite(expMs) && expMs > Date.now()) payload.expires_at = new Date(expMs).toISOString();
   writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
   renameSync(tmp, file);
   return { active: true, ...payload };
@@ -104,6 +120,8 @@ function hexEqual(a, b) {
  * Worker key store. File format (JSON, root:paperclip-auto 0640):
  * { "keys": [ { "id": "codex-2026-12", "agent": "codex", "sha256": "<hex>",
  *               "createdAt": "...", "expiresAt": "ISO", "revoked": false } ] }
+ * Optional "profile": "cloud" marks the VM cloud worker's key (it may claim only the cloud agents,
+ * see CLOUD_RUN_AGENTS in paperclip-lease-sidecar.mjs). Any other key is a PC worker key.
  * Reloaded automatically when the file's mtime changes.
  */
 export class WorkerKeyStore {
@@ -152,7 +170,13 @@ export class WorkerKeyStore {
       if (!Number.isFinite(exp)) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_without_expiry' };
       if (exp <= nowMs) return { ok: false, keyId: k.id, agent: k.agent, reason: 'key_expired' };
       // agent '*' = a whole-worker key (e.g. the PC worker serving several seats).
-      return { ok: true, keyId: k.id, agent: k.agent && k.agent !== '*' ? k.agent : null, expiresAt: k.expiresAt };
+      return {
+        ok: true,
+        keyId: k.id,
+        agent: k.agent && k.agent !== '*' ? k.agent : null,
+        profile: k.profile === 'cloud' ? 'cloud' : 'pc',
+        expiresAt: k.expiresAt,
+      };
     }
     return { ok: false, reason: 'unknown_key' };
   }
@@ -174,4 +198,58 @@ export function bearerFrom(authHeader) {
   const auth = String(authHeader || '');
   if (!auth.startsWith('Bearer ')) return '';
   return auth.slice(7).trim();
+}
+
+/**
+ * Strict [PROOF] check (P0-6):
+ * - PR merge proof (`pr_merged_url=` or `[github-webhook]`) is valid ONLY when allowWebhookProof=true.
+ * - Non-PR proof MUST contain `command=` AND (`exit_code=0` OR `verified_at=`), rejecting bare `[PROOF] done`.
+ */
+export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
+  if (typeof text !== 'string' || !text.includes('[PROOF]')) {
+    return { valid: false, forgedWebhookProof: false };
+  }
+  const lines = text.split(/\r?\n/);
+  let hasRealProof = false;
+  let sawForgedWebhook = false;
+
+  for (const line of lines) {
+    if (!line.includes('[PROOF]')) continue;
+    const after = line.split('[PROOF]').slice(1).join('[PROOF]').trim();
+    if (!after) continue;
+
+    if (/pr_merged_url\s*=/i.test(after) || /\[github-webhook\]/i.test(after)) {
+      if (allowWebhookProof) {
+        hasRealProof = true;
+      } else {
+        sawForgedWebhook = true;
+      }
+      continue;
+    }
+
+    // Structured non-PR proof: requires command= AND (exit_code=0 OR verified_at=)
+    const hasCommand = /\bcommand\s*=\s*\S+/i.test(after);
+    const hasExitZero = /\bexit_code\s*=\s*0\b/i.test(after);
+    const hasVerifiedAt = /\bverified_at\s*=\s*\S+/i.test(after);
+    if (hasCommand && (hasExitZero || hasVerifiedAt)) {
+      hasRealProof = true;
+    }
+  }
+  return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
+}
+
+export function findStoredAssigneeProof(issue, comments) {
+  const assignee = issue?.assigneeAgentId;
+  if (issue?.status !== 'blocked' || !assignee) return null;
+
+  const lines = comments
+    .filter((comment) => comment?.authorAgentId === assignee && !comment.authorUserId &&
+      !comment.deletedAt && typeof comment.body === 'string')
+    .flatMap((comment) => comment.body.split(/\r?\n/));
+
+  if (!lines.some((line) => /^[ \t]*(?:\[[\w-]+\][ \t]+)?(?:\[ACK\](?=$|[ \t:])|ACK(?=$|[ \t:]))/.test(line))) {
+    return null;
+  }
+  return lines.find((line) =>
+    /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/.test(line) && textHasValidProof(line).valid) ?? null;
 }
