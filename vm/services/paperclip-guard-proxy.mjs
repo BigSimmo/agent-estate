@@ -6,9 +6,14 @@ import http from 'node:http';
 import net from 'node:net';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readEstop, estopFile, requireStrongSecret } from './paperclip-ops-common.mjs';
+import {
+  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof,
+} from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+
+// The proof validators live in ops-common so the sweeper can use them without the patient filter.
+export { textHasValidProof, findStoredAssigneeProof };
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3101;
@@ -203,44 +208,6 @@ function hasNonSelfPendingReviewPolicy(issue, caller) {
     if (caller.userId && p.userId) return p.userId !== caller.userId;
     return true;
   });
-}
-
-/**
- * Strict [PROOF] check (P0-6):
- * - PR merge proof (`pr_merged_url=` or `[github-webhook]`) is valid ONLY when allowWebhookProof=true.
- * - Non-PR proof MUST contain `command=` AND (`exit_code=0` OR `verified_at=`), rejecting bare `[PROOF] done`.
- */
-function textHasValidProof(text, { allowWebhookProof = false } = {}) {
-  if (typeof text !== 'string' || !text.includes('[PROOF]')) {
-    return { valid: false, forgedWebhookProof: false };
-  }
-  const lines = text.split(/\r?\n/);
-  let hasRealProof = false;
-  let sawForgedWebhook = false;
-
-  for (const line of lines) {
-    if (!line.includes('[PROOF]')) continue;
-    const after = line.split('[PROOF]').slice(1).join('[PROOF]').trim();
-    if (!after) continue;
-
-    if (/pr_merged_url\s*=/i.test(after) || /\[github-webhook\]/i.test(after)) {
-      if (allowWebhookProof) {
-        hasRealProof = true;
-      } else {
-        sawForgedWebhook = true;
-      }
-      continue;
-    }
-
-    // Structured non-PR proof: requires command= AND (exit_code=0 OR verified_at=)
-    const hasCommand = /\bcommand\s*=\s*\S+/i.test(after);
-    const hasExitZero = /\bexit_code\s*=\s*0\b/i.test(after);
-    const hasVerifiedAt = /\bverified_at\s*=\s*\S+/i.test(after);
-    if (hasCommand && (hasExitZero || hasVerifiedAt)) {
-      hasRealProof = true;
-    }
-  }
-  return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
 }
 
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
@@ -600,7 +567,42 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       if (bodyObj.status === 'done') {
-        if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+        if (caller.role === 'paperclip-automation') {
+          const proof = Object.keys(bodyObj).length === 1 && findStoredAssigneeProof(ctx.issue, ctx.comments);
+          if (!proof) {
+            return {
+              status: 422,
+              payload: {
+                error: 'missing_stored_assignee_proof',
+                message: 'Automation requires a status-only close of a blocked issue with a stored assignee ACK and valid proof',
+              },
+            };
+          }
+          if (hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+            return { status: 422, payload: { error: 'pending_issue_review' } };
+          }
+          // The live API exposes children through the company list, not the legacy children route.
+          const { companyId, id } = ctx.issue;
+          if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
+          const children = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
+            { authorization: reqHeaders.authorization });
+          if (children.statusCode !== 200 || !Array.isArray(children.json)) {
+            return { status: 422, payload: { error: 'issue_children_unavailable' } };
+          }
+          const proofCheck = checkIssueWideProofAndChildren(
+            { comments: [], children: children.json }, { proof }, caller);
+          if (!proofCheck.ok) return { status: 422, payload: proofCheck };
+          // Upstream has no conditional update, so re-read the issue last to keep the window before
+          // the forwarded PATCH as short as possible. Refuse if it was reassigned, re-checked-out or unblocked.
+          const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/issues/${encodeURIComponent(issueId)}`, { authorization: reqHeaders.authorization });
+          const fresh = recheck.statusCode === 200 && recheck.json && typeof recheck.json === 'object' ? recheck.json : null;
+          if (!fresh || fresh.status !== 'blocked' || fresh.assigneeAgentId !== ctx.issue.assigneeAgentId ||
+              (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
+            return { status: 409, payload: { error: 'issue_changed_during_close' } };
+          }
+        } else if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }

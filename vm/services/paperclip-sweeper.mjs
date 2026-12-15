@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readEstop } from './paperclip-ops-common.mjs';
+import { findStoredAssigneeProof, readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -315,8 +315,7 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   return { action: 'rewake', reason: 'stale_agent_work' };
 }
 
-export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
-  if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
+function commentsSinceCheckout(issue, activity, comments) {
   const checkoutTimes = [issue.createdAt, issue.executionLockedAt];
   for (const event of activity) {
     if (event.action === 'issue.checked_out') checkoutTimes.push(event.createdAt);
@@ -328,9 +327,30 @@ export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
     }
   }
   const lastCheckout = Math.max(...checkoutTimes.map(Date.parse).filter(Number.isFinite));
-  return Number.isFinite(lastCheckout) && comments.some((comment) =>
-    !comment.deletedAt && comment.authorAgentId === issue.assigneeAgentId &&
-    Date.parse(comment.createdAt) >= lastCheckout && comment.body?.includes('[PROOF]'));
+  return Number.isFinite(lastCheckout)
+    ? comments.filter((comment) => !comment.deletedAt && Date.parse(comment.createdAt) >= lastCheckout)
+    : [];
+}
+
+export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
+  return issue.status === 'blocked' && !!issue.assigneeAgentId &&
+    commentsSinceCheckout(issue, activity, comments).some((comment) =>
+      comment.authorAgentId === issue.assigneeAgentId && comment.body?.includes('[PROOF]'));
+}
+
+function hasStalledClosure(issue, comments) {
+  return comments.some((comment) => {
+    const recovery = comment.metadata?.recovery;
+    if (comment.authorType === 'system' && recovery?.kind === 'disposition_repair_escalated' &&
+        recovery.reason === 'unchanged_source_state_exhausted' &&
+        recovery.assigneeAgentId === issue.assigneeAgentId) return true;
+
+    if (comment.authorAgentId !== issue.assigneeAgentId || typeof comment.body !== 'string') return false;
+    return comment.body.split(/\r?\n/).some((line) =>
+      /\b(?:close|closure|status[=: ]+done)\b/i.test(line) &&
+      /\b(?:refused|rejected|denied|failed)\b/i.test(line) &&
+      /\b(?:missing_issue_wide_proof|forged_pr_merged_url_proof)\b/.test(line));
+  });
 }
 
 export function staleDigestLists(issues, nowMs) {
@@ -571,7 +591,8 @@ export async function sweepOnce(options = {}) {
   const automationKey = options.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? 'automation-key';
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
-  const dryRun = Boolean(options.dryRun);
+  const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
+  const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
   const applyUsageRetry = !dryRun && options.applyUsageRetry === true;
 
   const authHeaders = {
@@ -588,6 +609,9 @@ export async function sweepOnce(options = {}) {
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
     provenButBlocked: [],
+    provenCloseCandidates: [],
+    provenClosed: [],
+    provenCloseRefused: [],
     proofChecksUnavailable: [],
     unsnoozed: [],
     canaryCancelled: [],
@@ -718,12 +742,27 @@ export async function sweepOnce(options = {}) {
         report.proofChecksUnavailable.push(identifier);
         continue;
       }
-      if (hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
+      const currentComments = commentsSinceCheckout(issue, activity.json, comments.json);
+      const stalledClosure = hasStalledClosure(issue, currentComments);
+      if (stalledClosure && findStoredAssigneeProof(issue, currentComments)) {
+        report.provenCloseCandidates.push(identifier);
+        if (applyProvenClose) {
+          // The guard re-reads the stored proof and current assignee before forwarding this status change.
+          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH', issuePath, authHeaders, { status: 'done' });
+          if (result.statusCode >= 200 && result.statusCode < 300 && result.json?.status === 'done') {
+            report.provenClosed.push(identifier);
+            continue;
+          }
+          report.provenCloseRefused.push({ identifier, httpStatus: result.statusCode });
+        }
+      }
+      if (stalledClosure || hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
         report.provenButBlocked.push(identifier);
         continue;
       }
     }
 
+    if (options.closeOnly) continue;
 
     let latestRun = lastRunByIssue.get(issue.id);
     if (issue.status === 'blocked') {
@@ -928,13 +967,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] ESTOP active (${estop.reason}); skipping sweep`);
       return Promise.resolve();
     }
-    const dry = process.argv.includes('--dry-run');
+    const apply = process.argv.includes('--apply');
+    const applyUsageRetry = process.argv.includes('--apply-usage-retry');
+    const dry = process.argv.includes('--dry-run') || (!daemon && !apply && !applyUsageRetry);
     return sweepOnce({
       dryRun: dry,
       forceDigest: process.argv.includes('--force-digest') && dry,
-      applyUsageRetry: process.argv.includes('--apply-usage-retry'),
+      applyUsageRetry,
+      applyProvenClose: apply,
+      closeOnly: apply && !daemon && !applyUsageRetry,
     })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
