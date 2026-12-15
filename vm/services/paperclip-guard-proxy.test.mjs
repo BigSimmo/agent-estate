@@ -1,9 +1,13 @@
-// Test prerequisite: stage the canonical ai-rules patient-filter.mjs and
-// sensitive-patterns.json under vm/services/vendor/ (excluded from the deployment snapshot).
+// The guard closure test needs the canonical ai-rules patient-filter.mjs and
+// sensitive-patterns.json staged under vm/services/vendor/ (excluded from the deployment snapshot).
+// Without them it is skipped. The validator test is portable.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { createGuardProxyServer, textHasValidProof } from './paperclip-guard-proxy.mjs';
+import { textHasValidProof } from './paperclip-ops-common.mjs';
+
+const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
 test('export preserves the guard validator decisions', () => {
   const cases = [
@@ -25,8 +29,12 @@ test('export preserves the guard validator decisions', () => {
   }
 });
 
-test('guard accepts status-only automation closure only with stored assignee evidence', async (t) => {
+test('guard accepts status-only automation closure only with stored assignee evidence', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const issue = { id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent' };
+  let issueReads = [];
   const evidence = { authorAgentId: 'agent', body: 'ACK\n[PROOF] command=check exit_code=0' };
   let comments = [evidence];
   let children = [];
@@ -44,7 +52,7 @@ test('guard accepts status-only automation closure only with stored assignee evi
     } else if (url.searchParams.get('parentIds') === issue.id) {
       body = children;
     } else if (url.pathname === '/api/issues/issue') {
-      body = issue;
+      body = issueReads.shift() ?? issue;
     } else {
       res.statusCode = 404;
       body = {};
@@ -78,6 +86,15 @@ test('guard accepts status-only automation closure only with stored assignee evi
   ]) {
     comments = [rejected];
     assert.equal((await close()).status, 422);
+  }
+  comments = [evidence];
+  for (const changed of [
+    { ...issue, status: 'in_progress' },
+    { ...issue, assigneeAgentId: 'other' },
+    { ...issue, executionLockedAt: '2026-12-15T00:00:00Z' },
+  ]) {
+    issueReads = [issue, changed];
+    assert.equal((await close()).status, 409);
   }
   assert.deepEqual(writes, [{ status: 'done' }]);
 });

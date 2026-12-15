@@ -199,3 +199,57 @@ export function bearerFrom(authHeader) {
   if (!auth.startsWith('Bearer ')) return '';
   return auth.slice(7).trim();
 }
+
+/**
+ * Strict [PROOF] check (P0-6):
+ * - PR merge proof (`pr_merged_url=` or `[github-webhook]`) is valid ONLY when allowWebhookProof=true.
+ * - Non-PR proof MUST contain `command=` AND (`exit_code=0` OR `verified_at=`), rejecting bare `[PROOF] done`.
+ */
+export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
+  if (typeof text !== 'string' || !text.includes('[PROOF]')) {
+    return { valid: false, forgedWebhookProof: false };
+  }
+  const lines = text.split(/\r?\n/);
+  let hasRealProof = false;
+  let sawForgedWebhook = false;
+
+  for (const line of lines) {
+    if (!line.includes('[PROOF]')) continue;
+    const after = line.split('[PROOF]').slice(1).join('[PROOF]').trim();
+    if (!after) continue;
+
+    if (/pr_merged_url\s*=/i.test(after) || /\[github-webhook\]/i.test(after)) {
+      if (allowWebhookProof) {
+        hasRealProof = true;
+      } else {
+        sawForgedWebhook = true;
+      }
+      continue;
+    }
+
+    // Structured non-PR proof: requires command= AND (exit_code=0 OR verified_at=)
+    const hasCommand = /\bcommand\s*=\s*\S+/i.test(after);
+    const hasExitZero = /\bexit_code\s*=\s*0\b/i.test(after);
+    const hasVerifiedAt = /\bverified_at\s*=\s*\S+/i.test(after);
+    if (hasCommand && (hasExitZero || hasVerifiedAt)) {
+      hasRealProof = true;
+    }
+  }
+  return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
+}
+
+export function findStoredAssigneeProof(issue, comments) {
+  const assignee = issue?.assigneeAgentId;
+  if (issue?.status !== 'blocked' || !assignee) return null;
+
+  const lines = comments
+    .filter((comment) => comment?.authorAgentId === assignee && !comment.authorUserId &&
+      !comment.deletedAt && typeof comment.body === 'string')
+    .flatMap((comment) => comment.body.split(/\r?\n/));
+
+  if (!lines.some((line) => /^[ \t]*(?:\[[\w-]+\][ \t]+)?(?:\[ACK\](?=$|[ \t:])|ACK(?=$|[ \t:]))/.test(line))) {
+    return null;
+  }
+  return lines.find((line) =>
+    /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/.test(line) && textHasValidProof(line).valid) ?? null;
+}

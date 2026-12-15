@@ -14,8 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { findStoredAssigneeProof } from './paperclip-guard-proxy.mjs';
-import { readEstop } from './paperclip-ops-common.mjs';
+import { findStoredAssigneeProof, readEstop } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
