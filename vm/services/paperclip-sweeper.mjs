@@ -243,8 +243,9 @@ export function decideUsageRetry(run, prior, nowMs, agentName) {
   if (!run?.id || !['failed', 'timed_out'].includes(run.status)) return null;
   // The process adapter hands typed Claude quota failures to Paperclip's durable scheduler.
   if (agentName === 'claude-cli' && run.errorCode === 'provider_quota') return null;
-  const error = [run.errorCode, run.error, run.errorMessage, run.stderrExcerpt, run.stdoutExcerpt]
-    .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
+  // Agent output often quotes provider errors from an unrelated run.
+  const error = [run.errorCode, run.error, run.errorMessage]
+    .map(part => typeof part === 'string' ? part : part?.message).filter(part => typeof part === 'string').join(' ');
   if (!USAGE_LIMIT_ERROR.test(error)) return null;
   if (prior?.count >= 3) return 'exhausted';
   if (prior?.runId === run.id) return 'already_attempted';
@@ -702,7 +703,7 @@ export async function sweepOnce(options = {}) {
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
-  const state = options.state ?? loadSweeperState(stateFile);
+  const state = (dryRun ? structuredClone(options.state) : options.state) ?? loadSweeperState(stateFile);
   const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
   const briefIssueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID ??
     issues.find((issue) => issue.projectId === projectId && issue.title === 'Daily brief')?.id;
@@ -762,7 +763,15 @@ export async function sweepOnce(options = {}) {
         report.usageChecksUnavailable.push(issue.identifier || issue.id);
         continue;
       }
-      // The company feed is bounded. Confirm the latest issue run and enrich it only with matching excerpts.
+      // The company feed is bounded. Keep the cap through requeues. A
+      // confirmed intervening success starts a new retry episode.
+      const attempted = state.usageRetries?.[issue.id]?.runId;
+      if (attempted) {
+        const index = runs.json.findIndex(r => (r?.runId || r?.id) === attempted);
+        if (index > 0 && runs.json.slice(0, index).some(r => r?.status === 'succeeded')) {
+          delete state.usageRetries[issue.id];
+        }
+      }
       const current = runs.json[0];
       const id = current?.runId || current?.id;
       latestRun = id ? { ...(latestRun?.id === id ? latestRun : {}), ...current, id } : null;
@@ -864,6 +873,14 @@ export async function sweepOnce(options = {}) {
 
   // Forget state for issues that closed or moved (a status change resets the clock).
   if (!dryRun) {
+    // A filtered or truncated list alone cannot prove that a task closed.
+    for (const id of Object.keys(state.usageRetries || {})) {
+      if (openIds.has(id)) continue;
+      const check = await httpJson(paperclipHost, paperclipPort, 'GET',
+        `/api/issues/${encodeURIComponent(id)}`, authHeaders).catch(() => null);
+      if (check?.statusCode === 200 && check.json?.id === id && ['done', 'cancelled'].includes(check.json.status))
+        delete state.usageRetries[id];
+    }
     for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}]) {
       for (const id of Object.keys(map)) if (!openIds.has(id)) delete map[id];
     }
@@ -911,6 +928,14 @@ export async function sweepOnce(options = {}) {
     } catch (error) {
       report.morningBriefError = error.message.startsWith('Morning brief') || error.message.startsWith('Could not') ||
         error.message.startsWith('Issue lookup failed') ? error.message : 'Morning brief request failed';
+      // No issue details or service error text leave the board.
+      if (!dryRun && !isQuietHoursAWST(nowMs) && state.lastBriefAlertDate !== todayAwst) {
+        let sent = false;
+        try { sent = (await notify('Daily brief unavailable. Paperclip will retry automatically.'))?.sent === true; }
+        catch { /* Retry a failed notification on the next sweep. */ }
+        if (sent) state.lastBriefAlertDate = todayAwst;
+        report.notified.push({ kind: 'brief_unavailable', sent });
+      }
     }
   }
 
@@ -959,6 +984,10 @@ export function parseSweeperArgs(argv) {
   const apply = argv.includes('--apply');
   const applyUsageRetry = argv.includes('--apply-usage-retry');
   const explicitDry = argv.includes('--dry-run');
+  if (process.env.PAPERCLIP_SCHEDULED_SWEEP === '1' &&
+      (!applyUsageRetry || daemon || explicitDry || apply)) {
+    throw new Error('Scheduled sweeps require --apply-usage-retry alone');
+  }
   const defaultedToPreview = !explicitDry && !daemon && !apply && !applyUsageRetry;
   const dryRun = explicitDry || defaultedToPreview;
   return {
@@ -977,7 +1006,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const run = () => {
     const estop = readEstop();
     if (estop.active) {
-      console.warn(`[paperclip-sweeper] ESTOP active (${estop.reason}); skipping sweep`);
+      console.warn('[paperclip-sweeper] ESTOP active, skipping sweep');
       return Promise.resolve();
     }
     const { defaultedToPreview, ...sweepOptions } = parseSweeperArgs(process.argv);

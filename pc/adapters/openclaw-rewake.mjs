@@ -6,9 +6,9 @@
 // Paperclip wakes the assignee on backlog -> todo (in_progress/blocked -> todo does not; sweeper note 12 Dec),
 // so the task is bounced blocked -> backlog -> todo. The next wake re-attaches to the same run by its token.
 //
-// Usage: node openclaw-rewake.mjs --issue <id> --after <seconds> [--pending-file <path>]
+// Usage: node openclaw-rewake.mjs --issue <id> --after <seconds> --pending-file <path>
 // Exits quietly if the task is no longer blocked (someone else moved it) or the pending record is gone.
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { paperclipFetch } from "./paperclip-run-helper.mjs";
@@ -31,49 +31,61 @@ export function parseRewakeArgs(argv) {
   return out;
 }
 
-/**
- * Decide whether to bounce the task. Only a task parked by this flow is woken: blocked with our own unblock
- * action, or already in backlog from an earlier bounce whose todo step failed (resume that step).
- */
-export function shouldRewake(issue, { pendingFileExists = true } = {}) {
-  if (!pendingFileExists) return { wake: false, reason: "pending_record_gone" };
-  if (!issue || typeof issue !== "object") return { wake: false, reason: "issue_unreadable" };
-  const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
-  if (agentId && issue.assigneeAgentId && issue.assigneeAgentId !== agentId) return { wake: false, reason: "reassigned" };
-  if (issue.status === "backlog") return { wake: true, reason: "resume_todo_step", fromBacklog: true };
-  if (issue.status !== "blocked") return { wake: false, reason: `status_${issue.status || "unknown"}` };
-  const action = String(issue.unblockDescriptor?.action || "").trim();
-  if (action !== PENDING_UNBLOCK_ACTION) return { wake: false, reason: "blocked_for_another_reason" };
+// A backlog task can be a manual deferral. Resume only the exact revision
+// returned by this process's successful blocked -> backlog transition.
+export function shouldRewake(issue, { agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), bounce } = {}) {
+  if (!issue?.id || !agentId || issue.assigneeAgentId !== agentId) return { wake: false, reason: "ownership_unknown" };
+  if (issue.blockedByIssueIds?.length) return { wake: false, reason: "dependency" };
+  const descriptor = issue.unblockDescriptor;
+  const parked = descriptor?.owner?.agentId === agentId && descriptor.action === PENDING_UNBLOCK_ACTION;
+  if (bounce) {
+    if (issue.status !== "backlog" || bounce.id !== issue.id || bounce.updatedAt !== issue.updatedAt ||
+        (descriptor != null && !parked)) return { wake: false, reason: "transition_changed" };
+    return { wake: true, reason: "resume_todo_step" };
+  }
+  if (issue.status !== "blocked" || !parked) return { wake: false, reason: "not_parked" };
   return { wake: true, reason: "parked_long_run" };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function patchWithRetry(fetchImpl, route, status, { attempts = 3, delayMs = 5000 } = {}) {
-  let res = { ok: false, status: 0 };
-  for (let i = 0; i < attempts; i += 1) {
-    res = await fetchImpl(route, { method: "PATCH", body: { status } });
-    if (res.ok) return res;
-    if (res.status === 403 || res.status === 404) return res; // refusals do not improve with retries
-    if (i < attempts - 1) await sleep(delayMs);
-  }
-  return res;
+function pendingToken(file, issue) {
+  try {
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    if (record.issueId === issue && record.sessionSlug && typeof record.token === "string") return record.token;
+  } catch { /* The run was cleared or its record is unavailable. */ }
+  return null;
 }
 
-export async function rewakeOnce({ issue, pendingFile = "", fetchImpl = paperclipFetch, delayMs = 5000 } = {}) {
+export async function rewakeOnce({ issue, pendingFile, fetchImpl = paperclipFetch, agentId,
+    token = pendingToken(pendingFile, issue), delayMs = 5000 } = {}) {
   const route = `/issues/${encodeURIComponent(issue)}`;
-  const current = await fetchImpl(route);
-  const decision = shouldRewake(current.ok ? current.body : null, {
-    pendingFileExists: pendingFile ? existsSync(pendingFile) : true,
-  });
-  if (!decision.wake) return { ok: true, woke: false, reason: decision.reason };
-  if (!decision.fromBacklog) {
-    const toBacklog = await patchWithRetry(fetchImpl, route, "backlog", { delayMs });
-    if (!toBacklog.ok) return { ok: false, woke: false, reason: `backlog_http_${toBacklog.status}` };
+  let bounce;
+  for (let attempt = 0; ; attempt++) {
+    const current = await fetchImpl(route);
+    if (!current.ok) {
+      if (attempt >= 2) return { ok: false, woke: false, reason: "read_failed" };
+    } else {
+      if (current.body?.id !== issue || !token || pendingToken(pendingFile, issue) !== token)
+        return { ok: true, woke: false, reason: "pending_record_changed" };
+      const decision = shouldRewake(current.body, { agentId, bounce });
+      if (!decision.wake) return { ok: true, woke: false, reason: decision.reason };
+      const status = bounce ? "todo" : "backlog";
+      const result = await fetchImpl(route, { method: "PATCH", body: { status } });
+      if (result.ok) {
+        if (bounce) return { ok: true, woke: true, reason: decision.reason };
+        bounce = result.body;
+        if (bounce?.status !== "backlog" || bounce.id !== issue ||
+            !Number.isFinite(Date.parse(bounce.updatedAt)) || bounce.updatedAt === current.body.updatedAt)
+          return { ok: false, woke: false, reason: "missing_transition_receipt" };
+        attempt = -1;
+        continue;
+      }
+      if (attempt >= 2 || (result.status > 0 && result.status < 500))
+        return { ok: false, woke: false, reason: `${status}_http_${result.status}` };
+    }
+    await sleep(delayMs);
   }
-  const toTodo = await patchWithRetry(fetchImpl, route, "todo", { delayMs });
-  if (!toTodo.ok) return { ok: false, woke: false, reason: `todo_http_${toTodo.status}` };
-  return { ok: true, woke: true, reason: decision.reason };
 }
 
 const isDirectRun =
@@ -81,13 +93,11 @@ const isDirectRun =
   path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 if (isDirectRun) {
   const args = parseRewakeArgs(process.argv.slice(2));
-  if (!args.issue) process.exit(2);
-  await new Promise((r) => setTimeout(r, args.after * 1000));
-  let result = await rewakeOnce({ issue: args.issue, pendingFile: args.pendingFile });
-  for (let i = 0; i < 4 && !result.ok; i += 1) {
-    await sleep(120_000); // a stranded backlog task is picked up again by the next attempt
-    result = await rewakeOnce({ issue: args.issue, pendingFile: args.pendingFile });
-  }
-  process.stdout.write(`${JSON.stringify({ wrapper: "openclaw-rewake", issue: args.issue, ...result })}\n`);
+  if (!args.issue || !args.pendingFile) process.exit(2);
+  const token = pendingToken(args.pendingFile, args.issue);
+  if (!token) process.exit(0);
+  await sleep(args.after * 1000);
+  const result = await rewakeOnce({ issue: args.issue, pendingFile: args.pendingFile, token });
+  process.stdout.write(`${JSON.stringify({ wrapper: "openclaw-rewake", ...result })}\n`);
   process.exit(result.ok ? 0 : 1);
 }

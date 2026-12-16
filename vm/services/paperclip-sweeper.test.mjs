@@ -83,7 +83,7 @@ async function mockSweep(t, routes = {}) {
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
 
-const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
+const blockedIssue = { unblockDescriptor: null, blockedByIssueIds: [], id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
 test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
   const { options, writes } = await mockSweep(t, {
@@ -106,6 +106,43 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries[blockedIssue.id].count, 1);
   assert.deepEqual((await sweepOnce({ ...options, applyUsageRetry: true })).usageRetries, []);
   assert.equal(writes().length, 1);
+});
+
+test('only provider errors trigger retries and successful episodes release the cap', async t => {
+  for (const field of ['stdoutExcerpt', 'stderrExcerpt'])
+    assert.equal(decideUsageRetry({ ...run, [field]: 'rate limit' }, undefined, at('06:00:00')), null);
+  const previous = { count: 3, runId: 'old' };
+  const state = { rewakes: {}, escalations: {}, usageRetries: { 'task-1': previous, finished: previous, missing: previous } };
+  const history = [{ ...run, error: 'Usage limit reached; resets 05:20Z' }, { id: 'old' }];
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [blockedIssue], '/api/issues/task-1/runs': history,
+    '/api/issues/finished': { id: 'finished', status: 'done' },
+  });
+  assert.deepEqual((await sweepOnce({ ...options, state })).usageRetryExhausted, ['JOSA-1']);
+  assert.deepEqual(Object.keys(state.usageRetries), ['task-1', 'missing']);
+  history.splice(1, 0, { id: 'later', status: 'succeeded' });
+  assert.deepEqual((await sweepOnce({ ...options, state })).usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('scheduled sweeps refuse a missing or conflicting action flag', t => {
+  t.after(() => delete process.env.PAPERCLIP_SCHEDULED_SWEEP);
+  process.env.PAPERCLIP_SCHEDULED_SWEEP = '1';
+  for (const flags of [[], ['--apply'], ['--apply-usage-retry', '--dry-run']])
+    assert.throws(() => parseSweeperArgs(flags), /Scheduled sweeps/);
+  assert.equal(parseSweeperArgs(['--apply-usage-retry']).applyUsageRetry, true);
+});
+
+test('missing daily brief alerts once after delivery and keeps retrying publication', async t => {
+  const { options, writes } = await mockSweep(t);
+  const alerts = [];
+  const input = { ...options, agentOpsProjectId: 'fixture', notify: text => ({ sent: alerts.push(text) > 1 }) };
+  await sweepOnce({ ...input, dryRun: true });
+  await sweepOnce({ ...input, nowMs: at('15:00:00') });
+  assert.deepEqual(alerts, []);
+  for (let i = 0; i < 3; i++) assert.ok((await sweepOnce(input)).morningBriefError);
+  assert.deepEqual(alerts, Array(2).fill('Daily brief unavailable. Paperclip will retry automatically.'));
+  assert.deepEqual(writes(), []);
 });
 
 test('default sweep re-wakes and escalates stale work without the old Telegram digest', async (t) => {

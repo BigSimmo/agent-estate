@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the routine Paperclip sweep every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+Unit=paperclip-sweeper.service
+
+[Install]
+WantedBy=timers.target

@@ -42,3 +42,11 @@ test('with no active stop, a temporary stop keeps its expiry', (t) => {
   writeEstop('temp', 'a', f, exp);
   assert.equal(readEstop(f).expires_at, new Date(Date.parse(exp)).toISOString());
 });
+
+test('an invalid marker path cannot clear the stop', (t) => {
+  const file = tmp(t);
+  assert.equal(readEstop(file).active, false);
+  assert.equal(readEstop(path.dirname(file)).active, true);
+  writeEstop('test', 'fixture', file);
+  assert.equal(readEstop(path.join(file, 'marker')).active, true);
+});

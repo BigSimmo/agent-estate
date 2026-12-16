@@ -8,7 +8,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
-  storedAssigneeProofRefusal, isCompletionProof,
+  storedAssigneeProofRefusal, isCompletionProof, clearForAutomatedClose,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
@@ -585,6 +585,11 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       if (bodyObj.status === 'done') {
+        if (caller.role !== 'board' && (!ctx.issue ||
+            (ctx.issue.status === 'blocked' && !clearForAutomatedClose(ctx.issue)) ||
+            ctx.issue.unblockDescriptor != null || ctx.issue.blockedByIssueIds?.length)) {
+          return { status: 422, payload: { error: 'blocker_or_incomplete_issue' } };
+        }
         if (caller.role === 'paperclip-automation') {
           // Only ACK and proof posted since the latest checkout or reassignment count, as in the sweeper,
           // and the proof must be scoped to the whole assignment (scope=assignment, JOSA-543 format).
@@ -594,6 +599,13 @@ export function createGuardProxyServer(userOptions = {}) {
             return { status: 422, payload: { error: 'issue_activity_unavailable' } };
           }
           const currentComments = commentsSinceCheckout(ctx.issue, activity.json, ctx.comments);
+          // A comment saying a close was refused cannot authorise a second attempt.
+          const recovered = currentComments.some(c => {
+            const r = c.metadata?.recovery;
+            return c.authorType === 'system' && !c.authorAgentId && !c.authorUserId && !c.deletedAt &&
+              r?.kind === 'disposition_repair_escalated' && r.reason === 'unchanged_source_state_exhausted' &&
+              r.assigneeAgentId === ctx.issue.assigneeAgentId;
+          });
           const statusOnly = Object.keys(bodyObj).length === 1;
           const proof = statusOnly && findStoredAssigneeProof(ctx.issue, currentComments);
           if (!proof) {
@@ -608,6 +620,7 @@ export function createGuardProxyServer(userOptions = {}) {
               },
             };
           }
+          if (!recovered) return { status: 422, payload: { error: 'missing_system_recovery' } };
           if (hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
             return { status: 422, payload: { error: 'pending_issue_review' } };
           }
@@ -628,7 +641,9 @@ export function createGuardProxyServer(userOptions = {}) {
           const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
             `/api/issues/${encodeURIComponent(issueId)}`, { authorization: reqHeaders.authorization });
           const fresh = recheck.statusCode === 200 && recheck.json && typeof recheck.json === 'object' ? recheck.json : null;
-          if (!fresh || fresh.status !== 'blocked' || fresh.assigneeAgentId !== ctx.issue.assigneeAgentId ||
+          if (!clearForAutomatedClose(fresh) || fresh.id !== id || fresh.companyId !== companyId ||
+              hasNonSelfPendingReviewPolicy(fresh, caller) || fresh.updatedAt !== ctx.issue.updatedAt ||
+              fresh.status !== 'blocked' || fresh.assigneeAgentId !== ctx.issue.assigneeAgentId ||
               (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
             return { status: 409, payload: { error: 'issue_changed_during_close' } };
           }

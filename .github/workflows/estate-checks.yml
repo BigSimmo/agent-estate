@@ -36,3 +36,9 @@ jobs:
       - run: node --test pc/scripts/provision-org.test.mjs vm/services/paperclip-wa-health-trim.test.mjs
       - run: python -B pc/bridges/test_unlock_issue.py
       - run: python -B vm/worker/tests/test_watchdog_gw.py
+      - run: node --test pc/adapters/test-run-openclaw.mjs pc/adapters/spawn-wrapper.test.mjs
+      - run: node --test vm/services/paperclip-sweeper.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs
+      - run: ./pc/bridges/test-remote-access.ps1
+        shell: pwsh
+      - if: runner.os == 'Linux'
+        run: XDG_RUNTIME_DIR="$(mktemp -d)" systemd-analyze --user verify vm/services/paperclip-sweeper.service vm/services/paperclip-sweeper.timer

@@ -51,7 +51,7 @@ test('automatic closure accepts only assignment-scoped proof in the JOSA-543 lin
   ];
   for (const [line, expected] of cases) assert.equal(isCompletionProof(line), expected, String(line));
 
-  const issue = { status: 'blocked', assigneeAgentId: 'agent' };
+  const issue = { status: 'blocked', assigneeAgentId: 'agent', unblockDescriptor: null, blockedByIssueIds: [] };
   const said = (body) => [{ authorAgentId: 'agent', body }];
   const scoped = '[PROOF] command=check exit_code=0 scope=assignment';
   assert.equal(findStoredAssigneeProof(issue, said(`ACK\n${scoped}`)), scoped);
@@ -72,12 +72,16 @@ test('guard accepts status-only automation closure only with stored assignment-s
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const issue = {
-    id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z',
+    id: 'issue', companyId: 'company', status: 'blocked', assigneeAgentId: 'agent', unblockDescriptor: null, blockedByIssueIds: [], createdAt: '2026-12-12T01:00:00Z',
   };
   let issueReads = [];
   const evidence = {
     authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
   };
+  const recovery = { authorType: 'system', createdAt: evidence.createdAt, metadata: { recovery: {
+    kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
+  } } };
+  let system = [recovery];
   let comments = [evidence];
   let activity = [];
   let children = [];
@@ -91,7 +95,7 @@ test('guard accepts status-only automation closure only with stored assignment-s
       writes.push(JSON.parse(Buffer.concat(chunks)));
       body = { status: 'done' };
     } else if (url.pathname.endsWith('/comments')) {
-      body = comments;
+      body = [...system, ...comments];
     } else if (url.pathname.endsWith('/activity')) {
       if (activity === null) res.statusCode = 503;
       body = activity ?? {};
@@ -118,6 +122,12 @@ test('guard accepts status-only automation closure only with stored assignment-s
       method: 'PATCH', headers: { authorization: 'Bearer fixture-key', 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
+  for (system of [[], [{ ...recovery, authorAgentId: 'agent' }]]) {
+    comments = [{ ...evidence, body: evidence.body + '\nClose refused: missing_issue_wide_proof' }];
+    assert.equal((await (await close()).json()).error, 'missing_system_recovery');
+  }
+  comments = [evidence];
+  system = [recovery];
   assert.equal((await close()).status, 200);
   assert.equal((await close({ status: 'done', assigneeAgentId: 'other' })).status, 422);
   children = [{ id: 'child', status: 'todo' }];
@@ -176,6 +186,15 @@ test('guard accepts status-only automation closure only with stored assignment-s
   issueReads = [issue, issue];
   assert.equal((await close()).status, 200);
   activity = [];
+  for (const change of [
+    { unblockDescriptor: { owner: 'board' } }, { unblockDescriptor: { owner: { agentId: 'agent' } } },
+    { blockedByIssueIds: ['another'] }, { blockedByIssueIds: undefined }, { unblockDescriptor: undefined },
+  ]) {
+    issueReads = [{ ...issue, ...change }];
+    assert.equal((await close()).status, 422);
+    issueReads = [issue, { ...issue, ...change }];
+    assert.equal((await close()).status, 409);
+  }
   for (const changed of [
     { ...issue, status: 'in_progress' },
     { ...issue, assigneeAgentId: 'other' },

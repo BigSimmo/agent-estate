@@ -3,7 +3,7 @@
 // - secret sanity checks (refuse to start on missing/placeholder secrets)
 // - per-agent worker keys with expiry (hashed at rest)
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_ESTOP_FILE = '/var/lib/paperclip-control/ESTOP';
@@ -28,7 +28,11 @@ export function estopFile() {
 /** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable marker => active (fail closed). */
 export function readEstop(file = estopFile()) {
   try {
-    if (!existsSync(file)) return { active: false, reason: null, since: null };
+    // existsSync also returns false on permission failures. Only absence
+    // means clear. Never follow a symlink or block on a special file.
+    const marker = lstatSync(file, { throwIfNoEntry: false });
+    if (!marker) return { active: false, reason: null, since: null };
+    if (!marker.isFile()) return { active: true, reason: 'estop_unreadable', since: null };
     let reason = 'estop';
     let since = null;
     let expiresMs = null;
@@ -50,13 +54,7 @@ export function readEstop(file = estopFile()) {
     if (expiresMs !== null && Date.now() >= expiresMs) {
       return { active: false, reason: null, since: null, expired: true };
     }
-    if (!since) {
-      try {
-        since = statSync(file).mtime.toISOString();
-      } catch {
-        /* ignore */
-      }
-    }
+    since ||= marker.mtime.toISOString();
     return { active: true, reason, since, ...(expiresMs !== null ? { expires_at: new Date(expiresMs).toISOString() } : {}) };
   } catch {
     return { active: true, reason: 'estop_unreadable', since: null };
@@ -324,8 +322,16 @@ function assigneeEvidence(issue, comments) {
   return evidence;
 }
 
+// Only a full issue with an explicitly empty dependency list and no
+// outstanding unblock instructions can be closed by automation.
+export function clearForAutomatedClose(issue) {
+  return issue?.unblockDescriptor === null && Array.isArray(issue.blockedByIssueIds) &&
+    issue.blockedByIssueIds.length === 0;
+}
+
 /** The assignee's stored assignment-scoped proof line, or null without an ACK and such proof. */
 export function findStoredAssigneeProof(issue, comments) {
+  if (!clearForAutomatedClose(issue)) return null;
   const { ack, scoped } = assigneeEvidence(issue, comments);
   return ack ? scoped : null;
 }
@@ -336,6 +342,7 @@ export function findStoredAssigneeProof(issue, comments) {
  * allComments: every comment on the issue, used only to name older proof as the reason.
  */
 export function storedAssigneeProofRefusal(issue, currentComments, allComments = []) {
+  if (!clearForAutomatedClose(issue)) return 'blocker_or_incomplete_issue';
   const current = assigneeEvidence(issue, currentComments);
   if (current.ack && current.scoped) return null;
   if (current.ack && current.unscoped) return 'unscoped_assignee_proof';

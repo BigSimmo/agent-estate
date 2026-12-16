@@ -1,0 +1,18 @@
+[Unit]
+Description=Paperclip routine sweep with usage retries
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=paperclip-auto
+EnvironmentFile=/etc/paperclip/sweeper.env
+# Keep the scheduler mode independent of the host environment file.
+ExecStart=/usr/bin/env PAPERCLIP_SCHEDULED_SWEEP=1 PAPERCLIP_SWEEPER_STATE=/var/lib/paperclip-sweeper/state.json /usr/bin/node /opt/paperclip/services/paperclip-sweeper.mjs --apply-usage-retry
+StateDirectory=paperclip-sweeper
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=null
+TimeoutStartSec=4min
