@@ -43,3 +43,59 @@ test('out of order replay, duplicate delivery and new failure',()=>{
   assert.equal(check(task).changed,false)
   assert.equal(check({...task,status:'blocked'}).changed,true)
 })
+
+const timed=(nowMs,comments=[],status='in_progress',confirmed={},options={})=>reconcile({
+  ...input,nowMs,confirmed,tests:[{...input.tests[0],receiptDueMs:100,...options}],
+  snapshots:[{task:{...task,status,updatedAt:new Date(nowMs).toISOString()},comments}]
+})[0]
+
+test('one deadline alert even with task edits, retry chatter and duplicate reads',()=>{
+  assert.equal(timed(99).status,'pending')
+  const first=timed(100)
+  assert.equal(first.status,'stalled')
+  const confirmed={[taskId]:first.fingerprint}
+  for(let i=1;i<=2000;i++){
+    const c={...comment,id:id(),body:'retry '+i}
+    assert.equal(timed(100+i,[c],'in_progress',confirmed).changed,false)
+  }
+  const receipt=timed(2200,[comment],'in_progress',confirmed)
+  assert.equal(receipt.status,'review_candidate')
+  assert.ok(receipt.changed)
+  assert.equal(timed(2201,[comment],'done',{[taskId]:receipt.fingerprint}).changed,false)
+})
+
+test('deadline never overrides failures, scope or terminal status',()=>{
+  for(const status of ['blocked','cancelled']) assert.equal(timed(200,[comment],status).status,status)
+  assert.equal(timed(120,[],'done').status,'missing_receipt')
+  assert.equal(timed(120,[{...comment,issueId:id()}]).status,'invalid_evidence')
+  assert.equal(timed(120,[{...comment,authorAgentId:id()}]).status,'stalled')
+  assert.equal(timed(120,[{...comment,body:'progress'}],'done').status,'review_unmatched')
+})
+
+test('only an explicitly pinned older revision can match after board changes',()=>{
+  const older={...comment,body:entryId+' revision 2'}
+  assert.equal(timed(120,[older]).status,'stalled')
+  assert.equal(timed(120,[older],'in_progress',{},{expectedRevision:2}).status,'review_candidate')
+  for(const value of [null,0,-1,1.5,'10',Infinity]){
+    assert.throws(()=>timed(120,[],'todo',{},{receiptDueMs:value}))
+    assert.throws(()=>timed(120,[],'todo',{},{expectedRevision:value}))
+  }
+  assert.throws(()=>timed(120,[],'todo',{},{expectedRevision:4}))
+  assert.throws(()=>reconcile({...input,nowMs:NaN}))
+})
+
+test('a new dispatch rejects old, missing, malformed and future receipt times',()=>{
+  const event=ms=>({...comment,createdAt:new Date(ms).toISOString()})
+  const check=(comments,now=99,options={})=>timed(now,comments,'in_progress',{},{startedAtMs:50,...options})
+  assert.equal(check([event(49)]).status,'stale_evidence')
+  for(const c of [comment,event(110),{...comment,createdAt:'now'},{...comment,createdAt:'2026-02-30T00:00:00.000Z'}]){
+    assert.equal(check([c]).status,'unverified_time')
+    assert.equal(check([c],100).status,'stalled')
+  }
+  assert.equal(check([event(49)],101).status,'stalled')
+  assert.equal(check([event(50)]).status,'review_candidate')
+  assert.equal(check([event(51)],101,{minimumRevision:4}).status,'board_regressed')
+  assert.notEqual(check([]).fingerprint,check([],99,{startedAtMs:51}).fingerprint)
+  assert.throws(()=>check([],99,{startedAtMs:100}))
+  assert.throws(()=>check([],99,{minimumRevision:0}))
+})
