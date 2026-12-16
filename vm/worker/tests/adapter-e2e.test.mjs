@@ -64,7 +64,7 @@ test("adapter + Linux dispatcher: a clean brief reaches Hermes Cloud over ssh an
   await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\necho '{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"E2E reply"}'`, async ({ env, dir, sshLog }) => {
     const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stdout, /Cloud run run_f{32} returned a diagnostic receipt \(not task completion\) via ssh-api-8642:\nE2E reply/);
+    assert.match(res.stdout, /Cloud run run_f{32} returned a diagnostic receipt \(not task completion\) via ssh-api-8642 for plan [A-Za-z0-9-]+:\nE2E reply/);
     assert.doesNotMatch(res.stdout, /returned (?:a result|work evidence)/);
     const sent = JSON.parse(readFileSync(join(dir, "ssh.stdin"), "utf8"));
     assert.equal(sent.mode, "run");
