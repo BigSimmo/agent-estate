@@ -50,10 +50,39 @@ test("normal task brief reads board metadata only when enabled", async t => {
   assert.equal(methods.length,3)
   process.env.PAPERCLIP_BOARD_ISSUE_ID = boardId
   const result = await run()
+  assert.match(result.prompt, /^\[PC adapter coordination reminder/)
+  assert.match(result.prompt, /does not verify the agent instruction file loaded/)
   assert.match(result.prompt,/shared-edits revision 4/)
   assert.ok(result.prompt.includes(id))
   assert.doesNotMatch(result.prompt,/unsafe/)
   assert.deepEqual(methods,Array(9).fill("GET"))
+})
+
+test("only scoped worker prompts get fallback guidance without network reads", async t => {
+  const {buildAdapterTaskEnv} = await import("../worker/paperclip-pc-worker.mjs")
+  const saved = process.env
+  t.after(() => {process.env = saved})
+  const worker = (overrides = {}) => buildAdapterTaskEnv({
+    issue:{id:taskId, companyId, status:"in_progress", title:"Fixture", ...overrides},
+    lease:{issueId:taskId, agentId}, companyId, worktreePath:"fixture"
+  })
+  const run = async (env, parsedArgs={}) => {
+    process.env = {PAPERCLIP_BOARD_ISSUE_ID:boardId, PAPERCLIP_WORKER_LEASE_ID:id, ...env}
+    return (await resolvePaperclipTaskBrief({parsedArgs})).prompt
+  }
+  const clean = worker()
+  const result = await run(clean)
+  assert.ok(result.includes(boardId) && result.endsWith(clean.PAPERCLIP_PROMPT))
+  assert.doesNotMatch(result, /Paperclip shared updates/)
+  assert.equal(await run(clean, {promptArg:"direct"}), "direct")
+  for (const override of [{conversationAgentId:id}, {conversationUserId:id}, {companyId:id}, {id}, {status:"done"}]) {
+    const env = worker(override)
+    assert.equal(await run(env),env.PAPERCLIP_PROMPT)
+  }
+  for (const extra of [{PAPERCLIP_BOARD_ISSUE_ID:""}, {PAPERCLIP_BOARD_ISSUE_ID:"../bad"},
+    {PAPERCLIP_WORKER_LEASE_ID:""}, {PAPERCLIP_BOARD_TASK_SCOPE:id}]) {
+    assert.equal(await run({...clean,...extra}),clean.PAPERCLIP_PROMPT)
+  }
 })
 
 test("refresh own board, validate optional updates and reject unknown state", async () => {
