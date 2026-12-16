@@ -1155,6 +1155,17 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     }
   }
 
+  const boardId = process.env.PAPERCLIP_BOARD_ISSUE_ID?.trim();
+  if (boardId && !repairWake && full.companyId === companyId && !(full.conversationAgentId && full.conversationUserId)) {
+    try {
+      const { boardNotice } = await import("./board-notice.mjs");
+      const notice = await boardNotice({ boardId, companyId, agentId, taskId: full.id, get: paperclipFetch });
+      if (notice) lines.push("", notice);
+    } catch {
+      lines.push("", "Shared board unavailable. Refresh coordination before overlapping edits.");
+    }
+  }
+
   if (!reviewWake) {
     lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
     const plan = assignmentEvidencePlan(full);
