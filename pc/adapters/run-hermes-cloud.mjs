@@ -38,6 +38,18 @@ const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
 const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
+// JOSA-306: after a slow preflight the full 450 s wait (plus the ssh margin) ran past the wrapper budget, so no status
+// check or report fitted before Paperclip's own timeout. The wait now gets only what the budget has left, keeping room
+// for one status check (the dispatcher's ssh call adds up to 20 s to the wait) and for the report.
+const STATUS_CHECK_RESERVE_MS = 80_000;
+const DISPATCH_KILL_RESERVE_MS = 50_000;
+const REPORT_RESERVE_MS = 30_000;
+export function cloudWaitBudget(remainingMs) {
+  return {
+    waitSeconds: Math.max(5, Math.min(CLOUD_WAIT_SECONDS, Math.floor((remainingMs - STATUS_CHECK_RESERVE_MS) / 1000))),
+    processTimeoutMs: Math.max(1000, remainingMs - DISPATCH_KILL_RESERVE_MS),
+  };
+}
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
 
@@ -190,7 +202,7 @@ export async function tryRouteLocalCodingSpecialist({ issue, prompt, comments })
   return { worker, resumed };
 }
 
-function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null) {
+function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null, waitSeconds = CLOUD_WAIT_SECONDS) {
   const extraRoute = [];
   if (routeOpts?.correlationId) {
     extraRoute.push("-CorrelationId", routeOpts.correlationId);
@@ -203,7 +215,7 @@ function cloudArgs(file, planId, session, receiptFile = "", routeOpts = null) {
   return [
     ...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-From", CLOUD_SENDER,
     "-PlanId", planId, "-Session", session, "-File", file, "-Wait", "-Json",
-    "-TimeoutSec", String(CLOUD_WAIT_SECONDS), "-NoFallback",
+    "-TimeoutSec", String(waitSeconds), "-NoFallback",
     ...(receiptFile ? ["-ReceiptFile", receiptFile] : []),
     ...extraRoute,
   ];
@@ -232,6 +244,14 @@ function recheckableCloudRunId(receipt) {
   return runId;
 }
 
+// JOSA-306: a verified Hermes receipt (ok, completed, run id, reply) is the result even when the launcher's own wait
+// then exited non-zero (for example ssh closing with an error after the reply). A timeout is never a result, and a
+// fallback text receipt still needs a clean exit. This only says Cloud returned; the evidence gate decides completion.
+function verifiedCloudResult(res, receipt, useApi) {
+  if (!res || res.timedOut) return false;
+  return useApi ? successfulReceipt(receipt) : res.exitCode === 0 && Boolean(String(res.stdout || "").trim());
+}
+
 function matchesCloudDispatch(receipt, runId, planId) {
   return Boolean(runId && receipt?.run_id === runId &&
     (planId == null || receipt.plan_id == null || receipt.plan_id === planId));
@@ -254,10 +274,12 @@ export async function reportCloudResult(brief, {
   const stale = Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
-  const received = res?.exitCode === 0 && !res.timedOut && (useApi ? successfulReceipt(receipt) : Boolean(reply));
+  const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
   const evidence = received && correlated && !stale && !isAckOnlyIssue(brief.issue) && completionProof(reply);
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
+  // The plan a result belongs to, so a later HTTP 409 for the same plan key can find this run (JOSA-306).
+  const forPlan = runId && /^[A-Za-z0-9-]+$/.test(originalPlan || "") ? ` for plan ${originalPlan}` : "";
   const waiting = correlated && receipt.status === "waiting_for_approval";
   const diagnostic = Number.isInteger(receipt?.http)
       ? ` (HTTP ${receipt.http})`
@@ -271,7 +293,7 @@ export async function reportCloudResult(brief, {
       `${pendingDispatchMarker(originalPlan, originalVersion)}\nCollect the existing run before retrying.` +
       (waiting ? waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal) : "")
     : received
-    ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}` +
+    ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
       `${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n` +
       (evidence ? reply :
         (stale ? "Collected from an earlier or unknown issue version; not completion evidence for this wake.\n" : "") +
@@ -305,7 +327,7 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const header = lines.shift();
-    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: \([^\r\n]*\))?:$/i);
+    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: for plan [A-Za-z0-9-]+)?(?: \([^\r\n]*\))?:$/i);
     if (result && lines[0] !== "The receipt could not be correlated to this dispatch.") closed.add(JSON.stringify([author, result[1]]));
     const marker = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) (?:is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)|did not return a verified result via ssh-api-8642 \(waiting for approval\))/i);
     const unread = header?.match(/^\[hermes-cloud\] Could not read the status of Cloud run (run_[a-f0-9]{32}) \(/i);
@@ -354,6 +376,31 @@ export async function readCloudHistory(issueId, request = paperclipFetch) {
 
 export function pendingCloudRunFromComments(comments, agentId) {
   return pendingCloudDispatchFromComments(comments, agentId)?.runId ?? null;
+}
+
+// JOSA-306: a wake after a result whose status change failed sends the same plan key (same issue status version) with
+// different input, because the brief now carries newer comments. Hermes refuses that with HTTP 409 and no run id. The
+// run that plan key admitted is named by this seat's own comment for that plan: a result header ending "for plan P",
+// or a pending marker whose dispatch line names plan P. Only this seat's own, non-deleted comments count, and only the
+// header line (after a route envelope) and, for a pending marker, the dispatch line under it are read.
+const PLAN_RESULT_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642 for plan ([A-Za-z0-9-]+)(?![A-Za-z0-9-])/i;
+const PLAN_MARKER_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)/i;
+export function admittedCloudRunFromComments(comments, planId, agentId = currentCloudSeat()) {
+  if (!agentId || !/^[A-Za-z0-9-]+$/.test(String(planId || ""))) return null;
+  for (const c of Array.isArray(comments) ? comments : []) {
+    if (c?.deletedAt || c?.authorAgentId !== agentId) continue;
+    const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
+    if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
+    const result = lines[0]?.match(PLAN_RESULT_RE);
+    if (result) {
+      if (result[2] === planId) return result[1];
+      continue;
+    }
+    const marker = lines[0]?.match(PLAN_MARKER_RE);
+    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)$/);
+    if (fields && fields[1] === planId) return marker[1];
+  }
+  return null;
 }
 
 // The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
@@ -629,11 +676,13 @@ async function main() {
       const taskFile = join(taskDir, "prompt.txt");
       const receiptFile = join(taskDir, "receipt.json");
       writeFileSync(taskFile, handoff, "utf8");
+      const budget = cloudWaitBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
       res = await execChecked({
         executable: POWERSHELL_EXE,
-        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts),
+        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, budget.waitSeconds),
         env: cloudEnv,
-        defaultTimeoutMs: CLOUD_WRAPPER_TIMEOUT_MS,
+        defaultTimeoutMs: budget.processTimeoutMs,
+        allowEnvTimeoutOverride: false,
         streamOutput: false,
       });
       receipt = parseReceipt(res.stdout);
@@ -667,6 +716,22 @@ async function main() {
         allowEnvTimeoutOverride: false,
         streamOutput: false,
       });
+    }
+  }
+
+  // JOSA-306: HTTP 409 with no run id means this plan key already admitted a run. Read that run (named by this seat's
+  // own comment for this plan) instead of blocking; send nothing. Only a clean, correlated status read replaces the
+  // refusal, and the result still goes through the same evidence gate. Without such a comment, or if the read fails,
+  // the 409 is reported and the issue blocked as before.
+  if (!pendingDispatch && !reviewWake && useApi && receipt?.http === 409 && !recheckableCloudRunId(receipt)) {
+    const admittedRunId = admittedCloudRunFromComments(recentComments, planId);
+    if (admittedRunId) {
+      const observed = await readCloudStatus(admittedRunId, 30_000);
+      const status = parseReceipt(observed.stdout);
+      if (observed.exitCode === 0 && !observed.timedOut && matchesCloudDispatch(status, admittedRunId, planId)) {
+        res = observed;
+        receipt = status;
+      }
     }
   }
 
@@ -735,9 +800,9 @@ async function main() {
     return true;
   };
   if (pendingApproval(receipt)) await relayIfCovered();
-  if (acceptedRunId && (res?.exitCode !== 0 || res?.timedOut || !successfulReceipt(receipt))) {
+  if (acceptedRunId && !verifiedCloudResult(res, receipt, useApi)) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
-    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS);
+    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS - REPORT_RESERVE_MS);
     for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4000, Math.max(0, deadline - Date.now()))));
       const remaining = deadline - Date.now();
@@ -758,9 +823,8 @@ async function main() {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, relayRefusal, relayed,
     envelope: route.routePresent ? route.envelope : undefined,
   });
-  const provedReceipt = res?.exitCode === 0 && !res.timedOut && (useApi
-    ? successfulReceipt(receipt) && matchesCloudDispatch(receipt, acceptedRunId, planId)
-    : Boolean(res.stdout?.trim()));
+  const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
+    (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
   if (releaseReservation && reported) {
     let handedOff = false;
     if (!provedReceipt && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
@@ -777,7 +841,8 @@ async function main() {
   const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&
     ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(receipt.status);
   // A successful, correlated terminal poll replaces the failed submit/wait transport.
-  const transportFailed = res?.exitCode !== 0 || res?.timedOut;
+  // So does a verified receipt that arrived before the launcher exited non-zero (JOSA-306).
+  const transportFailed = !provedReceipt && (res?.exitCode !== 0 || res?.timedOut);
   const failed = transportFailed || !(provedReceipt || receivedPending);
   const exitCode = failed ? 1 : reportExitCode;
 

@@ -1454,6 +1454,10 @@ function completionReadbackFailure(result, before) {
   return null;
 }
 
+// options.suppressFallbackComment: when the status change fails, never post the result as a plain comment instead
+// (this branch posts one only after a validation rejection, and only while the run still owns the issue).
+// A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
+// result, and a second comment would only wake the task again (JOSA-306).
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   // The reviewer sends its own decision PATCH. Process/transport results are not a decision.
