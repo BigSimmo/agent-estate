@@ -1130,6 +1130,17 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     }
   }
 
+  const boardId = process.env.PAPERCLIP_BOARD_ISSUE_ID?.trim();
+  if (boardId && !repairWake && full.companyId === companyId && !(full.conversationAgentId && full.conversationUserId)) {
+    try {
+      const { boardNotice } = await import("./board-notice.mjs");
+      const notice = await boardNotice({ boardId, companyId, agentId, taskId: full.id, get: paperclipFetch });
+      if (notice) lines.push("", notice);
+    } catch {
+      lines.push("", "Shared board unavailable. Refresh coordination before overlapping edits.");
+    }
+  }
+
   const slug = String(full.identifier || full.id || "paperclip")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
