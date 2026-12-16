@@ -35,3 +35,19 @@ test('detached Windows adapter and VM sweeper both load the shipped evidence par
   activity[0].details.checkoutRunId = 'prior';
   assert.equal(proof(receipt),false);
 });
+
+test('the VM cloud worker install puts the evidence parser beside its copy of the run helper', async () => {
+  // Stage exactly what vm/worker/install-worker.sh copies into /opt/paperclip/worker/adapters/, then load the helper
+  // from there: the repository fallback (../../vm/services) does not exist under /opt.
+  const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
+  const shared = script.match(/^for f in ([^;]+); do\n\s+run install -m 0644 "\$ROOT\/pc\/adapters\/\$f" "\$W\/adapters\/"/m);
+  assert.ok(shared, 'install-worker.sh lists the shared PC adapters it copies');
+  const files = shared[1].trim().split(/\s+/).map(name => [name, new URL(`./pc/adapters/${name}`, import.meta.url)]);
+  const services = [...script.matchAll(/^run install -m 0644 "\$ROOT\/vm\/services\/([\w.-]+)" "\$W\/adapters\/"$/gm)].map(m => m[1]);
+  assert.deepEqual(services, ['paperclip-completion-evidence.mjs']);
+  files.push(...services.map(name => [name, source(name)]));
+  const worker = stage('worker-adapters', files);
+  const { completionProof } = await import(worker('paperclip-run-helper.mjs'));
+  assert.ok(completionProof('[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment',
+    { id: 'test', status: 'blocked', title: 'Check one result', assigneeAgentId: 'a', checkoutRunId: 'r' }));
+});

@@ -14,6 +14,16 @@ const fallback = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\ask-clou
 const telemetry = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl";
 const issuePath = "/api/issues/synthetic-issue";
 const cloudRun = "run_" + "a".repeat(32);
+// The inbox fallback (ask-cloud.ps1) exists only on the Windows PC; on Linux (JOSA-560) the adapter reports it as
+// unavailable. To keep exercising that Windows path here, this preload reports win32 to run-hermes-cloud.mjs's own
+// platform check only. Every other module, including the shared helper and the journal, still sees the real platform.
+const windowsAdapter = `data:text/javascript,${encodeURIComponent(`
+  const real = process.platform;
+  Object.defineProperty(process, "platform", { configurable: true, get() {
+    const caller = new Error().stack.split("\\n")[2] || "";
+    return /run-hermes-cloud\\.mjs:/.test(caller) ? "win32" : real;
+  } });
+`)}`;
 
 async function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "cloud-journal-test-"));
@@ -81,9 +91,11 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     rmSync(root, { recursive: true, force: true });
   });
   state.start = (reason = "issue_assigned") => {
-    const child = spawn(process.execPath, [wrapper], { cwd, env: {
+    const child = spawn(process.execPath, [...(state.windows ? ["--import", windowsAdapter] : []), wrapper], { cwd, env: {
       PATH: `${cwd}${delimiter}/usr/bin${delimiter}/bin`, HOME: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd,
       PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic-key",
+      // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
+      PAPERCLIP_DISPATCH_CLOUD_SCRIPT: join(cwd, runner), PAPERCLIP_BRIDGE_TELEMETRY_LOG: join(cwd, telemetry),
       PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_AGENT_ID: issue.assigneeAgentId,
       PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
     } });
@@ -103,6 +115,7 @@ for (const kind of ["submit", "fallback"]) {
   test(`a crash after ${kind} acceptance parks the next wake across issue versions`, { timeout: 45_000, skip: process.platform === "win32" }, async t => {
     const f = await fixture(t);
     f.health = kind === "submit";
+    f.windows = kind === "fallback";
     let accept, release;
     const accepted = new Promise(resolve => { accept = resolve; });
     const gate = new Promise(resolve => { release = resolve; });
@@ -158,6 +171,7 @@ for (const kind of ["submit", "fallback"]) {
   test(`failed ${kind} exits nonzero after a successful blocked write`, { skip: process.platform === "win32" }, async t => {
     const f = await fixture(t);
     f.health = kind === "submit";
+    f.windows = kind === "fallback";
     f.send = () => ({ exitCode: 7 });
     const result = await f.start().result;
     assert.equal(result.code, 1, result.stderr);

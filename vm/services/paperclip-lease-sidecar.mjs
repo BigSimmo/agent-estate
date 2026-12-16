@@ -49,6 +49,10 @@ export const REMOTE_RUN_PC_AGENTS = new Set([
   'openclaw-cloud',
 ]);
 
+// The two seats the VM cloud worker (vm/worker/paperclip-cloud-worker.mjs) runs. A worker whose key has
+// profile "cloud" claims only these; every other worker is a PC worker.
+export const CLOUD_RUN_AGENTS = new Set(['hermes-cloud', 'openclaw-cloud']);
+
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -236,6 +240,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
     remotePcAgents: userOptions.remotePcAgents
       ? new Set(userOptions.remotePcAgents)
       : userOptions.pcAgents ? new Set(userOptions.pcAgents) : REMOTE_RUN_PC_AGENTS,
+    // Agents the cloud-profile worker may claim.
+    cloudAgents: userOptions.cloudAgents ? new Set(userOptions.cloudAgents) : CLOUD_RUN_AGENTS,
+    // Rollback switch (JOSA-560): while 1 (the default) a PC worker still claims the cloud seats too, exactly as
+    // before the cloud worker existed. Set PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0 once the cloud worker is live, so
+    // the PC worker no longer takes them. Setting it back to 1 is the whole rollback.
+    pcClaimsCloudAgents:
+      userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
     maxPcGlobalWip: userOptions.maxPcGlobalWip ?? 2,
     maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
@@ -255,6 +266,16 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const sha = (t) => createHash('sha256').update(String(t)).digest('hex');
 
   const store = new LeaseStore(opts.stateFile);
+  // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
+  const lastPoll = {};
+
+  // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
+  function claimScopeFor(worker) {
+    if (worker?.profile === 'cloud') return { profile: 'cloud', agents: opts.cloudAgents, remoteOnly: true };
+    if (opts.pcClaimsCloudAgents) return { profile: 'pc', agents: null, remoteOnly: false };
+    const agents = new Set([...opts.remotePcAgents].filter((a) => !opts.cloudAgents.has(a)));
+    return { profile: 'pc', agents, remoteOnly: false };
+  }
   let lockChain = Promise.resolve();
   let bootReconciled = false;
 
@@ -382,9 +403,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
-  function canClaimUnderWip(candidate, agentFilterSlug, now) {
+  function canClaimUnderWip(candidate, agentFilterSlug, now, profile = 'pc') {
     const active = store.getActiveLeases(now);
-    if (active.length >= opts.maxPcGlobalWip) {
+    // The global limit is per worker profile: VM cloud-worker leases do not use the PC's slots or the
+    // reverse. Leases from before profiles were recorded count as PC leases. Repo limits stay shared.
+    if (active.filter((l) => (l.workerProfile || 'pc') === profile).length >= opts.maxPcGlobalWip) {
       return { ok: false, reason: 'wip_pc_global_limit' };
     }
     const targetSlug = agentFilterSlug || candidate.targetAgentSlug;
@@ -543,7 +566,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
       Date.parse(last.createdAt) >= lease.claimedAt;
   }
 
-  async function tryClaimWork(agentFilter) {
+  async function tryClaimWork(agentFilter, scope = { agents: null, remoteOnly: false }) {
+    const profile = scope.profile || 'pc';
     return withLock(async () => {
       await reconcileOnBootIfEmpty();
       const now = opts.nowFn();
@@ -558,8 +582,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
       for (const rec of remoteRuns.values()) {
         if (rec.status !== 'queued') continue;
         if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
+        if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
         if (expireQueue(rec) || rec.agentSlug === 'claude-desktop') continue;
-        if (!canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now).ok) continue;
+        if (!canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile).ok) continue;
         const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`);
         const roster = Array.isArray(agents) ? agents : agents?.agents;
         const agent = Array.isArray(roster) && roster.find(a => a.id === rec.agentId);
@@ -574,21 +599,22 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const resource = repo ? sha(repo) : null;
         if (store.hasActiveIssueLease(issue.id, claimedAt) ||
             store.getActiveLeases(claimedAt).some(l => l.projectId === projectId) ||
-            !canClaimUnderWip({projectId, repo:resource, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt).ok) continue;
+            !canClaimUnderWip({projectId, repo:resource, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt, profile).ok) continue;
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,
           agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resource,
           status:issue.status, kind:'remote_run', wakeupId:null, claimedAt, lastHeartbeatAt:claimedAt,
           deadlineAt:claimedAt + timeoutMs, expiresAt:claimedAt + Math.min(opts.ttlMs, timeoutMs),
-          heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs,
+          heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs, workerProfile:profile,
         };
         store.addLease(lease);
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
         rec.env.PAPERCLIP_TASK_ID = issue.id;
         return { ok:true, lease:{...lease, runEnv:rec.env}, issue };
       }
-      if (opts.remoteRunsOnly) return { ok: true, lease: null, issue: null };
+      // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
+      if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
       const candidates = await fetchCandidates(agentFilterSlug);
       for (const cand of candidates) {
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
@@ -768,7 +794,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // Clearing is root-only on the VM (`sudo paperclip-estop off`), never over HTTP.
       if (method === 'POST' && pathname === '/admin/estop') {
         const body = await readJsonBody(req).catch(() => ({}));
-        const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile);
+        const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile, body?.expires_at);
         const revoked = await withLock(async () => {
           const ids = Object.keys(store.state.activeLeases);
           for (const id of ids) store.revokeLease(id, 'estop');
@@ -796,6 +822,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
           ok: true,
           activeLeases: Object.values(store.state.activeLeases),
           revokedLeases: store.state.revokedLeases,
+          pcClaimsCloudAgents: opts.pcClaimsCloudAgents,
+          lastPoll,
         });
       }
 
@@ -818,13 +846,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
           Math.max(0, waitParam.endsWith('s') ? parseFloat(waitParam) * 1000 : Number(waitParam) || 0),
         );
 
-        let result = await tryClaimWork(agentId);
+        const scope = claimScopeFor(worker);
+        lastPoll[scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
+        let result = await tryClaimWork(agentId, scope);
         if (!result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;
           const deadline = Date.now() + waitMs;
           while (!result.lease && Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, Math.min(pollStepMs, deadline - Date.now())));
-            result = await tryClaimWork(agentId);
+            result = await tryClaimWork(agentId, scope);
           }
         }
         return sendJson(res, 200, result);

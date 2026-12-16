@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EventEmitter } from 'node:events';
-import http from 'node:http';
+import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideUsageRetry, hasAssigneeProofSinceCheckout, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, formatMorningBrief, hasAssigneeProofSinceCheckout, parseSweeperArgs, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
@@ -67,27 +66,25 @@ test('blocked proof must come from the assignee after the latest recorded checko
 });
 
 
-function mockSweep(t, routes = {}) {
+async function mockSweep(t, routes = {}) {
   const requests = [];
-  t.mock.method(http, 'request', ({ method, path }, callback) => {
-    const req = new EventEmitter();
-    let body;
-    req.write = (payload) => { body = JSON.parse(payload); };
-    req.end = () => queueMicrotask(() => {
-      requests.push([method, path, body]);
-      const route = path.split('?')[0];
-      const data = Object.hasOwn(routes, route) ? routes[route] : path === '/worker-leases/status' ? { activeLeases: [] } : [];
-      const res = Object.assign(new EventEmitter(), { statusCode: 200 });
-      callback(res);
-      res.emit('data', Buffer.from(JSON.stringify(data)));
-      res.emit('end');
-    });
-    return req;
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
+    requests.push([req.method, req.url, body]);
+    const entry = routes[req.url.split('?')[0]] ?? (req.url === '/worker-leases/status' ? { activeLeases: [] } : []);
+    const data = typeof entry === 'function' ? entry(req) : entry;
+    res.statusCode = data.statusCode || 200;
+    res.end(JSON.stringify(data));
   });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-sweeper-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const port = server.address().port;
   const stateFile = join(dir, 'state.json');
-  const options = { automationKey: 'fixture', workerToken: 'fixture', companyId: 'company', stateFile,
+  const options = { paperclipPort: port, sidecarPort: port, companyId: 'company', stateFile,
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
@@ -129,7 +126,7 @@ for (const [label, input] of Object.entries({
   reassigned:{detail:{...held,assigneeAgentId:'other'}}, locked:{detail:{...held,executionRunId:'other'}},
   edited:{detail:{...held,title:'New assignment'}},
 })) test(`blocked stale proof: ${label}`, async t => {
-  const { options, writes } = blockedSweep(t, {activity:[checkout],comments:[receipt],...input});
+  const { options, writes } = await blockedSweep(t, {activity:[checkout],comments:[receipt],...input});
   const report = await sweepOnce({...options,applyUsageRetry:true});
   assert.deepEqual(report.proofChecksUnavailable,[held.identifier]);
   assert.deepEqual(report.provenButBlocked,[]);
@@ -148,7 +145,7 @@ test('blocked sweep holds unknown checkout provenance before issue run lookup', 
     'undated historical lock': { activity: [checkout, { action: 'issue.updated', details: { _previous: { checkoutRunId: 'other-run' } } }] },
   })) {
     await t.test(name, async t => {
-      const { options, requests, writes } = blockedSweep(t, evidence);
+      const { options, requests, writes } = await blockedSweep(t, evidence);
       const report = await sweepOnce({ ...options, applyUsageRetry: true });
       assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
       assert.deepEqual(report.provenButBlocked, []);
@@ -173,7 +170,7 @@ test('blocked sweep rejects incomplete proof lists before issue run lookup', asy
     'different comment lists': { comments: { items: [], comments: [receipt] } },
   })) {
     await t.test(name, async t => {
-      const { options, requests, writes } = blockedSweep(t, evidence);
+      const { options, requests, writes } = await blockedSweep(t, evidence);
       const report = await sweepOnce({ ...options, applyUsageRetry: true });
       assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
       assert.deepEqual(report.usageRetries, []);
@@ -187,7 +184,7 @@ test('blocked sweep recognizes proof from complete arrays, items and comments li
   const olderUnknown = { ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null };
   for (const [name, comments] of Object.entries({ array: [receipt], items: { items: [receipt] }, comments: { comments: [receipt], total: 1 } })) {
     await t.test(name, async t => {
-      const { options, requests, writes } = blockedSweep(t, { activity: { items: [olderUnknown, checkout] }, comments });
+      const { options, requests, writes } = await blockedSweep(t, { activity: { items: [olderUnknown, checkout] }, comments });
       const report = await sweepOnce({ ...options, applyUsageRetry: true });
       assert.deepEqual(report.provenButBlocked, [held.identifier]);
       assert.deepEqual(report.proofChecksUnavailable, []);
@@ -203,7 +200,7 @@ test('blocked sweep preserves valid retry controls when no assignment proof is f
     'older unknown checkout': [{ ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null }, checkout],
   })) {
     await t.test(name, async t => {
-      const { options, requests, writes } = blockedSweep(t, { activity, comments: { comments: [] } });
+      const { options, requests, writes } = await blockedSweep(t, { activity, comments: { comments: [] } });
       const report = await sweepOnce({ ...options, applyUsageRetry: true });
       assert.deepEqual(report.proofChecksUnavailable, []);
       assert.ok(requests.some(([, path]) => path === '/api/issues/task-1/runs'));
@@ -239,15 +236,14 @@ test('usage-limit retry previews by default and parks even a matching readback o
   assert.deepEqual(writes(), []);
   assert.equal(existsSync(options.stateFile), false);
 
-  const defaultRun = await sweepOnce({ ...options, forceDigest: true });
-  assert.match(defaultRun.digest, /Usage retry candidate \(not retried\) — JOSA-1/);
+  const defaultRun = await sweepOnce(options);
   assert.deepEqual(defaultRun.usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
   assert.deepEqual(writes(), []);
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 
   for (const pass of [1, 2]) {
-    const applied = await sweepOnce({ ...options, applyUsageRetry: true, forceDigest: true });
-    assert.match(applied.digest, /Usage retry held for reconciliation — JOSA-1/);
+    // review-base replaced the 08:30 digest with the 07:00 morning brief; the summary line and the brief carry this list.
+    const applied = await sweepOnce({ ...options, applyUsageRetry: true });
     assert.deepEqual(writes(), []);
     assert.deepEqual(applied.usageRetryReconciliation, [{
       identifier: 'JOSA-1', issueId: held.id, runId: run.id, statusVersion: held.statusVersion,
@@ -270,7 +266,7 @@ test('a tracking-only issue is not requeued after correction or lease expiry',as
   assert.deepEqual(writes(),[]);
 });
 
-test('default sweep sends the due digest once and still re-wakes and escalates stale work', async (t) => {
+test('default sweep re-wakes and escalates stale work without the old Telegram digest', async (t) => {
   const issue = { id: 'stale', identifier: 'JOSA-2', assigneeAgentId: 'agent', status: 'in_progress', updatedAt: '2026-12-05T00:30:00Z' };
   const activeLeases = [{ leaseId: 'expired', issueId: 'leased', expiresAt: 0 }];
   const { options, writes } = await mockSweep(t, {
@@ -292,14 +288,13 @@ test('default sweep sends the due digest once and still re-wakes and escalates s
     ['PATCH', '/api/issues/stale', { status: 'todo' }],
   ]);
   assert.equal(report.escalated[0].reason, 'no_progress_after_3_rewakes');
-  for (const label of ['48 hours stale', '72 hours stale', '7 days stale']) {
-    assert.match(report.digest, new RegExp(`${label}.*JOSA-2, JOSA-3`));
-  }
-  assert.deepEqual(report.notified.map(({ kind }) => kind), ['escalations', 'digest']);
-  assert.equal(messages[1], report.digest);
+  assert.deepEqual(report.stale48h, ['JOSA-2', 'JOSA-3']);
+  assert.deepEqual(report.stale72h, ['JOSA-2', 'JOSA-3']);
+  assert.deepEqual(report.stale7d, ['JOSA-2', 'JOSA-3']);
+  assert.deepEqual(report.notified.map(({ kind }) => kind), ['escalations']);
   activeLeases.length = 0;
   await sweepOnce(input);
-  assert.equal(messages.length, 2);
+  assert.equal(messages.length, 1);
 });
 
 test('expired lease cannot disturb a replacement run, even via stale or deferred wake', async t => {
@@ -340,4 +335,249 @@ test('blocked leases remain parked even after successful checks', async (t) => {
     const index = paths.indexOf(`/api/issues/task-1/${check}`);
     assert.ok(index >= 0);
   }
+});
+
+// Stored-proof close (#27/#48) combined with JOSA-543's run-bound evidence: the board lock, the latest
+// checkout and the issue's latest run all name one run, and the proof comes from that run.
+const lockedAt = '2026-12-12T03:00:00Z';
+const lockedRun = 'run-locked';
+const lockedIssue = (id) => ({ ...blockedIssue, id, identifier: id, statusVersion: 3,
+  checkoutRunId: lockedRun, executionRunId: lockedRun, executionLockedAt: lockedAt });
+const lockedCheckout = { action: 'issue.checked_out', createdAt: lockedAt, runId: lockedRun };
+const stalled = (createdAt) => ({
+  authorType: 'system', createdAt,
+  metadata: { recovery: {
+    kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
+  } },
+});
+const fromRun = (authorAgentId, body, createdAt, createdByRunId = lockedRun) => ({ authorAgentId, body, createdAt, createdByRunId });
+
+test('proven closure defaults to preview and reuses stored proof without posting a comment', async (t) => {
+  const ack = fromRun('agent', '[agent] ACK', '2026-12-12T03:30:00Z');
+  const comment = (authorAgentId, body, runId) => fromRun(authorAgentId, body, '2026-12-12T04:00:00Z', runId);
+  const recovery = stalled('2026-12-12T04:00:00Z');
+  const valid = '[PROOF] command=check exit_code=0 scope=assignment';
+  const fixtures = [
+    ['accepted', [recovery, ack, comment('agent', valid)]],
+    ['invalid', [recovery, ack, comment('agent', '[PROOF] command=check exit_code=1 scope=assignment')]],
+    ['other-author', [recovery, ack, comment('other', valid)]],
+    ['no-ack', [recovery, comment('agent', valid)]],
+    ['unscoped', [recovery, ack, comment('agent', '[PROOF] command=check exit_code=0')]],
+    ['no-stall', [ack, comment('agent', valid)]],
+    ['refused', [ack, comment('agent', valid + '\nClose was refused: missing_issue_wide_proof')]],
+    // Valid stored proof since the checkout, but posted by another run: never closed automatically.
+    ['other-run', [recovery, ack, comment('agent', valid, 'run-other')]],
+    // The issue's latest run is no longer the checkout run that posted the proof.
+    ['rotated', [recovery, ack, comment('agent', valid)]],
+  ];
+  const issues = fixtures.map(([id]) => lockedIssue(id));
+  const routes = { '/api/companies/company/issues': issues };
+  for (const [id, comments] of fixtures) {
+    const row = lockedIssue(id);
+    routes[`/api/issues/${id}/activity`] = [lockedCheckout];
+    routes[`/api/issues/${id}/comments`] = comments;
+    routes[`/api/issues/${id}/runs`] = id === 'rotated' ? [{ id: 'run-new' }, { id: lockedRun }] : [{ id: lockedRun }];
+    routes[`/api/issues/${id}`] = ({ method }) => method === 'GET' ? row : { status: id === 'accepted' ? 'done' : 'blocked' };
+  }
+  const { options, writes } = await mockSweep(t, routes);
+  const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
+  assert.deepEqual(preview.provenCloseCandidates, ['accepted', 'refused']);
+  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id).filter((id) => id !== 'rotated'));
+  assert.deepEqual(preview.proofChecksUnavailable, ['rotated']);
+  // Valid proof without scope=assignment, or not bound to the latest run, is reported with its reason and never closed.
+  assert.deepEqual(preview.provenCloseIneligible, [
+    { identifier: 'unscoped', reason: 'unscoped_assignee_proof' },
+    { identifier: 'other-run', reason: 'proof_not_bound_to_latest_run' },
+    { identifier: 'rotated', reason: 'proof_not_bound_to_latest_run' },
+  ]);
+  assert.deepEqual(writes(), []);
+
+  const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
+  assert.deepEqual(result.provenClosed, ['accepted']);
+  assert.deepEqual(result.provenCloseRefused, [{ identifier: 'refused', httpStatus: 200 }]);
+  assert.deepEqual(result.provenButBlocked, fixtures.slice(1).map(([id]) => id).filter((id) => id !== 'rotated'));
+  assert.deepEqual(writes(), [
+    ['PATCH', '/api/issues/accepted', { status: 'done' }],
+    ['PATCH', '/api/issues/refused', { status: 'done' }],
+  ]);
+});
+
+test('proven closure ignores ACK and proof from before the latest checkout or reassignment', async (t) => {
+  const evidence = (createdAt) => [
+    fromRun('agent', 'ACK', new Date(Date.parse(createdAt) - 10 * 60_000).toISOString()),
+    fromRun('agent', '[PROOF] command=check exit_code=0 scope=assignment', createdAt),
+  ];
+  const fixtures = [
+    ['current', [lockedCheckout], [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T05:00:00Z')]],
+    ['old-checkout', [lockedCheckout, { ...lockedCheckout, createdAt: '2026-12-12T04:30:00Z' }],
+      [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { changes: { assigneeAgentId: { from: 'previous', to: 'agent' } } } }],
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned-previous', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { _previous: { assigneeAgentId: 'previous' } } }],
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['unrelated-update', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+      details: { _previous: { assigneeAgentId: 'agent', status: 'in_progress' } } }],
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+  ];
+  const routes = {
+    '/api/companies/company/issues': fixtures.map(([id]) => ({ ...lockedIssue(id),
+      ...(id === 'old-checkout' ? { executionLockedAt: '2026-12-12T04:30:00Z' } : {}) })),
+  };
+  for (const [id, activity, comments] of fixtures) {
+    routes[`/api/issues/${id}/activity`] = activity;
+    routes[`/api/issues/${id}/comments`] = comments;
+    routes[`/api/issues/${id}/runs`] = [{ id: lockedRun }];
+    routes[`/api/issues/${id}`] = routes['/api/companies/company/issues'].find((issue) => issue.id === id);
+  }
+  const { options, writes } = await mockSweep(t, routes);
+  const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
+  assert.deepEqual(preview.provenCloseCandidates, ['current', 'unrelated-update']);
+  assert.deepEqual(preview.provenCloseIneligible, ['old-checkout', 'reassigned', 'reassigned-previous']
+    .map((identifier) => ({ identifier, reason: 'stale_assignee_proof' })));
+  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id));
+  assert.deepEqual(writes(), []);
+});
+
+test('a one-shot run with no action flag is a flagged preview; explicit flags keep their actions', () => {
+  const node = ['node', 'paperclip-sweeper.mjs'];
+  assert.deepEqual(parseSweeperArgs(node), {
+    dryRun: true, defaultedToPreview: true, forceDigest: false,
+    applyUsageRetry: false, applyProvenClose: false, closeOnly: false,
+  });
+  // The deployed systemd start line passes --apply-usage-retry, which keeps normal sweep actions.
+  assert.deepEqual(parseSweeperArgs([...node, '--apply-usage-retry']), {
+    dryRun: false, defaultedToPreview: false, forceDigest: false,
+    applyUsageRetry: true, applyProvenClose: false, closeOnly: false,
+  });
+  assert.equal(parseSweeperArgs([...node, '--daemon']).dryRun, false);
+  assert.equal(parseSweeperArgs([...node, '--daemon']).defaultedToPreview, false);
+  assert.deepEqual(parseSweeperArgs([...node, '--apply']), {
+    dryRun: false, defaultedToPreview: false, forceDigest: false,
+    applyUsageRetry: false, applyProvenClose: true, closeOnly: true,
+  });
+  const explicit = parseSweeperArgs([...node, '--dry-run', '--force-digest', '--apply-usage-retry']);
+  assert.equal(explicit.dryRun, true);
+  assert.equal(explicit.defaultedToPreview, false);
+  assert.equal(explicit.forceDigest, true);
+});
+
+test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof and Sunday costs', async (t) => {
+  const nowMs = Date.parse('2026-12-12T23:00:00Z');
+  const route = '/api/issues/daily/documents/morning-brief-2026-12-13';
+  const projectId = 'ops';
+  const task = (id, fields = {}) => ({ id, identifier: `JOSA-${id}`, title: `Task ${id}`, status: 'backlog', ...fields });
+  const issues = [
+    task('daily', { title: 'Daily brief', projectId }),
+    task('1', { assigneeUserId: 'josh', kvLabels: { recommended: 'Approve this draft' }, description: 'Private raw description' }),
+    task('15', { kvLabels: { needs: 'josh' }, description: 'Recommended answer: Leaky free text' }),
+    task('16', { kvLabels: { needs: 'josh', recommended: 'x'.repeat(300) } }),
+    task('2', { status: 'blocked', unblockDescriptor: { owner: 'board' }, updatedAt: '2026-12-06T00:00:00Z' }),
+    ...['3', '4', '5', '6'].map((id) => task(id, { kvLabels: { needs: 'josh' } })),
+    task('8', { assigneeUserId: 'other-user', blockedByIssueIds: ['2', '2'] }),
+    task('9', { labels: [{ name: 'deferred' }], kvLabels: { revisit: '2026-12-13' }, blockedByIssueIds: ['2'] }),
+    task('10', { labels: ['deferred'], kvLabels: { revisit: '2026-12-14' } }),
+    task('11', { labels: ['deferred'], kvLabels: { revisit: '2026-11-31' } }),
+    task('12', { labels: ['idea'], title: 'Useful idea' }),
+    task('13', { title: 'Patient: Jane Citizen A1234567', kvLabels: { needs: 'josh' }, blockedByIssueIds: [] }),
+  ];
+  const done = task('14', { status: 'done', assigneeAgentId: 'agent', completedAt: '2026-12-12T22:00:00Z' });
+  const noProof = task('17', { status: 'done', assigneeAgentId: 'agent', completedAt: '2026-12-12T22:30:00Z' });
+  const proofId = '99999999-0000-4000-8000-000000000001';
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done, noProof] : issues,
+    '/api/companies/company/projects': [{ id: projectId, name: 'Agent Ops' }],
+    '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': [{ agentId: 'agent', status: 'failed', finishedAt: '2026-12-12T22:00:00Z' }],
+    '/api/issues/14/comments': [{ id: proofId, authorAgentId: 'agent', createdAt: '2026-12-12T21:00:00Z',
+      body: '[PROOF] command=node exit_code=0\nRaw evidence must stay on the issue' }],
+    '/api/issues/17/comments': [{ authorAgentId: 'agent', createdAt: '2026-12-12T21:00:00Z', body: 'finished, no proof line' }],
+    [route]: ({ method }) => method === 'GET' ? { statusCode: 404 } : { statusCode: 200 },
+  });
+  const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
+    notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45 } };
+  await sweepOnce({ ...input, nowMs: nowMs - 1 });
+  assert.deepEqual(writes(), []);
+  const preview = await sweepOnce({ ...input, dryRun: true });
+  assert.deepEqual(writes(), []);
+  const first = await sweepOnce(input);
+  assert.equal(first.morningBrief, preview.morningBrief);
+  assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
+  const body = first.morningBrief;
+  assert.match(body, /Needs you\n1\. JOSA-2/);
+  assert.match(body, /Recommended answer: Approve this draft/);
+  assert.match(body, /\d+ more/);
+  assert.doesNotMatch(body, /Leaky free text/);
+  assert.doesNotMatch(body, /x{141}/);
+  assert.match(body, /Recommended answer: x{140}\n/);
+  assert.match(body, /JOSA-17 .*\(no proof\)/);
+  assert.match(body, /Deferred due\n- JOSA-9 .*2026-12-13/);
+  assert.match(body, new RegExp(`Done since yesterday\\n- JOSA-17 .*\\(no proof\\)\\n- JOSA-14 .*proof comment ${proofId}`));
+  assert.match(body, /codex — 2 \/ 1 \/ 0/);
+  assert.match(body, /Blocked more than 3 days\n- JOSA-2/);
+  assert.match(body, /Useful idea/);
+  assert.match(body, /AUD 45\.00 \/ AUD 60\.00 — 75% warning/);
+  assert.match(body, /Held for review\n- None\n/);
+  assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
+  await sweepOnce(input);
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), [['PUT', route]]);
+});
+
+test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
+  const body = formatMorningBrief({ issues: [], completed: [], failures: [], agents: [], nowMs: Date.parse('2026-12-12T23:00:00Z'),
+    held: { assignmentEvidence: ['JOSA-1', 'JOSA-1', 'Patient: Jane Citizen'], usageRetryReconciliation: ['JOSA-2'] } });
+  assert.match(body, /## Held for review\n- Assignment evidence reported while blocked, needs review — JOSA-1\n- Usage retry held for reconciliation — JOSA-2\n/);
+  assert.doesNotMatch(body, /Jane Citizen/);
+});
+
+test('reconciles an existing daily document after losing local state', async (t) => {
+  const nowMs = Date.parse('2026-12-13T23:05:00Z');
+  const { options, writes } = await mockSweep(t, {
+    '/api/issues/daily/documents/morning-brief-2026-12-14': { body: 'already saved' },
+  });
+  await sweepOnce({ ...options, nowMs, briefIssueId: 'daily', writerKey: 'synthetic' });
+  assert.deepEqual(writes(), []);
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).lastMorningBriefDate, '2026-12-14');
+});
+
+test('expires only still-open test issues at the 24h boundary with one audit line', async (t) => {
+  const nowMs = at('05:20:00');
+  const task = (id, fields = {}) => ({ id, title: '[test] sample', status: 'blocked',
+    createdAt: '2026-12-11T05:20:00Z', ...fields });
+  const byTitle = task('title');
+  const byLabel = task('label', { title: 'Sample', labels: [{ name: 'test' }], status: 'in_review' });
+  const raced = task('raced');
+  const current = { title: byTitle, label: byLabel, raced: { ...raced, status: 'done' } };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [byTitle, byLabel, raced, task('ordinary', { title: 'Regular work', status: 'backlog', assigneeUserId: 'someone' }),
+      task('done', { status: 'done' }), task('cancelled', { status: 'cancelled' }),
+      task('young', { status: 'backlog', createdAt: '2026-12-11T05:20:00.001Z' })],
+    ...Object.fromEntries(Object.keys(current).map((id) => [`/api/issues/${id}`, ({ method }) => {
+      if (method === 'PATCH') current[id] = { ...current[id], status: 'cancelled' };
+      return current[id];
+    }])),
+  });
+  const input = { ...options, nowMs, writerKey: 'synthetic' };
+  assert.equal((await sweepOnce({ ...input, dryRun: true })).expiredTests.length, 3);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await sweepOnce(input)).expiredTests, ['title', 'label']);
+  await sweepOnce(input);
+  assert.deepEqual(writes().map(([method, url, body]) => {
+    assert.equal(body.status, 'cancelled');
+    assert.match(body.comment, /^[^\r\n]+24 hours[^\r\n]+$/);
+    return [method, url];
+  }), [['PATCH', '/api/issues/title'], ['PATCH', '/api/issues/label']]);
+});
+
+test('test expiry never cancels a tracking-only issue', async (t) => {
+  const held = { id: 'held', title: '[test] sample', status: 'blocked', createdAt: '2026-12-11T05:20:00Z',
+    kvLabels: { 'tracking-only': 'true' } };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [held],
+    '/api/issues/held': held,
+  });
+  const result = await sweepOnce({ ...options, nowMs: at('05:20:00'), writerKey: 'synthetic' });
+  assert.deepEqual(result.expiredTests, []);
+  assert.deepEqual(writes(), []);
 });
