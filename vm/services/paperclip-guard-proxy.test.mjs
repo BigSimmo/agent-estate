@@ -186,3 +186,71 @@ test('guard accepts status-only automation closure only with stored assignment-s
   }
   assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }, { status: 'done' }]);
 });
+
+test('guard restricts policy changes and retains authenticated assignee monitors', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async t => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-test-'));
+  const estopFile = join(dir, 'stop');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policy = { stages: [{ reviewer: 'independent' }] };
+  const issue = { id: 'item', status: 'in_progress', assigneeAgentId: 'worker', executionPolicy: policy };
+  const writes = [];
+  const upstream = createServer((req, res) => {
+    if (req.method !== 'GET') {
+      writes.push(req.url);
+      res.end('{}');
+    } else if (req.url === '/api/me') {
+      const role = req.headers.cookie;
+      res.end(JSON.stringify(role ? { actorType: 'user', userId: role } : { actorType: 'agent', agentId: 'worker' }));
+    } else if (req.url === '/api/issues/item') {
+      res.end(JSON.stringify(issue));
+    } else {
+      res.writeHead(404).end('{}');
+    }
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile, boardUserId: 'owner',
+    automationKey: '', boardKey: '', githubWebhookSecret: '' });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const { request } = await import('node:http');
+  const upgradeStatus = await new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port,
+      headers: { connection: 'Upgrade', upgrade: 'websocket' },
+    }, res => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(upgradeStatus, 403);
+  const send = async (body, headers = { authorization: 'Bearer synthetic' }, path = '/api/issues/item') => {
+    const result = await fetch('http://127.0.0.1:' + proxy.address().port + path, {
+      method: path === '/mcp' ? 'POST' : 'PATCH',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+    await result.text();
+    return result.status;
+  };
+  const monitor = { scheduledBy: 'assignee', nextCheckAt: new Date(Date.now() + 60_000).toISOString() };
+  const update = { executionPolicy: { ...policy, monitor } };
+  assert.equal(await send(update), 200);
+  assert.equal(await send({ executionPolicy: { stages: [], monitor } }), 422);
+  assert.equal(await send(update, { 'x-paperclip-agent-id': 'worker' }), 422);
+  assert.equal(await send(update, { cookie: 'other' }), 422);
+  assert.equal(await send({ executionPolicy: null }, { cookie: 'owner' }), 200);
+  assert.equal(await send({ projectId: 'unknown' }), 503);
+  assert.equal(await send({}, { 'content-type': 'text/plain' }), 415);
+  assert.equal(await send([], {}, '/mcp'), 400);
+  assert.equal(await send({ method: 'tools/call', params: { name: 'paperclipApiRequest',
+    arguments: { method: 'PATCH', path: '/api/issues/item', body: { executionPolicy: {} } } } }, undefined, '/mcp'), 422);
+  writeFileSync(estopFile, 'synthetic stop');
+  assert.equal(await send({ title: 'edit' }, { cookie: 'owner' }), 423);
+  assert.deepEqual(writes, ['/api/issues/item', '/api/issues/item']);
+});

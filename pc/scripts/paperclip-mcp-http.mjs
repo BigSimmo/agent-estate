@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const MCP_PKG = 'C:\\Users\\joshs\\.paperclip\\runtime\\node_modules\\@paperclipai\\mcp-server\\dist\\index.js';
@@ -46,12 +46,34 @@ function parseArgs(argv) {
   return { port, smokeTest, idleReapMinutes };
 }
 
+// Provision a dedicated random client token in a user-only file. Client and server read the
+// same file. Never expose the upstream agent credential to MCP clients.
+export function readClientToken(file) {
+  if (!file) throw new Error('Configure PAPERCLIP_MCP_HTTP_TOKEN_FILE');
+  const token = readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{32,256}$/.test(token) || token === process.env.PAPERCLIP_API_KEY) {
+    throw new Error('Expected a dedicated random base64url client token');
+  }
+  return token;
+}
+
+export function localRequestStatus(req, port, token) {
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const { host, origin, authorization } = req.headers;
+  if (!hosts.includes(host) || (origin !== undefined && origin !== `http://${host}`)) return 403;
+  if (req.method === 'GET' && req.url === '/health') return 200;
+  const expected = Buffer.from(`Bearer ${token}`);
+  const supplied = Buffer.from(authorization ?? '');
+  return token && supplied.length === expected.length && timingSafeEqual(supplied, expected) ? 200 : 401;
+}
+
 async function main() {
   const { port, smokeTest, idleReapMinutes } = parseArgs(process.argv.slice(2));
   if (!existsSync(MCP_PKG) || !existsSync(TRANSPORT_PKG)) {
     throw new Error('Missing @paperclipai/mcp-server or @modelcontextprotocol/sdk runtime');
   }
   hydratePaperclipEnv();
+  const token = readClientToken(process.env.PAPERCLIP_MCP_HTTP_TOKEN_FILE);
 
   const { createPaperclipMcpServer } = await import(pathToFileURL(MCP_PKG).href);
   const { StreamableHTTPServerTransport } = await import(pathToFileURL(TRANSPORT_PKG).href);
@@ -73,6 +95,14 @@ async function main() {
 
   const httpServer = http.createServer(async (req, res) => {
     try {
+      const localPort = req.socket.localPort;
+      const status = localRequestStatus(req, localPort, token);
+      if (status !== 200) {
+        req.resume();
+        res.writeHead(status);
+        res.end();
+        return;
+      }
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       if (req.method === 'GET' && url.pathname === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -97,8 +127,16 @@ async function main() {
         await entry.transport.handleRequest(req, res);
         return;
       }
+      if (sid) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       if (req.method === 'POST') {
         const transport = new StreamableHTTPServerTransport({
+          enableDnsRebindingProtection: true,
+          allowedHosts: [`127.0.0.1:${localPort}`, `localhost:${localPort}`],
+          allowedOrigins: [`http://127.0.0.1:${localPort}`, `http://localhost:${localPort}`],
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSid) => {
             sessions.set(newSid, { server, transport, lastSeen: Date.now() });
@@ -117,7 +155,7 @@ async function main() {
     } catch (err) {
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: err?.message || 'Internal Server Error' }));
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
       }
     }
   });
@@ -149,7 +187,7 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((err) => {
   console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }));
   process.exit(1);
 });

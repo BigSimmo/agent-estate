@@ -1,0 +1,36 @@
+name: Estate checks
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  guardrails:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The deployment snapshot excludes these files. Exercise the real filter at a reviewed revision.
+      - uses: actions/checkout@v4
+        with:
+          repository: BigSimmo/ai-rules
+          ref: c51bf6bd7a490ebf0fde0b337b1d2a209f78f53c
+          path: vm/services/vendor
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /patient-filter.mjs
+            /sensitive-patterns.json
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: node --check vm/services/vendor/patient-filter.mjs
+      - run: node --test pc/scripts/paperclip-mcp-http.test.mjs vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-phi.test.mjs
+      - run: python -B vm/worker/tests/test_watchdog_gw.py
