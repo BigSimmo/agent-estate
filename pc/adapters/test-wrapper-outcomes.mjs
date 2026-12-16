@@ -128,7 +128,8 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
     const fs = dataModule(`
       import * as fs from "node:fs";
       export * from "node:fs";
-      export const existsSync = (path) => /^[A-Z]:/i.test(path) || fs.existsSync(path);
+      // Windows install paths, and on Linux the cloud-worker route files (JOSA-560), exist only in this fixture.
+      export const existsSync = (path) => /^[A-Z]:/i.test(path) || /\.unavailable$/.test(path) || fs.existsSync(path);
       export const readFileSync = (path) => {
         ${reattached ? `if (path.endsWith("local-fixture.json")) return JSON.stringify({
           token: "synthetic", sessionSlug: "fixture-r2", startedAt: new Date().toISOString(),
@@ -169,6 +170,8 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       PAPERCLIP_AGENT_ID: "agent", PAPERCLIP_COMPANY_ID: "company", PAPERCLIP_RUN_ID: "run",
       PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", PAPERCLIP_OPENCLAW_NO_REWAKE: "1",
       PAPERCLIP_OPENCLAW_NO_RETRY: scenario ? "0" : "1", PAPERCLIP_OPENCLAW_PENDING_DIR: dir,
+      // Linux route (JOSA-560): fixture-only key and token paths that the stubbed existsSync reports present.
+      OPENCLAW_DEVICE_KEY_FILE: "C:\\fixture\\openclaw-device.key", OPENCLAW_CLOUD_TOKEN_FILE: "C:\\fixture\\openclaw-cloud.token",
       ...(tray ? { PAPERCLIP_OPENCLAW_ROUTE: "tray" } : {}),
       ...context,
     };

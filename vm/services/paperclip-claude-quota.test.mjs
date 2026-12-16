@@ -52,3 +52,51 @@ test("the JOSA-370 sweeper leaves typed Claude quota retries with Paperclip", ()
   assert.equal(decideUsageRetry(run, null, now, "claude-cli"), null);
   assert.equal(decideUsageRetry(run, null, now, "another-agent"), "retry");
 });
+
+const weekly = "You've hit your weekly limit \u00b7 resets ";
+const failed = { exitCode: 1, stderr: weekly + "Dec 17, 8am (Australia/Perth)", stdout: "" };
+const instant = Date.parse("2026-12-15T23:04:04Z");
+
+test("dated Perth limits require an unambiguous, standalone future refusal", () => {
+  assert.equal(claudeQuotaNotice(failed, instant), "2026-12-17T00:00:00.000Z");
+  assert.equal(claudeQuotaNotice({ ...failed, stdout: failed.stderr, stderr: "" }, instant), "2026-12-17T00:00:00.000Z");
+  for (const change of [{ timedOut: true }, { exitCode: 0 }, { stdout: "started" },
+    { stderr: failed.stderr + "\nmore output" }, { stderr: weekly + "Dec 17, 8am" },
+    { stderr: weekly + "Dec 17, 8am (UTC)" }, { stderr: weekly + "Dec 17, 13pm (Australia/Perth)" }]) {
+    assert.equal(claudeQuotaNotice({ ...failed, ...change }, instant), null);
+  }
+  assert.equal(claudeQuotaNotice(failed, Date.parse("2026-12-17T00:00Z")), null);
+  assert.equal(claudeQuotaNotice(failed, Date.parse("2026-11-17T00:00Z")), null);
+});
+
+test("weekly reset handles Perth midnight, noon, year rollover and invalid days", () => {
+  const at = (clock, now) => claudeQuotaNotice({ ...failed, stderr: weekly + clock + " (Australia/Perth)" }, Date.parse(now));
+  assert.equal(at("Jan 1, 12am", "2026-12-31T12:00Z"), "2026-12-31T16:00:00.000Z");
+  assert.equal(at("Jan 1, 12:30pm", "2026-12-31T16:30Z"), "2027-01-01T04:30:00.000Z");
+  assert.equal(at("Feb 29, 8am", "2026-02-27T00:00Z"), null);
+});
+
+test("exact weekly reset reaches the process adapter and prevents a second sweeper retry", () => {
+  const fixture = 'export function result(agent, args, proc) {\n    if ((proc.exitCode ?? 0) !== 0) {\n        return { errorMessage: "Process exited with code" };\n    }\n}';
+  const patched = patchProcessAdapter(fixture);
+  const Clock = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [instant])); }
+  };
+  const result = new Function("Date", "parseProviderQuotaClockReset",
+    patched.slice(patched.indexOf("export function")).replace("export function", "function") +
+    "\nreturn result;")(Clock, () => assert.fail("absolute date sent to clock parser"));
+  const handle = (marker) => result({ name: "claude-cli" }, ["/opt/paperclip/services/paperclip-remote-run.mjs"],
+    { exitCode: 75, signal: null, stdout: "[claude-cli cooldown] " + marker + "\n" });
+  const run = handle(claudeQuotaNotice(failed, instant));
+  assert.equal(run.retryNotBefore, "2026-12-17T00:00:00.000Z");
+  assert.equal(run.errorCode, "provider_quota");
+  const record = { ...run, id: "weekly-run", status: "failed", finishedAt: new Date(instant).toISOString() };
+  const afterReset = Date.parse(run.retryNotBefore) + 3600_000;
+  assert.equal(decideUsageRetry(record, null, instant, "claude-cli"), null);
+  assert.equal(decideUsageRetry(record, null, afterReset, "claude-cli"), null);
+  assert.equal(decideUsageRetry(record, null, afterReset, "another-agent"), "retry");
+  for (const invalid of ["2026-12-15T23:04:00.000Z", "2026-12-32T00:00:00.000Z", "2027-12-17T00:00:00.000Z"]) {
+    assert.equal(handle(invalid).retryNotBefore, undefined);
+  }
+  assert.throws(() => patchProcessAdapter(patched.replace("const dated", "const broken")));
+});
