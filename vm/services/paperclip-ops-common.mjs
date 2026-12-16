@@ -267,18 +267,78 @@ export function commentsSinceCheckout(issue, activity, comments) {
     : [];
 }
 
-export function findStoredAssigneeProof(issue, comments) {
+// Assignment-scoped completion proof, the same line format JOSA-543 (#33) emits and accepts in
+// pc/adapters/paperclip-run-helper.mjs: one [PROOF] line naming one real command, with exit_code=0
+// or an ISO verified_at, ending in its only scope= marker, scope=assignment.
+// Older unscoped proof is intentionally insufficient for automatic completion.
+const PROOF_LINE = /^[ \t]*\[PROOF\]/i;
+const TRANSPORT_COMMAND = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
+const NON_COMPLETION_SCOPE = /\bscope=(?:["'])?(?:preflight|dry[-_ ]?run|ack(?:[-_]only)?|transport|receipt|diagnostic)\b/i;
+
+export function isCompletionProof(line) {
+  if (typeof line !== 'string') return false;
+  if (!/\sscope=assignment\s*$/i.test(line) ||
+      [...line.matchAll(/\bscope\s*=/gi)].length !== 1) return false;
+  if (!PROOF_LINE.test(line) || NON_COMPLETION_SCOPE.test(line) || /\bpr_merged_url\s*=/i.test(line) ||
+      /\[PROOF\]/i.test(line.replace(PROOF_LINE, ''))) return false;
+  const commands = [...line.matchAll(/\bcommand\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))/gi)];
+  if (commands.length !== 1) return false;
+  const [, doubleQuoted, singleQuoted, unquoted] = commands[0];
+  const command = (doubleQuoted || singleQuoted || unquoted).trim().split(/\s+/)[0].split(/[/\\]/).at(-1);
+  if (!command || command === '...' || TRANSPORT_COMMAND.test(command) || /\breply_sha256\s*=/i.test(line)) return false;
+  const exits = [...line.matchAll(/\bexit_code\s*=/gi)];
+  if (exits.length) return exits.length === 1 && /\bexit_code\s*=\s*0(?=\s|$)/i.test(line);
+  const verified = [...line.matchAll(/\bverified_at\s*=\s*(\S*)/gi)];
+  const timestamp = verified[0]?.[1];
+  return verified.length === 1 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp) &&
+    Number.isFinite(Date.parse(timestamp));
+}
+
+// An author tag before [PROOF], e.g. "[agent] [PROOF] ...", is not part of the proof line.
+const STORED_PREFIX = /^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/;
+const ACK_LINE = /^[ \t]*(?:\[[\w-]+\][ \t]+)?(?:\[ACK\](?=$|[ \t:])|ACK(?=$|[ \t:]))/;
+const STORED_PROOF_LINE = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/;
+
+/** The assignee's stored ACK and proof lines. Proof inside a fenced code block is a quote, not proof. */
+function assigneeEvidence(issue, comments) {
   const assignee = issue?.assigneeAgentId;
-  if (issue?.status !== 'blocked' || !assignee) return null;
-
-  const lines = comments
-    .filter((comment) => comment?.authorAgentId === assignee && !comment.authorUserId &&
-      !comment.deletedAt && typeof comment.body === 'string')
-    .flatMap((comment) => comment.body.split(/\r?\n/));
-
-  if (!lines.some((line) => /^[ \t]*(?:\[[\w-]+\][ \t]+)?(?:\[ACK\](?=$|[ \t:])|ACK(?=$|[ \t:]))/.test(line))) {
-    return null;
+  const evidence = { ack: false, scoped: null, unscoped: null };
+  if (issue?.status !== 'blocked' || !assignee || !Array.isArray(comments)) return evidence;
+  for (const comment of comments) {
+    if (comment?.authorAgentId !== assignee || comment.authorUserId || comment.deletedAt ||
+        typeof comment.body !== 'string') continue;
+    let fence;
+    for (const line of comment.body.split(/\r?\n/)) {
+      if (ACK_LINE.test(line)) evidence.ack = true;
+      const marker = line.match(/^\s*(`{3,}|~{3,})/);
+      if (marker) {
+        if (!fence) fence = marker[1];
+        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
+        continue;
+      }
+      if (fence || !STORED_PROOF_LINE.test(line) || !textHasValidProof(line).valid) continue;
+      if (isCompletionProof(line.replace(STORED_PREFIX, ''))) evidence.scoped ??= line;
+      else evidence.unscoped ??= line;
+    }
   }
-  return lines.find((line) =>
-    /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/.test(line) && textHasValidProof(line).valid) ?? null;
+  return evidence;
+}
+
+/** The assignee's stored assignment-scoped proof line, or null without an ACK and such proof. */
+export function findStoredAssigneeProof(issue, comments) {
+  const { ack, scoped } = assigneeEvidence(issue, comments);
+  return ack ? scoped : null;
+}
+
+/**
+ * Why stored evidence cannot close the issue automatically, or null when it can.
+ * currentComments: comments since the latest checkout or reassignment (commentsSinceCheckout).
+ * allComments: every comment on the issue, used only to name older proof as the reason.
+ */
+export function storedAssigneeProofRefusal(issue, currentComments, allComments = []) {
+  const current = assigneeEvidence(issue, currentComments);
+  if (current.ack && current.scoped) return null;
+  if (current.ack && current.unscoped) return 'unscoped_assignee_proof';
+  if (findStoredAssigneeProof(issue, allComments)) return 'stale_assignee_proof';
+  return 'missing_stored_assignee_proof';
 }
