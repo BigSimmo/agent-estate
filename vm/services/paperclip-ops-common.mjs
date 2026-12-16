@@ -31,7 +31,18 @@ export function readEstop(file = estopFile()) {
     // existsSync also returns false on permission failures. Only absence
     // means clear. Never follow a symlink or block on a special file.
     const marker = lstatSync(file, { throwIfNoEntry: false });
-    if (!marker) return { active: false, reason: null, since: null };
+    if (!marker) {
+      // Windows can report ENOENT rather than ENOTDIR below a regular file.
+      // Check the first existing ancestor even for a nested missing path.
+      let parent = path.dirname(path.resolve(file));
+      while (true) {
+        const info = lstatSync(parent, { throwIfNoEntry: false });
+        if (info?.isDirectory()) return { active: false, reason: null, since: null };
+        const next = path.dirname(parent);
+        if (info || next === parent) return { active: true, reason: 'estop_unreadable', since: null };
+        parent = next;
+      }
+    }
     if (!marker.isFile()) return { active: true, reason: 'estop_unreadable', since: null };
     let reason = 'estop';
     let since = null;

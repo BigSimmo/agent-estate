@@ -49,4 +49,5 @@ test('an invalid marker path cannot clear the stop', (t) => {
   assert.equal(readEstop(path.dirname(file)).active, true);
   writeEstop('test', 'fixture', file);
   assert.equal(readEstop(path.join(file, 'marker')).active, true);
+  assert.equal(readEstop(path.join(file, 'nested', 'marker')).active, true);
 });
