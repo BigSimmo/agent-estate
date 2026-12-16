@@ -19,6 +19,7 @@ Dry run by default. --apply writes. Usage:
   python paperclip-unlock-issue.py JOSA-491 [JOSA-483 ...] [--apply]
 """
 import argparse, importlib.util, json, sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -38,6 +39,14 @@ def load():
     return m, u, k
 
 
+def timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+
+
 def assess(m, u, k, ident, outcome="not_performed", remote_checked=False):
     i = m.paperclip_request(u, k, "GET", f"/issues/{ident}")
     eb = i.get("executionBlocker") or {}
@@ -54,10 +63,19 @@ def assess(m, u, k, ident, outcome="not_performed", remote_checked=False):
         return i, None, f"run {eb['runId'][:8]} is {run.get('status')!r}, not stopped"
     since = run.get("startedAt") or run.get("createdAt") or ""
     comments = m.extract_items(m.paperclip_request(u, k, "GET", f"/issues/{i['id']}/comments?limit=100"))
-    later = [c for c in comments if (c.get("createdAt") or "") >= since and (c.get("authorAgentId") or c.get("derivedAuthorAgentId") or c.get("createdByRunId"))]
+    started = timestamp(since)
+    if started is None or len(comments) >= 100:
+        return i, None, "missing run time or potentially incomplete comment history: needs a person"
+    later = []
+    for comment in comments:
+        if not any(comment.get(key) for key in ("authorAgentId", "derivedAuthorAgentId", "createdByRunId")):
+            continue
+        created = timestamp(comment.get("createdAt"))
+        if created is None or created >= started:
+            later.append(comment)
     if later:
         return i, None, f"{len(later)} agent comment(s) after the run started: needs a person"
-    evidence = (f"Run {eb['runId']} ended {run.get('status')} ({(run.get('error') or '')[:120]}). "
+    evidence = (f"Run {eb['runId']} ended {run.get('status')}. "
                 f"No agent comment or PROOF was posted after it started at {since}, so the action was not performed" + ("" if outcome == "not_performed" else " in comments; workspace changes may exist, so this is recorded as mixed") + ". "
                 "Checked by paperclip-unlock-issue.py.")
     body = {
@@ -91,7 +109,7 @@ def main():
             elif not body:
                 rc = 1
         except Exception as exc:  # report and carry on with the next issue
-            res, rc = {"issue": ident, "error": str(exc)[-300:]}, 1
+            res, rc = {"issue": ident, "error": type(exc).__name__}, 1
         print(json.dumps(res))
     return rc
 

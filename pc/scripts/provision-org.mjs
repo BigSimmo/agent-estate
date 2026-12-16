@@ -103,7 +103,7 @@ function buildAgentSpecs(ceoId) {
         env: {
           HERMES_HOME: "C:\\Users\\joshs\\AppData\\Local\\hermes",
         },
-        timeoutSec: 600,
+        timeoutSec: 1800, // 29-minute adapter budget plus one minute for reporting
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -149,7 +149,7 @@ function buildAgentSpecs(ceoId) {
         command: "C:\\Program Files\\nodejs\\node.exe",
         args: ["C:\\Users\\joshs\\.paperclip\\adapters\\run-codex.mjs"],
         cwd: "D:\\Worktrees\\Database",
-        timeoutSec: 600,
+        timeoutSec: 1800, // 29-minute adapter budget plus one minute for reporting
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -166,7 +166,7 @@ function buildAgentSpecs(ceoId) {
         command: "C:\\Program Files\\nodejs\\node.exe",
         args: ["C:\\Users\\joshs\\.paperclip\\adapters\\run-agy.mjs"],
         cwd: "C:\\Users\\joshs\\.paperclip",
-        timeoutSec: 600,
+        timeoutSec: 1800, // 29-minute adapter budget plus one minute for reporting
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },

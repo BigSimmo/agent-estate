@@ -158,9 +158,7 @@ export async function applyTrim(client, nowMs = Date.now(), env = process.env) {
 
 // Exact SQL needed for comments (no API can edit them). Review on a restored
 // backup first; take a fresh pg_dump before running. Not executed by this script.
-// :cutoff = now() - interval '90 days'. Comment text is replaced WHOLE for
-// matching comments except [PROOF] lines, which need the regexp_replace split
-// below; simplest safe form keeps any comment whose only match is outside PROOF lines intact.
+// Skip the entire comment if any line contains a proof header, including quoted or bulleted proof.
 export const COMMENT_TRIM_SQL = `
 -- Run in a transaction on the Paperclip Postgres, after a fresh pg_dump.
 BEGIN;
@@ -178,7 +176,7 @@ FROM issues i
 WHERE c.issue_id = i.id
   AND i.status IN ('done', 'cancelled')
   AND i.updated_at < now() - interval '90 days'
-  AND c.body !~ '^\\s*\\[PROOF\\]'          -- never rewrite PROOF comments
+  AND c.body !~ '(^|[\\r\\n])\\s*[-*>]?\\s*\\[PROOF\\]'          -- never rewrite PROOF comments
   AND (c.body ~* 'health\\.wa\\.gov\\.au'
        OR c.body ~* '(UMRN|MRN|URN)[[:space:]]*(no\\.?|number|#)?[[:space:]]*[:#_-]?[[:space:]]*[A-Za-z]?[0-9]{5,10}'
        OR c.body ~ '(^|[^A-Za-z0-9])[A-Za-z][0-9]{7}($|[^A-Za-z0-9])');

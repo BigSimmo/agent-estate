@@ -60,3 +60,13 @@ test('--apply is refused without Josh approval and performs no writes', async ()
   await assert.rejects(() => applyTrim(mk([]), NOW, {}), /not approved/);
   assert.equal(mk.calls.length, 0);
 });
+
+test('the manual SQL excludes proof anywhere in a comment including quoted lines', async () => {
+  const { COMMENT_TRIM_SQL } = await import('./paperclip-wa-health-trim.mjs');
+  const pattern = COMMENT_TRIM_SQL.match(/AND c\.body !~ '([^']+)'/)[1];
+  const excludes = new RegExp(pattern);
+  for (const prefix of ['', 'note\n', 'note\r\n  > ', 'note\n- ', 'note\n* ']) {
+    assert.ok(excludes.test(prefix + '[PROOF] result'));
+  }
+  assert.equal(excludes.test('ordinary comment'), false);
+});

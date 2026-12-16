@@ -33,4 +33,6 @@ jobs:
           python-version: '3.12'
       - run: node --check vm/services/vendor/patient-filter.mjs
       - run: node --test pc/scripts/paperclip-mcp-http.test.mjs vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-phi.test.mjs
+      - run: node --test pc/scripts/provision-org.test.mjs vm/services/paperclip-wa-health-trim.test.mjs
+      - run: python -B pc/bridges/test_unlock_issue.py
       - run: python -B vm/worker/tests/test_watchdog_gw.py
