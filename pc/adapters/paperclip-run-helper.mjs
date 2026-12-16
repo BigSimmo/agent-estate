@@ -1353,6 +1353,9 @@ async function findCurrentRunProof(route) {
   }
 }
 
+// options.suppressFallbackComment: when the status change fails, do not post the result as a plain comment instead.
+// A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
+// result, and a second comment would only wake the task again (JOSA-306).
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
@@ -1419,6 +1422,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     });
     if (!result.ok && isRefusal(result)) {
       process.stderr.write(`[paperclip-wrapper] Paperclip refused the status change (HTTP ${result.status}); not posting a duplicate comment.\n`);
+    } else if (!result.ok && options.suppressFallbackComment) {
+      process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}); not posting a comment.\n`);
     } else if (!result.ok) {
       process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}); posting comment.\n`);
       await postRunComment(issue.id, comment);
@@ -1479,8 +1484,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         return false;
       }
       if (doneRes.status !== 422) {
-        process.stderr.write(`[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status}); posting comment.\n`);
-        await postRunComment(issue.id, comment);
+        process.stderr.write(`[paperclip-wrapper] Could not mark done (HTTP ${doneRes.status})${options.suppressFallbackComment ? "; not posting a comment" : "; posting comment"}.\n`);
+        if (!options.suppressFallbackComment) await postRunComment(issue.id, comment);
         return false;
       }
     }
@@ -1490,8 +1495,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     if (reviewRes.ok) return true;
     if (isInvalidDisposition(reviewRes)) return blockForReviewer();
     if (isRefusal(reviewRes)) return false;
-    process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status}); posting comment.\n`);
-    await postRunComment(issue.id, comment);
+    process.stderr.write(`[paperclip-wrapper] Could not move to review (HTTP ${reviewRes.status})${options.suppressFallbackComment ? "; not posting a comment" : "; posting comment"}.\n`);
+    if (!options.suppressFallbackComment) await postRunComment(issue.id, comment);
     return false;
   }
 
