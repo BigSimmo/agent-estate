@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { textHasValidProof } from './paperclip-ops-common.mjs';
+import {
+  findStoredAssigneeProof, isCompletionProof, storedAssigneeProofRefusal, textHasValidProof,
+} from './paperclip-ops-common.mjs';
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
@@ -29,7 +31,43 @@ test('export preserves the guard validator decisions', () => {
   }
 });
 
-test('guard accepts status-only automation closure only with stored assignee evidence since the latest checkout', {
+test('automatic closure accepts only assignment-scoped proof in the JOSA-543 line format', () => {
+  const cases = [
+    ['[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment', true],
+    ['[PROOF] command=check verified_at=2026-12-12T01:00:00Z scope=assignment', true],
+    ['  [PROOF] command="npm test" exit_code=0 scope=assignment  ', true],
+    ['[PROOF] command=check exit_code=0', false],
+    ['[PROOF] command=check exit_code=0 scope=assignment trailing', false],
+    ['[PROOF] command=check scope=assignment exit_code=0', false],
+    ['[PROOF] command=check exit_code=0 scope=preflight scope=assignment', false],
+    ['[PROOF] command=check exit_code=1 scope=assignment', false],
+    ['[PROOF] command=check verified_at=2026-12-13 scope=assignment', false],
+    ['[PROOF] command=ask-cloud.ps1 exit_code=0 scope=assignment', false],
+    ['[PROOF] command=... exit_code=0 scope=assignment', false],
+    ['[PROOF] pr_merged_url=example command=check exit_code=0 scope=assignment', false],
+    ['[PROOF] command=check exit_code=0 [PROOF] scope=assignment', false],
+    ['note [PROOF] command=check exit_code=0 scope=assignment', false],
+    [null, false],
+  ];
+  for (const [line, expected] of cases) assert.equal(isCompletionProof(line), expected, String(line));
+
+  const issue = { status: 'blocked', assigneeAgentId: 'agent' };
+  const said = (body) => [{ authorAgentId: 'agent', body }];
+  const scoped = '[PROOF] command=check exit_code=0 scope=assignment';
+  assert.equal(findStoredAssigneeProof(issue, said(`ACK\n${scoped}`)), scoped);
+  assert.equal(findStoredAssigneeProof(issue, said(`[agent] ACK\n[agent] ${scoped}`)), `[agent] ${scoped}`);
+  assert.equal(findStoredAssigneeProof(issue, said('ACK\n[PROOF] command=check exit_code=0')), null);
+  assert.equal(findStoredAssigneeProof(issue, said(scoped)), null);
+  assert.equal(findStoredAssigneeProof(issue, said(`ACK\n\`\`\`\n${scoped}\n\`\`\``)), null);
+  assert.equal(findStoredAssigneeProof({ ...issue, status: 'in_progress' }, said(`ACK\n${scoped}`)), null);
+
+  assert.equal(storedAssigneeProofRefusal(issue, said(`ACK\n${scoped}`)), null);
+  assert.equal(storedAssigneeProofRefusal(issue, said('ACK\n[PROOF] command=check exit_code=0')), 'unscoped_assignee_proof');
+  assert.equal(storedAssigneeProofRefusal(issue, [], said(`ACK\n${scoped}`)), 'stale_assignee_proof');
+  assert.equal(storedAssigneeProofRefusal(issue, said('ACK')), 'missing_stored_assignee_proof');
+});
+
+test('guard accepts status-only automation closure only with stored assignment-scoped evidence since the latest checkout', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -38,7 +76,7 @@ test('guard accepts status-only automation closure only with stored assignee evi
   };
   let issueReads = [];
   const evidence = {
-    authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0',
+    authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
   };
   let comments = [evidence];
   let activity = [];
@@ -87,15 +125,28 @@ test('guard accepts status-only automation closure only with stored assignee evi
   children = [];
   for (const rejected of [
     { ...evidence, authorAgentId: 'other' },
-    { ...evidence, body: 'ACK\n[PROOF] command=check exit_code=1' },
-    { ...evidence, body: '[PROOF] command=check exit_code=0' },
+    { ...evidence, body: 'ACK\n[PROOF] command=check exit_code=1 scope=assignment' },
+    { ...evidence, body: '[PROOF] command=check exit_code=0 scope=assignment' },
+    { ...evidence, body: 'ACK\n[PROOF] command=check exit_code=0 scope=preflight' },
+    { ...evidence, body: 'ACK\n```\n[PROOF] command=check exit_code=0 scope=assignment\n```' },
     { ...evidence, deletedAt: '2026-12-12' },
     { ...evidence, body: 'ACK\n[PROOF] pr_merged_url=example' },
   ]) {
     comments = [rejected];
     assert.equal((await close()).status, 422);
   }
+  // Unscoped proof since the latest checkout is refused with its reason.
+  comments = [{ ...evidence, body: 'ACK\n[PROOF] command=check exit_code=0' }];
+  const unscoped = await close();
+  assert.equal(unscoped.status, 422);
+  assert.deepEqual(await unscoped.json(), {
+    error: 'missing_stored_assignee_proof', reason: 'unscoped_assignee_proof',
+    message: 'Automation requires a status-only close of a blocked issue with a stored assignee ACK and a [PROOF] line ending in scope=assignment, both posted since the latest checkout or reassignment',
+  });
   comments = [evidence];
+  const notStatusOnly = await close({ status: 'done', assigneeAgentId: 'agent' });
+  assert.equal(notStatusOnly.status, 422);
+  assert.equal((await notStatusOnly.json()).reason, 'status_only_close_required');
   // ACK and proof from before the latest checkout or reassignment belong to an earlier assignment.
   for (const later of [
     [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:30:00Z' }],
@@ -104,8 +155,19 @@ test('guard accepts status-only automation closure only with stored assignee evi
     [{ action: 'issue.updated', createdAt: '2026-12-12T05:30:00Z', details: { _previous: { assigneeAgentId: 'previous' } } }],
   ]) {
     activity = later;
-    assert.equal((await close()).status, 422);
+    const stale = await close();
+    assert.equal(stale.status, 422);
+    assert.equal((await stale.json()).reason, 'stale_assignee_proof');
   }
+  // Scoped proof posted after the latest checkout closes.
+  activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
+  comments = [
+    { ...evidence, createdAt: '2026-12-12T04:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0' },
+    { ...evidence, body: '[agent] ACK\n[agent] [PROOF] command=check verified_at=2026-12-12T05:00:00Z scope=assignment' },
+  ];
+  issueReads = [issue, issue];
+  assert.equal((await close()).status, 200);
+  comments = [evidence];
   activity = null;
   const unavailable = await close();
   assert.equal(unavailable.status, 422);
@@ -122,5 +184,5 @@ test('guard accepts status-only automation closure only with stored assignee evi
     issueReads = [issue, changed];
     assert.equal((await close()).status, 409);
   }
-  assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }]);
+  assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }, { status: 'done' }]);
 });
