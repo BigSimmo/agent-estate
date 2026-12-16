@@ -83,3 +83,19 @@ test('only an explicitly pinned older revision can match after board changes',()
   assert.throws(()=>timed(120,[],'todo',{},{expectedRevision:4}))
   assert.throws(()=>reconcile({...input,nowMs:NaN}))
 })
+
+test('a new dispatch rejects old, missing, malformed and future receipt times',()=>{
+  const event=ms=>({...comment,createdAt:new Date(ms).toISOString()})
+  const check=(comments,now=99,options={})=>timed(now,comments,'in_progress',{},{startedAtMs:50,...options})
+  assert.equal(check([event(49)]).status,'stale_evidence')
+  for(const c of [comment,event(110),{...comment,createdAt:'now'},{...comment,createdAt:'2026-02-30T00:00:00.000Z'}]){
+    assert.equal(check([c]).status,'unverified_time')
+    assert.equal(check([c],100).status,'stalled')
+  }
+  assert.equal(check([event(49)],101).status,'stalled')
+  assert.equal(check([event(50)]).status,'review_candidate')
+  assert.equal(check([event(51)],101,{minimumRevision:4}).status,'board_regressed')
+  assert.notEqual(check([]).fingerprint,check([],99,{startedAtMs:51}).fingerprint)
+  assert.throws(()=>check([],99,{startedAtMs:100}))
+  assert.throws(()=>check([],99,{minimumRevision:0}))
+})
