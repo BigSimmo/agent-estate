@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, readEstop } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -595,6 +595,7 @@ export async function sweepOnce(options = {}) {
     provenCloseCandidates: [],
     provenClosed: [],
     provenCloseRefused: [],
+    provenCloseIneligible: [],
     proofChecksUnavailable: [],
     unsnoozed: [],
     canaryCancelled: [],
@@ -727,6 +728,12 @@ export async function sweepOnce(options = {}) {
       }
       const currentComments = commentsSinceCheckout(issue, activity.json, comments.json);
       const stalledClosure = hasStalledClosure(issue, currentComments);
+      // Automatic closure needs ACK and scope=assignment proof since the latest checkout.
+      // Unscoped or older proof is reported with its reason and left blocked for review.
+      const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments.json) : null;
+      if (refusal === 'unscoped_assignee_proof' || refusal === 'stale_assignee_proof') {
+        report.provenCloseIneligible.push({ identifier, reason: refusal });
+      }
       if (stalledClosure && findStoredAssigneeProof(issue, currentComments)) {
         report.provenCloseCandidates.push(identifier);
         if (applyProvenClose) {
@@ -980,7 +987,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

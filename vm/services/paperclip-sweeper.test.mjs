@@ -177,12 +177,13 @@ test('proven closure defaults to preview and reuses stored proof without posting
       kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
     } },
   };
-  const valid = '[agent] ACK\n[PROOF] command=check exit_code=0';
+  const valid = '[agent] ACK\n[PROOF] command=check exit_code=0 scope=assignment';
   const fixtures = [
     ['accepted', [recovery, comment('agent', valid)]],
-    ['invalid', [recovery, comment('agent', 'ACK\n[PROOF] command=check exit_code=1')]],
+    ['invalid', [recovery, comment('agent', 'ACK\n[PROOF] command=check exit_code=1 scope=assignment')]],
     ['other-author', [recovery, comment('agent', 'ACK'), comment('other', valid)]],
-    ['no-ack', [recovery, comment('agent', '[PROOF] command=check exit_code=0')]],
+    ['no-ack', [recovery, comment('agent', '[PROOF] command=check exit_code=0 scope=assignment')]],
+    ['unscoped', [recovery, comment('agent', '[agent] ACK\n[PROOF] command=check exit_code=0')]],
     ['no-stall', [comment('agent', valid)]],
     ['refused', [comment('agent', valid + '\nClose was refused: missing_issue_wide_proof')]],
   ];
@@ -197,6 +198,8 @@ test('proven closure defaults to preview and reuses stored proof without posting
   const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
   assert.deepEqual(preview.provenCloseCandidates, ['accepted', 'refused']);
   assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id));
+  // Valid proof without scope=assignment is reported with its reason and never closed.
+  assert.deepEqual(preview.provenCloseIneligible, [{ identifier: 'unscoped', reason: 'unscoped_assignee_proof' }]);
   assert.deepEqual(writes(), []);
 
   const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
@@ -216,7 +219,9 @@ test('proven closure ignores ACK and proof from before the latest checkout or re
       kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
     } },
   });
-  const evidence = (createdAt) => ({ authorAgentId: 'agent', createdAt, body: 'ACK\n[PROOF] command=check exit_code=0' });
+  const evidence = (createdAt) => ({
+    authorAgentId: 'agent', createdAt, body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
+  });
   const fixtures = [
     ['current', [], [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T05:00:00Z')]],
     ['old-checkout', [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }],
@@ -241,6 +246,8 @@ test('proven closure ignores ACK and proof from before the latest checkout or re
   const { options, writes } = await mockSweep(t, routes);
   const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
   assert.deepEqual(preview.provenCloseCandidates, ['current', 'unrelated-update']);
+  assert.deepEqual(preview.provenCloseIneligible, ['old-checkout', 'reassigned', 'reassigned-previous']
+    .map((identifier) => ({ identifier, reason: 'stale_assignee_proof' })));
   assert.deepEqual(writes(), []);
 });
 
