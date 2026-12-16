@@ -192,6 +192,33 @@ test("failed blocked PATCH posts fallback comment without calling /release and p
   });
 });
 
+// JOSA-306: a recovering adapter already holds its result in its own comment; a failed status change must not post it
+// again as a comment, which would wake the task again.
+for (const [label, patchReply, disposition] of [
+  ["done fails with HTTP 500", () => ({ status: 500, body: { error: "db busy" } }), "done"],
+  ["done needs proof and the move to review fails", (body) => (body?.status === "done"
+    ? { status: 422, body: { error: "proof required" } }
+    : { status: 500, body: { error: "db busy" } }), "done"],
+  ["blocked fails with HTTP 500", () => ({ status: 500, body: { error: "db busy" } }), "blocked"],
+]) {
+  test(`suppressFallbackComment: ${label} posts no comment`, async () => {
+    const issue = makeBaseIssue();
+    await withMockPaperclip((method, url, body) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}/approvals`) return { body: [] };
+      if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return patchReply(body);
+      if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-x" } };
+      return { status: 404, body: { error: "unexpected" } };
+    }, async (requests) => {
+      const ok = await reportRunResult(issue, `[hermes-cloud] Finished\n${PROOF}`, disposition, { suppressFallbackComment: true });
+      assert.equal(ok, false);
+      assert.ok(requests.some((r) => r.method === "PATCH"), "the status change was still attempted");
+      assert.equal(requests.some((r) => r.method === "POST" && r.url === `/api/issues/${ISSUE_ID}/comments`), false);
+    });
+  });
+}
+
 test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and human interaction kinds", async () => {
   const issue = makeBaseIssue();
 
