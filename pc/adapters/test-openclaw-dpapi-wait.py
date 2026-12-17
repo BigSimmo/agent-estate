@@ -2,7 +2,9 @@
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import tempfile
 import sys
 import types
 import unittest
@@ -89,6 +91,15 @@ def assistant(text, i, stop="stop"):
 
 class WaitModeTests(unittest.TestCase):
     def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = pathlib.Path(folder.name)
+        env = mock.patch.dict(os.environ, {
+            "PAPERCLIP_OPENCLAW_PENDING_DIR": folder.name,
+            "PAPERCLIP_TASK_ID": "task-a", "PAPERCLIP_AGENT_ID": "agent-a",
+        })
+        env.start()
+        self.addCleanup(env.stop)
         self.mod = load_module()
         FakeGW.history = []
         FakeGW.sent = []
@@ -124,6 +135,38 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["pending"])
         self.assertEqual(out["sessionKey"], "agent:main:peer-josa-9-uabcdef12")
 
+    def test_reuse_last_accepted_chat_and_carry_reference_across_rollover(self):
+        FakeGW.archived = {"agent:main:peer-josa-9"} | {f"agent:main:peer-josa-9-r{n}" for n in range(2, 7)}
+        def send(token):
+            run(self.mod, ["send", "synthetic prompt", "--session", "josa-9", "--token", token, "--wait", "10"])
+            return FakeGW.sent_keys[-1]
+
+        first = send("abcdef1234")
+        self.assertEqual(first, "agent:main:peer-josa-9-uabcdef12")
+        self.assertEqual(send("fedcba9876"), first)
+        FakeGW.archived.add(first)
+        self.assertEqual(send("1234567890"), "agent:main:peer-josa-9-u12345678")
+        self.assertIn("josa-9-uabcdef12", FakeGW.sent[-1])
+        self.assertNotIn("synthetic prompt", "".join(f.read_text() for f in self.root.rglob("*") if f.is_file()))
+        os.environ["PAPERCLIP_TASK_ID"] = "task-b"
+        self.assertEqual(send("1122334455"), "agent:main:peer-josa-9-u11223344")
+        self.assertNotIn("josa-9-u12345678", FakeGW.sent[-1])
+
+    def test_checkpoint_write_failure_does_not_retry_an_accepted_send(self):
+        with mock.patch.object(pathlib.Path, "replace", side_effect=PermissionError):
+            _, out = run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a1", "--wait", "10"])
+        self.assertTrue(out["pending"])
+        self.assertEqual(FakeGW.sent_keys, ["agent:main:peer-josa-9"])
+        self.assertFalse(any(p.is_file() for p in self.root.rglob("*")))
+
+    def test_untrusted_checkpoint_cannot_redirect_a_send(self):
+        run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a1", "--wait", "10"])
+        checkpoint = next(p for p in self.root.rglob("*") if p.is_file())
+        checkpoint.write_text("josa-8-u11223344", encoding="utf-8")
+        run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a2", "--wait", "10"])
+        self.assertEqual(FakeGW.sent_keys[-1], "agent:main:peer-josa-9")
+        self.assertNotIn("josa-8", FakeGW.sent[-1])
+
     def test_send_gives_up_clearly_when_every_chat_is_archived(self):
         FakeGW.archived = {"agent:main:peer-josa-9"} | {f"agent:main:peer-josa-9-r{n}" for n in range(2, 7)} | {"agent:main:peer-josa-9-uabcdef12"}
         code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "abcdef1234", "--wait", "10"])
@@ -147,7 +190,6 @@ class WaitModeTests(unittest.TestCase):
             self.assertNotIn("--", cand)
 
     def test_send_records_the_chosen_chat_on_admission(self):
-        import tempfile, os
         FakeGW.archived = {"agent:main:peer-josa-9"}
         fd, path = tempfile.mkstemp()
         os.close(fd)
@@ -217,17 +259,31 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out["pending"])
 
-    def test_wait_reports_lost_when_token_is_not_in_a_short_history(self):
-        FakeGW.history = [user("[run:other] task", 1), assistant("hi", 1)]
-        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
-        self.assertEqual(code, 1)
-        self.assertTrue(out["lost"])
+    def test_unattributed_history_neither_resends_nor_claims_another_runs_reply(self):
+        for history in ([], [user("[run:other] task", 1)], [assistant("step", i) for i in range(120)],
+                        [user("[run:abc123] task", 1), user("[run:other] task", 2)]):
+            FakeGW.history = history + [assistant("Unrelated. STATUS: done", 999)]
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                       "--wait", "60", "--started-at", "1"])
+            self.assertEqual(code, 1)
+            self.assertTrue(out["pending"])
+            self.assertNotIn("lost", out)
+            self.assertNotIn("lastSig", out)
+            self.assertNotIn("reply", out)
+            self.assertEqual(FakeGW.sent, [])
 
-    def test_wait_treats_a_full_window_without_token_as_after_it(self):
-        FakeGW.history = [assistant("step", i, stop="toolUse") for i in range(120)] + [assistant("Finished. STATUS: done", 999)]
-        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+    def test_token_can_reappear_after_a_compacted_read(self):
+        real_read = self.mod.call_read_with_retry
+
+        def read(*args, **kwargs):
+            result = real_read(*args, **kwargs)
+            FakeGW.history = [user("[run:abc123] task", 1), assistant("Done. STATUS: done", 2)]
+            return result
+
+        with mock.patch.object(self.mod, "call_read_with_retry", read):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
         self.assertEqual(code, 0)
-        self.assertEqual(out["reply"], "Finished. STATUS: done")
+        self.assertEqual(out["reply"], "Done. STATUS: done")
 
     def test_wait_needs_a_token_and_never_sends(self):
         code, out = run(self.mod, ["wait", "--session", "josa-1"])
