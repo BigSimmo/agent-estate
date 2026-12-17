@@ -1366,6 +1366,17 @@ const NON_COMPLETION_SCOPE = /\bscope=(?:["'])?(?:preflight|dry[-_ ]?run|ack(?:[
 // disposition will not duplicate a write whose outcome is unknown.
 const isValidationRejection = (result) => result.status === 422;
 
+// Local Hermes uses issue-wide proof (JOSA-701). It is not assignment proof and
+// closes only when the local adapter has already accepted this exact line.
+export function isIssueWideLocalProof(line, issueId) {
+  if (!PROOF_LINE.test(line) || NON_COMPLETION_SCOPE.test(line) || !issueId) return false;
+  const fields = String(line).trim().split(/\s+/);
+  const count = (name) => fields.filter((field) => new RegExp(`^${name}=`, "i").test(field)).length;
+  return fields.some((field) => /^command=.+/.test(field)) && fields.includes("exit_code=0") &&
+    count("exit_code") === 1 && fields.includes("scope=issue") && count("scope") === 1 &&
+    fields.includes(`issue=${issueId}`) && count("issue") === 1;
+}
+
 function isCompletionProof(line) {
   if (!/\sscope=assignment\s*$/i.test(line) ||
       [...line.matchAll(/\bscope\s*=/gi)].length !== 1) return false;
@@ -1605,7 +1616,11 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       return result.ok === true;
     }
 
-    const proof = cleaned !== null ? completionProof(cleaned) ??
+    const trustedLine = typeof options.trustedIssueProof === "string" ? options.trustedIssueProof.trim() : "";
+    const trustedIssueProof = cleaned !== null && trustedLine && !unfinished(cleaned) &&
+      cleaned.split("\n").some((line) => line.trim() === trustedLine) &&
+      isIssueWideLocalProof(trustedLine, issue.id) ? trustedLine : undefined;
+    const proof = cleaned !== null ? completionProof(cleaned) ?? trustedIssueProof ??
       (options.inlineProofOnly || unfinished(cleaned) || /\[PROOF\]/i.test(cleaned)
         ? undefined : await findCurrentRunProof(route)) : undefined;
     let hold;
