@@ -86,3 +86,22 @@ test("partial or failed comment responses preserve verified revisions only", asy
     assert.ok(!result.includes(id))
   }
 })
+
+test("a hung board read fails closed without a later unhandled rejection", async () => {
+  const rejections = []
+  const onReject = error => rejections.push(error)
+  process.on("unhandledRejection", onReject)
+  try {
+    const started = Date.now()
+    const result = await boardNotice({
+      ...params,
+      get: () => new Promise((_, reject) => setTimeout(() => reject(Error("late board failure")), 2500)),
+    })
+    assert.match(result, /unavailable/)
+    assert.ok(Date.now() - started < 3500)
+    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.equal(rejections.length, 0)
+  } finally {
+    process.off("unhandledRejection", onReject)
+  }
+})
