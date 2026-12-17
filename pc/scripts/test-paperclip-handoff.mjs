@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -266,6 +268,9 @@ function resetFixture(overrides = {}) {
     status: 'in_progress', version: 10, clock: 0, wakes: 0, unexpected: 0, ...overrides };
 }
 
+test('loopback handoff, recovery and assignment wake', async (t) => {
+const home = mkdtempSync(path.join(tmpdir(), 'handoff-'));
+t.after(() => rmSync(home, { recursive: true, force: true }));
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address();
 assert.notEqual(port, 3100);
@@ -280,6 +285,7 @@ globalThis.fetch = (url, options) => {
 };`;
 const env = Object.fromEntries(['SystemRoot', 'WINDIR'].filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
 Object.assign(env, {
+  HOME: home, USERPROFILE: home,
   PAPERCLIP_API_URL: origin,
   PAPERCLIP_COMPANY_ID: companyId,
   PAPERCLIP_RUN_ID: runId,
@@ -496,4 +502,4 @@ try {
   await new Promise((resolve) => server.close(resolve));
 }
 
-console.log(JSON.stringify({ ok: true, tests: 'paperclip-handoff', status: 'passed' }));
+});
