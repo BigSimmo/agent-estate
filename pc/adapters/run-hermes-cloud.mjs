@@ -266,7 +266,7 @@ function pendingDispatchMarker(planId, statusVersion) {
 // A successful launcher/receipt only says Cloud returned. Only a reply from the
 // accepted API run can carry work proof; a fallback text receipt cannot.
 export async function reportCloudResult(brief, {
-  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, relayRefusal, relayed, envelope,
+  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed, envelope,
 }) {
   const runId = pendingDispatch ? pendingDispatch.runId : acceptedRunId;
   const originalPlan = pendingDispatch ? pendingDispatch.planId : planId;
@@ -281,9 +281,11 @@ export async function reportCloudResult(brief, {
   // The plan a result belongs to, so a later HTTP 409 for the same plan key can find this run (JOSA-306).
   const forPlan = runId && /^[A-Za-z0-9-]+$/.test(originalPlan || "") ? ` for plan ${originalPlan}` : "";
   const waiting = correlated && receipt.status === "waiting_for_approval";
+  const apiReason = dispatchAvailable === false ? "the API dispatch script is unavailable"
+    : dispatchAvailable === true ? "the API health check failed twice" : "the API is unavailable";
   const diagnostic = Number.isInteger(receipt?.http)
       ? ` (HTTP ${receipt.http})`
-      : inboxStale ? ` (not sent: the API health check failed twice and the ${inboxStale})`
+      : inboxStale ? ` (not sent: ${apiReason} and the ${inboxStale})`
       : res?.timedOut ? " (wait deadline reached)" : "";
   const pending = useApi && runId && !(received && correlated);
   const note = pending
@@ -820,7 +822,7 @@ async function main() {
     }
   }
   const { note, transport, exitCode: reportExitCode, outcome, reported } = await reportCloudResult(brief, {
-    res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, relayRefusal, relayed,
+    res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed,
     envelope: route.routePresent ? route.envelope : undefined,
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
