@@ -12,7 +12,7 @@
 // this unit. See docs/paperclip-cloud-worker-runbook.md.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,6 +30,9 @@ export const DEFAULT_HEARTBEAT_MS = 60_000;
 export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_OUTPUT_CHARS = 1_000_000;
+const MAX_COMPLETION_BYTES = 256 * 1024; // Sidecar cap for the whole UTF-8 JSON request body.
+const COMPLETION_TIMEOUT_MS = 15_000; // Leave time to record an unresolved completion before shutdown exits.
+const UNRESOLVED_COMPLETION_MARKER = ".completion-unresolved";
 
 // The only seats this worker runs. A lease for anything else is handed back, never executed.
 export const CLOUD_AGENT_ADAPTERS = Object.freeze({
@@ -148,13 +151,14 @@ export function resolveRunDir({ runsDir = DEFAULT_RUNS_DIR, issueKey, runId }) {
   return path.join(runsDir, `${sanitizeSegment(issueKey, "JOSA-0")}-${sanitizeSegment(runId, "run")}`);
 }
 
-/** Remove run directories nobody has touched for `maxAgeMs` (boot housekeeping). */
+/** Reap stale run directories except evidence awaiting completion reconciliation. */
 export function reapOldRunDirs({ runsDir = DEFAULT_RUNS_DIR, maxAgeMs = 24 * 60 * 60 * 1000, nowMs = Date.now() } = {}) {
   const reaped = [];
   if (!existsSync(runsDir)) return reaped;
   for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const full = path.join(runsDir, entry.name);
+    if (existsSync(path.join(full, UNRESOLVED_COMPLETION_MARKER))) continue;
     try {
       if (nowMs - statSync(full).mtimeMs > maxAgeMs) {
         rmSync(full, { recursive: true, force: true });
@@ -312,8 +316,8 @@ export class PaperclipCloudWorker {
     return { status: res.status, fenced: res.status === 409 || res.status === 410 };
   }
 
-  async _finish(leaseId, action, body) {
-    return this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/${action}`, {
+  async _release(leaseId, body) {
+    return this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
       method: "POST",
       headers: this._headers(),
       body: JSON.stringify({ workerId: this.workerId, ...body }),
@@ -336,7 +340,7 @@ export class PaperclipCloudWorker {
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
     if (!CLOUD_AGENT_SLUGS.has(slug)) {
       this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a cloud seat; releasing it unrun`);
-      const res = await this._finish(leaseId, "release", { exitCode: 3, reason: "agent_not_cloud_executable" }).catch(() => null);
+      const res = await this._release(leaseId, { exitCode: 3, reason: "agent_not_cloud_executable" }).catch(() => null);
       return { status: "released", reason: "agent_not_cloud_executable", leaseId, closed: Boolean(res?.ok) };
     }
 
@@ -414,7 +418,7 @@ export class PaperclipCloudWorker {
 
     // Stopped by shutdown (systemd stop): hand the lease back now so the shim fails fast instead of waiting out the TTL.
     if (this.stopping && runResult?.fenced && !fencedStatus) {
-      await this._finish(leaseId, "release", { exitCode: 143, reason: "worker_shutdown" }).catch(() => {});
+      await this._release(leaseId, { exitCode: 143, reason: "worker_shutdown" }).catch(() => {});
       this.preservedRunDirs.push(runDir);
       return { status: "released", reason: "worker_shutdown", leaseId, runDir };
     }
@@ -433,15 +437,51 @@ export class PaperclipCloudWorker {
       exitCode = exitCode === 0 ? 1 : exitCode;
     }
 
-    const completeRes = await this._finish(leaseId, "complete", { exitCode, worktreePath: runDir, summary });
-    if (completeRes.status === 409 || completeRes.status === 410) {
-      this.preservedRunDirs.push(runDir);
-      return { status: "fenced", fencedStatus: completeRes.status, leaseId, runDir, runDirPreserved: true, closed: false };
+    const completion = { workerId: this.workerId, exitCode, worktreePath: runDir, summary };
+    let body = JSON.stringify(completion);
+    const withheldForSize = Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
+    if (withheldForSize && !phi.blocked) {
+      completion.summary = "[cloud-worker] Result withheld: the completion exceeded the sidecar size limit.";
+      body = JSON.stringify(completion);
     }
-    if (exitCode === 0 && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
+    let statusCode = null;
+    let receipt;
+    const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
+    if (!bodyTooLarge) {
+      try {
+        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`, {
+          method: "POST",
+          headers: this._headers(),
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) receipt = await res.json();
+        else await res.body?.cancel();
+      } catch {
+        // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+    }
+    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
+      this.preservedRunDirs.push(runDir);
+      try {
+        writeFileSync(path.join(runDir, UNRESOLVED_COMPLETION_MARKER), "", { flag: "wx" });
+      } catch (err) {
+        if (err.code !== "EEXIST") this.logFn(`[cloud-worker] Lease ${leaseId}: could not mark ${runDir} to survive boot housekeeping`);
+      }
+      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
+        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      this.logFn(`[cloud-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); keeping ${runDir}`);
+      const outcome = { statusCode, reason, leaseId, runDir, exitCode, runDirPreserved: true, closed: false };
+      return statusCode === 409 || statusCode === 410
+        ? { ...outcome, status: "fenced", fencedStatus: statusCode }
+        : { ...outcome, status: "completion_unresolved" };
+    }
+    if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
-      status: phi.blocked ? "withheld" : exitCode === 0 ? "completed" : "failed",
-      leaseId, runDir, exitCode, closed: completeRes.ok,
+      status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
+      leaseId, runDir, exitCode, closed: true,
     };
   }
 

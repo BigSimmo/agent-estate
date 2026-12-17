@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
-// - Expired lease -> POST /admin/force-release -> requeue
+// - Report expired leases and hold wake/retry candidates pending reconciliation
 // - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
-// - deferred-until:YYYY-MM-DD unsnooze
+// - Report due deferred-until:YYYY-MM-DD wakes
 // - 07:00 AWST morning brief and Sunday review saved in Paperclip
 // - >24h canary auto-cancel
 // - Weekly 10% Done spot-audit
@@ -252,10 +252,12 @@ function queueUnclaimed(run) {
 }
 
 function runTimedOut(run) {
-  return TIMEOUT.test(run?.status || '') || (run?.status === 'failed' && TIMEOUT.test(runError(run)));
+  return TIMEOUT.test(run?.status || '') || (run?.status === 'failed' &&
+    (String(run.exitCode) === '124' || TIMEOUT.test(runError(run))));
 }
 
 const RECOVERY_HOLD = /uncertain|ambiguous|unknown[_\s-]+(?:execution|outcome)|(?:execution|run|outcome)[_\s-]+unknown|execution[_\s-]*recovery|recovery[_\s-]*(?:hold|required|pending|action)|reconcile the .{0,80}\brun/i;
+const INTERRUPTED_RUN = /\b(?:lease[_\s-]+lost|lost[_\s-]+lease|worker[_\s-]+shutdown)\b/i;
 const TERMINAL_RUN_STATUSES = new Set(['failed', 'succeeded', 'completed', 'cancelled', 'canceled', 'timed_out']);
 
 function runReplayHold(run) {
@@ -265,6 +267,7 @@ function runReplayHold(run) {
   const recovery = run.executionRecovery ?? run.metadata?.executionRecovery;
   if (run.executionUncertain || run.recoveryHold || run.providerWorkStarted === true ||
       (recovery && !(recovery.kind === 'bootstrap' && recovery.providerWorkStarted === false)) ||
+      String(run.exitCode) === '143' || INTERRUPTED_RUN.test(`${run.status} ${run.reason ?? ''} ${runError(run)}`) ||
       RECOVERY_HOLD.test(runError(run))) return 'execution_uncertain_or_held';
   if (!TERMINAL_RUN_STATUSES.has(run.status)) return 'run_active_or_unknown';
   return null;
@@ -274,7 +277,8 @@ function issueReplayHold(issue) {
   if (issue.checkoutRunId || issue.executionRunId || issue.executionLockedAt || issue.executionAgentId) return 'issue_locked';
   if (issue.executionUncertain || issue.recoveryHold || issue.executionRecovery || issue.executionRecoveryAction ||
       issue.metadata?.executionRecovery || issue.metadata?.recoveryHold || issue.unblockDescriptor ||
-      issueLabels(issue).some((label) => RECOVERY_HOLD.test(label) || ['needs=josh', 'needs_josh'].includes(label))) {
+      issue.kvLabels?.needs === 'josh' ||
+      issueLabels(issue).some((label) => RECOVERY_HOLD.test(label) || ['needs=josh', 'needs_josh', 'needs-josh'].includes(label))) {
     return 'execution_uncertain_or_held';
   }
   return null;
@@ -616,7 +620,6 @@ export async function sweepOnce(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
-  const applyUsageRetry = !dryRun && options.applyUsageRetry === true;
 
   const authHeaders = {
     authorization: `Bearer ${automationKey}`,
@@ -630,6 +633,7 @@ export async function sweepOnce(options = {}) {
     expiredLeaseCandidates: [],
     replayHeld: [],
     unconfirmedWrites: [],
+    pendingReconciliation: [],
     requeued: [],
     usageRetries: [],
     usageRetryExhausted: [],
@@ -731,8 +735,8 @@ export async function sweepOnce(options = {}) {
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
-  const issueRequest = (method, path, body) =>
-    httpJson(paperclipHost, paperclipPort, method, path, authHeaders, body).catch(() => null);
+  const readIssueEvidence = (path) =>
+    httpJson(paperclipHost, paperclipPort, 'GET', path, authHeaders).catch(() => null);
   const hold = (issue, reason) => {
     report.replayHeld.push({ issueId: issue.id, reason });
     return null;
@@ -742,7 +746,7 @@ export async function sweepOnce(options = {}) {
   const sameRevision = (a, b) => ['statusVersion', 'updatedAt']
     .every((key) => (a[key] ?? null) === (b[key] ?? null));
   const readRun = async (issue) => {
-    const response = await issueRequest('GET', `${issuePath(issue.id)}/runs`);
+    const response = await readIssueEvidence(`${issuePath(issue.id)}/runs`);
     const history = response?.json;
     if (response?.statusCode !== 200 || !Array.isArray(history) ||
         history.some((r) => !(r?.runId || r?.id) || typeof r.status !== 'string')) return { reason: 'run_history_unavailable' };
@@ -769,7 +773,7 @@ export async function sweepOnce(options = {}) {
     if (!currentLeases) return hold(issue, 'lease_state_unavailable');
     if (currentLeases.some((l) => l.issueId === issue.id)) return hold(issue, 'lease_present');
     if (priorRun && (priorRun.run?.id !== run?.id || priorRun.run?.status !== run?.status)) return hold(issue, 'run_changed');
-    const res = await issueRequest('GET', issuePath(issue.id));
+    const res = await readIssueEvidence(issuePath(issue.id));
     const current = res?.json;
     if (res?.statusCode !== 200 || current?.id !== issue.id) return hold(issue, 'issue_state_unavailable');
     const currentHold = issueReplayHold(current);
@@ -777,15 +781,12 @@ export async function sweepOnce(options = {}) {
     if (current.status !== issue.status || !sameAssignment(issue, current) || !sameRevision(issue, current)) return hold(issue, 'issue_changed');
     return { current, run };
   };
-  const writeStatus = async (issue, status, action) => {
-    const path = issuePath(issue.id);
-    const write = await issueRequest('PATCH', path, { status });
-    if (write?.statusCode >= 200 && write.statusCode < 300) {
-      const read = await issueRequest('GET', path);
-      if (read?.statusCode === 200 && read.json?.id === issue.id && read.json.status === status && sameAssignment(issue, read.json)) return read.json;
-    }
-    report.unconfirmedWrites.push({ issueId: issue.id, action, status, httpStatus: write?.statusCode ?? null });
-    return null;
+  // Reads can rule out a wake, but cannot fence a concurrent checkout or prove a dispatch.
+  // No supported API atomically checks the wake preconditions and returns a wake receipt.
+  const reconcileWake = (issue, action, runId = null, reason = 'atomic_wake_unavailable') => {
+    report.pendingReconciliation.push({ issueId: issue.id, identifier: issue.identifier || issue.id,
+      action, sourceStatus: issue.status, runId, reason,
+      nextStep: 'Verify the issue, lease, and wake/run history before any manual action.' });
   };
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
@@ -841,13 +842,25 @@ export async function sweepOnce(options = {}) {
 
     if (options.closeOnly) continue;
 
+    const priorRetry = state.usageRetries?.[issue.id];
+    // Old versions persisted this marker before sending the PATCH. Neither the marker
+    // nor a later todo proves a dispatch; keep the marker intact for reconciliation.
+    const reconcileLegacyRetry = (run) => {
+      if (priorRetry?.runId && (!run || run.id === priorRetry.runId)) {
+        reconcileWake(issue, 'usage_retry', priorRetry.runId, 'legacy_retry_receipt_unverified');
+      }
+    };
+    if (issue.status !== 'blocked' && priorRetry?.runId) {
+      reconcileLegacyRetry((await readRun(issue)).run);
+    }
+
     if (issue.status === 'blocked') {
       const { run, reason } = await readRun(issue);
+      reconcileLegacyRetry(run);
       if (reason) {
         if (reason === 'run_history_unavailable') report.usageChecksUnavailable.push(issue.identifier || issue.id);
         hold(issue, reason);
       } else {
-        const priorRetry = state.usageRetries?.[issue.id];
         const usage = decideUsageRetry(run, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name);
         const identifier = issue.identifier || issue.id;
         if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
@@ -858,16 +871,7 @@ export async function sweepOnce(options = {}) {
             hold(issue, 'quota_evidence_changed');
             continue;
           }
-          const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
-          if (applyUsageRetry) {
-            // Persist before the write so an interrupted sweep cannot repeat this attempt.
-            state.usageRetries ??= {};
-            state.usageRetries[issue.id] = { count: entry.attempt, runId: run.id };
-            saveSweeperState(stateFile, state);
-            if (!(await writeStatus(checked.current, 'todo', 'usage_retry'))) continue;
-            report.requeued.push(issue.id);
-          }
-          report.usageRetries.push(entry);
+          reconcileWake(checked.current, 'usage_retry', checked.run.id);
         }
         if (usage) continue;
       }
@@ -881,9 +885,8 @@ export async function sweepOnce(options = {}) {
       const targetDate = deferLabel.split(':')[1];
       if (todayAwst >= targetDate) {
         const checked = await checkWake(issue);
-        if (checked && issueLabels(checked.current).includes(deferLabel) &&
-            (dryRun || await writeStatus(checked.current, 'todo', 'unsnooze'))) {
-          report.unsnoozed.push(issue.id);
+        if (checked && issueLabels(checked.current).includes(deferLabel)) {
+          reconcileWake(checked.current, 'unsnooze', checked.run?.id);
         }
         continue;
       }
@@ -902,19 +905,11 @@ export async function sweepOnce(options = {}) {
       }
     }
 
-    // 2c. Re-wake stale agent work / escalate everything else that is going stale.
+    // 2c. Report stale wake candidates / escalate everything else that is going stale.
     const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue);
     if (decision.action === 'rewake') {
       const checked = await checkWake(issue);
-      if (!checked) continue;
-      const rw = state.rewakes[issue.id] || { count: 0, lastAt: 0 };
-      if (!dryRun) {
-        // A clean stale re-wake still needs backlog -> todo. Never finish an unverified bounce.
-        const parked = await writeStatus(checked.current, 'backlog', 'rewake');
-        if (!parked || !(await checkWake(parked, checked)) || !(await writeStatus(parked, 'todo', 'rewake'))) continue;
-        state.rewakes[issue.id] = { count: rw.count + 1, lastAt: nowMs };
-      }
-      report.rewoken.push({ issueId: issue.id, identifier: issue.identifier, agentId: issue.assigneeAgentId, attempt: rw.count + 1 });
+      if (checked) reconcileWake(checked.current, 'rewake', checked.run?.id);
     } else if (decision.action === 'escalate') {
       report.escalated.push({ issueId: issue.id, identifier: issue.identifier, reason: decision.reason });
       if (!state.escalations[issue.id]) {
@@ -1015,11 +1010,12 @@ export async function sweepOnce(options = {}) {
   return report;
 }
 
-const ACTION_FLAG_HINT = 'Pass --daemon or --apply-usage-retry for normal sweep actions, or --apply to close proven issues only.';
+const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to close proven issues only. Wake and retry candidates are report-only.';
 
 /**
  * Command-line options. A one-shot run (no --daemon) with no action flag is a preview, so an
- * unflagged manual run never writes. Normal actions need --daemon or --apply-usage-retry.
+ * unflagged manual run never writes. --apply-usage-retry retains normal sweep actions
+ * for existing callers, but cannot apply a retry.
  */
 export function parseSweeperArgs(argv) {
   const daemon = argv.includes('--daemon');
@@ -1054,7 +1050,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

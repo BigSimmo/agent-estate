@@ -6,7 +6,7 @@
 
 import http from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -29,6 +29,14 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+const MAX_REMOTE_RUNS = 1024;
+const MAX_REMOTE_RUN_FENCES = 16_384;
+const sha = (value) => createHash('sha256').update(value).digest('hex');
+const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const QUEUE_UNCLAIMED = {
+  status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
+  summary: 'queue_unclaimed: worker unavailable before claim',
+};
 
 export const DEFAULT_PC_AGENTS = new Set([
   'codex',
@@ -146,18 +154,34 @@ export class LeaseStore {
       activeLeases: {}, // leaseId -> lease
       revokedLeases: {}, // leaseId -> { reason, revokedAt }
       consumedWakeups: {}, // wakeupId -> timestamp
+      remoteRunFences: Object.create(null), // run ID digest -> true or fixed-outcome metadata
     };
-    if (this.stateFile && existsSync(this.stateFile)) {
+    if (this.stateFile) {
       try {
         const raw = JSON.parse(readFileSync(this.stateFile, 'utf8'));
-        if (raw && typeof raw === 'object') {
-          this.hadExistingState = true;
-          this.state.activeLeases = raw.activeLeases || {};
-          this.state.revokedLeases = raw.revokedLeases || {};
-          this.state.consumedWakeups = raw.consumedWakeups || {};
+        const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+        if (!isRecord(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences))) {
+          throw new Error('invalid lease state');
         }
-      } catch {
-        // start fresh if corrupt
+        for (const [key, fence] of Object.entries(raw.remoteRunFences || {})) {
+          if (!isDigest(key) || (fence !== true &&
+            !(isRecord(fence) && Object.keys(fence).length === 1 && isDigest(fence.queueUnclaimed)))) {
+            throw new Error('invalid remote run fence');
+          }
+          this.state.remoteRunFences[key] = fence;
+        }
+        this.hadExistingState = true;
+        this.state.activeLeases = raw.activeLeases || {};
+        this.state.revokedLeases = raw.revokedLeases || {};
+        this.state.consumedWakeups = raw.consumedWakeups || {};
+        // Carry legacy live lease IDs forward even if the leases are later revoked.
+        for (const lease of Object.values(this.state.activeLeases)) {
+          if (lease?.kind === 'remote_run' && typeof lease.runId === 'string' && lease.runId) {
+            this.state.remoteRunFences[sha(lease.runId)] ??= true;
+          }
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw new Error('lease state unreadable; refusing to discard remote run fences');
       }
     }
   }
@@ -169,6 +193,20 @@ export class LeaseStore {
     const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
     renameSync(tmp, this.stateFile);
+  }
+
+  saveRemoteRunFence(key, value) {
+    const fences = this.state.remoteRunFences;
+    const previous = fences[key];
+    fences[key] = value;
+    try {
+      this.persist();
+    } catch {
+      if (previous === undefined) delete fences[key];
+      else fences[key] = previous;
+      return false;
+    }
+    return true;
   }
 
   getActiveLeases(now = Date.now()) {
@@ -253,6 +291,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     estopFile: userOptions.estopFile ?? estopFile(),
     companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
+    maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
+    maxRemoteRunFences: userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES,
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS,
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
@@ -278,16 +318,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
     remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
     verifyRunToken: userOptions.verifyRunToken ?? null,
   };
-  // runId -> { runId, agentId, agentSlug, issueId, env, tokenHash, status, leaseId, exitCode, summary, updatedAt }
-  // Memory only: lost records require reconciliation, not automatic replay.
+  // Raw env and worker results stay in memory. Only fixed outcomes can be reconstructed after eviction.
   const preferRecovery = new Set();
   const remoteRuns = new Map();
   const pendingRegistrations = new Map();
   const shutdown = new AbortController();
   let pollFence = new AbortController();
   const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
-  const sha = (t) => createHash('sha256').update(String(t)).digest('hex');
-
   const store = new LeaseStore(opts.stateFile);
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
@@ -296,14 +333,24 @@ export function createLeaseSidecarServer(userOptions = {}) {
     clearTimeout(rec.queueTimer);
     rec.queueFence.abort();
     delete rec.env;
-    Object.assign(rec, { status, exitCode, summary, updatedAt: opts.nowFn() });
+    Object.assign(rec, { status, exitCode, summary });
   }
 
   function expireQueued(rec, now = opts.nowFn()) {
-    if (rec.status === 'queued' && rec.queueDeadline <= now) {
-      rec.reason = 'queue_unclaimed';
-      finishRun(rec, 'failed', 75, 'queue_unclaimed: worker unavailable before claim');
+    if (remoteRuns.get(rec.runId) === rec && rec.status === 'queued' && rec.queueDeadline <= now) {
+      rec.reason = QUEUE_UNCLAIMED.reason;
+      finishRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.summary);
+      if (opts.stateFile && store.saveRemoteRunFence(sha(rec.runId), { queueUnclaimed: rec.tokenHash })) {
+        remoteRuns.delete(rec.runId);
+      }
     }
+  }
+
+  function getRemoteRun(runId) {
+    const live = remoteRuns.get(runId);
+    if (live || !runId) return live;
+    const saved = store.state.remoteRunFences[sha(runId)];
+    if (saved?.queueUnclaimed) return { runId, tokenHash: saved.queueUnclaimed, ...QUEUE_UNCLAIMED };
   }
 
   function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
@@ -635,7 +682,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         store.addLease(lease);
         clearTimeout(rec.queueTimer);
         delete rec.env;
-        Object.assign(rec, { status: 'leased', leaseId, issueId, updatedAt: claimedAt });
+        Object.assign(rec, { status: 'leased', leaseId, issueId });
         if (rec === recovery) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
         // runEnv rides only on this response; it is not persisted with the lease.
@@ -785,7 +832,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
           const runId = String(body?.runId || '');
           if (!runId) return sendJson(res, 400, { error: 'runId_required' });
-          const existing = remoteRuns.get(runId);
+          const existing = getRemoteRun(runId);
           if (existing) {
             if (existing.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
             expireQueued(existing);
@@ -816,19 +863,29 @@ export function createLeaseSidecarServer(userOptions = {}) {
             env.PAPERCLIP_API_KEY = token;
             if (res.destroyed || shutdown.signal.aborted) return;
             // Another authenticated registration may have won while this request was verifying.
-            const registered = remoteRuns.get(runId);
+            const registered = getRemoteRun(runId);
             if (registered) {
               if (registered.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
               expireQueued(registered);
               return sendJson(res, 200, { ok: true, status: registered.status });
             }
+            const runKey = sha(runId);
+            const fences = store.state.remoteRunFences;
+            if (fences[runKey]) return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
+            if (remoteRuns.size >= opts.maxRemoteRuns || (opts.stateFile &&
+              Object.keys(fences).length >= opts.maxRemoteRunFences)) {
+              return sendJson(res, 503, { error: 'remote_run_capacity' });
+            }
+            if (opts.stateFile && !store.saveRemoteRunFence(runKey, true)) {
+              return sendJson(res, 503, { error: 'remote_run_state_unavailable' });
+            }
             const queuedAt = opts.nowFn();
             const rec = {
               runId, agentId: ident.agentId, agentSlug,
               issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
-              env, tokenHash: sha(token), status: 'queued', leaseId: null, exitCode: null, summary: '',
+              env, tokenHash, status: 'queued', leaseId: null, exitCode: null, summary: '',
               timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
-              updatedAt: queuedAt, queueDeadline: queuedAt + opts.queueTtlMs, queueFence: new AbortController(),
+              queueDeadline: queuedAt + opts.queueTtlMs, queueFence: new AbortController(),
             };
             remoteRuns.set(runId, rec);
             if (pending.cancelled) {
@@ -843,7 +900,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         }
         const m = pathname.match(/^\/remote-runs\/([^/]+)(\/cancel)?$/);
         const id = m ? decodeURIComponent(m[1]) : null;
-        const rec = remoteRuns.get(id);
+        const rec = getRemoteRun(id);
         if (!rec) {
           const pending = pendingRegistrations.get(JSON.stringify([id, sha(token)]));
           if (method === 'POST' && m?.[2] && pending) {
@@ -871,10 +928,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
-          if (['done', 'failed', 'cancelled'].includes(rec.status)) {
-            // keep briefly so a re-poll still sees the result, then forget the token
-            if (opts.nowFn() - rec.updatedAt > 10 * 60 * 1000) remoteRuns.delete(rec.runId);
-          }
           return sendJson(res, 200, out);
         }
         return sendJson(res, 405, { error: 'method_not_allowed' });
@@ -1128,7 +1181,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(`[paperclip-lease-sidecar] FATAL: ${err.message}`);
     process.exit(78); // EX_CONFIG
   }
-  const server = createLeaseSidecarServer({ host, port });
+  const server = createLeaseSidecarServer({ host, port, stateFile: process.env.PAPERCLIP_SIDECAR_STATE_FILE || null });
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
   server.listen(port, host, () => {
     console.log(`[paperclip-lease-sidecar] listening on http://${host}:${port}`);

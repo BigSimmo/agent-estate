@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer, request } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CLOUD_RUN_AGENTS, createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
@@ -213,7 +213,144 @@ test('restart fences heartbeats for remote leases whose run record was lost', as
       assert.equal((await call('POST', `/worker-leases/${leaseId}/complete`, {
         token: 'pc-key', body: { exitCode: 0 },
       })).status, 409);
+      assert.equal((await register(call, 'codex', 'restart')).status, 409);
     });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a late first terminal GET preserves the outcome for a retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'late')).status, 202);
+      const lease = (await poll(call, 'pc-key')).json.lease;
+      assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0, summary: 'synthetic result' },
+      })).status, 200);
+      now += 60 * 60 * 1000;
+      assert.equal((await register(call, 'codex', 'full')).status, 503);
+      const result = await runStatus(call, 'late');
+      assert.equal(result.json.summary, 'synthetic result');
+      assert.deepEqual(await runStatus(call, 'late'), result);
+      assert.equal((await register(call, 'codex', 'late')).json.status, 'done');
+      assert.doesNotMatch(readFileSync(opts.stateFile, 'utf8'), /synthetic result/);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'late')).status, 409);
+      assert.equal((await runStatus(call, 'late')).status, 404); // raw result needs reconciliation
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unpolled queue expiry frees a slot without losing the outcome or replay fence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  try {
+    const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, maxRemoteRunFences: 2, queueTtlMs: 80 };
+    const expired = {
+      status: 200,
+      json: { ok: true, runId: 'unpolled', status: 'failed', exitCode: 75,
+        reason: 'queue_unclaimed', summary: 'queue_unclaimed: worker unavailable before claim' },
+    };
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'unpolled')).status, 202);
+      assert.equal((await register(call, 'codex', 'while-full')).status, 503);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal((await register(call, 'codex', 'new-slot')).status, 202);
+      assert.deepEqual(await runStatus(call, 'unpolled'), expired);
+      assert.deepEqual(await register(call, 'codex', 'unpolled'), { status: 200, json: { ok: true, status: 'failed' } });
+      assert.equal((await register(call, 'hermes-cloud', 'unpolled')).status, 403);
+      assert.doesNotMatch(readFileSync(opts.stateFile, 'utf8'), /codex|issue-unpolled|"unpolled"|PAPERCLIP_API_KEY/);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.deepEqual(await runStatus(call, 'unpolled'), expired);
+      assert.equal((await register(call, 'codex', 'unpolled')).json.status, 'failed');
+      assert.equal((await register(call, 'codex', 'durable-full')).status, 503);
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a cancelled queue timer cannot rewrite the result as queue_unclaimed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  try {
+    const opts = { stateFile: join(dir, 'leases.json'), queueTtlMs: 80 };
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'cancelled-before-deadline')).status, 202);
+      const cancel = await call('POST', '/remote-runs/cancelled-before-deadline/cancel', { token: 'codex' });
+      assert.equal(cancel.json.status, 'cancelled');
+      const before = readFileSync(opts.stateFile, 'utf8');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(readFileSync(opts.stateFile, 'utf8'), before);
+      assert.equal((await runStatus(call, 'cancelled-before-deadline')).json.status, 'cancelled');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('shutdown leaves the queued run fenced without a post-close timer write', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  try {
+    const opts = { stateFile: join(dir, 'leases.json'), queueTtlMs: 80 };
+    let before;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'closing')).status, 202);
+      before = readFileSync(opts.stateFile, 'utf8');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(readFileSync(opts.stateFile, 'utf8'), before);
+    await withSidecar(opts, async (call) => {
+      assert.equal((await runStatus(call, 'closing')).status, 404);
+      assert.equal((await register(call, 'codex', 'closing')).status, 409);
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('failed durable admission does not queue a run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const parent = join(dir, 'state');
+  try {
+    await withSidecar({ stateFile: join(parent, 'leases.json') }, async (call) => {
+      writeFileSync(parent, 'synthetic file blocks state directory');
+      assert.equal((await register(call, 'codex', 'write-failed')).json.error, 'remote_run_state_unavailable');
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+      rmSync(parent);
+      assert.equal((await register(call, 'codex', 'write-failed')).status, 202);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a failed archive write keeps the uncollected outcome in memory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const parent = join(dir, 'state');
+  const moved = join(dir, 'moved');
+  try {
+    mkdirSync(parent);
+    const opts = { stateFile: join(parent, 'leases.json'), maxRemoteRuns: 1, queueTtlMs: 80 };
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'archive-failed')).status, 202);
+      renameSync(parent, moved);
+      writeFileSync(parent, 'synthetic file blocks archive');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      rmSync(parent);
+      renameSync(moved, parent);
+      assert.equal((await runStatus(call, 'archive-failed')).json.reason, 'queue_unclaimed');
+      assert.equal((await register(call, 'codex', 'archive-failed')).json.status, 'failed');
+      assert.equal((await register(call, 'codex', 'still-full')).json.error, 'remote_run_capacity');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unreadable fence state fails closed on restart', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  try {
+    const stateFile = join(dir, 'leases.json');
+    for (const invalid of ['{"remoteRunFences":', '{"remoteRunFences":null}', '{"remoteRunFences":{"invalid":true}}']) {
+      writeFileSync(stateFile, invalid);
+      assert.throws(() => createLeaseSidecarServer({ stateFile, workerKeys }), /refusing to discard remote run fences/);
+      assert.equal(readFileSync(stateFile, 'utf8'), invalid);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

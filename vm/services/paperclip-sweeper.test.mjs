@@ -149,7 +149,46 @@ test('timeouts never replay, even with quota text or a due defer label', async (
   assert.equal(decideUsageRetry(limited, undefined, options.nowMs), null);
 });
 
-test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
+const pending = (issue, action, runId = null, reason = 'atomic_wake_unavailable') => ({
+  issueId: issue.id, identifier: issue.identifier || issue.id, action, sourceStatus: issue.status, runId, reason,
+  nextStep: 'Verify the issue, lease, and wake/run history before any manual action.',
+});
+
+test('interrupted runs with stale 429 text and explicit Josh holds are not retry candidates', async (t) => {
+  const cases = [
+    ['exit-124', {}, { exitCode: 124 }, 'run_timed_out'],
+    ['exit-143', {}, { exitCode: 143 }, 'execution_uncertain_or_held'],
+    ['lease-lost', {}, { errorCode: 'lease lost' }, 'execution_uncertain_or_held'],
+    ['shutdown', {}, { reason: 'worker_shutdown' }, 'execution_uncertain_or_held'],
+    ['needs-josh', { labels: [{ name: 'needs-josh' }] }, {}, 'execution_uncertain_or_held'],
+    ['kv-needs-josh', { kvLabels: { needs: 'josh' } }, {}, 'execution_uncertain_or_held'],
+  ];
+  const issues = cases.map(([id, fields]) => ({ ...blockedIssue, ...fields, id }));
+  const runs = cases.map(([id, , fields]) => ({ ...run, id: `run-${id}`, issueId: id,
+    stderrExcerpt: 'HTTP 429; retry after 1 minute', ...fields }));
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/heartbeat-runs': runs,
+    ...Object.fromEntries(issues.flatMap((issue, i) => [[`/api/issues/${issue.id}`, issue],
+      [`/api/issues/${issue.id}/runs`, [runs[i]]]])),
+  });
+  const messages = [];
+  const result = await sweepOnce({ ...options, applyUsageRetry: true,
+    notify: (message) => { messages.push(message); return { sent: true }; } });
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.usageRetries, []);
+  assert.deepEqual(result.requeued, []);
+  assert.deepEqual(result.replayHeld, cases.map(([issueId, , , reason]) => ({ issueId, reason })));
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /run_timed_out/);
+  assert.deepEqual(result.pendingReconciliation, []);
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
+  for (const interrupted of runs.slice(0, 4)) {
+    assert.equal(decideUsageRetry(interrupted, undefined, options.nowMs), null, interrupted.id);
+  }
+});
+
+test('clean quota eligibility stays pending in preview, default, and opted-in sweeps', async (t) => {
   let current = blockedIssue;
   const { options, writes } = await mockSweep(t, {
     '/api/companies/company/issues': [blockedIssue],
@@ -157,21 +196,25 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
     '/api/issues/task-1/runs': [{ ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' }],
   });
   const preview = await sweepOnce({ ...options, dryRun: true, applyUsageRetry: true });
-  assert.deepEqual(preview.usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
+  assert.deepEqual(preview.usageRetries, []);
+  assert.deepEqual(preview.pendingReconciliation, [pending(blockedIssue, 'usage_retry', run.id)]);
   assert.deepEqual(writes(), []);
   assert.equal(existsSync(options.stateFile), false);
 
   const defaultRun = await sweepOnce(options);
-  assert.deepEqual(defaultRun.usageRetries, [{ identifier: 'JOSA-1', attempt: 1 }]);
+  assert.deepEqual(defaultRun.usageRetries, []);
+  assert.deepEqual(defaultRun.pendingReconciliation, preview.pendingReconciliation);
   assert.deepEqual(writes(), []);
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 
   const applied = await sweepOnce({ ...options, applyUsageRetry: true });
-  assert.deepEqual(applied.requeued, [blockedIssue.id]);
-  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
-  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries[blockedIssue.id].count, 1);
-  assert.deepEqual((await sweepOnce({ ...options, applyUsageRetry: true })).usageRetries, []);
-  assert.equal(writes().length, 1);
+  assert.deepEqual(applied.requeued, []);
+  assert.deepEqual(applied.usageRetries, []);
+  assert.deepEqual(applied.pendingReconciliation, preview.pendingReconciliation);
+  assert.deepEqual(writes(), []);
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
+  assert.deepEqual((await sweepOnce({ ...options, applyUsageRetry: true })).pendingReconciliation, preview.pendingReconciliation);
+  assert.deepEqual(writes(), []);
 });
 
 test('wake paths do not bypass a current lock, recovery hold, newer run, or unavailable execution state', async (t) => {
@@ -215,7 +258,7 @@ test('wake paths do not bypass a current lock, recovery hold, newer run, or unav
   });
 });
 
-test('default sweep re-wakes and escalates stale work without the old Telegram digest', async (t) => {
+test('default sweep holds a clean stale wake and still escalates without the old Telegram digest', async (t) => {
   const issue = { id: 'stale', identifier: 'JOSA-2', assigneeAgentId: 'agent', status: 'in_progress', updatedAt: '2026-12-05T00:30:00Z' };
   let current = issue;
   const activeLeases = [{ leaseId: 'expired', issueId: 'leased', expiresAt: 0 }];
@@ -234,12 +277,11 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
     rewakes: { exhausted: { count: 3 } }, escalations: {}, pendingNotify: [],
   }, notify: (message) => { messages.push(message); return { sent: true }; } };
   const report = await sweepOnce(input);
-  assert.deepEqual(writes(), [
-    ['PATCH', '/api/issues/stale', { status: 'backlog' }],
-    ['PATCH', '/api/issues/stale', { status: 'todo' }],
-  ]);
+  assert.deepEqual(writes(), []);
   assert.deepEqual(report.expiredLeaseCandidates, [{ leaseId: 'expired', issueId: 'leased' }]);
-  assert.deepEqual(report.rewoken.map(({ issueId }) => issueId), ['stale']);
+  assert.deepEqual(report.rewoken, []);
+  assert.deepEqual(report.pendingReconciliation, [pending(issue, 'rewake')]);
+  assert.deepEqual(input.state.rewakes, { exhausted: { count: 3 } });
   assert.equal(report.escalated[0].reason, 'no_progress_after_3_rewakes');
   assert.deepEqual(report.stale48h, ['JOSA-2', 'JOSA-3']);
   assert.deepEqual(report.stale72h, ['JOSA-2', 'JOSA-3']);
@@ -250,7 +292,7 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   assert.equal(messages.length, 1);
 });
 
-test('a misleading 200 or a new checkout after the first wake write does not complete the bounce', async (t) => {
+test('no first wake write can race a new checkout or accept a misleading 200', async (t) => {
   const issues = ['no-change', 'lock-appeared'].map((id) => ({ ...blockedIssue, id, status: 'in_progress', updatedAt: '2026-12-12T01:00:00Z' }));
   const { options, writes } = await mockSweep(t, {
     '/worker-leases/status': { activeLeases: [] },
@@ -260,14 +302,17 @@ test('a misleading 200 or a new checkout after the first wake write does not com
       let current = issue;
       return [`/api/issues/${issue.id}`, (req, body) => {
         if (req.method === 'PATCH' && issue.id === 'lock-appeared') {
-          current = { ...current, status: body.status, executionRunId: 'new' };
+          // The worker takes ownership after the last clean read, just before mutation.
+          current = { ...current, executionRunId: 'new' };
+          current = { ...current, status: body.status };
         }
         return req.method === 'PATCH' ? { status: body.status } : current;
       }];
     })),
   });
   const report = await sweepOnce(options);
-  assert.deepEqual(writes(), issues.map(({ id }) => ['PATCH', `/api/issues/${id}`, { status: 'backlog' }]));
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(report.pendingReconciliation, issues.map((issue) => pending(issue, 'rewake')));
   assert.deepEqual(report.rewoken, []);
   assert.deepEqual(JSON.parse(readFileSync(options.stateFile)).rewakes, {});
 });
@@ -287,7 +332,7 @@ test('a newer terminal run behind an older quota row still prevents replay', asy
   assert.deepEqual(result.replayHeld, [{ issueId: blockedIssue.id, reason: 'run_history_out_of_order' }]);
 });
 
-test('an unconfirmed quota write is not reported or retried for the same run', async (t) => {
+test('a quota write without a receipt is never sent or counted', async (t) => {
   const { options, writes } = await mockSweep(t, {
     '/api/companies/company/issues': [blockedIssue],
     '/api/issues/task-1': (req) => req.method === 'PATCH' ? { status: 'todo' } : blockedIssue,
@@ -296,12 +341,39 @@ test('an unconfirmed quota write is not reported or retried for the same run', a
   const result = await sweepOnce({ ...options, applyUsageRetry: true });
   assert.deepEqual(result.usageRetries, []);
   assert.deepEqual(result.requeued, []);
-  assert.deepEqual(result.unconfirmedWrites, [{ issueId: blockedIssue.id, action: 'usage_retry', status: 'todo', httpStatus: 200 }]);
-  await sweepOnce({ ...options, applyUsageRetry: true });
-  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.unconfirmedWrites, []);
+  assert.deepEqual(result.pendingReconciliation, [pending(blockedIssue, 'usage_retry', run.id)]);
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 });
 
-test('a due defer still lifts when clear, but not if a lease appeared after the sweep snapshot', async (t) => {
+test('an ambiguous legacy retry marker and later todo without a receipt do not prove a wake', async (t) => {
+  let current = blockedIssue;
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': () => [current],
+    '/api/issues/task-1': () => current,
+    '/api/issues/task-1/runs': [{ ...run, error: 'HTTP 429; retry after 1 minute' }],
+  });
+  const legacy = { count: 1, runId: run.id };
+  const input = { ...options, applyUsageRetry: true, state: {
+    rewakes: {}, escalations: {}, usageRetries: { [blockedIssue.id]: legacy },
+  } };
+  const first = await sweepOnce(input);
+  assert.deepEqual(first.usageRetries, []);
+  assert.deepEqual(first.pendingReconciliation, [pending(blockedIssue, 'usage_retry', run.id, 'legacy_retry_receipt_unverified')]);
+
+  // An old request (or another actor) may finish later. Status alone cannot attribute it.
+  current = { ...current, status: 'todo', updatedAt: '2026-12-12T05:20:00Z' };
+  const late = await sweepOnce(input);
+  assert.deepEqual(late.pendingReconciliation, [pending(current, 'usage_retry', run.id, 'legacy_retry_receipt_unverified')]);
+  assert.deepEqual(late.usageRetries, []);
+  assert.deepEqual(late.requeued, []);
+  assert.deepEqual(late.rewoken, []);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(JSON.parse(readFileSync(options.stateFile)).usageRetries, { [blockedIssue.id]: legacy });
+});
+
+test('a clean due defer is pending, but a lease appearing after the snapshot holds it', async (t) => {
   const due = { ...blockedIssue, status: 'backlog', labels: ['deferred-until:2026-12-12'] };
   const claimed = { ...due, id: 'claimed' };
   let current = due;
@@ -315,8 +387,9 @@ test('a due defer still lifts when clear, but not if a lease appeared after the 
     '/api/issues/claimed': claimed,
   });
   const result = await sweepOnce(options);
-  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
-  assert.deepEqual(result.unsnoozed, [due.id]);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.unsnoozed, []);
+  assert.deepEqual(result.pendingReconciliation, [pending(due, 'unsnooze')]);
   assert.deepEqual(result.replayHeld, [{ issueId: claimed.id, reason: 'lease_present' }]);
 });
 

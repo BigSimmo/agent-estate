@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createLeaseSidecarServer } from "../../services/paperclip-lease-sidecar.mjs";
 import {
   CLOUD_AGENT_SLUGS, PaperclipCloudWorker, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
   resolveAgentAdapterScript, resolveRunDir, runIsolatedChild,
@@ -27,16 +29,19 @@ const keep = ["PAPERCLIP_RUN_ID","PAPERCLIP_API_KEY","PAPERCLIP_WORKER_LEASE_ID"
 console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(keep.filter(k => k in process.env).map(k => [k, process.env[k]])) }));
 `;
 
+const defaultReceipt = (action, leaseId) => ({ ok: true, action, lease: { leaseId } });
+
 /** A fetch stub for the sidecar: records calls, answers heartbeat/complete/release from the supplied handlers. */
-function fakeSidecar({ heartbeat = () => 200, complete = () => 200, release = () => 200 } = {}) {
+function fakeSidecar({ heartbeat = () => 200, complete = () => 200, release = () => 200, receipt = defaultReceipt } = {}) {
   const calls = [];
   const fetchFn = async (url, init = {}) => {
     const u = new URL(url);
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ method: init.method || "GET", path: u.pathname, search: u.search, body, auth: init.headers?.authorization });
-    const hit = /\/worker-leases\/[^/]+\/(heartbeat|complete|release)$/.exec(u.pathname)?.[1];
-    const status = hit === "heartbeat" ? heartbeat() : hit === "complete" ? complete() : hit === "release" ? release() : 200;
-    return { status, ok: status >= 200 && status < 300, json: async () => ({}) };
+    calls.push({ method: init.method || "GET", path: u.pathname, search: u.search, body,
+      bytes: Buffer.byteLength(init.body ?? ""), auth: init.headers?.authorization, redirect: init.redirect });
+    const [, id, action] = /\/worker-leases\/([^/]+)\/(heartbeat|complete|release)$/.exec(u.pathname) ?? [];
+    const status = action === "heartbeat" ? heartbeat() : action === "complete" ? complete() : action === "release" ? release() : 200;
+    return { status, ok: status >= 200 && status < 300, json: async () => receipt(action, decodeURIComponent(id ?? "")) };
   };
   return { calls, fetchFn, of: (kind) => calls.filter((c) => c.path.endsWith(`/${kind}`)) };
 }
@@ -107,6 +112,7 @@ test("a remote run executes the adapter with the run's identity and a clean env,
     const worker = makeWorker(sb, { fetchFn: side.fetchFn });
     const r = await worker.executeLease(remoteLease(), { issue: { identifier: "JOSA-560" } });
     assert.equal(r.status, "completed");
+    assert.equal(r.closed, true);
     assert.equal(r.exitCode, 0);
     const complete = side.of("complete")[0];
     assert.equal(complete.auth, `Bearer ${SECRET_TOKEN}`);
@@ -203,8 +209,53 @@ test("a 410 on complete is treated as fenced", async () => {
     const r = await worker.executeLease(remoteLease());
     assert.equal(r.status, "fenced");
     assert.equal(r.fencedStatus, 410);
+    assert.equal(r.closed, false);
+    assert.equal(existsSync(r.runDir), true);
+    assert.equal(side.of("complete").length, 1);
+    assert.equal(side.of("release").length, 0);
   } finally { sb.done(); }
 });
+
+for (const [name, options, status, statusCode] of [
+  ["413", { complete: () => 413 }, "completion_unresolved", 413],
+  ["409", { complete: () => 409 }, "fenced", 409],
+  ["502", { complete: () => 502 }, "completion_unresolved", 502],
+  ["redirect", { complete: () => 307 }, "completion_unresolved", 307],
+  ["accepted but not completed", { complete: () => 202 }, "completion_unresolved", 202],
+  ["empty", { complete: () => 204, receipt: () => undefined }, "completion_unresolved", 204],
+  ["malformed JSON", { receipt: () => { throw new SyntaxError("raw-response-marker"); } }, "completion_unresolved", 200],
+  ["missing lease", { receipt: () => ({ ok: true, action: "complete" }) }, "completion_unresolved", 200],
+  ["wrong lease", { receipt: () => defaultReceipt("complete", "other-lease") }, "completion_unresolved", 200],
+  ["wrong action", { receipt: () => defaultReceipt("release", "lease-1") }, "completion_unresolved", 200],
+  ["negative receipt", { receipt: () => ({ ...defaultReceipt("complete", "lease-1"), ok: false }) }, "completion_unresolved", 200],
+  ["transport error", { complete: () => { throw new Error("raw-response-marker"); } }, "completion_unresolved", null],
+]) {
+  test(`completion ${name} is not closed and keeps evidence without replay`, async () => {
+    const sb = sandbox();
+    try {
+      const side = fakeSidecar(options);
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+      const r = await worker.executeLease(remoteLease(), {
+        runnerOverride: ({ runDir }) => {
+          writeFileSync(join(runDir, "evidence"), "synthetic evidence");
+          return { exitCode: 0, stdout: "synthetic-output-marker" };
+        },
+      });
+      assert.equal(r.status, status);
+      assert.equal(r.statusCode, statusCode);
+      assert.equal(r.exitCode, 0);
+      assert.equal(r.closed, false);
+      assert.equal(r.runDirPreserved, true);
+      assert.equal(existsSync(join(r.runDir, "evidence")), true);
+      assert.deepEqual(worker.preservedRunDirs, [r.runDir]);
+      assert.equal(side.of("complete").length, 1);
+      assert.equal(side.of("complete")[0].redirect, "error");
+      assert.equal(side.of("release").length, 0);
+      assert.match(worker.logs.join("\n"), /completion unresolved/);
+      assert.doesNotMatch(worker.logs.join("\n"), /raw-response-marker|synthetic-output-marker/);
+    } finally { sb.done(); }
+  });
+}
 
 test("ESTOP appearing mid-run stops the child without waiting for the sidecar", async () => {
   const sb = sandbox();
@@ -244,7 +295,7 @@ test("poll: 204 is idle, an error status is reported, a lease is executed", asyn
         const r = responses.shift();
         return { status: r.status, ok: r.status < 300, json: async () => r.body };
       }
-      return { status: 200, ok: true, json: async () => ({}) };
+      return { status: 200, ok: true, json: async () => defaultReceipt("complete", "lease-1") };
     };
     const worker = makeWorker(sb, { fetchFn });
     assert.equal((await worker.pollOnce()).status, "idle");
@@ -267,6 +318,127 @@ test("a result that matches the patient-details filter is withheld and the run d
     assert.equal(body.exitCode, 1);
     assert.doesNotMatch(body.summary, /Citizen|A1234567/);
   } finally { sb.done(); }
+});
+
+test("completion cap counts serialized UTF-8 bytes and withholds all stdout one byte over the limit", async () => {
+  const sb = sandbox();
+  try {
+    const limit = 256 * 1024;
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn, workerId: 'fixture-🌷-"' });
+    const lease = remoteLease();
+    const runDir = resolveRunDir({ runsDir: sb.runs, issueKey: lease.identifier, runId: lease.runId });
+    const prefix = '🌷\n"\\'.repeat(20_000);
+    const headBytes = Buffer.byteLength(JSON.stringify({ workerId: worker.workerId, exitCode: 0, worktreePath: runDir, summary: prefix }));
+    const remaining = limit - headBytes;
+    const fits = prefix + "🌷".repeat(Math.floor(remaining / 4)) + ".".repeat(remaining % 4);
+    const run = (stdout) => worker.executeLease(lease, { runnerOverride: () => ({ exitCode: 0, stdout }) });
+
+    const exact = await run(fits);
+    assert.equal(side.of("complete")[0].bytes, limit);
+    assert.ok(side.of("complete")[0].body.summary === fits, "exactly fitting stdout is unchanged");
+    assert.equal(exact.closed, true);
+    assert.equal(existsSync(exact.runDir), false);
+
+    const over = await run(`${fits}b`);
+    const sent = side.of("complete")[1];
+    assert.ok(sent.bytes <= limit, `wire body was ${sent.bytes} bytes`);
+    assert.match(sent.body.summary, /withheld.*size limit/i);
+    assert.doesNotMatch(sent.body.summary, /🌷|aaaa/);
+    assert.equal(sent.body.exitCode, 0, "withholding output does not change the adapter outcome");
+    assert.equal(over.closed, true);
+    assert.equal(over.status, "withheld");
+    assert.equal(existsSync(over.runDir), true);
+    assert.equal(side.of("complete").length, 2, "one POST per run");
+  } finally { sb.done(); }
+});
+
+test("oversized stdout still goes through the patient-details filter before size withholding", async () => {
+  const sb = sandbox();
+  try {
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease(), {
+      runnerOverride: () => ({ exitCode: 0, stdout: `Patient name: Synthetic Example, UMRN A1234567\n${"🌷".repeat(70_000)}` }),
+    });
+    const sent = side.of("complete")[0];
+    assert.equal(r.status, "withheld");
+    assert.equal(r.closed, true);
+    assert.equal(sent.body.exitCode, 1);
+    assert.match(sent.body.summary, /patient-details filter/);
+    assert.doesNotMatch(sent.body.summary, /Example|A1234567|🌷/);
+    assert.ok(sent.bytes <= 256 * 1024);
+  } finally { sb.done(); }
+});
+
+test("an oversized completion envelope alone is never sent", async () => {
+  const sb = sandbox();
+  try {
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn, workerId: "🌷".repeat(70_000) });
+    const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+    assert.equal(side.calls.length, 0);
+    assert.equal(r.status, "completion_unresolved");
+    assert.equal(r.reason, "completion_body_too_large");
+    assert.equal(r.closed, false);
+    assert.equal(existsSync(r.runDir), true);
+  } finally { sb.done(); }
+});
+
+test("boot housekeeping does not reap an old run with an unresolved completion", async () => {
+  const sb = sandbox();
+  try {
+    const side = fakeSidecar({ complete: () => 413 });
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+    const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    utimesSync(r.runDir, old, old);
+
+    const restarted = makeWorker(sb, { fetchFn: side.fetchFn });
+    assert.deepEqual(restarted.boot().reaped, []);
+    assert.equal(existsSync(r.runDir), true);
+    assert.equal(side.calls.length, 1, "boot does not replay or release the unresolved completion");
+  } finally { sb.done(); }
+});
+
+test("the loopback sidecar accepts the withheld completion and records the original exit code", async () => {
+  const sb = sandbox();
+  const runToken = "fixture-run-token";
+  const server = createLeaseSidecarServer({
+    paperclipHost: "127.0.0.1", paperclipPort: 1, remoteRunsOnly: true,
+    automationKey: "", workerToken: "", workerTokenExpiresAt: "", workerTokenDisabled: true,
+    companyId: "fixture", estopFile: join(sb.root, "ESTOP"),
+    verifyRunToken: async (token) => token === runToken ? { agentId: "hermes-cloud" } : null,
+    workerKeys: {
+      hasKeys: () => true,
+      match: (token) => token === SECRET_TOKEN ? { ok: true, keyId: "fixture", profile: "cloud" } : { ok: false },
+    },
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const sidecarUrl = `http://127.0.0.1:${server.address().port}`;
+    const headers = { authorization: `Bearer ${runToken}`, "content-type": "application/json" };
+    const registered = await fetch(`${sidecarUrl}/remote-runs`, {
+      method: "POST", headers, body: JSON.stringify({ runId: "fixture-run", env: { PAPERCLIP_TASK_ID: "fixture-issue" } }),
+    });
+    assert.equal(registered.status, 202);
+    await registered.json();
+    const worker = makeWorker(sb, { sidecarUrl, pollWaitSec: 0 });
+    const r = await worker.pollOnce({ runnerOverride: () => ({ exitCode: 0, stdout: "🌷".repeat(70_000) }) });
+    assert.equal(r.status, "withheld");
+    assert.equal(r.closed, true);
+    const res = await fetch(`${sidecarUrl}/remote-runs/fixture-run`, { headers });
+    assert.equal(res.status, 200);
+    const state = await res.json();
+    assert.equal(state.status, "done");
+    assert.equal(state.exitCode, 0);
+    assert.match(state.summary, /withheld.*size limit/i);
+    assert.doesNotMatch(state.summary, /🌷/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    sb.done();
+  }
 });
 
 test("shutdown stops a running child and hands the lease back as released", async () => {
