@@ -44,6 +44,13 @@ const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
 const STATUS_CHECK_RESERVE_MS = 80_000;
 const DISPATCH_KILL_RESERVE_MS = 50_000;
 const REPORT_RESERVE_MS = 30_000;
+// One stat per poll. A missing dispatch script does not wait in this process and
+// does not close the issue. The next poll stats again and runs as soon as the file is back.
+export function hermesDispatchPoll({ scriptPresent, pending = false } = {}) {
+  if (scriptPresent) return { action: "run", recheckNextPoll: false, useApi: Boolean(pending) };
+  return { action: "recheck-next-poll", recheckNextPoll: true, useApi: false };
+}
+
 export function cloudWaitBudget(remainingMs) {
   return {
     waitSeconds: Math.max(5, Math.min(CLOUD_WAIT_SECONDS, Math.floor((remainingMs - STATUS_CHECK_RESERVE_MS) / 1000))),
@@ -302,19 +309,22 @@ export async function reportCloudResult(brief, {
         withoutCompletionProof(reply).slice(0, 3000))
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
-  const disposition = received && !(pending && pendingDispatch)
+  // A missing dispatch script is retried on the next poll. It does not block the issue.
+  const scriptMissing = dispatchAvailable === false && !received && !useApi;
+  const disposition = scriptMissing ? undefined : received && !(pending && pendingDispatch)
     ? (evidence ? "done" : undefined) : (pending || res || inboxStale) ? "blocked" : undefined;
-  const reported = await reportRunResult(brief.issue, envelope ? `${envelope}\n${note}` : note, disposition, {
+  const published = scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note;
+  const reported = await reportRunResult(brief.issue, envelope ? `${envelope}\n${published}` : published, disposition, {
     wakeReason: brief.wakeReason,
     agentName: "hermes-cloud",
     inlineProofOnly: true,
     suppressFallbackComment: true,
   });
-  const exitCode = (received && !pending && (!brief.issue || reported)) ||
+  const exitCode = scriptMissing ? (reported ? 0 : 1) : (received && !pending && (!brief.issue || reported)) ||
     (brief.issue && reported && (pending || disposition === "blocked")) ? 0 : 1;
-  const outcome = brief.issue && !reported ? "report_failed" : received && !pending ? "result_received" :
+  const outcome = scriptMissing ? "recheck_next_poll" : brief.issue && !reported ? "report_failed" : received && !pending ? "result_received" :
     res?.timedOut ? "timed_out" : "unverified";
-  return { note, transport, reported, exitCode, outcome };
+  return { note: published, transport, reported, exitCode, outcome };
 }
 
 // Headers can block a new send across seats, but only the originating seat's
@@ -627,11 +637,11 @@ async function main() {
   // this invocation has not submitted work. An uncertain submit is reconciled.
   // 13 Dec 2026: under 100% CPU one 25 s health check timed out while the API itself was fine (it answers in
   // about 2 s when the PC is not starved), sending work to the inbox fallback. Try twice before falling back.
-  if (pendingDispatch && !dispatchAvailable) {
-    process.stderr.write('Pending Cloud run cannot be checked; inbox fallback deferred.\n');
-    process.exit(1);
+  const dispatchPoll = hermesDispatchPoll({ scriptPresent: dispatchAvailable, pending: Boolean(pendingDispatch) });
+  if (dispatchPoll.recheckNextPoll && pendingDispatch) {
+    process.stderr.write('Pending Cloud run cannot be checked yet; the next poll will recheck the dispatch script.\n');
   }
-  let useApi = Boolean(pendingDispatch);
+  let useApi = dispatchPoll.useApi;
   for (const healthTimeoutMs of !pendingDispatch && dispatchAvailable ? [25_000, 45_000] : []) {
     const preflight = await execChecked({
       executable: POWERSHELL_EXE,
@@ -666,7 +676,9 @@ async function main() {
     allowEnvTimeoutOverride: false,
     streamOutput: false,
   });
-  if (pendingDispatch) {
+  if (pendingDispatch && dispatchPoll.recheckNextPoll) {
+    // The script is not here. Do not call it, and do not send the plan by inbox.
+  } else if (pendingDispatch) {
     // Status only, including on error: never send the plan again or try the inbox here.
     res = await readCloudStatus(pendingDispatch.runId, 30_000);
     const observed = parseReceipt(res.stdout);
@@ -802,7 +814,7 @@ async function main() {
     return true;
   };
   if (pendingApproval(receipt)) await relayIfCovered();
-  if (acceptedRunId && !verifiedCloudResult(res, receipt, useApi)) {
+  if (!dispatchPoll.recheckNextPoll && acceptedRunId && !verifiedCloudResult(res, receipt, useApi)) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
     const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS - REPORT_RESERVE_MS);
     for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {

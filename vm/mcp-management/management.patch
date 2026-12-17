@@ -23,7 +23,7 @@ new file mode 100644
 index 0000000..d478470
 --- /dev/null
 +++ b/server/src/services/public-mcp/management-core.ts
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,99 @@
 +// Installed beside contracts.ts. Only caller-authorised, fixed API routes are used.
 +import type { ApiDispatch } from "./contracts.js";
 +
@@ -89,6 +89,12 @@ index 0000000..d478470
 +    operator: { runtime: root + "/runtime", permissions: root + "/permissions",
 +      connections: origin + "/assistant-connections" },
 +  };
++  if (typeof a.requestId === "string" && a.requestId) {
++    const receipts = Array.isArray(agent.resetReceipts) ? agent.resetReceipts : [];
++    const hit = receipts.map(record).find(item => item.requestId === a.requestId);
++    result.resetReceipt = { requestId: a.requestId, landed: Boolean(hit),
++      taskKey: typeof hit?.taskKey === "string" ? hit.taskKey : null };
++  }
 +  if (a.provider === "dot" || a.provider === "grok") {
 +    const route = "/companies/" + encodeURIComponent(p.grant.companyId) + path + (a.provider === "dot" ? "/dot-binding" : "/grok-binding");
 +    const raw = record(await read(p, api, route));
@@ -110,8 +116,12 @@ index 0000000..d478470
 +  const {agent, path} = await getAgent(p, a, api);
 +  if (typeof a.taskKey !== "string" || !a.taskKey.trim() || a.taskKey.length > 256) throw Error("A single task key is required");
 +  if (agent.status !== "error" || agent.lifecycleState !== "ready") return { requested: false, status: status(agent.status) };
-+  await api(p, "POST", path + "/runtime-state/reset-session", { taskKey: a.taskKey.trim() });
-+  return { requested: true, requiresReadback: true, jobDispatched: false };
++  const receipts = Array.isArray(agent.resetReceipts) ? agent.resetReceipts : [];
++  if (receipts.map(record).some(item => item.requestId === a.requestId)) {
++    return { requested: false, alreadyLanded: true, requestId: a.requestId, jobDispatched: false };
++  }
++  await api(p, "POST", path + "/runtime-state/reset-session", { taskKey: a.taskKey.trim(), requestId: a.requestId });
++  return { requested: true, requiresReadback: true, requestId: a.requestId, jobDispatched: false };
 +}
 diff --git a/server/src/services/public-mcp/management.ts b/server/src/services/public-mcp/management.ts
 new file mode 100644
@@ -127,7 +137,7 @@ index 0000000..7f76a2e
 +  {
 +    name: "paperclip_agent_health",
 +    description: "Check one agent, reported permissions and OAuth scopes. Set provider for a Dot or Grok Runner only. Check pairing and wake readiness separately from agent status. Follow operator links for pairing codes, permission changes or reconnect. No credential is returned. This is not an execution receipt.",
-+    schema: z.object({ ...company, agentId: z.uuid(), provider: z.enum(["dot", "grok"]).optional() }).strict(),
++    schema: z.object({ ...company, agentId: z.uuid(), provider: z.enum(["dot", "grok"]).optional(), requestId: z.string().min(1).optional() }).strict(),
 +    run: health,
 +  },
 +  {

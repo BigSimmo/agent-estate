@@ -49,7 +49,7 @@ test('the overlay core runs from the patch without an upstream checkout', () => 
     assert.equal(run.status, 0, output);
     assert.match(output, /not proof of work/);
     assert.match(output, /uncertain write never replayed/);
-    assert.match(output, /# pass 9/);
+    assert.match(output, /# pass 10/);
     assert.match(output, /# fail 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
