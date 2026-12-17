@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import {randomUUID} from "node:crypto"
 import {createServer} from "node:http"
 import {boardNotice} from "./board-notice.mjs"
-import {resolvePaperclipTaskBrief} from "./paperclip-run-helper.mjs"
+import {paperclipFetch, resolvePaperclipTaskBrief} from "./paperclip-run-helper.mjs"
 
 const [boardId, companyId, agentId, taskId, id] = Array.from({length:5}, () => randomUUID())
 const params = {boardId, companyId, agentId, taskId}
@@ -87,21 +87,58 @@ test("partial or failed comment responses preserve verified revisions only", asy
   }
 })
 
-test("a hung board read fails closed without a later unhandled rejection", async () => {
+test("a hung board read is cancelled at the deadline", async () => {
   const rejections = []
   const onReject = error => rejections.push(error)
   process.on("unhandledRejection", onReject)
+  let aborted = false
+  let continued = false
   try {
     const started = Date.now()
     const result = await boardNotice({
       ...params,
-      get: () => new Promise((_, reject) => setTimeout(() => reject(Error("late board failure")), 2500)),
+      deadlineMs: 40,
+      get: (_route, options) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          continued = true
+          resolve({ ok: true, body: issue })
+        }, 500)
+        options?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer)
+          aborted = true
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }))
+        }, { once: true })
+      }),
     })
     assert.match(result, /unavailable/)
-    assert.ok(Date.now() - started < 3500)
-    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.equal(aborted, true)
+    assert.ok(Date.now() - started < 400)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(continued, false)
     assert.equal(rejections.length, 0)
   } finally {
     process.off("unhandledRejection", onReject)
+  }
+})
+
+test("paperclipFetch stops a live request when the caller aborts", async () => {
+  const server = createServer(() => {})
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  const savedUrl = process.env.PAPERCLIP_API_URL
+  const savedKey = process.env.PAPERCLIP_API_KEY
+  process.env.PAPERCLIP_API_URL = "http://127.0.0.1:" + server.address().port
+  process.env.PAPERCLIP_API_KEY = "fixture"
+  const controller = new AbortController()
+  try {
+    const started = Date.now()
+    const pending = paperclipFetch("/issues/fixture", { signal: controller.signal })
+    setTimeout(() => controller.abort(), 20)
+    const result = await pending
+    assert.equal(result.ok, false)
+    assert.ok(Date.now() - started < 1000)
+  } finally {
+    process.env.PAPERCLIP_API_URL = savedUrl
+    process.env.PAPERCLIP_API_KEY = savedKey
+    server.close()
   }
 })

@@ -15,7 +15,7 @@ For an absent binding, the owner opens Runtime and selects Pair Dot. Enter the o
 For failed authorisation use the indicated connection settings. OAuth refresh remains with the client. Reconnect only the affected account. One transient read retry is allowed for 502, 503 and 504. No automatic login, expiry bypass or polling loop is included.
 
 Use paperclip_reset_failed_session only after confirming the failed agent, exact task session key, recovery authority and impact on saved session context. It requires paperclip:configure and a unique requestId. The server rechecks its own access rules. It clears the named session on a ready agent in error, permitting a fresh session on the next authorised run. It cannot restart a service or dispatch work. A read and subsequent reset are not an atomic lock. Use a quiet maintenance window.
-If outcome is uncertain, inspect the server receipt and current state. Do not issue a new request ID.
+If the reset response is lost, the next health read can pass the same requestId. A stored receipt says it already landed, and that same request is not sent again. A different requestId still resets.
 The mutation cannot restore the prior conversation. Do not run it as a connectivity test.
 
 ## Rehearsal

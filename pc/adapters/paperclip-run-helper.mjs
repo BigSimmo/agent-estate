@@ -778,8 +778,12 @@ function normalizedApiBase() {
   return trimmed.endsWith("/api") ? trimmed : `${trimmed}/api`;
 }
 
-function httpRequestOnce(urlStr, { method, headers, bodyText, timeoutMs = 12_000 }) {
+function httpRequestOnce(urlStr, { method, headers, bodyText, timeoutMs = 12_000, signal }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      return;
+    }
     const parsedUrl = new URL(urlStr);
     const lib = parsedUrl.protocol === "https:" ? https : http;
     const req = lib.request(
@@ -789,6 +793,7 @@ function httpRequestOnce(urlStr, { method, headers, bodyText, timeoutMs = 12_000
         headers,
         agent: false,
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         let text = "";
@@ -813,11 +818,11 @@ function httpRequestOnce(urlStr, { method, headers, bodyText, timeoutMs = 12_000
   });
 }
 
-export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false } = {}) {
+export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false, signal } = {}) {
   const base = normalizedApiBase();
   const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
   const runId = process.env.PAPERCLIP_RUN_ID?.trim();
-  if (!base || !apiKey) return { ok: false, status: 0, body: null };
+  if (signal?.aborted || !base || !apiKey) return { ok: false, status: 0, body: null };
 
   const headers = {
     Authorization: `${BEARER_PREFIX}${apiKey}`,
@@ -844,6 +849,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         headers,
         bodyText,
         timeoutMs: 12_000,
+        signal,
       });
       let parsed = null;
       try {
@@ -851,12 +857,13 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
       } catch {
         parsed = res.text;
       }
-      if (attempt < maxAttempts && (res.status === 502 || res.status === 503)) {
+      if (attempt < maxAttempts && (res.status === 502 || res.status === 503) && !signal?.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 400));
         continue;
       }
       return { ok: res.ok, status: res.status, body: parsed };
     } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError") return { ok: false, status: 0, body: null };
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 400));
         continue;

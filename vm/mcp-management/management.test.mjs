@@ -77,9 +77,25 @@ test('only a failed session with completed setup can be reset',async()=>{
     assert.equal(v.requested,false);
   }
   const calls=[];
-  const v=await resetFailedSession(p,a,async(_,m,path,body)=>{calls.push(path);if(m==='POST')assert.deepEqual(body,{taskKey:'one'});return m==='GET'?{...agent,status:'error'}:agent});
+  const v=await resetFailedSession(p,a,async(_,m,path,body)=>{calls.push(path);if(m==='POST')assert.deepEqual(body,{taskKey:'one',requestId:'req'});return m==='GET'?{...agent,status:'error'}:agent});
   assert.deepEqual(calls,['/agents/abc','/agents/abc/runtime-state/reset-session']);
-  assert.deepEqual(v,{requested:true,jobDispatched:false,requiresReadback:true});
+  assert.deepEqual(v,{requested:true,jobDispatched:false,requiresReadback:true,requestId:'req'});
+});
+test('a lost reset is confirmed by the next health read and is not sent again', async () => {
+  const receipt = { requestId: 'req', taskKey: 'one' };
+  const seen = await health(p, { ...a, requestId: 'req' }, async () => ({ ...agent, resetReceipts: [receipt] }), origin);
+  assert.deepEqual(seen.resetReceipt, { requestId: 'req', landed: true, taskKey: 'one' });
+  const missing = await health(p, { ...a, requestId: 'other' }, async () => agent, origin);
+  assert.deepEqual(missing.resetReceipt, { requestId: 'other', landed: false, taskKey: null });
+  const { requestId: _requestId, ...withoutRequest } = a;
+  assert.equal((await health(p, withoutRequest, async () => agent, origin)).resetReceipt, undefined);
+  let writes = 0;
+  const again = await resetFailedSession(p, a, async (_p, method) => {
+    if (method === 'POST') writes += 1;
+    return { ...agent, status: 'error', resetReceipts: [receipt] };
+  });
+  assert.equal(writes, 0);
+  assert.deepEqual(again, { requested: false, alreadyLanded: true, requestId: 'req', jobDispatched: false });
 });
 test('uncertain write never replayed',async()=>{
   let writes=0;
