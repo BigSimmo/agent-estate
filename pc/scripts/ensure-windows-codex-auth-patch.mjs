@@ -513,8 +513,8 @@ async function selfTestMode() {
   // 3. Test OAuth discovery advertises offline_access.
   const { mcpDiscoveryDocuments } = await import(pathToFileURL(TARGETS.discovery).href);
   const docs = mcpDiscoveryDocuments({
-    origin: "https://paperclip-hub.joshsimpson.workers.dev",
-    authorizationOrigin: "https://paperclip-hub.joshsimpson.workers.dev",
+    origin: "https://paperclip-mcp.joshsimpson.me",
+    authorizationOrigin: "https://paperclip-mcp.joshsimpson.me",
     profiles: ["personal-mcp"],
   });
   const resourceDoc = docs.find((d) => d.path === "/.well-known/oauth-protected-resource")?.document;
