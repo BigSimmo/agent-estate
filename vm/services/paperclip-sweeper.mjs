@@ -511,7 +511,10 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
     if (cost?.month === dateStr.slice(0, 7)) {
       // A numeric amount alone does not establish full billing coverage.
       const { aud, complete } = cost;
-      if (complete !== true) vm = 'incomplete billing data (AUD 60 cap)';
+      if (complete !== true) {
+        vm = 'incomplete billing data (AUD 60 cap)';
+        if (Number.isFinite(aud) && aud >= 45) vm += ' — 75% warning threshold reached on reported amount';
+      }
       else if (Number.isFinite(aud) && aud >= 0) {
         vm = `AUD ${aud.toFixed(2)} / AUD 60.00${aud >= 45 ? ' — 75% warning threshold reached' : ''}`;
       }

@@ -17,9 +17,19 @@ function sundayVmCostLine(cost) {
 
 test('Sunday cost report labels unverified amounts incomplete instead of displaying a total', () => {
   for (const fields of [{ aud: 0 }, { aud: 0, complete: false }, { aud: 0, complete: 'true' },
-    { aud: 45, complete: false }, { aud: 20 }, { complete: false }]) {
+    { aud: 44.99, complete: false }, { aud: 20 }, { complete: false }]) {
     assert.equal(sundayVmCostLine({ month: '2026-12', ...fields }),
       '- Paperclip VM — incomplete billing data (AUD 60 cap)', JSON.stringify(fields));
+  }
+});
+
+test('partial and legacy VM amounts still warn at the threshold', () => {
+  for (const fields of [{}, { complete: false }]) {
+    for (const aud of [44.99, 45, 61]) {
+      const line = sundayVmCostLine({ month: '2026-12', ...fields, aud });
+      assert.match(line, /incomplete billing data/);
+      assert.equal(line.includes('75% warning'), aud >= 45);
+    }
   }
 });
 

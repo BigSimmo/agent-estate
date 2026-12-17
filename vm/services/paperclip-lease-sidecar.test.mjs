@@ -149,6 +149,24 @@ for (const action of ['complete', 'release']) {
   });
 }
 
+test('Windows and cloud completion codes settle leases without truncating failures', async () => {
+  await withSidecar({}, async (call) => {
+    for (const [slug, token] of [['codex', 'pc-key'], ['hermes-cloud', 'cloud-key']]) {
+      for (const exitCode of [0, 1, 256, 3221225477, -1073741819]) {
+        const id = `${slug}-${exitCode}`;
+        await register(call, slug, id);
+        const lease = (await poll(call, token)).json.lease;
+        const result = await call('POST', `/worker-leases/${lease.leaseId}/complete`, { token, body: { exitCode, summary: 'fixture' } });
+        assert.equal(result.status, 200);
+        const status = (await call('GET', `/remote-runs/${id}`, { token: slug })).json;
+        assert.equal(status.status, exitCode === 0 ? 'done' : 'failed');
+        assert.equal(status.exitCode, exitCode);
+        assert.notEqual((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token })).status, 200);
+      }
+    }
+  });
+});
+
 test('completion needs an explicit valid exit code and the correct worker seat', async () => {
   await withSidecar({}, async (call) => {
     await register(call, 'codex', 'exit');
@@ -156,7 +174,7 @@ test('completion needs an explicit valid exit code and the correct worker seat',
     const complete = (token, body) => call('POST', `/worker-leases/${id}/complete`, { token, body });
     assert.equal((await complete('cloud-key', { exitCode: 0 })).status, 403);
     assert.equal((await complete('pc-key', {})).status, 400);
-    assert.equal((await complete('pc-key', { exitCode: 256 })).status, 400);
+    assert.equal((await complete('pc-key', { exitCode: 4294967296 })).status, 400);
     assert.equal((await complete('pc-key', { exitCode: 0 })).status, 200);
     await call('POST', '/remote-runs/exit/cancel', { token: 'codex' });
     assert.equal((await runStatus(call, 'exit')).json.status, 'done');
@@ -208,8 +226,18 @@ test('queue timer aborts an in-flight lookup without waiting for a status call',
       const result = await Promise.race([polling, new Promise((resolve) => setTimeout(resolve, 1000).unref())]);
       assert.equal(result?.status, 200);
       assert.equal(result.json.lease, null);
-      assert.equal((await runStatus(call, 'stall')).json.exitCode, 124);
+      assert.equal((await runStatus(call, 'stall')).json.exitCode, 75);
     });
+  });
+});
+
+test('a worker available after 61 seconds claims the original run only once', async () => {
+  let now = 1000;
+  await withSidecar({ nowFn: () => now }, async (call) => {
+    await register(call, 'codex', 'busy');
+    now += 61_000;
+    assert.equal((await poll(call, 'pc-key')).json.lease?.runId, 'busy');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
   });
 });
 
@@ -226,7 +254,8 @@ test('queue deadline is checked at status and claim, independently of execution 
     now++;
     const expired = (await runStatus(call, 'status-first')).json;
     assert.equal(expired.status, 'failed');
-    assert.equal(expired.exitCode, 124);
+    assert.equal(expired.exitCode, 75);
+    assert.match(expired.summary, /queue_unclaimed/);
     assert.equal((await poll(call, 'pc-key')).json.lease, null);
     assert.equal((await runStatus(call, 'claim-first')).json.status, 'failed');
     assert.equal((await register(call, 'codex', 'claim-first')).json.status, 'failed');

@@ -25,7 +25,8 @@ const DEFAULT_PAPERCLIP_HOST = '127.0.0.1';
 const DEFAULT_PAPERCLIP_PORT = 3101;
 const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
-const DEFAULT_QUEUE_TTL_MS = 60_000;
+// Allow a second minute of polling on the same registration, never a second dispatch.
+const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 
@@ -300,7 +301,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   function expireQueued(rec, now = opts.nowFn()) {
     if (rec.status === 'queued' && rec.queueDeadline <= now) {
-      finishRun(rec, 'failed', 124, 'queue deadline exceeded before worker claim');
+      finishRun(rec, 'failed', 75, 'queue_unclaimed: worker unavailable before claim');
     }
   }
 
@@ -1028,7 +1029,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const rec = remoteRuns.get(lease.runId);
             if (!rec || rec.status !== 'leased' || rec.leaseId !== leaseId) return rejectStale();
             const code = body?.exitCode;
-            const validCode = Number.isInteger(code) && code >= 0 && code <= 255;
+            const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
             store.releaseLease(leaseId);
             const done = action === 'complete' && code === 0;
