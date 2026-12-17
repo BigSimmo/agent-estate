@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer, request } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CLOUD_RUN_AGENTS, createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
 
 // Run-token verifier stub: the token IS the agent slug, so a test registers a run for any seat.
@@ -40,7 +44,7 @@ async function withSidecar(options, fn) {
     return { status: res.status, json };
   };
   try {
-    await fn(call);
+    await fn(call, server, base);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -49,6 +53,185 @@ async function withSidecar(options, fn) {
 const register = (call, slug, runId) =>
   call('POST', '/remote-runs', { token: slug, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } });
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
+const runStatus = (call, id) => call('GET', `/remote-runs/${id}`, { token: 'codex' });
+
+async function withStalledIssue(fn) {
+  const { promise: hit, resolve } = Promise.withResolvers();
+  const upstream = createServer((req, res) => {
+    if (req.url.startsWith('/api/issues/')) {
+      res.writeHead(200, { 'content-type': 'application/json' }).write('{');
+      resolve(res);
+    } else res.end('[]');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  try { await fn({ paperclipPort: upstream.address().port }, hit); }
+  finally { upstream.closeAllConnections(); await new Promise((resolve) => upstream.close(resolve)); }
+}
+
+test('queue expiry during a stalled issue lookup cannot mint a stale lease', async () => {
+  let now = 1000;
+  await withStalledIssue((options, hit) => withSidecar({ ...options, nowFn: () => now, queueTtlMs: 1000 }, async (call) => {
+    await register(call, 'codex', 'stall');
+    const pending = poll(call, 'pc-key');
+    const res = await hit;
+    now += 1000;
+    const status = await runStatus(call, 'stall');
+    if (!res.destroyed) res.end('}');
+    const result = await pending;
+    assert.equal(status.json.status, 'failed');
+    assert.equal(result.json.lease, null);
+  }));
+});
+
+for (const stop of ['cancel', 'estop', 'shutdown']) {
+  test(`${stop} fences a claim while its issue lookup is stalled`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+    try {
+      await withStalledIssue((options, hit) => withSidecar({ ...options, estopFile: join(dir, 'ESTOP') }, async (call, server) => {
+        await register(call, 'codex', 'stall');
+        const pending = poll(call, 'pc-key');
+        const res = await hit;
+        const action = stop === 'cancel' ? call('POST', '/remote-runs/stall/cancel', { token: 'codex' })
+          : stop === 'estop' ? call('POST', '/admin/estop', { token: 'pc-key', body: { reason: 'synthetic' } })
+          : new Promise((resolve) => server.close(resolve));
+        // Observe the response even on the old code, where cancellation waits for the poll lock.
+        const result = await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 250))]);
+        if (!res.destroyed) res.end('}');
+        await action;
+        assert.equal((result ?? await pending).json?.lease, stop === 'cancel' ? null : undefined);
+        if (stop !== 'cancel') assert.equal((result ?? await pending).status, 503);
+        if (stop === 'cancel') assert.equal((await runStatus(call, 'stall')).json.status, 'cancelled');
+      }));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test('upstream I/O times out even after headers and a partial response', async () => {
+  await withStalledIssue((options, hit) => withSidecar({ ...options, requestTimeoutMs: 35 }, async (call) => {
+    await register(call, 'codex', 'stall');
+    const pending = poll(call, 'pc-key');
+    const res = await hit;
+    const result = await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 250))]);
+    if (!res.destroyed) res.end('}');
+    await pending;
+    assert.equal(result?.json.lease.runId, 'stall'); // optional metadata timed out, not the lease
+  }));
+});
+
+test('inbound body I/O times out before a partial registration can enter the queue', async () => {
+  await withSidecar({ requestTimeoutMs: 35 }, async (call, server, base) => {
+    const result = await new Promise((resolve, reject) => {
+      const req = request(`${base}/remote-runs`, { method: 'POST', headers: { authorization: 'Bearer codex' } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.setTimeout(250, () => req.destroy(new Error('test deadline')));
+      req.write('{"runId":"partial"');
+    });
+    assert.equal(result, 408);
+    assert.equal((await runStatus(call, 'partial')).status, 404);
+  });
+});
+
+for (const action of ['complete', 'release']) {
+  test(`expired lease cannot ${action} before the next poll`, async () => {
+    let now = 1000;
+    await withSidecar({ nowFn: () => now, ttlMs: 50 }, async (call) => {
+      await register(call, 'codex', 'expired');
+      const id = (await poll(call, 'pc-key')).json.lease.leaseId;
+      now += 50;
+      assert.equal((await call('POST', `/worker-leases/${id}/${action}`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      })).status, 409);
+      assert.equal((await runStatus(call, 'expired')).json.status, 'failed');
+    });
+  });
+}
+
+test('completion needs an explicit valid exit code and the correct worker seat', async () => {
+  await withSidecar({}, async (call) => {
+    await register(call, 'codex', 'exit');
+    const id = (await poll(call, 'pc-key')).json.lease.leaseId;
+    const complete = (token, body) => call('POST', `/worker-leases/${id}/complete`, { token, body });
+    assert.equal((await complete('cloud-key', { exitCode: 0 })).status, 403);
+    assert.equal((await complete('pc-key', {})).status, 400);
+    assert.equal((await complete('pc-key', { exitCode: 256 })).status, 400);
+    assert.equal((await complete('pc-key', { exitCode: 0 })).status, 200);
+    await call('POST', '/remote-runs/exit/cancel', { token: 'codex' });
+    assert.equal((await runStatus(call, 'exit')).json.status, 'done');
+  });
+});
+
+test('cancellation during registration verification cannot be overtaken by late authorization', { timeout: 1500 }, async () => {
+  const started = Promise.withResolvers();
+  const authorize = Promise.withResolvers();
+  await withSidecar({ verifyRunToken: async () => { started.resolve(); return authorize.promise; } }, async (call) => {
+    const registration = register(call, 'codex', 'verifying');
+    await started.promise;
+    const bad = await call('POST', '/remote-runs/verifying/cancel', { token: 'wrong' });
+    const cancelled = await call('POST', '/remote-runs/verifying/cancel', { token: 'codex' });
+    authorize.resolve({ agentId: 'codex' });
+    assert.equal(bad.status, 404);
+    assert.equal(cancelled.json.status, 'cancelled');
+    assert.equal((await registration).json.status, 'cancelled');
+    assert.equal((await runStatus(call, 'verifying')).json.status, 'cancelled');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+  });
+});
+
+test('restart fences heartbeats for remote leases whose run record was lost', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  try {
+    const opts = { stateFile: join(dir, 'leases.json') };
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'restart');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await runStatus(call, 'restart')).status, 404);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      })).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('queue timer aborts an in-flight lookup without waiting for a status call', async () => {
+  await withStalledIssue(async (port, started) => {
+    await withSidecar({ ...port, queueTtlMs: 250 }, async (call) => {
+      await register(call, 'codex', 'stall');
+      const polling = poll(call, 'pc-key');
+      await started;
+      const result = await Promise.race([polling, new Promise((resolve) => setTimeout(resolve, 1000).unref())]);
+      assert.equal(result?.status, 200);
+      assert.equal(result.json.lease, null);
+      assert.equal((await runStatus(call, 'stall')).json.exitCode, 124);
+    });
+  });
+});
+
+test('queue deadline is checked at status and claim, independently of execution timeout', async () => {
+  let now = 1000;
+  await withSidecar({ nowFn: () => now, queueTtlMs: 30 }, async (call) => {
+    for (const runId of ['status-first', 'claim-first']) {
+      assert.equal((await call('POST', '/remote-runs', {
+        token: 'codex', body: { runId, timeoutMs: 600_000 },
+      })).status, 202);
+    }
+    now += 29;
+    assert.equal((await runStatus(call, 'status-first')).json.status, 'queued');
+    now++;
+    const expired = (await runStatus(call, 'status-first')).json;
+    assert.equal(expired.status, 'failed');
+    assert.equal(expired.exitCode, 124);
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    assert.equal((await runStatus(call, 'claim-first')).json.status, 'failed');
+    assert.equal((await register(call, 'codex', 'claim-first')).json.status, 'failed');
+  });
+});
 
 test('the cloud seats are exactly hermes-cloud and openclaw-cloud', () => {
   assert.deepEqual([...CLOUD_RUN_AGENTS].sort(), ['hermes-cloud', 'openclaw-cloud']);

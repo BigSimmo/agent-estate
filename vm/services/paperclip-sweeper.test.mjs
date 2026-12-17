@@ -4,10 +4,39 @@ import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideUsageRetry, hasAssigneeProofSinceCheckout, parseSweeperArgs, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, formatMorningBrief, hasAssigneeProofSinceCheckout, parseSweeperArgs, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');
+
+function sundayVmCostLine(cost) {
+  return formatMorningBrief({ issues: [], completed: [], failures: [], agents: [], cost,
+    nowMs: Date.parse('2026-12-13T00:00:00Z') })
+    .split('\n').find((line) => line.startsWith('- Paperclip VM — '));
+}
+
+test('Sunday cost report labels unverified amounts incomplete instead of displaying a total', () => {
+  for (const fields of [{ aud: 0 }, { aud: 0, complete: false }, { aud: 0, complete: 'true' },
+    { aud: 45, complete: false }, { aud: 20 }, { complete: false }]) {
+    assert.equal(sundayVmCostLine({ month: '2026-12', ...fields }),
+      '- Paperclip VM — incomplete billing data (AUD 60 cap)', JSON.stringify(fields));
+  }
+});
+
+test('Sunday cost report preserves confirmed zero and the existing cap warning', () => {
+  for (const [aud, expected] of [[0, '0.00 / AUD 60.00'], [44.99, '44.99 / AUD 60.00'],
+    [45, '45.00 / AUD 60.00 — 75% warning threshold reached']]) {
+    assert.equal(sundayVmCostLine({ month: '2026-12', aud, complete: true }),
+      `- Paperclip VM — AUD ${expected}`);
+  }
+});
+
+test('Sunday cost report never displays missing, stale or invalid data as zero', () => {
+  for (const cost of [undefined, null, {}, { month: '2026-11', aud: 0, complete: true },
+    ...[null, '0', false, -1, Infinity, NaN].map((aud) => ({ month: '2026-12', aud, complete: true }))]) {
+    assert.equal(sundayVmCostLine(cost), '- Paperclip VM — not connected (AUD 60 cap)');
+  }
+});
 
 test('usage limits respect stated and fallback reset times', () => {
   for (const error of ['Usage limit reached; resets 05:20Z', 'Rate limit; resets at 2026-12-12T05:20:00Z',
@@ -67,8 +96,9 @@ async function mockSweep(t, routes = {}) {
     for await (const chunk of req) parts.push(chunk);
     const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
     requests.push([req.method, req.url, body]);
-    const entry = routes[req.url.split('?')[0]] ?? [];
-    const data = typeof entry === 'function' ? entry(req) : entry;
+    const path = req.url.split('?')[0];
+    const entry = routes[path] ?? (path === '/worker-leases/status' ? { activeLeases: [] } : []);
+    const data = typeof entry === 'function' ? entry(req, body) : entry;
     res.statusCode = data.statusCode || 200;
     res.end(JSON.stringify(data));
   });
@@ -85,9 +115,35 @@ async function mockSweep(t, routes = {}) {
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
+test('timeouts never replay, even with quota text or a due defer label', async (t) => {
+  const limited = { ...run, status: 'timed_out', error: 'HTTP 429; retry after 1 minute' };
+  const issues = [blockedIssue,
+    { ...blockedIssue, id: 'active', status: 'in_progress' },
+    { ...blockedIssue, id: 'parked', status: 'backlog', labels: ['deferred-until:2026-12-12'] },
+    { ...blockedIssue, id: 'failed-timeout' },
+  ];
+  const runs = issues.map((issue, i) => ({ ...limited, issueId: issue.id, id: `run-${i}`,
+    ...(issue.id === 'failed-timeout' ? { status: 'failed', errorCode: 'execution_timeout' } : {}) }));
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': runs,
+    ...Object.fromEntries(issues.flatMap((issue, i) => [[`/api/issues/${issue.id}`, issue],
+      [`/api/issues/${issue.id}/runs`, [runs[i]]]])),
+  });
+  const result = await sweepOnce({ ...options, applyUsageRetry: true, notify: () => ({ sent: true }) });
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.requeued, []);
+  assert.deepEqual(result.rewoken, []);
+  assert.deepEqual(result.usageRetries, []);
+  assert.equal(decideUsageRetry(limited, undefined, options.nowMs), null);
+});
+
 test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
+  let current = blockedIssue;
   const { options, writes } = await mockSweep(t, {
     '/api/companies/company/issues': [blockedIssue],
+    '/api/issues/task-1': (_req, body) => (body ? current = { ...current, ...body } : current),
     '/api/issues/task-1/runs': [{ ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' }],
   });
   const preview = await sweepOnce({ ...options, dryRun: true, applyUsageRetry: true });
@@ -108,11 +164,54 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
   assert.equal(writes().length, 1);
 });
 
+test('wake paths do not bypass a current lock, recovery hold, newer run, or unavailable execution state', async (t) => {
+  const stale = { ...blockedIssue, status: 'in_progress', updatedAt: '2026-12-12T01:00:00Z' };
+  const cases = [
+    ['locked', { executionRunId: 'lock' }, []],
+    ['checkout', { checkoutRunId: 'checkout' }, []],
+    ['recovery', { unblockDescriptor: { owner: 'board', reason: 'execution_recovery' } }, []],
+    ['uncertain', {}, [{ ...run, errorCode: 'execution_uncertain', error: 'HTTP 429' }]],
+    ['newer', {}, [{ ...run, id: 'new', status: 'running', createdAt: '2026-12-12T05:19:00Z' }, run]],
+    ['unavailable', {}, { statusCode: 503 }],
+    ['malformed', {}, [{}]],
+    ['fresh-timeout', {}, [{ ...run, status: 'timed_out' }]],
+  ];
+  const issues = cases.map(([id]) => ({ ...stale, id }));
+  const limited = { ...run, error: 'HTTP 429; retry after 1 minute' };
+  const blocked = { ...blockedIssue, id: 'blocked-race' };
+  const deferred = { ...stale, id: 'deferred-race', status: 'backlog', labels: ['deferred-until:2026-12-12'] };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [...issues, blocked, deferred],
+    '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': [{ ...run, issueId: 'newer' }, { ...limited, issueId: blocked.id }],
+    ...Object.fromEntries(cases.flatMap(([id, delta, history]) => [
+      [`/api/issues/${id}`, { ...stale, id, ...delta }], [`/api/issues/${id}/runs`, history],
+    ])),
+    '/api/issues/blocked-race': { ...blocked, executionLockedAt: '2026-12-12T05:19:00Z' },
+    '/api/issues/blocked-race/runs': [limited],
+    '/api/issues/deferred-race': { ...deferred, recoveryHold: true },
+  });
+  const result = await sweepOnce({ ...options, applyUsageRetry: true });
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.rewoken, []);
+  assert.deepEqual(result.requeued, []);
+  assert.deepEqual(result.unsnoozed, []);
+  const reasons = Object.fromEntries(result.replayHeld.map(({ issueId, reason }) => [issueId, reason]));
+  assert.deepEqual(reasons, {
+    locked: 'issue_locked', checkout: 'issue_locked', recovery: 'execution_uncertain_or_held',
+    uncertain: 'execution_uncertain_or_held', newer: 'run_active_or_unknown', unavailable: 'run_history_unavailable',
+    malformed: 'run_history_unavailable', 'fresh-timeout': 'run_timed_out', 'blocked-race': 'issue_locked',
+    'deferred-race': 'execution_uncertain_or_held',
+  });
+});
+
 test('default sweep re-wakes and escalates stale work without the old Telegram digest', async (t) => {
   const issue = { id: 'stale', identifier: 'JOSA-2', assigneeAgentId: 'agent', status: 'in_progress', updatedAt: '2026-12-05T00:30:00Z' };
+  let current = issue;
   const activeLeases = [{ leaseId: 'expired', issueId: 'leased', expiresAt: 0 }];
   const { options, writes } = await mockSweep(t, {
     '/worker-leases/status': { activeLeases },
+    '/api/issues/stale': (_req, body) => (body ? current = { ...current, ...body } : current),
     '/api/companies/company/issues': [
       issue,
       { ...issue, id: 'exhausted', identifier: 'JOSA-3' },
@@ -126,11 +225,11 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   }, notify: (message) => { messages.push(message); return { sent: true }; } };
   const report = await sweepOnce(input);
   assert.deepEqual(writes(), [
-    ['POST', '/admin/force-release', { leaseId: 'expired', issueId: 'leased', reason: 'sweeper_expired_lease' }],
-    ['PATCH', '/api/issues/leased', { status: 'todo' }],
     ['PATCH', '/api/issues/stale', { status: 'backlog' }],
     ['PATCH', '/api/issues/stale', { status: 'todo' }],
   ]);
+  assert.deepEqual(report.expiredLeaseCandidates, [{ leaseId: 'expired', issueId: 'leased' }]);
+  assert.deepEqual(report.rewoken.map(({ issueId }) => issueId), ['stale']);
   assert.equal(report.escalated[0].reason, 'no_progress_after_3_rewakes');
   assert.deepEqual(report.stale48h, ['JOSA-2', 'JOSA-3']);
   assert.deepEqual(report.stale72h, ['JOSA-2', 'JOSA-3']);
@@ -141,10 +240,80 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   assert.equal(messages.length, 1);
 });
 
-test('blocked leases release after successful checks without re-queuing blocked work', async (t) => {
+test('a misleading 200 or a new checkout after the first wake write does not complete the bounce', async (t) => {
+  const issues = ['no-change', 'lock-appeared'].map((id) => ({ ...blockedIssue, id, status: 'in_progress', updatedAt: '2026-12-12T01:00:00Z' }));
+  const { options, writes } = await mockSweep(t, {
+    '/worker-leases/status': { activeLeases: [] },
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }],
+    ...Object.fromEntries(issues.map((issue) => {
+      let current = issue;
+      return [`/api/issues/${issue.id}`, (req, body) => {
+        if (req.method === 'PATCH' && issue.id === 'lock-appeared') {
+          current = { ...current, status: body.status, executionRunId: 'new' };
+        }
+        return req.method === 'PATCH' ? { status: body.status } : current;
+      }];
+    })),
+  });
+  const report = await sweepOnce(options);
+  assert.deepEqual(writes(), issues.map(({ id }) => ['PATCH', `/api/issues/${id}`, { status: 'backlog' }]));
+  assert.deepEqual(report.rewoken, []);
+  assert.deepEqual(JSON.parse(readFileSync(options.stateFile)).rewakes, {});
+});
+
+test('a newer terminal run behind an older quota row still prevents replay', async (t) => {
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [blockedIssue],
+    '/api/issues/task-1': blockedIssue,
+    '/api/issues/task-1/runs': [
+      { ...run, createdAt: '2026-12-12T04:00:00Z', error: 'HTTP 429; retry after 1 minute' },
+      { ...run, id: 'newer', status: 'succeeded', createdAt: '2026-12-12T05:00:00Z' },
+    ],
+  });
+  const result = await sweepOnce({ ...options, applyUsageRetry: true });
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(result.usageRetries, []);
+  assert.deepEqual(result.replayHeld, [{ issueId: blockedIssue.id, reason: 'run_history_out_of_order' }]);
+});
+
+test('an unconfirmed quota write is not reported or retried for the same run', async (t) => {
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [blockedIssue],
+    '/api/issues/task-1': (req) => req.method === 'PATCH' ? { status: 'todo' } : blockedIssue,
+    '/api/issues/task-1/runs': [{ ...run, error: 'HTTP 429; retry after 1 minute' }],
+  });
+  const result = await sweepOnce({ ...options, applyUsageRetry: true });
+  assert.deepEqual(result.usageRetries, []);
+  assert.deepEqual(result.requeued, []);
+  assert.deepEqual(result.unconfirmedWrites, [{ issueId: blockedIssue.id, action: 'usage_retry', status: 'todo', httpStatus: 200 }]);
+  await sweepOnce({ ...options, applyUsageRetry: true });
+  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
+});
+
+test('a due defer still lifts when clear, but not if a lease appeared after the sweep snapshot', async (t) => {
+  const due = { ...blockedIssue, status: 'backlog', labels: ['deferred-until:2026-12-12'] };
+  const claimed = { ...due, id: 'claimed' };
+  let current = due;
+  let reads = 0;
+  const { options, writes } = await mockSweep(t, {
+    '/worker-leases/status': () => ({ activeLeases: ++reads === 1 ? [] : [
+      { leaseId: 'replacement', issueId: claimed.id, expiresAt: Date.parse('2026-12-12T06:00:00Z') },
+    ] }),
+    '/api/companies/company/issues': [due, claimed],
+    '/api/issues/task-1': (_req, body) => (body ? current = { ...current, ...body } : current),
+    '/api/issues/claimed': claimed,
+  });
+  const result = await sweepOnce(options);
+  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
+  assert.deepEqual(result.unsnoozed, [due.id]);
+  assert.deepEqual(result.replayHeld, [{ issueId: claimed.id, reason: 'lease_present' }]);
+});
+
+test('expired blocked leases are report-only, including when a replacement exists', async (t) => {
   const proofIssue = { ...blockedIssue, id: 'proven' };
   const unavailableIssue = { ...blockedIssue, id: 'unavailable' };
-  const { options, requests, writes } = await mockSweep(t, {
+  const { options, writes } = await mockSweep(t, {
     '/worker-leases/status': { activeLeases: [
       { leaseId: 'expired', issueId: blockedIssue.id, expiresAt: 0 },
       { leaseId: 'active', issueId: blockedIssue.id, expiresAt: at('05:21:00') },
@@ -156,16 +325,10 @@ test('blocked leases release after successful checks without re-queuing blocked 
     '/api/issues/unavailable/runs': {},
   });
   const report = await sweepOnce(options);
-  assert.deepEqual(report.forceReleased, ['expired']);
+  assert.deepEqual(report.forceReleased, []);
+  assert.deepEqual(report.expiredLeaseCandidates.map(({ leaseId }) => leaseId), ['expired', 'proven', 'unavailable']);
   assert.deepEqual(report.requeued, []);
-  assert.deepEqual(writes(), [['POST', '/admin/force-release', {
-    leaseId: 'expired', issueId: blockedIssue.id, reason: 'sweeper_expired_lease',
-  }]]);
-  const paths = requests.map(([, url]) => url);
-  for (const check of ['activity', 'comments', 'runs']) {
-    const index = paths.indexOf(`/api/issues/task-1/${check}`);
-    assert.ok(index >= 0 && index < paths.indexOf('/admin/force-release'));
-  }
+  assert.deepEqual(writes(), []);
 });
 
 test('proven closure defaults to preview and reuses stored proof without posting a comment', async (t) => {
@@ -307,7 +470,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
     [route]: ({ method }) => method === 'GET' ? { statusCode: 404 } : { statusCode: 200 },
   });
   const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
-    notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45 } };
+    notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true } };
   await sweepOnce({ ...input, nowMs: nowMs - 1 });
   assert.deepEqual(writes(), []);
   const preview = await sweepOnce({ ...input, dryRun: true });

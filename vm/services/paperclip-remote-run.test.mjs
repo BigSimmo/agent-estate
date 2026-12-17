@@ -5,25 +5,65 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 
-test('a lost run is not automatically submitted a second time', async () => {
-  let registrations = 0;
-  const server = createServer((req, res) => {
-    req.resume();
-    if (req.method === 'POST') {
-      res.writeHead(++registrations === 1 ? 202 : 409).end('{}');
-    } else res.writeHead(404).end('{}');
-  });
+async function runShim(handler, onSpawn) {
+  const server = createServer((req, res) => { req.resume(); handler(req, res); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./paperclip-remote-run.mjs', import.meta.url))], {
-      timeout: 5000, killSignal: 'SIGKILL', env: {
+      timeout: 1500, killSignal: 'SIGKILL', env: {
         PAPERCLIP_REMOTE_RUN_SIDECAR: `http://127.0.0.1:${server.address().port}`,
-        PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture',
+        PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: '80', PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture',
       },
     });
-    const [code] = await once(child, 'close');
-    assert.equal(registrations, 1);
-    assert.equal(code, 4);
-  } finally { server.close(); }
+    onSpawn?.(child);
+    const [code, signal] = await once(child, 'close');
+    assert.equal(signal, null, 'shim must exit without the test kill guard');
+    return code;
+  } finally { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
+}
+
+const queued = (res) => res.writeHead(202).end(JSON.stringify({ ok: true, status: 'queued' }));
+const status = (res, fields) => res.end(JSON.stringify({ ok: true, runId: 'synthetic', ...fields }));
+
+test('a lost run is not automatically submitted a second time', async () => {
+  let registrations = 0;
+  assert.equal(await runShim((req, res) => {
+    if (req.method === 'POST') { registrations++; queued(res); }
+    else res.writeHead(404).end('{}');
+  }), 4);
+  assert.equal(registrations, 1);
 });
+
+for (const [label, fields, code] of [
+  ['confirmed success', { status: 'done', exitCode: 0 }, 0],
+  ['contradictory success', { status: 'done', exitCode: 7 }, 4],
+  ['wrong run', { status: 'done', exitCode: 0, runId: 'other' }, 4],
+  ['exit-code wrap', { status: 'failed', exitCode: 256 }, 1],
+  ['queue timeout', { status: 'failed', exitCode: 124 }, 124],
+]) {
+  test(label, async () => {
+    assert.equal(await runShim((req, res) => {
+      if (req.method === 'POST') queued(res); else status(res, fields);
+    }), code);
+  });
+}
+
+for (const phase of ['register', 'poll', 'cancel']) {
+  test(`shim bounds stalled ${phase} response bodies`, async () => {
+    let child;
+    let registrations = 0;
+    let cancellations = 0;
+    const code = await runShim((req, res) => {
+      if (req.url.endsWith('/cancel')) cancellations++;
+      else if (req.method === 'POST') {
+        registrations++;
+        if (phase !== 'register') return queued(res);
+      } else if (phase === 'cancel') child.kill('SIGTERM');
+      res.writeHead(200).write('{');
+    }, (proc) => { child = proc; });
+    assert.equal(code, phase === 'cancel' ? 143 : 4);
+    assert.equal(registrations, 1);
+    assert.equal(cancellations, 1);
+  });
+}

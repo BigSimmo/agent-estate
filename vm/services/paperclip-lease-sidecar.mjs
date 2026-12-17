@@ -9,6 +9,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   WorkerKeyStore,
   bearerFrom,
@@ -24,6 +25,9 @@ const DEFAULT_PAPERCLIP_HOST = '127.0.0.1';
 const DEFAULT_PAPERCLIP_PORT = 3101;
 const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const DEFAULT_QUEUE_TTL_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 
 export const DEFAULT_PC_AGENTS = new Set([
   'codex',
@@ -56,23 +60,43 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
+    let length = 0;
+    const fail = (statusCode, message) => {
+      cleanup();
+      req.pause();
+      reject(Object.assign(new Error(message), { statusCode, closeConnection: true }));
+    };
+    const onData = (chunk) => {
+      length += chunk.length;
+      if (length > MAX_REQUEST_BODY_BYTES) fail(413, 'request body too large');
+      else chunks.push(chunk);
+    };
+    const onEnd = () => {
+      cleanup();
       if (chunks.length === 0) return resolve({});
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
         reject(Object.assign(new Error('Invalid JSON'), { statusCode: 400 }));
       }
-    });
-    req.on('error', reject);
+    };
+    const onStop = () => fail(503, 'request interrupted');
+    const timer = setTimeout(() => fail(408, 'request body deadline exceeded'), timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onStop);
+      req.off('data', onData).off('end', onEnd);
+    };
+    req.on('data', onData).once('end', onEnd).once('error', (err) => { cleanup(); reject(err); });
+    if (signal.aborted) onStop();
+    else signal.addEventListener('abort', onStop, { once: true });
   });
 }
 
-function httpJson(host, port, method, reqPath, headers = {}, body = null) {
+function requestJson(host, port, method, reqPath, headers, body, signal) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const reqHeaders = { ...headers };
@@ -81,9 +105,10 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
       reqHeaders['content-length'] = String(Buffer.byteLength(payload));
     }
     const req = http.request(
-      { hostname: host, port, method, path: reqPath, headers: reqHeaders },
+      { hostname: host, port, method, path: reqPath, headers: reqHeaders, signal },
       (res) => {
         const chunks = [];
+        res.on('error', reject);
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -228,6 +253,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
+    queueTtlMs: userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS,
+    requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -254,12 +281,33 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Memory only: lost records require reconciliation, not automatic replay.
   const preferRecovery = new Set();
   const remoteRuns = new Map();
+  const pendingRegistrations = new Map();
+  const shutdown = new AbortController();
+  let pollFence = new AbortController();
   const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
   const sha = (t) => createHash('sha256').update(String(t)).digest('hex');
 
   const store = new LeaseStore(opts.stateFile);
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
+
+  function finishRun(rec, status, exitCode, summary) {
+    clearTimeout(rec.queueTimer);
+    rec.queueFence.abort();
+    delete rec.env;
+    Object.assign(rec, { status, exitCode, summary, updatedAt: opts.nowFn() });
+  }
+
+  function expireQueued(rec, now = opts.nowFn()) {
+    if (rec.status === 'queued' && rec.queueDeadline <= now) {
+      finishRun(rec, 'failed', 124, 'queue deadline exceeded before worker claim');
+    }
+  }
+
+  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
+    return requestJson(host, port, method, reqPath, headers, body,
+      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(opts.requestTimeoutMs)]));
+  }
 
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
   function claimScopeFor(worker) {
@@ -290,7 +338,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  async function refreshAgentRoster() {
+  async function refreshAgentRoster(signal) {
     const now = opts.nowFn();
     if (agentCache.expiresAt > now) return;
     const hdrs = automationHeaders();
@@ -299,10 +347,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
       opts.paperclipPort,
       'GET',
       `/api/companies/${encodeURIComponent(opts.companyId)}/agents`,
-      hdrs,
+      hdrs, null, signal,
     );
     if (res.statusCode >= 400) {
-      res = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents', hdrs);
+      res = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents', hdrs, null, signal);
     }
     const list = Array.isArray(res.json)
       ? res.json
@@ -335,7 +383,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return agentCache.slugToUuid.get(idOrSlug) || idOrSlug;
   }
 
-  async function fetchCompanyIssues(hdrs, statusFilter = '') {
+  async function fetchCompanyIssues(hdrs, statusFilter = '', signal) {
     const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
     if (opts.companyId && opts.companyId !== 'default') {
       const compRes = await httpJson(
@@ -343,7 +391,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         opts.paperclipPort,
         'GET',
         `/api/companies/${encodeURIComponent(opts.companyId)}/issues${qs}`,
-        hdrs,
+        hdrs, null, signal,
       );
       if (
         compRes.statusCode < 400 &&
@@ -352,24 +400,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return compRes;
       }
     }
-    return httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', `/api/issues${qs}`, hdrs);
+    return httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', `/api/issues${qs}`, hdrs, null, signal);
   }
 
-  async function reconcileOnBootIfEmpty() {
-    if (bootReconciled) return;
-    bootReconciled = true;
+  async function reconcileOnBootIfEmpty(signal = pollFence.signal) {
+    if (bootReconciled || readEstop(opts.estopFile).active) return;
     if (opts.remoteRunsOnly) return;
     if (store.hadExistingState || Object.keys(store.state.activeLeases).length > 0) return;
 
     const now = opts.nowFn();
-    const issuesRes = await fetchCompanyIssues(automationHeaders(), 'in_progress');
+    const issuesRes = await fetchCompanyIssues(automationHeaders(), 'in_progress', signal);
     const issues = Array.isArray(issuesRes.json)
       ? issuesRes.json
       : Array.isArray(issuesRes.json?.issues)
         ? issuesRes.json.issues
         : [];
 
-    await refreshAgentRoster();
+    await refreshAgentRoster(signal);
+    if (signal.aborted || shutdown.signal.aborted || readEstop(opts.estopFile).active) return;
+    bootReconciled = true;
     for (const issue of issues) {
       if (issue?.status !== 'in_progress') continue;
       const slug = resolveAgentSlug(issue.assigneeAgentId);
@@ -417,12 +466,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return { ok: true };
   }
 
-  async function fetchCandidates(agentFilterSlug) {
-    await refreshAgentRoster();
+  async function fetchCandidates(agentFilterSlug, signal) {
+    await refreshAgentRoster(signal);
     const hdrs = automationHeaders();
     const [issuesRes, wakeupsRes] = await Promise.all([
-      fetchCompanyIssues(hdrs, 'todo,in_review'),
-      httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agent-wakeup-requests?status=queued', hdrs),
+      fetchCompanyIssues(hdrs, 'todo,in_review', signal),
+      httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agent-wakeup-requests?status=queued', hdrs, null, signal),
     ]);
 
     const issues = Array.isArray(issuesRes.json)
@@ -510,9 +559,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return candidates;
   }
 
-  async function tryClaimWork(agentFilter, scope = { agents: null, remoteOnly: false }) {
+  async function tryClaimWork(agentFilter, scope, signal, checkPoll) {
     return withLock(async () => {
-      await reconcileOnBootIfEmpty();
+      checkPoll();
+      await reconcileOnBootIfEmpty(signal);
+      checkPoll();
       const now = opts.nowFn();
       for (const [id, l] of Object.entries(store.state.activeLeases)) {
         if (l.expiresAt <= now) {
@@ -527,6 +578,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const lane = `${scope.profile}:${agentFilterSlug || '*'}`;
       let recovery, ordinary;
       for (const candidate of remoteRuns.values()) {
+        expireQueued(candidate, now);
         if (candidate.status !== 'queued') continue;
         if (agentFilterSlug && candidate.agentSlug !== agentFilterSlug) continue;
         if (scope.agents && !scope.agents.has(candidate.agentSlug)) continue;
@@ -536,13 +588,33 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
       const rec = preferRecovery.has(lane) ? recovery ?? ordinary : ordinary ?? recovery;
       if (rec) {
-        if (rec === recovery) preferRecovery.delete(lane);
-        else preferRecovery.add(lane);
+        const lookupSignal = AbortSignal.any([signal, rec.queueFence.signal]);
+        const env = { ...rec.env };
+        let issueId = rec.issueId;
+        let issue = null;
+        if (!issueId) {
+          // The process adapter does not always export the task id.
+          const rr = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+            `/api/heartbeat-runs/${encodeURIComponent(rec.runId)}`, automationHeaders(), null, lookupSignal).catch(() => null);
+          const snap = rr?.json?.contextSnapshot || rr?.json?.context_snapshot || {};
+          issueId = String(snap.issueId || snap.taskId || '').trim() || null;
+          if (issueId && !env.PAPERCLIP_TASK_ID) env.PAPERCLIP_TASK_ID = issueId;
+          if (!env.PAPERCLIP_WAKE_REASON && snap.wakeReason) env.PAPERCLIP_WAKE_REASON = String(snap.wakeReason);
+        }
+        if (issueId && !lookupSignal.aborted) {
+          const ir = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+            `/api/issues/${encodeURIComponent(issueId)}`, automationHeaders(), null, lookupSignal).catch(() => null);
+          if (ir && ir.statusCode >= 200 && ir.statusCode < 300) issue = ir.json?.issue || ir.json || null;
+        }
+        checkPoll();
+        const claimedAt = opts.nowFn();
+        expireQueued(rec, claimedAt);
+        if (rec.status !== 'queued') return { ok: true, lease: null, issue: null };
         const leaseId = randomUUID();
         const lease = {
           leaseId,
-          issueId: rec.issueId,
-          identifier: rec.issueId,
+          issueId,
+          identifier: issue?.identifier || issueId,
           agentId: rec.agentId,
           agentSlug: rec.agentSlug,
           runId: rec.runId,
@@ -550,45 +622,29 @@ export function createLeaseSidecarServer(userOptions = {}) {
           repo: null,
           status: 'in_progress',
           kind: 'remote_run',
+          workerProfile: scope.profile,
           wakeupId: null,
-          claimedAt: now,
-          lastHeartbeatAt: now,
-          expiresAt: now + opts.ttlMs,
+          claimedAt,
+          lastHeartbeatAt: claimedAt,
+          expiresAt: claimedAt + opts.ttlMs,
           heartbeatIntervalMs: opts.heartbeatIntervalMs,
           timeoutMs: rec.timeoutMs || undefined,
         };
         store.addLease(lease);
-        rec.status = 'leased';
-        rec.leaseId = leaseId;
-        rec.updatedAt = now;
-        let issue = null;
-        if (!rec.issueId) {
-          // The process adapter does not export the task id; read it from the run's context snapshot.
-          const rr = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
-            `/api/heartbeat-runs/${encodeURIComponent(rec.runId)}`, automationHeaders()).catch(() => null);
-          const snap = rr?.json?.contextSnapshot || rr?.json?.context_snapshot || {};
-          const iid = String(snap.issueId || snap.taskId || '').trim();
-          if (iid) {
-            rec.issueId = iid;
-            lease.issueId = iid;
-            lease.identifier = iid;
-            if (!rec.env.PAPERCLIP_TASK_ID) rec.env.PAPERCLIP_TASK_ID = iid;
-          }
-          if (!rec.env.PAPERCLIP_WAKE_REASON && snap.wakeReason) rec.env.PAPERCLIP_WAKE_REASON = String(snap.wakeReason);
-        }
-        if (rec.issueId) {
-          const ir = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
-            `/api/issues/${encodeURIComponent(rec.issueId)}`, automationHeaders()).catch(() => null);
-          if (ir && ir.statusCode >= 200 && ir.statusCode < 300) issue = ir.json?.issue || ir.json || null;
-        }
-        if (issue?.identifier) lease.identifier = issue.identifier;
+        clearTimeout(rec.queueTimer);
+        delete rec.env;
+        Object.assign(rec, { status: 'leased', leaseId, issueId, updatedAt: claimedAt });
+        if (rec === recovery) preferRecovery.delete(lane);
+        else preferRecovery.add(lane);
         // runEnv rides only on this response; it is not persisted with the lease.
-        return { ok: true, lease: { ...lease, runEnv: rec.env }, issue };
+        return { ok: true, lease: { ...lease, runEnv: env }, issue };
       }
       // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
       if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
-      const candidates = await fetchCandidates(agentFilterSlug);
+      const candidates = await fetchCandidates(agentFilterSlug, signal);
       for (const cand of candidates) {
+        checkPoll();
+        const now = opts.nowFn();
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
         const wip = canClaimUnderWip(cand, agentFilterSlug, now);
         if (!wip.ok) continue;
@@ -616,14 +672,16 @@ export function createLeaseSidecarServer(userOptions = {}) {
           !checkoutRes.json?.details?.checkoutRunId &&
           checkoutRes.json?.details?.executionRunId
         ) {
+          checkPoll();
           await httpJson(
             opts.paperclipHost,
             opts.paperclipPort,
             'POST',
             `/api/issues/${encodeURIComponent(cand.issueId)}/admin/force-release`,
             automationHeaders(),
-            { leaseId, reason: 'clear_unclaimed_todo_execution_run' },
+            { leaseId, reason: 'clear_unclaimed_todo_execution_run' }, signal,
           );
+          checkPoll();
           checkoutRes = await httpJson(
             opts.paperclipHost,
             opts.paperclipPort,
@@ -635,18 +693,29 @@ export function createLeaseSidecarServer(userOptions = {}) {
         }
 
         if (checkoutRes.statusCode >= 200 && checkoutRes.statusCode < 300) {
-          if (cand.wakeupId) {
-            store.markWakeupConsumed(cand.wakeupId, now);
-            await httpJson(
-              opts.paperclipHost,
-              opts.paperclipPort,
-              'POST',
-              `/api/agent-wakeup-requests/${encodeURIComponent(cand.wakeupId)}/consume`,
-              automationHeaders(),
-              { leaseId },
-            ).catch(() => {});
+          try {
+            checkPoll();
+            if (cand.wakeupId) {
+              await httpJson(
+                opts.paperclipHost,
+                opts.paperclipPort,
+                'POST',
+                `/api/agent-wakeup-requests/${encodeURIComponent(cand.wakeupId)}/consume`,
+                automationHeaders(),
+                { leaseId }, signal,
+              ).catch(() => {});
+              store.markWakeupConsumed(cand.wakeupId, now);
+            }
+            checkPoll();
+          } catch (err) {
+            // A known successful checkout that cannot be delivered must be handed back by its id.
+            await requestJson(opts.paperclipHost, opts.paperclipPort, 'POST',
+              `/api/issues/${encodeURIComponent(cand.issueId)}/release`, automationHeaders(), { leaseId },
+              AbortSignal.timeout(opts.requestTimeoutMs)).catch(() => {});
+            throw err;
           }
           const updatedIssue = checkoutRes.json?.issue || cand.issue;
+          const claimedAt = opts.nowFn();
           const lease = {
             leaseId,
             issueId: cand.issueId,
@@ -658,10 +727,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
             repo: cand.repo,
             status: updatedIssue?.status || 'in_progress',
             kind: cand.kind,
+            workerProfile: scope.profile,
             wakeupId: cand.wakeupId || null,
-            claimedAt: now,
-            lastHeartbeatAt: now,
-            expiresAt: now + opts.ttlMs,
+            claimedAt,
+            lastHeartbeatAt: claimedAt,
+            expiresAt: claimedAt + opts.ttlMs,
             heartbeatIntervalMs: opts.heartbeatIntervalMs,
           };
           store.addLease(lease);
@@ -670,6 +740,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
       return { ok: true, lease: null, issue: null };
     });
+  }
+
+  function workerMayUseLease(worker, lease) {
+    const scope = claimScopeFor(worker);
+    return (!worker.agent || worker.agent === lease.agentSlug) &&
+      (!lease.workerProfile || lease.workerProfile === scope.profile) &&
+      (!scope.remoteOnly || (lease.kind === 'remote_run' && scope.agents.has(lease.agentSlug)));
   }
 
   function authenticateWorker(authHeader) {
@@ -686,8 +763,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return { ok: true, keyId: 'shared', agent: null, legacy: true };
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer({ headersTimeout: DEFAULT_REQUEST_TIMEOUT_MS,
+    requestTimeout: DEFAULT_REQUEST_TIMEOUT_MS, connectionsCheckingInterval: 1000 }, async (req, res) => {
     try {
+      if (shutdown.signal.aborted) return sendJson(res, 503, { error: "shutting_down" });
       const urlObj = new URL(req.url || '/', `http://${opts.host}:${opts.port}`);
       const pathname = urlObj.pathname;
       const method = (req.method || 'GET').toUpperCase();
@@ -701,57 +780,93 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const token = bearerFrom(req.headers.authorization);
         if (!token) return sendJson(res, 401, { error: 'missing_run_token' });
         if (method === 'POST' && pathname === '/remote-runs') {
-          const body = await readJsonBody(req).catch(() => ({}));
+          const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
           const runId = String(body?.runId || '');
           if (!runId) return sendJson(res, 400, { error: 'runId_required' });
           const existing = remoteRuns.get(runId);
           if (existing) {
             if (existing.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
+            expireQueued(existing);
             return sendJson(res, 200, { ok: true, status: existing.status });
           }
-          const ident = await (opts.verifyRunToken
-            ? opts.verifyRunToken(token, runId)
-            : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
-                { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
-                r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
-          if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
-          await refreshAgentRoster().catch(() => {});
-          const agentSlug = resolveAgentSlug(ident.agentId);
-          if (!agentSlug || !opts.remotePcAgents.has(agentSlug)) {
-            return sendJson(res, 422, { error: 'agent_not_pc_executable', agentSlug: agentSlug || null });
+          const tokenHash = sha(token);
+          const pendingKey = JSON.stringify([runId, tokenHash]);
+          const pending = pendingRegistrations.get(pendingKey) ?? { count: 0, cancelled: false };
+          pending.count++;
+          pendingRegistrations.set(pendingKey, pending);
+          try {
+            const ident = await (opts.verifyRunToken
+              ? opts.verifyRunToken(token, runId)
+              : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
+                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
+                  r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
+            if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
+            await refreshAgentRoster().catch(() => {});
+            const agentSlug = resolveAgentSlug(ident.agentId);
+            if (!agentSlug || !opts.remotePcAgents.has(agentSlug)) {
+              return sendJson(res, 422, { error: 'agent_not_pc_executable', agentSlug: agentSlug || null });
+            }
+            const env = {};
+            for (const [k, v] of Object.entries(body?.env || {})) {
+              if (REMOTE_ENV_KEYS.test(k) && typeof v === 'string') env[k] = v;
+            }
+            env.PAPERCLIP_RUN_ID = runId;
+            env.PAPERCLIP_API_KEY = token;
+            if (res.destroyed || shutdown.signal.aborted) return;
+            // Another authenticated registration may have won while this request was verifying.
+            const registered = remoteRuns.get(runId);
+            if (registered) {
+              if (registered.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
+              expireQueued(registered);
+              return sendJson(res, 200, { ok: true, status: registered.status });
+            }
+            const queuedAt = opts.nowFn();
+            const rec = {
+              runId, agentId: ident.agentId, agentSlug,
+              issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
+              env, tokenHash: sha(token), status: 'queued', leaseId: null, exitCode: null, summary: '',
+              timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
+              updatedAt: queuedAt, queueDeadline: queuedAt + opts.queueTtlMs, queueFence: new AbortController(),
+            };
+            remoteRuns.set(runId, rec);
+            if (pending.cancelled) {
+              finishRun(rec, 'cancelled', 143, 'remote run cancelled');
+              return sendJson(res, 200, { ok: true, status: rec.status });
+            }
+            rec.queueTimer = setTimeout(() => expireQueued(rec, rec.queueDeadline), opts.queueTtlMs).unref();
+            return sendJson(res, 202, { ok: true, status: 'queued', agentSlug });
+          } finally {
+            if (--pending.count === 0) pendingRegistrations.delete(pendingKey);
           }
-          const env = {};
-          for (const [k, v] of Object.entries(body?.env || {})) {
-            if (REMOTE_ENV_KEYS.test(k) && typeof v === 'string') env[k] = v;
-          }
-          env.PAPERCLIP_RUN_ID = runId;
-          env.PAPERCLIP_API_KEY = token;
-          remoteRuns.set(runId, {
-            runId, agentId: ident.agentId, agentSlug,
-            issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
-            env, tokenHash: sha(token), status: 'queued', leaseId: null, exitCode: null, summary: '',
-            timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
-            updatedAt: opts.nowFn(),
-          });
-          return sendJson(res, 202, { ok: true, status: 'queued', agentSlug });
         }
         const m = pathname.match(/^\/remote-runs\/([^/]+)(\/cancel)?$/);
-        const rec = m ? remoteRuns.get(decodeURIComponent(m[1])) : null;
-        if (!rec) return sendJson(res, 404, { error: 'unknown_run' });
+        const id = m ? decodeURIComponent(m[1]) : null;
+        const rec = remoteRuns.get(id);
+        if (!rec) {
+          const pending = pendingRegistrations.get(JSON.stringify([id, sha(token)]));
+          if (method === 'POST' && m?.[2] && pending) {
+            pending.cancelled = true;
+            return sendJson(res, 200, { ok: true, status: 'cancelled' });
+          }
+          return sendJson(res, 404, { error: 'unknown_run' });
+        }
         if (rec.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
         if (method === 'POST' && m[2]) {
-          return await withLock(async () => {
+          expireQueued(rec);
+          if (rec.status === 'queued' || rec.status === 'leased') {
             if (rec.leaseId && store.getLease(rec.leaseId)) store.revokeLease(rec.leaseId, 'run_cancelled');
-            rec.status = 'cancelled';
-            rec.updatedAt = opts.nowFn();
-            return sendJson(res, 200, { ok: true, status: rec.status });
-          });
+            finishRun(rec, 'cancelled', 143, 'remote run cancelled');
+          }
+          return sendJson(res, 200, { ok: true, status: rec.status });
         }
         if (method === 'GET') {
-          if (rec.status === 'leased' && rec.leaseId && !store.getLease(rec.leaseId)) {
-            rec.status = 'failed';
-            rec.summary = rec.summary || 'lease lost (worker stopped heartbeating or ESTOP)';
-            rec.exitCode = rec.exitCode ?? 1;
+          expireQueued(rec);
+          if (rec.status === 'leased') {
+            const lease = store.getLease(rec.leaseId);
+            if (!lease || lease.expiresAt <= opts.nowFn() || readEstop(opts.estopFile).active) {
+              if (lease) store.revokeLease(rec.leaseId, 'expired_or_estop');
+              finishRun(rec, 'failed', 1, 'lease lost (worker stopped heartbeating or ESTOP)');
+            }
           }
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary };
           if (['done', 'failed', 'cancelled'].includes(rec.status)) {
@@ -780,8 +895,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // Cloud-side emergency stop: any authenticated worker (or the PC relay) may SET it.
       // Clearing is root-only on the VM (`sudo paperclip-estop off`), never over HTTP.
       if (method === 'POST' && pathname === '/admin/estop') {
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
         const state = writeEstop(body?.reason || 'estop_via_sidecar', worker.agent || worker.keyId || 'worker', opts.estopFile, body?.expires_at);
+        pollFence.abort();
+        pollFence = new AbortController();
         const revoked = await withLock(async () => {
           const ids = Object.keys(store.state.activeLeases);
           for (const id of ids) store.revokeLease(id, 'estop');
@@ -791,8 +908,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return sendJson(res, 200, { ok: true, estop: state, revokedLeases: revoked });
       }
 
-      // While ESTOP is active: no new claims, no lease extensions. Release/complete stay allowed
-      // so workers can hand work back cleanly.
+      // While ESTOP is active, refuse new claims and heartbeats here.
+      // Lease mutations also check ESTOP at the point of use.
       const estop = readEstop(opts.estopFile);
       if (estop.active) {
         if (method === 'GET' && pathname === '/worker-leases/poll') {
@@ -815,13 +932,22 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
 
       if (method === 'GET' && pathname === '/worker-leases/poll') {
+        const disconnected = new AbortController();
+        res.once('close', () => disconnected.abort());
+        const signal = AbortSignal.any([shutdown.signal, pollFence.signal, disconnected.signal]);
+        const checkPoll = () => {
+          if (signal.aborted || readEstop(opts.estopFile).active) {
+            throw Object.assign(new Error('poll interrupted'), { statusCode: 503 });
+          }
+        };
         let agentId = urlObj.searchParams.get('agentId') || null;
         // A per-agent key may only claim work for its own agent.
         if (worker.agent) {
           if (!agentId) {
             agentId = worker.agent;
           } else if (agentId !== worker.agent) {
-            await refreshAgentRoster().catch(() => {});
+            await refreshAgentRoster(signal).catch(() => {});
+            checkPoll();
             if (resolveAgentSlug(agentId) !== worker.agent && resolveAgentUuid(worker.agent) !== agentId) {
               return sendJson(res, 403, { error: 'agent_key_mismatch', keyAgent: worker.agent });
             }
@@ -835,13 +961,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
         const scope = claimScopeFor(worker);
         lastPoll[scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
-        let result = await tryClaimWork(agentId, scope);
+        let result = await tryClaimWork(agentId, scope, signal, checkPoll);
         if (!result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;
           const deadline = Date.now() + waitMs;
           while (!result.lease && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, Math.min(pollStepMs, deadline - Date.now())));
-            result = await tryClaimWork(agentId, scope);
+            await delay(Math.max(0, Math.min(pollStepMs, deadline - Date.now())), undefined, { signal }).catch(checkPoll);
+            result = await tryClaimWork(agentId, scope, signal, checkPoll);
           }
         }
         return sendJson(res, 200, result);
@@ -859,9 +985,20 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (!existing) {
             return sendJson(res, 410, { error: 'lease_revoked', leaseId });
           }
+          if (!workerMayUseLease(worker, existing)) return sendJson(res, 403, { error: 'lease_worker_mismatch' });
+          if (shutdown.signal.aborted || readEstop(opts.estopFile).active) {
+            return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+          }
           if (existing.expiresAt <= now) {
             store.revokeLease(leaseId, 'ttl_expired');
             return sendJson(res, 409, { error: 'lease_revoked', reason: 'ttl_expired', leaseId });
+          }
+          if (existing.kind === 'remote_run') {
+            const run = remoteRuns.get(existing.runId);
+            if (run?.status !== 'leased' || run.leaseId !== leaseId) {
+              store.revokeLease(leaseId, 'missing_remote_run');
+              return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+            }
           }
           const updated = store.touchLease(leaseId, opts.ttlMs, now);
           return sendJson(res, 200, { ok: true, lease: updated });
@@ -873,52 +1010,51 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (relOrCompleteMatch) {
         const leaseId = decodeURIComponent(relOrCompleteMatch[1]);
         const action = relOrCompleteMatch[2];
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
         return await withLock(async () => {
           if (store.isRevoked(leaseId)) {
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           }
-          const released = store.releaseLease(leaseId);
-          if (!released) {
-            return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          const lease = store.getLease(leaseId);
+          if (!lease) return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          if (!workerMayUseLease(worker, lease)) return sendJson(res, 403, { error: 'lease_worker_mismatch' });
+          const stopped = () => shutdown.signal.aborted || readEstop(opts.estopFile).active || lease.expiresAt <= opts.nowFn();
+          const rejectStale = () => {
+            store.revokeLease(leaseId, 'expired_or_stopped');
+            return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+          };
+          if (stopped()) return rejectStale();
+          if (lease.kind === 'remote_run') {
+            const rec = remoteRuns.get(lease.runId);
+            if (!rec || rec.status !== 'leased' || rec.leaseId !== leaseId) return rejectStale();
+            const code = body?.exitCode;
+            const validCode = Number.isInteger(code) && code >= 0 && code <= 255;
+            if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
+            store.releaseLease(leaseId);
+            const done = action === 'complete' && code === 0;
+            finishRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,
+              String(body?.summary || body?.reason || '').slice(-4000));
+            return sendJson(res, 200, { ok: true, action, lease });
           }
-          if (released.kind === 'remote_run') {
-            const rec = released.runId ? remoteRuns.get(released.runId) : null;
-            if (rec) {
-              const code = Number.isInteger(body?.exitCode) ? body.exitCode : action === 'complete' ? 0 : 1;
-              rec.status = action === 'complete' && code === 0 ? 'done' : 'failed';
-              rec.exitCode = code;
-              rec.summary = String(body?.summary || body?.reason || '').slice(-4000);
-              rec.updatedAt = opts.nowFn();
-            }
-            // The server-side heartbeat run owns the issue lifecycle; do not PATCH/release here.
-            return sendJson(res, 200, { ok: true, action, lease: released });
-          }
+          let upstream;
           if (action === 'release') {
-            await httpJson(
-              opts.paperclipHost,
-              opts.paperclipPort,
-              'POST',
-              `/api/issues/${encodeURIComponent(released.issueId)}/release`,
-              automationHeaders(),
-              { leaseId },
-            );
-          } else if (action === 'complete' && body?.status) {
-            await httpJson(
-              opts.paperclipHost,
-              opts.paperclipPort,
-              'PATCH',
-              `/api/issues/${encodeURIComponent(released.issueId)}`,
-              automationHeaders(),
-              { status: body.status },
-            );
+            upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'POST',
+              `/api/issues/${encodeURIComponent(lease.issueId)}/release`, automationHeaders(), { leaseId });
+          } else if (body?.status) {
+            upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'PATCH',
+              `/api/issues/${encodeURIComponent(lease.issueId)}`, automationHeaders(), { status: body.status });
           }
-          return sendJson(res, 200, { ok: true, action, lease: released });
+          if (stopped()) return rejectStale();
+          if (upstream && (upstream.statusCode < 200 || upstream.statusCode >= 300)) {
+            return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream.statusCode });
+          }
+          store.releaseLease(leaseId);
+          return sendJson(res, 200, { ok: true, action, lease });
         });
       }
 
       if (method === 'POST' && pathname === '/admin/force-release') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
         return await withLock(async () => {
           let targetLeaseId = body.leaseId || null;
           let targetIssueId = body.issueId || null;
@@ -953,13 +1089,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
       return sendJson(res, 404, { error: 'not_found' });
     } catch (err) {
-      return sendJson(res, err.statusCode || 500, {
+      if (res.destroyed) return;
+      if (shutdown.signal.aborted) res.setHeader('connection', 'close');
+      if (err.name === 'AbortError' && readEstop(opts.estopFile).active) return sendJson(res, 503, { error: 'estop_active' });
+      if (err.closeConnection) res.setHeader('connection', 'close');
+      return sendJson(res, err.statusCode || (shutdown.signal.aborted ? 503 : 500), {
         error: 'sidecar_error',
         message: err.message,
       });
     }
   });
 
+  const close = server.close.bind(server);
+  server.close = (callback) => {
+    shutdown.abort();
+    for (const rec of remoteRuns.values()) {
+      if (rec.status === 'queued') finishRun(rec, 'failed', 1, 'sidecar shutting down before claim');
+    }
+    return close(callback);
+  };
   return server;
 }
 
@@ -979,6 +1127,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(78); // EX_CONFIG
   }
   const server = createLeaseSidecarServer({ host, port });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
   server.listen(port, host, () => {
     console.log(`[paperclip-lease-sidecar] listening on http://${host}:${port}`);
   });
