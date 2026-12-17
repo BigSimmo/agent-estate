@@ -30,9 +30,10 @@ console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), en
 `;
 
 const defaultReceipt = (action, leaseId) => ({ ok: true, action, lease: { leaseId } });
+const heartbeatReceipt = (leaseId, expiresAt = Date.now() + 60_000) => ({ ok: true, lease: { leaseId, expiresAt } });
 
 /** A fetch stub for the sidecar: records calls, answers heartbeat/complete/release from the supplied handlers. */
-function fakeSidecar({ heartbeat = () => 200, complete = () => 200, release = () => 200, receipt = defaultReceipt } = {}) {
+function fakeSidecar({ heartbeat = () => 200, heartbeatBody = heartbeatReceipt, complete = () => 200, release = () => 200, receipt = defaultReceipt } = {}) {
   const calls = [];
   const fetchFn = async (url, init = {}) => {
     const u = new URL(url);
@@ -40,8 +41,9 @@ function fakeSidecar({ heartbeat = () => 200, complete = () => 200, release = ()
     calls.push({ method: init.method || "GET", path: u.pathname, search: u.search, body,
       bytes: Buffer.byteLength(init.body ?? ""), auth: init.headers?.authorization, redirect: init.redirect });
     const [, id, action] = /\/worker-leases\/([^/]+)\/(heartbeat|complete|release)$/.exec(u.pathname) ?? [];
-    const status = action === "heartbeat" ? heartbeat() : action === "complete" ? complete() : action === "release" ? release() : 200;
-    return { status, ok: status >= 200 && status < 300, json: async () => receipt(action, decodeURIComponent(id ?? "")) };
+    const status = action === "heartbeat" ? await heartbeat(init) : action === "complete" ? complete() : action === "release" ? release() : 200;
+    const leaseId = decodeURIComponent(id ?? "");
+    return { status, ok: status >= 200 && status < 300, json: async () => action === "heartbeat" ? heartbeatBody(leaseId) : receipt(action, leaseId) };
   };
   return { calls, fetchFn, of: (kind) => calls.filter((c) => c.path.endsWith(`/${kind}`)) };
 }
@@ -70,6 +72,80 @@ const remoteLease = (over = {}) => ({
   runEnv: { PAPERCLIP_RUN_ID: "run-1", PAPERCLIP_API_KEY: "run-token-1", PAPERCLIP_TASK_ID: "task-9", PAPERCLIP_API_URL: "http://evil.test", NOT_PAPERCLIP: "x" },
   ...over,
 });
+
+test("a poll response delayed until after cancellation cannot start the adapter", async () => {
+  const sb = sandbox();
+  try {
+    let deliver;
+    let cancelled = false;
+    const side = fakeSidecar({ heartbeat: () => cancelled ? 409 : 200 });
+    const worker = makeWorker(sb, { fetchFn: (url, init) => new URL(url).pathname.endsWith("/poll")
+      ? new Promise((resolve) => { deliver = resolve; }) : side.fetchFn(url, init),
+    spawnFn: () => assert.fail("spawned after the lease was cancelled") });
+    const run = worker.pollOnce();
+    cancelled = true;
+    deliver({ status: 200, ok: true, json: async () => ({ lease: remoteLease({ expiresAt: Date.now() + 60_000 }) }) });
+    const r = await run;
+    assert.equal(r.status, "fenced");
+    assert.equal(r.fencedStatus, 409);
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat"]);
+  } finally { sb.done(); }
+});
+
+for (const [name, options] of [
+  ["non-200", { heartbeat: () => 202 }],
+  ["negative receipt", { heartbeatBody: (id) => ({ ...heartbeatReceipt(id), ok: false }) }],
+  ["wrong lease", { heartbeatBody: () => heartbeatReceipt("other-lease") }],
+  ["expired lease", { heartbeatBody: (id) => heartbeatReceipt(id, Date.now() - 1) }],
+  ["missing expiry", { heartbeatBody: (id) => ({ ok: true, lease: { leaseId: id } }) }],
+  ["malformed JSON", { heartbeatBody: () => { throw new Error("raw-heartbeat-marker"); } }],
+  ["transport error", { heartbeat: () => { throw new Error("raw-heartbeat-marker"); } }],
+]) {
+  test(`pre-spawn heartbeat rejects ${name} without running or settling the lease`, async () => {
+    const sb = sandbox();
+    try {
+      const side = fakeSidecar(options);
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+      const r = await worker.executeLease(remoteLease(), { runnerOverride: () => assert.fail("ran without a confirmed lease") });
+      assert.equal(r.closed, false);
+      assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat"]);
+      assert.equal(side.of("heartbeat")[0].redirect, "error");
+      assert.doesNotMatch(worker.logs.join("\n"), /raw-heartbeat-marker/);
+    } finally { sb.done(); }
+  });
+}
+
+for (const stop of ["shutdown", "ESTOP"]) {
+  test(`${stop} while confirmation is pending ignores a late successful heartbeat`, async () => {
+    const sb = sandbox();
+    try {
+      let entered;
+      let respond;
+      const awaitingHeartbeat = new Promise((resolve) => { entered = resolve; });
+      const side = fakeSidecar({ heartbeat: ({ signal }) => new Promise((resolve) => {
+        respond = resolve;
+        entered(signal);
+      }) });
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+      const run = worker.executeLease(remoteLease(), { runnerOverride: () => assert.fail("ran after stop") });
+      const signal = await awaitingHeartbeat;
+      let shutdown;
+      if (stop === "shutdown") {
+        shutdown = worker.shutdown();
+        assert.equal(signal.aborted, true);
+      } else {
+        writeFileSync(worker.estopPath, "synthetic freeze\n");
+      }
+      respond(200);
+      const r = await run;
+      await shutdown;
+      assert.equal(r.status, stop === "shutdown" ? "stopping" : "frozen");
+      assert.equal(r.closed, false);
+      assert.equal(worker.active.size, 0);
+      assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat"]);
+    } finally { sb.done(); }
+  });
+}
 
 test("the worker runs exactly the two cloud seats", () => {
   assert.deepEqual([...CLOUD_AGENT_SLUGS].sort(), ["hermes-cloud", "openclaw-cloud"]);
@@ -189,7 +265,8 @@ test("a fenced lease (heartbeat 409) kills the child, reports nothing, keeps the
   const sb = sandbox();
   try {
     writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
-    const side = fakeSidecar({ heartbeat: () => 409 });
+    let calls = 0;
+    const side = fakeSidecar({ heartbeat: () => ++calls === 1 ? 200 : 409 });
     const worker = makeWorker(sb, { fetchFn: side.fetchFn });
     const r = await worker.executeLease(remoteLease());
     assert.equal(r.status, "fenced");
@@ -197,6 +274,58 @@ test("a fenced lease (heartbeat 409) kills the child, reports nothing, keeps the
     assert.equal(r.runDirPreserved, true);
     assert.equal(existsSync(r.runDir), true);
     assert.equal(side.of("complete").length, 0);
+  } finally { sb.done(); }
+});
+
+for (const [name, renewal, expected] of [
+  ["HTTP error", { heartbeat: () => 503 }, "renewal_unconfirmed"],
+  ["transport error", { heartbeat: () => { throw new Error("raw-heartbeat-marker"); } }, "renewal_unconfirmed"],
+  ["wrong lease", { heartbeatBody: () => heartbeatReceipt("other-lease") }, "renewal_unconfirmed"],
+  ["hung transport", { heartbeat: () => new Promise(() => {}) }, "lease_expired"],
+]) {
+  test(`renewal ${name} stops a real child without completing, releasing or replaying`, async () => {
+    const sb = sandbox();
+    try {
+      writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+      let attempts = 0;
+      let renewalSignal;
+      const side = fakeSidecar({
+        heartbeat: (init) => {
+          if (++attempts === 1) return 200;
+          renewalSignal = init.signal;
+          return renewal.heartbeat?.() ?? 200;
+        },
+        heartbeatBody: (id) => attempts === 1 ? heartbeatReceipt(id, Date.now() + 180) : renewal.heartbeatBody?.() ?? heartbeatReceipt(id),
+      });
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+      const r = await worker.executeLease(remoteLease({ timeoutMs: 400 }));
+      assert.equal(r.status, "fenced");
+      assert.equal(r.fencedStatus, expected);
+      assert.equal(r.closed, false);
+      assert.equal(existsSync(r.runDir), true);
+      assert.equal(renewalSignal.aborted, true);
+      assert.deepEqual(side.calls.map(({ path }) => path), Array(2).fill("/worker-leases/lease-1/heartbeat"));
+      assert.doesNotMatch(worker.logs.join("\n"), /raw-heartbeat-marker/);
+    } finally { sb.done(); }
+  });
+}
+
+test("a valid renewal extends the watchdog; a later hang stops the child at the renewed deadline", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `setInterval(() => {}, 1000);`);
+    let attempts = 0;
+    let renewedUntil;
+    const side = fakeSidecar({
+      heartbeat: () => ++attempts <= 2 ? 200 : new Promise(() => {}),
+      heartbeatBody: (id) => heartbeatReceipt(id, attempts === 1 ? Date.now() + 180 : (renewedUntil = Date.now() + 300)),
+    });
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease({ timeoutMs: 650 }));
+    assert.equal(r.status, "fenced");
+    assert.equal(r.fencedStatus, "lease_expired");
+    assert.ok(Date.now() >= renewedUntil - 2, "the original watchdog did not fence the renewed lease");
+    assert.deepEqual(side.calls.map(({ path }) => path), Array(3).fill("/worker-leases/lease-1/heartbeat"));
   } finally { sb.done(); }
 });
 
@@ -295,7 +424,8 @@ test("poll: 204 is idle, an error status is reported, a lease is executed", asyn
         const r = responses.shift();
         return { status: r.status, ok: r.status < 300, json: async () => r.body };
       }
-      return { status: 200, ok: true, json: async () => defaultReceipt("complete", "lease-1") };
+      return { status: 200, ok: true, json: async () => url.endsWith("/heartbeat")
+        ? heartbeatReceipt("lease-1") : defaultReceipt("complete", "lease-1") };
     };
     const worker = makeWorker(sb, { fetchFn });
     assert.equal((await worker.pollOnce()).status, "idle");
@@ -378,7 +508,7 @@ test("an oversized completion envelope alone is never sent", async () => {
     const side = fakeSidecar();
     const worker = makeWorker(sb, { fetchFn: side.fetchFn, workerId: "🌷".repeat(70_000) });
     const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
-    assert.equal(side.calls.length, 0);
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat"]);
     assert.equal(r.status, "completion_unresolved");
     assert.equal(r.reason, "completion_body_too_large");
     assert.equal(r.closed, false);
@@ -398,7 +528,8 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
     const restarted = makeWorker(sb, { fetchFn: side.fetchFn });
     assert.deepEqual(restarted.boot().reaped, []);
     assert.equal(existsSync(r.runDir), true);
-    assert.equal(side.calls.length, 1, "boot does not replay or release the unresolved completion");
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/complete"],
+      "boot does not replay or release the unresolved completion");
   } finally { sb.done(); }
 });
 

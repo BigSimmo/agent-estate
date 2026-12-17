@@ -13,6 +13,7 @@ const evidence = "synthetic work";
 function fixture(respond, workerId = 'fixture-🌷-"') {
   const root = mkdtempSync(path.join(os.tmpdir(), "pc-receipt-"));
   const calls = [];
+  const heartbeats = [];
   const logs = [];
   let runs = 0;
   const options = {
@@ -20,6 +21,10 @@ function fixture(respond, workerId = 'fixture-🌷-"') {
     activeRunsDir: path.join(root, "active"), worktreeBase: path.join(root, "wt"),
     cloudIntakePath: path.join(root, "unused.mjs"), logFn: (msg) => logs.push(msg),
     fetchFn: async (url, init) => {
+      if (url.endsWith("/heartbeat")) {
+        heartbeats.push({ url, ...init });
+        return Response.json({ ok: true, lease: { leaseId: lease.leaseId, expiresAt: Date.now() + 60_000 } });
+      }
       calls.push({ url, ...init });
       return respond();
     },
@@ -32,12 +37,13 @@ function fixture(respond, workerId = 'fixture-🌷-"') {
       return { stdout, exitCode };
     },
   });
-  return { worker, run, calls, logs, options, runs: () => runs };
+  return { worker, run, calls, heartbeats, logs, options, runs: () => runs };
 }
 
 function checkAttempt(f) {
   assert.equal(f.runs(), 1);
-  assert.equal(f.calls.length, 1, "only one request: no completion retry or release");
+  assert.equal(f.heartbeats.length, 1, "only the mandatory confirmation");
+  assert.equal(f.calls.length, 1, "only one non-heartbeat request: no completion retry or release");
   assert.equal(f.calls[0].url, "http://sidecar.test/worker-leases/lease-1/complete");
   assert.equal(f.calls[0].method, "POST");
   assert.equal(f.calls[0].redirect, "error");
@@ -141,6 +147,7 @@ test("an oversized completion even with a replacement summary is never sent", as
   const f = fixture(() => receipt(), "🌷".repeat(70_000));
   const result = await f.run();
   assert.equal(f.calls.length, 0);
+  assert.equal(f.heartbeats.length, 1);
   assert.equal(f.runs(), 1);
   assert.equal(result.status, "completion_unresolved");
   assert.equal(result.reason, "completion_body_too_large");

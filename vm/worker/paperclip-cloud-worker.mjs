@@ -3,8 +3,8 @@
 //
 // Claims server-created remote runs for hermes-cloud and openclaw-cloud ONLY, from the lease sidecar, with the same
 // lease protocol as the PC worker (GET /worker-leases/poll, POST .../heartbeat, .../complete, .../release): 60 s
-// heartbeat, 409/410 fencing that kills the child, a run timeout, ESTOP checks, the same exit codes (124 timeout,
-// 143 fenced/stopped), the same sanitised run environment and the same origin marking. The agent's adapter does the
+// heartbeat, mandatory confirmation before spawn, fencing on lost renewal, a run timeout, ESTOP checks, the same exit
+// codes (124 timeout, 143 fenced/stopped), the same sanitised run environment and origin marking. The adapter does the
 // work; this process only runs it and reports. Nothing here reads or prints a secret: the worker key comes from a
 // root-only file (or env) and is stripped from the child environment.
 //
@@ -32,6 +32,7 @@ export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_OUTPUT_CHARS = 1_000_000;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Sidecar cap for the whole UTF-8 JSON request body.
 const COMPLETION_TIMEOUT_MS = 15_000; // Leave time to record an unresolved completion before shutdown exits.
+const HEARTBEAT_TIMEOUT_MS = 10_000;
 const UNRESOLVED_COMPLETION_MARKER = ".completion-unresolved";
 
 // The only seats this worker runs. A lease for anything else is handed back, never executed.
@@ -266,7 +267,7 @@ export class PaperclipCloudWorker {
     this.baseEnv = options.baseEnv || process.env;
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${redactForStoreSend(msg)}\n`));
     this.stopping = false;
-    this.active = new Map(); // leaseId -> AbortController of the running child
+    this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
     this.running = 0; // leases being executed, including the final report back to the sidecar
     this.preservedRunDirs = [];
   }
@@ -307,13 +308,34 @@ export class PaperclipCloudWorker {
     return await this.executeLease(lease, { issue, runnerOverride });
   }
 
-  async sendHeartbeat(leaseId) {
-    const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-    });
-    return { status: res.status, fenced: res.status === 409 || res.status === 410 };
+  async sendHeartbeat(leaseId, stopSignal) {
+    const timeout = AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS);
+    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
+    let status = null;
+    try {
+      const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`, {
+        method: "POST",
+        headers: this._headers(),
+        body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
+        redirect: "error",
+        signal,
+      });
+      status = res.status;
+      if (status === 200) {
+        const receipt = await res.json();
+        const expiresAt = receipt?.lease?.expiresAt;
+        if (!signal.aborted && receipt?.ok === true && receipt.lease?.leaseId === leaseId &&
+            Number.isSafeInteger(expiresAt) && expiresAt > Date.now()) {
+          return { status, expiresAt };
+        }
+      } else {
+        // Don't parse or log heartbeat bodies on failure; they can carry private data.
+        void res.body?.cancel().catch(() => {});
+      }
+    } catch {
+      // A transport or body-read failure is not proof of ownership.
+    }
+    return { status, fenced: status === 409 || status === 410 };
   }
 
   async _release(leaseId, body) {
@@ -335,6 +357,8 @@ export class PaperclipCloudWorker {
 
   async _executeLease(lease, { issue = null, runnerOverride = null } = {}) {
     const leaseId = lease.leaseId;
+    if (this.stopping) return { status: "stopping", leaseId, closed: false };
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const slug = String(lease.agentSlug || "").trim().toLowerCase();
 
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
@@ -380,26 +404,53 @@ export class PaperclipCloudWorker {
     const executable = process.execPath;
     const args = [resolveAgentAdapterScript(slug, this.adaptersDir), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
 
+    if (this.stopping) return { status: "stopping", leaseId, closed: false };
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const abortController = new AbortController();
     this.active.set(leaseId, abortController);
+    // Poll delivery does not prove the lease is still ours; confirm after preparing the adapter.
+    const confirmation = await this.sendHeartbeat(leaseId, abortController.signal);
+    const stopped = this.estopActive().active;
+    if (this.stopping || stopped || !(confirmation.expiresAt > Date.now())) {
+      this.active.delete(leaseId);
+      if (this.stopping) return { status: "stopping", leaseId, closed: false };
+      if (stopped) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
+      this.logFn(`[cloud-worker] Lease ${leaseId}: pre-spawn heartbeat did not confirm ownership`);
+      return confirmation.fenced
+        ? { status: "fenced", fencedStatus: confirmation.status, leaseId, closed: false }
+        : { status: "lease_unconfirmed", statusCode: confirmation.status, leaseId, closed: false };
+    }
     let fencedStatus = null;
+    let expiresAt = confirmation.expiresAt;
+    let expiryTimer;
+    let renewing = false;
+    const fence = (status) => {
+      if (abortController.signal.aborted) return;
+      fencedStatus = status;
+      abortController.abort();
+      this.logFn(`[cloud-worker] Lease ${leaseId} fenced (${status}); stopping the child, keeping ${runDir}`);
+    };
+    const armExpiry = () => {
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => fence("lease_expired"), expiresAt - Date.now());
+      expiryTimer.unref?.();
+    };
+    // Enforce the last confirmed expiry independently of a heartbeat in flight.
+    armExpiry();
     const hbTimer = setInterval(async () => {
-      try {
-        if (this.estopActive().active) {
-          fencedStatus = "estop";
-          this.logFn(`[cloud-worker] Lease ${leaseId}: ESTOP active; stopping the child`);
-          abortController.abort();
-          return;
-        }
-        const hb = await this.sendHeartbeat(leaseId);
-        if (hb.fenced) {
-          fencedStatus = hb.status;
-          this.logFn(`[cloud-worker] Lease ${leaseId} fenced (${hb.status}); killing the child, keeping ${runDir}`);
-          abortController.abort();
-        }
-      } catch (err) {
-        this.logFn(`[cloud-worker] Heartbeat error for ${leaseId}: ${err.message}`);
-      }
+      if (abortController.signal.aborted) return;
+      if (this.estopActive().active) return fence("estop");
+      if (Date.now() >= expiresAt) return fence("lease_expired");
+      if (renewing) return;
+      renewing = true;
+      const hb = await this.sendHeartbeat(leaseId, abortController.signal);
+      renewing = false;
+      if (abortController.signal.aborted) return;
+      if (Date.now() >= expiresAt) return fence("lease_expired");
+      if (hb.fenced) return fence(hb.status);
+      if (!(hb.expiresAt > Date.now())) return fence("renewal_unconfirmed");
+      expiresAt = hb.expiresAt;
+      armExpiry();
     }, this.heartbeatMs);
     hbTimer.unref?.();
 
@@ -411,8 +462,12 @@ export class PaperclipCloudWorker {
             executable, args, cwd: runDir, env: childEnv, timeoutMs: lease.timeoutMs || DEFAULT_TIMEOUT_MS,
             postExitMs: this.postExitMs, spawnFn: this.spawnFn, abortSignal: abortController.signal,
           });
+      if (this.estopActive().active) fence("estop");
+      else if (Date.now() >= expiresAt) fence("lease_expired");
     } finally {
       clearInterval(hbTimer);
+      clearTimeout(expiryTimer);
+      abortController.abort();
       this.active.delete(leaseId);
     }
 

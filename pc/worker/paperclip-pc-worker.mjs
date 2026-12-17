@@ -30,6 +30,7 @@ export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
 const COMPLETION_TIMEOUT_MS = 15_000;
+const HEARTBEAT_TIMEOUT_MS = 15_000;
 
 export const PC_AGENT_SLUGS = new Set([
   "claude-cli",
@@ -621,13 +622,15 @@ export class PaperclipPcWorker {
     return reapResult;
   }
 
-  async pollOnce({ runnerOverride = null, deferClaim = false } = {}) {
+  async frozenResult(freeze) {
+    this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
+    const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
+    return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
+  }
+
+  async pollOnce({ runnerOverride = null, deferClaim = false, running = () => true } = {}) {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
-    if (freeze.frozen) {
-      this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
-      const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
-      return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
-    }
+    if (freeze.frozen) return this.frozenResult(freeze);
     this._estopRelayed = false;
 
     if (deferClaim) return { status: "waiting_for_capacity" };
@@ -640,6 +643,7 @@ export class PaperclipPcWorker {
       this.logFn(`[pc-worker] Modern Standby login screen detected (${standby.reason}); skipping claim`);
       return { status: "waiting_for_pc", standby };
     }
+    if (!running()) return { status: "stopped" };
 
     const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
     const res = await this.fetchFn(pollUrl, {
@@ -661,17 +665,51 @@ export class PaperclipPcWorker {
       return { status: "idle" };
     }
 
-    return await this.executeLease(lease, { issue, runnerOverride });
+    return await this.executeLease(lease, { issue, runnerOverride, running });
   }
 
-  async sendHeartbeat(leaseId) {
+  async sendHeartbeat(leaseId, { deadline = Date.now() + HEARTBEAT_TIMEOUT_MS, stopSignal } = {}) {
     const url = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`;
-    const res = await this.fetchFn(url, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-    });
-    return { status: res.status, fenced: res.status === 409 || res.status === 410 };
+    const timeout = new AbortController();
+    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout.signal]) : timeout.signal;
+    const unavailable = { status: null, reason: "heartbeat_unavailable" };
+    const remaining = deadline - Date.now();
+    if (signal.aborted || remaining <= 0) return unavailable;
+    const timer = setTimeout(() => timeout.abort(), remaining);
+    let onAbort;
+    try {
+      return await Promise.race([
+        new Promise((resolve) => {
+          onAbort = () => resolve(unavailable);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+        (async () => {
+          const res = await this.fetchFn(url, {
+            method: "POST",
+            headers: this._headers(),
+            body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
+            redirect: "error",
+            signal,
+          });
+          if (res.status !== 200) {
+            void res.body?.cancel().catch(() => {});
+            return { status: res.status, reason: "heartbeat_http_error" };
+          }
+          const receipt = await res.json();
+          const expiresAt = receipt?.lease?.expiresAt;
+          const now = Date.now();
+          if (signal.aborted || now >= deadline) return unavailable;
+          return receipt?.ok === true && receipt.lease?.leaseId === leaseId && Number.isFinite(expiresAt) && expiresAt > now
+            ? { status: 200, expiresAt }
+            : { status: 200, reason: "unverified_heartbeat" };
+        })(),
+      ]);
+    } catch {
+      return unavailable;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   async prepareWorktree(lease, issue = null) {
@@ -693,8 +731,11 @@ export class PaperclipPcWorker {
     return worktreePath;
   }
 
-  async executeLease(lease, { issue = null, runnerOverride = null } = {}) {
+  async executeLease(lease, { issue = null, runnerOverride = null, running = () => true } = {}) {
     const leaseId = lease.leaseId;
+    if (!running()) return { status: "stopped", leaseId, pushed: false, closed: false };
+    const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (freeze.frozen) return this.frozenResult(freeze);
     const worktreePath = await this.prepareWorktree(lease, issue);
     const childEnv = buildSanitizedChildEnv({
       baseEnv: process.env,
@@ -741,22 +782,52 @@ export class PaperclipPcWorker {
       args = [adapterScript, ...(AGENT_ADAPTER_ARGS[String(lease.agentSlug).toLowerCase()] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
     }
 
-    const abortController = new AbortController();
-    let fencedStatus = null;
+    const preserve = (status, reason, statusCode = null) => {
+      this.preservedWorktrees.push(worktreePath);
+      this.logFn(`[pc-worker] Lease ${leaseId}: ${reason}${statusCode === null ? "" : ` (HTTP ${statusCode})`}; preserving ${worktreePath}`);
+      return { status, reason, statusCode, ...(status === "fenced" ? { fencedStatus: statusCode } : {}),
+        leaseId, worktreePath, worktreePreserved: true, pushed: false, closed: false };
+    };
 
-    const hbTimer = setInterval(async () => {
-      try {
-        const hb = await this.sendHeartbeat(leaseId);
-        if (hb.fenced) {
-          fencedStatus = hb.status;
-          this.logFn(`[pc-worker] Lease ${leaseId} fenced (${hb.status}); killing child & preserving dirty worktree ${worktreePath}`);
-          abortController.abort();
-        }
-      } catch (err) {
-        this.logFn(`[pc-worker] Heartbeat error for ${leaseId}: ${err.message}`);
-      }
-    }, this.heartbeatMs);
-    hbTimer.unref?.();
+    // A poll response is not proof that the lease is still owned after local preparation.
+    if (!running()) return preserve("stopped", "worker_stopped");
+    const confirmation = await this.sendHeartbeat(leaseId);
+    if (!running()) return preserve("stopped", "worker_stopped");
+    const beforeStart = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (beforeStart.frozen) return { ...preserve("frozen", beforeStart.reason), ...await this.frozenResult(beforeStart) };
+    if (!(confirmation.expiresAt > Date.now())) {
+      const fenced = confirmation.status === 409 || confirmation.status === 410;
+      return preserve(fenced ? "fenced" : "lease_unconfirmed", confirmation.reason || "lease_expired", confirmation.status);
+    }
+
+    const abortController = new AbortController();
+    const renewController = new AbortController();
+    let expiresAt = confirmation.expiresAt;
+    let leaseLoss;
+    let hbTimer;
+    const expired = { status: null, reason: "lease_expired" };
+    const loseLease = (failure) => {
+      leaseLoss = failure;
+      abortController.abort();
+    };
+    const scheduleHeartbeat = () => {
+      // One renewal at a time; a stalled request cannot outlive the last confirmed expiry.
+      hbTimer = setTimeout(async () => {
+        const now = Date.now();
+        if (now >= expiresAt) return loseLease(expired);
+        const hb = await this.sendHeartbeat(leaseId, {
+          deadline: Math.min(now + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
+        });
+        if (renewController.signal.aborted) return;
+        const receivedAt = Date.now();
+        if (receivedAt >= expiresAt) return loseLease(expired);
+        if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
+        expiresAt = hb.expiresAt;
+        scheduleHeartbeat();
+      }, Math.min(this.heartbeatMs, (expiresAt - Date.now()) / 2));
+      hbTimer.unref?.();
+    };
+    scheduleHeartbeat();
 
     let runResult;
     try {
@@ -787,21 +858,13 @@ export class PaperclipPcWorker {
         });
       }
     } finally {
-      clearInterval(hbTimer);
+      clearTimeout(hbTimer);
+      renewController.abort();
     }
 
-    if (fencedStatus || runResult?.fenced) {
-      this.preservedWorktrees.push(worktreePath);
-      return {
-        status: "fenced",
-        fencedStatus: fencedStatus || 409,
-        leaseId,
-        worktreePath,
-        worktreePreserved: true,
-        pushed: false,
-        closed: false,
-      };
-    }
+    if (leaseLoss) return preserve("fenced", leaseLoss.reason, leaseLoss.status);
+    if (Date.now() >= expiresAt) return preserve("fenced", expired.reason);
+    if (runResult?.fenced) return preserve("fenced", "child_fenced", 409);
 
     // Validate Paperclip deliverable with Option A `paperclip` PHI tier (preserve WA Health prose!)
     const summaryPayload = {
@@ -955,7 +1018,7 @@ export async function runPollSlots(worker, {
     if (slot > 0) await sleep(slot * staggerMs);
     while (running()) {
       try {
-        await worker.pollOnce({ deferClaim: slot > 0 && limited() });
+        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running });
       } catch (err) {
         worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
       }

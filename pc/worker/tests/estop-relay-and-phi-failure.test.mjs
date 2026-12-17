@@ -67,6 +67,9 @@ test("PHI validation failure completes the lease as a sanitized failure", async 
     const calls = [];
     const w = makeWorker(dir, async (url, init) => {
       calls.push({ url, body: JSON.parse(init.body) });
+      if (url.endsWith("/heartbeat")) {
+        return Response.json({ ok: true, lease: { leaseId: "L1", expiresAt: Date.now() + 60_000 } });
+      }
       return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
     });
     const secret = "Patient: Jane Citizen UMRN A1234567";
