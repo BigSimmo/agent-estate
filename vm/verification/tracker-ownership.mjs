@@ -32,7 +32,7 @@ function compile(params, body) {
   return Function(`return ${stripTypeScriptTypes(`(function(${params.join(',')}) {\n${body}\n})`)};`)();
 }
 try {
-  for (const path of [routePath, servicePath, capPath, 'server/src/errors.ts']) {
+  for (const path of [routePath, servicePath, capPath, 'server/src/services/index.ts', 'server/src/errors.ts']) {
     const target = join(work, path);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, git('-C', native, 'show', `${ref}:${path}`));

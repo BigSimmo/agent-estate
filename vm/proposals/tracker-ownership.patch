@@ -260,3 +260,14 @@ diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
              }
              if (agentCommentUpdate) await assertAgentInteraction(tx, {
                companyId: existing.companyId, actorAgentId: actor.agentId,
+diff --git a/server/src/services/index.ts b/server/src/services/index.ts
+--- a/server/src/services/index.ts
++++ b/server/src/services/index.ts
+@@ -38,6 +38,7 @@
+   clampIssueListLimit,
+   ISSUE_LIST_DEFAULT_LIMIT,
+   ISSUE_LIST_MAX_LIMIT,
++  assertExpectedIssueAssignment,
+   issueService,
+   type IssueFilters,
+   type IssueListOptions,

@@ -14,7 +14,7 @@ const patch = join(root, '../proposals/tracker-ownership.patch');
 const revision = '89c6e38ad182962d6deb99f58580b822131316f2';
 const reference = 'server/src/__tests__/issue-update-lock-contention-postgres.test.ts';
 const route = 'server/src/routes/issues.ts';
-const paths = [reference, route, 'server/src/services/issues.ts', 'server/src/services/cross-issue-influence-limit.ts', 'server/src/middleware/error-handler.ts'];
+const paths = [reference, route, 'server/src/services/index.ts', 'server/src/services/issues.ts', 'server/src/services/cross-issue-influence-limit.ts', 'server/src/middleware/error-handler.ts'];
 const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_CEILING_DIRECTORIES: dirname(root.slice(0, -1)) };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: gitEnv });
 const invoke = (...args) => spawnSync(process.execPath, [generator, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 5_000 });
