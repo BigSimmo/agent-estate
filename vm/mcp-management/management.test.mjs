@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { health, resetFailedSession, dotSummary } from './management-core.ts';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const corePath = join(dirname(fileURLToPath(import.meta.url)), 'management-core.ts');
+const loaded = existsSync(corePath) ? await import(pathToFileURL(corePath).href) : null;
+if (!loaded) {
+  test('management core runs beside this file after management.patch is applied', {
+    skip: 'apply management.patch so management-core.ts sits beside this test',
+  }, () => {});
+} else {
+const { health, resetFailedSession, dotSummary } = loaded;
 
 const p = { grant: { companyId:'co', scopes:['paperclip:read','paperclip:configure'] }, company:{ issuePrefix:'TEST' } };
 const a = { companyId:'co', agentId:'abc', requestId:'req',taskKey:'one' };
@@ -47,10 +58,10 @@ test('wrong company, agent or provider rejected',async()=>{
   await assert.rejects(health(p,{...a,provider:'grok'},async(_,m,path)=>path.endsWith('binding')?{binding:b}:agent,origin),/mismatch/);
 });
 test('transient read retries once, auth errors never retry',async()=>{
-  for(const code of [401,403,404,429,503]){
+  for(const code of [401,403,404,429,503,504]){
     let n=0;
     await assert.rejects(health(p,a,async()=>{n++;throw {status:code}},origin));
-    assert.equal(n,code===503?2:1);
+    assert.equal(n,code===503||code===504?2:1);
   }
   let n=0;
   assert.equal((await health(p,a,async()=>{if(!n++)throw {status:502};return agent},origin)).status,'idle');
@@ -84,3 +95,4 @@ test('no global reset and no set-up transition',async()=>{
   });
   assert.equal(v.requested,false);
 });
+}

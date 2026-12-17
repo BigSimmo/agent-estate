@@ -46,8 +46,12 @@ export async function boardNotice({boardId, companyId, agentId, taskId, get}) {
     return lines.join("\n")
   }
   let timer
+  const pending = read()
+  // The deadline can win while the read is still in flight. Attach a handler so a later
+  // rejection cannot crash the process after the caller has already moved on.
+  pending.catch(() => {})
   try {
-    return await Promise.race([read(), new Promise(resolve => {
+    return await Promise.race([pending, new Promise(resolve => {
       timer = setTimeout(() => { expired = true; resolve(fallback) }, 2000)
     })])
   } catch {
