@@ -73,7 +73,10 @@ async function withPaperclip(comments, onPatch, fn) {
     statusVersion: 7, executionRunId: PC_RUN_ID, checkoutRunId: PC_RUN_ID, title: "Summarise the open pull requests",
     description: "Summarise the open pull requests for the estate repo.",
     startedAt: "2026-12-16T00:00:00.000Z", executionLockedAt: "2026-12-16T00:00:00.000Z",
+    // This branch checks blockers and reads the issue back after a done, so the fixture carries both.
+    assigneeUserId: null, blockedBy: [],
   };
+  let snapshot = issue;
   const server = http.createServer((req, res) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -83,10 +86,17 @@ async function withPaperclip(comments, onPatch, fn) {
       requests.push({ method: req.method, url: req.url, body });
       const path = req.url.split("?")[0];
       let reply = { status: 404, body: { error: "unexpected" } };
-      if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: issue };
+      if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: comments };
-      else if (req.method === "GET" && /\/(?:interactions|approvals)$/.test(path)) reply = { body: [] };
-      else if (req.method === "PATCH" && path === `/api/issues/${ISSUE_ID}`) reply = onPatch(body);
+      // children: this branch checks child issues before a done (no children here).
+      else if (req.method === "GET" && /\/(?:interactions|approvals|children)$/.test(path)) reply = { body: [] };
+      else if (req.method === "PATCH" && path === `/api/issues/${ISSUE_ID}`) {
+        reply = onPatch(body);
+        if ((reply.status ?? 200) < 300 && body?.status) {
+          snapshot = { ...snapshot, status: body.status, statusVersion: snapshot.statusVersion + 1,
+            ...(body.status === "done" ? { executionRunId: null, checkoutRunId: null, executionLockedAt: null } : {}) };
+        }
+      }
       else if (req.method === "POST" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: { id: "c-new" } };
       res.statusCode = reply.status ?? 200;
       res.setHeader("content-type", "application/json");
@@ -129,10 +139,11 @@ test("a verified receipt counts even when the launcher exits non-zero and status
   await withFixture({ run: `echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'; echo ${completedJson}; exit 1` }, async ({ env, dir }) => {
     const res = await run(env, ["--prompt", "Summarise the open pull requests for the estate repo."]);
     assert.equal(res.status, 0, res.stdout + res.stderr);
-    assert.match(res.stdout, /Cloud run run_e{32} returned a result via ssh-api-8642/);
+    // On this branch a plain reply is a diagnostic receipt (JOSA-543), and the adapter never writes a proof line of
+    // its own: only a scoped proof line in the reply itself can complete an issue.
+    assert.match(res.stdout, /Cloud run run_e{32} returned a diagnostic receipt \(not task completion\) via ssh-api-8642 for plan [A-Za-z0-9-]+:/);
     assert.match(res.stdout, /E2E reply/);
-    // The proof line states the launcher's real exit code instead of claiming 0.
-    assert.match(res.stdout, /\[PROOF\] command=dispatch-cloud\.ps1 run_id=run_e{32} exit_code=1 /);
+    assert.doesNotMatch(res.stdout, /\[PROOF\]/);
     assert.equal(sends(dir).filter((m) => m === "run").length, 1, "sent once");
   });
 });
@@ -151,13 +162,15 @@ test("after a slow preflight the dispatch wait shrinks to leave room for a statu
   });
 });
 
+// The Cloud reply carries its own scoped proof line, which this branch's evidence gate requires before done.
+const PROOF = "[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment";
 const ownResult = (runId, plan) => ({
   id: "c-1", authorAgentId: AGENT_ID, createdAt: "2026-12-16T00:05:00.000Z",
-  body: `[hermes-cloud] Cloud run ${runId} returned a result via ssh-api-8642 for plan ${plan}:\nE2E reply\n\n` +
-    `[PROOF] command=dispatch-cloud.ps1 run_id=${runId} exit_code=0 reply_sha256=0123456789abcdef verified_at=2026-12-16T00:05:00.000Z`,
+  body: `[hermes-cloud] Cloud run ${runId} returned work evidence via ssh-api-8642 for plan ${plan}:\nE2E reply\n${PROOF}`,
 });
 const conflict = `echo '{"ok":false,"http":409,"error":"idempotency key reused with a different request"}'; exit 1`;
-const statusOf = `if grep -q '${RUN_ID}' "$IN"; then echo ${completedJson}; else exit 255; fi`;
+const provedJson = `'${JSON.stringify({ ok: true, status: "completed", run_id: RUN_ID, plan_id: PLAN_ID, reply: `E2E reply\n${PROOF}` }).replace(/\n/g, "\\n")}'`;
+const statusOf = `if grep -q '${RUN_ID}' "$IN"; then printf '%s\\n' ${provedJson}; else exit 255; fi`;
 
 test("HTTP 409 for an admitted plan reads that plan's run and records it, without sending again", linuxOnly, async () => {
   await withFixture({ run: conflict, status: statusOf }, async ({ env, dir }) => {
@@ -167,8 +180,8 @@ test("HTTP 409 for an admitted plan reads that plan's run and records it, withou
       const patches = requests.filter((r) => r.method === "PATCH");
       assert.equal(patches.length, 1, JSON.stringify(patches));
       assert.equal(patches[0].body.status, "done");
-      assert.match(patches[0].body.comment, new RegExp(`Cloud run ${RUN_ID} returned a result via ssh-api-8642 for plan ${PLAN_ID}:`));
-      assert.match(patches[0].body.comment, /\[PROOF\] command=dispatch-cloud\.ps1 run_id=run_e{32} exit_code=0 /);
+      assert.match(patches[0].body.comment, new RegExp(`Cloud run ${RUN_ID} returned work evidence via ssh-api-8642 for plan ${PLAN_ID}:`));
+      assert.match(patches[0].body.comment, /\[PROOF\] command=node --test fixture\.mjs exit_code=0 scope=assignment/);
       assert.deepEqual(sends(dir).filter((m) => m !== "health"), ["run", "status"], "one refused send, then one read");
     });
   });
@@ -178,7 +191,9 @@ test("HTTP 409 stays blocked when no own comment names a run for this plan", lin
   await withFixture({ run: conflict, status: statusOf }, async ({ env, dir }) => {
     await withPaperclip([ownResult(RUN_ID, `PAPERCLIP-${ISSUE_ID}-6`)], () => ({ body: { ok: true } }), async ({ env: pc, requests }) => {
       const res = await run({ ...env, ...pc }, []);
-      assert.equal(res.status, 0, res.stdout + res.stderr);
+      // On this branch a refused send is a failed transport: the issue is marked blocked and the wrapper exits 1,
+      // keeping its dispatch reservation for reconciliation.
+      assert.equal(res.status, 1, res.stdout + res.stderr);
       const patches = requests.filter((r) => r.method === "PATCH");
       assert.equal(patches.length, 1);
       assert.equal(patches[0].body.status, "blocked");

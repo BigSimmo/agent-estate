@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer } from 'node:http';
 import { CLOUD_RUN_AGENTS, createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
 
 // Run-token verifier stub: the token IS the agent slug, so a test registers a run for any seat.
@@ -15,12 +16,50 @@ const workerKeys = {
   match: (token) => keys[token] || { ok: false, reason: 'unknown_key' },
 };
 
+// Synthetic Paperclip: a queued run is admitted only after the sidecar proves the current assignment
+// (JOSA-543), so each registered run gets a running heartbeat run and an in-progress issue it owns.
+// Agent ids are the slugs, so the roster maps each id to itself.
+const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
+const registeredRuns = new Map();
+
+async function withFakePaperclip(fn) {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = null;
+    if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
+      body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
+    } else if (req.method === 'GET') {
+      const id = decodeURIComponent(url.pathname.split('/').pop());
+      for (const [runId, slug] of registeredRuns) {
+        const issueId = `issue-${runId}`;
+        if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
+          body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
+        } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
+          body = { id: issueId, identifier: issueId, projectId: `project-${runId}`, status: 'in_progress',
+            assigneeAgentId: slug, executionRunId: runId };
+        }
+      }
+    }
+    res.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body ?? {}));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    return await fn(server.address().port);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 async function withSidecar(options, fn) {
+  registeredRuns.clear();
+  return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
+}
+
+async function runSidecar(options, fn) {
   const server = createLeaseSidecarServer({
     host: '127.0.0.1',
     port: 0,
-    // Nothing listens here: roster/issue lookups fail fast and the sidecar falls back to ids as slugs.
-    paperclipPort: 1,
     workerKeys,
     verifyRunToken,
     remoteRunsOnly: true,
@@ -46,8 +85,10 @@ async function withSidecar(options, fn) {
   }
 }
 
-const register = (call, slug, runId) =>
-  call('POST', '/remote-runs', { token: slug, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } });
+const register = (call, slug, runId) => {
+  registeredRuns.set(runId, slug);
+  return call('POST', '/remote-runs', { token: slug, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } });
+};
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
 
 test('the cloud seats are exactly hermes-cloud and openclaw-cloud', () => {
@@ -82,9 +123,10 @@ test('pcClaimsCloudAgents=false: the PC worker skips the cloud seats but keeps t
   await withSidecar({ pcClaimsCloudAgents: false }, async (call) => {
     await register(call, 'hermes-cloud', 'r-h');
     await register(call, 'openclaw-cloud', 'r-o');
-    await register(call, 'claude-desktop', 'r-d');
+    // claude-desktop is interactive-only and is never claimed as a remote run (JOSA-543), so use another PC seat.
+    await register(call, 'claude-cli', 'r-d');
     const pc = await poll(call, 'pc-key');
-    assert.equal(pc.json.lease.agentSlug, 'claude-desktop');
+    assert.equal(pc.json.lease.agentSlug, 'claude-cli');
     assert.equal((await poll(call, 'pc-key')).json.lease, null);
     const cloud1 = await poll(call, 'cloud-key');
     const cloud2 = await poll(call, 'cloud-key');

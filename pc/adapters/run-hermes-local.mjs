@@ -8,6 +8,7 @@ import {
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
+  isIssueWideLocalProof,
   ownsActiveIssue,
   parseWrapperArgs,
   reportRunResult,
@@ -27,11 +28,7 @@ export function localOutcome(output, issueId) {
   const proof = lines.filter(line => /^\[PROOF\]/.test(line));
   if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
       lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
-  const fields = proof[0].split(/\s+/);
-  return fields.some(field => /^command=.+/.test(field)) && fields.includes('exit_code=0') &&
-    fields.filter(field => /^exit_code=/i.test(field)).length === 1 &&
-    fields.includes('scope=issue') && fields.filter(field => /^scope=/i.test(field)).length === 1 &&
-    issueId && fields.includes(`issue=${issueId}`) && fields.filter(field => /^issue=/i.test(field)).length === 1 ? 'done' : 'in_review';
+  return isIssueWideLocalProof(proof[0], issueId) ? 'done' : 'in_review';
 }
 
 export function shouldRetryStartFailure(res) {
@@ -359,6 +356,7 @@ async function main() {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
     let disposition = effectiveExitCode === 0 && !res.timedOut ? localOutcome(res.stdout, brief.issue.id) : undefined;
     let summary = effectiveExitCode === 0
@@ -371,16 +369,18 @@ async function main() {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    const recorded = await reportRunResult(
+    const trustedIssueProof = disposition === "done"
+      ? String(res.stdout || "").split(/\r?\n/).map((line) => line.trim()).find((line) => isIssueWideLocalProof(line, brief.issue.id))
+      : undefined;
+    reported = await reportRunResult(
       brief.issue,
       summary,
       disposition,
-      { wakeReason: brief.wakeReason },
+      { wakeReason: brief.wakeReason, trustedIssueProof },
     );
-    if (!recorded && effectiveExitCode === 0) process.exit(1);
   }
 
-  process.exit(effectiveExitCode);
+  process.exit(effectiveExitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =

@@ -60,12 +60,9 @@ async function main() {
     let s;
     try { s = await call("GET", `/remote-runs/${encodeURIComponent(runId)}`); }
     catch (e) { log(`sidecar unreachable: ${e.message}; retrying`); continue; }
-    if (s.status === 404) {
-      // Sidecar restarted and lost its in-memory queue: register again (idempotent by run id).
-      log("sidecar lost the run; re-registering");
-      r = await register();
-      if (r.status >= 300) { log(`re-register failed: HTTP ${r.status}`); return 4; }
-      continue;
+    if (s.status === 404 || s.status === 409) {
+      log('run state lost or disputed; reconcile before issuing any new work');
+      return 4;
     }
     if (s.status !== 200) { log(`status check HTTP ${s.status}; retrying`); continue; }
     const st = s.json?.status;

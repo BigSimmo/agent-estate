@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
-// - Expired lease -> POST /admin/force-release -> requeue
+// - Expired lease -> report for ownership reconciliation, never force release
 // - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - deferred-until:YYYY-MM-DD unsnooze
@@ -16,6 +16,15 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
+import { reconcileShadow } from './paperclip-shadow.mjs';
+
+function trackingOnly(issue) {
+  return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
+
+export { reconcileShadow };
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -567,6 +576,10 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
 }
 
 export async function sweepOnce(options = {}) {
+  // Shadow mode is disjoint from recovery: no API calls, state, or notifications.
+  if (Object.hasOwn(options, 'shadowSnapshot')) {
+    return { shadow: reconcileShadow(options.shadowSnapshot, options.nowMs ?? Date.now()) };
+  }
   const paperclipHost = options.paperclipHost ?? '127.0.0.1';
   const paperclipPort = options.paperclipPort ?? 3101;
   const sidecarHost = options.sidecarHost ?? '127.0.0.1';
@@ -589,6 +602,7 @@ export async function sweepOnce(options = {}) {
     forceReleased: [],
     requeued: [],
     usageRetries: [],
+    usageRetryReconciliation: [],
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
     provenButBlocked: [],
@@ -606,19 +620,15 @@ export async function sweepOnce(options = {}) {
     spotAuditIds: [],
   };
 
-  // 1. Check expired leases from sidecar -> POST /admin/force-release -> requeue
-  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders);
-  const activeLeases = Array.isArray(statusRes.json?.activeLeases) ? statusRes.json.activeLeases : [];
-  const expiredLeases = activeLeases.filter((lease) => lease.expiresAt <= nowMs);
-  const releaseExpiredLease = async (lease) => {
-    report.forceReleased.push(lease.leaseId);
-    if (dryRun) return;
-    await httpJson(sidecarHost, sidecarPort, 'POST', '/admin/force-release', sidecarHeaders, {
-      leaseId: lease.leaseId,
-      issueId: lease.issueId,
-      reason: 'sweeper_expired_lease',
-    });
-  };
+  // Expiry is evidence for reconciliation, not authority to release a newer run.
+  // Only a recovery transaction that locks and checks ownership can safely do that.
+  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders).catch(() => null);
+  const rows = statusRes?.json?.activeLeases;
+  report.leaseStatusUnknown = statusRes?.statusCode !== 200 || !Array.isArray(rows) ||
+    rows.some(row => !row?.issueId || !Number.isFinite(row.expiresAt));
+  const activeLeases = report.leaseStatusUnknown ? [] : rows;
+  const leased = new Set(activeLeases.map(row => row.issueId));
+  report.expiredLeaseIssues = [...new Set(activeLeases.filter(row => row.expiresAt <= nowMs).map(row => row.issueId))];
   // 2. Fetch OPEN issues only (done/cancelled are fetched separately, only for the Sunday spot-audit)
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
@@ -645,7 +655,8 @@ export async function sweepOnce(options = {}) {
     return asList(result);
   };
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
-  const expiring = open.filter((issue) => expiredTest(issue, nowMs));
+  // Tracking-only issues allow no automatic closure, so test expiry leaves them alone.
+  const expiring = open.filter((issue) => expiredTest(issue, nowMs) && !trackingOnly(issue));
   const expiringIds = new Set(expiring.map((issue) => issue.id));
   const issues = open.filter((issue) => !expiringIds.has(issue.id));
   for (const issue of expiring) {
@@ -658,7 +669,7 @@ export async function sweepOnce(options = {}) {
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
-      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs)) continue;
+      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs) || trackingOnly(current.json)) continue;
       // Paperclip accepts the status and its audit comment in one request.
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
@@ -669,18 +680,7 @@ export async function sweepOnce(options = {}) {
     }
   }
 
-  // Blocked issues use the proof and usage checks below before releasing leases.
-  const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
-  for (const lease of expiredLeases) {
-    if (blockedIds.has(lease.issueId) || expiringIds.has(lease.issueId)) continue;
-    await releaseExpiredLease(lease);
-    if (!dryRun) {
-      await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
-        status: 'todo',
-      });
-      report.requeued.push(lease.issueId);
-    }
-  }
+  const held = new Set(issues.filter(trackingOnly).map(i => i.id));
 
   Object.assign(report, staleDigestLists(issues, nowMs));
 
@@ -715,6 +715,7 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+    if (held.has(issue.id)) continue;
     if (issue.id === briefIssueId) continue;
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
@@ -767,6 +768,11 @@ export async function sweepOnce(options = {}) {
       const id = current?.runId || current?.id;
       latestRun = id ? { ...(latestRun?.id === id ? latestRun : {}), ...current, id } : null;
     }
+    if (report.leaseStatusUnknown || leased.has(issue.id) || issue.executionRunId ||
+        issue.checkoutRunId || issue.executionLockedAt || issue.assigneeUserId) {
+      if (issue.status === 'blocked') report.usageChecksUnavailable.push(issue.identifier || issue.id);
+      continue;
+    }
     const priorRetry = state.usageRetries?.[issue.id];
     const usage = issue.status === 'blocked'
       ? decideUsageRetry(latestRun, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name)
@@ -775,31 +781,38 @@ export async function sweepOnce(options = {}) {
       const identifier = issue.identifier || issue.id;
       if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
       if (usage === 'retry') {
+        // A past quota error cannot authorize a new wake. Legacy holds stay parked.
+        const matchesHold = row => row?.id === issue.id && row.status === 'blocked' &&
+          Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          !trackingOnly(row) && row.statusVersion === issue.statusVersion && row.assigneeAgentId === issue.assigneeAgentId &&
+          Boolean(row.assigneeAgentId) && row.assigneeUserId === null && row.executionRunId === null &&
+          row.checkoutRunId === null && row.executionLockedAt === null &&
+          row.metadata?.usageHold?.statusVersion === issue.statusVersion &&
+          row.metadata.usageHold.runId === latestRun.id;
+        if (!matchesHold(issue)) {
+          report.usageChecksUnavailable.push(identifier);
+          continue;
+        }
         const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
         report.usageRetries.push(entry);
         if (applyUsageRetry) {
-          // Persist before the write so an interrupted sweep cannot repeat this attempt.
-          state.usageRetries ??= {};
-          state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
-          saveSweeperState(stateFile, state);
-          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH',
-            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'todo' });
-          entry.httpStatus = result.statusCode;
-          if (result.statusCode >= 200 && result.statusCode < 300) {
-            report.requeued.push(issue.id);
+          const fresh = await httpJson(paperclipHost, paperclipPort, 'GET',
+            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders).catch(() => null);
+          if (fresh?.statusCode !== 200 || !matchesHold(fresh.json)) {
+            report.usageChecksUnavailable.push(identifier);
             continue;
           }
+          // expectedStatusVersion only fences backlog -> todo, not this blocked hold.
+          report.usageRetryReconciliation.push({
+            identifier, issueId: issue.id, runId: latestRun.id, statusVersion: issue.statusVersion,
+            reason: 'legacy_usage_retry_requires_atomic_hold',
+          });
         }
       }
     }
 
-    if (issue.status === 'blocked') {
-      // Clear abandoned checkouts while preserving the blocked status.
-      for (const lease of expiredLeases) {
-        if (lease.issueId === issue.id) await releaseExpiredLease(lease);
-      }
-      if (usage) continue;
-    }
+    // A label alone cannot lift a block or authorize canary cancellation.
+    if (issue.status === 'blocked') continue;
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
@@ -987,7 +1000,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

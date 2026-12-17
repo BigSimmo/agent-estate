@@ -153,7 +153,7 @@ if (!isPaperclipMode) {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
@@ -258,6 +258,7 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
       ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
@@ -268,7 +269,7 @@ if (!isPaperclipMode) {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    reported = await reportRunResult(
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
@@ -280,5 +281,5 @@ if (!isPaperclipMode) {
     // The PC worker forwards the tail of stdout through the remote-run shim.
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
-  process.exitCode = quotaReset === null ? effectiveExitCode : CLAUDE_QUOTA_EXIT;
+  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : CLAUDE_QUOTA_EXIT;
 }

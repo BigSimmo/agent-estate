@@ -67,7 +67,7 @@ async function mockSweep(t, routes = {}) {
     for await (const chunk of req) parts.push(chunk);
     const body = parts.length ? JSON.parse(Buffer.concat(parts).toString()) : undefined;
     requests.push([req.method, req.url, body]);
-    const entry = routes[req.url.split('?')[0]] ?? [];
+    const entry = routes[req.url.split('?')[0]] ?? (req.url === '/worker-leases/status' ? { activeLeases: [] } : []);
     const data = typeof entry === 'function' ? entry(req) : entry;
     res.statusCode = data.statusCode || 200;
     res.end(JSON.stringify(data));
@@ -85,9 +85,39 @@ async function mockSweep(t, routes = {}) {
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
-test('usage-limit retry requires its own opt-in and respects explicit dry run', async (t) => {
-  const { options, writes } = await mockSweep(t, {
-    '/api/companies/company/issues': [blockedIssue],
+test('old quota failures and overdue labels cannot reopen unrelated or changed holds', async t => {
+  const quota = { ...run, error: 'Usage limit reached; resets 05:20Z' };
+  for (const runs of [[], [quota]]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [{ ...blockedIssue, labels:['deferred-until:2026-12-11'] }],
+      '/api/issues/task-1/runs': runs,
+      '/api/issues/task-1': { ...blockedIssue, statusVersion: 5 },
+    });
+    await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(writes(), []);
+  }
+});
+
+const held = { ...blockedIssue, statusVersion:4, executionRunId:null, checkoutRunId:null, executionLockedAt:null,
+  assigneeUserId:null, metadata:{ usageHold:{runId:run.id,statusVersion:4} } };
+
+test('changed version or active ownership supersedes even a matching usage hold', async t => {
+  for (const after of [{ ...held, statusVersion:5 }, { ...held, checkoutRunId:'new' }, {}]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [held], '/api/issues/task-1':after,
+      '/api/issues/task-1/runs': [{ ...run, error:'Usage limit reached; resets 05:20Z' }],
+    });
+    const report = await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(report.usageChecksUnavailable, ['JOSA-1']);
+    assert.deepEqual(report.usageRetryReconciliation, []);
+    assert.deepEqual(writes(), []);
+  }
+});
+
+test('usage-limit retry previews by default and parks even a matching readback on opt-in', async (t) => {
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [held],
+    '/api/issues/task-1':held,
     '/api/issues/task-1/runs': [{ ...run, runId: run.id, error: 'Usage limit reached; resets 05:20Z' }],
   });
   const preview = await sweepOnce({ ...options, dryRun: true, applyUsageRetry: true });
@@ -100,12 +130,29 @@ test('usage-limit retry requires its own opt-in and respects explicit dry run', 
   assert.deepEqual(writes(), []);
   assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
 
-  const applied = await sweepOnce({ ...options, applyUsageRetry: true });
-  assert.deepEqual(applied.requeued, [blockedIssue.id]);
-  assert.deepEqual(writes(), [['PATCH', '/api/issues/task-1', { status: 'todo' }]]);
-  assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries[blockedIssue.id].count, 1);
-  assert.deepEqual((await sweepOnce({ ...options, applyUsageRetry: true })).usageRetries, []);
-  assert.equal(writes().length, 1);
+  for (const pass of [1, 2]) {
+    // review-base replaced the 08:30 digest with the morning brief; the summary line carries this list.
+    const applied = await sweepOnce({ ...options, applyUsageRetry: true });
+    assert.deepEqual(writes(), []);
+    assert.deepEqual(applied.usageRetryReconciliation, [{
+      identifier: 'JOSA-1', issueId: held.id, runId: run.id, statusVersion: held.statusVersion,
+      reason: 'legacy_usage_retry_requires_atomic_hold',
+    }]);
+    assert.deepEqual(applied.usageChecksUnavailable, []);
+    assert.deepEqual(applied.requeued, []);
+    assert.equal(requests.filter(([method, path]) => method === 'GET' && path === '/api/issues/task-1').length, pass);
+    assert.equal(JSON.parse(readFileSync(options.stateFile)).usageRetries, undefined);
+  }
+});
+
+test('a tracking-only issue is not requeued after correction or lease expiry',async t=>{
+  const {options,writes}=await mockSweep(t,{
+    '/worker-leases/status':{activeLeases:[{leaseId:'expired',issueId:'held',expiresAt:0}]},
+    '/api/companies/company/issues':[{id:'held',status:'in_progress',assigneeAgentId:'agent',kvLabels:{'tracking-only':'true'},updatedAt:'2026-12-05T00:30:00Z'}],
+    '/api/companies/company/agents':[{id:'agent',status:'idle'}],
+  });
+  await sweepOnce({...options,nowMs:at('00:30:00'),notify:()=>({sent:true})});
+  assert.deepEqual(writes(),[]);
 });
 
 test('default sweep re-wakes and escalates stale work without the old Telegram digest', async (t) => {
@@ -126,8 +173,6 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   }, notify: (message) => { messages.push(message); return { sent: true }; } };
   const report = await sweepOnce(input);
   assert.deepEqual(writes(), [
-    ['POST', '/admin/force-release', { leaseId: 'expired', issueId: 'leased', reason: 'sweeper_expired_lease' }],
-    ['PATCH', '/api/issues/leased', { status: 'todo' }],
     ['PATCH', '/api/issues/stale', { status: 'backlog' }],
     ['PATCH', '/api/issues/stale', { status: 'todo' }],
   ]);
@@ -141,7 +186,22 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   assert.equal(messages.length, 1);
 });
 
-test('blocked leases release after successful checks without re-queuing blocked work', async (t) => {
+test('expired lease cannot disturb a replacement run, even via stale or deferred wake', async t => {
+  for (const status of [{activeLeases:[{issueId:'task-1',leaseId:'A',runId:'A',expiresAt:1}]},{}]) {
+    const {options,writes}=await mockSweep(t,{
+      '/worker-leases/status':status,
+      '/api/companies/company/issues':[{...blockedIssue,status:'in_progress',executionRunId:'B',labels:['deferred-until:2026-12-10']}],
+    });
+    const report=await sweepOnce(options);
+    assert.deepEqual(writes(),[]);
+    assert.deepEqual(report.forceReleased,[]);
+    assert.deepEqual(report.requeued,[]);
+    assert.equal(report.leaseStatusUnknown,!status.activeLeases);
+    assert.deepEqual(report.expiredLeaseIssues,status.activeLeases ? ['task-1'] : []);
+  }
+});
+
+test('blocked leases remain parked even after successful checks', async (t) => {
   const proofIssue = { ...blockedIssue, id: 'proven' };
   const unavailableIssue = { ...blockedIssue, id: 'unavailable' };
   const { options, requests, writes } = await mockSweep(t, {
@@ -156,15 +216,13 @@ test('blocked leases release after successful checks without re-queuing blocked 
     '/api/issues/unavailable/runs': {},
   });
   const report = await sweepOnce(options);
-  assert.deepEqual(report.forceReleased, ['expired']);
+  assert.deepEqual(report.forceReleased, []);
   assert.deepEqual(report.requeued, []);
-  assert.deepEqual(writes(), [['POST', '/admin/force-release', {
-    leaseId: 'expired', issueId: blockedIssue.id, reason: 'sweeper_expired_lease',
-  }]]);
+  assert.deepEqual(writes(), []);
   const paths = requests.map(([, url]) => url);
   for (const check of ['activity', 'comments', 'runs']) {
     const index = paths.indexOf(`/api/issues/task-1/${check}`);
-    assert.ok(index >= 0 && index < paths.indexOf('/admin/force-release'));
+    assert.ok(index >= 0);
   }
 });
 
@@ -371,4 +429,16 @@ test('expires only still-open test issues at the 24h boundary with one audit lin
     assert.match(body.comment, /^[^\r\n]+24 hours[^\r\n]+$/);
     return [method, url];
   }), [['PATCH', '/api/issues/title'], ['PATCH', '/api/issues/label']]);
+});
+
+test('test expiry never cancels a tracking-only issue', async (t) => {
+  const held = { id: 'held', title: '[test] sample', status: 'blocked', createdAt: '2026-12-11T05:20:00Z',
+    kvLabels: { 'tracking-only': 'true' } };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [held],
+    '/api/issues/held': held,
+  });
+  const result = await sweepOnce({ ...options, nowMs: at('05:20:00'), writerKey: 'synthetic' });
+  assert.deepEqual(result.expiredTests, []);
+  assert.deepEqual(writes(), []);
 });
