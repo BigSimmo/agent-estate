@@ -245,6 +245,12 @@ function runError(run) {
     .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
 }
 
+// A worker may itself return 75. Only the shim marker supports a queue hold, never a replay.
+function queueUnclaimed(run) {
+  return run?.status === 'failed' && (run.exitCode == null || run.exitCode === 75) &&
+    /^\[remote-run\] queue_unclaimed\r?$/m.test(run.stderrExcerpt || '');
+}
+
 function runTimedOut(run) {
   return TIMEOUT.test(run?.status || '') || (run?.status === 'failed' && TIMEOUT.test(runError(run)));
 }
@@ -255,6 +261,7 @@ const TERMINAL_RUN_STATUSES = new Set(['failed', 'succeeded', 'completed', 'canc
 function runReplayHold(run) {
   if (!run) return null;
   if (runTimedOut(run)) return 'run_timed_out';
+  if (queueUnclaimed(run)) return 'queue_unclaimed';
   const recovery = run.executionRecovery ?? run.metadata?.executionRecovery;
   if (run.executionUncertain || run.recoveryHold || run.providerWorkStarted === true ||
       (recovery && !(recovery.kind === 'bootstrap' && recovery.providerWorkStarted === false)) ||
@@ -311,6 +318,7 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   const s = issue.status;
 
   if (runTimedOut(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'run_timed_out' };
+  if (queueUnclaimed(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'queue_unclaimed' };
 
   if (s === 'blocked') return age >= STALE_HOURS.blocked ? { action: 'escalate', reason: 'blocked_over_48h' } : { action: null };
   if (s === 'in_review') return age >= STALE_HOURS.inReview ? { action: 'escalate', reason: 'in_review_over_24h' } : { action: null };
@@ -501,8 +509,9 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
 
   if (dayOfWeek === 0) {
     lines.push('', '# Sunday review');
-    section('Agent scorecard (done / failed / blocked)', agents.map(({ agent, done, failed, blocked }) =>
-      `- ${briefText(agent.name) || agent.id} — ${done} / ${failed} / ${blocked}`));
+    section('Agent scorecard (done / failed / blocked)', agents.map(({ agent, done, failed, blocked, unclaimed }) =>
+      `- ${briefText(agent.name) || agent.id} — ${done} / ${failed} / ${blocked}` +
+      (unclaimed ? ` (${unclaimed} failures before worker pickup)` : '')));
     section('Done log for the week', completed.map((item) => `- ${doneLine(item)}`));
     section('Blocked more than 3 days', issues.filter((i) => i.status === 'blocked' &&
       nowMs - Date.parse(i.blockedAt || i.updatedAt) > 3 * DAY_MS).map((i) => `- ${issueLine(i)}`));
@@ -575,7 +584,8 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
       const recent = runs.json.filter((run) => run.agentId === agent.id &&
         Date.parse(run.finishedAt) >= cutoff && Date.parse(run.finishedAt) <= nowMs);
       const failureCount = recent.filter(failed).length;
-      agents.push({ agent, done: candidates.filter((i) => i.assigneeAgentId === agent.id).length,
+      const unclaimed = recent.filter(queueUnclaimed).length;
+      agents.push({ agent, unclaimed, done: candidates.filter((i) => i.assigneeAgentId === agent.id).length,
         failed: runs.json.length === 200 && recent.length === 200 ? `≥${failureCount}` : failureCount,
         blocked: current.filter((i) => i.assigneeAgentId === agent.id && i.status === 'blocked').length });
     }

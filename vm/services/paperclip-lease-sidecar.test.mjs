@@ -255,6 +255,7 @@ test('queue deadline is checked at status and claim, independently of execution 
     const expired = (await runStatus(call, 'status-first')).json;
     assert.equal(expired.status, 'failed');
     assert.equal(expired.exitCode, 75);
+    assert.equal(expired.reason, 'queue_unclaimed');
     assert.match(expired.summary, /queue_unclaimed/);
     assert.equal((await poll(call, 'pc-key')).json.lease, null);
     assert.equal((await runStatus(call, 'claim-first')).json.status, 'failed');

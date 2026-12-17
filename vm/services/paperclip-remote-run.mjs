@@ -97,6 +97,7 @@ async function main() {
         return 4;
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
+        if (st === "failed" && code === 75 && s.json.reason === "queue_unclaimed") log("queue_unclaimed");
         if (s.json.summary) process.stdout.write(String(s.json.summary) + "\n");
         return st === "done" ? 0 : Number.isInteger(code) && code > 0 && code <= 255 ? code : 1;
       }

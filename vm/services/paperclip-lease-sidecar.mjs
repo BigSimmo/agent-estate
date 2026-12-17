@@ -301,6 +301,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   function expireQueued(rec, now = opts.nowFn()) {
     if (rec.status === 'queued' && rec.queueDeadline <= now) {
+      rec.reason = 'queue_unclaimed';
       finishRun(rec, 'failed', 75, 'queue_unclaimed: worker unavailable before claim');
     }
   }
@@ -869,7 +870,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
               finishRun(rec, 'failed', 1, 'lease lost (worker stopped heartbeating or ESTOP)');
             }
           }
-          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary };
+          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
           if (['done', 'failed', 'cancelled'].includes(rec.status)) {
             // keep briefly so a re-poll still sees the result, then forget the token
             if (opts.nowFn() - rec.updatedAt > 10 * 60 * 1000) remoteRuns.delete(rec.runId);

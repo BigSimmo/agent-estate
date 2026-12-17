@@ -35,7 +35,27 @@ test('a lost run is not automatically submitted a second time', async () => {
   assert.equal(registrations, 1);
 });
 
+test('unclaimed queue reaches the sweeper without treating worker exit 75 as proof', async () => {
+  const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
+  for (const reason of ['queue_unclaimed', undefined]) {
+    let stderrExcerpt = '';
+    const exitCode = await runShim((req, res) => {
+      if (req.method === 'POST') queued(res);
+      else status(res, { status: 'failed', exitCode: 75, reason, summary: 'queue_unclaimed' });
+    }, child => child.stderr.on('data', chunk => { stderrExcerpt += chunk; }));
+    assert.equal(exitCode, 75);
+    const now = Date.now();
+    const issue = { id: 'task', status: 'todo', updatedAt: new Date(now).toISOString() };
+    const snapshot = { status: 'failed', exitCode, stderrExcerpt };
+    const result = classifyStaleIssue(issue, new Map(), now, {}, new Map([[issue.id, snapshot]]));
+    assert.equal(result.reason, reason);
+    assert.notEqual(result.action, 'rewake');
+  }
+});
+
 for (const [label, fields, code] of [
+  ['unsigned Windows failure', { status: 'failed', exitCode: 3221225477 }, 1],
+  ['signed Windows failure', { status: 'failed', exitCode: -1073741819 }, 1],
   ['confirmed success', { status: 'done', exitCode: 0 }, 0],
   ['contradictory success', { status: 'done', exitCode: 7 }, 4],
   ['wrong run', { status: 'done', exitCode: 0, runId: 'other' }, 4],
