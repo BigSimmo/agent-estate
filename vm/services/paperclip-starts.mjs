@@ -26,6 +26,10 @@ export function openStarts(file) {
   const reserve = db.prepare("UPDATE starts SET state='uncertain' WHERE id=? AND state='pending'");
   const confirm = db.prepare("UPDATE starts SET state='verified', linked=? WHERE id=? AND state!='verified'");
   return {
+    firstObservedAt(id) {
+      const row = get(id);
+      return row ? JSON.parse(row.payload).startedAt : null;
+    },
     record(event) {
       const payload = encode(event);
       db.prepare('INSERT INTO starts(id,run,payload) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING')
@@ -56,8 +60,8 @@ export function openStarts(file) {
           // Persist intent before the sole dispatch; after a crash use readback only.
           if (!reserve.run(id).changes) return get(id).state;
           const created = await api('POST',`/companies/${companyId}/issues`,{
-            projectId:e.projectId, assigneeAgentId:e.agentId, status:'backlog', title, clientRequestId:id,
-            kvLabels:{'tracking-only':'true'},
+            projectId:e.projectId, assigneeAgentId:e.agentId, status:'backlog', title,
+            kvLabels:{'tracking-only':'true','start-event':id},
           });
           target = created?.id;
           if (uuid(target)) db.prepare("UPDATE starts SET linked=? WHERE id=? AND state='uncertain'").run(target,id);
@@ -69,9 +73,9 @@ export function openStarts(file) {
           : issue?.title === title && issue?.status === 'backlog' &&
             issue.kvLabels?.['tracking-only'] === 'true' && issue.assigneeUserId === null &&
             issue.executionRunId === null && issue.checkoutRunId === null && issue.executionLockedAt === null &&
-            (issue?.clientRequestId === id || row.linked === target || row.state === 'pending');
+            issue.kvLabels['start-event'] === id;
         if (exact && issue?.id === target && issue.companyId === companyId && issue.projectId === e.projectId &&
-            issue.assigneeAgentId === e.agentId && (!issue.clientRequestId || e.issueId || issue.clientRequestId === id)) confirm.run(target,id);
+            issue.assigneeAgentId === e.agentId) confirm.run(target,id);
       } catch { /* Preserve pending or uncertain; never log responses or replay an unknown write. */ }
       return get(id).state;
     },
@@ -84,10 +88,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [, , command, file] = process.argv;
   let queue;
   try {
-    if (command === 'record') {
+    if (command === 'record' || command === 'observe') {
       const event = JSON.parse(readFileSync(0,'utf8'));
       encode(event);
       queue = openStarts(file);
+      if (command === 'observe') {
+        // Repeated hook for the same turn: retain the first observed time only.
+        const first = queue.firstObservedAt(event.eventId);
+        if (first) event.startedAt = first;
+      }
       queue.record(event);
       console.log(JSON.stringify({eventId:event.eventId,recorded:true}));
     } else if (command === 'export' && existsSync(file)) {

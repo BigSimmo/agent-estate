@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -9,6 +10,8 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 const execNode = promisify(execFile);
+const CHILD_TIMEOUT_MS = 5000;
+const LISTEN_TIMEOUT_MS = 2000;
 const issue = {
   id: "fixture", identifier: "TEST-1", companyId: "company", assigneeAgentId: "agent", assigneeUserId: null,
   status: "in_progress", statusVersion: 7, executionRunId: "run", checkoutRunId: "run",
@@ -33,7 +36,13 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
   const dir = scenario?.dir || mkdtempSync(path.join(os.tmpdir(), "wrapper-outcomes-"));
   const server = http.createServer(async (req, res) => {
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    try {
+      for await (const chunk of req) chunks.push(chunk);
+    } catch {
+      // A timed-out child or fixture teardown can abort an unfinished request.
+      res.destroy();
+      return;
+    }
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     const { method, url } = req;
     requests.push({ method, url, body });
@@ -60,8 +69,9 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
     }
     res.end(JSON.stringify(response));
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening", { signal: AbortSignal.timeout(LISTEN_TIMEOUT_MS) });
     const entry = new URL(`./run-${wrapper}.mjs`, import.meta.url);
     const helper = dataModule(`
       import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -166,14 +176,18 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       ...context,
     };
     const result = await execNode(process.execPath, ["--input-type=module", "--eval", source], {
-      env, timeout: 5000, windowsHide: true,
+      env, timeout: CHILD_TIMEOUT_MS, killSignal: "SIGKILL", windowsHide: true,
     }).then((out) => ({ ...out, code: 0 }), (err) => {
-      if (err.killed || typeof err.code !== "number") throw err;
+      if (err.killed) throw new Error(`${wrapper} fixture child terminated (${err.code ?? err.signal}; timeout ${CHILD_TIMEOUT_MS} ms)`);
+      if (typeof err.code !== "number") throw err;
       return { code: err.code, stdout: err.stdout, stderr: err.stderr };
     });
     return { ...result, requests, writes: requests.filter(({ method }) => method !== "GET") };
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
     if (!scenario) rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -306,7 +320,11 @@ for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous 
     const otherWake = () => run("openclaw", {
       tray, child: finalReply, scenario: { dir }, args: mode === "no JSON/nonzero" ? ["--target", "cloud"] : [],
     });
-    const [first, next] = delay ? await Promise.all([firstRun, otherWake()]) : [await firstRun, await otherWake()];
+    const otherRun = delay ? otherWake() : firstRun.then(otherWake);
+    // Do not let the directory cleanup race a sibling wake on failure.
+    const [first, next] = await Promise.all([firstRun, otherRun]).finally(
+      () => Promise.allSettled([firstRun, otherRun]),
+    );
     assert.equal(calls(dir).filter(({ mode }) => mode === "send").length, 1);
     if (crash) assert.equal(first.code, 73, first.stderr);
     if (delay) {

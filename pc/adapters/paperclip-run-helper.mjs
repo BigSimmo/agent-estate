@@ -7,6 +7,11 @@ import https from "node:https";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+const localEvidence = new URL("./paperclip-completion-evidence.mjs", import.meta.url);
+const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence, isNonFinalResult, PROOF_LINE } = await import(
+  existsSync(localEvidence) ? localEvidence.href : new URL("../../vm/services/paperclip-completion-evidence.mjs", import.meta.url).href
+);
+
 // JOSA-560: the same file also runs on the Linux cloud VM (paperclip-cloud-worker). The Windows defaults below are
 // unchanged; on Linux the telemetry log and the emergency stop come from the VM's own paths / environment.
 const IS_WINDOWS = process.platform === "win32";
@@ -910,7 +915,7 @@ function findCompletedResult(comments, agentId, checkoutAt, sourceRunId, isLegac
         !(Date.parse(comment.createdAt) >= Date.parse(checkoutAt))) continue;
 
     const body = agentResultText(comment.body)?.replace(/^\[HERMES_ROUTE [^\n]*\]\n/, "");
-    if (!body || unfinished(body) || isNonFinalResult(body)) return undefined;
+    if (!body || isNonFinalEvidence(body)) return undefined;
     if (completionProof(body) ||
       /^(?:\[[a-z0-9-]+\] Completed run\b|\[openclaw-(?:local|cloud)\] Completed\b)/i.test(body) ||
       isLegacyResult?.(body)) return comment;
@@ -1059,6 +1064,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     const dispositionRecorded = result ? await reportRunResult(full, result.body, "done", {
       wakeReason,
       inlineProofOnly: true,
+      evidenceSourceRunId: repairWake ? retryOfRunId : process.env.PAPERCLIP_RUN_ID?.trim(),
     }) : true;
     return { issue: full, prompt: null, dispositionRecorded, wakeReason };
   }
@@ -1160,7 +1166,15 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     }
   }
 
-  if (!reviewWake) lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
+  if (!reviewWake) {
+    lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
+    const plan = assignmentEvidencePlan(full);
+    if (plan.criteria.length > 1) {
+      lines.push("For this multi-step assignment, report one distinct verification per criterion in the current run. Do not reuse earlier receipts. Use:",
+        `[PROOF] command="actual verification command" exit_code=0 assignment_sha256=${plan.digest} criterion=N scope=assignment`,
+        ...plan.criteria.map((criterion, index) => `${index + 1}. ${criterion}`));
+    }
+  }
   const slug = String(full.identifier || full.id || "paperclip")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
@@ -1358,10 +1372,7 @@ function isInvalidDisposition(result) {
     (result.body?.error === "invalid_issue_disposition" || result.body?.code === "invalid_issue_disposition");
 }
 
-const PROOF_LINE = /^[ \t]*\[PROOF\]/i;
 const neutralizeInlineProof = (text) => text.replace(/\[PROOF\]/gi, "(proof)");
-const TRANSPORT_COMMAND = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
-const NON_COMPLETION_SCOPE = /\bscope=(?:["'])?(?:preflight|dry[-_ ]?run|ack(?:[-_]only)?|transport|receipt|diagnostic)\b/i;
 // Only a validation rejection guarantees that a follow-up comment or
 // disposition will not duplicate a write whose outcome is unknown.
 const isValidationRejection = (result) => result.status === 422;
@@ -1369,7 +1380,7 @@ const isValidationRejection = (result) => result.status === 422;
 // Local Hermes uses issue-wide proof (JOSA-701). It is not assignment proof and
 // closes only when the local adapter has already accepted this exact line.
 export function isIssueWideLocalProof(line, issueId) {
-  if (!PROOF_LINE.test(line) || NON_COMPLETION_SCOPE.test(line) || !issueId) return false;
+  if (!PROOF_LINE.test(line) || !issueId) return false;
   const fields = String(line).trim().split(/\s+/);
   const count = (name) => fields.filter((field) => new RegExp(`^${name}=`, "i").test(field)).length;
   return fields.some((field) => /^command=.+/.test(field)) && fields.includes("exit_code=0") &&
@@ -1377,35 +1388,11 @@ export function isIssueWideLocalProof(line, issueId) {
     fields.includes(`issue=${issueId}`) && count("issue") === 1;
 }
 
-function isCompletionProof(line) {
-  if (!/\sscope=assignment\s*$/i.test(line) ||
-      [...line.matchAll(/\bscope\s*=/gi)].length !== 1) return false;
-  if (!PROOF_LINE.test(line) || NON_COMPLETION_SCOPE.test(line) || /\bpr_merged_url\s*=/i.test(line) ||
-      /\[PROOF\]/i.test(line.replace(PROOF_LINE, ""))) return false;
-  const commands = [...line.matchAll(/\bcommand\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"']+))/gi)];
-  if (commands.length !== 1) return false;
-  const [, doubleQuoted, singleQuoted, unquoted] = commands[0];
-  const command = (doubleQuoted || singleQuoted || unquoted).trim().split(/\s+/)[0].split(/[/\\]/).at(-1);
-  if (!command || command === "..." || TRANSPORT_COMMAND.test(command) || /\breply_sha256\s*=/i.test(line)) return false;
-  const exits = [...line.matchAll(/\bexit_code\s*=/gi)];
-  if (exits.length) return exits.length === 1 && /\bexit_code\s*=\s*0(?=\s|$)/i.test(line);
-  const verified = [...line.matchAll(/\bverified_at\s*=\s*(\S*)/gi)];
-  const timestamp = verified[0]?.[1];
-  return verified.length === 1 && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp) &&
-    Number.isFinite(Date.parse(timestamp));
-}
-
 export function isAckOnlyIssue(issue) {
   const text = `${issue?.title ?? ""}\n${issue?.description ?? ""}`;
   return /^[ \t]*(?:#+[ \t]+)?(?:\[ack[- ]only\]|ack[- ]only\b|(?:this is an? |mode:[ \t]*)ack[- ]only\b|(?:reply|respond) (?:with )?(?:an? )?(?:ack|acknowledg(?:e)?ment) only\b)/im.test(text);
 }
 
-const unfinished = text => /\b(?:remains? (?:outstanding|in progress|unfinished|pending|incomplete)|not ready for acceptance|still (?:pending|outstanding|in progress)|rollout (?:is )?incomplete)\b/i.test(text);
-
-function isNonFinalResult(text) {
-  if (/^\[hermes-cloud\] (?:Cloud run \S+|Plan \S+) (?:returned a diagnostic receipt\b|is still running\b|did not return a verified result\b)/im.test(text)) return true;
-  return /^[ \t]*(?:\[[a-z0-9-]+\][ \t]*)?(?:\[ack(?:[- ]only)?\]|ack(?:[- ]only)?(?=[\s:.,!;–—-]|$)|acknowledged\b|acknowledg(?:e)?ment[- ]only\b|(?:status\s*:\s*)(?:pending|running|waiting|blocked|failed|incomplete|cancelled|canceled|unverified)\b|no work (?:was )?(?:done|performed)\b|(?:i |we )?(?:did not|have not|could not) (?:complete|finish|perform)\b)/im.test(text);
-}
 
 function agentResultText(body) {
   const cleaned = cleanComment(body);
@@ -1419,27 +1406,18 @@ export function withoutCompletionProof(body) {
   return neutralizeInlineProof(body.split("\n").filter((line) => !PROOF_LINE.test(line)).join("\n")).trimEnd();
 }
 
-export function completionProof(body) {
-  const text = agentResultText(body);
-  if (!text || unfinished(text) || isNonFinalResult(text)) return undefined;
-  let fence;
-  for (const line of text.split("\n")) {
-    const marker = line.match(/^\s*(`{3,}|~{3,})/);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
-    } else if (!fence && isCompletionProof(line) && line.length <= 4000) return line;
-  }
+export function completionProof(body, issue) {
+  return assignmentCompletionEvidence(agentResultText(body), issue);
 }
 
 function isResultFromRun(comment, agentId, runId) {
-  if (!comment?.id || comment.deletedAt || !agentId || !runId) return false;
+  if (!comment?.id || comment.deletedAt || comment.authorUserId || !agentId || !runId) return false;
   const authors = [comment.derivedAuthorAgentId, comment.authorAgentId].filter((id) => id != null);
   const runs = [comment.derivedCreatedByRunId, comment.createdByRunId].filter((id) => id != null);
   return authors.length && authors.every((id) => id === agentId) && runs.length && runs.every((id) => id === runId);
 }
 
-async function findCurrentRunProof(route) {
+async function findCurrentRunProof(route, issue) {
   const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
   const runId = process.env.PAPERCLIP_RUN_ID?.trim();
   const result = await paperclipFetch(`${route}/comments?order=desc&limit=5`);
@@ -1447,7 +1425,10 @@ async function findCurrentRunProof(route) {
   for (const comment of result.body) {
     if (!isResultFromRun(comment, agentId, runId)) continue;
     // A newer same-run report supersedes older evidence, even if inconclusive.
-    return completionProof(comment.body);
+    const checkout = Date.parse(issue.executionLockedAt || issue.startedAt);
+    if ((comment.createdAt != null || assignmentEvidencePlan(issue).criteria.length > 1) &&
+        !(Date.parse(comment.createdAt) >= checkout)) return undefined;
+    return completionProof(comment.body, issue);
   }
 }
 
@@ -1616,32 +1597,53 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       return result.ok === true;
     }
 
+    const plan = assignmentEvidencePlan(current.body);
+    const fromPriorRun = options.evidenceSourceRunId !== undefined && options.evidenceSourceRunId !== process.env.PAPERCLIP_RUN_ID?.trim();
     const trustedLine = typeof options.trustedIssueProof === "string" ? options.trustedIssueProof.trim() : "";
-    const trustedIssueProof = cleaned !== null && trustedLine && !unfinished(cleaned) &&
+    const trustedIssueProof = cleaned !== null && !fromPriorRun && trustedLine && !isNonFinalEvidence(cleaned) &&
       cleaned.split("\n").some((line) => line.trim() === trustedLine) &&
       isIssueWideLocalProof(trustedLine, issue.id) ? trustedLine : undefined;
-    const proof = cleaned !== null ? completionProof(cleaned) ?? trustedIssueProof ??
-      (options.inlineProofOnly || unfinished(cleaned) || /\[PROOF\]/i.test(cleaned)
-        ? undefined : await findCurrentRunProof(route)) : undefined;
-    let hold;
+    const proof = cleaned !== null && !fromPriorRun ? completionProof(cleaned, current.body) ??
+      (options.inlineProofOnly || isNonFinalEvidence(cleaned) || /\[PROOF\]/i.test(cleaned)
+        ? undefined : await findCurrentRunProof(route, current.body)) : undefined;
+    // Preserve existing receipts where possible, but never bury evidence in a log fence.
+    // Issue-wide local proof is not assignment evidence; publish it only when this
+    // adapter already accepted that exact line.
+    let doneComment;
+    if (!proof && trustedIssueProof && cleaned.length <= 4000) {
+      doneComment = cleaned.split("\n").filter((line) => line.trim() === trustedIssueProof || !PROOF_LINE.test(line))
+        .map((line) => line.trim() === trustedIssueProof ? trustedIssueProof : neutralizeInlineProof(line)).join("\n");
+    }
     if (proof) {
+      const display = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
+      const original = !proof.includes("\n") && cleaned.length <= 4000 && cleaned.split("\n").includes(proof)
+        ? cleaned.split("\n").filter(line => line === proof || !PROOF_LINE.test(line))
+            .map(line => line === proof ? line : neutralizeInlineProof(line)).join("\n") : undefined;
+      doneComment = [original, [display, proof].filter(Boolean).join("\n\n"), [proof, display].filter(Boolean).join("\n\n")]
+        .find(body => body && body.length <= 4000 && assignmentCompletionEvidence(body, current.body) === proof);
+    }
+    const hasPublishableProof = Boolean(doneComment);
+    let hold;
+    if (hasPublishableProof) {
       const ids = blockerIds(current.body);
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {
         const latest = await stillOwns();
-        if (!latest || trackingOnly(latest) || isAckOnlyIssue(latest) || JSON.stringify(blockerIds(latest)) !== JSON.stringify(ids)) return false;
+        if (!latest || trackingOnly(latest) || isAckOnlyIssue(latest) || JSON.stringify(blockerIds(latest)) !== JSON.stringify(ids) ||
+            latest.executionLockedAt !== current.body.executionLockedAt || latest.startedAt !== current.body.startedAt ||
+            assignmentEvidencePlan(latest).digest !== plan.digest || latest.title !== current.body.title ||
+            latest.description !== current.body.description) return false;
       }
     }
-    if (proof && !hold) {
-      const prefix = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
-      const doneComment = cleaned.length <= 4000 && cleaned.split("\n").includes(proof)
-        ? cleaned.split("\n").filter((line) => line === proof || !PROOF_LINE.test(line))
-            .map((line) => line === proof ? line : neutralizeInlineProof(line)).join("\n")
-        : [prefix, proof].filter(Boolean).join("\n\n");
+    if (hasPublishableProof && !hold) {
+      const { companyId, id: issueId, assigneeAgentId: agentId, statusVersion } = current.body;
+      if (!Number.isSafeInteger(statusVersion) || statusVersion < 0) return false;
+      const runId = current.body.executionRunId ?? current.body.checkoutRunId;
+      const expectedAssignment = { companyId, issueId, agentId, runId, statusVersion };
       const doneRes = await paperclipFetch(route, {
         method: "PATCH",
         includeRunId: true,
-        body: { status: "done", comment: doneComment },
+        body: { status: "done", comment: doneComment, expectedAssignment },
       });
       if (doneRes.ok) {
         // Acknowledgement is not proof of the terminal transition or run-lock release.
