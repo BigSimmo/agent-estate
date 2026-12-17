@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPressureCheck, PaperclipPcWorker } from "./paperclip-pc-worker.mjs";
+import { createPressureCheck, PaperclipPcWorker, runPollSlots } from "./paperclip-pc-worker.mjs";
 
 function fixture() {
   let now = 0, idle = 0, total = 0, free = 4, reads = 0;
@@ -54,4 +54,55 @@ test("extra slots skip claims, primary still polls, emergency stop still takes p
     assert.equal(relays,1);
     assert.equal(polls,1);
   } finally { unlinkSync(file); }
+});
+
+test("several slots with long leases defer extra claims while overload holds", async () => {
+  const slots = 3;
+  const leaseMs = 70_000;
+  const horizon = 220_000;
+  let now = 0, total = 0, idle = 0, reads = 0, seq = 0, active = 0, maxActiveAfterLimit = 0;
+  const pending = [];
+  const sleep = (ms) => new Promise((resolve) => {
+    pending.push({ at: now + ms, seq: seq++, resolve });
+    pending.sort((a, b) => a.at - b.at || a.seq - b.seq);
+  });
+  const check = createPressureCheck(() => {
+    reads++;
+    total += 100;
+    return { cores: 4, total, idle, free: 0.4 * 2 ** 30 };
+  }, () => now);
+  const calls = [];
+  let running = true;
+  const worker = {
+    logFn() {},
+    async pollOnce({ deferClaim = false } = {}) {
+      calls.push({ at: now, deferClaim });
+      if (deferClaim) return { status: "waiting_for_capacity" };
+      active++;
+      if (now >= 15_000) maxActiveAfterLimit = Math.max(maxActiveAfterLimit, active);
+      try { await sleep(leaseMs); } finally { active--; }
+      return { status: "completed" };
+    },
+  };
+  const done = runPollSlots(worker, { slots, underPressure: check, sleep, running: () => running });
+  const pump = async (until) => {
+    for (let steps = 0; !until(); steps++) {
+      if (!pending.length || steps > 100_000) throw new Error(`scheduler stalled at ${now} with ${pending.length} timers`);
+      const next = pending.shift();
+      now = next.at;
+      next.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  await pump(() => now >= horizon);
+  assert.equal(check.limited(), true);
+  assert.ok(reads >= 20, `expected samples during the leases, got ${reads}`);
+  const claims = calls.filter((call) => !call.deferClaim);
+  assert.equal(claims.filter((call) => call.at < 15_000).length, slots);
+  assert.ok(claims.filter((call) => call.at >= leaseMs).length >= 2);
+  assert.equal(maxActiveAfterLimit, 1);
+  assert.ok(calls.some((call) => call.deferClaim && call.at >= leaseMs));
+  running = false;
+  await pump(() => pending.length === 0);
+  await done;
 });
