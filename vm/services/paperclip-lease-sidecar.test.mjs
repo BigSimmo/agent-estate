@@ -515,3 +515,147 @@ test('an unknown worker key is refused', async () => {
     assert.equal((await poll(call, 'nope')).status, 401);
   });
 });
+
+const legacyIssue = { id: 'legacy-issue', status: 'todo', assigneeAgentId: 'codex' };
+const legacyWakeup = { id: 'legacy-wakeup', issueId: legacyIssue.id, agentId: 'codex', status: 'queued' };
+const issuePath = `/api/issues/${legacyIssue.id}`;
+const consumePath = `/api/agent-wakeup-requests/${legacyWakeup.id}/consume`;
+const listLeases = (call) => call('GET', '/worker-leases/status', { token: 'pc-key' });
+const leaseAction = (call, id, action, body, token = 'pc-key') =>
+  call('POST', `/worker-leases/${id}/${action}`, { token, body });
+
+async function withLegacyUpstream({ wakeup = false, reply }, fn) {
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      const data = req.url === '/api/issues?status=todo%2Cin_review' ? [legacyIssue]
+        : wakeup && req.url === '/api/agent-wakeup-requests?status=queued' ? [legacyWakeup] : [];
+      return res.end(JSON.stringify(data));
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const write = { method: req.method, path: req.url, body: JSON.parse(Buffer.concat(chunks)) };
+    writes.push(write);
+    const response = reply?.(write);
+    if (response === 'disconnect') return res.destroy();
+    const [status, json] = response ?? [200, { issue: { ...legacyIssue, status: 'in_progress' } }];
+    res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(json));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  try {
+    await fn({ paperclipHost: '127.0.0.1', paperclipPort: upstream.address().port,
+      automationKey: 'synthetic-automation', remoteRunsOnly: false }, writes);
+  } finally {
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+}
+
+test('legacy complete requires an explicit disposition without losing ownership', async () => {
+  await withLegacyUpstream({}, (opts, writes) => withSidecar(opts, async (call) => {
+    const id = (await poll(call, 'pc-key')).json.lease.leaseId;
+    assert.equal((await leaseAction(call, id, 'complete', { status: 'done' }, 'cloud-key')).status, 403);
+    for (const body of [{}, { exitCode: 0 }, { status: '  ' }, { status: true }]) {
+      assert.equal((await leaseAction(call, id, 'complete', body)).status, 400);
+    }
+    assert.equal(writes.length, 1);
+    assert.equal((await leaseAction(call, id, 'heartbeat')).status, 200);
+    assert.equal((await leaseAction(call, id, 'complete', { status: 'done' })).status, 200);
+    assert.deepEqual(writes[1], { method: 'PATCH', path: issuePath, body: { status: 'done' } });
+    assert.equal((await leaseAction(call, id, 'heartbeat')).status, 410);
+  }));
+});
+
+for (const [action, refusal] of [['complete', 422], ['release', 409], ['force-release', 403]]) {
+  test(`legacy ${action} reports upstream refusal and retains the lease`, async () => {
+    let accept = false;
+    await withLegacyUpstream({ reply: (write) => {
+      if (!write.path.endsWith('/checkout')) return accept ? [204] : [refusal, { error: 'synthetic refusal' }];
+    } }, (opts, writes) => withSidecar(opts, async (call) => {
+      const id = (await poll(call, 'pc-key')).json.lease.leaseId;
+      const settle = () => action === 'force-release'
+        ? call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId: id } })
+        : leaseAction(call, id, action, { status: 'done' });
+      const result = await settle();
+      assert.equal(result.status, 502);
+      assert.equal(result.json.upstreamStatus, refusal);
+      assert.equal((await leaseAction(call, id, 'heartbeat')).status, 200);
+      accept = true;
+      assert.equal((await settle()).status, 200);
+      assert.equal(writes.length, 3);
+      assert.equal((await leaseAction(call, id, 'heartbeat')).status, action === 'force-release' ? 409 : 410);
+    }));
+  });
+}
+
+test('legacy checkout conflict neither force releases nor consumes the wakeup', async () => {
+  await withLegacyUpstream({ wakeup: true, reply: () => [409, {
+    details: { status: 'todo', executionRunId: 'another-run', checkoutRunId: null },
+  }] }, (opts, writes) => withSidecar(opts, async (call) => {
+    const result = await poll(call, 'pc-key');
+    assert.equal(result.json.lease, null);
+    assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`]);
+    assert.equal((await listLeases(call)).json.activeLeases.length, 0);
+  }));
+});
+
+for (const [stage, response] of [
+  ['checkout', 'disconnect'], ['checkout', 503], ['checkout', 202], ['checkout', 200],
+  ['consume', 'disconnect'], ['consume', 409], ['consume', 202], ['consume', 200],
+]) {
+  test(`legacy ${stage} ${response} holds and reports without dispatch or replay`, async () => {
+    const ambiguousPath = stage === 'checkout' ? `${issuePath}/checkout` : consumePath;
+    await withLegacyUpstream({ wakeup: true, reply: (write) => {
+      if (write.path === ambiguousPath) return response === 'disconnect' ? response
+        : [response, stage === 'consume' && response === 200 ? { consumed: false } : {}];
+    } }, (opts, writes) => withSidecar(opts, async (call) => {
+      const result = await poll(call, 'pc-key');
+      const status = (await listLeases(call)).json;
+      const next = await poll(call, 'pc-key');
+      assert.deepEqual(writes.map(({ path }) => path), stage === 'checkout'
+        ? [`${issuePath}/checkout`] : [`${issuePath}/checkout`, consumePath]);
+      assert.equal(result.status, 502);
+      assert.equal(result.json.error, 'legacy_claim_held');
+      assert.equal(result.json.stage, stage);
+      assert.equal(result.json.upstreamStatus, response === 'disconnect' ? undefined : response);
+      assert.deepEqual(status.activeLeases, []);
+      assert.equal(next.json.lease, null);
+      assert.equal(status.legacyClaimHolds[legacyIssue.id].stage, stage);
+    }));
+  });
+}
+
+test('legacy wakeup dispatches only after confirmed checkout and consume', async () => {
+  await withLegacyUpstream({ wakeup: true, reply: (write) => {
+    if (write.path === consumePath) return [204];
+  } }, (opts, writes) => withSidecar(opts, async (call) => {
+    const result = await poll(call, 'pc-key');
+    assert.equal(result.status, 200);
+    assert.equal(result.json.lease.wakeupId, legacyWakeup.id);
+    assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`, consumePath]);
+    assert.equal(writes[1].body.leaseId, result.json.lease.leaseId);
+  }));
+});
+
+test('legacy consume hold survives a restart without recording consumption', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withLegacyUpstream({ wakeup: true, reply: (write) => {
+      if (write.path === consumePath) return 'disconnect';
+    } }, async (opts, writes) => {
+      await withSidecar({ ...opts, stateFile }, async (call) => {
+        assert.equal((await poll(call, 'pc-key')).json.stage, 'consume');
+      });
+      const saved = JSON.parse(readFileSync(stateFile, 'utf8'));
+      assert.deepEqual(saved.consumedWakeups, {});
+      assert.deepEqual(saved.activeLeases, {});
+      await withSidecar({ ...opts, stateFile }, async (call) => {
+        assert.equal((await poll(call, 'pc-key')).json.lease, null);
+        assert.equal((await listLeases(call)).json.legacyClaimHolds[legacyIssue.id].stage, 'consume');
+      });
+      assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`, consumePath]);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

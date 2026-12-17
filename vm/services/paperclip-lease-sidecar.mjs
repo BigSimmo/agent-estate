@@ -146,6 +146,13 @@ function safeBearerMatch(authHeader, expectedToken) {
   return got.length === exp.length && timingSafeEqual(got, exp);
 }
 
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function mutationConfirmed(response) {
+  return response && [200, 201, 204].includes(response.statusCode) &&
+    (!response.text.trim() || isRecord(response.json)) && response.json?.ok !== false;
+}
+
 export class LeaseStore {
   constructor(stateFile = null) {
     this.stateFile = stateFile;
@@ -154,12 +161,12 @@ export class LeaseStore {
       activeLeases: {}, // leaseId -> lease
       revokedLeases: {}, // leaseId -> { reason, revokedAt }
       consumedWakeups: {}, // wakeupId -> timestamp
+      legacyClaimHolds: Object.create(null), // issueId -> unresolved mutation (never a worker lease)
       remoteRunFences: Object.create(null), // run ID digest -> true or fixed-outcome metadata
     };
     if (this.stateFile) {
       try {
         const raw = JSON.parse(readFileSync(this.stateFile, 'utf8'));
-        const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
         if (!isRecord(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences))) {
           throw new Error('invalid lease state');
         }
@@ -174,6 +181,10 @@ export class LeaseStore {
         this.state.activeLeases = raw.activeLeases || {};
         this.state.revokedLeases = raw.revokedLeases || {};
         this.state.consumedWakeups = raw.consumedWakeups || {};
+        if (Object.hasOwn(raw, 'legacyClaimHolds') && !isRecord(raw.legacyClaimHolds)) {
+          throw new Error('invalid legacy claim holds');
+        }
+        Object.assign(this.state.legacyClaimHolds, raw.legacyClaimHolds);
         // Carry legacy live lease IDs forward even if the leases are later revoked.
         for (const lease of Object.values(this.state.activeLeases)) {
           if (lease?.kind === 'remote_run' && typeof lease.runId === 'string' && lease.runId) {
@@ -691,14 +702,24 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
       if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
       const candidates = await fetchCandidates(agentFilterSlug, signal);
+      const attemptedIssues = new Set();
       for (const cand of candidates) {
         checkPoll();
         const now = opts.nowFn();
+        if (attemptedIssues.has(cand.issueId) || Object.hasOwn(store.state.legacyClaimHolds, cand.issueId)) continue;
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
         const wip = canClaimUnderWip(cand, agentFilterSlug, now);
         if (!wip.ok) continue;
 
         const leaseId = randomUUID();
+        attemptedIssues.add(cand.issueId);
+        const hold = (stage, response) => {
+          const detail = { stage, leaseId, wakeupId: cand.wakeupId || null, upstreamStatus: response?.statusCode };
+          store.state.legacyClaimHolds[cand.issueId] = detail;
+          store.persist();
+          checkPoll();
+          return { ok: false, error: 'legacy_claim_held', issueId: cand.issueId, stage, upstreamStatus: detail.upstreamStatus };
+        };
         const checkoutBody = {
           agentId: cand.targetAgentId,
           leaseId,
@@ -706,86 +727,73 @@ export function createLeaseSidecarServer(userOptions = {}) {
           wakeupId: cand.wakeupId || null,
           expectedStatuses: [cand.issue.status || 'todo'],
         };
-        let checkoutRes = await httpJson(
+        const checkoutRes = await httpJson(
           opts.paperclipHost,
           opts.paperclipPort,
           'POST',
           `/api/issues/${encodeURIComponent(cand.issueId)}/checkout`,
           automationHeaders(),
-          checkoutBody,
-        );
-
-        if (
-          checkoutRes.statusCode === 409 &&
-          checkoutRes.json?.details?.status === 'todo' &&
-          !checkoutRes.json?.details?.checkoutRunId &&
-          checkoutRes.json?.details?.executionRunId
-        ) {
+          checkoutBody, signal,
+        ).catch(() => null);
+        // A conflict does not establish ownership. Never clear another checkout to get past it.
+        if (checkoutRes?.statusCode === 409) {
           checkPoll();
-          await httpJson(
-            opts.paperclipHost,
-            opts.paperclipPort,
-            'POST',
-            `/api/issues/${encodeURIComponent(cand.issueId)}/admin/force-release`,
-            automationHeaders(),
-            { leaseId, reason: 'clear_unclaimed_todo_execution_run' }, signal,
-          );
-          checkPoll();
-          checkoutRes = await httpJson(
-            opts.paperclipHost,
-            opts.paperclipPort,
-            'POST',
-            `/api/issues/${encodeURIComponent(cand.issueId)}/checkout`,
-            automationHeaders(),
-            checkoutBody,
-          );
+          continue;
         }
-
-        if (checkoutRes.statusCode >= 200 && checkoutRes.statusCode < 300) {
-          try {
-            checkPoll();
-            if (cand.wakeupId) {
-              await httpJson(
-                opts.paperclipHost,
-                opts.paperclipPort,
-                'POST',
-                `/api/agent-wakeup-requests/${encodeURIComponent(cand.wakeupId)}/consume`,
-                automationHeaders(),
-                { leaseId }, signal,
-              ).catch(() => {});
+        const updatedIssue = checkoutRes?.json?.issue ?? checkoutRes?.json;
+        if (!mutationConfirmed(checkoutRes) || updatedIssue?.id !== cand.issueId) {
+          return hold('checkout', checkoutRes);
+        }
+        let consumeFailure;
+        try {
+          checkPoll();
+          if (cand.wakeupId) {
+            const consumed = await httpJson(
+              opts.paperclipHost,
+              opts.paperclipPort,
+              'POST',
+              `/api/agent-wakeup-requests/${encodeURIComponent(cand.wakeupId)}/consume`,
+              automationHeaders(),
+              { leaseId }, signal,
+            ).catch(() => null);
+            if (mutationConfirmed(consumed) && consumed.json?.consumed !== false) {
               store.markWakeupConsumed(cand.wakeupId, now);
+            } else {
+              consumeFailure = consumed;
             }
-            checkPoll();
-          } catch (err) {
-            // A known successful checkout that cannot be delivered must be handed back by its id.
-            await requestJson(opts.paperclipHost, opts.paperclipPort, 'POST',
-              `/api/issues/${encodeURIComponent(cand.issueId)}/release`, automationHeaders(), { leaseId },
-              AbortSignal.timeout(opts.requestTimeoutMs)).catch(() => {});
-            throw err;
           }
-          const updatedIssue = checkoutRes.json?.issue || cand.issue;
-          const claimedAt = opts.nowFn();
-          const lease = {
-            leaseId,
-            issueId: cand.issueId,
-            identifier: cand.identifier,
-            agentId: cand.targetAgentId,
-            agentSlug: cand.targetAgentSlug,
-            runId: updatedIssue?.runId || null,
-            projectId: cand.projectId,
-            repo: cand.repo,
-            status: updatedIssue?.status || 'in_progress',
-            kind: cand.kind,
-            workerProfile: scope.profile,
-            wakeupId: cand.wakeupId || null,
-            claimedAt,
-            lastHeartbeatAt: claimedAt,
-            expiresAt: claimedAt + opts.ttlMs,
-            heartbeatIntervalMs: opts.heartbeatIntervalMs,
-          };
-          store.addLease(lease);
-          return { ok: true, lease, issue: updatedIssue };
+          if (consumeFailure === undefined) checkPoll();
+        } catch (err) {
+          // Preserve the stop fence: only hand back a known checkout with no unresolved consume.
+          const released = await requestJson(opts.paperclipHost, opts.paperclipPort, 'POST',
+            `/api/issues/${encodeURIComponent(cand.issueId)}/release`, automationHeaders(), { leaseId },
+            AbortSignal.timeout(opts.requestTimeoutMs)).catch(() => null);
+          if (!mutationConfirmed(released)) return hold('release', released);
+          throw err;
         }
+        // Outside the stop compensation above: an interrupted consume may already have applied.
+        if (consumeFailure !== undefined) return hold('consume', consumeFailure);
+        const claimedAt = opts.nowFn();
+        const lease = {
+          leaseId,
+          issueId: cand.issueId,
+          identifier: cand.identifier,
+          agentId: cand.targetAgentId,
+          agentSlug: cand.targetAgentSlug,
+          runId: updatedIssue.runId || null,
+          projectId: cand.projectId,
+          repo: cand.repo,
+          status: updatedIssue.status || 'in_progress',
+          kind: cand.kind,
+          workerProfile: scope.profile,
+          wakeupId: cand.wakeupId || null,
+          claimedAt,
+          lastHeartbeatAt: claimedAt,
+          expiresAt: claimedAt + opts.ttlMs,
+          heartbeatIntervalMs: opts.heartbeatIntervalMs,
+        };
+        store.addLease(lease);
+        return { ok: true, lease, issue: updatedIssue };
       }
       return { ok: true, lease: null, issue: null };
     });
@@ -982,6 +990,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           activeLeases: Object.values(store.state.activeLeases),
           revokedLeases: store.state.revokedLeases,
           pcClaimsCloudAgents: opts.pcClaimsCloudAgents,
+          ...(!opts.remoteRunsOnly && { legacyClaimHolds: store.state.legacyClaimHolds }),
           lastPoll,
         });
       }
@@ -1017,15 +1026,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const scope = claimScopeFor(worker);
         lastPoll[scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
         let result = await tryClaimWork(agentId, scope, signal, checkPoll);
-        if (!result.lease && waitMs > 0) {
+        if (result.ok && !result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;
           const deadline = Date.now() + waitMs;
-          while (!result.lease && Date.now() < deadline) {
+          while (result.ok && !result.lease && Date.now() < deadline) {
             await delay(Math.max(0, Math.min(pollStepMs, deadline - Date.now())), undefined, { signal }).catch(checkPoll);
             result = await tryClaimWork(agentId, scope, signal, checkPoll);
           }
         }
-        return sendJson(res, 200, result);
+        return sendJson(res, result.ok ? 200 : 502, result);
       }
 
       const hbMatch = method === 'POST' && pathname.match(/^\/worker-leases\/([^/]+)\/heartbeat$/);
@@ -1095,12 +1104,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (action === 'release') {
             upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'POST',
               `/api/issues/${encodeURIComponent(lease.issueId)}/release`, automationHeaders(), { leaseId });
-          } else if (body?.status) {
+          } else {
+            if (typeof body?.status !== 'string' || !body.status.trim()) {
+              return sendJson(res, 400, { error: 'status_required' });
+            }
             upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'PATCH',
               `/api/issues/${encodeURIComponent(lease.issueId)}`, automationHeaders(), { status: body.status });
           }
           if (stopped()) return rejectStale();
-          if (upstream && (upstream.statusCode < 200 || upstream.statusCode >= 300)) {
+          if (!mutationConfirmed(upstream)) {
             return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream.statusCode });
           }
           store.releaseLease(leaseId);
@@ -1120,20 +1132,30 @@ export function createLeaseSidecarServer(userOptions = {}) {
             );
             if (match) targetLeaseId = match.leaseId;
           }
-          const revoked = targetLeaseId
-            ? store.revokeLease(targetLeaseId, body.reason || 'admin_force_release')
-            : null;
-          const issueIdToRelease = targetIssueId || revoked?.issueId;
+          const lease = targetLeaseId ? store.getLease(targetLeaseId) : null;
+          const remoteRun = lease?.kind === 'remote_run';
+          const reason = body.reason || 'admin_force_release';
+          // Preserve the immediate local fence for a remote run. A legacy lease, however,
+          // must retain ownership until Paperclip acknowledges the explicit force release.
+          if (remoteRun) store.revokeLease(targetLeaseId, reason);
+          if (lease && !remoteRun && targetIssueId && targetIssueId !== lease.issueId) {
+            return sendJson(res, 400, { error: 'lease_issue_mismatch' });
+          }
+          const issueIdToRelease = targetIssueId || lease?.issueId;
           if (issueIdToRelease) {
-            await httpJson(
+            const upstream = await httpJson(
               opts.paperclipHost,
               opts.paperclipPort,
               'POST',
               `/api/issues/${encodeURIComponent(issueIdToRelease)}/admin/force-release`,
               automationHeaders(),
-              { leaseId: targetLeaseId, reason: body.reason || 'admin_force_release' },
+              { leaseId: targetLeaseId, reason },
             );
+            if (!mutationConfirmed(upstream)) {
+              return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream.statusCode });
+            }
           }
+          if (targetLeaseId && !remoteRun) store.revokeLease(targetLeaseId, reason);
           return sendJson(res, 200, {
             ok: true,
             revokedLeaseId: targetLeaseId,

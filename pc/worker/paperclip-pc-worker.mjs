@@ -28,6 +28,8 @@ export const DEFAULT_POLL_WAIT_SEC = 15;
 export const DEFAULT_HEARTBEAT_MS = 60_000;
 export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
+const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
+const COMPLETION_TIMEOUT_MS = 15_000;
 
 export const PC_AGENT_SLUGS = new Set([
   "claude-cli",
@@ -821,28 +823,54 @@ export class PaperclipPcWorker {
     const finalExitCode = outputWithheld ? 1 : runResult?.exitCode ?? 1;
 
     const completeUrl = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
-    const completeRes = await this.fetchFn(completeUrl, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({
-        workerId: this.workerId,
-        exitCode: finalExitCode,
-        worktreePath,
-        summary: summaryPayload.body,
-      }),
-    });
+    const completion = {
+      workerId: this.workerId,
+      exitCode: finalExitCode,
+      worktreePath,
+      summary: summaryPayload.body,
+    };
+    let body = JSON.stringify(completion);
+    const withheldForSize = Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
+    if (withheldForSize && !outputWithheld) {
+      completion.summary = "[pc-worker] Result withheld: the completion exceeded the sidecar size limit.";
+      body = JSON.stringify(completion);
+    }
+    const bodyTooLarge = withheldForSize && Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
 
-    if (completeRes.status === 409 || completeRes.status === 410) {
+    let statusCode = null;
+    let receipt;
+    if (!bodyTooLarge) {
+      try {
+        const res = await this.fetchFn(completeUrl, {
+          method: "POST",
+          headers: this._headers(),
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) receipt = await res.json();
+        else await res.body?.cancel();
+      } catch {
+        // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+    }
+    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
       this.preservedWorktrees.push(worktreePath);
-      return {
-        status: "fenced",
-        fencedStatus: completeRes.status,
-        leaseId,
-        worktreePath,
-        worktreePreserved: true,
-        pushed: false,
-        closed: false,
-      };
+      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
+        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      this.logFn(`[pc-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); preserving ${worktreePath}`);
+      const outcome = { statusCode, reason, leaseId, worktreePath, exitCode: finalExitCode,
+        worktreePreserved: true, pushed: false, closed: false };
+      return statusCode === 409 || statusCode === 410
+        ? { ...outcome, status: "fenced", fencedStatus: statusCode }
+        : { ...outcome, status: "completion_unresolved" };
+    }
+
+    if (withheldForSize) {
+      this.preservedWorktrees.push(worktreePath);
+      this.logFn(`[pc-worker] Lease ${leaseId}: result withheld (sidecar size limit); preserving ${worktreePath}`);
+      return { status: "withheld", leaseId, worktreePath, exitCode: finalExitCode, worktreePreserved: true, pushed: false, closed: true };
     }
 
     return {
@@ -851,7 +879,7 @@ export class PaperclipPcWorker {
       worktreePath,
       exitCode: finalExitCode,
       pushed: false,
-      closed: completeRes.ok,
+      closed: true,
     };
   }
 }

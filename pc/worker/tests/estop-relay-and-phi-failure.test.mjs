@@ -65,13 +65,17 @@ test("PHI validation failure completes the lease as a sanitized failure", async 
   const dir = tmp();
   try {
     const calls = [];
-    const w = makeWorker(dir, async (url, init) => { calls.push({ url, body: init?.body ? JSON.parse(init.body) : null }); return { ok: true, status: 200 }; });
+    const w = makeWorker(dir, async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
+    });
     const secret = "Patient: Jane Citizen UMRN A1234567";
     const r = await w.executeLease(
       { leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
       { runnerOverride: async () => ({ exitCode: 0, stdout: secret, stderr: "" }) },
     );
     assert.equal(r.status, "failed");
+    assert.equal(r.closed, true);
     const done = calls.find((c) => c.url.endsWith("/worker-leases/L1/complete"));
     assert.ok(done, "complete was called");
     assert.equal(done.body.exitCode, 1);

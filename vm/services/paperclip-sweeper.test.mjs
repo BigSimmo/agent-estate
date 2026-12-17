@@ -36,14 +36,29 @@ test('partial and legacy VM amounts still warn at the threshold', () => {
 test('Sunday cost report preserves confirmed zero and the existing cap warning', () => {
   for (const [aud, expected] of [[0, '0.00 / AUD 60.00'], [44.99, '44.99 / AUD 60.00'],
     [45, '45.00 / AUD 60.00 — 75% warning threshold reached']]) {
-    assert.equal(sundayVmCostLine({ month: '2026-12', aud, complete: true }),
+    assert.equal(sundayVmCostLine({ month: '2026-12', aud, complete: true, asOf: '2026-12-13T07:00:00+08:00' }),
       `- Paperclip VM — AUD ${expected}`);
   }
 });
 
+test('same-month billing without trustworthy recent asOf is partial and keeps the AUD 45 warning', () => {
+  for (const asOf of [undefined, null, '2026-12-01T00:00:00Z', '2026-12-11T23:59:59.999Z',
+    '2026-12-13T00:00:00.001Z', '2026-12-12', '2026-12-12T23:00:00', '2026-12-12T24:00:00Z', 'garbage', 1797120000000]) {
+    for (const aud of [0, 44.99, 45]) {
+      const line = sundayVmCostLine({ month: '2026-12', aud, complete: true, asOf });
+      assert.match(line, /incomplete billing data/, String(asOf));
+      assert.equal(line.includes('75% warning'), aud >= 45);
+    }
+  }
+  assert.match(sundayVmCostLine({ month: '2026-12', aud: 0, complete: true, asOf: '2026-12-12T00:00:00Z' }), /AUD 0\.00 \/ AUD 60\.00/);
+  assert.match(formatMorningBrief({ issues: [], completed: [], failures: [], agents: [],
+    cost: { month: '2026-11', aud: 45, complete: true, asOf: '2026-10-31T23:59:59+08:00' },
+    nowMs: Date.parse('2026-11-01T00:05:00+08:00') }), /incomplete billing data.*75% warning/);
+});
+
 test('Sunday cost report never displays missing, stale or invalid data as zero', () => {
   for (const cost of [undefined, null, {}, { month: '2026-11', aud: 0, complete: true },
-    ...[null, '0', false, -1, Infinity, NaN].map((aud) => ({ month: '2026-12', aud, complete: true }))]) {
+    ...[null, '0', false, -1, Infinity, NaN].map((aud) => ({ month: '2026-12', aud, complete: true, asOf: '2026-12-13T00:00:00Z' }))]) {
     assert.equal(sundayVmCostLine(cost), '- Paperclip VM — not connected (AUD 60 cap)');
   }
 });
@@ -108,7 +123,8 @@ async function mockSweep(t, routes = {}) {
     requests.push([req.method, req.url, body]);
     const path = req.url.split('?')[0];
     const entry = routes[path] ?? (path === '/worker-leases/status' ? { activeLeases: [] } : []);
-    const data = typeof entry === 'function' ? entry(req, body) : entry;
+    const data = typeof entry === 'function' ? entry(req, body, res) : entry;
+    if (data === undefined) return; // Fixture drives the response directly.
     res.statusCode = data.statusCode || 200;
     res.end(JSON.stringify(data));
   });
@@ -118,7 +134,8 @@ async function mockSweep(t, routes = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const port = server.address().port;
   const stateFile = join(dir, 'state.json');
-  const options = { paperclipPort: port, sidecarPort: port, companyId: 'company', stateFile,
+  const options = { paperclipHost: '127.0.0.1', paperclipPort: port, sidecarHost: '127.0.0.1', sidecarPort: port,
+    companyId: 'company', stateFile,
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
@@ -224,7 +241,8 @@ test('wake paths do not bypass a current lock, recovery hold, newer run, or unav
     ['checkout', { checkoutRunId: 'checkout' }, []],
     ['recovery', { unblockDescriptor: { owner: 'board', reason: 'execution_recovery' } }, []],
     ['uncertain', {}, [{ ...run, errorCode: 'execution_uncertain', error: 'HTTP 429' }]],
-    ['newer', {}, [{ ...run, id: 'new', status: 'running', createdAt: '2026-12-12T05:19:00Z' }, run]],
+    ['newer', {}, [{ ...run, id: 'new', status: 'running', createdAt: '2026-12-12T05:19:00Z' },
+      { ...run, createdAt: '2026-12-12T04:00:00Z' }]],
     ['unavailable', {}, { statusCode: 503 }],
     ['malformed', {}, [{}]],
     ['fresh-timeout', {}, [{ ...run, status: 'timed_out' }]],
@@ -436,8 +454,8 @@ test('proven closure defaults to preview and reuses stored proof without posting
   const issues = fixtures.map(([id]) => ({ ...blockedIssue, id, identifier: id }));
   const routes = {
     '/api/companies/company/issues': issues,
-    '/api/issues/accepted': { status: 'done' },
-    '/api/issues/refused': { status: 'blocked' },
+    '/api/issues/accepted': ({ method }) => ({ id: 'accepted', status: 'done', statusCode: method === 'PATCH' ? 204 : 200 }),
+    '/api/issues/refused': { statusCode: 409, status: 'blocked' },
   };
   for (const [id, comments] of fixtures) routes[`/api/issues/${id}/comments`] = comments;
   const { options, writes } = await mockSweep(t, routes);
@@ -450,7 +468,7 @@ test('proven closure defaults to preview and reuses stored proof without posting
 
   const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
   assert.deepEqual(result.provenClosed, ['accepted']);
-  assert.deepEqual(result.provenCloseRefused, [{ identifier: 'refused', httpStatus: 200 }]);
+  assert.deepEqual(result.provenCloseRefused, [{ identifier: 'refused', httpStatus: 409 }]);
   assert.deepEqual(result.provenButBlocked, fixtures.slice(1).map(([id]) => id));
   assert.deepEqual(writes(), [
     ['PATCH', '/api/issues/accepted', { status: 'done' }],
@@ -553,7 +571,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
     [route]: ({ method }) => method === 'GET' ? { statusCode: 404 } : { statusCode: 200 },
   });
   const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
-    notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true } };
+    notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true, asOf: '2026-12-12T22:00:00Z' } };
   await sweepOnce({ ...input, nowMs: nowMs - 1 });
   assert.deepEqual(writes(), []);
   const preview = await sweepOnce({ ...input, dryRun: true });
@@ -617,4 +635,104 @@ test('expires only still-open test issues at the 24h boundary with one audit lin
     assert.match(body.comment, /^[^\r\n]+24 hours[^\r\n]+$/);
     return [method, url];
   }), [['PATCH', '/api/issues/title'], ['PATCH', '/api/issues/label']]);
+});
+
+test('ambiguous ordering in either run feed holds quota candidates', async (t) => {
+  const quota = { ...run, issueId: blockedIssue.id, createdAt: '2026-12-12T04:00:00Z', error: 'HTTP 429; retry after 1 minute' };
+  const older = { ...quota, id: 'prior', status: 'succeeded', createdAt: '2026-12-12T03:00:00Z' };
+  for (const history of [[{ ...quota, createdAt: undefined }, older], [quota, { ...older, createdAt: 'bad' }],
+    [quota, { ...older, createdAt: quota.createdAt }], [quota, { ...older, id: quota.id }]]) {
+    for (const feed of ['company', 'issue']) {
+      const { options, writes } = await mockSweep(t, {
+        '/api/companies/company/issues': [blockedIssue],
+        '/api/companies/company/heartbeat-runs': feed === 'company' ? history : [quota],
+        '/api/issues/task-1': blockedIssue,
+        '/api/issues/task-1/runs': feed === 'issue' ? history : [quota],
+      });
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.pendingReconciliation, [], feed);
+      assert.deepEqual(report.replayHeld, [{ issueId: blockedIssue.id, reason: 'run_history_order_ambiguous' }], feed);
+      assert.deepEqual(writes(), []);
+    }
+  }
+});
+
+test('a dripping response body cannot outlast the request deadline', async (t) => {
+  let sent = 0;
+  const { options, writes } = await mockSweep(t, {
+    '/worker-leases/status': (_req, _body, res) => {
+      res.write('{"activeLeases":[');
+      const drip = setInterval(() => {
+        if (++sent >= 15) { clearInterval(drip); res.end(']}'); }
+        else res.write(' ');
+      }, 20);
+      res.once('close', () => clearInterval(drip));
+    },
+  });
+  const report = await sweepOnce({ ...options, requestTimeoutMs: 100 });
+  assert.equal(report.leaseCheckUnavailable, true);
+  assert.ok(sent < 15, 'the deadline must abort the response before it finishes');
+  assert.deepEqual(writes(), []);
+});
+
+test('a successful close response is unconfirmed when the exact issue readback fails', async (t) => {
+  const issues = ['failed-read', 'wrong-issue', 'still-blocked'].map((id) => ({ ...blockedIssue, id, identifier: id }));
+  const proof = { authorAgentId: 'agent', createdAt: '2026-12-12T04:00:00Z', body:
+    '[agent] ACK\n[PROOF] command=check exit_code=0 scope=assignment\nClose was refused: missing_issue_wide_proof' };
+  const reads = [{ statusCode: 503 }, { id: 'other', status: 'done' }, issues[2]];
+  const { options, writes, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    ...Object.fromEntries(issues.flatMap((issue, index) => [
+      [`/api/issues/${issue.id}/comments`, [proof]],
+      [`/api/issues/${issue.id}`, ({ method }) => method === 'PATCH' ? { ...issue, status: 'done' } : reads[index]],
+    ])),
+  });
+  const report = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
+  assert.deepEqual(report.provenClosed, []);
+  assert.deepEqual(report.provenCloseRefused, []);
+  assert.deepEqual(report.unconfirmedWrites.map(({ issueId }) => issueId), issues.map(({ id }) => id));
+  assert.deepEqual(writes().map(([, path]) => path), issues.map(({ id }) => `/api/issues/${id}`));
+  for (const { id } of issues) {
+    assert.deepEqual(requests.filter(([, path]) => path === `/api/issues/${id}`).map(([method]) => method), ['PATCH', 'GET']);
+  }
+});
+
+test('a capped Sunday run feed shows lower bounds even when rows are filtered out', async (t) => {
+  const recent = { agentId: 'agent', finishedAt: '2026-12-12T22:00:00Z' };
+  const rows = [
+    { ...recent, id: 'failed', status: 'failed', exitCode: 75, stderrExcerpt: '[remote-run] queue_unclaimed' },
+    { ...recent, id: 'active', status: 'running', finishedAt: null },
+    ...Array.from({ length: 198 }, (_, i) => ({ ...recent, id: `old-${i}`, status: 'succeeded', finishedAt: '2026-11-30T00:00:00Z' })),
+  ];
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [{ id: 'daily', title: 'Daily brief', projectId: 'ops', status: 'backlog' }],
+    '/api/companies/company/projects': [{ id: 'ops', name: 'Agent Ops' }],
+    '/api/companies/company/agents': [{ id: 'agent', name: 'codex', status: 'idle' }, { id: 'other', name: 'other', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': ({ url }) => url.includes('agentId=agent') ? rows :
+      url.includes('agentId=other') ? rows.map((row) => ({ ...row, agentId: 'other', status: 'succeeded' })) : [],
+    '/api/issues/daily/documents/morning-brief-2026-12-13': { statusCode: 404 },
+  });
+  const report = await sweepOnce({ ...options, dryRun: true, nowMs: Date.parse('2026-12-12T23:00:00Z'), agentOpsProjectId: 'ops' });
+  assert.match(report.morningBrief, /codex — 0 \/ ≥1 \/ 0 \(≥1 failures before worker pickup\)/);
+  assert.match(report.morningBrief, /other — 0 \/ ≥0 \/ 0 \(≥0 failures before worker pickup\)/);
+  assert.deepEqual(writes(), []);
+});
+
+test('old canaries are report-only, including canaries also marked as test', async (t) => {
+  const canary = { status: 'backlog', createdAt: '2026-12-10T04:00:00Z' };
+  const issues = [
+    { ...canary, id: 'label', labels: [{ name: 'canary' }] },
+    { ...canary, id: 'metadata', metadata: { isCanary: true }, title: '[test] synthetic' },
+  ];
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/issues/metadata': ({ method }) => ({ ...issues[1], status: method === 'PATCH' ? 'cancelled' : 'backlog' }),
+  });
+  for (const dryRun of [true, false]) {
+    const report = await sweepOnce({ ...options, writerKey: 'synthetic', dryRun });
+    assert.deepEqual(writes(), []);
+    assert.deepEqual(report.canaryCancelled, []);
+    assert.deepEqual(report.staleCanaryCandidates, ['label', 'metadata']);
+    assert.deepEqual(report.expiredTests, []);
+  }
 });

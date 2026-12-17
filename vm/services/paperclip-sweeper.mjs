@@ -5,7 +5,7 @@
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - Report due deferred-until:YYYY-MM-DD wakes
 // - 07:00 AWST morning brief and Sunday review saved in Paperclip
-// - >24h canary auto-cancel
+// - Report canaries older than 24h; never cancel from age alone
 // - Weekly 10% Done spot-audit
 // Node 24 ESM, zero external deps.
 
@@ -20,6 +20,8 @@ import { redactForStoreSend } from './paperclip-phi.mjs';
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const RUN_FEED_LIMIT = 200;
+const REQUEST_TIMEOUT_MS = 15_000;
 
 export const ESCALATION_THRESHOLDS_HOURS = {
   urgent: [1, 4],
@@ -260,6 +262,19 @@ const RECOVERY_HOLD = /uncertain|ambiguous|unknown[_\s-]+(?:execution|outcome)|(
 const INTERRUPTED_RUN = /\b(?:lease[_\s-]+lost|lost[_\s-]+lease|worker[_\s-]+shutdown)\b/i;
 const TERMINAL_RUN_STATUSES = new Set(['failed', 'succeeded', 'completed', 'cancelled', 'canceled', 'timed_out']);
 
+// The API gives newest-first rows. Tied or unorderable histories are not replay evidence.
+function runOrderHold(history) {
+  if (history.length < 2) return null;
+  const ids = history.map((r) => r.runId || r.id);
+  // Don't compare one run's start time with another run's creation time.
+  const field = history.every((r) => r.createdAt == null) ? 'startedAt' : 'createdAt';
+  const times = history.map((r) => trustedTimestamp(r[field]));
+  if (ids.some((id) => !id) || new Set(ids).size !== ids.length || times.some((ts) => !Number.isFinite(ts)) ||
+      new Set(times).size !== times.length) return 'run_history_order_ambiguous';
+  if (times.some((ts, i) => i > 0 && ts > times[i - 1])) return 'run_history_out_of_order';
+  return null;
+}
+
 function runReplayHold(run) {
   if (!run) return null;
   if (runTimedOut(run)) return 'run_timed_out';
@@ -417,7 +432,7 @@ export function sendTelegram(text, env = process.env) {
   });
 }
 
-function httpJson(host, port, method, reqPath, headers = {}, body = null) {
+function httpJson(host, port, method, reqPath, headers, body, timeoutMs) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const reqHeaders = { ...headers };
@@ -425,8 +440,11 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
       reqHeaders['content-type'] = 'application/json; charset=utf-8';
       reqHeaders['content-length'] = String(Buffer.byteLength(payload));
     }
-    const req = http.request({ hostname: host, port, method, path: reqPath, headers: reqHeaders }, (res) => {
+    // This deadline covers connect, headers and the full body, even if it keeps dripping.
+    const signal = AbortSignal.timeout(timeoutMs);
+    const req = http.request({ hostname: host, port, method, path: reqPath, headers: reqHeaders, signal }, (res) => {
       const chunks = [];
+      res.on('error', reject);
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
@@ -452,8 +470,12 @@ function issueLabels(issue) {
   return (Array.isArray(issue.labels) ? issue.labels : []).map((label) => typeof label === 'string' ? label : label?.name);
 }
 
+function isCanary(issue) {
+  return issueLabels(issue).some((label) => /^canary$/i.test(label || '')) || Boolean(issue.metadata?.isCanary);
+}
+
 function expiredTest(issue, nowMs) {
-  return OPEN_STATUSES.includes(issue.status) && nowMs - Date.parse(issue.createdAt) >= DAY_MS &&
+  return !isCanary(issue) && OPEN_STATUSES.includes(issue.status) && nowMs - Date.parse(issue.createdAt) >= DAY_MS &&
     (issueLabels(issue).includes('test') || /^\[test\]/i.test(issue.title || ''));
 }
 
@@ -477,6 +499,16 @@ function proofReference(comments, issue, since, nowMs) {
       /^\s*(?:\[[\w-]+\]\s*)?\[PROOF\](?=[ \t]).*\bcommand=\S+.*\b(?:exit_code=0\b|verified_at=\S+)/m.test(comment.body || '') &&
       /^[a-f0-9-]{36}$/i.test(comment.id || '');
   });
+}
+
+// Date.parse alone accepts timezone-less strings and normalizes invalid calendar dates.
+function trustedTimestamp(value) {
+  if (typeof value !== 'string') return NaN;
+  const parts = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!parts || parts[0] !== value) return NaN;
+  const date = new Date(`${parts[1]}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== parts[1]) return NaN;
+  return Date.parse(value);
 }
 
 export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs }) {
@@ -524,7 +556,10 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
     if (cost?.month === dateStr.slice(0, 7)) {
       // A numeric amount alone does not establish full billing coverage.
       const { aud, complete } = cost;
-      if (complete !== true) {
+      const asOf = trustedTimestamp(cost.asOf);
+      const fresh = Number.isFinite(asOf) && asOf <= nowMs && nowMs - asOf <= DAY_MS &&
+        toAwstParts(asOf).dateStr.slice(0, 7) === cost.month;
+      if (complete !== true || !fresh) {
         vm = 'incomplete billing data (AUD 60 cap)';
         if (Number.isFinite(aud) && aud >= 45) vm += ' — 75% warning threshold reached on reported amount';
       }
@@ -583,14 +618,17 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
   const agents = [];
   if (dayOfWeek === 0) {
     for (const agent of agentsById.values()) {
-      const runs = await call('GET', `${companyPath}/heartbeat-runs?agentId=${encodeURIComponent(agent.id)}&limit=200`);
+      const runs = await call('GET', `${companyPath}/heartbeat-runs?agentId=${encodeURIComponent(agent.id)}&limit=${RUN_FEED_LIMIT}`);
       if (runs.statusCode !== 200 || !Array.isArray(runs.json)) throw new Error('Could not read runs for the Sunday scorecard');
       const recent = runs.json.filter((run) => run.agentId === agent.id &&
         Date.parse(run.finishedAt) >= cutoff && Date.parse(run.finishedAt) <= nowMs);
-      const failureCount = recent.filter(failed).length;
-      const unclaimed = recent.filter(queueUnclaimed).length;
-      agents.push({ agent, unclaimed, done: candidates.filter((i) => i.assigneeAgentId === agent.id).length,
-        failed: runs.json.length === 200 && recent.length === 200 ? `≥${failureCount}` : failureCount,
+      // Filtered-out rows don't prove that the capped response contains the whole week.
+      const count = (predicate) => {
+        const n = recent.filter(predicate).length;
+        return runs.json.length >= RUN_FEED_LIMIT ? `≥${n}` : n;
+      };
+      agents.push({ agent, unclaimed: count(queueUnclaimed), done: candidates.filter((i) => i.assigneeAgentId === agent.id).length,
+        failed: count(failed),
         blocked: current.filter((i) => i.assigneeAgentId === agent.id && i.status === 'blocked').length });
     }
   }
@@ -618,6 +656,9 @@ export async function sweepOnce(options = {}) {
   const automationKey = options.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? 'automation-key';
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
+  const timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  const paperclip = (method, route, headers, body = null) =>
+    httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
 
@@ -645,7 +686,8 @@ export async function sweepOnce(options = {}) {
     provenCloseIneligible: [],
     proofChecksUnavailable: [],
     unsnoozed: [],
-    canaryCancelled: [],
+    canaryCancelled: [], // Retained for existing report consumers; never populated.
+    staleCanaryCandidates: [],
     escalated: [],
     morningBrief: null,
     expiredTests: [],
@@ -654,7 +696,7 @@ export async function sweepOnce(options = {}) {
   };
 
   const readLeases = async () => {
-    const res = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders).catch(() => null);
+    const res = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders, null, timeoutMs).catch(() => null);
     const leases = res?.json?.activeLeases;
     return res?.statusCode === 200 && Array.isArray(leases) && leases.every((l) => l?.leaseId && l.issueId && Number.isFinite(l.expiresAt))
       ? leases : null;
@@ -670,12 +712,12 @@ export async function sweepOnce(options = {}) {
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
   let issuesRes =
     companyId && companyId !== 'default'
-      ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders)
+      ? await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders)
       : null;
   const hasValidIssuesShape = (res) =>
     Boolean(res && res.statusCode < 400 && (Array.isArray(res.json) || Array.isArray(res.json?.issues)));
   if (!hasValidIssuesShape(issuesRes)) {
-    issuesRes = await httpJson(paperclipHost, paperclipPort, 'GET', `/api/issues${openQuery}`, authHeaders);
+    issuesRes = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
   }
   const asList = (res) => (Array.isArray(res?.json) ? res.json : Array.isArray(res?.json?.issues) ? res.json.issues : []);
   // Filter client-side too, in case a server ignores the status query.
@@ -683,7 +725,7 @@ export async function sweepOnce(options = {}) {
   const companyPath = `/api/companies/${encodeURIComponent(companyId)}`;
   // The existing automation credential is scoped to status and lease operations.
   const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
-  const call = (method, route, body) => httpJson(paperclipHost, paperclipPort, method, route,
+  const call = (method, route, body) => paperclip(method, route,
     writerKey ? { authorization: `Bearer ${writerKey}` } : authHeaders, body);
   const readIssues = async (status) => {
     const result = await call('GET', `${companyPath}/issues?status=${status}`);
@@ -691,6 +733,9 @@ export async function sweepOnce(options = {}) {
     return asList(result);
   };
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
+  report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
+    .map(({ id }) => id);
+  const staleCanaryIds = new Set(report.staleCanaryCandidates);
   const expiring = open.filter((issue) => expiredTest(issue, nowMs));
   const expiringIds = new Set(expiring.map((issue) => issue.id));
   const issues = open.filter((issue) => !expiringIds.has(issue.id));
@@ -718,25 +763,32 @@ export async function sweepOnce(options = {}) {
   Object.assign(report, staleDigestLists(issues, nowMs));
 
   const agentsRes = companyId
-    ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/agents`, authHeaders)
+    ? await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/agents`, authHeaders)
     : null;
   const agentsById = new Map((Array.isArray(agentsRes?.json) ? agentsRes.json : []).map((a) => [a.id, a]));
 
   // Latest run per issue (newest first from the API), to spot runs that hit their time limit.
   const runsRes = companyId
-    ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=200`, authHeaders).catch(() => null)
+    ? await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=${RUN_FEED_LIMIT}`, authHeaders).catch(() => null)
     : null;
   const lastRunByIssue = new Map();
-  const runsJson = runsRes?.json;
-  for (const r of (Array.isArray(runsJson) ? runsJson : runsJson?.runs || runsJson?.items || [])) {
+  const runHistoryByIssue = new Map();
+  const runsJson = runsRes?.statusCode === 200 ? runsRes.json : null;
+  const companyRuns = Array.isArray(runsJson) ? runsJson : runsJson?.runs ?? runsJson?.items;
+  for (const r of Array.isArray(companyRuns) ? companyRuns : []) {
     const iid = r?.issueId || r?.contextSnapshot?.issueId;
-    if (iid && !lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    if (!iid) continue;
+    if (!runHistoryByIssue.has(iid)) runHistoryByIssue.set(iid, []);
+    runHistoryByIssue.get(iid).push(r);
+  }
+  for (const [id, history] of runHistoryByIssue) {
+    if (!runOrderHold(history)) lastRunByIssue.set(id, history[0]);
   }
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
-    httpJson(paperclipHost, paperclipPort, 'GET', path, authHeaders).catch(() => null);
+    paperclip('GET', path, authHeaders).catch(() => null);
   const hold = (issue, reason) => {
     report.replayHeld.push({ issueId: issue.id, reason });
     return null;
@@ -750,17 +802,16 @@ export async function sweepOnce(options = {}) {
     const history = response?.json;
     if (response?.statusCode !== 200 || !Array.isArray(history) ||
         history.some((r) => !(r?.runId || r?.id) || typeof r.status !== 'string')) return { reason: 'run_history_unavailable' };
+    const orderingHold = runOrderHold(runHistoryByIssue.get(issue.id) ?? []) || runOrderHold(history);
+    if (orderingHold) return { reason: orderingHold };
     const snapshot = lastRunByIssue.get(issue.id);
-    const current = history[0]; // Issue runs are newest first, just like the company feed.
-    const latestTimestamp = Date.parse(current?.createdAt ?? current?.startedAt);
-    if (history.slice(1).some((r) => Date.parse(r.createdAt ?? r.startedAt) > latestTimestamp)) {
-      return { reason: 'run_history_out_of_order' };
-    }
+    const snapshotId = snapshot?.runId || snapshot?.id;
+    const current = history[0];
     const id = current?.runId || current?.id;
-    const run = id ? { ...(snapshot?.id === id ? snapshot : {}), ...current, id } : null;
+    const run = id ? { ...(snapshotId === id ? snapshot : {}), ...current, id } : null;
     // Compare the two views, and refuse if any run is still possibly active.
     const reason = runReplayHold(snapshot) || runReplayHold(run) ||
-      (snapshot && snapshot.id !== id ? 'run_changed' : null) ||
+      (snapshot && (snapshotId !== id || snapshot.status !== current?.status) ? 'run_changed' : null) ||
       (history.some((r) => !TERMINAL_RUN_STATUSES.has(r.status)) ? 'run_active_or_unknown' : null);
     return { run, reason };
   };
@@ -803,12 +854,12 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
-    if (issue.id === briefIssueId) continue;
+    if (issue.id === briefIssueId || staleCanaryIds.has(issue.id)) continue;
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
       const [activity, comments] = await Promise.all(['activity', 'comments'].map((endpoint) =>
-        httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null)));
+        readIssueEvidence(`${issuePath}/${endpoint}`)));
       const identifier = issue.identifier || issue.id;
       if (![activity, comments].every((response) => response?.statusCode === 200 && Array.isArray(response.json))) {
         report.proofChecksUnavailable.push(identifier);
@@ -826,12 +877,21 @@ export async function sweepOnce(options = {}) {
         report.provenCloseCandidates.push(identifier);
         if (applyProvenClose) {
           // The guard re-reads the stored proof and current assignee before forwarding this status change.
-          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH', issuePath, authHeaders, { status: 'done' });
-          if (result.statusCode >= 200 && result.statusCode < 300 && result.json?.status === 'done') {
-            report.provenClosed.push(identifier);
+          const result = await paperclip('PATCH', issuePath, authHeaders, { status: 'done' }).catch(() => null);
+          const httpStatus = result?.statusCode ?? null;
+          const accepted = httpStatus >= 200 && httpStatus < 300;
+          if (httpStatus >= 400 && httpStatus < 500) {
+            report.provenCloseRefused.push({ identifier, httpStatus });
+          } else {
+            const readback = await readIssueEvidence(issuePath);
+            if (accepted && readback?.statusCode === 200 && readback.json?.id === issue.id && readback.json.status === 'done') {
+              report.provenClosed.push(identifier);
+            } else {
+              report.unconfirmedWrites.push({ issueId: issue.id, identifier, action: 'proven_close', httpStatus,
+                reason: accepted ? 'close_readback_unconfirmed' : 'close_write_unconfirmed' });
+            }
             continue;
           }
-          report.provenCloseRefused.push({ identifier, httpStatus: result.statusCode });
         }
       }
       if (stalledClosure || hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
@@ -892,20 +952,7 @@ export async function sweepOnce(options = {}) {
       }
     }
 
-    // 2b. >24h canary auto-cancel
-    const isCanary = labels.includes('canary') || Boolean(issue.metadata?.isCanary);
-    if (isCanary) {
-      const createdMs = new Date(issue.createdAt || nowMs).getTime();
-      if (nowMs - createdMs > DAY_MS) {
-        report.canaryCancelled.push(issue.id);
-        if (!dryRun) {
-          await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'cancelled' });
-        }
-        continue;
-      }
-    }
-
-    // 2c. Report stale wake candidates / escalate everything else that is going stale.
+    // 2b. Report stale wake candidates / escalate everything else that is going stale.
     const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue);
     if (decision.action === 'rewake') {
       const checked = await checkWake(issue);
@@ -981,9 +1028,9 @@ export async function sweepOnce(options = {}) {
   if (options.forceSpotAudit || spotDue) {
     let doneRes = null;
     if (companyId && companyId !== 'default') {
-      doneRes = await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/issues?status=done`, authHeaders);
+      doneRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues?status=done`, authHeaders);
     }
-    if (!hasValidIssuesShape(doneRes)) doneRes = await httpJson(paperclipHost, paperclipPort, 'GET', '/api/issues?status=done', authHeaders);
+    if (!hasValidIssuesShape(doneRes)) doneRes = await paperclip('GET', '/api/issues?status=done', authHeaders);
     const picks = selectWeeklyDoneSpotAudit(asList(doneRes), nowMs);
     report.spotAuditIds = picks.map((i) => i.id);
     if (picks.length) {
@@ -1050,7 +1097,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
