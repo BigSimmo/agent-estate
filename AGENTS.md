@@ -1,0 +1,22 @@
+# Agent Estate project instructions
+
+This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot for Paperclip PC adapters, bridges, and scripts (`pc/`) and Paperclip VM services (`vm/`). `CLAUDE.md` and `GEMINI.md` import this file.
+
+## Repository layout and authority
+
+- **Default branch:** `review-base`. Open pull requests against `review-base`.
+- **Review vs installation:** Merging a pull request updates this review repository only; deploying changes to `C:\Users\joshs\.paperclip` or `/opt/paperclip` is a separate step with its own approval and verification gates.
+- **Host hierarchy:** Shared working rules, ESTOP, and owner hard lines load from the host's global adapter (`ai-rules`). Never weaken or bypass them here.
+- **Project isolation:** Keep `agent-estate` separate from clinical and product repositories (`PsychSift`, `Ward-Flow`, `Caring-contacts`, `Communication`). Do not copy clinical data or product credentials into this repo.
+
+## Security and exclusions
+
+- **Never commit secrets, keys, tokens, runtime state, logs, databases, backups, or patient-identifiable data (PHI).**
+- Respect the private-infrastructure import exclusions listed in `README.md`; do not import excluded host-specific scripts unless explicitly approved.
+- Keep `vm/services/paperclip-guard-proxy.mjs`, `vm/services/paperclip-phi.mjs`, and any guard or hardstop files under owner-gated review (Lane 2).
+
+## Git and verification
+
+- Before writing, verify your checkout path, branch, remote (`BigSimmo/agent-estate`), and clean state. Use an isolated worktree under `D:\Worktrees` for feature work.
+- **Never push directly to `review-base` or `main`**, and **never force-push** or bypass hooks (`--no-verify`).
+- Run focused tests for the scripts you touch (for example `node --test` on `pc/adapters/tests/` or `pc/scripts/test-*.mjs`, or `pytest` on `pc/bridges/test_*.py`) and report exact fresh checks.
