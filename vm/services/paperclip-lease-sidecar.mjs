@@ -251,7 +251,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     verifyRunToken: userOptions.verifyRunToken ?? null,
   };
   // runId -> { runId, agentId, agentSlug, issueId, env, tokenHash, status, leaseId, exitCode, summary, updatedAt }
-  // Memory only: run tokens are never written to the state file. The shim re-registers after a sidecar restart.
+  // Memory only: lost records require reconciliation, not automatic replay.
+  const preferRecovery = new Set();
   const remoteRuns = new Map();
   const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
   const sha = (t) => createHash('sha256').update(String(t)).digest('hex');
@@ -521,10 +522,22 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
       const agentFilterSlug = resolveAgentSlug(agentFilter);
       // 0. Server-created remote runs first (they already own a heartbeat run + checkout).
-      for (const rec of remoteRuns.values()) {
-        if (rec.status !== 'queued') continue;
-        if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
-        if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
+      // Alternate eligible traffic classes per worker scope, FIFO inside each.
+      // Use only the wake hint for ordering, never for eligibility or authorization.
+      const lane = `${scope.profile}:${agentFilterSlug || '*'}`;
+      let recovery, ordinary;
+      for (const candidate of remoteRuns.values()) {
+        if (candidate.status !== 'queued') continue;
+        if (agentFilterSlug && candidate.agentSlug !== agentFilterSlug) continue;
+        if (scope.agents && !scope.agents.has(candidate.agentSlug)) continue;
+        if (candidate.env.PAPERCLIP_WAKE_REASON === 'issue_recovery_action_restored') recovery ??= candidate;
+        else ordinary ??= candidate;
+        if (ordinary && recovery) break;
+      }
+      const rec = preferRecovery.has(lane) ? recovery ?? ordinary : ordinary ?? recovery;
+      if (rec) {
+        if (rec === recovery) preferRecovery.delete(lane);
+        else preferRecovery.add(lane);
         const leaseId = randomUUID();
         const lease = {
           leaseId,

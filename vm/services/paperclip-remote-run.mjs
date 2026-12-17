@@ -49,7 +49,7 @@ async function main() {
   process.on("SIGTERM", onStop);
   process.on("SIGINT", onStop);
 
-  let r = await register();
+  const r = await register();
   if (r.status === 422) { log(`agent is not PC-executable (${r.json?.agentSlug || "unknown"})`); return 3; }
   if (r.status >= 300) { log(`register failed: HTTP ${r.status} ${r.json?.error || ""}`); return 4; }
   log(`queued for PC worker (${r.json?.agentSlug || "agent"})`);
@@ -61,11 +61,9 @@ async function main() {
     try { s = await call("GET", `/remote-runs/${encodeURIComponent(runId)}`); }
     catch (e) { log(`sidecar unreachable: ${e.message}; retrying`); continue; }
     if (s.status === 404) {
-      // Sidecar restarted and lost its in-memory queue: register again (idempotent by run id).
-      log("sidecar lost the run; re-registering");
-      r = await register();
-      if (r.status >= 300) { log(`re-register failed: HTTP ${r.status}`); return 4; }
-      continue;
+      // A missing in-memory record does not prove the worker stopped.
+      log("run status lost; outcome unknown, reconciliation required; not resubmitting");
+      return 4;
     }
     if (s.status !== 200) { log(`status check HTTP ${s.status}; retrying`); continue; }
     const st = s.json?.status;

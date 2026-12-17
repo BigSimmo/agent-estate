@@ -132,6 +132,19 @@ test('status shows the rollback switch and who last polled', async () => {
   });
 });
 
+test('new assignments and recovery share worker slots without starving either queue', async () => {
+  await withSidecar({}, async (call) => {
+    for (const runId of ['r1', 'r2', 'n1', 'n2']) {
+      const reason = runId.startsWith('r') ? 'issue_recovery_action_restored' : 'issue_assigned';
+      const env = { PAPERCLIP_TASK_ID: `issue-${runId}`, PAPERCLIP_WAKE_REASON: reason };
+      assert.equal((await call('POST', '/remote-runs', { token: 'codex', body: { runId, env } })).status, 202);
+    }
+    for (const id of ['n1', 'r1', 'n2', 'r2']) {
+      assert.equal((await poll(call, 'agent-key')).json.lease.runId, id);
+    }
+  });
+});
+
 test('an unknown worker key is refused', async () => {
   await withSidecar({}, async (call) => {
     assert.equal((await poll(call, 'nope')).status, 401);
