@@ -467,13 +467,10 @@ test('proven closure defaults to preview and reuses stored proof without posting
   assert.deepEqual(writes(), []);
 
   const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
-  assert.deepEqual(result.provenClosed, ['accepted']);
-  assert.deepEqual(result.provenCloseRefused, [{ identifier: 'refused', httpStatus: 409 }]);
-  assert.deepEqual(result.provenButBlocked, fixtures.slice(1).map(([id]) => id));
-  assert.deepEqual(writes(), [
-    ['PATCH', '/api/issues/accepted', { status: 'done' }],
-    ['PATCH', '/api/issues/refused', { status: 'done' }],
-  ]);
+  assert.deepEqual(result.provenClosed, []);
+  assert.deepEqual(result.provenButBlocked, preview.provenButBlocked);
+  assert.deepEqual(result.pendingReconciliation.map(x => x.reason), ['atomic_close_unavailable', 'atomic_close_unavailable']);
+  assert.deepEqual(writes(), []);
 });
 
 test('proven closure ignores ACK and proof from before the latest checkout or reassignment', async (t) => {
@@ -674,27 +671,21 @@ test('a dripping response body cannot outlast the request deadline', async (t) =
   assert.ok(sent < 15, 'the deadline must abort the response before it finishes');
   assert.deepEqual(writes(), []);
 });
-
-test('a successful close response is unconfirmed when the exact issue readback fails', async (t) => {
-  const issues = ['failed-read', 'wrong-issue', 'still-blocked'].map((id) => ({ ...blockedIssue, id, identifier: id }));
+test('stored proof never overrides a lease, execution lock or recovery hold', async (t) => {
+  const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier: id }));
+  issues[1].executionLockedAt = '2026-12-12T04:00:00Z';
+  issues[2].activeRecoveryAction = { status: 'active' };
   const proof = { authorAgentId: 'agent', createdAt: '2026-12-12T04:00:00Z', body:
     '[agent] ACK\n[PROOF] command=check exit_code=0 scope=assignment\nClose was refused: missing_issue_wide_proof' };
-  const reads = [{ statusCode: 503 }, { id: 'other', status: 'done' }, issues[2]];
-  const { options, writes, requests } = await mockSweep(t, {
+  const { options, writes } = await mockSweep(t, {
+    '/worker-leases/status': { activeLeases: [{ issueId: 'leased', leaseId: 'current', expiresAt: at('06:00:00') }] },
     '/api/companies/company/issues': issues,
-    ...Object.fromEntries(issues.flatMap((issue, index) => [
-      [`/api/issues/${issue.id}/comments`, [proof]],
-      [`/api/issues/${issue.id}`, ({ method }) => method === 'PATCH' ? { ...issue, status: 'done' } : reads[index]],
-    ])),
+    ...Object.fromEntries(issues.map(({ id }) => [`/api/issues/${id}/comments`, [proof]])),
   });
   const report = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
+  assert.deepEqual(writes(), []);
   assert.deepEqual(report.provenClosed, []);
-  assert.deepEqual(report.provenCloseRefused, []);
-  assert.deepEqual(report.unconfirmedWrites.map(({ issueId }) => issueId), issues.map(({ id }) => id));
-  assert.deepEqual(writes().map(([, path]) => path), issues.map(({ id }) => `/api/issues/${id}`));
-  for (const { id } of issues) {
-    assert.deepEqual(requests.filter(([, path]) => path === `/api/issues/${id}`).map(([method]) => method), ['PATCH', 'GET']);
-  }
+  assert.deepEqual(report.pendingReconciliation.map(x => x.reason), ['lease_present', 'execution_locked', 'recovery_hold']);
 });
 
 test('a capped Sunday run feed shows lower bounds even when rows are filtered out', async (t) => {

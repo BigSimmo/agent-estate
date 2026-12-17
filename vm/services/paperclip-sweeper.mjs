@@ -867,7 +867,7 @@ export async function sweepOnce(options = {}) {
       }
       const currentComments = commentsSinceCheckout(issue, activity.json, comments.json);
       const stalledClosure = hasStalledClosure(issue, currentComments);
-      // Automatic closure needs ACK and scope=assignment proof since the latest checkout.
+      // A closure candidate needs ACK and scope=assignment proof since the latest checkout.
       // Unscoped or older proof is reported with its reason and left blocked for review.
       const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments.json) : null;
       if (refusal === 'unscoped_assignee_proof' || refusal === 'stale_assignee_proof') {
@@ -876,22 +876,12 @@ export async function sweepOnce(options = {}) {
       if (stalledClosure && findStoredAssigneeProof(issue, currentComments)) {
         report.provenCloseCandidates.push(identifier);
         if (applyProvenClose) {
-          // The guard re-reads the stored proof and current assignee before forwarding this status change.
-          const result = await paperclip('PATCH', issuePath, authHeaders, { status: 'done' }).catch(() => null);
-          const httpStatus = result?.statusCode ?? null;
-          const accepted = httpStatus >= 200 && httpStatus < 300;
-          if (httpStatus >= 400 && httpStatus < 500) {
-            report.provenCloseRefused.push({ identifier, httpStatus });
-          } else {
-            const readback = await readIssueEvidence(issuePath);
-            if (accepted && readback?.statusCode === 200 && readback.json?.id === issue.id && readback.json.status === 'done') {
-              report.provenClosed.push(identifier);
-            } else {
-              report.unconfirmedWrites.push({ issueId: issue.id, identifier, action: 'proven_close', httpStatus,
-                reason: accepted ? 'close_readback_unconfirmed' : 'close_write_unconfirmed' });
-            }
-            continue;
-          }
+          // Stored proof cannot fence a concurrent checkout. No atomic close API is available.
+          const reason = report.leaseCheckUnavailable ? 'lease_check_unavailable'
+            : leasedIds.has(issue.id) ? 'lease_present'
+            : issue.executionLockedAt || issue.executionRunId || issue.checkoutRunId ? 'execution_locked'
+            : issue.activeRecoveryAction ? 'recovery_hold' : 'atomic_close_unavailable';
+          reconcileWake(issue, 'proven_close', null, reason);
         }
       }
       if (stalledClosure || hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
@@ -1057,7 +1047,7 @@ export async function sweepOnce(options = {}) {
   return report;
 }
 
-const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to close proven issues only. Wake and retry candidates are report-only.';
+const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to report proven issues only. Closures, wakes and retries are report-only.';
 
 /**
  * Command-line options. A one-shot run (no --daemon) with no action flag is a preview, so an
