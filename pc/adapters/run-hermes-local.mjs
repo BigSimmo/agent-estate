@@ -17,6 +17,23 @@ import {
 
 const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
 
+// Process success is not the outcome of the assignment. The shared helper
+// still checks ownership, pending reviews and the server's proof policy.
+export function localOutcome(output, issueId) {
+  const text = String(output ?? '').trim();
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  if (!text || lines.some(line => /^(?:[-•]\s*)?(?:JOSA-\d+\s*[—:–-]\s*)?(?:status\s*:\s*)?(?:blocked|partly done|incomplete|failed|not recovered)\b/i.test(line.replace(/[*`_]/g, '')))) return 'blocked';
+  const status = lines.filter(line => /^status\s*:/i.test(line));
+  const proof = lines.filter(line => /^\[PROOF\]/.test(line));
+  if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
+      lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
+  const fields = proof[0].split(/\s+/);
+  return fields.some(field => /^command=.+/.test(field)) && fields.includes('exit_code=0') &&
+    fields.filter(field => /^exit_code=/i.test(field)).length === 1 &&
+    fields.includes('scope=issue') && fields.filter(field => /^scope=/i.test(field)).length === 1 &&
+    issueId && fields.includes(`issue=${issueId}`) && fields.filter(field => /^issue=/i.test(field)).length === 1 ? 'done' : 'in_review';
+}
+
 export function shouldRetryStartFailure(res) {
   if (!res || res.exitCode === 0 || res.timedOut) return false;
   return !/session_id:/i.test(`${res.stdout || ""}\n${res.stderr || ""}`);
@@ -263,7 +280,8 @@ async function main() {
 
   const childEnv = route.routePresent ? { ...env, ...route.nextEnv } : env;
   const queryFile = path.join(os.tmpdir(), `paperclip-hermes-query-${process.pid}-${Date.now()}.txt`);
-  writeFileSync(queryFile, prompt, "utf8");
+  const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
+  writeFileSync(queryFile, prompt + receipt, "utf8");
   const activeRunId = (process.env.PAPERCLIP_RUN_ID || "").trim();
   const activeAgentId = (process.env.PAPERCLIP_AGENT_ID || "").trim();
   let activeRunFile = "";
@@ -342,21 +360,24 @@ async function main() {
   });
 
   if (brief.issue?.id) {
+    let disposition = effectiveExitCode === 0 && !res.timedOut ? localOutcome(res.stdout, brief.issue.id) : undefined;
     let summary = effectiveExitCode === 0
-      ? `[hermes-local] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
+      ? `[hermes-local] ${disposition === 'done' ? 'Completed run' : 'Run result'}:\n${(res.stdout || "(no stdout)").trim()}`
       : `[hermes-local] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
-      summary = "[hermes-local] Run completed (output redacted by secret/PHI guard).";
+      disposition = 'blocked';
+      summary = "[hermes-local] Run outcome withheld (output redacted by secret/PHI guard).";
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    const recorded = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      disposition,
       { wakeReason: brief.wakeReason },
     );
+    if (!recorded && effectiveExitCode === 0) process.exit(1);
   }
 
   process.exit(effectiveExitCode);
