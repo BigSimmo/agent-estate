@@ -27,6 +27,32 @@ async function runShim(handler, onSpawn, requestMs = 1000) {
 const queued = (res) => res.writeHead(202).end(JSON.stringify({ ok: true, status: 'queued' }));
 const status = (res, fields) => res.end(JSON.stringify({ ok: true, runId: 'synthetic', ...fields }));
 
+test('worker text stays out of process logs; a real failure keeps its code', async () => {
+  let output = '';
+  const result = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else status(res, { status: 'failed', exitCode: 124, summary: 'synthetic-private-result' });
+  }, child => {
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+  });
+  assert.equal(result, 124);
+  assert.doesNotMatch(output, /synthetic-private-result/);
+  assert.match(output, /status: failed/);
+});
+
+test('only a valid final cooldown marker survives, never a queue expiry', async () => {
+  const cooldown = '[claude-cli cooldown] 1:20pm (Australia/Perth)';
+  for (const [reason, expected] of [[undefined, cooldown + '\n'], ['queue_unclaimed', '']]) {
+    let stdout = '';
+    const code = await runShim((req, res) => {
+      if (req.method === 'POST') queued(res);
+      else status(res, { status: 'failed', exitCode: 75, reason, summary: `synthetic-private-result\n${cooldown}\n` });
+    }, child => child.stdout.on('data', chunk => { stdout += chunk; }));
+    assert.equal(code, 75);
+    assert.equal(stdout, expected);
+  }
+});
+
 test('a lost run is not automatically submitted a second time', async () => {
   let registrations = 0;
   assert.equal(await runShim((req, res) => {

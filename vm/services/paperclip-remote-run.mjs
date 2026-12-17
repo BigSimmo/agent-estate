@@ -98,7 +98,13 @@ async function main() {
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && s.json.reason === "queue_unclaimed") log("queue_unclaimed");
-        if (s.json.summary) process.stdout.write(String(s.json.summary) + "\n");
+        // Process output becomes a durable log. Only the quota adapter's typed line belongs here.
+        if (st === "failed" && code === 75 && !s.json.reason && typeof s.json.summary === "string") {
+          const line = s.json.summary.trimEnd().split("\n").at(-1);
+          if (/^\[claude-cli cooldown\] (?:unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z|\d{1,2}(?::\d{2})? *(?:am|pm)?(?: *\([A-Za-z0-9_+/.-]{1,64}\))?)$/i.test(line)) {
+            process.stdout.write(line + "\n");
+          }
+        }
         return st === "done" ? 0 : Number.isInteger(code) && code > 0 && code <= 255 ? code : 1;
       }
     }

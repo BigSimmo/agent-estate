@@ -368,6 +368,21 @@ test('queue timer aborts an in-flight lookup without waiting for a status call',
   });
 });
 
+test('two competing workers get exactly one claim in each of 20 fresh queues', async () => {
+  for (let n = 0; n < 20; n++) {
+    await withSidecar({}, async (call) => {
+      const id = `race-${n}`;
+      assert.equal((await register(call, 'codex', id)).status, 202);
+      const replies = await Promise.all(['first', 'second'].map(worker =>
+        call('GET', `/worker-leases/poll?wait=0&workerId=${worker}`, { token: 'pc-key' })));
+      assert.ok(replies.every(r => r.status === 200 && r.json.ok === true));
+      assert.equal(replies.filter(r => r.json.lease === null).length, 1);
+      assert.deepEqual(replies.filter(r => r.json.lease).map(r => r.json.lease.runId), [id]);
+      assert.equal((await runStatus(call, id)).json.status, 'leased');
+    });
+  }
+});
+
 test('a worker available after 61 seconds claims the original run only once', async () => {
   let now = 1000;
   await withSidecar({ nowFn: () => now }, async (call) => {
