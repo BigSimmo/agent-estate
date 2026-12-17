@@ -1,7 +1,8 @@
 import { stripVTControlCharacters } from "node:util";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { appendFileSync, existsSync, lstatSync, writeFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -745,7 +746,7 @@ export async function execChecked({
     child.on("error", (err) => {
       const msg = `[paperclip-wrapper] Failed to spawn ${executable}: ${err.message}\n`;
       if (streamOutput) process.stderr.write(msg);
-      finish({ exitCode: 1, stdout, stderr: stderr + msg, timedOut: false });
+      finish({ exitCode: 1, stdout, stderr: stderr + msg, timedOut, spawnFailed: child.pid == null });
     });
 
     child.on("exit", (code, signal) => {
@@ -808,6 +809,27 @@ function httpRequestOnce(urlStr, { method, headers, bodyText, timeoutMs = 12_000
   });
 }
 
+// Retain the first refused result offline. Never use it to authorise a
+// transition or send a second comment to an issue that may have moved.
+function keepRefusedResult(runId, route, body, status) {
+  if (!/^\/issues\/[a-z0-9_-]+$/i.test(route) || !["done", "blocked", "in_review"].includes(body?.status) ||
+      typeof body.comment !== "string" || !body.comment.trim()) return;
+  try {
+    const dir = path.join(homedir(), ".paperclip", "refused-results");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const info = lstatSync(dir);
+    if (!info.isDirectory() || (!IS_WINDOWS && (info.uid !== process.getuid() || info.mode & 0o077))) {
+      throw new Error("Unsafe result directory");
+    }
+    const id = createHash("sha256").update(JSON.stringify([route, runId])).digest("hex");
+    const comment = agentResultText(body.comment)?.slice(0, 4000) || "[redacted]";
+    const record = { runId, issueId: route.slice(8), disposition: body.status, status, comment };
+    writeFileSync(path.join(dir, id + ".json"), JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
+  } catch (error) {
+    if (error.code !== "EEXIST") process.stderr.write("[paperclip-wrapper] Could not retain refused result.\n");
+  }
+}
+
 export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false } = {}) {
   const base = normalizedApiBase();
   const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
@@ -849,6 +871,9 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
       if (attempt < maxAttempts && (res.status === 502 || res.status === 503)) {
         await new Promise((resolve) => setTimeout(resolve, 400));
         continue;
+      }
+      if (normalizedMethod === "PATCH" && includeRunId && runId && (res.status === 403 || res.status === 409)) {
+        keepRefusedResult(runId, routePath, body, res.status);
       }
       return { ok: res.ok, status: res.status, body: parsed };
     } catch (err) {
@@ -1051,6 +1076,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult }) 
     // issue (legacy_execution_requires_reconciliation), so /retry never started a new run
     // (JOSA-432, JOSA-317). Nothing was recorded or re-run; the next ordinary wake dispatches.
     process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
+    recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_no_receipt", exitCode: 0 });
     return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
   }
 

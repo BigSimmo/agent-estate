@@ -46,6 +46,10 @@ export function cloudWaitBudget(remainingMs) {
     processTimeoutMs: Math.max(1000, remainingMs - DISPATCH_KILL_RESERVE_MS),
   };
 }
+export function inboxFallbackBudget(remainingMs) {
+  const available = remainingMs - REPORT_RESERVE_MS;
+  return available >= 90_000 ? Math.min(445_000, available) : 0;
+}
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
 
@@ -460,6 +464,23 @@ async function main() {
     useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
     if (useApi) break;
   }
+  const fallbackMs = inboxFallbackBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
+  if (!useApi && (!fallbackAvailable || !fallbackMs)) {
+    const reason = !fallbackAvailable ? "inbox fallback is unavailable" : "inbox fallback has insufficient time remaining";
+    const api = dispatchAvailable ? "API health checks failed" : "API dispatch script is unavailable";
+    const note = `[hermes-cloud] No dispatch attempted. ${api} and the ${reason}.`;
+    const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
+    const reported = brief.issue?.id && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
+      await reportRunResult(brief.issue, prefix + note, "blocked", {
+        wakeReason: brief.wakeReason, agentName: "hermes-cloud",
+        unblockAction: "Restore Cloud dispatch or allow time for the inbox fallback, then resume.",
+      });
+    const exitCode = reported ? 0 : 1;
+    recordBridgeTelemetry({ adapter: "run-hermes-cloud", transport: "inbox-fallback",
+      outcome: reported ? "not_dispatched" : "unverified", exitCode, durationMs: Date.now() - startedAt });
+    process.stdout.write(note + "\n");
+    process.exit(exitCode);
+  }
   const inboxStale = useApi ? "" : staleInboxReason();
 
   // Collect an earlier run that was still running when its wrapper stopped waiting, rather than send the plan again.
@@ -551,9 +572,7 @@ async function main() {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
-    const remainingMs = startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now();
-    const fallbackMs = Math.min(445_000, remainingMs - 30_000);
-    if (fallbackMs >= 90_000) {
+    if (fallbackMs) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
       res = await execChecked({
         executable: POWERSHELL_EXE,
