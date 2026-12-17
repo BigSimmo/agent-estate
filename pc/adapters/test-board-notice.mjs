@@ -50,6 +50,8 @@ test("normal task brief reads board metadata only when enabled", async t => {
   assert.equal(methods.length,3)
   process.env.PAPERCLIP_BOARD_ISSUE_ID = boardId
   const result = await run()
+  assert.match(result.prompt,/PC adapter reminder/)
+  assert.doesNotMatch(result.prompt,/Paperclip shared updates/)
   assert.match(result.prompt,/shared-edits revision 4/)
   assert.ok(result.prompt.includes(id))
   assert.doesNotMatch(result.prompt,/unsafe/)
@@ -63,5 +65,24 @@ test("refresh own board, validate optional updates and reject unknown state", as
   assert.match(await boardNotice({...params,get}), /agent-updates revision 4/)
   for (const input of [[{...issue,status:undefined}],[{...issue,status:"unknown"}],[issue,[doc,updates,updates]],[issue,[doc,{...updates,deletedAt:"yes"}]]]) {
     assert.match(await boardNotice({...params,get:fixture(input)}), /unavailable/)
+  }
+})
+
+test("partial or failed comment responses preserve verified revisions only", async () => {
+  const updates = {...doc,key:"agent-updates"}
+  for (const page of [{ok:false}, {ok:true,body:[comment,{...comment,companyId:undefined}]},
+    {ok:true,body:[{...comment,companyId:taskId}]}, null]) {
+    const get = async path => {
+      if (path.includes("/comments")) {
+        if (!page) throw Error("unsafe")
+        return page
+      }
+      return {ok:true,body:path.includes("/documents") ? [doc,updates] : issue}
+    }
+    const result = await boardNotice({...params,get})
+    assert.match(result,/agent-updates revision 4/)
+    assert.match(result,/Comments unavailable/)
+    assert.doesNotMatch(result,/unsafe/)
+    assert.ok(!result.includes(id))
   }
 })
