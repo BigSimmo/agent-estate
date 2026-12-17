@@ -5,15 +5,16 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 
-async function runShim(handler, onSpawn) {
+// Only the stalled-body cases should exercise a deliberately short deadline.
+async function runShim(handler, onSpawn, requestMs = 1000) {
   const server = createServer((req, res) => { req.resume(); handler(req, res); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./paperclip-remote-run.mjs', import.meta.url))], {
-      timeout: 1500, killSignal: 'SIGKILL', env: {
+      timeout: 4000, killSignal: 'SIGKILL', env: {
         PAPERCLIP_REMOTE_RUN_SIDECAR: `http://127.0.0.1:${server.address().port}`,
-        PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: '80', PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture',
+        PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: String(requestMs), PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture',
       },
     });
     onSpawn?.(child);
@@ -40,7 +41,7 @@ test('unclaimed queue reaches the sweeper without treating worker exit 75 as pro
   for (const reason of ['queue_unclaimed', undefined]) {
     let stderrExcerpt = '';
     const exitCode = await runShim((req, res) => {
-      if (req.method === 'POST') queued(res);
+      if (req.method === 'POST') setTimeout(() => queued(res), 125);
       else status(res, { status: 'failed', exitCode: 75, reason, summary: 'queue_unclaimed' });
     }, child => child.stderr.on('data', chunk => { stderrExcerpt += chunk; }));
     assert.equal(exitCode, 75);
@@ -81,7 +82,7 @@ for (const phase of ['register', 'poll', 'cancel']) {
         if (phase !== 'register') return queued(res);
       } else if (phase === 'cancel') child.kill('SIGTERM');
       res.writeHead(200).write('{');
-    }, (proc) => { child = proc; });
+    }, (proc) => { child = proc; }, 300);
     assert.equal(code, phase === 'cancel' ? 143 : 4);
     assert.equal(registrations, 1);
     assert.equal(cancellations, 1);
