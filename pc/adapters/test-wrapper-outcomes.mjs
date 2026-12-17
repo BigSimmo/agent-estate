@@ -339,7 +339,11 @@ for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous 
 
 for (const wrapper of ["agy", "claude", "codex", "grok", "hermes-local"]) {
   test(`${wrapper}: child success cannot mask an accepted close with a retained run lock`, async () => {
-    const { code, requests, writes, stderr } = await run(wrapper, { patch: "locked" });
+    const child = wrapper === "hermes-local" ? {
+      ...success,
+      stdout: "Status: done\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=issue issue=fixture",
+    } : success;
+    const { code, requests, writes, stderr } = await run(wrapper, { patch: "locked", child });
     assert.deepEqual(writes.map(({ body }) => body.status), ["done"], stderr);
     assert.equal(requests.at(-1).method, "GET");
     assert.match(stderr, /Completion readback unverified: still locked/);

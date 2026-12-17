@@ -1377,6 +1377,17 @@ const neutralizeInlineProof = (text) => text.replace(/\[PROOF\]/gi, "(proof)");
 // disposition will not duplicate a write whose outcome is unknown.
 const isValidationRejection = (result) => result.status === 422;
 
+// Local Hermes uses issue-wide proof (JOSA-701). It is not assignment proof and
+// closes only when the local adapter has already accepted this exact line.
+export function isIssueWideLocalProof(line, issueId) {
+  if (!PROOF_LINE.test(line) || !issueId) return false;
+  const fields = String(line).trim().split(/\s+/);
+  const count = (name) => fields.filter((field) => new RegExp(`^${name}=`, "i").test(field)).length;
+  return fields.some((field) => /^command=.+/.test(field)) && fields.includes("exit_code=0") &&
+    count("exit_code") === 1 && fields.includes("scope=issue") && count("scope") === 1 &&
+    fields.includes(`issue=${issueId}`) && count("issue") === 1;
+}
+
 export function isAckOnlyIssue(issue) {
   const text = `${issue?.title ?? ""}\n${issue?.description ?? ""}`;
   return /^[ \t]*(?:#+[ \t]+)?(?:\[ack[- ]only\]|ack[- ]only\b|(?:this is an? |mode:[ \t]*)ack[- ]only\b|(?:reply|respond) (?:with )?(?:an? )?(?:ack|acknowledg(?:e)?ment) only\b)/im.test(text);
@@ -1588,11 +1599,21 @@ export async function reportRunResult(issue, summary, disposition, options = {})
 
     const plan = assignmentEvidencePlan(current.body);
     const fromPriorRun = options.evidenceSourceRunId !== undefined && options.evidenceSourceRunId !== process.env.PAPERCLIP_RUN_ID?.trim();
+    const trustedLine = typeof options.trustedIssueProof === "string" ? options.trustedIssueProof.trim() : "";
+    const trustedIssueProof = cleaned !== null && !fromPriorRun && trustedLine && !isNonFinalEvidence(cleaned) &&
+      cleaned.split("\n").some((line) => line.trim() === trustedLine) &&
+      isIssueWideLocalProof(trustedLine, issue.id) ? trustedLine : undefined;
     const proof = cleaned !== null && !fromPriorRun ? completionProof(cleaned, current.body) ??
       (options.inlineProofOnly || isNonFinalEvidence(cleaned) || /\[PROOF\]/i.test(cleaned)
         ? undefined : await findCurrentRunProof(route, current.body)) : undefined;
     // Preserve existing receipts where possible, but never bury evidence in a log fence.
+    // Issue-wide local proof is not assignment evidence; publish it only when this
+    // adapter already accepted that exact line.
     let doneComment;
+    if (!proof && trustedIssueProof && cleaned.length <= 4000) {
+      doneComment = cleaned.split("\n").filter((line) => line.trim() === trustedIssueProof || !PROOF_LINE.test(line))
+        .map((line) => line.trim() === trustedIssueProof ? trustedIssueProof : neutralizeInlineProof(line)).join("\n");
+    }
     if (proof) {
       const display = comment.slice(0, Math.max(0, 4000 - proof.length - 2)).trimEnd();
       const original = !proof.includes("\n") && cleaned.length <= 4000 && cleaned.split("\n").includes(proof)
