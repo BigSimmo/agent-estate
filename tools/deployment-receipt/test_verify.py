@@ -79,6 +79,19 @@ class VerificationTest(unittest.TestCase):
         self.dest.unlink()
         self.assert_status("missing")
 
+    def test_one_missing_file_fails_the_whole_pc_and_vm_receipt(self):
+        vm = "vm/services/example.timer"
+        (self.root / vm).parent.mkdir(parents=True)
+        (self.root / vm).write_bytes(b"[Timer]\nOnBootSec=5min\n")
+        self.git("add", vm)
+        commit = self.save_commit()
+        result = self.run_cli(MAPPING, f"{vm}=example.timer", commit=commit)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertFalse(receipt["verified"])
+        self.assertEqual({f["source"]: f["status"] for f in receipt["files"]},
+                         {SOURCE: "match", vm: "missing"})
+
     def test_staged_links_and_special_files_are_unsafe(self):
         self.dest.unlink()
         self.dest.symlink_to(self.source)

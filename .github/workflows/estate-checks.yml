@@ -31,6 +31,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check vendor patch fingerprints on synthetic files
+        run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: Verify staged release receipts in an isolated Git repository
+        if: runner.os == 'Linux'
+        run: python -B -W error tools/deployment-receipt/test_verify.py
       - run: node --check vm/services/vendor/patient-filter.mjs
       - run: node --test pc/scripts/paperclip-mcp-http.test.mjs vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-phi.test.mjs
       - run: node --test pc/scripts/provision-org.test.mjs vm/services/paperclip-wa-health-trim.test.mjs
