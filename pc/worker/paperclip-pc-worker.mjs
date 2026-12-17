@@ -832,6 +832,8 @@ export class PaperclipPcWorker {
     let body = JSON.stringify(completion);
     const withheldForSize = Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
     if (withheldForSize && !outputWithheld) {
+      // The sidecar maps zero to done. Preserve the adapter result locally, not as delivery proof.
+      if (completion.exitCode === 0) completion.exitCode = 1;
       completion.summary = "[pc-worker] Result withheld: the completion exceeded the sidecar size limit.";
       body = JSON.stringify(completion);
     }

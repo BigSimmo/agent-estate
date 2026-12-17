@@ -116,7 +116,8 @@ test("the limit includes JSON escaping, UTF-8, and the entire completion envelop
   const sent = JSON.parse(f.calls[1].body);
   assert.match(sent.summary, /withheld.*size limit/i);
   assert.doesNotMatch(sent.summary, /🌷/);
-  assert.equal(sent.exitCode, 0, "withholding does not change the adapter exit code");
+  assert.equal(sent.exitCode, 1, "missing delivery must not settle as success");
+  assert.equal(over.exitCode, 0, "preserve the local adapter result");
   assert.equal(over.status, "withheld", "the receipt closes the lease, not the missing deliverable");
   assert.equal(over.closed, true);
   assert.equal(over.worktreePreserved, true);

@@ -441,6 +441,8 @@ export class PaperclipCloudWorker {
     let body = JSON.stringify(completion);
     const withheldForSize = Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
     if (withheldForSize && !phi.blocked) {
+      // The sidecar maps zero to done. Preserve the adapter result locally, not as delivery proof.
+      if (completion.exitCode === 0) completion.exitCode = 1;
       completion.summary = "[cloud-worker] Result withheld: the completion exceeded the sidecar size limit.";
       body = JSON.stringify(completion);
     }

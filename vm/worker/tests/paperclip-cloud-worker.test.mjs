@@ -345,7 +345,8 @@ test("completion cap counts serialized UTF-8 bytes and withholds all stdout one 
     assert.ok(sent.bytes <= limit, `wire body was ${sent.bytes} bytes`);
     assert.match(sent.body.summary, /withheld.*size limit/i);
     assert.doesNotMatch(sent.body.summary, /🌷|aaaa/);
-    assert.equal(sent.body.exitCode, 0, "withholding output does not change the adapter outcome");
+    assert.equal(sent.body.exitCode, 1, "missing delivery must not settle as success");
+    assert.equal(over.exitCode, 0, "preserve the local adapter result");
     assert.equal(over.closed, true);
     assert.equal(over.status, "withheld");
     assert.equal(existsSync(over.runDir), true);
@@ -401,7 +402,7 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
   } finally { sb.done(); }
 });
 
-test("the loopback sidecar accepts the withheld completion and records the original exit code", async () => {
+test("the loopback sidecar closes a withheld completion without marking it successful", async () => {
   const sb = sandbox();
   const runToken = "fixture-run-token";
   const server = createLeaseSidecarServer({
@@ -431,8 +432,8 @@ test("the loopback sidecar accepts the withheld completion and records the origi
     const res = await fetch(`${sidecarUrl}/remote-runs/fixture-run`, { headers });
     assert.equal(res.status, 200);
     const state = await res.json();
-    assert.equal(state.status, "done");
-    assert.equal(state.exitCode, 0);
+    assert.equal(state.status, "failed");
+    assert.equal(state.exitCode, 1);
     assert.match(state.summary, /withheld.*size limit/i);
     assert.doesNotMatch(state.summary, /🌷/);
   } finally {
