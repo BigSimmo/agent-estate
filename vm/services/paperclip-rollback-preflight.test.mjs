@@ -29,15 +29,15 @@ test('matching older pair admits a later fence in scratch but cannot pass indepe
   try {
     const current = new LeaseStore(join(dir, 'current.json'));
     const first = '1'.repeat(64), later = '2'.repeat(64);
-    assert.equal(current.admitRemoteRun(first), true);
+    assert.equal(current.admitRemoteRun(first), 'admitted');
     current.runLedger.db.close();
     const oldPath = join(dir, 'old.json');
     const oldBytes = [readFileSync(current.stateFile), readFileSync(current.runLedgerFile)];
     writeFileSync(oldPath, oldBytes[0]);
     writeFileSync(`${oldPath}.runs.sqlite`, oldBytes[1]);
     const currentAgain = new LeaseStore(current.stateFile);
-    assert.equal(currentAgain.admitRemoteRun(later), true);
-    assert.equal(currentAgain.admitRemoteRun(later), false);
+    assert.equal(currentAgain.admitRemoteRun(later), 'admitted');
+    assert.equal(currentAgain.admitRemoteRun(later), 'fenced');
     currentAgain.runLedger.db.close();
     const manifest = files => digest(JSON.stringify(files.map(digest)));
     const oldManifest = manifest(oldBytes);
@@ -49,8 +49,8 @@ test('matching older pair admits a later fence in scratch but cannot pass indepe
     assert.deepEqual(readFileSync(oldPath), oldBytes[0]);
     assert.deepEqual(readFileSync(`${oldPath}.runs.sqlite`), oldBytes[1]);
     const old = new LeaseStore(oldPath); // Only the sacrificial fixture, not a preflight effect.
-    assert.equal(old.admitRemoteRun(first), false);
-    assert.equal(old.admitRemoteRun(later), true);
+    assert.equal(old.admitRemoteRun(first), 'fenced');
+    assert.equal(old.admitRemoteRun(later), 'admitted');
     old.runLedger.db.close();
     assert.equal(check(freshManifest, proof(freshManifest)).decision, 'eligible_for_review');
   } finally { rmSync(dir, { recursive: true, force: true }); }

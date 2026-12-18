@@ -297,7 +297,7 @@ export class LeaseStore {
     }
   }
 
-  admitRemoteRun(key, limit) {
+  admitRemoteRun(key, limit = MAX_REMOTE_RUN_FENCES) {
     try {
       const ledger = this.openRunLedger();
       if (ledger.admit.run(key, limit).changes === 1) return 'admitted';
