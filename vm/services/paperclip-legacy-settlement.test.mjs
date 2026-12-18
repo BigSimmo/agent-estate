@@ -95,16 +95,24 @@ function preserved(result) {
 }
 
 for (const exitCode of [0, 37]) {
-  test(`legacy PC exit ${exitCode} hands back once without completing or re-claiming`, async (t) => {
+  test(`legacy PC exit ${exitCode} never claims a handback it cannot prove`, async (t) => {
     const f = await fixture(t);
     const result = await f.run(exitCode);
-    assert.equal(result.status, 'handed_back');
-    assert.equal(result.exitCode, exitCode);
+    // The upstream release cannot be made atomic, so the sidecar refuses to unlock.
+    assert.equal(result.status, 'completion_unresolved');
+    assert.equal(result.closed, false);
     preserved(result);
     assert.deepEqual(f.settlementCalls, [`/worker-leases/${f.lease.leaseId}/release`]);
-    assert.deepEqual(f.writes.map(([, path]) => path), [`${issuePath}/checkout`, `${issuePath}/release`]);
-    assert.equal((await f.action('heartbeat')).status, 410);
+    // Only the checkout happened: no release write reached the board.
+    assert.deepEqual(f.writes.map(([, path]) => path), [`${issuePath}/checkout`]);
+    // Ownership is retained, so the lease is still alive.
+    assert.equal((await f.action('heartbeat')).status, 200);
+    assert.equal(f.state().activeLeases[f.lease.leaseId].issueId, 'fixture');
+    // The work is not replayed while the hold survives.
+    assert.equal((await f.action('release')).status, 409);
+    f.advance();
     f.markEligible();
+    await f.restart();
     assert.equal((await f.poll()).json.lease, null);
     assert.equal(f.runs(), 1);
   });
@@ -131,12 +139,12 @@ for (const [label, reply] of [
     f.markEligible();
     await f.restart();
     assert.equal((await f.poll()).json.lease, null);
-    assert.equal(f.writes.length, 2);
+    assert.equal(f.writes.length, 1);
     assert.equal(f.runs(), 1);
   });
 }
 
-test('legacy PC rejects a successful release receipt for another disposition', async (t) => {
+test('legacy PC never accepts a release receipt, for any disposition', async (t) => {
   const f = await fixture(t, null, async (response) => {
     const receipt = await response.json();
     return Response.json({ ...receipt, disposition: { ...receipt.disposition, issueId: 'other' } }, { status: response.status });
@@ -144,9 +152,10 @@ test('legacy PC rejects a successful release receipt for another disposition', a
   const result = await f.run();
   assert.equal(result.status, 'completion_unresolved');
   preserved(result);
-  assert.equal((await f.action('heartbeat')).status, 410);
-  assert.equal((await f.poll()).json.lease, null);
-  assert.equal(f.writes.length, 2);
+  // Ownership is retained: no receipt can release the issue.
+  assert.equal((await f.action('heartbeat')).status, 200);
+  assert.equal(f.state().activeLeases[f.lease.leaseId].issueId, 'fixture');
+  assert.equal(f.writes.length, 1);
 });
 
 test('legacy PC does not unlock if the replay hold cannot survive a restart', async (t) => {

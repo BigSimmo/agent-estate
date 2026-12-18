@@ -315,14 +315,140 @@ export function parseQueryUserActiveSession(stdout) {
   return false;
 }
 
-function defaultQueryUserRunner() {
+/**
+ * Parse `tasklist.exe /FO CSV /NH` output for Windows 11 Home (where `query.exe` is absent).
+ * Returns true only when an interactive `explorer.exe` session exists and `LogonUI.exe` is not active.
+ */
+export function parseTasklistInteractiveSession(stdout) {
+  const lines = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let hasExplorer = false;
+  for (const line of lines) {
+    if (!line.startsWith("\"") || !line.endsWith("\"")) continue;
+    const cols = line.slice(1, -1).split("\",\"");
+    if (cols.length < 4) continue;
+    const image = cols[0].trim().toLowerCase();
+    const sessionName = cols[2].trim().toLowerCase();
+    const sessionId = Number.parseInt(cols[3].trim(), 10);
+    if (image === "logonui.exe") {
+      return false;
+    }
+    if (image === "explorer.exe" && sessionName !== "services" && (!Number.isFinite(sessionId) || sessionId > 0)) {
+      hasExplorer = true;
+    }
+  }
+  return hasExplorer;
+}
+
+/**
+ * Parse PowerShell CIM/process fallback output when both `query.exe` and `tasklist.exe` cannot be used.
+ */
+export function parseWin11HomePowershellProbe(stdout) {
+  const text = String(stdout ?? "");
+  const userMatch = /^USER=(.*)$/im.exec(text);
+  const explorerMatch = /^EXPLORER=(true|false)$/im.exec(text);
+  const logonUiMatch = /^LOGONUI=(true|false)$/im.exec(text);
+  const user = userMatch ? userMatch[1].trim() : "";
+  const explorerUp = explorerMatch ? explorerMatch[1].toLowerCase() === "true" : false;
+  const logonUiUp = logonUiMatch ? logonUiMatch[1].toLowerCase() === "true" : true;
+  return Boolean(user) && explorerUp && !logonUiUp;
+}
+
+function isMissingBinaryError(err) {
+  if (!err) return false;
+  if (String(err.code ?? "").toUpperCase() === "ENOENT") return true;
+  return /\bENOENT\b/i.test(String(err.message ?? ""));
+}
+
+function isMissingBinaryResult(res) {
+  if (!res || res.ok) return false;
+  const code = String(res.errorCode ?? res.exitCode ?? "").toUpperCase();
+  if (code === "ENOENT") return true;
+  return /\bENOENT\b/i.test(String(res.stderr ?? ""));
+}
+
+const WIN11_HOME_PS_PROBE =
+  "$u=(Get-CimInstance Win32_ComputerSystem).UserName;" +
+  "$e=[bool](Get-Process -Name explorer -ErrorAction SilentlyContinue);" +
+  "$l=[bool](Get-Process -Name LogonUI -ErrorAction SilentlyContinue);" +
+  "\"USER=$u`nEXPLORER=$e`nLOGONUI=$l\"";
+
+export function defaultWin11HomeSessionRunner({ execFileFn = execFile } = {}) {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      resolve({
+        ok: true,
+        fallback: "non_win32",
+        hasActiveSession: true,
+        stdout: "USERNAME SESSIONNAME ID STATE\nuser console 1 Active\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      return;
+    }
+    execFileFn("tasklist.exe", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 12_000 }, (err, stdout, stderr) => {
+      if (!err) {
+        const hasActiveSession = parseTasklistInteractiveSession(stdout);
+        resolve({
+          ok: true,
+          fallback: "win11_home_tasklist",
+          hasActiveSession,
+          stdout: hasActiveSession ? "USERNAME SESSIONNAME ID STATE\ninteractive console 1 Active\n" : "",
+          stderr: String(stderr ?? ""),
+          exitCode: 0,
+        });
+        return;
+      }
+      execFileFn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", WIN11_HOME_PS_PROBE],
+        { windowsHide: true, timeout: 15_000 },
+        (psErr, psStdout, psStderr) => {
+          if (psErr) {
+            resolve({
+              ok: false,
+              fallback: "win11_home_failed",
+              hasActiveSession: false,
+              stdout: "",
+              stderr: String(psStderr || stderr || psErr.message || ""),
+              exitCode: psErr.code ?? err.code ?? 1,
+            });
+            return;
+          }
+          const hasActiveSession = parseWin11HomePowershellProbe(psStdout);
+          resolve({
+            ok: true,
+            fallback: "win11_home_powershell",
+            hasActiveSession,
+            stdout: hasActiveSession ? "USERNAME SESSIONNAME ID STATE\ninteractive console 1 Active\n" : "",
+            stderr: String(stderr ?? ""),
+            exitCode: 0,
+          });
+        },
+      );
+    });
+  });
+}
+
+export function defaultQueryUserRunner({ execFileFn = execFile, fallbackRunner = null } = {}) {
   return new Promise((resolve) => {
     if (process.platform !== "win32") {
       resolve({ ok: true, stdout: "USERNAME SESSIONNAME ID STATE\nuser console 1 Active\n", exitCode: 0 });
       return;
     }
-    execFile("query.exe", ["user"], { windowsHide: true, timeout: 5000 }, (err, stdout, stderr) => {
+    execFileFn("query.exe", ["user"], { windowsHide: true, timeout: 5000 }, async (err, stdout, stderr) => {
       if (err) {
+        // Windows 11 Home has no `query.exe`; fall back to a session probe rather than
+        // treating a missing binary as "no interactive session".
+        if (isMissingBinaryError(err)) {
+          const fallback = fallbackRunner
+            ? await fallbackRunner()
+            : await defaultWin11HomeSessionRunner({ execFileFn });
+          resolve(fallback);
+          return;
+        }
         // `query user` exits non-zero when no sessions exist on some builds
         resolve({ ok: false, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: err.code ?? 1 });
         return;
@@ -338,11 +464,17 @@ function defaultQueryUserRunner() {
  */
 export async function detectModernStandbyLoginScreen({
   queryUserRunner = defaultQueryUserRunner,
+  fallbackSessionRunner = defaultWin11HomeSessionRunner,
   uptimeSecondsFn = () => os.uptime(),
   bootThresholdSeconds = DEFAULT_BOOT_THRESHOLD_SEC,
 } = {}) {
-  const res = await queryUserRunner();
-  const hasActiveSession = parseQueryUserActiveSession(res.stdout);
+  let res = await queryUserRunner();
+  if (isMissingBinaryResult(res) && typeof fallbackSessionRunner === "function") {
+    res = await fallbackSessionRunner();
+  }
+  const hasActiveSession = typeof res?.hasActiveSession === "boolean"
+    ? res.hasActiveSession
+    : parseQueryUserActiveSession(res?.stdout);
   const uptimeSeconds = Number(uptimeSecondsFn()) || 0;
   const recentBoot = uptimeSeconds <= bootThresholdSeconds;
 
@@ -577,7 +709,8 @@ export class PaperclipPcWorker {
     this.importFn = options.importFn;
     this.execFileFn = options.execFileFn || execFile;
     this.execGitFn = options.execGitFn || defaultExecGit;
-    this.queryUserRunner = options.queryUserRunner || defaultQueryUserRunner;
+    this.queryUserRunner = options.queryUserRunner || (() => defaultQueryUserRunner({ execFileFn: this.execFileFn }));
+    this.fallbackSessionRunner = options.fallbackSessionRunner || (() => defaultWin11HomeSessionRunner({ execFileFn: this.execFileFn }));
     this.uptimeSecondsFn = options.uptimeSecondsFn || (() => os.uptime());
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${formatExternalLog(msg)}\n`));
     this.preservedWorktrees = [];
@@ -637,6 +770,7 @@ export class PaperclipPcWorker {
 
     const standby = await detectModernStandbyLoginScreen({
       queryUserRunner: this.queryUserRunner,
+      fallbackSessionRunner: this.fallbackSessionRunner,
       uptimeSecondsFn: this.uptimeSecondsFn,
     });
     if (standby.isLoginScreen) {
@@ -815,6 +949,13 @@ export class PaperclipPcWorker {
       hbTimer = setTimeout(async () => {
         const now = Date.now();
         if (now >= expiresAt) return loseLease(expired);
+        // A local ESTOP raised while the job runs must stop the child and reach the cloud sidecar
+        // before any completion. Without this the only ESTOP check runs before the job starts.
+        const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+        if (localFreeze.frozen) {
+          const relay = await this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+          return loseLease({ status: null, reason: localFreeze.reason, frozen: true, freeze: localFreeze, cloudEstop: relay });
+        }
         const hb = await this.sendHeartbeat(leaseId, {
           deadline: Math.min(now + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
         });
@@ -862,7 +1003,14 @@ export class PaperclipPcWorker {
       renewController.abort();
     }
 
-    if (leaseLoss) return preserve("fenced", leaseLoss.reason, leaseLoss.status);
+    if (leaseLoss) {
+      // A freeze is a local stop, not a lost lease: hand the work back for reconciliation and
+      // never send a completion for work that a stop marker interrupted.
+      if (leaseLoss.frozen) {
+        return { ...preserve("frozen", leaseLoss.reason, leaseLoss.status), cloudEstop: leaseLoss.cloudEstop ?? null };
+      }
+      return preserve("fenced", leaseLoss.reason, leaseLoss.status);
+    }
     if (Date.now() >= expiresAt) return preserve("fenced", expired.reason);
     if (runResult?.fenced) return preserve("fenced", "child_fenced", 409);
 

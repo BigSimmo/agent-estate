@@ -9,10 +9,10 @@ const { PaperclipPcWorker } = await import("../paperclip-pc-worker.mjs");
 const { readEstop, writeEstop } = await import("../../../vm/services/paperclip-ops-common.mjs");
 
 function tmp() { return mkdtempSync(path.join(os.tmpdir(), "w43-")); }
-function makeWorker(dir, fetchFn) {
+function makeWorker(dir, fetchFn, options = {}) {
   return new PaperclipPcWorker({
     sidecarUrl: "http://sidecar.test", workerToken: "t", freezeDir: dir, worktreeBase: path.join(dir, "wt"),
-    activeRunsDir: path.join(dir, "ar"), fetchFn, logFn: () => {}, heartbeatMs: 3_600_000,
+    activeRunsDir: path.join(dir, "ar"), fetchFn, logFn: () => {}, heartbeatMs: 3_600_000, ...options,
   });
 }
 
@@ -60,6 +60,40 @@ test("cloud marker: expiry honoured by readEstop; missing/invalid/past stays saf
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 import { readFileSync as readFileSync_ } from "node:fs";
+
+test("a local ESTOP raised during a running job stops the child and sends no completion", async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    let markerWritten = false;
+    const w = makeWorker(dir, async (url, init) => {
+      calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith("/heartbeat")) {
+        // The stop marker appears only after the child is already running.
+        if (!markerWritten) {
+          markerWritten = true;
+          writeFileSync(path.join(dir, "ESTOP"), JSON.stringify({ active: true, expires_at: new Date(Date.now() + 3_600_000).toISOString() }));
+        }
+        return Response.json({ ok: true, lease: { leaseId: "L1", expiresAt: Date.now() + 60_000 } });
+      }
+      return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
+    }, { heartbeatMs: 5 });
+    const r = await w.executeLease(
+      { leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
+      { runnerOverride: async ({ abortSignal }) => {
+        await new Promise((resolve) => {
+          abortSignal.addEventListener("abort", resolve, { once: true });
+          setTimeout(resolve, 2_000);
+        });
+        return { exitCode: 1, stdout: "", stderr: "" };
+      } },
+    );
+    assert.equal(r.status, "frozen");
+    assert.equal(r.closed, false);
+    assert.equal(calls.some((c) => c.url.endsWith("/worker-leases/L1/complete")), false);
+    assert.equal(calls.some((c) => c.url.endsWith("/admin/estop")), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("PHI validation failure completes the lease as a sanitized failure", async () => {
   const dir = tmp();

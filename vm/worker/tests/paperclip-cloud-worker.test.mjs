@@ -614,7 +614,9 @@ async function withLoopbackRun(verify) {
     : {id:'fixture-issue', projectId:'fixture', assigneeAgentId:'hermes-cloud',status:'in_progress',executionRunId:'fixture-run'})));
   board.listen(0,'127.0.0.1');
   await once(board,'listening');
+  const stateDir = mkdtempSync(join(tmpdir(), "cloud-worker-sidecar-"));
   const server = createLeaseSidecarServer({
+    stateFile: join(stateDir, "state.json"),
     paperclipHost: "127.0.0.1", paperclipPort: board.address().port, remoteRunsOnly: true,
     automationKey: "", workerToken: "", workerTokenExpiresAt: "", workerTokenDisabled: true,
     companyId: "fixture", estopFile: sidecarEstop,

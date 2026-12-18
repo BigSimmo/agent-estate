@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
 
 async function fixture(t, options = {}) {
@@ -14,19 +17,37 @@ async function fixture(t, options = {}) {
     server.listen(0, '127.0.0.1'); await once(server,'listening');
     t.after(() => server.close()); return server.address().port;
   }
-  const api = await listen(http.createServer((req,res) => {
+  const api = await listen(http.createServer(async (req,res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const key = url.pathname.split('/').pop();
     if (req.method !== 'GET') writes.push(url.pathname);
-    const row = key === 'agents' ? [agent] : key === 'issues'
-      ? listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status))
-      : key === 'agent-wakeup-requests' ? wakeups
-        : key === 'checkout' ? {issue:issues.get(url.pathname.split('/').at(-2))}
-          : key === 'force-release' || key === 'release' ? {} : issues.get(key) || runs.get(key);
+    let body = null;
+    if (req.method !== 'GET') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      try { body = JSON.parse(Buffer.concat(chunks).toString() || 'null'); } catch { body = null; }
+    }
+    // Model the board: a checkout moves the issue to in_progress owned by the lease.
+    let row;
+    if (key === 'checkout') {
+      const issue = issues.get(url.pathname.split('/').at(-2));
+      if (issue && body?.leaseId) {
+        Object.assign(issue, { status: 'in_progress', checkedOutBy: body.leaseId,
+          checkoutRunId: body.leaseId, assigneeAgentId: body.agentId ?? issue.assigneeAgentId });
+      }
+      row = { issue };
+    } else if (key === 'agents') row = [agent];
+    else if (key === 'issues') row = listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status));
+    else if (key === 'agent-wakeup-requests') row = wakeups;
+    else if (key === 'force-release' || key === 'release') row = {};
+    else row = issues.get(key) || runs.get(key);
     res.writeHead(row ? 200 : 404); res.end(JSON.stringify(row || {}));
   }));
   const synthetic = randomUUID(), companyId = randomUUID();
+  const stateDir = mkdtempSync(join(tmpdir(), 'paperclip-delivery-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const port = await listen(createLeaseSidecarServer({
+    stateFile: join(stateDir, 'state.json'),
     paperclipHost:'127.0.0.1', paperclipPort:api, workerToken:synthetic,
     companyId, automationKey:synthetic, workerTokenDisabled:false,
     workerTokenExpiresAt:'', estopFile:new URL(`./absent-estop-${randomUUID()}`,import.meta.url).pathname,
