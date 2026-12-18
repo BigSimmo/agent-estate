@@ -6,8 +6,9 @@
 
 import http from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -30,13 +31,20 @@ const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
-const MAX_REMOTE_RUN_FENCES = 16_384;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const QUEUE_UNCLAIMED = {
   status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
   summary: 'queue_unclaimed: worker unavailable before claim',
 };
+const FIXED_RUN_SUMMARIES = {
+  queue_unclaimed: QUEUE_UNCLAIMED.summary,
+  cancelled: 'remote run cancelled',
+  lease_lost: 'lease lost (worker stopped heartbeating or ESTOP)',
+};
+const runStateUnavailable = () => Object.assign(new Error('remote run ledger unavailable'), {
+  statusCode: 503, code: 'remote_run_state_unavailable',
+});
 
 export const DEFAULT_PC_AGENTS = new Set([
   'codex',
@@ -157,17 +165,20 @@ export class LeaseStore {
   constructor(stateFile = null) {
     this.stateFile = stateFile;
     this.hadExistingState = false;
+    this.recentRemoteRevocations = new Map();
     this.state = {
       activeLeases: {}, // leaseId -> lease
       revokedLeases: {}, // leaseId -> { reason, revokedAt }
       consumedWakeups: {}, // wakeupId -> timestamp
       legacyClaimHolds: Object.create(null), // issueId -> unresolved mutation (never a worker lease)
-      remoteRunFences: Object.create(null), // run ID digest -> true or fixed-outcome metadata
     };
+    this.runLedgerFile = this.stateFile ? `${this.stateFile}.runs.sqlite` : '';
+    const legacyFences = new Map();
     if (this.stateFile) {
       try {
         const raw = JSON.parse(readFileSync(this.stateFile, 'utf8'));
-        if (!isRecord(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences))) {
+        if (!isRecord(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences)) ||
+          (Object.hasOwn(raw, 'remoteRunLedger') && !isDigest(raw.remoteRunLedger))) {
           throw new Error('invalid lease state');
         }
         for (const [key, fence] of Object.entries(raw.remoteRunFences || {})) {
@@ -175,8 +186,9 @@ export class LeaseStore {
             !(isRecord(fence) && Object.keys(fence).length === 1 && isDigest(fence.queueUnclaimed)))) {
             throw new Error('invalid remote run fence');
           }
-          this.state.remoteRunFences[key] = fence;
+          legacyFences.set(key, fence);
         }
+        if (raw.remoteRunLedger) this.state.remoteRunLedger = raw.remoteRunLedger;
         this.hadExistingState = true;
         this.state.activeLeases = raw.activeLeases || {};
         this.state.revokedLeases = raw.revokedLeases || {};
@@ -188,12 +200,21 @@ export class LeaseStore {
         // Carry legacy live lease IDs forward even if the leases are later revoked.
         for (const lease of Object.values(this.state.activeLeases)) {
           if (lease?.kind === 'remote_run' && typeof lease.runId === 'string' && lease.runId) {
-            this.state.remoteRunFences[sha(lease.runId)] ??= true;
+            const key = sha(lease.runId);
+            if (!legacyFences.has(key)) legacyFences.set(key, true);
           }
         }
       } catch (err) {
         if (err.code !== 'ENOENT') throw new Error('lease state unreadable; refusing to discard remote run fences');
       }
+    }
+    try {
+      if (this.state.remoteRunLedger || legacyFences.size ||
+        (this.runLedgerFile && statSync(this.runLedgerFile, { throwIfNoEntry: false }))) {
+        this.openRunLedger(legacyFences);
+      }
+    } catch {
+      throw new Error('remote run ledger unreadable; refusing to discard remote run fences');
     }
   }
 
@@ -206,18 +227,83 @@ export class LeaseStore {
     renameSync(tmp, this.stateFile);
   }
 
-  saveRemoteRunFence(key, value) {
-    const fences = this.state.remoteRunFences;
-    const previous = fences[key];
-    fences[key] = value;
+  // Keep one indexed row per admitted run indefinitely: pruning would permit old IDs
+  // to execute again. Budget/monitor disk; full disk fails closed. Stop the sidecar before
+  // backing up/restoring the JSON and its .runs.sqlite together (retain any recovery journal).
+  // Never recreate the ledger or roll back to a binary that ignores it without reconciling
+  // fences. Without a state file, SQLite uses a process-lifetime temporary database.
+  // Pager cache is bounded; no raw worker text is written to SQLite in either mode.
+  openRunLedger(legacyFences = new Map()) {
+    if (this.runLedger) return this.runLedger;
+    const marked = this.state.remoteRunLedger;
+    let db;
     try {
-      this.persist();
+      if (this.runLedgerFile) {
+        if (marked) statSync(this.runLedgerFile); // Do not create a replacement for a missing ledger.
+        else mkdirSync(path.dirname(this.runLedgerFile), { recursive: true });
+      }
+      db = new DatabaseSync(this.runLedgerFile);
+      db.exec('PRAGMA cache_size = -1024; PRAGMA synchronous = FULL;');
+      const version = db.prepare('PRAGMA user_version').get().user_version;
+      if (version === 0 && !marked) {
+        db.exec(`BEGIN IMMEDIATE;
+          CREATE TABLE runs (id TEXT PRIMARY KEY, tokenHash TEXT, status TEXT, exitCode INTEGER, outcomeKind TEXT)
+          WITHOUT ROWID, STRICT;
+          CREATE TABLE ledger_identity (id TEXT NOT NULL);
+          INSERT INTO ledger_identity VALUES (lower(hex(randomblob(32))));
+          PRAGMA user_version = 1; COMMIT;`);
+      } else if (version !== 1) throw new Error('invalid remote run ledger version');
+      const identity = db.prepare('SELECT id FROM ledger_identity').get()?.id;
+      if (!isDigest(identity) || (marked && marked !== identity)) throw new Error('remote run ledger mismatch');
+      const lookup = db.prepare('SELECT tokenHash, status, exitCode, outcomeKind FROM runs WHERE id = ?');
+      if (legacyFences.size) {
+        const migrate = db.prepare('INSERT OR IGNORE INTO runs VALUES (?, ?, ?, ?, ?)');
+        db.exec('BEGIN IMMEDIATE');
+        for (const [key, fence] of legacyFences) {
+          if (fence === true) migrate.run(key, null, null, null, null);
+          else migrate.run(key, fence.queueUnclaimed, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+        }
+        db.exec('COMMIT');
+      }
+      if (this.runLedgerFile && !marked) {
+        this.state.remoteRunLedger = identity;
+        this.persist(); // Pair the files before accepting any new run.
+      }
+      this.runLedger = {
+        db, lookup, admit: db.prepare('INSERT INTO runs (id) VALUES (?) ON CONFLICT(id) DO NOTHING'),
+        finish: db.prepare(`UPDATE runs SET tokenHash = ?, status = ?, exitCode = ?, outcomeKind = ?
+          WHERE id = ? AND status IS NULL`),
+      };
+      return this.runLedger;
     } catch {
-      if (previous === undefined) delete fences[key];
-      else fences[key] = previous;
+      if (!marked) delete this.state.remoteRunLedger;
+      db?.close();
+      throw runStateUnavailable();
+    }
+  }
+
+  findRemoteRun(key) {
+    try {
+      return this.runLedger?.lookup.get(key);
+    } catch {
+      throw runStateUnavailable();
+    }
+  }
+
+  admitRemoteRun(key) {
+    try {
+      return this.openRunLedger().admit.run(key).changes === 1;
+    } catch {
+      throw runStateUnavailable();
+    }
+  }
+
+  finishRemoteRun(rec, status, exitCode, outcomeKind) {
+    try {
+      return this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
+    } catch {
       return false;
     }
-    return true;
   }
 
   getActiveLeases(now = Date.now()) {
@@ -248,7 +334,7 @@ export class LeaseStore {
   }
 
   isRevoked(leaseId) {
-    return Boolean(this.state.revokedLeases[leaseId]);
+    return this.recentRemoteRevocations.has(leaseId) || Boolean(this.state.revokedLeases[leaseId]);
   }
 
   revokeLease(leaseId, reason = 'force_released') {
@@ -256,11 +342,19 @@ export class LeaseStore {
     if (existing) {
       delete this.state.activeLeases[leaseId];
     }
-    this.state.revokedLeases[leaseId] = {
+    const revocation = {
       reason,
       revokedAt: Date.now(),
       issueId: existing?.issueId || null,
     };
+    if (existing?.kind === 'remote_run') {
+      // Removal of the active lease is the durable fence: after eviction/restart an
+      // old lease returns 410 instead of 409, and cannot be renewed or completed.
+      this.recentRemoteRevocations.set(leaseId, revocation);
+      if (this.recentRemoteRevocations.size > MAX_REMOTE_RUNS) {
+        this.recentRemoteRevocations.delete(this.recentRemoteRevocations.keys().next().value);
+      }
+    } else this.state.revokedLeases[leaseId] = revocation;
     this.persist();
     return existing || null;
   }
@@ -303,7 +397,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
     companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
     maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
-    maxRemoteRunFences: userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES,
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS,
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
@@ -329,9 +422,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
     verifyRunToken: userOptions.verifyRunToken ?? null,
   };
-  // Raw env and worker results stay in memory. Only fixed outcomes can be reconstructed after eviction.
+  // Raw env and recent worker summaries stay in memory, separately from active run capacity.
   const preferRecovery = new Set();
   const remoteRuns = new Map();
+  const terminalSummaries = new Map();
   const pendingRegistrations = new Map();
   const shutdown = new AbortController();
   let pollFence = new AbortController();
@@ -340,19 +434,42 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
 
-  function finishRun(rec, status, exitCode, summary) {
+  function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
     clearTimeout(rec.queueTimer);
     rec.queueFence.abort();
     delete rec.env;
-    Object.assign(rec, { status, exitCode, summary });
+    Object.assign(rec, { status, exitCode, summary, outcomeKind });
+    if (outcomeKind === QUEUE_UNCLAIMED.reason) rec.reason = outcomeKind;
+  }
+
+  function archiveRun(rec, status = rec.status, exitCode = rec.exitCode, outcomeKind = rec.outcomeKind, summary = rec.summary) {
+    if (!store.finishRemoteRun(rec, status, exitCode, outcomeKind)) return false;
+    stopRun(rec, status, exitCode, outcomeKind, summary);
+    remoteRuns.delete(rec.runId);
+    if (outcomeKind === 'worker' && summary) {
+      terminalSummaries.set(sha(rec.runId), summary);
+      if (terminalSummaries.size > opts.maxRemoteRuns) terminalSummaries.delete(terminalSummaries.keys().next().value);
+    }
+    return true;
   }
 
   function expireQueued(rec, now = opts.nowFn()) {
-    if (remoteRuns.get(rec.runId) === rec && rec.status === 'queued' && rec.queueDeadline <= now) {
-      rec.reason = QUEUE_UNCLAIMED.reason;
-      finishRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.summary);
-      if (opts.stateFile && store.saveRemoteRunFence(sha(rec.runId), { queueUnclaimed: rec.tokenHash })) {
-        remoteRuns.delete(rec.runId);
+    if (shutdown.signal.aborted || remoteRuns.get(rec.runId) !== rec) return;
+    if (rec.status === 'queued' && rec.queueDeadline <= now) {
+      stopRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+    }
+    if (rec.outcomeKind) archiveRun(rec);
+  }
+
+  function revokeRunLease(leaseId, reason) {
+    const lease = store.getLease(leaseId);
+    const rec = lease?.kind === 'remote_run' ? remoteRuns.get(lease.runId) : null;
+    try {
+      return store.revokeLease(leaseId, reason);
+    } finally {
+      if (!shutdown.signal.aborted && rec?.status === 'leased' && rec.leaseId === leaseId) {
+        stopRun(rec, 'failed', 1, 'lease_lost');
+        archiveRun(rec);
       }
     }
   }
@@ -360,8 +477,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
   function getRemoteRun(runId) {
     const live = remoteRuns.get(runId);
     if (live || !runId) return live;
-    const saved = store.state.remoteRunFences[sha(runId)];
-    if (saved?.queueUnclaimed) return { runId, tokenHash: saved.queueUnclaimed, ...QUEUE_UNCLAIMED };
+    const key = sha(runId);
+    const saved = store.findRemoteRun(key);
+    if (saved?.status) return {
+      runId, ...saved, summary: terminalSummaries.get(key) ?? FIXED_RUN_SUMMARIES[saved.outcomeKind] ?? '',
+      reason: saved.outcomeKind === QUEUE_UNCLAIMED.reason ? saved.outcomeKind : undefined,
+    };
   }
 
   function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
@@ -627,7 +748,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const now = opts.nowFn();
       for (const [id, l] of Object.entries(store.state.activeLeases)) {
         if (l.expiresAt <= now) {
-          store.revokeLease(id, 'ttl_expired');
+          revokeRunLease(id, 'ttl_expired');
         }
       }
 
@@ -806,6 +927,52 @@ export function createLeaseSidecarServer(userOptions = {}) {
       (!scope.remoteOnly || (lease.kind === 'remote_run' && scope.agents.has(lease.agentSlug)));
   }
 
+  // A legacy settlement must prove the transition, not just an accepted HTTP write.
+  const legacyLockFields = ['checkedOutBy', 'checkoutRunId', 'executionRunId', 'executionLockedAt'];
+  function legacyIssue(response, issueId) {
+    const issue = response?.json?.issue ?? response?.json;
+    return issue?.id === issueId && typeof issue.status === 'string' && issue.status.trim() ? issue : null;
+  }
+
+  function legacyUnlocked(issue) {
+    // Require an explicit unlock in either the legacy or native issue shape.
+    return issue && legacyLockFields.every((field) => issue[field] == null) &&
+      (issue.checkedOutBy === null || legacyLockFields.slice(1).every((field) => issue[field] === null));
+  }
+
+  function legacyOwned(issue, lease) {
+    if (!issue) return false;
+    const ownsCheckout = issue.checkedOutBy === lease.leaseId ||
+      issue.checkoutRunId === (lease.runId || lease.leaseId);
+    return ownsCheckout && (issue.checkedOutBy == null || issue.checkedOutBy === lease.leaseId) &&
+      [issue.checkoutRunId, issue.executionRunId].every((id) => id == null || id === (lease.runId || lease.leaseId)) &&
+      (issue.executionLockedAt == null || issue.executionRunId != null);
+  }
+
+  function legacyIssueRequest(method, issuePath, body = null, signal) {
+    return httpJson(opts.paperclipHost, opts.paperclipPort, method, issuePath, automationHeaders(), body, signal)
+      .catch(() => null);
+  }
+
+  function legacyActionFailed(res, upstream) {
+    return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream?.statusCode ?? null });
+  }
+
+  function holdLegacySettlement(issueId, leaseId, wakeupId) {
+    // A lost response, crash, or unlock is not permission to run the issue again.
+    store.state.legacyClaimHolds[issueId] ??= { stage: 'settlement', leaseId, wakeupId: wakeupId || null };
+    store.persist();
+  }
+
+  async function verifyLegacySettlement(upstream, issueId, issuePath, before, status, signal) {
+    const matches = (issue) => legacyUnlocked(issue) && issue.status === status &&
+      legacyLockFields.every((field) => before[field] == null || issue[field] === null) &&
+      issue.assigneeAgentId === before.assigneeAgentId && issue.assigneeUserId === before.assigneeUserId;
+    if (!mutationConfirmed(upstream) || !matches(legacyIssue(upstream, issueId))) return false;
+    const current = await legacyIssueRequest('GET', issuePath, null, signal);
+    return current?.statusCode === 200 && matches(legacyIssue(current, issueId));
+  }
+
   function authenticateWorker(authHeader) {
     const token = bearerFrom(authHeader);
     if (!token) return { ok: false, reason: 'missing_token' };
@@ -878,14 +1045,21 @@ export function createLeaseSidecarServer(userOptions = {}) {
               return sendJson(res, 200, { ok: true, status: registered.status });
             }
             const runKey = sha(runId);
-            const fences = store.state.remoteRunFences;
-            if (fences[runKey]) return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
-            if (remoteRuns.size >= opts.maxRemoteRuns || (opts.stateFile &&
-              Object.keys(fences).length >= opts.maxRemoteRunFences)) {
+            if (store.findRemoteRun(runKey)) return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
+            if (remoteRuns.size >= opts.maxRemoteRuns) {
+              const now = opts.nowFn();
+              for (const candidate of remoteRuns.values()) {
+                const lease = candidate.status === 'leased' && store.getLease(candidate.leaseId);
+                if (lease && lease.expiresAt <= now) revokeRunLease(candidate.leaseId, 'ttl_expired');
+                else expireQueued(candidate, now);
+                if (remoteRuns.size < opts.maxRemoteRuns) break;
+              }
+            }
+            if (remoteRuns.size >= opts.maxRemoteRuns) {
               return sendJson(res, 503, { error: 'remote_run_capacity' });
             }
-            if (opts.stateFile && !store.saveRemoteRunFence(runKey, true)) {
-              return sendJson(res, 503, { error: 'remote_run_state_unavailable' });
+            if (!store.admitRemoteRun(runKey)) {
+              return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
             }
             const queuedAt = opts.nowFn();
             const rec = {
@@ -897,7 +1071,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
             };
             remoteRuns.set(runId, rec);
             if (pending.cancelled) {
-              finishRun(rec, 'cancelled', 143, 'remote run cancelled');
+              stopRun(rec, 'cancelled', 143, 'cancelled');
+              if (!archiveRun(rec)) throw runStateUnavailable();
               return sendJson(res, 200, { ok: true, status: rec.status });
             }
             rec.queueTimer = setTimeout(() => expireQueued(rec, rec.queueDeadline), opts.queueTtlMs).unref();
@@ -921,9 +1096,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (method === 'POST' && m[2]) {
           expireQueued(rec);
           if (rec.status === 'queued' || rec.status === 'leased') {
-            if (rec.leaseId && store.getLease(rec.leaseId)) store.revokeLease(rec.leaseId, 'run_cancelled');
-            finishRun(rec, 'cancelled', 143, 'remote run cancelled');
+            stopRun(rec, 'cancelled', 143, 'cancelled');
+            try {
+              if (rec.leaseId && store.getLease(rec.leaseId)) store.revokeLease(rec.leaseId, 'run_cancelled');
+            } finally {
+              if (!archiveRun(rec)) throw runStateUnavailable();
+            }
           }
+          if (remoteRuns.get(id) === rec && rec.status === 'cancelled') throw runStateUnavailable();
           return sendJson(res, 200, { ok: true, status: rec.status });
         }
         if (method === 'GET') {
@@ -931,8 +1111,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (rec.status === 'leased') {
             const lease = store.getLease(rec.leaseId);
             if (!lease || lease.expiresAt <= opts.nowFn() || readEstop(opts.estopFile).active) {
-              if (lease) store.revokeLease(rec.leaseId, 'expired_or_estop');
-              finishRun(rec, 'failed', 1, 'lease lost (worker stopped heartbeating or ESTOP)');
+              if (lease) revokeRunLease(rec.leaseId, 'expired_or_estop');
+              else {
+                stopRun(rec, 'failed', 1, 'lease_lost');
+                archiveRun(rec);
+              }
             }
           }
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
@@ -964,7 +1147,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         pollFence = new AbortController();
         const revoked = await withLock(async () => {
           const ids = Object.keys(store.state.activeLeases);
-          for (const id of ids) store.revokeLease(id, 'estop');
+          for (const id of ids) revokeRunLease(id, 'estop');
           return ids.length;
         });
         console.warn(`[paperclip-lease-sidecar] ESTOP set by ${state.by}: ${state.reason} (revoked ${revoked} leases)`);
@@ -988,7 +1171,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return sendJson(res, 200, {
           ok: true,
           activeLeases: Object.values(store.state.activeLeases),
-          revokedLeases: store.state.revokedLeases,
+          revokedLeases: { ...store.state.revokedLeases, ...Object.fromEntries(store.recentRemoteRevocations) },
           pcClaimsCloudAgents: opts.pcClaimsCloudAgents,
           ...(!opts.remoteRunsOnly && { legacyClaimHolds: store.state.legacyClaimHolds }),
           lastPoll,
@@ -1054,7 +1237,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           }
           if (existing.expiresAt <= now) {
-            store.revokeLease(leaseId, 'ttl_expired');
+            revokeRunLease(leaseId, 'ttl_expired');
             return sendJson(res, 409, { error: 'lease_revoked', reason: 'ttl_expired', leaseId });
           }
           if (existing.kind === 'remote_run') {
@@ -1084,7 +1267,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (!workerMayUseLease(worker, lease)) return sendJson(res, 403, { error: 'lease_worker_mismatch' });
           const stopped = () => shutdown.signal.aborted || readEstop(opts.estopFile).active || lease.expiresAt <= opts.nowFn();
           const rejectStale = () => {
-            store.revokeLease(leaseId, 'expired_or_stopped');
+            revokeRunLease(leaseId, 'expired_or_stopped');
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           };
           if (stopped()) return rejectStale();
@@ -1094,29 +1277,37 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const code = body?.exitCode;
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
-            store.releaseLease(leaseId);
             const done = action === 'complete' && code === 0;
-            finishRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,
-              String(body?.summary || body?.reason || '').slice(-4000));
+            if (!archiveRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,
+              'worker', String(body?.summary || body?.reason || '').slice(-4000))) throw runStateUnavailable();
+            store.releaseLease(leaseId);
             return sendJson(res, 200, { ok: true, action, lease });
           }
-          let upstream;
-          if (action === 'release') {
-            upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'POST',
-              `/api/issues/${encodeURIComponent(lease.issueId)}/release`, automationHeaders(), { leaseId });
-          } else {
-            if (typeof body?.status !== 'string' || !body.status.trim()) {
-              return sendJson(res, 400, { error: 'status_required' });
-            }
-            upstream = await httpJson(opts.paperclipHost, opts.paperclipPort, 'PATCH',
-              `/api/issues/${encodeURIComponent(lease.issueId)}`, automationHeaders(), { status: body.status });
+          if (action === 'complete' && (typeof body?.status !== 'string' || !body.status.trim())) {
+            return sendJson(res, 400, { error: 'status_required' });
           }
-          if (stopped()) return rejectStale();
-          if (!mutationConfirmed(upstream)) {
-            return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream.statusCode });
+          if (store.state.legacyClaimHolds[lease.issueId]) {
+            return sendJson(res, 409, { error: 'legacy_settlement_held', leaseId });
           }
+          const signal = pollFence.signal;
+          const issuePath = `/api/issues/${encodeURIComponent(lease.issueId)}`;
+          const read = await legacyIssueRequest('GET', issuePath, null, signal);
+          const before = read?.statusCode === 200 ? legacyIssue(read, lease.issueId) : null;
+          if (action === 'complete' && before?.status === body.status) return legacyActionFailed(res, read);
+
+          holdLegacySettlement(lease.issueId, leaseId, lease.wakeupId);
+          if (stopped() || signal.aborted) return rejectStale();
+          if (!legacyOwned(before, lease)) return legacyActionFailed(res, read);
+          if (!opts.stateFile) return sendJson(res, 503, { error: 'legacy_settlement_state_required' });
+          const status = action === 'release' ? before.status : body.status;
+          const upstream = action === 'release'
+            ? await legacyIssueRequest('POST', `${issuePath}/release`, { leaseId }, signal)
+            : await legacyIssueRequest('PATCH', issuePath, { status }, signal);
+          const verified = await verifyLegacySettlement(upstream, lease.issueId, issuePath, before, status, signal);
+          if (stopped() || signal.aborted) return rejectStale();
+          if (!verified) return legacyActionFailed(res, upstream);
           store.releaseLease(leaseId);
-          return sendJson(res, 200, { ok: true, action, lease });
+          return sendJson(res, 200, { ok: true, action, lease, disposition: { issueId: lease.issueId, status, unlocked: true } });
         });
       }
 
@@ -1137,12 +1328,28 @@ export function createLeaseSidecarServer(userOptions = {}) {
           const reason = body.reason || 'admin_force_release';
           // Preserve the immediate local fence for a remote run. A legacy lease, however,
           // must retain ownership until Paperclip acknowledges the explicit force release.
-          if (remoteRun) store.revokeLease(targetLeaseId, reason);
+          if (remoteRun) revokeRunLease(targetLeaseId, reason);
           if (lease && !remoteRun && targetIssueId && targetIssueId !== lease.issueId) {
             return sendJson(res, 400, { error: 'lease_issue_mismatch' });
           }
           const issueIdToRelease = targetIssueId || lease?.issueId;
           if (issueIdToRelease) {
+            if (!remoteRun && (lease || !opts.remoteRunsOnly)) {
+              const issuePath = `/api/issues/${encodeURIComponent(issueIdToRelease)}`;
+              const read = await legacyIssueRequest('GET', issuePath);
+              const before = read?.statusCode === 200 ? legacyIssue(read, issueIdToRelease) : null;
+              if (!before || !legacyLockFields.some((field) => typeof before[field] === 'string' && before[field]) ||
+                  (lease && !legacyOwned(before, lease))) return legacyActionFailed(res, read);
+              holdLegacySettlement(issueIdToRelease, targetLeaseId, lease?.wakeupId);
+              if (!opts.stateFile) return sendJson(res, 503, { error: 'legacy_settlement_state_required' });
+              const upstream = await legacyIssueRequest('POST', `${issuePath}/admin/force-release`, { leaseId: targetLeaseId, reason });
+              if (!await verifyLegacySettlement(upstream, issueIdToRelease, issuePath, before, before.status)) {
+                return legacyActionFailed(res, upstream);
+              }
+              if (targetLeaseId) store.revokeLease(targetLeaseId, reason);
+              return sendJson(res, 200, { ok: true, revokedLeaseId: targetLeaseId, issueId: issueIdToRelease,
+                disposition: { issueId: issueIdToRelease, status: before.status, unlocked: true } });
+            }
             const upstream = await httpJson(
               opts.paperclipHost,
               opts.paperclipPort,
@@ -1171,7 +1378,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (err.name === 'AbortError' && readEstop(opts.estopFile).active) return sendJson(res, 503, { error: 'estop_active' });
       if (err.closeConnection) res.setHeader('connection', 'close');
       return sendJson(res, err.statusCode || (shutdown.signal.aborted ? 503 : 500), {
-        error: 'sidecar_error',
+        error: err.code === 'remote_run_state_unavailable' ? err.code : 'sidecar_error',
         message: err.message,
       });
     }
@@ -1181,9 +1388,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
   server.close = (callback) => {
     shutdown.abort();
     for (const rec of remoteRuns.values()) {
-      if (rec.status === 'queued') finishRun(rec, 'failed', 1, 'sidecar shutting down before claim');
+      if (rec.status === 'queued') stopRun(rec, 'failed', 1, null, 'sidecar shutting down before claim');
     }
-    return close(callback);
+    return close((err) => {
+      store.runLedger?.db.close();
+      store.runLedger = null;
+      callback?.(err);
+    });
   };
   return server;
 }

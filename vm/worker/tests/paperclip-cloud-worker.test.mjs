@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createLeaseSidecarServer } from "../../services/paperclip-lease-sidecar.mjs";
 import {
   CLOUD_AGENT_SLUGS, PaperclipCloudWorker, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
@@ -92,6 +94,72 @@ test("a poll response delayed until after cancellation cannot start the adapter"
   } finally { sb.done(); }
 });
 
+test("shutdown drains a delayed poll body and releases its lease without adapter setup", async () => {
+  const sb = sandbox();
+  try {
+    let readBody;
+    let deliver;
+    let settling;
+    let confirmRelease;
+    const reading = new Promise((resolve) => { readBody = resolve; });
+    const releaseSent = new Promise((resolve) => { settling = resolve; });
+    const side = fakeSidecar({ receipt: () => new Promise((resolve) => { confirmRelease = resolve; settling(); }) });
+    const worker = makeWorker(sb, {
+      fetchFn: (url, init) => new URL(url).pathname.endsWith("/poll")
+        ? { status: 200, ok: true, json: () => new Promise((resolve) => { deliver = resolve; readBody(); }) }
+        : side.fetchFn(url, init),
+      importFn: () => assert.fail("set up an adapter after shutdown"),
+      spawnFn: () => assert.fail("spawned after shutdown"),
+    });
+    const run = worker.pollOnce();
+    await reading;
+    let drained = false;
+    const shutdown = worker.shutdown().then((r) => { drained = true; return r; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(drained, false, "drain finished before the delayed lease was read");
+    deliver({ lease: remoteLease() });
+    await releaseSent;
+    assert.equal(drained, false, "drain finished without a release receipt");
+    confirmRelease(defaultReceipt("release", "lease-1"));
+    const r = await run;
+    assert.equal(r.status, "released");
+    assert.equal(r.closed, true);
+    assert.equal((await shutdown).status, "drained");
+    assert.equal(existsSync(sb.runs), false);
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/release"]);
+    assert.deepEqual(side.of("release")[0].body, { workerId: worker.workerId, exitCode: 143, reason: "worker_shutdown" });
+    assert.equal((await worker.pollOnce()).status, "stopping");
+    assert.equal((await worker.executeLease(remoteLease())).status, "stopping");
+    assert.equal(side.of("release").length, 1);
+  } finally { sb.done(); }
+});
+
+test("shutdown during adapter setup releases the known lease without a heartbeat or spawn", async () => {
+  const sb = sandbox();
+  try {
+    let finishSetup;
+    let enterSetup;
+    const settingUp = new Promise((resolve) => { enterSetup = resolve; });
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, {
+      fetchFn: side.fetchFn,
+      importFn: () => new Promise((resolve) => { finishSetup = resolve; enterSetup(); }),
+      spawnFn: () => assert.fail("spawned after shutdown"),
+    });
+    const run = worker.executeLease(remoteLease());
+    await settingUp;
+    const shutdown = worker.shutdown();
+    let evaluatedOrigin = false;
+    finishSetup({ originEnv: () => { evaluatedOrigin = true; return {}; } });
+    const r = await run;
+    assert.equal(evaluatedOrigin, false);
+    assert.equal(r.status, "released");
+    assert.equal(r.closed, true);
+    assert.equal((await shutdown).status, "drained");
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/release"]);
+  } finally { sb.done(); }
+});
+
 for (const [name, options] of [
   ["non-200", { heartbeat: () => 202 }],
   ["negative receipt", { heartbeatBody: (id) => ({ ...heartbeatReceipt(id), ok: false }) }],
@@ -115,8 +183,8 @@ for (const [name, options] of [
   });
 }
 
-for (const stop of ["shutdown", "ESTOP"]) {
-  test(`${stop} while confirmation is pending ignores a late successful heartbeat`, async () => {
+for (const [stop, http, outcome] of [["shutdown", 200, "released"], ["ESTOP", 200, "frozen"], ["shutdown", 409, "fenced"]]) {
+  test(`${stop} while confirmation is pending prevents spawn after a late heartbeat HTTP ${http}`, async () => {
     const sb = sandbox();
     try {
       let entered;
@@ -136,13 +204,15 @@ for (const stop of ["shutdown", "ESTOP"]) {
       } else {
         writeFileSync(worker.estopPath, "synthetic freeze\n");
       }
-      respond(200);
+      respond(http);
       const r = await run;
-      await shutdown;
-      assert.equal(r.status, stop === "shutdown" ? "stopping" : "frozen");
-      assert.equal(r.closed, false);
+      if (shutdown) assert.equal((await shutdown).status, "drained");
+      assert.equal(r.status, outcome);
+      assert.equal(r.closed, outcome === "released");
       assert.equal(worker.active.size, 0);
-      assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat"]);
+      assert.deepEqual(side.calls.map(({ path }) => path), outcome === "released"
+        ? ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/release"]
+        : ["/worker-leases/lease-1/heartbeat"]);
     } finally { sb.done(); }
   });
 }
@@ -581,14 +651,110 @@ test("shutdown stops a running child and hands the lease back as released", asyn
     const worker = makeWorker(sb, { fetchFn: side.fetchFn, heartbeatMs: 60_000 });
     const run = worker.executeLease(remoteLease());
     await new Promise((r) => setTimeout(r, 250));
-    await worker.shutdown(5000);
+    const drained = await worker.shutdown(5000);
     const r = await run;
     assert.equal(r.status, "released");
+    assert.equal(r.closed, true);
+    assert.deepEqual(drained, { status: "drained", pending: 0, unresolvedReleases: 0 });
     assert.equal(side.of("release")[0].body.reason, "worker_shutdown");
     assert.equal(side.of("release")[0].body.exitCode, 143);
     assert.equal((await worker.pollOnce()).status, "stopping");
   } finally { sb.done(); }
 });
+
+for (const [name, options, http] of [
+  ["refused", { release: () => 409 }, 409],
+  ["disconnected", { release: () => { throw new Error("private-response-marker"); } }, null],
+  ["accepted but not released", { release: () => 202 }, 202],
+  ["wrong action", { receipt: (_, id) => defaultReceipt("complete", id) }, 200],
+  ["wrong lease", { receipt: (action) => defaultReceipt(action, "other-lease") }, 200],
+  ["negative receipt", { receipt: (action, id) => ({ ...defaultReceipt(action, id), ok: false }) }, 200],
+  ["malformed receipt", { receipt: () => { throw new Error("private-response-marker"); } }, 200],
+]) {
+  test(`shutdown reports release as unresolved without retrying: ${name}`, async () => {
+    const sb = sandbox();
+    try {
+      let start;
+      const started = new Promise((resolve) => { start = resolve; });
+      const side = fakeSidecar(options);
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+      const run = worker.executeLease(remoteLease(), { runnerOverride: ({ abortSignal, runDir }) => {
+        writeFileSync(join(runDir, "evidence"), "synthetic evidence");
+        const stopped = once(abortSignal, "abort");
+        start();
+        return stopped.then(() => ({ exitCode: 143, fenced: true }));
+      } });
+      await started;
+      const drained = await worker.shutdown();
+      const r = await run;
+      assert.equal(r.status, "release_unresolved");
+      assert.equal(r.statusCode, http);
+      assert.equal(r.closed, false);
+      assert.deepEqual(drained, { status: "drain_unresolved", pending: 0, unresolvedReleases: 1 });
+      assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/release"]);
+      assert.equal(side.of("release")[0].redirect, "error");
+      assert.match(worker.logs.join("\n"), /release unresolved/);
+      assert.doesNotMatch(worker.logs.join("\n"), /private-response-marker|synthetic evidence/);
+      const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+      utimesSync(r.runDir, old, old);
+      assert.deepEqual(worker.boot().reaped, []);
+      assert.equal(existsSync(join(r.runDir, "evidence")), true);
+    } finally { sb.done(); }
+  });
+}
+
+test("shutdown reports pending work as unresolved if the drain grace expires", async () => {
+  const sb = sandbox();
+  try {
+    let deliver;
+    const worker = makeWorker(sb, { fetchFn: () => new Promise((resolve) => { deliver = resolve; }) });
+    const poll = worker.pollOnce();
+    assert.deepEqual(await worker.shutdown(0), { status: "drain_unresolved", pending: 1, unresolvedReleases: 0 });
+    deliver({ status: 204 });
+    await poll;
+  } finally { sb.done(); }
+});
+
+for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
+  test(`SIGTERM during --once exits ${expectedExit} after release HTTP ${http}`, async () => {
+    const sb = sandbox();
+    try {
+      // Inject transport in the subprocess; no listener, network, ambient env, or installed paths.
+      const preload = `globalThis.fetch = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === '/worker-leases/poll') {
+          return new Promise((resolve) => {
+            const transport = setTimeout(() => process.exit(98), 2000);
+            process.once('SIGTERM', () => setImmediate(() => {
+              clearTimeout(transport);
+              resolve({ status: 200, ok: true, json: async () => ({ lease: { leaseId: 'cli-fixture', agentSlug: 'hermes-cloud' } }) });
+            }));
+            process.kill(process.pid, 'SIGTERM');
+          });
+        }
+        if (path === '/worker-leases/cli-fixture/release') {
+          return { status: ${http}, json: async () => ({ ok: true, action: 'release', lease: { leaseId: 'cli-fixture' } }) };
+        }
+        process.stderr.write('unexpected request: ' + path);
+        process.exit(99);
+      };`;
+      const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
+      const { err, stderr } = await new Promise((resolve) => {
+        execFile(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, workerPath, "--once"], {
+          env: {
+            PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+            PAPERCLIP_LEASE_SIDECAR_URL: "http://sidecar.test",
+            PAPERCLIP_CLOUD_WORKER_RUNS_DIR: sb.runs,
+            PAPERCLIP_ESTOP_FILE: join(sb.runs, "estop"),
+          },
+          timeout: 3000,
+        }, (err, _stdout, stderr) => resolve({ err, stderr }));
+      });
+      assert.equal(err ? err.code : 0, expectedExit, stderr);
+      assert.equal(stderr, expectedExit ? "[cloud-worker] Shutdown drain unresolved (pending=0; unverified releases=1)\n" : "");
+    } finally { sb.done(); }
+  });
+}
 
 test("runIsolatedChild: spawn failure is exit 1 with a clear note, abort is 143", async () => {
   const missing = await runIsolatedChild({ executable: "/nonexistent/binary", args: [], env: {}, postExitMs: 20 });

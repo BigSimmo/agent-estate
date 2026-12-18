@@ -866,6 +866,43 @@ export class PaperclipPcWorker {
     if (Date.now() >= expiresAt) return preserve("fenced", expired.reason);
     if (runResult?.fenced) return preserve("fenced", "child_fenced", 409);
 
+    if (["todo", "in_review", "wakeup", "reconciled"].includes(lease.kind)) {
+      // A legacy adapter's exit is not authority to set an issue status. Send only a handback,
+      // never the adapter output, and keep the worktree regardless of the receipt.
+      const outcome = (status, reason, statusCode = null) => ({
+        ...preserve(status, reason, statusCode), exitCode: runResult?.exitCode ?? 1,
+      });
+      if (!running()) return outcome("stopped", "worker_stopped");
+      const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (stopped.frozen) return { ...outcome("frozen", stopped.reason), ...await this.frozenResult(stopped) };
+      let statusCode = null;
+      try {
+        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
+          method: "POST",
+          headers: this._headers(),
+          body: JSON.stringify({ workerId: this.workerId }),
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) {
+          const receipt = await res.json();
+          if (receipt?.ok === true && receipt.action === "release" && receipt.lease?.leaseId === leaseId &&
+              receipt.lease.issueId === lease.issueId && receipt.disposition?.issueId === lease.issueId &&
+              receipt.disposition.unlocked === true &&
+              typeof receipt.disposition.status === "string" && receipt.disposition.status.trim()) {
+            return outcome("handed_back", "legacy_release_verified", statusCode);
+          }
+        } else {
+          await res.body?.cancel();
+        }
+      } catch {
+        // Receipt loss is ambiguous; never repeat the request or fall back to completion.
+      }
+      const reason = statusCode === null ? "no_http_response" : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      return outcome(statusCode === 409 || statusCode === 410 ? "fenced" : "completion_unresolved", reason, statusCode);
+    }
+
     // Validate Paperclip deliverable with Option A `paperclip` PHI tier (preserve WA Health prose!)
     const summaryPayload = {
       title: lease.issueTitle || issue?.title || "",
