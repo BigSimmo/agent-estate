@@ -1,0 +1,22 @@
+[Unit]
+Description=Paperclip verified Hermes Local chat
+After=paperclip-guard-proxy.service network-online.target
+[Service]
+DynamicUser=yes
+LoadCredentialEncrypted=telegram:/etc/paperclip/chat-telegram.cred
+LoadCredential=board:/var/lib/paperclip-chat/board
+Environment=PAPERCLIP_ESTOP_FILE=/var/lib/paperclip-control/ESTOP
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-telegram.mjs
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target

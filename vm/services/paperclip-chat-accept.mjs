@@ -66,10 +66,13 @@ export function chatHost({ owner, privateKey, deliver, submit }) {
       const at = Date.now();
       const { id: approvalId } = approval;
       const issue = issues[0].identifier;
-      const messageId = await deliver(chat, q.text);
+      const delivery = await deliver(chat, q.text, issue);
+      const messageId = typeof delivery === 'string' ? delivery : delivery?.messageId;
+      const expected = delivery?.expected;
+      if (expected !== undefined && !new RegExp('^Accept ' + issue + ' [0-9a-f]{24}$').test(expected)) return false;
       if (!valid(id, messageId)) return false;
       const key = JSON.stringify([chat, messageId]);
-      pending.set(key, { chat, at, messageId, approvalId, issue, revision: q.revision });
+      pending.set(key, { chat, at, messageId, approvalId, issue, revision: q.revision, expected });
       setTimeout(() => pending.delete(key), ttl).unref();
       return true;
     },
@@ -94,8 +97,9 @@ function recordReply({ prompt, event, owner, privateKey }) {
       ![prompt.at, event.at].every(Number.isSafeInteger) || prompt.at > event.at ||
       event.at > now || now - prompt.at > ttl || !valid(uuid, prompt.approvalId) ||
       !valid(/^[a-f0-9]{64}$/, prompt.revision) || !valid(/^JOSA-[1-9]\d*$/, prompt.issue) ||
-      typeof event.text !== 'string' || !['yes','accept','approve','accept ' + prompt.issue.toLowerCase(),
-        'approve ' + prompt.issue.toLowerCase()].includes(event.text.toLowerCase())) return null;
+      typeof event.text !== 'string' || (prompt.expected ? event.text !== prompt.expected :
+        !['yes','accept','approve','accept ' + prompt.issue.toLowerCase(),
+          'approve ' + prompt.issue.toLowerCase()].includes(event.text.toLowerCase()))) return null;
   const data = { approvalId: prompt.approvalId, revision: prompt.revision, issue: prompt.issue,
     chat: event.chat, message: event.messageId, replyTo: event.replyTo, words: event.text, at: event.at, expires: prompt.at + ttl };
   return { data, signature: sign(null, bytes(data), privateKey).toString('base64') };
@@ -132,7 +136,7 @@ export function chatAcceptance({ publicKey, companyId, request, stopped }) {
       attempted.add(d.revision);
       setTimeout(() => attempted.delete(d.revision), ttl).unref();
       // A lost response can mean the write succeeded. Read once, never retry the POST.
-      try { await request(path + '/chat-approve', { decisionNote: note }); } catch { /* reconcile below */ }
+      try { await request(path + '/chat-approve', { decisionNote: note }, receipt.signature); } catch { /* reconcile below */ }
       const after = await request(path);
       return after?.id === current.id && after.companyId === companyId && after.status === 'approved' &&
         after.type === current.type && after.decisionNote === note && hash(after.payload) === hash(current.payload) ? 200 : 502;

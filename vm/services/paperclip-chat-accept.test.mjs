@@ -95,7 +95,7 @@ test('HTTP guard reconciles a dropped response and blocks ordinary agent approva
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
   const proxy = createGuardProxyServer({ upstreamHost: '127.0.0.1', upstreamPort: upstream.address().port,
-    boardKey: 'mock-board', chatCompanyId: companyId, chatPublicKey: publicKey, estopFile: randomUUID() });
+    boardKey: 'mock-board', chatCredential: 'mock-board', chatCompanyId: companyId, chatPublicKey: publicKey, estopFile: randomUUID() });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => proxy.close());
   const post = async (data, path = '/api/chat-accept') => {
