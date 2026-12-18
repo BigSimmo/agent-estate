@@ -274,6 +274,7 @@ export class PaperclipCloudWorker {
     this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
     this.running = 0; // includes an in-flight poll and any settlement following it
     this.unresolvedReleases = 0;
+    this.unresolvedCompletions = 0;
     this.preservedRunDirs = [];
   }
 
@@ -352,7 +353,7 @@ export class PaperclipCloudWorker {
     return { status, fenced: status === 409 || status === 410 };
   }
 
-  async _release(leaseId, { exitCode, reason }, runDir) {
+  async _release({ leaseId, runId, issueId }, { exitCode, reason }, runDir) {
     let statusCode = null;
     let receipt;
     const signal = AbortSignal.timeout(RELEASE_TIMEOUT_MS);
@@ -373,7 +374,12 @@ export class PaperclipCloudWorker {
     const outcome = { reason, leaseId, ...(runDir && { runDir, runDirPreserved: true }) };
     if (runDir) this.preservedRunDirs.push(runDir);
     if (!signal.aborted && statusCode === 200 && receipt?.ok === true && receipt.action === "release" &&
-        receipt.lease?.leaseId === leaseId) return { ...outcome, status: "released", closed: true };
+        receipt.lease?.leaseId === leaseId &&
+        (receipt.lease.runId === undefined || receipt.lease.runId === runId) &&
+        (receipt.lease.issueId === undefined || receipt.lease.issueId === issueId) &&
+        (receipt.disposition?.issueId === undefined || receipt.disposition.issueId === issueId)) {
+      return { ...outcome, status: "released", closed: true };
+    }
     if (this.stopping) this.unresolvedReleases += 1;
     if (runDir) {
       try {
@@ -386,9 +392,9 @@ export class PaperclipCloudWorker {
     return { ...outcome, status: "release_unresolved", statusCode, closed: false };
   }
 
-  async _releaseForShutdown(leaseId, runDir) {
-    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
-    return this._release(leaseId, { exitCode: 143, reason: "worker_shutdown" }, runDir);
+  async _releaseForShutdown(lease, runDir) {
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId: lease.leaseId, closed: false };
+    return this._release(lease, { exitCode: 143, reason: "worker_shutdown" }, runDir);
   }
 
   async executeLease(lease, options = {}) {
@@ -403,14 +409,14 @@ export class PaperclipCloudWorker {
 
   async _executeLease(lease, { issue = null, runnerOverride = null } = {}) {
     const leaseId = lease.leaseId;
-    if (this.stopping) return this._releaseForShutdown(leaseId);
+    if (this.stopping) return this._releaseForShutdown(lease);
     if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const slug = String(lease.agentSlug || "").trim().toLowerCase();
 
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
     if (!CLOUD_AGENT_SLUGS.has(slug)) {
       this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a cloud seat; releasing it unrun`);
-      return this._release(leaseId, { exitCode: 3, reason: "agent_not_cloud_executable" });
+      return this._release(lease, { exitCode: 3, reason: "agent_not_cloud_executable" });
     }
 
     const issueKey = lease.identifier || lease.issueKey || issue?.identifier || "JOSA-0";
@@ -427,7 +433,7 @@ export class PaperclipCloudWorker {
       },
     });
     const origin = await originForLease({ issue, intakePath: this.cloudIntakePath, importFn: this.importFn, isStopping: () => this.stopping });
-    if (this.stopping) return this._releaseForShutdown(leaseId, runDir);
+    if (this.stopping) return this._releaseForShutdown(lease, runDir);
 
     // Server-created remote run: hand the adapter that run's own identity (run id + run token) so its comments and
     // updates are attributed exactly as if Paperclip had spawned it itself. The adapter then reads the task itself.
@@ -459,7 +465,7 @@ export class PaperclipCloudWorker {
     if (this.stopping || stopped || !(confirmation.expiresAt > Date.now())) {
       this.active.delete(leaseId);
       if (stopped) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
-      if (this.stopping && !confirmation.fenced) return this._releaseForShutdown(leaseId, runDir);
+      if (this.stopping && !confirmation.fenced) return this._releaseForShutdown(lease, runDir);
       this.logFn(`[cloud-worker] Lease ${leaseId}: pre-spawn heartbeat did not confirm ownership`);
       return confirmation.fenced
         ? { status: "fenced", fencedStatus: confirmation.status, leaseId, closed: false }
@@ -517,7 +523,7 @@ export class PaperclipCloudWorker {
     }
 
     // Stopped by shutdown (systemd stop): hand the lease back now so the shim fails fast instead of waiting out the TTL.
-    if (this.stopping && !fencedStatus) return this._releaseForShutdown(leaseId, runDir);
+    if (this.stopping && !fencedStatus) return this._releaseForShutdown(lease, runDir);
     if (fencedStatus || runResult?.fenced) {
       this.preservedRunDirs.push(runDir);
       return { status: "fenced", fencedStatus: fencedStatus || 409, leaseId, runDir, runDirPreserved: true, closed: false };
@@ -572,9 +578,9 @@ export class PaperclipCloudWorker {
         : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
       this.logFn(`[cloud-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); keeping ${runDir}`);
       const outcome = { statusCode, reason, leaseId, runDir, exitCode, runDirPreserved: true, closed: false };
-      return statusCode === 409 || statusCode === 410
-        ? { ...outcome, status: "fenced", fencedStatus: statusCode }
-        : { ...outcome, status: "completion_unresolved" };
+      if (statusCode === 409 || statusCode === 410) return { ...outcome, status: "fenced", fencedStatus: statusCode };
+      if (this.stopping) this.unresolvedCompletions += 1;
+      return { ...outcome, status: "completion_unresolved" };
     }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
@@ -593,8 +599,11 @@ export class PaperclipCloudWorker {
       await new Promise((r) => setTimeout(r, Math.min(100, remaining)));
     }
     const pending = this.running;
-    const unresolvedReleases = this.unresolvedReleases;
-    return { status: pending || unresolvedReleases ? "drain_unresolved" : "drained", pending, unresolvedReleases };
+    const { unresolvedReleases, unresolvedCompletions } = this;
+    return {
+      status: pending || unresolvedReleases || unresolvedCompletions ? "drain_unresolved" : "drained",
+      pending, unresolvedReleases, unresolvedCompletions,
+    };
   }
 }
 
@@ -619,10 +628,10 @@ async function main() {
   }
   const stop = () => {
     if (worker.stopping) return;
-    void worker.shutdown().then(({ status, pending, unresolvedReleases }) => {
+    void worker.shutdown().then(({ status, pending, unresolvedReleases, unresolvedCompletions }) => {
       if (status === "drained") process.exit(0);
       try {
-        writeSync(2, `[cloud-worker] Shutdown drain unresolved (pending=${pending}; unverified releases=${unresolvedReleases})\n`);
+        writeSync(2, `[cloud-worker] Shutdown drain unresolved (pending=${pending}; unverified releases=${unresolvedReleases}; unverified completions=${unresolvedCompletions})\n`);
       } finally {
         process.exit(1);
       }

@@ -70,7 +70,7 @@ function makeWorker(sb, over = {}) {
 }
 
 const remoteLease = (over = {}) => ({
-  leaseId: "lease-1", kind: "remote_run", agentSlug: "hermes-cloud", runId: "run-1", identifier: "JOSA-560",
+  leaseId: "lease-1", kind: "remote_run", agentSlug: "hermes-cloud", runId: "run-1", issueId: "task-9", identifier: "JOSA-560",
   runEnv: { PAPERCLIP_RUN_ID: "run-1", PAPERCLIP_API_KEY: "run-token-1", PAPERCLIP_TASK_ID: "task-9", PAPERCLIP_API_URL: "http://evil.test", NOT_PAPERCLIP: "x" },
   ...over,
 });
@@ -603,9 +603,10 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
   } finally { sb.done(); }
 });
 
-test("the loopback sidecar closes a withheld completion without marking it successful", async () => {
+async function withLoopbackRun(verify) {
   const sb = sandbox();
   const runToken = "fixture-run-token";
+  const sidecarEstop = join(sb.root, "ESTOP");
   const { createServer } = await import('node:http');
   const board = createServer((req,res) => res.end(JSON.stringify(req.url.endsWith('/agents')
     ? [{id:'hermes-cloud',name:'hermes-cloud',status:'idle'}] : req.url.includes('/heartbeat-runs/')
@@ -616,7 +617,7 @@ test("the loopback sidecar closes a withheld completion without marking it succe
   const server = createLeaseSidecarServer({
     paperclipHost: "127.0.0.1", paperclipPort: board.address().port, remoteRunsOnly: true,
     automationKey: "", workerToken: "", workerTokenExpiresAt: "", workerTokenDisabled: true,
-    companyId: "fixture", estopFile: join(sb.root, "ESTOP"),
+    companyId: "fixture", estopFile: sidecarEstop,
     verifyRunToken: async (token) => token === runToken ? { agentId: "hermes-cloud" } : null,
     workerKeys: {
       hasKeys: () => true,
@@ -633,22 +634,31 @@ test("the loopback sidecar closes a withheld completion without marking it succe
     });
     assert.equal(registered.status, 202);
     await registered.json();
-    const worker = makeWorker(sb, { sidecarUrl, pollWaitSec: 0 });
-    const r = await worker.pollOnce({ runnerOverride: () => ({ exitCode: 0, stdout: "🌷".repeat(70_000) }) });
-    assert.equal(r.status, "withheld");
-    assert.equal(r.closed, true);
-    const res = await fetch(`${sidecarUrl}/remote-runs/fixture-run`, { headers });
-    assert.equal(res.status, 200);
-    const state = await res.json();
-    assert.equal(state.status, "failed");
-    assert.equal(state.exitCode, 1);
-    assert.match(state.summary, /withheld.*size limit/i);
-    assert.doesNotMatch(state.summary, /🌷/);
+    const readState = async () => {
+      const res = await fetch(`${sidecarUrl}/remote-runs/fixture-run`, { headers });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    await verify({ sb, sidecarUrl, sidecarEstop, readState });
   } finally {
     await new Promise((resolve) => server.close(resolve));
     board.close();
     sb.done();
   }
+}
+
+test("the loopback sidecar closes a withheld completion without marking it successful", async () => {
+  await withLoopbackRun(async ({ sb, sidecarUrl, readState }) => {
+    const worker = makeWorker(sb, { sidecarUrl, pollWaitSec: 0 });
+    const r = await worker.pollOnce({ runnerOverride: () => ({ exitCode: 0, stdout: "🌷".repeat(70_000) }) });
+    assert.equal(r.status, "withheld");
+    assert.equal(r.closed, true);
+    const state = await readState();
+    assert.equal(state.status, "failed");
+    assert.equal(state.exitCode, 1);
+    assert.match(state.summary, /withheld.*size limit/i);
+    assert.doesNotMatch(state.summary, /🌷/);
+  });
 });
 
 test("shutdown stops a running child and hands the lease back as released", async () => {
@@ -663,7 +673,7 @@ test("shutdown stops a running child and hands the lease back as released", asyn
     const r = await run;
     assert.equal(r.status, "released");
     assert.equal(r.closed, true);
-    assert.deepEqual(drained, { status: "drained", pending: 0, unresolvedReleases: 0 });
+    assert.deepEqual(drained, { status: "drained", pending: 0, unresolvedReleases: 0, unresolvedCompletions: 0 });
     assert.equal(side.of("release")[0].body.reason, "worker_shutdown");
     assert.equal(side.of("release")[0].body.exitCode, 143);
     assert.equal((await worker.pollOnce()).status, "stopping");
@@ -676,6 +686,9 @@ for (const [name, options, http] of [
   ["accepted but not released", { release: () => 202 }, 202],
   ["wrong action", { receipt: (_, id) => defaultReceipt("complete", id) }, 200],
   ["wrong lease", { receipt: (action) => defaultReceipt(action, "other-lease") }, 200],
+  ["wrong run", { receipt: (action, id) => ({ ok: true, action, lease: { leaseId: id, runId: "other-run", issueId: "task-9" } }) }, 200],
+  ["wrong issue", { receipt: (action, id) => ({ ok: true, action, lease: { leaseId: id, runId: "run-1", issueId: "other-issue" } }) }, 200],
+  ["wrong issue in disposition", { receipt: (action, id) => ({ ...defaultReceipt(action, id), disposition: { issueId: "other-issue" } }) }, 200],
   ["negative receipt", { receipt: (action, id) => ({ ...defaultReceipt(action, id), ok: false }) }, 200],
   ["malformed receipt", { receipt: () => { throw new Error("private-response-marker"); } }, 200],
 ]) {
@@ -698,7 +711,7 @@ for (const [name, options, http] of [
       assert.equal(r.status, "release_unresolved");
       assert.equal(r.statusCode, http);
       assert.equal(r.closed, false);
-      assert.deepEqual(drained, { status: "drain_unresolved", pending: 0, unresolvedReleases: 1 });
+      assert.deepEqual(drained, { status: "drain_unresolved", pending: 0, unresolvedReleases: 1, unresolvedCompletions: 0 });
       assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/release"]);
       assert.equal(side.of("release")[0].redirect, "error");
       assert.match(worker.logs.join("\n"), /release unresolved/);
@@ -717,7 +730,7 @@ test("shutdown reports pending work as unresolved if the drain grace expires", a
     let deliver;
     const worker = makeWorker(sb, { fetchFn: () => new Promise((resolve) => { deliver = resolve; }) });
     const poll = worker.pollOnce();
-    assert.deepEqual(await worker.shutdown(0), { status: "drain_unresolved", pending: 1, unresolvedReleases: 0 });
+    assert.deepEqual(await worker.shutdown(0), { status: "drain_unresolved", pending: 1, unresolvedReleases: 0, unresolvedCompletions: 0 });
     deliver({ status: 204 });
     await poll;
   } finally { sb.done(); }
@@ -725,23 +738,30 @@ test("shutdown reports pending work as unresolved if the drain grace expires", a
 
 for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
   test(`SIGTERM during --once exits ${expectedExit} after release HTTP ${http}`, async () => {
-    const sb = sandbox();
-    try {
-      // Inject transport in the subprocess; no listener, network, ambient env, or installed paths.
-      const preload = `globalThis.fetch = async (url) => {
+    await withLoopbackRun(async ({ sb, sidecarUrl, sidecarEstop, readState }) => {
+      // Deliver the real poll response only after the worker has started draining.
+      const preload = `import { writeFileSync } from 'node:fs';
+      const fetchSidecar = globalThis.fetch;
+      let releaseSent = false;
+      globalThis.fetch = async (url, init) => {
         const path = new URL(url).pathname;
         if (path === '/worker-leases/poll') {
+          const response = await fetchSidecar(url, init);
           return new Promise((resolve) => {
             const transport = setTimeout(() => process.exit(98), 2000);
             process.once('SIGTERM', () => setImmediate(() => {
               clearTimeout(transport);
-              resolve({ status: 200, ok: true, json: async () => ({ lease: { leaseId: 'cli-fixture', agentSlug: 'hermes-cloud' } }) });
+              resolve(response);
             }));
             process.kill(process.pid, 'SIGTERM');
           });
         }
-        if (path === '/worker-leases/cli-fixture/release') {
-          return { status: ${http}, json: async () => ({ ok: true, action: 'release', lease: { leaseId: 'cli-fixture' } }) };
+        if (path.endsWith('/release') && !releaseSent) {
+          releaseSent = true;
+          if (${http} === 409) writeFileSync(${JSON.stringify(sidecarEstop)}, 'fixture freeze');
+          const response = await fetchSidecar(url, init);
+          if (response.status !== ${http}) process.exit(97);
+          return response;
         }
         process.stderr.write('unexpected request: ' + path);
         process.exit(99);
@@ -751,7 +771,7 @@ for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
         execFile(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, workerPath, "--once"], {
           env: {
             PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
-            PAPERCLIP_LEASE_SIDECAR_URL: "http://sidecar.test",
+            PAPERCLIP_LEASE_SIDECAR_URL: sidecarUrl,
             PAPERCLIP_CLOUD_WORKER_RUNS_DIR: sb.runs,
             PAPERCLIP_ESTOP_FILE: join(sb.runs, "estop"),
           },
@@ -759,10 +779,68 @@ for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
         }, (err, _stdout, stderr) => resolve({ err, stderr }));
       });
       assert.equal(err ? err.code : 0, expectedExit, stderr);
-      assert.equal(stderr, expectedExit ? "[cloud-worker] Shutdown drain unresolved (pending=0; unverified releases=1)\n" : "");
-    } finally { sb.done(); }
+      assert.equal(stderr, expectedExit ? "[cloud-worker] Shutdown drain unresolved (pending=0; unverified releases=1; unverified completions=0)\n" : "");
+      if (http === 200) {
+        const state = await readState();
+        assert.equal(state.status, "failed");
+        assert.equal(state.exitCode, 143);
+        assert.equal(state.summary, "worker_shutdown");
+      }
+    });
   });
 }
+
+test("SIGTERM during an in-flight completion exits 1 if the response disconnects", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `import { writeFileSync } from "node:fs";
+writeFileSync("evidence", "synthetic evidence");`);
+    const preload = `let completeSent = false;
+    globalThis.fetch = async (url) => {
+      const path = new URL(url).pathname;
+      if (path === '/worker-leases/poll') {
+        return { status: 200, ok: true, json: async () => ({ lease: ${JSON.stringify(remoteLease())} }) };
+      }
+      if (path === '/worker-leases/lease-1/heartbeat') {
+        return { status: 200, json: async () => ({ ok: true, lease: { leaseId: 'lease-1', expiresAt: Date.now() + 60000 } }) };
+      }
+      if (path === '/worker-leases/lease-1/complete' && !completeSent) {
+        completeSent = true;
+        return new Promise((_, reject) => {
+          const transport = setTimeout(() => process.exit(98), 2000);
+          process.once('SIGTERM', () => setImmediate(() => {
+            clearTimeout(transport);
+            reject(new Error('fixture completion disconnected'));
+          }));
+          process.kill(process.pid, 'SIGTERM');
+        });
+      }
+      process.stderr.write('unexpected request: ' + path);
+      process.exit(99);
+    };`;
+    const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
+    const { err, stdout, stderr } = await new Promise((resolve) => {
+      execFile(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, workerPath, "--once"], {
+        env: {
+          PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+          PAPERCLIP_LEASE_SIDECAR_URL: "http://sidecar.test",
+          PAPERCLIP_CLOUD_WORKER_RUNS_DIR: sb.runs,
+          PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR: sb.adapters,
+          PAPERCLIP_CLOUD_INTAKE: join(sb.root, "no-such-intake.mjs"),
+          PAPERCLIP_ESTOP_FILE: join(sb.root, "ESTOP"),
+        },
+        timeout: 3000,
+      }, (err, stdout, stderr) => resolve({ err, stdout, stderr }));
+    });
+    const { identifier: issueKey, runId } = remoteLease();
+    const runDir = resolveRunDir({ runsDir: sb.runs, issueKey, runId });
+    assert.equal(existsSync(join(runDir, "evidence")), true);
+    assert.equal(existsSync(join(runDir, ".completion-unresolved")), true);
+    assert.match(stdout, /completion unresolved \(no_http_response\)/);
+    assert.equal(err ? err.code : 0, 1, stderr || "unverified completion must not exit 0");
+    assert.match(stderr, /\[cloud-worker\] Shutdown drain unresolved \(pending=0; unverified releases=0; unverified completions=1\)/);
+  } finally { sb.done(); }
+});
 
 test("runIsolatedChild: spawn failure is exit 1 with a clear note, abort is 143", async () => {
   const missing = await runIsolatedChild({ executable: "/nonexistent/binary", args: [], env: {}, postExitMs: 20 });
