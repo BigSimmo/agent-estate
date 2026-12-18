@@ -17,6 +17,19 @@ test("only a standalone authentication-window refusal is safe to replay", () => 
   ]) assert.equal(claudeQuotaNotice({ ...failed, ...overrides }), null);
 });
 
+test("a malformed quota clock cannot turn an ordinary exit into a retry", () => {
+  const refusal = clock => claudeQuotaNotice({
+    exitCode: 1, stdout: "", stderr: notice.replace("1:20pm", clock)
+  });
+  for (const clock of ["0:00", "23:59", "12am", "12:01 pm", "01:05AM"]) {
+    assert.equal(refusal(clock), clock + " (Australia/Perth)");
+  }
+  for (const clock of ["1:60pm", "0:20pm", "13:20pm", "24:00", "00am", "23:59pm", "1:20pm\r", "1:20pm\u2028", "12:\n00", "1:20\npm"]) {
+    assert.equal(refusal(clock), null, clock);
+  }
+  assert.equal(claudeQuotaNotice({ exitCode: 1, stderr: notice.replace("resets ", "resets\n") }), null);
+});
+
 test("the process adapter emits Paperclip's retry contract only for the Claude bridge", () => {
   const fixture = 'export function result(agent, args, proc) {\n    if ((proc.exitCode ?? 0) !== 0) {\n        return { errorMessage: `Process exited with code ${proc.exitCode ?? -1}` };\n    }\n}';
   const patched = patchProcessAdapter(fixture);
@@ -41,6 +54,12 @@ test("the process adapter emits Paperclip's retry contract only for the Claude b
   assert.equal(result(agent, ["some-other-script.mjs"], proc).errorCode, undefined);
   assert.equal(result(agent, args, { ...proc, exitCode: 1 }).errorCode, undefined);
   assert.equal(result(agent, args, { ...proc, stdout: "" }).errorCode, undefined);
+  for (const clock of ["1:60pm", "0:20pm", "13:20pm", "24:00", "00am", "23:59pm", "1:20pm\r", "1:20pm\u2028"]) {
+    const invalid = result(agent, args, { ...proc, stdout: "[claude-cli cooldown] " + clock + " (Australia/Perth)\n" });
+    assert.equal(invalid.errorCode, undefined, clock);
+    assert.equal(invalid.retryNotBefore, undefined, clock);
+    assert.equal(invalid.executionRecovery, undefined, clock);
+  }
   const fallback = result(agent, args, { ...proc, stdout: "[claude-cli cooldown] unknown\n" });
   assert.ok(Math.abs(Date.parse(fallback.retryNotBefore) - Date.now() - 3_600_000) < 1000);
 });
