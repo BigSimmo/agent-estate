@@ -5,6 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { CLOUD_RUN_AGENTS, createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
 
@@ -27,8 +30,8 @@ const workerKeys = {
 const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
 const registeredRuns = new Map();
 
-async function withFakePaperclip(fn) {
-  const server = createServer((req, res) => {
+async function withFakePaperclip(fn, beforeIssueReply) {
+  const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = null;
     if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
@@ -42,6 +45,7 @@ async function withFakePaperclip(fn) {
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
           body = { id: issueId, identifier: issueId, projectId: `project-${runId}`, status: 'in_progress',
             assigneeAgentId: slug, executionRunId: runId };
+          if (beforeIssueReply) body = await beforeIssueReply(body, runId);
         }
       }
     }
@@ -62,6 +66,7 @@ async function withSidecar(options, fn) {
 }
 
 async function runSidecar(options, fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-sidecar-'));
   const server = createLeaseSidecarServer({
     host: '127.0.0.1',
     port: 0,
@@ -69,6 +74,7 @@ async function runSidecar(options, fn) {
     verifyRunToken,
     remoteRunsOnly: true,
     estopFile: '/nonexistent/paperclip-test-ESTOP',
+    stateFile: join(dir, 'leases.json'),
     ...options,
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -87,6 +93,7 @@ async function runSidecar(options, fn) {
     await fn(call, server, base);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -96,6 +103,25 @@ const register = (call, slug, runId) => {
 };
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
 const runStatus = (call, id) => call('GET', `/remote-runs/${id}`, { token: 'codex' });
+
+test('remote registration requires durable state even when using the server factory', async () => {
+  await withSidecar({ stateFile: null }, async (call) => {
+    const registration = await register(call, 'codex', 'unconfigured');
+    assert.equal(registration.status, 503);
+    assert.equal(registration.json.error, 'remote_run_state_unavailable');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+  });
+});
+
+test('CLI refuses startup without PAPERCLIP_SIDECAR_STATE_FILE', () => {
+  const env = { PATH: process.env.PATH, PAPERCLIP_AUTOMATION_KEY: 'synthetic-fixture-only-automation',
+    PAPERCLIP_WORKER_TOKEN: 'synthetic-fixture-only-worker', PAPERCLIP_SIDECAR_PORT: '0' };
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./paperclip-lease-sidecar.mjs', import.meta.url))],
+    { env, encoding: 'utf8', timeout: 800 });
+  assert.equal(cli.status, 78, cli.stdout || cli.stderr);
+  assert.match(cli.stderr, /\[paperclip-lease-sidecar\] FATAL: .*PAPERCLIP_SIDECAR_STATE_FILE/);
+  assert.doesNotMatch(cli.stdout, /listening/);
+});
 
 async function withStalledIssue(fn) {
   const { promise: hit, resolve } = Promise.withResolvers();
@@ -162,6 +188,38 @@ test('upstream I/O times out even after headers and a partial response', async (
   }));
 });
 
+test('a stalled poll scan does not block an unrelated heartbeat or completion', async () => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const scanned = [];
+  registeredRuns.clear();
+  await withFakePaperclip(paperclipPort => runSidecar({ paperclipPort }, async (call) => {
+    await register(call, 'hermes-cloud', 'healthy');
+    const { leaseId } = (await poll(call, 'cloud-key')).json.lease;
+    for (const id of ['slow-1', 'slow-2', 'slow-3']) await register(call, 'hermes-cloud', id);
+    const scanning = poll(call, 'cloud-key');
+    const mutate = (action, body) => Promise.race([
+      call('POST', `/worker-leases/${leaseId}/${action}`, { token: 'cloud-key', body }),
+      delay(750, null, { ref: false }),
+    ]);
+    try {
+      await entered.promise;
+      assert.equal((await mutate('heartbeat'))?.status, 200, 'heartbeat waited for the scan');
+      assert.equal((await mutate('complete', { exitCode: 0 }))?.status, 200, 'completion waited for the scan');
+    } finally {
+      resume.resolve();
+      assert.equal((await scanning).json.lease, null);
+    }
+    assert.deepEqual(scanned, ['slow-1', 'slow-2', 'slow-3']);
+  }), async (issue, id) => {
+    if (!id.startsWith('slow-')) return issue;
+    scanned.push(id);
+    entered.resolve();
+    await resume.promise;
+    return { ...issue, status: 'todo' };
+  });
+});
+
 test('inbound body I/O times out before a partial registration can enter the queue', async () => {
   await withSidecar({ requestTimeoutMs: 35 }, async (call, server, base) => {
     const result = await new Promise((resolve, reject) => {
@@ -225,21 +283,33 @@ test('completion needs an explicit valid exit code and the correct worker seat',
   });
 });
 
-test('cancellation during registration verification cannot be overtaken by late authorization', { timeout: 1500 }, async () => {
+test('pending cancellation is not acknowledged before authenticated registration commits it', { timeout: 1500 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const stateFile = join(dir, 'leases.json');
   const started = Promise.withResolvers();
   const authorize = Promise.withResolvers();
-  await withSidecar({ verifyRunToken: async () => { started.resolve(); return authorize.promise; } }, async (call) => {
-    const registration = register(call, 'codex', 'verifying');
-    await started.promise;
-    const bad = await call('POST', '/remote-runs/verifying/cancel', { token: 'wrong' });
-    const cancelled = await call('POST', '/remote-runs/verifying/cancel', { token: 'codex' });
-    authorize.resolve({ agentId: 'codex' });
-    assert.equal(bad.status, 404);
-    assert.equal(cancelled.json.status, 'cancelled');
-    assert.equal((await registration).json.status, 'cancelled');
-    assert.equal((await runStatus(call, 'verifying')).json.status, 'cancelled');
-    assert.equal((await poll(call, 'pc-key')).json.lease, null);
-  });
+  const cancel = (call, token = 'codex') => call('POST', '/remote-runs/verifying/cancel', { token });
+  try {
+    await withSidecar({ stateFile, verifyRunToken: async () => { started.resolve(); return authorize.promise; } }, async (call) => {
+      const registration = register(call, 'codex', 'verifying');
+      await started.promise;
+      let early;
+      try {
+        assert.equal((await cancel(call, 'wrong')).status, 404);
+        early = await cancel(call);
+      } finally { authorize.resolve({ agentId: 'codex' }); }
+      assert.equal((await registration).json.status, 'cancelled');
+      assert.equal(early.status, 503);
+      assert.equal(early.json.error, 'remote_run_state_unavailable');
+      assert.deepEqual(await cancel(call), { status: 200, json: { ok: true, status: 'cancelled' } });
+      assert.equal((await runStatus(call, 'verifying')).json.status, 'cancelled');
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    });
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await runStatus(call, 'verifying')).json.status, 'cancelled');
+      assert.equal((await cancel(call, 'wrong')).status, 403);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('restart fences heartbeats for remote leases whose run record was lost', async () => {
@@ -300,7 +370,7 @@ test('a late first terminal GET preserves the outcome for a retry', async () => 
 test('unpolled queue expiry frees a slot without losing the outcome or replay fence', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
   try {
-    const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, maxRemoteRunFences: 2, queueTtlMs: 80 };
+    const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, maxRemoteRunFences: 3, queueTtlMs: 80 };
     const expired = {
       status: 200,
       json: { ok: true, runId: 'unpolled', status: 'failed', exitCode: 75,
@@ -320,14 +390,15 @@ test('unpolled queue expiry frees a slot without losing the outcome or replay fe
       assert.deepEqual(await runStatus(call, 'unpolled'), expired);
       assert.equal((await register(call, 'codex', 'unpolled')).json.status, 'failed');
       assert.equal((await poll(call, 'pc-key')).json.lease, null);
-      assert.equal((await register(call, 'codex', 'beyond-old-fence-cap')).status, 202);
+      assert.equal((await register(call, 'codex', 'below-durable-cap')).status, 202);
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('terminal turnover frees active slots and keeps old IDs fenced without raw summaries on disk', async () => {
+test('terminal turnover stops at the durable fence cap without losing old IDs or storing raw summaries', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
-  const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, maxRemoteRunFences: 2 };
+  const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, maxRemoteRunFences: 4 };
+  const atCapacity = { status: 503, json: { error: 'remote_run_capacity' } };
   try {
     await withSidecar(opts, async (call) => {
       for (const [i, kind] of ['complete', 'release', 'cancel', 'complete'].entries()) {
@@ -344,10 +415,13 @@ test('terminal turnover frees active slots and keeps old IDs fenced without raw 
       }
       assert.equal((await runStatus(call, 'turnover-0')).json.summary, '');
       assert.equal((await runStatus(call, 'turnover-3')).json.summary, 'synthetic-private-summary');
+      assert.deepEqual(await register(call, 'codex', 'new-at-capacity'), atCapacity);
     });
     assert.doesNotMatch(readFileSync(opts.stateFile, 'utf8'), /synthetic-private-summary/);
     assert.doesNotMatch(readFileSync(`${opts.stateFile}.runs.sqlite`, 'latin1'), /synthetic-private-summary|turnover-|codex/);
     await withSidecar(opts, async (call) => {
+      assert.deepEqual(await register(call, 'codex', 'new-after-restart'), atCapacity);
+      assert.equal((await runStatus(call, 'new-at-capacity')).status, 404);
       for (const [i, status, code] of [[0, 'failed', 3221225477], [1, 'failed', 1], [2, 'cancelled', 143], [3, 'done', 0]]) {
         const id = `turnover-${i}`;
         const outcome = await runStatus(call, id);
@@ -432,6 +506,11 @@ test('legacy hashed fences, queue outcomes, and lease IDs survive ledger migrati
       assert.equal((await register(call, 'codex', `after-migration-${i}`)).status, 202);
     });
     assert.doesNotMatch(readFileSync(opts.stateFile, 'utf8'), /remoteRunFences/);
+    await withSidecar({ ...opts, maxRemoteRunFences: 2 }, async (call) => {
+      assert.equal((await register(call, 'codex', 'after-migration-at-cap')).status, 503);
+      assert.equal((await register(call, 'codex', 'legacy-16383')).status, 409);
+      assert.equal((await runStatus(call, 'old-expired')).json.reason, 'queue_unclaimed');
+    });
     renameSync(`${opts.stateFile}.runs.sqlite`, `${opts.stateFile}.moved`);
     assert.throws(() => createLeaseSidecarServer(opts), /refusing to discard remote run fences/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -488,7 +567,7 @@ test('failed durable admission does not queue a run', async () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a failed archive write keeps the uncollected outcome in memory', async () => {
+test('queue expiry is not acknowledged until the archive is durable', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
   const parent = join(dir, 'state');
   try {
@@ -501,12 +580,46 @@ test('a failed archive write keeps the uncollected outcome in memory', async () 
         blocker.exec('BEGIN IMMEDIATE');
         await new Promise((resolve) => setTimeout(resolve, 120));
         assert.equal((await poll(call, 'pc-key')).json.lease, null);
-        assert.equal((await runStatus(call, 'archive-failed')).json.reason, 'queue_unclaimed');
+        const result = await runStatus(call, 'archive-failed');
+        assert.equal(result.status, 503);
+        assert.equal(result.json.error, 'remote_run_state_unavailable');
+        assert.equal((await register(call, 'codex', 'archive-failed')).status, 503);
+        assert.equal((await call('POST', '/remote-runs/archive-failed/cancel', { token: 'codex' })).status, 503);
         assert.equal((await register(call, 'codex', 'still-full')).json.error, 'remote_run_capacity');
       } finally { blocker.close(); }
       assert.equal((await runStatus(call, 'archive-failed')).json.reason, 'queue_unclaimed');
       assert.equal((await register(call, 'codex', 'archive-failed')).json.status, 'failed');
       assert.equal((await register(call, 'codex', 'slot-recovered')).status, 202);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await runStatus(call, 'archive-failed')).json.reason, 'queue_unclaimed');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('force-release is not acknowledged until the archive is durable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const opts = { stateFile: join(dir, 'leases.json') };
+  try {
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'forced');
+      const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+      const forceRelease = () => call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId } });
+      const blocker = new DatabaseSync(`${opts.stateFile}.runs.sqlite`);
+      try {
+        blocker.exec('BEGIN IMMEDIATE');
+        const result = await forceRelease();
+        assert.equal(result.status, 503);
+        assert.equal(result.json.error, 'remote_run_state_unavailable');
+        assert.equal((await leaseAction(call, leaseId, 'heartbeat')).status, 409);
+      } finally { blocker.close(); }
+      assert.equal((await forceRelease()).status, 200);
+    });
+    await withSidecar(opts, async (call) => {
+      const outcome = await runStatus(call, 'forced');
+      assert.equal(outcome.status, 200);
+      assert.equal(outcome.json.status, 'failed');
+      assert.equal(outcome.json.exitCode, 1);
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -697,12 +810,17 @@ const listLeases = (call) => call('GET', '/worker-leases/status', { token: 'pc-k
 const leaseAction = (call, id, action, body, token = 'pc-key') =>
   call('POST', `/worker-leases/${id}/${action}`, { token, body });
 
-async function withLegacyUpstream({ wakeup = false, reply }, fn) {
+async function withLegacyUpstream({ wakeup = false, reply, afterIssueRead }, fn) {
   let current = legacyIssue;
   const writes = [];
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-'));
   const upstream = createServer(async (req, res) => {
     if (req.method === 'GET') {
-      if (req.url === issuePath) return res.end(JSON.stringify(current));
+      if (req.url === issuePath) {
+        res.end(JSON.stringify(current));
+        current = afterIssueRead?.(current) ?? current;
+        return;
+      }
       const data = req.url === '/api/issues?status=todo' ? [legacyIssue]
         : wakeup && req.url === '/api/agent-wakeup-requests?status=queued' ? [legacyWakeup] : [];
       return res.end(JSON.stringify(data));
@@ -722,11 +840,47 @@ async function withLegacyUpstream({ wakeup = false, reply }, fn) {
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   try {
     await fn({ paperclipHost: '127.0.0.1', paperclipPort: upstream.address().port,
-      automationKey: 'synthetic-automation', stateFile: join(mkdtempSync(join(tmpdir(), 'legacy-')), 'state.json'), remoteRunsOnly: false }, writes);
+      automationKey: 'synthetic-automation', stateFile: join(dir, 'state.json'), remoteRunsOnly: false }, writes, () => current);
   } finally {
     await new Promise((resolve) => upstream.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('legacy release cannot clear a replacement checkout for the same agent', async () => {
+  let replaceOnRead = false;
+  await withLegacyUpstream({ afterIssueRead: (issue) => {
+    if (!replaceOnRead) return;
+    replaceOnRead = false;
+    return { ...issue, checkedOutBy: 'replacement' };
+  } }, (opts, writes, current) => withSidecar(opts, async (call) => {
+    const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+    replaceOnRead = true;
+    const result = await leaseAction(call, leaseId, 'release');
+    assert.equal(result.status, 502);
+    assert.equal(result.json.disposition, undefined);
+    assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`]);
+    assert.equal(current().checkedOutBy, 'replacement');
+    assert.equal((await listLeases(call)).json.legacyClaimHolds[legacyIssue.id].stage, 'settlement');
+  }));
+});
+
+test('interrupted legacy checkout is held instead of sending an unsafe release', async () => {
+  let estopFile;
+  await withLegacyUpstream({ reply: (write) => {
+    if (write.path.endsWith('/checkout')) writeFileSync(estopFile, JSON.stringify({ active: true }));
+  } }, (opts, writes, current) => {
+    estopFile = `${opts.stateFile}.estop`;
+    return withSidecar({ ...opts, estopFile }, async (call) => {
+      assert.equal((await poll(call, 'pc-key')).status, 503);
+      assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`]);
+      assert.equal(current().checkedOutBy, writes[0].body.leaseId);
+      const state = JSON.parse(readFileSync(opts.stateFile, 'utf8'));
+      assert.equal(state.legacyClaimHolds[legacyIssue.id].stage, 'release');
+      assert.deepEqual(state.activeLeases, {});
+    });
+  });
+});
 
 test('legacy complete requires an explicit disposition without losing ownership', async () => {
   await withLegacyUpstream({}, (opts, writes) => withSidecar(opts, async (call) => {
@@ -743,29 +897,25 @@ test('legacy complete requires an explicit disposition without losing ownership'
   }));
 });
 
-for (const [action, refusal] of [['complete', 422], ['release', 409], ['force-release', 403]]) {
-  test(`legacy ${action} reports upstream refusal and retains the lease`, async () => {
-    let accept = false;
+for (const action of ['complete', 'release', 'force-release']) {
+  test(`legacy ${action} refuses an unsafe write and retains the lease`, async () => {
     await withLegacyUpstream({ reply: (write) => {
-      if (!write.path.endsWith('/checkout')) return accept ? undefined : [refusal, { error: 'synthetic refusal' }];
+      if (!write.path.endsWith('/checkout')) throw new Error('unexpected upstream write');
     } }, (opts, writes) => withSidecar(opts, async (call) => {
       const id = (await poll(call, 'pc-key')).json.lease.leaseId;
       const settle = () => action === 'force-release'
         ? call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId: id } })
         : leaseAction(call, id, action, { status: 'done' });
       const result = await settle();
-      if (action !== 'release') {
-        assert.equal(result.status, 409);
-        assert.equal(writes.length, 1);
-        assert.equal((await leaseAction(call, id, 'heartbeat')).status, 200);
-        return;
+      assert.equal(result.status, action === 'release' ? 502 : 409);
+      if (action === 'release') {
+        assert.equal(result.json.reason, 'legacy_release_requires_atomic_ownership');
+        const retry = await settle();
+        assert.equal(retry.status, 409);
+        assert.equal(retry.json.error, 'legacy_settlement_held');
       }
-      assert.equal(result.status, 502);
-      assert.equal(result.json.upstreamStatus, refusal);
+      assert.equal(writes.length, 1);
       assert.equal((await leaseAction(call, id, 'heartbeat')).status, 200);
-      accept = true;
-      assert.equal((await settle()).status, 409);
-      assert.equal(writes.length, 2);
     }));
   });
 }
@@ -807,15 +957,35 @@ for (const [stage, response] of [
   });
 }
 
+for (const [name, stage, reply] of [
+  ['unchanged todo checkout', 'checkout', write => write.path.endsWith('/checkout') ? [200, { issue: legacyIssue }] : undefined],
+  ['empty 204 wakeup consume', 'consume', write => write.path === consumePath ? [204] : undefined],
+]) {
+  test(`legacy ${name} is held without dispatch or recorded consumption`, async () => {
+    await withLegacyUpstream({ wakeup: true, reply }, (opts, writes) => withSidecar(opts, async (call) => {
+      const result = await poll(call, 'pc-key');
+      assert.equal(result.status, 502);
+      assert.equal(result.json.stage, stage);
+      assert.equal(result.json.lease, undefined);
+      const state = JSON.parse(readFileSync(opts.stateFile, 'utf8'));
+      assert.deepEqual(state.activeLeases, {});
+      assert.deepEqual(state.consumedWakeups, {});
+      assert.deepEqual(writes.map(({ path }) => path), stage === 'checkout'
+        ? [`${issuePath}/checkout`] : [`${issuePath}/checkout`, consumePath]);
+    }));
+  });
+}
+
 test('legacy wakeup dispatches only after confirmed checkout and consume', async () => {
   await withLegacyUpstream({ wakeup: true, reply: (write) => {
-    if (write.path === consumePath) return [204];
+    if (write.path === consumePath) return [200, { consumed: true }];
   } }, (opts, writes) => withSidecar(opts, async (call) => {
     const result = await poll(call, 'pc-key');
     assert.equal(result.status, 200);
     assert.equal(result.json.lease.wakeupId, legacyWakeup.id);
     assert.deepEqual(writes.map(({ path }) => path), [`${issuePath}/checkout`, consumePath]);
     assert.equal(writes[1].body.leaseId, result.json.lease.leaseId);
+    assert.ok(JSON.parse(readFileSync(opts.stateFile, 'utf8')).consumedWakeups[legacyWakeup.id]);
   }));
 });
 

@@ -31,6 +31,7 @@ const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
+const MAX_REMOTE_RUN_FENCES = 65_536;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const QUEUE_UNCLAIMED = {
@@ -170,7 +171,7 @@ function mutationConfirmed(response) {
 
 export class LeaseStore {
   constructor(stateFile = null) {
-    this.stateFile = stateFile;
+    this.stateFile = stateFile?.trim() ? stateFile : null;
     this.hadExistingState = false;
     this.recentRemoteRevocations = new Map();
     this.state = {
@@ -235,20 +236,18 @@ export class LeaseStore {
   }
 
   // Keep one indexed row per admitted run indefinitely: pruning would permit old IDs
-  // to execute again. Budget/monitor disk; full disk fails closed. Stop the sidecar before
+  // to execute again. If the ledger reaches capacity, refuse new IDs. Stop the sidecar before
   // backing up/restoring the JSON and its .runs.sqlite together (retain any recovery journal).
   // Never recreate the ledger or roll back to a binary that ignores it without reconciling
-  // fences. Without a state file, SQLite uses a process-lifetime temporary database.
-  // Pager cache is bounded; no raw worker text is written to SQLite in either mode.
+  // fences. No raw worker text is written to SQLite.
   openRunLedger(legacyFences = new Map()) {
     if (this.runLedger) return this.runLedger;
+    if (!this.runLedgerFile) throw runStateUnavailable();
     const marked = this.state.remoteRunLedger;
     let db;
     try {
-      if (this.runLedgerFile) {
-        if (marked) statSync(this.runLedgerFile); // Do not create a replacement for a missing ledger.
-        else mkdirSync(path.dirname(this.runLedgerFile), { recursive: true });
-      }
+      if (marked) statSync(this.runLedgerFile); // Do not create a replacement for a missing ledger.
+      else mkdirSync(path.dirname(this.runLedgerFile), { recursive: true });
       db = new DatabaseSync(this.runLedgerFile);
       db.exec('PRAGMA cache_size = -1024; PRAGMA synchronous = FULL;');
       const version = db.prepare('PRAGMA user_version').get().user_version;
@@ -272,12 +271,13 @@ export class LeaseStore {
         }
         db.exec('COMMIT');
       }
-      if (this.runLedgerFile && !marked) {
+      if (!marked) {
         this.state.remoteRunLedger = identity;
         this.persist(); // Pair the files before accepting any new run.
       }
       this.runLedger = {
-        db, lookup, admit: db.prepare('INSERT INTO runs (id) VALUES (?) ON CONFLICT(id) DO NOTHING'),
+        db, lookup, admit: db.prepare(`INSERT INTO runs (id)
+          SELECT ? WHERE (SELECT count(*) FROM runs) < ? ON CONFLICT(id) DO NOTHING`),
         finish: db.prepare(`UPDATE runs SET tokenHash = ?, status = ?, exitCode = ?, outcomeKind = ?
           WHERE id = ? AND status IS NULL`),
       };
@@ -297,9 +297,11 @@ export class LeaseStore {
     }
   }
 
-  admitRemoteRun(key) {
+  admitRemoteRun(key, limit) {
     try {
-      return this.openRunLedger().admit.run(key).changes === 1;
+      const ledger = this.openRunLedger();
+      if (ledger.admit.run(key, limit).changes === 1) return 'admitted';
+      return ledger.lookup.get(key) ? 'fenced' : 'capacity';
     } catch {
       throw runStateUnavailable();
     }
@@ -404,6 +406,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
     maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
+    maxRemoteRunFences: Math.min(userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES, MAX_REMOTE_RUN_FENCES),
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? Infinity),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
@@ -470,6 +473,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     if (rec.outcomeKind) archiveRun(rec);
   }
 
+  function requireDurableOutcome(rec) {
+    if (rec.outcomeKind && remoteRuns.get(rec.runId) === rec) throw runStateUnavailable();
+  }
+
   function revokeRunLease(leaseId, reason) {
     const lease = store.getLease(leaseId);
     const rec = lease?.kind === 'remote_run' ? remoteRuns.get(lease.runId) : null;
@@ -506,7 +513,17 @@ export function createLeaseSidecarServer(userOptions = {}) {
     const agents = new Set([...opts.remotePcAgents].filter((a) => !opts.cloudAgents.has(a)));
     return { profile: 'pc', agents, remoteOnly: false };
   }
-  let lockChain = Promise.resolve();
+  function serialQueue() {
+    let tail = Promise.resolve();
+    return fn => {
+      const next = tail.then(fn, fn);
+      tail = next.catch(() => {});
+      return next;
+    };
+  }
+  const withLock = serialQueue();
+  // Serialize competing claims but never queue a lease renewal or completion behind board scans.
+  const withClaimLock = serialQueue();
   let bootReconciled = false;
 
   // UUID <-> slug cache populated from /api/companies/:cid/agents (fallback /api/agents)
@@ -515,12 +532,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
     uuidToSlug: new Map(),
     slugToUuid: new Map(),
   };
-
-  function withLock(fn) {
-    const next = lockChain.then(fn, fn);
-    lockChain = next.catch(() => {});
-    return next;
-  }
 
   function automationHeaders() {
     return {
@@ -793,7 +804,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   async function tryClaimWork(agentFilter, scope, signal, checkPoll) {
     const profile = scope.profile || 'pc';
-    return withLock(async () => {
+    return withClaimLock(async () => {
       checkPoll();
       await reconcileOnBootIfEmpty(signal);
       checkPoll();
@@ -830,7 +841,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (!issue?.projectId) continue;
         const claimedAt = opts.nowFn();
         expireQueued(rec, claimedAt);
-        if (rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
+        if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
         const projectId = issue.projectId;
         const repo = issue.project?.primaryWorkspace?.repoUrl?.replace(/\.git\/?$|\/$/i, '').toLowerCase();
         // Store a stable resource fingerprint, never a remote URL or environment.
@@ -866,7 +877,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
         const wip = canClaimUnderWip(cand, agentFilterSlug, now);
         if (!wip.ok) continue;
-        const issue = cand.issueId ? await readIssue(cand.issueId) : null;
+        const issue = cand.issueId ? await readIssue(cand.issueId, signal) : null;
+        checkPoll();
+        if (Object.hasOwn(store.state.legacyClaimHolds, cand.issueId)) continue;
         if (issue?.status !== 'todo' || trackingOnly(issue)) continue;
         const leaseId = randomUUID();
         attemptedIssues.add(cand.issueId);
@@ -898,7 +911,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
           continue;
         }
         const updatedIssue = checkoutRes?.json?.issue ?? checkoutRes?.json;
-        if (!mutationConfirmed(checkoutRes) || updatedIssue?.id !== cand.issueId) {
+        if (!mutationConfirmed(checkoutRes) || updatedIssue?.id !== cand.issueId ||
+            updatedIssue.status !== 'in_progress' || updatedIssue.assigneeAgentId !== cand.targetAgentId ||
+            updatedIssue.assigneeUserId || !legacyOwned(updatedIssue, { leaseId })) {
           return hold('checkout', checkoutRes);
         }
         let consumeFailure;
@@ -913,7 +928,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
               automationHeaders(),
               { leaseId }, signal,
             ).catch(() => null);
-            if (mutationConfirmed(consumed) && consumed.json?.consumed !== false) {
+            if (mutationConfirmed(consumed) && consumed.json?.consumed === true) {
               store.markWakeupConsumed(cand.wakeupId, now);
             } else {
               consumeFailure = consumed;
@@ -921,11 +936,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
           }
           if (consumeFailure === undefined) checkPoll();
         } catch (err) {
-          // Preserve the stop fence: only hand back a known checkout with no unresolved consume.
-          const released = await requestJson(opts.paperclipHost, opts.paperclipPort, 'POST',
-            `/api/issues/${encodeURIComponent(cand.issueId)}/release`, automationHeaders(), { leaseId },
-            AbortSignal.timeout(opts.requestTimeoutMs)).catch(() => null);
-          if (!mutationConfirmed(released)) return hold('release', released);
+          // A best-effort unlock can clear a replacement checkout. Keep a reconciliation hold.
+          hold('release');
           throw err;
         }
         // Outside the stop compensation above: an interrupted consume may already have applied.
@@ -963,19 +975,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
       (!scope.remoteOnly || (lease.kind === 'remote_run' && scope.agents.has(lease.agentSlug)));
   }
 
-  // A legacy settlement must prove the transition, not just an accepted HTTP write.
-  const legacyLockFields = ['checkedOutBy', 'checkoutRunId', 'executionRunId', 'executionLockedAt'];
-  function legacyIssue(response, issueId) {
-    const issue = response?.json?.issue ?? response?.json;
-    return issue?.id === issueId && typeof issue.status === 'string' && issue.status.trim() ? issue : null;
-  }
-
-  function legacyUnlocked(issue) {
-    // Require an explicit unlock in either the legacy or native issue shape.
-    return issue && legacyLockFields.every((field) => issue[field] == null) &&
-      (issue.checkedOutBy === null || legacyLockFields.slice(1).every((field) => issue[field] === null));
-  }
-
   function legacyOwned(issue, lease) {
     if (!issue) return false;
     const ownsCheckout = issue.checkedOutBy === lease.leaseId ||
@@ -985,28 +984,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
       (issue.executionLockedAt == null || issue.executionRunId != null);
   }
 
-  function legacyIssueRequest(method, issuePath, body = null, signal) {
-    return httpJson(opts.paperclipHost, opts.paperclipPort, method, issuePath, automationHeaders(), body, signal)
-      .catch(() => null);
-  }
-
-  function legacyActionFailed(res, upstream) {
-    return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: upstream?.statusCode ?? null });
-  }
-
   function holdLegacySettlement(issueId, leaseId, wakeupId) {
     // A lost response, crash, or unlock is not permission to run the issue again.
     store.state.legacyClaimHolds[issueId] ??= { stage: 'settlement', leaseId, wakeupId: wakeupId || null };
     store.persist();
-  }
-
-  async function verifyLegacySettlement(upstream, issueId, issuePath, before, status, signal) {
-    const matches = (issue) => legacyUnlocked(issue) && issue.status === status &&
-      legacyLockFields.every((field) => before[field] == null || issue[field] === null) &&
-      issue.assigneeAgentId === before.assigneeAgentId && issue.assigneeUserId === before.assigneeUserId;
-    if (!mutationConfirmed(upstream) || !matches(legacyIssue(upstream, issueId))) return false;
-    const current = await legacyIssueRequest('GET', issuePath, null, signal);
-    return current?.statusCode === 200 && matches(legacyIssue(current, issueId));
   }
 
   function authenticateWorker(authHeader) {
@@ -1043,10 +1024,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
           const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
           const runId = String(body?.runId || '');
           if (!runId) return sendJson(res, 400, { error: 'runId_required' });
+          if (!store.runLedgerFile) throw runStateUnavailable();
           const existing = getRemoteRun(runId);
           if (existing) {
             if (existing.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
             expireQueued(existing);
+            requireDurableOutcome(existing);
             return sendJson(res, 200, { ok: true, status: existing.status });
           }
           const tokenHash = sha(token);
@@ -1078,6 +1061,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             if (registered) {
               if (registered.tokenHash !== sha(token)) return sendJson(res, 403, { error: 'run_token_mismatch' });
               expireQueued(registered);
+              requireDurableOutcome(registered);
               return sendJson(res, 200, { ok: true, status: registered.status });
             }
             const runKey = sha(runId);
@@ -1094,7 +1078,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
             if (remoteRuns.size >= opts.maxRemoteRuns) {
               return sendJson(res, 503, { error: 'remote_run_capacity' });
             }
-            if (!store.admitRemoteRun(runKey)) {
+            const admission = store.admitRemoteRun(runKey, opts.maxRemoteRunFences);
+            if (admission === 'capacity') return sendJson(res, 503, { error: 'remote_run_capacity' });
+            if (admission === 'fenced') {
               return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
             }
             const queuedAt = opts.nowFn();
@@ -1124,7 +1110,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           const pending = pendingRegistrations.get(JSON.stringify([id, sha(token)]));
           if (method === 'POST' && m?.[2] && pending) {
             pending.cancelled = true;
-            return sendJson(res, 200, { ok: true, status: 'cancelled' });
+            throw runStateUnavailable();
           }
           return sendJson(res, 404, { error: 'unknown_run' });
         }
@@ -1139,7 +1125,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
               if (!archiveRun(rec)) throw runStateUnavailable();
             }
           }
-          if (remoteRuns.get(id) === rec && rec.status === 'cancelled') throw runStateUnavailable();
+          requireDurableOutcome(rec);
           return sendJson(res, 200, { ok: true, status: rec.status });
         }
         if (method === 'GET') {
@@ -1154,6 +1140,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
               }
             }
           }
+          requireDurableOutcome(rec);
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
           return sendJson(res, 200, out);
         }
@@ -1203,7 +1190,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
 
       if (method === 'GET' && pathname === '/worker-leases/status') {
-        await withLock(() => reconcileOnBootIfEmpty());
+        await withClaimLock(() => reconcileOnBootIfEmpty());
         return sendJson(res, 200, {
           ok: true,
           activeLeases: Object.values(store.state.activeLeases),
@@ -1279,7 +1266,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (existing.kind === 'remote_run') {
             const run = remoteRuns.get(existing.runId);
             if (run?.status !== 'leased' || run.leaseId !== leaseId) {
-              store.revokeLease(leaseId, 'missing_remote_run');
+              // Keep the lease ID available for a force-release retry while its archive is blocked.
+              if (!run?.outcomeKind || run.leaseId !== leaseId) store.revokeLease(leaseId, 'missing_remote_run');
               return sendJson(res, 409, { error: 'lease_revoked', leaseId });
             }
           }
@@ -1309,6 +1297,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (stopped()) return rejectStale();
           if (lease.kind === 'remote_run') {
             const rec = remoteRuns.get(lease.runId);
+            if (rec?.outcomeKind && rec.leaseId === leaseId) return sendJson(res, 409, { error: 'lease_revoked', leaseId });
             if (!rec || rec.status !== 'leased' || rec.leaseId !== leaseId) return rejectStale();
             const code = body?.exitCode;
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
@@ -1329,21 +1318,19 @@ export function createLeaseSidecarServer(userOptions = {}) {
           }
           const signal = pollFence.signal;
           const issuePath = `/api/issues/${encodeURIComponent(lease.issueId)}`;
-          const read = await legacyIssueRequest('GET', issuePath, null, signal);
-          const before = read?.statusCode === 200 ? legacyIssue(read, lease.issueId) : null;
-
-
+          const read = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', issuePath,
+            automationHeaders(), null, signal).catch(() => null);
+          const before = read?.json?.issue ?? read?.json;
           holdLegacySettlement(lease.issueId, leaseId, lease.wakeupId);
           if (stopped() || signal.aborted) return rejectStale();
-          if (!legacyOwned(before, lease)) return legacyActionFailed(res, read);
-          if (!opts.stateFile) return sendJson(res, 503, { error: 'legacy_settlement_state_required' });
-          const status = before.status;
-          const upstream = await legacyIssueRequest('POST', `${issuePath}/release`, { leaseId }, signal);
-          const verified = await verifyLegacySettlement(upstream, lease.issueId, issuePath, before, status, signal);
-          if (stopped() || signal.aborted) return rejectStale();
-          if (!verified) return legacyActionFailed(res, upstream);
-          store.releaseLease(leaseId);
-          return sendJson(res, 200, { ok: true, action, lease, disposition: { issueId: lease.issueId, status, unlocked: true } });
+          if (read?.statusCode !== 200 || before?.id !== lease.issueId ||
+              typeof before.status !== 'string' || !before.status.trim() || !legacyOwned(before, lease)) {
+            return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: read?.statusCode ?? null });
+          }
+          if (!store.stateFile) return sendJson(res, 503, { error: 'legacy_settlement_state_required' });
+          // Upstream does not guarantee compare-and-release; no pre/post read can make it safe.
+          return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: null,
+            reason: 'legacy_release_requires_atomic_ownership' });
         });
       }
 
@@ -1357,7 +1344,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (lease.kind !== 'remote_run' || (issueId && issueId !== lease.issueId) || (runId && runId !== lease.runId)) {
             return sendJson(res, 409, { error: 'reconciliation_required' });
           }
-          revokeRunLease(leaseId, reason || 'admin_force_release');
+          const rec = getRemoteRun(lease.runId);
+          if (!rec) throw runStateUnavailable();
+          if (remoteRuns.get(lease.runId) === rec) {
+            if (rec.leaseId !== leaseId) throw runStateUnavailable();
+            if (!rec.outcomeKind) stopRun(rec, 'failed', 1, 'lease_lost');
+            if (!archiveRun(rec)) throw runStateUnavailable();
+          }
+          store.revokeLease(leaseId, reason || 'admin_force_release');
           return sendJson(res, 200, { ok: true, revokedLeaseId: leaseId, issueId: lease.issueId });
         });
       }
@@ -1393,7 +1387,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PAPERCLIP_SIDECAR_PORT || DEFAULT_PORT);
   const host = process.env.PAPERCLIP_SIDECAR_HOST || DEFAULT_HOST;
+  const stateFile = process.env.PAPERCLIP_SIDECAR_STATE_FILE;
   try {
+    if (!stateFile?.trim()) throw new Error('PAPERCLIP_SIDECAR_STATE_FILE is required; refusing to start.');
     requireStrongSecret('PAPERCLIP_AUTOMATION_KEY', process.env.PAPERCLIP_AUTOMATION_KEY);
     const keys = new WorkerKeyStore();
     if (process.env.PAPERCLIP_WORKER_TOKEN_DISABLED === '1') {
@@ -1405,7 +1401,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error(`[paperclip-lease-sidecar] FATAL: ${err.message}`);
     process.exit(78); // EX_CONFIG
   }
-  const server = createLeaseSidecarServer({ host, port, stateFile: process.env.PAPERCLIP_SIDECAR_STATE_FILE || null });
+  const server = createLeaseSidecarServer({ host, port, stateFile });
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => server.close());
   server.listen(port, host, () => {
     console.log(`[paperclip-lease-sidecar] listening on http://${host}:${port}`);
