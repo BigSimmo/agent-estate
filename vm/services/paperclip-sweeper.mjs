@@ -326,8 +326,13 @@ function runReplayHold(run) {
   return null;
 }
 
+function executionLocked(issue) {
+  return ['checkoutRunId', 'executionRunId', 'executionLockedAt', 'executionAgentId', 'checkedOutBy']
+    .some((field) => issue[field] != null);
+}
+
 function issueReplayHold(issue) {
-  if (issue.checkoutRunId || issue.executionRunId || issue.executionLockedAt || issue.executionAgentId) return 'issue_locked';
+  if (executionLocked(issue)) return 'issue_locked';
   if (issue.executionUncertain || issue.recoveryHold || issue.executionRecovery || issue.executionRecoveryAction ||
       issue.metadata?.executionRecovery || issue.metadata?.recoveryHold || issue.unblockDescriptor ||
       issue.kvLabels?.needs === 'josh' ||
@@ -801,7 +806,7 @@ export async function sweepOnce(options = {}) {
     testExpiryFailures: [],
     spotAuditIds: [],
     continuationCapHit: [],
-    continuationCapFailures: [],
+    continuationCapFailures: [], // Retained for existing report consumers; no cap writes are attempted.
   };
 
   const readLeases = async () => {
@@ -852,23 +857,43 @@ export async function sweepOnce(options = {}) {
   const expiringIds = new Set(expiring.map((issue) => issue.id));
   const issues = open.filter((issue) => !expiringIds.has(issue.id));
   for (const issue of expiring) {
+    const recordFailure = (reason) => report.testExpiryFailures.push({ id: issue.id, reason });
+    const snapshotHold = leasedIds.has(issue.id) ? 'lease_present'
+      : executionLocked(issue) ? 'execution_locked' : !leases ? 'lease_state_unavailable' : null;
+    if (snapshotHold) {
+      recordFailure(snapshotHold);
+      continue;
+    }
     if (dryRun) {
       report.expiredTests.push(issue.id);
       continue;
     }
     try {
       if (!writerKey) throw new Error('writer credential required');
+      const currentLeases = await readLeases();
+      if (!currentLeases || currentLeases.some((lease) => lease.issueId === issue.id)) {
+        recordFailure(currentLeases ? 'lease_present' : 'lease_state_unavailable');
+        continue;
+      }
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
       if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs) || trackingOnly(current.json)) continue;
-      // Paperclip accepts the status and its audit comment in one request.
+      if (executionLocked(current.json)) {
+        recordFailure('execution_locked');
+        continue;
+      }
+      // Status and audit comment are sent together; the ownership reads are not an atomic precondition.
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
-      report.expiredTests.push(issue.id);
+      const saved = await call('GET', route).catch(() => null);
+      if (saved?.statusCode === 200 && saved.json?.id === issue.id && saved.json.status === 'cancelled') {
+        report.expiredTests.push(issue.id);
+      } else {
+        recordFailure('cancellation_unconfirmed');
+      }
     } catch (error) {
-      report.testExpiryFailures.push({ id: issue.id, reason: /^HTTP \d+$/.test(error.message) ?
-        error.message : writerKey ? 'request failed' : 'writer credential required' });
+      recordFailure(/^HTTP \d+$/.test(error.message) ? error.message : writerKey ? 'request failed' : 'writer credential required');
     }
   }
 
@@ -950,10 +975,10 @@ export async function sweepOnce(options = {}) {
   };
   // Reads can rule out a wake, but cannot fence a concurrent checkout or prove a dispatch.
   // No supported API atomically checks the wake preconditions and returns a wake receipt.
-  const reconcileWake = (issue, action, runId = null, reason = 'atomic_wake_unavailable') => {
+  const reconcileWake = (issue, action, runId = null, reason = 'atomic_wake_unavailable',
+    nextStep = 'Verify the issue, lease, and wake/run history before any manual action.') => {
     report.pendingReconciliation.push({ issueId: issue.id, identifier: issue.identifier || issue.id,
-      action, sourceStatus: issue.status, runId, reason,
-      nextStep: 'Verify the issue, lease, and wake/run history before any manual action.' });
+      action, sourceStatus: issue.status, runId, reason, nextStep });
   };
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
@@ -972,36 +997,28 @@ export async function sweepOnce(options = {}) {
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
     if (issue.id === briefIssueId || staleCanaryIds.has(issue.id)) continue;
-
     if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
-      const recentRuns = countRecentIssueRuns(runHistoryByIssue.get(issue.id), issue.id, continuationWindowMs, nowMs);
+      const history = runHistoryByIssue.get(issue.id) ?? [];
+      const recentRuns = countRecentIssueRuns(history, issue.id, continuationWindowMs, nowMs);
       if (recentRuns >= maxContinuations) {
         const identifier = issue.identifier || issue.id;
-        const windowHours = Math.max(1, Math.round(continuationWindowMs / HOUR_MS));
-        const action = `Hard continuation-loop cap hit (${recentRuns} runs in ${windowHours}h, cap ${maxContinuations}); inspect recent runs before resuming.`;
-        if (dryRun) {
-          report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations, dryRun: true });
-        } else {
-          try {
-            const current = await readIssueEvidence(issuePath(issue.id));
-            const row = current?.json;
-            if (report.leaseCheckUnavailable || leasedIds.has(issue.id) || issueReplayHold(issue) || issue.activeRecoveryAction ||
-                current?.statusCode !== 200 || row?.id !== issue.id || row.status !== issue.status || !sameAssignment(issue, row) ||
-                !sameRevision(issue, row) || trackingOnly(row) || issueReplayHold(row) || row.activeRecoveryAction) {
-              reconcileWake(issue, 'continuation_cap', null, 'ownership_or_revision_unverified');
-              continue;
-            }
-            const res = await paperclip('PATCH', issuePath(issue.id), authHeaders,
-              { status: 'blocked', unblockDescriptor: { owner: 'board', action } });
-            if (res.statusCode === 200 && res.json?.id === issue.id && res.json.status === 'blocked' &&
-                res.json.unblockDescriptor?.owner === 'board' && res.json.unblockDescriptor.action === action) {
-              report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations });
-            } else {
-              report.continuationCapFailures.push({ id: issue.id, identifier, statusCode: res.statusCode });
-            }
-          } catch (err) {
-            report.continuationCapFailures.push({ id: issue.id, identifier, reason: err?.message || 'patch_failed' });
-          }
+        report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations,
+          ...(dryRun ? { dryRun: true } : {}) });
+        if (!dryRun) {
+          // Automation accepts status/assignment only; those fields cannot fence a concurrent checkout.
+          // These reads are diagnostics for reconciliation, never permission to write.
+          const currentLeases = await readLeases();
+          const current = await readIssueEvidence(issuePath(issue.id));
+          const row = current?.json;
+          const reason = leasedIds.has(issue.id) || currentLeases?.some((lease) => lease.issueId === issue.id) ? 'lease_present'
+            : !currentLeases ? 'lease_state_unavailable'
+            : history.some((run) => !TERMINAL_RUN_STATUSES.has(run.status)) ? 'run_active_or_unknown'
+            : issueReplayHold(issue) || issue.activeRecoveryAction || current?.statusCode !== 200 || row?.id !== issue.id ||
+              row.status !== issue.status || !sameAssignment(issue, row) || !sameRevision(issue, row) || trackingOnly(row) ||
+              issueReplayHold(row) || row.activeRecoveryAction ? 'ownership_or_revision_unverified' : 'atomic_block_unavailable';
+          const windowHours = Math.max(1, Math.round(continuationWindowMs / HOUR_MS));
+          reconcileWake(issue, 'continuation_cap', null, reason,
+            `Hard continuation-loop cap hit (${recentRuns} runs in ${windowHours}h, cap ${maxContinuations}); verify ownership, leases, and recent runs before any manual action.`);
         }
         continue;
       }
