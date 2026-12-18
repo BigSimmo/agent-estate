@@ -8,6 +8,9 @@ const OTHER = "run_" + "b".repeat(32);
 const ME = "agent-me";
 const PLAN = "PAPERCLIP-59101d22-0b7c-4ad1-9b0e-506fe62515d6-7";
 const c = (body, authorAgentId = ME, extra = {}) => ({ body, authorAgentId, ...extra });
+// This branch's pending marker: the plan is on the dispatch line under the header.
+const marker = (run, plan) => `[hermes-cloud] Cloud run ${run} is still running on Hermes Cloud.\n` +
+  `[hermes-cloud-dispatch] plan=${plan} issueVersion=7\nCollect the existing run before retrying.`;
 
 test("finds the run named by this agent's own result comment for this plan", () => {
   const list = [c(`[hermes-cloud] Cloud run ${RUN} returned a result via ssh-api-8642 for plan ${PLAN}:\nok`)];
@@ -15,14 +18,22 @@ test("finds the run named by this agent's own result comment for this plan", () 
 });
 
 test("finds the run named by a still-running marker for this plan, after a route envelope line", () => {
-  const list = [c(`[HERMES_ROUTE hops=1]\n[hermes-cloud] Cloud run ${RUN} is still running on Hermes Cloud for plan ${PLAN} (status running).`)];
+  const list = [c(`[HERMES_ROUTE hops=1]\n${marker(RUN, PLAN)}`)];
   assert.equal(admittedCloudRunFromComments(list, PLAN, ME), RUN);
+  // This branch's result headers name the plan too: work evidence and diagnostic receipts both count.
+  assert.equal(admittedCloudRunFromComments([c(`[hermes-cloud] Cloud run ${RUN} returned work evidence via ssh-api-8642 for plan ${PLAN}:\nok`)], PLAN, ME), RUN);
+  assert.equal(admittedCloudRunFromComments([c(`[hermes-cloud] Cloud run ${RUN} returned a diagnostic receipt (not task completion) via ssh-api-8642 for plan ${PLAN}:\nok`)], PLAN, ME), RUN);
+});
+
+test("a still-running marker for another plan, or with no dispatch line, does not count", () => {
+  assert.equal(admittedCloudRunFromComments([c(marker(RUN, `${PLAN}0`))], PLAN, ME), null);
+  assert.equal(admittedCloudRunFromComments([c(`[hermes-cloud] Cloud run ${RUN} is still running on Hermes Cloud.`)], PLAN, ME), null);
 });
 
 test("newest comment for the plan wins", () => {
   const list = [
     c(`[hermes-cloud] Cloud run ${OTHER} returned a result via ssh-api-8642 for plan ${PLAN}:\nnew`),
-    c(`[hermes-cloud] Cloud run ${RUN} is still running on Hermes Cloud for plan ${PLAN} (status running).`),
+    c(marker(RUN, PLAN)),
   ];
   assert.equal(admittedCloudRunFromComments(list, PLAN, ME), OTHER);
 });

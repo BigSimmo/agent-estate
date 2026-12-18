@@ -207,6 +207,7 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
     let summary =
       effectiveExitCode === 0 && !res.timedOut
@@ -220,7 +221,7 @@ if (!isPaperclipMode) {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    reported = await reportRunResult(
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
@@ -228,5 +229,5 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode);
+  process.exit(effectiveExitCode || (reported ? 0 : 1));
 }

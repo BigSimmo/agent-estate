@@ -1,9 +1,7 @@
 [CmdletBinding()]
 param(
-  [ValidateSet('Status', 'Funnel', 'DisableFunnel', 'Cloudflare')]
+  [ValidateSet('Status', 'Funnel', 'DisableFunnel')]
   [string]$Mode = 'Status',
-  [string]$Hostname = '',
-  [string]$TunnelName = 'paperclip-hub',
   [int]$FunnelPort = 10000
 )
 
@@ -15,12 +13,6 @@ $VbsPath = Join-Path $PaperclipHome 'paperclip-launcher.vbs'
 $StartPs1 = Join-Path $PaperclipHome 'start-paperclip.ps1'
 $TailscaleDns = 'josh.tail24aece.ts.net'
 $FunnelConsentUrl = 'https://login.tailscale.com/f/funnel?node=nTipSCJmni11CNTRL'
-$CloudflaredExe = 'C:\Program Files (x86)\cloudflared\cloudflared.exe'
-$CloudflaredDir = 'C:\Users\joshs\.cloudflared'
-$CloudflaredCert = Join-Path $CloudflaredDir 'cert.pem'
-$CloudflaredCfg = Join-Path $CloudflaredDir 'paperclip-config.yml'
-$CloudflaredVbs = Join-Path $CloudflaredDir 'cloudflared-launcher.vbs'
-$CloudflaredTask = 'Paperclip_Cloudflared'
 $ExpectedTailnetBackends = @('127.0.0.1:9119', '127.0.0.1:18889', '127.0.0.1:8642', '127.0.0.1:3100')
 
 function Test-TailscaleFunnelEnabled {
@@ -207,8 +199,6 @@ if ($Mode -eq 'Status') {
   [ordered]@{
     tailscaleFunnelCapability = if ($funnelEnabled) { 'enabled' } else { 'disabled' }
     funnelConsentUrl = if ($funnelEnabled) { $null } else { $FunnelConsentUrl }
-    cloudflaredExePresent = (Test-Path -LiteralPath $CloudflaredExe)
-    cloudflaredCertPresent = (Test-Path -LiteralPath $CloudflaredCert)
     authDisableSignUp = [bool]$cfg.auth.disableSignUp
     allowedHostnames = @($cfg.server.allowedHostnames)
     launcherPublicUrlLine = $publicUrlLine
@@ -249,119 +239,5 @@ if ($Mode -eq 'DisableFunnel') {
   if ($LASTEXITCODE -ne 0) { throw "Failed to restart Paperclip after disabling Funnel" }
   [void](Assert-ExistingTailnetRoutesIntact)
   Write-Output "Tailscale Funnel port $FunnelPort disabled; Paperclip reverted to tailnet-only https://${TailscaleDns}:3100."
-  exit 0
-}
-
-if ($Mode -eq 'Cloudflare') {
-  if ([string]::IsNullOrWhiteSpace($Hostname)) {
-    throw 'Cloudflare mode requires -Hostname (for example: paperclip.yourdomain.com).'
-  }
-  if (-not (Test-Path -LiteralPath $CloudflaredExe)) {
-    throw "cloudflared.exe not found at $CloudflaredExe"
-  }
-  if (-not (Test-Path -LiteralPath $CloudflaredCert)) {
-    Write-Output "Cloudflare cert.pem not found at $CloudflaredCert."
-    Write-Output "Run once in PowerShell and complete browser login:"
-    Write-Output "  & '$CloudflaredExe' tunnel login"
-    exit 2
-  }
-
-  $hostLower = $Hostname.Trim().ToLowerInvariant()
-  New-Item -ItemType Directory -Force -Path $CloudflaredDir | Out-Null
-
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    $listRaw = (& $CloudflaredExe tunnel list --output json 2>$null) -join "`n"
-    $listExit = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-  $existing = $null
-  if ($listExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($listRaw)) {
-    $tunnels = $listRaw | ConvertFrom-Json
-    $existing = $tunnels | Where-Object { $_.name -eq $TunnelName -and (-not $_.deleted_at -or "$($_.deleted_at)" -match '^0001-') } | Select-Object -First 1
-  }
-  if (-not $existing) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-      & $CloudflaredExe tunnel create $TunnelName
-      $createExit = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $prevEap
-    }
-    if ($createExit -ne 0) { throw "cloudflared tunnel create $TunnelName failed" }
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-      $listRaw = (& $CloudflaredExe tunnel list --output json 2>$null) -join "`n"
-      $listExit2 = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $prevEap
-    }
-    if ($listExit2 -ne 0) { throw "cloudflared tunnel list failed after create" }
-    $tunnels = $listRaw | ConvertFrom-Json
-    $existing = $tunnels | Where-Object { $_.name -eq $TunnelName -and (-not $_.deleted_at -or "$($_.deleted_at)" -match '^0001-') } | Select-Object -First 1
-  }
-  if (-not $existing) { throw "Could not resolve Cloudflare tunnel UUID for $TunnelName" }
-
-  $tunnelId = $existing.id
-  $credsFile = Join-Path $CloudflaredDir "$tunnelId.json"
-  if (-not (Test-Path -LiteralPath $credsFile)) {
-    throw "Cloudflare tunnel credentials file missing: $credsFile"
-  }
-
-  $yml = @"
-tunnel: $tunnelId
-credentials-file: $credsFile
-ingress:
-  - hostname: $hostLower
-    service: http://127.0.0.1:3100
-  - service: http_status:404
-"@
-  [IO.File]::WriteAllText($CloudflaredCfg, $yml, [Text.UTF8Encoding]::new($false))
-
-  $prevEap = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    & $CloudflaredExe tunnel route dns $TunnelName $hostLower
-    $dnsExit = $LASTEXITCODE
-  } finally {
-    $ErrorActionPreference = $prevEap
-  }
-  if ($dnsExit -ne 0) { throw "cloudflared tunnel route dns failed" }
-
-  $vbsContent = @"
-Option Explicit
-Dim sh, cmd, code
-Set sh = CreateObject("WScript.Shell")
-cmd = "cmd.exe /d /s /c """"$CloudflaredExe"" tunnel --config ""$CloudflaredCfg"" run > ""$CloudflaredDir\cloudflared-stdout.log"" 2> ""$CloudflaredDir\cloudflared-stderr.log"""""
-code = sh.Run(cmd, 0, True)
-WScript.Quit code
-"@
-  [IO.File]::WriteAllText($CloudflaredVbs, $vbsContent, [Text.UTF8Encoding]::new($false))
-
-  $currentUser = "$env:USERDOMAIN\$env:USERNAME"
-  $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$CloudflaredVbs`""
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-  $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-  Register-ScheduledTask -TaskName $CloudflaredTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-
-  $runningTask = Get-ScheduledTask -TaskName $CloudflaredTask -ErrorAction SilentlyContinue
-  if ($runningTask -and $runningTask.State -eq 'Running') {
-    Stop-ScheduledTask -TaskName $CloudflaredTask -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
-  }
-  Start-ScheduledTask -TaskName $CloudflaredTask
-
-  $publicUrl = "https://$hostLower"
-  Ensure-PaperclipConfigHardened -ExtraHostname $hostLower
-  Update-LauncherPublicUrl -PublicUrl $publicUrl
-  & powershell -NoProfile -ExecutionPolicy Bypass -File $StartPs1
-  if ($LASTEXITCODE -ne 0) { throw "Failed to restart Paperclip after configuring Cloudflare Tunnel" }
-  Start-Sleep -Seconds 3
-  Verify-RemoteEndpoints -PublicBaseUrl $publicUrl
   exit 0
 }

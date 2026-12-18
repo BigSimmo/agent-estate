@@ -606,8 +606,15 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
 test("the loopback sidecar closes a withheld completion without marking it successful", async () => {
   const sb = sandbox();
   const runToken = "fixture-run-token";
+  const { createServer } = await import('node:http');
+  const board = createServer((req,res) => res.end(JSON.stringify(req.url.endsWith('/agents')
+    ? [{id:'hermes-cloud',name:'hermes-cloud',status:'idle'}] : req.url.includes('/heartbeat-runs/')
+    ? {id:'fixture-run', agentId:'hermes-cloud',status:'running',issueId:'fixture-issue'}
+    : {id:'fixture-issue', projectId:'fixture', assigneeAgentId:'hermes-cloud',status:'in_progress',executionRunId:'fixture-run'})));
+  board.listen(0,'127.0.0.1');
+  await once(board,'listening');
   const server = createLeaseSidecarServer({
-    paperclipHost: "127.0.0.1", paperclipPort: 1, remoteRunsOnly: true,
+    paperclipHost: "127.0.0.1", paperclipPort: board.address().port, remoteRunsOnly: true,
     automationKey: "", workerToken: "", workerTokenExpiresAt: "", workerTokenDisabled: true,
     companyId: "fixture", estopFile: join(sb.root, "ESTOP"),
     verifyRunToken: async (token) => token === runToken ? { agentId: "hermes-cloud" } : null,
@@ -639,6 +646,7 @@ test("the loopback sidecar closes a withheld completion without marking it succe
     assert.doesNotMatch(state.summary, /🌷/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    board.close();
     sb.done();
   }
 });

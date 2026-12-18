@@ -16,6 +16,16 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
+import { reconcileShadow } from './paperclip-shadow.mjs';
+import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
+
+function trackingOnly(issue) {
+  return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
+
+export { reconcileShadow };
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -364,9 +374,64 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 }
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
-  return issue.status === 'blocked' && !!issue.assigneeAgentId &&
-    commentsSinceCheckout(issue, activity, comments).some((comment) =>
-      comment.authorAgentId === issue.assigneeAgentId && comment.body?.includes('[PROOF]'));
+  return Boolean(checkAssigneeProof(issue, activity, comments));
+}
+
+// null means the latest checkout cannot be established, not that proof is absent.
+function checkAssigneeProof(issue, activity, comments) {
+  if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
+  const boardRuns = [issue.executionRunId, issue.checkoutRunId].filter(id => id != null);
+  const checkouts = [];
+  const addCheckout = (at, ...ids) => checkouts.push([typeof at === 'string' ? Date.parse(at) : NaN, ids.filter(id => id != null)]);
+  if (issue.executionLockedAt != null || boardRuns.length) addCheckout(issue.executionLockedAt, ...boardRuns);
+  for (const event of activity) {
+    if (event?.action === 'issue.checked_out') addCheckout(event.createdAt, event.details?.checkoutRunId, event.runId);
+    // A status change can clear the checkout and record its old lock timestamp.
+    const changes = event?.details?.changes;
+    const previous = event?.details?._previous;
+    const times = [changes?.executionLockedAt?.from, previous?.executionLockedAt].filter(at => at != null);
+    const ids = [previous?.checkoutRunId, changes?.checkoutRunId?.from].filter(id => id != null);
+    for (const at of times) addCheckout(at, ...ids);
+    if (!times.length && ids.length) addCheckout(null, ...ids);
+  }
+  if (!checkouts.length) return false;
+  if (checkouts.some(([at]) => !Number.isFinite(at))) return null;
+  const lastCheckout = checkouts.reduce((max, [at]) => Math.max(max, at), -Infinity);
+  if (Date.parse(issue.createdAt) > lastCheckout) return null;
+  const latest = checkouts.filter(([at]) => at === lastCheckout);
+  // An unidentified latest checkout may be a different run, even when its timestamp ties the board lock.
+  if (latest.some(([, ids]) => !ids.length)) return null;
+  const runs = new Set(latest.flatMap(([, ids]) => ids));
+  if (runs.size !== 1) return null;
+  const [runId] = runs;
+  if (typeof runId !== 'string' || !runId.trim() || boardRuns.some(id => id !== runId)) return null;
+  // Like the stored-proof close (#27/#48), a reassignment also starts a new assignment.
+  const newest = commentsSinceCheckout(issue, activity, comments).filter(comment => {
+    const authors = [comment?.authorAgentId, comment?.derivedAuthorAgentId].filter(id => id != null);
+    const origins = [comment?.createdByRunId, comment?.derivedCreatedByRunId].filter(id => id != null);
+    return !comment?.deletedAt && !comment?.authorUserId && authors.length && authors.every(id => id === issue.assigneeAgentId) &&
+      origins.length && origins.every(id => id === runId) && Date.parse(comment.createdAt) >= lastCheckout;
+  }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return newest.length > 0 && newest.filter(comment => Date.parse(comment.createdAt) === Date.parse(newest[0].createdAt))
+    .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId)) ? runId : false;
+}
+
+function completeProofList(response, endpoint) {
+  if (response?.statusCode !== 200) return null;
+  const body = response.json;
+  if (Array.isArray(body)) return body;
+  if (!body || (Object.hasOwn(body, endpoint) && Object.hasOwn(body, 'items'))) return null;
+  const rows = body[endpoint] ?? body.items;
+  if (!Array.isArray(rows)) return null;
+  for (const meta of [body, body.meta]) {
+    if (!meta) continue;
+    if (meta.ok === false || meta.complete === false || meta.incomplete || meta.partial || meta.truncated ||
+        meta.pagination || meta.pageInfo || meta.hasMore || meta.hasNextPage || meta.hasPreviousPage || meta.has_more ||
+        meta.next || meta.nextCursor || meta.next_cursor || meta.nextPage || meta.nextPageToken || meta.links?.next || meta.links?.prev ||
+        [meta.cursor, meta.page, meta.offset, meta.limit, meta.totalPages].some(value => value != null) ||
+        [meta.total, meta.totalCount].some(total => total != null && total !== rows.length)) return null;
+  }
+  return rows;
 }
 
 function hasStalledClosure(issue, comments) {
@@ -511,7 +576,7 @@ function trustedTimestamp(value) {
   return Date.parse(value);
 }
 
-export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs }) {
+export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
   const counts = new Map();
@@ -541,6 +606,12 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
     .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
   section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
+  // JOSA-543 sweeper holds (formerly in the 08:30 digest): identifiers only, never comment text.
+  const heldIds = (ids) => [...new Set((ids || []).filter((id) => /^[A-Z0-9-]+$/i.test(id ?? '')))];
+  section('Held for review', [
+    ['Assignment evidence reported while blocked, needs review', heldIds(held.assignmentEvidence)],
+    ['Usage retry held for reconciliation', heldIds(held.usageRetryReconciliation)],
+  ].filter(([, ids]) => ids.length).map(([label, ids]) => `- ${label} — ${ids.join(', ')}`));
   section('Done since yesterday', completed.filter((item) => item.at >= yesterday).map((item) => `- ${doneLine(item)}`));
 
   if (dayOfWeek === 0) {
@@ -633,7 +704,10 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
     }
   }
   report.morningBrief = formatMorningBrief({ issues: current, completed, failures, agents,
-    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs });
+    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs, held: {
+      assignmentEvidence: report.provenButBlocked,
+      usageRetryReconciliation: report.usageRetryReconciliation.map((entry) => entry.identifier),
+    } });
   if (dryRun) return;
 
   // A date-specific key and create-only revision reconcile retries after an uncertain response.
@@ -649,6 +723,10 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
 }
 
 export async function sweepOnce(options = {}) {
+  // Shadow mode is disjoint from recovery: no API calls, state, or notifications.
+  if (Object.hasOwn(options, 'shadowSnapshot')) {
+    return { shadow: reconcileShadow(options.shadowSnapshot, options.nowMs ?? Date.now()) };
+  }
   const paperclipHost = options.paperclipHost ?? '127.0.0.1';
   const paperclipPort = options.paperclipPort ?? 3101;
   const sidecarHost = options.sidecarHost ?? '127.0.0.1';
@@ -677,6 +755,7 @@ export async function sweepOnce(options = {}) {
     pendingReconciliation: [],
     requeued: [],
     usageRetries: [],
+    usageRetryReconciliation: [],
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
     provenButBlocked: [],
@@ -707,6 +786,8 @@ export async function sweepOnce(options = {}) {
   report.leaseCheckUnavailable = leases === null;
   report.expiredLeaseCandidates = (leases ?? []).filter((l) => l.expiresAt <= nowMs)
     .map(({ leaseId, issueId }) => ({ leaseId, issueId }));
+  report.leaseStatusUnknown = report.leaseCheckUnavailable;
+  report.expiredLeaseIssues = [...new Set(report.expiredLeaseCandidates.map(l => l.issueId))];
   // 2. Fetch OPEN issues only (done/cancelled are fetched separately, only for the Sunday spot-audit)
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
@@ -736,7 +817,8 @@ export async function sweepOnce(options = {}) {
   report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
     .map(({ id }) => id);
   const staleCanaryIds = new Set(report.staleCanaryCandidates);
-  const expiring = open.filter((issue) => expiredTest(issue, nowMs));
+  // Tracking-only issues allow no automatic closure, so test expiry leaves them alone.
+  const expiring = open.filter((issue) => expiredTest(issue, nowMs) && !trackingOnly(issue));
   const expiringIds = new Set(expiring.map((issue) => issue.id));
   const issues = open.filter((issue) => !expiringIds.has(issue.id));
   for (const issue of expiring) {
@@ -749,7 +831,7 @@ export async function sweepOnce(options = {}) {
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
-      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs)) continue;
+      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs) || trackingOnly(current.json)) continue;
       // Paperclip accepts the status and its audit comment in one request.
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
@@ -759,6 +841,8 @@ export async function sweepOnce(options = {}) {
         error.message : writerKey ? 'request failed' : 'writer credential required' });
     }
   }
+
+  const held = new Set(issues.filter(trackingOnly).map(i => i.id));
 
   Object.assign(report, staleDigestLists(issues, nowMs));
 
@@ -854,26 +938,59 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+    if (held.has(issue.id)) continue;
     if (issue.id === briefIssueId || staleCanaryIds.has(issue.id)) continue;
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const [activity, comments] = await Promise.all(['activity', 'comments'].map((endpoint) =>
-        readIssueEvidence(`${issuePath}/${endpoint}`)));
+      const [activity, comments] = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
+        const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
+        return completeProofList(response, endpoint);
+      }));
       const identifier = issue.identifier || issue.id;
-      if (![activity, comments].every((response) => response?.statusCode === 200 && Array.isArray(response.json))) {
+      if (!activity || !comments) {
         report.proofChecksUnavailable.push(identifier);
         continue;
       }
-      const currentComments = commentsSinceCheckout(issue, activity.json, comments.json);
-      const stalledClosure = hasStalledClosure(issue, currentComments);
-      // A closure candidate needs ACK and scope=assignment proof since the latest checkout.
+
       // Unscoped or older proof is reported with its reason and left blocked for review.
-      const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments.json) : null;
+      const currentComments = commentsSinceCheckout(issue, activity, comments);
+      const stalledClosure = hasStalledClosure(issue, currentComments);
+      const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments) : null;
       if (refusal === 'unscoped_assignee_proof' || refusal === 'stale_assignee_proof') {
         report.provenCloseIneligible.push({ identifier, reason: refusal });
       }
-      if (stalledClosure && findStoredAssigneeProof(issue, currentComments)) {
+      const storedProof = stalledClosure && findStoredAssigneeProof(issue, currentComments);
+      // JOSA-543: the close also needs the assignee's newest comments to carry complete assignment evidence
+      // from the latest checkout's run, re-read against the issue's latest run and unchanged issue row.
+      const unbound = () => {
+        if (storedProof) report.provenCloseIneligible.push({ identifier, reason: 'proof_not_bound_to_latest_run' });
+      };
+      const proof = checkAssigneeProof(issue, activity, comments);
+      if (proof === null) {
+        unbound();
+        report.proofChecksUnavailable.push(identifier);
+        continue;
+      }
+      let bound = false;
+      if (proof) {
+        const read = readIssueEvidence;
+        const runs = await read(`${issuePath}/runs`);
+        const latest = runs?.statusCode === 200 && Array.isArray(runs.json) ? runs.json[0] : null;
+        const detail = (latest?.runId ?? latest?.id) === proof ? await read(issuePath) : null;
+        const row = detail?.statusCode === 200 ? detail.json : null;
+        bound = Boolean(row && !trackingOnly(row) && Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          ['id','companyId','status','statusVersion','assigneeAgentId','assigneeUserId','executionRunId',
+           'checkoutRunId','executionLockedAt','title','description'].every(key => row[key] === issue[key]) &&
+          assignmentEvidencePlan(row, proof).digest === assignmentEvidencePlan(issue, proof).digest);
+        if (!bound) {
+          unbound();
+          report.proofChecksUnavailable.push(identifier);
+          continue;
+        }
+      }
+      if (storedProof && !bound) unbound();
+      if (storedProof && bound) {
         report.provenCloseCandidates.push(identifier);
         if (applyProvenClose) {
           // Stored proof cannot fence a concurrent checkout. No atomic close API is available.
@@ -884,7 +1001,7 @@ export async function sweepOnce(options = {}) {
           reconcileWake(issue, 'proven_close', null, reason);
         }
       }
-      if (stalledClosure || hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
+      if (bound || stalledClosure) {
         report.provenButBlocked.push(identifier);
         continue;
       }
@@ -916,11 +1033,23 @@ export async function sweepOnce(options = {}) {
         if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
         if (usage === 'retry') {
           const checked = await checkWake(issue, { run });
-          if (!checked) continue;
+          if (!checked) {
+            report.usageChecksUnavailable.push(identifier);
+            continue;
+          }
           if (decideUsageRetry(checked.run, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name) !== 'retry') {
             hold(issue, 'quota_evidence_changed');
             continue;
           }
+          const matchesHold = row => Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+            !trackingOnly(row) && row.statusVersion === issue.statusVersion && Boolean(row.assigneeAgentId) &&
+            row.assigneeUserId === null && row.checkoutRunId === null && row.executionRunId === null && row.executionLockedAt === null &&
+            row.metadata?.usageHold?.statusVersion === issue.statusVersion && row.metadata.usageHold.runId === run.id;
+          if (matchesHold(issue) && matchesHold(checked.current)) {
+            report.usageRetries.push({ identifier, attempt: (priorRetry?.count || 0) + 1 });
+            if (options.applyUsageRetry) report.usageRetryReconciliation.push({ identifier, issueId: issue.id,
+              runId: run.id, statusVersion: issue.statusVersion, reason: 'legacy_usage_retry_requires_atomic_hold' });
+          } else if (issue.metadata?.usageHold) report.usageChecksUnavailable.push(identifier);
           reconcileWake(checked.current, 'usage_retry', checked.run.id);
         }
         if (usage) continue;

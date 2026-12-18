@@ -108,9 +108,15 @@ test('blocked proof must come from the assignee after the latest recorded checko
   const newProof = { ...oldProof, createdAt: '2026-12-12T05:10:00Z' };
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [oldProof, { ...newProof, authorAgentId: 'other' }]), false);
   assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{ ...newProof, deletedAt: '2026-12-12T05:30:00Z' }]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [newProof]), false);
+  const verified = { ...newProof, createdByRunId: 'cleared', body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
+  assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [verified]), true);
+  for (const change of [{authorAgentId:'other'}, {createdByRunId:'prior'}, {createdAt:oldProof.createdAt}, {deletedAt:newProof.createdAt}, {body:'[PROOF] passed'}]) {
+    assert.equal(hasAssigneeProofSinceCheckout(issue, activity, [{...verified, ...change}]), false);
+  }
   assert.equal(hasAssigneeProofSinceCheckout({ ...issue, status: 'todo' }, activity, [newProof]), false);
-  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), true);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [oldProof]), false);
+  assert.equal(hasAssigneeProofSinceCheckout(issue, [], [verified]), false);
 });
 
 
@@ -141,6 +147,140 @@ async function mockSweep(t, routes = {}) {
 }
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
+
+test('old quota failures and overdue labels cannot reopen unrelated or changed holds', async t => {
+  const quota = { ...run, error: 'Usage limit reached; resets 05:20Z' };
+  for (const runs of [[], [quota]]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [{ ...blockedIssue, labels:['deferred-until:2026-12-11'] }],
+      '/api/issues/task-1/runs': runs,
+      '/api/issues/task-1': { ...blockedIssue, statusVersion: 5 },
+    });
+    await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(writes(), []);
+  }
+});
+
+const held = { ...blockedIssue, statusVersion:4, executionRunId:null, checkoutRunId:null, executionLockedAt:null,
+  assigneeUserId:null, metadata:{ usageHold:{runId:run.id,statusVersion:4} } };
+
+const checkout = { action: 'issue.checked_out', createdAt: '2026-12-12T04:00:00Z', runId: run.id };
+const receipt = { authorAgentId: 'agent', createdByRunId: run.id, createdAt: '2026-12-12T04:10:00Z',
+  body: '[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment' };
+
+function blockedSweep(t, { activity = [], comments = [], issue = held, detail = issue, runs } = {}) {
+  return mockSweep(t, {
+    '/api/companies/company/issues': [issue],
+    '/api/issues/task-1': detail,
+    '/api/issues/task-1/activity': activity,
+    '/api/issues/task-1/comments': comments,
+    '/api/issues/task-1/runs': runs ?? [{ ...run, error: 'Usage limit reached; resets 05:20Z' }],
+  });
+}
+for (const [label, input] of Object.entries({
+  rotated: {runs:[{id:'new'},run]}, missing:{runs:[]}, malformed:{runs:[{}]},
+  version:{detail:{...held,statusVersion:5}}, unknown:{detail:{...held,statusVersion:null}},
+  reassigned:{detail:{...held,assigneeAgentId:'other'}}, locked:{detail:{...held,executionRunId:'other'}},
+  edited:{detail:{...held,title:'New assignment'}},
+})) test(`blocked stale proof: ${label}`, async t => {
+  const { options, writes } = await blockedSweep(t, {activity:[checkout],comments:[receipt],...input});
+  const report = await sweepOnce({...options,applyUsageRetry:true});
+  assert.deepEqual(report.proofChecksUnavailable,[held.identifier]);
+  assert.deepEqual(report.provenButBlocked,[]);
+  assert.deepEqual(report.usageRetries,[]);
+  assert.deepEqual(writes(),[]);
+});
+
+test('blocked sweep holds unknown checkout provenance before issue run lookup', async t => {
+  for (const [name, evidence] of Object.entries({
+    latest: { activity: [checkout, { ...checkout, createdAt: '2026-12-12T04:05:00Z', runId: null }] },
+    tied: { activity: [checkout, { ...checkout, runId: null }] },
+    undated: { activity: [checkout, { ...checkout, createdAt: null }] },
+    conflicting: { activity: [checkout, { ...checkout, details: { checkoutRunId: 'other-run' } }] },
+    'conflicting tied checkouts': { activity: [checkout, { ...checkout, runId: 'other-run' }] },
+    'undated board lock': { issue: { ...held, checkoutRunId: run.id }, activity: [checkout] },
+    'undated historical lock': { activity: [checkout, { action: 'issue.updated', details: { _previous: { checkoutRunId: 'other-run' } } }] },
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = await blockedSweep(t, evidence);
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
+      assert.deepEqual(report.provenButBlocked, []);
+      assert.deepEqual(report.usageRetries, []);
+      assert.deepEqual(report.usageRetryReconciliation, []);
+      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep rejects incomplete proof lists before issue run lookup', async t => {
+  for (const [name, evidence] of Object.entries({
+    'missing activity list': { activity: {} },
+    'more activity': { activity: { items: [checkout], hasMore: true } },
+    'next activity cursor': { activity: { items: [checkout], nextCursor: 'another-page' } },
+    'incomplete comments': { comments: { items: [], complete: false } },
+    'short comments list': { comments: { items: [], totalCount: 1 } },
+    'paged comments': { comments: { items: [], pagination: { page: 2 } } },
+    'partially fetched comments': { comments: { comments: [], meta: { partial: true } } },
+    'last comments page only': { comments: { items: [], hasPreviousPage: true, hasNextPage: false } },
+    'different comment lists': { comments: { items: [], comments: [receipt] } },
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = await blockedSweep(t, evidence);
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, [held.identifier]);
+      assert.deepEqual(report.usageRetries, []);
+      assert.ok(!requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep recognizes proof from complete arrays, items and comments lists', async t => {
+  const olderUnknown = { ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null };
+  for (const [name, comments] of Object.entries({ array: [receipt], items: { items: [receipt] }, comments: { comments: [receipt], total: 1 } })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = await blockedSweep(t, { activity: { items: [olderUnknown, checkout] }, comments });
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.provenButBlocked, [held.identifier]);
+      assert.deepEqual(report.proofChecksUnavailable, []);
+      assert.deepEqual(requests.map(([, path]) => path).filter(p => /^\/api\/issues\/task-1(\/runs)?$/.test(p)), ['/api/issues/task-1/runs','/api/issues/task-1']);
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('blocked sweep preserves valid retry controls when no assignment proof is found', async t => {
+  for (const [name, activity] of Object.entries({
+    'no recorded checkout': [],
+    'older unknown checkout': [{ ...checkout, createdAt: '2026-12-12T03:00:00Z', runId: null }, checkout],
+  })) {
+    await t.test(name, async t => {
+      const { options, requests, writes } = await blockedSweep(t, { activity, comments: { comments: [] } });
+      const report = await sweepOnce({ ...options, applyUsageRetry: true });
+      assert.deepEqual(report.proofChecksUnavailable, []);
+      assert.ok(requests.some(([, path]) => path === '/api/issues/task-1/runs'));
+      assert.deepEqual(report.usageRetries, [{ identifier: held.identifier, attempt: 1 }]);
+      assert.deepEqual(report.usageRetryReconciliation, [{ identifier: held.identifier, issueId: held.id,
+        runId: run.id, statusVersion: held.statusVersion, reason: 'legacy_usage_retry_requires_atomic_hold' }]);
+      assert.deepEqual(writes(), []);
+    });
+  }
+});
+
+test('changed version or active ownership supersedes even a matching usage hold', async t => {
+  for (const after of [{ ...held, statusVersion:5 }, { ...held, checkoutRunId:'new' }, {}]) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [held], '/api/issues/task-1':after,
+      '/api/issues/task-1/runs': [{ ...run, error:'Usage limit reached; resets 05:20Z' }],
+    });
+    const report = await sweepOnce({ ...options, applyUsageRetry:true });
+    assert.deepEqual(report.usageChecksUnavailable, ['JOSA-1']);
+    assert.deepEqual(report.usageRetryReconciliation, []);
+    assert.deepEqual(writes(), []);
+  }
+});
 
 test('timeouts never replay, even with quota text or a due defer label', async (t) => {
   const limited = { ...run, status: 'timed_out', error: 'HTTP 429; retry after 1 minute' };
@@ -432,83 +572,103 @@ test('expired blocked leases are report-only, including when a replacement exist
   assert.deepEqual(writes(), []);
 });
 
+// Stored-proof close (#27/#48) combined with JOSA-543's run-bound evidence: the board lock, the latest
+// checkout and the issue's latest run all name one run, and the proof comes from that run.
+const lockedAt = '2026-12-12T03:00:00Z';
+const lockedRun = 'run-locked';
+const lockedIssue = (id) => ({ ...blockedIssue, id, identifier: id, statusVersion: 3,
+  checkoutRunId: lockedRun, executionRunId: lockedRun, executionLockedAt: lockedAt });
+const lockedCheckout = { action: 'issue.checked_out', createdAt: lockedAt, runId: lockedRun };
+const stalled = (createdAt) => ({
+  authorType: 'system', createdAt,
+  metadata: { recovery: {
+    kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
+  } },
+});
+const fromRun = (authorAgentId, body, createdAt, createdByRunId = lockedRun) => ({ authorAgentId, body, createdAt, createdByRunId });
+
 test('proven closure defaults to preview and reuses stored proof without posting a comment', async (t) => {
-  const timestamp = '2026-12-12T04:00:00Z';
-  const comment = (authorAgentId, body) => ({ authorAgentId, body, createdAt: timestamp });
-  const recovery = {
-    authorType: 'system', createdAt: timestamp,
-    metadata: { recovery: {
-      kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
-    } },
-  };
-  const valid = '[agent] ACK\n[PROOF] command=check exit_code=0 scope=assignment';
+  const ack = fromRun('agent', '[agent] ACK', '2026-12-12T03:30:00Z');
+  const comment = (authorAgentId, body, runId) => fromRun(authorAgentId, body, '2026-12-12T04:00:00Z', runId);
+  const recovery = stalled('2026-12-12T04:00:00Z');
+  const valid = '[PROOF] command=check exit_code=0 scope=assignment';
   const fixtures = [
-    ['accepted', [recovery, comment('agent', valid)]],
-    ['invalid', [recovery, comment('agent', 'ACK\n[PROOF] command=check exit_code=1 scope=assignment')]],
-    ['other-author', [recovery, comment('agent', 'ACK'), comment('other', valid)]],
-    ['no-ack', [recovery, comment('agent', '[PROOF] command=check exit_code=0 scope=assignment')]],
-    ['unscoped', [recovery, comment('agent', '[agent] ACK\n[PROOF] command=check exit_code=0')]],
-    ['no-stall', [comment('agent', valid)]],
-    ['refused', [comment('agent', valid + '\nClose was refused: missing_issue_wide_proof')]],
+    ['accepted', [recovery, ack, comment('agent', valid)]],
+    ['invalid', [recovery, ack, comment('agent', '[PROOF] command=check exit_code=1 scope=assignment')]],
+    ['other-author', [recovery, ack, comment('other', valid)]],
+    ['no-ack', [recovery, comment('agent', valid)]],
+    ['unscoped', [recovery, ack, comment('agent', '[PROOF] command=check exit_code=0')]],
+    ['no-stall', [ack, comment('agent', valid)]],
+    ['refused', [ack, comment('agent', valid + '\nClose was refused: missing_issue_wide_proof')]],
+    // Valid stored proof since the checkout, but posted by another run: never closed automatically.
+    ['other-run', [recovery, ack, comment('agent', valid, 'run-other')]],
+    // The issue's latest run is no longer the checkout run that posted the proof.
+    ['rotated', [recovery, ack, comment('agent', valid)]],
   ];
-  const issues = fixtures.map(([id]) => ({ ...blockedIssue, id, identifier: id }));
-  const routes = {
-    '/api/companies/company/issues': issues,
-    '/api/issues/accepted': ({ method }) => ({ id: 'accepted', status: 'done', statusCode: method === 'PATCH' ? 204 : 200 }),
-    '/api/issues/refused': { statusCode: 409, status: 'blocked' },
-  };
-  for (const [id, comments] of fixtures) routes[`/api/issues/${id}/comments`] = comments;
+  const issues = fixtures.map(([id]) => lockedIssue(id));
+  const routes = { '/api/companies/company/issues': issues };
+  for (const [id, comments] of fixtures) {
+    const row = lockedIssue(id);
+    routes[`/api/issues/${id}/activity`] = [lockedCheckout];
+    routes[`/api/issues/${id}/comments`] = comments;
+    routes[`/api/issues/${id}/runs`] = id === 'rotated' ? [{ id: 'run-new' }, { id: lockedRun }] : [{ id: lockedRun }];
+    routes[`/api/issues/${id}`] = ({ method }) => method === 'GET' ? row : { status: id === 'accepted' ? 'done' : 'blocked' };
+  }
   const { options, writes } = await mockSweep(t, routes);
   const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
   assert.deepEqual(preview.provenCloseCandidates, ['accepted', 'refused']);
-  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id));
-  // Valid proof without scope=assignment is reported with its reason and never closed.
-  assert.deepEqual(preview.provenCloseIneligible, [{ identifier: 'unscoped', reason: 'unscoped_assignee_proof' }]);
+  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id).filter((id) => id !== 'rotated'));
+  assert.deepEqual(preview.proofChecksUnavailable, ['rotated']);
+  // Valid proof without scope=assignment, or not bound to the latest run, is reported with its reason and never closed.
+  assert.deepEqual(preview.provenCloseIneligible, [
+    { identifier: 'unscoped', reason: 'unscoped_assignee_proof' },
+    { identifier: 'other-run', reason: 'proof_not_bound_to_latest_run' },
+    { identifier: 'rotated', reason: 'proof_not_bound_to_latest_run' },
+  ]);
   assert.deepEqual(writes(), []);
 
   const result = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
   assert.deepEqual(result.provenClosed, []);
   assert.deepEqual(result.provenButBlocked, preview.provenButBlocked);
-  assert.deepEqual(result.pendingReconciliation.map(x => x.reason), ['atomic_close_unavailable', 'atomic_close_unavailable']);
+  assert.deepEqual(result.pendingReconciliation.map(x => x.reason), ['execution_locked', 'execution_locked']);
   assert.deepEqual(writes(), []);
 });
 
 test('proven closure ignores ACK and proof from before the latest checkout or reassignment', async (t) => {
-  const recovery = (createdAt) => ({
-    authorType: 'system', createdAt,
-    metadata: { recovery: {
-      kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent',
-    } },
-  });
-  const evidence = (createdAt) => ({
-    authorAgentId: 'agent', createdAt, body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
-  });
+  const evidence = (createdAt) => [
+    fromRun('agent', 'ACK', new Date(Date.parse(createdAt) - 10 * 60_000).toISOString()),
+    fromRun('agent', '[PROOF] command=check exit_code=0 scope=assignment', createdAt),
+  ];
   const fixtures = [
-    ['current', [], [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T05:00:00Z')]],
-    ['old-checkout', [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }],
-      [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
-    ['reassigned', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+    ['current', [lockedCheckout], [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T05:00:00Z')]],
+    ['old-checkout', [lockedCheckout, { ...lockedCheckout, createdAt: '2026-12-12T04:30:00Z' }],
+      [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
       details: { changes: { assigneeAgentId: { from: 'previous', to: 'agent' } } } }],
-    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
-    ['reassigned-previous', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['reassigned-previous', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
       details: { _previous: { assigneeAgentId: 'previous' } } }],
-    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
-    ['unrelated-update', [{ action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
+    ['unrelated-update', [lockedCheckout, { action: 'issue.updated', createdAt: '2026-12-12T04:30:00Z',
       details: { _previous: { assigneeAgentId: 'agent', status: 'in_progress' } } }],
-    [recovery('2026-12-12T05:00:00Z'), evidence('2026-12-12T04:00:00Z')]],
+    [stalled('2026-12-12T05:00:00Z'), ...evidence('2026-12-12T04:00:00Z')]],
   ];
   const routes = {
-    '/api/companies/company/issues': fixtures.map(([id]) => ({ ...blockedIssue, id, identifier: id })),
+    '/api/companies/company/issues': fixtures.map(([id]) => ({ ...lockedIssue(id),
+      ...(id === 'old-checkout' ? { executionLockedAt: '2026-12-12T04:30:00Z' } : {}) })),
   };
   for (const [id, activity, comments] of fixtures) {
     routes[`/api/issues/${id}/activity`] = activity;
     routes[`/api/issues/${id}/comments`] = comments;
+    routes[`/api/issues/${id}/runs`] = [{ id: lockedRun }];
+    routes[`/api/issues/${id}`] = routes['/api/companies/company/issues'].find((issue) => issue.id === id);
   }
   const { options, writes } = await mockSweep(t, routes);
   const preview = await sweepOnce({ ...options, dryRun: true, applyProvenClose: true });
   assert.deepEqual(preview.provenCloseCandidates, ['current', 'unrelated-update']);
   assert.deepEqual(preview.provenCloseIneligible, ['old-checkout', 'reassigned', 'reassigned-previous']
     .map((identifier) => ({ identifier, reason: 'stale_assignee_proof' })));
+  assert.deepEqual(preview.provenButBlocked, fixtures.map(([id]) => id));
   assert.deepEqual(writes(), []);
 });
 
@@ -590,9 +750,17 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.match(body, /Blocked more than 3 days\n- JOSA-2/);
   assert.match(body, /Useful idea/);
   assert.match(body, /AUD 45\.00 \/ AUD 60\.00 — 75% warning/);
+  assert.match(body, /Held for review\n- None\n/);
   assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
   await sweepOnce(input);
   assert.deepEqual(writes().map(([method, url]) => [method, url]), [['PUT', route]]);
+});
+
+test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
+  const body = formatMorningBrief({ issues: [], completed: [], failures: [], agents: [], nowMs: Date.parse('2026-12-12T23:00:00Z'),
+    held: { assignmentEvidence: ['JOSA-1', 'JOSA-1', 'Patient: Jane Citizen'], usageRetryReconciliation: ['JOSA-2'] } });
+  assert.match(body, /## Held for review\n- Assignment evidence reported while blocked, needs review — JOSA-1\n- Usage retry held for reconciliation — JOSA-2\n/);
+  assert.doesNotMatch(body, /Jane Citizen/);
 });
 
 test('reconciles an existing daily document after losing local state', async (t) => {
@@ -672,16 +840,20 @@ test('a dripping response body cannot outlast the request deadline', async (t) =
   assert.deepEqual(writes(), []);
 });
 test('stored proof never overrides a lease, execution lock or recovery hold', async (t) => {
-  const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier: id }));
-  issues[1].executionLockedAt = '2026-12-12T04:00:00Z';
+  const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier:id, statusVersion:3 }));
+  issues[1].executionLockedAt = lockedAt;
+  issues[1].executionRunId = lockedRun;
   issues[2].activeRecoveryAction = { status: 'active' };
-  const proof = { authorAgentId: 'agent', createdAt: '2026-12-12T04:00:00Z', body:
-    '[agent] ACK\n[PROOF] command=check exit_code=0 scope=assignment\nClose was refused: missing_issue_wide_proof' };
-  const { options, writes } = await mockSweep(t, {
-    '/worker-leases/status': { activeLeases: [{ issueId: 'leased', leaseId: 'current', expiresAt: at('06:00:00') }] },
-    '/api/companies/company/issues': issues,
-    ...Object.fromEntries(issues.map(({ id }) => [`/api/issues/${id}/comments`, [proof]])),
-  });
+  const routes = { '/worker-leases/status': { activeLeases: [{ issueId: 'leased', leaseId: 'current', expiresAt: at('06:00:00') }] },
+    '/api/companies/company/issues': issues };
+  for (const row of issues) {
+    const path = `/api/issues/${row.id}`;
+    routes[path] = row;
+    routes[path+'/activity'] = [lockedCheckout];
+    routes[path+'/runs'] = [{id:lockedRun}];
+    routes[path+'/comments'] = [stalled('2026-12-12T04:00:00Z'),fromRun('agent','[agent] ACK','2026-12-12T03:30:00Z'),fromRun('agent','[PROOF] command=check exit_code=0 scope=assignment','2026-12-12T04:00:00Z')];
+  }
+  const {options,writes} = await mockSweep(t,routes);
   const report = await sweepOnce({ ...options, applyProvenClose: true, closeOnly: true });
   assert.deepEqual(writes(), []);
   assert.deepEqual(report.provenClosed, []);
@@ -726,4 +898,15 @@ test('old canaries are report-only, including canaries also marked as test', asy
     assert.deepEqual(report.staleCanaryCandidates, ['label', 'metadata']);
     assert.deepEqual(report.expiredTests, []);
   }
+});
+test('test expiry never cancels a tracking-only issue', async (t) => {
+  const held = { id: 'held', title: '[test] sample', status: 'blocked', createdAt: '2026-12-11T05:20:00Z',
+    kvLabels: { 'tracking-only': 'true' } };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [held],
+    '/api/issues/held': held,
+  });
+  const result = await sweepOnce({ ...options, nowMs: at('05:20:00'), writerKey: 'synthetic' });
+  assert.deepEqual(result.expiredTests, []);
+  assert.deepEqual(writes(), []);
 });

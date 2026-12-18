@@ -74,7 +74,7 @@ async function main() {
       let s;
       try { s = await call("GET", path, undefined, stop.signal); }
       catch { stop.signal.throwIfAborted(); }
-      if (s?.status === 404) {
+      if (s?.status === 404 || s?.status === 409) {
         // A missing in-memory record does not prove the worker stopped.
         log("run status lost; outcome unknown, reconciliation required; not resubmitting");
         return 4;

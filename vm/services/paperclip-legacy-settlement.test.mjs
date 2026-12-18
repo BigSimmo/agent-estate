@@ -29,7 +29,7 @@ async function fixture(t, reply, intercept, { persisted = true } = {}) {
   const upstream = createServer(async (req, res) => {
     const json = (value, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.method === 'GET') return json(req.url === issuePath ? issue :
-      req.url === '/api/issues?status=todo%2Cin_review' ? [issue] : []);
+      req.url === '/api/issues?status=todo' ? [issue] : []);
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
@@ -158,37 +158,11 @@ test('legacy PC does not unlock if the replay hold cannot survive a restart', as
   assert.equal(f.writes.length, 1);
 });
 
-test('explicit admin release refuses empty/unchanged replies, revokes only on verified unlock', async (t) => {
-  let mode = 'empty';
-  const f = await fixture(t, ({ issue }) => mode === 'empty' ? { status: 200, body: {} }
-    : mode === 'unchanged' ? { status: 200, body: { issue } } : null);
-  const release = () => f.call('/admin/force-release', { leaseId: f.lease.leaseId });
-  assert.equal((await release()).status, 502);
-  assert.equal((await f.action('heartbeat')).status, 200);
-  mode = 'unchanged';
-  assert.equal((await release()).status, 502);
-  assert.equal((await f.action('heartbeat')).status, 200);
-  mode = 'confirmed';
-  const result = await release();
-  assert.equal(result.status, 200);
-  assert.equal(result.json.revokedLeaseId, f.lease.leaseId);
-  assert.deepEqual(result.json.disposition, { issueId: 'fixture', status: 'in_progress', unlocked: true });
-  assert.equal((await f.action('heartbeat')).status, 409);
-  f.markEligible();
-  assert.equal((await f.poll()).json.lease, null);
-  assert.equal(f.writes.length, 4);
-});
-
-test('legacy complete requires explicit status and verifies that exact disposition', async (t) => {
-  const f = await fixture(t, ({ issue }) => ({ status: 200, body: { issue } }));
-  assert.equal((await f.action('complete', { exitCode: 0 })).status, 400);
-  assert.equal((await f.action('complete', { status: 'in_progress' })).status, 502);
-  assert.equal(f.writes.length, 1, 'no PATCH for unchanged requested status');
-  assert.equal((await f.action('complete', { status: 'done' })).status, 502);
-  assert.equal((await f.action('heartbeat')).status, 200);
-  const g = await fixture(t);
-  const settled = await g.action('complete', { status: 'done' });
-  assert.equal(settled.status, 200);
-  assert.deepEqual(settled.json.disposition, { issueId: 'fixture', status: 'done', unlocked: true });
-  assert.equal((await g.action('heartbeat')).status, 410);
+test('legacy admin and status PATCH cannot release ownership without atomic proof', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.call('/admin/force-release', {leaseId:f.lease.leaseId})).status,409);
+  assert.equal((await f.action('complete', {exitCode:0})).status,400);
+  for (const status of ['in_progress','done']) assert.equal((await f.action('complete',{status})).status,409);
+  assert.equal(f.writes.length,1);
+  assert.equal((await f.action('heartbeat')).status,200);
 });
