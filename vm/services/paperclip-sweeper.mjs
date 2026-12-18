@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
-// - Expired lease -> POST /admin/force-release -> requeue
+// - Expired lease -> report for ownership reconciliation, never force release
 // - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - deferred-until:YYYY-MM-DD unsnooze
@@ -16,6 +16,16 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
+import { reconcileShadow } from './paperclip-shadow.mjs';
+import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
+
+function trackingOnly(issue) {
+  return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
+
+export { reconcileShadow };
 
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -180,6 +190,34 @@ export function selectWeeklyDoneSpotAudit(issues, nowMs = Date.now(), rng = Math
 // ---------------------------------------------------------------------------
 
 export const OPEN_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
+export const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE = 5;
+export const DEFAULT_CONTINUATION_WINDOW_MS = 6 * HOUR_MS;
+
+export function resolveMaxContinuationsPerIssue(options = {}, env = process.env) {
+  const raw = options.maxContinuationsPerIssue ?? env?.PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  return Math.floor(n);
+}
+
+export function countRecentIssueRuns(runs, issueId, windowMs = DEFAULT_CONTINUATION_WINDOW_MS, nowMs = Date.now()) {
+  if (!Array.isArray(runs) || !issueId) return 0;
+  const cutoff = nowMs - Math.max(60_000, Number(windowMs) || DEFAULT_CONTINUATION_WINDOW_MS);
+  let count = 0;
+  for (const r of runs) {
+    const iid = r?.issueId || r?.contextSnapshot?.issueId;
+    if (iid !== issueId) continue;
+    const rawTs = r?.createdAt ?? r?.startedAt ?? r?.finishedAt ?? r?.updatedAt;
+    if (!rawTs) {
+      count += 1;
+      continue;
+    }
+    const ts = typeof rawTs === 'number' ? rawTs : Date.parse(rawTs);
+    if (Number.isFinite(ts) && ts >= cutoff) count += 1;
+  }
+  return count;
+}
 // Interactive seats, agents that must be re-paired first, and paused agents are never auto-woken.
 export const NO_REWAKE_AGENT_NAMES = new Set(['claude-desktop', 'dot', 'grokbot']);
 export const STALE_HOURS = {
@@ -317,9 +355,64 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 }
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
-  return issue.status === 'blocked' && !!issue.assigneeAgentId &&
-    commentsSinceCheckout(issue, activity, comments).some((comment) =>
-      comment.authorAgentId === issue.assigneeAgentId && comment.body?.includes('[PROOF]'));
+  return Boolean(checkAssigneeProof(issue, activity, comments));
+}
+
+// null means the latest checkout cannot be established, not that proof is absent.
+function checkAssigneeProof(issue, activity, comments) {
+  if (issue.status !== 'blocked' || !issue.assigneeAgentId) return false;
+  const boardRuns = [issue.executionRunId, issue.checkoutRunId].filter(id => id != null);
+  const checkouts = [];
+  const addCheckout = (at, ...ids) => checkouts.push([typeof at === 'string' ? Date.parse(at) : NaN, ids.filter(id => id != null)]);
+  if (issue.executionLockedAt != null || boardRuns.length) addCheckout(issue.executionLockedAt, ...boardRuns);
+  for (const event of activity) {
+    if (event?.action === 'issue.checked_out') addCheckout(event.createdAt, event.details?.checkoutRunId, event.runId);
+    // A status change can clear the checkout and record its old lock timestamp.
+    const changes = event?.details?.changes;
+    const previous = event?.details?._previous;
+    const times = [changes?.executionLockedAt?.from, previous?.executionLockedAt].filter(at => at != null);
+    const ids = [previous?.checkoutRunId, changes?.checkoutRunId?.from].filter(id => id != null);
+    for (const at of times) addCheckout(at, ...ids);
+    if (!times.length && ids.length) addCheckout(null, ...ids);
+  }
+  if (!checkouts.length) return false;
+  if (checkouts.some(([at]) => !Number.isFinite(at))) return null;
+  const lastCheckout = checkouts.reduce((max, [at]) => Math.max(max, at), -Infinity);
+  if (Date.parse(issue.createdAt) > lastCheckout) return null;
+  const latest = checkouts.filter(([at]) => at === lastCheckout);
+  // An unidentified latest checkout may be a different run, even when its timestamp ties the board lock.
+  if (latest.some(([, ids]) => !ids.length)) return null;
+  const runs = new Set(latest.flatMap(([, ids]) => ids));
+  if (runs.size !== 1) return null;
+  const [runId] = runs;
+  if (typeof runId !== 'string' || !runId.trim() || boardRuns.some(id => id !== runId)) return null;
+  // Like the stored-proof close (#27/#48), a reassignment also starts a new assignment.
+  const newest = commentsSinceCheckout(issue, activity, comments).filter(comment => {
+    const authors = [comment?.authorAgentId, comment?.derivedAuthorAgentId].filter(id => id != null);
+    const origins = [comment?.createdByRunId, comment?.derivedCreatedByRunId].filter(id => id != null);
+    return !comment?.deletedAt && !comment?.authorUserId && authors.length && authors.every(id => id === issue.assigneeAgentId) &&
+      origins.length && origins.every(id => id === runId) && Date.parse(comment.createdAt) >= lastCheckout;
+  }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return newest.length > 0 && newest.filter(comment => Date.parse(comment.createdAt) === Date.parse(newest[0].createdAt))
+    .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId)) ? runId : false;
+}
+
+function completeProofList(response, endpoint) {
+  if (response?.statusCode !== 200) return null;
+  const body = response.json;
+  if (Array.isArray(body)) return body;
+  if (!body || (Object.hasOwn(body, endpoint) && Object.hasOwn(body, 'items'))) return null;
+  const rows = body[endpoint] ?? body.items;
+  if (!Array.isArray(rows)) return null;
+  for (const meta of [body, body.meta]) {
+    if (!meta) continue;
+    if (meta.ok === false || meta.complete === false || meta.incomplete || meta.partial || meta.truncated ||
+        meta.pagination || meta.pageInfo || meta.hasMore || meta.hasNextPage || meta.hasPreviousPage || meta.has_more ||
+        meta.next || meta.nextCursor || meta.next_cursor || meta.nextPage || meta.nextPageToken || meta.links?.next || meta.links?.prev ||
+        [meta.cursor, meta.page, meta.offset, meta.limit, meta.totalPages].some(value => value != null) ||
+        [meta.total, meta.totalCount].some(total => total != null && total !== rows.length)) return null;
+  }
+  return rows;
 }
 
 function hasStalledClosure(issue, comments) {
@@ -447,7 +540,7 @@ function proofReference(comments, issue, since, nowMs) {
   });
 }
 
-export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs }) {
+export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
   const counts = new Map();
@@ -477,6 +570,12 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
     .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
   section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
+  // JOSA-543 sweeper holds (formerly in the 08:30 digest): identifiers only, never comment text.
+  const heldIds = (ids) => [...new Set((ids || []).filter((id) => /^[A-Z0-9-]+$/i.test(id ?? '')))];
+  section('Held for review', [
+    ['Assignment evidence reported while blocked, needs review', heldIds(held.assignmentEvidence)],
+    ['Usage retry held for reconciliation', heldIds(held.usageRetryReconciliation)],
+  ].filter(([, ids]) => ids.length).map(([label, ids]) => `- ${label} — ${ids.join(', ')}`));
   section('Done since yesterday', completed.filter((item) => item.at >= yesterday).map((item) => `- ${doneLine(item)}`));
 
   if (dayOfWeek === 0) {
@@ -552,7 +651,10 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
     }
   }
   report.morningBrief = formatMorningBrief({ issues: current, completed, failures, agents,
-    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs });
+    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs, held: {
+      assignmentEvidence: report.provenButBlocked,
+      usageRetryReconciliation: report.usageRetryReconciliation.map((entry) => entry.identifier),
+    } });
   if (dryRun) return;
 
   // A date-specific key and create-only revision reconcile retries after an uncertain response.
@@ -568,6 +670,10 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
 }
 
 export async function sweepOnce(options = {}) {
+  // Shadow mode is disjoint from recovery: no API calls, state, or notifications.
+  if (Object.hasOwn(options, 'shadowSnapshot')) {
+    return { shadow: reconcileShadow(options.shadowSnapshot, options.nowMs ?? Date.now()) };
+  }
   const paperclipHost = options.paperclipHost ?? '127.0.0.1';
   const paperclipPort = options.paperclipPort ?? 3101;
   const sidecarHost = options.sidecarHost ?? '127.0.0.1';
@@ -590,6 +696,7 @@ export async function sweepOnce(options = {}) {
     forceReleased: [],
     requeued: [],
     usageRetries: [],
+    usageRetryReconciliation: [],
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
     provenButBlocked: [],
@@ -605,21 +712,19 @@ export async function sweepOnce(options = {}) {
     expiredTests: [],
     testExpiryFailures: [],
     spotAuditIds: [],
+    continuationCapHit: [],
+    continuationCapFailures: [],
   };
 
-  // 1. Check expired leases from sidecar -> POST /admin/force-release -> requeue
-  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders);
-  const activeLeases = Array.isArray(statusRes.json?.activeLeases) ? statusRes.json.activeLeases : [];
-  const expiredLeases = activeLeases.filter((lease) => lease.expiresAt <= nowMs);
-  const releaseExpiredLease = async (lease) => {
-    report.forceReleased.push(lease.leaseId);
-    if (dryRun) return;
-    await httpJson(sidecarHost, sidecarPort, 'POST', '/admin/force-release', sidecarHeaders, {
-      leaseId: lease.leaseId,
-      issueId: lease.issueId,
-      reason: 'sweeper_expired_lease',
-    });
-  };
+  // Expiry is evidence for reconciliation, not authority to release a newer run.
+  // Only a recovery transaction that locks and checks ownership can safely do that.
+  const statusRes = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders).catch(() => null);
+  const rows = statusRes?.json?.activeLeases;
+  report.leaseStatusUnknown = statusRes?.statusCode !== 200 || !Array.isArray(rows) ||
+    rows.some(row => !row?.issueId || !Number.isFinite(row.expiresAt));
+  const activeLeases = report.leaseStatusUnknown ? [] : rows;
+  const leased = new Set(activeLeases.map(row => row.issueId));
+  report.expiredLeaseIssues = [...new Set(activeLeases.filter(row => row.expiresAt <= nowMs).map(row => row.issueId))];
   // 2. Fetch OPEN issues only (done/cancelled are fetched separately, only for the Sunday spot-audit)
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
@@ -646,7 +751,8 @@ export async function sweepOnce(options = {}) {
     return asList(result);
   };
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
-  const expiring = open.filter((issue) => expiredTest(issue, nowMs));
+  // Tracking-only issues allow no automatic closure, so test expiry leaves them alone.
+  const expiring = open.filter((issue) => expiredTest(issue, nowMs) && !trackingOnly(issue));
   const expiringIds = new Set(expiring.map((issue) => issue.id));
   const issues = open.filter((issue) => !expiringIds.has(issue.id));
   for (const issue of expiring) {
@@ -659,7 +765,7 @@ export async function sweepOnce(options = {}) {
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
-      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs)) continue;
+      if (current.json?.id !== issue.id || !expiredTest(current.json, nowMs) || trackingOnly(current.json)) continue;
       // Paperclip accepts the status and its audit comment in one request.
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
@@ -670,18 +776,7 @@ export async function sweepOnce(options = {}) {
     }
   }
 
-  // Blocked issues use the proof and usage checks below before releasing leases.
-  const blockedIds = new Set(issues.filter((issue) => issue.status === 'blocked').map((issue) => issue.id));
-  for (const lease of expiredLeases) {
-    if (blockedIds.has(lease.issueId) || expiringIds.has(lease.issueId)) continue;
-    await releaseExpiredLease(lease);
-    if (!dryRun) {
-      await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(lease.issueId)}`, authHeaders, {
-        status: 'todo',
-      });
-      report.requeued.push(lease.issueId);
-    }
-  }
+  const held = new Set(issues.filter(trackingOnly).map(i => i.id));
 
   Object.assign(report, staleDigestLists(issues, nowMs));
 
@@ -695,11 +790,18 @@ export async function sweepOnce(options = {}) {
     ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=200`, authHeaders).catch(() => null)
     : null;
   const lastRunByIssue = new Map();
+  const runsByIssue = new Map();
   const runsJson = runsRes?.json;
   for (const r of (Array.isArray(runsJson) ? runsJson : runsJson?.runs || runsJson?.items || [])) {
     const iid = r?.issueId || r?.contextSnapshot?.issueId;
-    if (iid && !lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    if (!iid) continue;
+    if (!lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    const list = runsByIssue.get(iid);
+    if (list) list.push(r);
+    else runsByIssue.set(iid, [r]);
   }
+  const maxContinuations = resolveMaxContinuationsPerIssue(options, process.env);
+  const continuationWindowMs = Number(options.continuationWindowMs ?? process.env.PAPERCLIP_CONTINUATION_WINDOW_MS) || DEFAULT_CONTINUATION_WINDOW_MS;
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
@@ -716,26 +818,90 @@ export async function sweepOnce(options = {}) {
   const newEscalations = [];
 
   for (const issue of issues) {
+    if (held.has(issue.id)) continue;
     if (issue.id === briefIssueId) continue;
+
+    if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
+      const recentRuns = countRecentIssueRuns(runsByIssue.get(issue.id), issue.id, continuationWindowMs, nowMs);
+      if (recentRuns >= maxContinuations) {
+        const identifier = issue.identifier || issue.id;
+        const windowHours = Math.max(1, Math.round(continuationWindowMs / HOUR_MS));
+        const action = `Hard continuation-loop cap hit (${recentRuns} runs in ${windowHours}h, cap ${maxContinuations}); inspect recent runs before resuming.`;
+        if (dryRun) {
+          report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations, dryRun: true });
+        } else {
+          try {
+            const res = await httpJson(
+              paperclipHost,
+              paperclipPort,
+              'PATCH',
+              `/api/issues/${encodeURIComponent(issue.id)}`,
+              authHeaders,
+              { status: 'blocked', unblockDescriptor: { owner: 'board', action } },
+            );
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations });
+            } else {
+              report.continuationCapFailures.push({ id: issue.id, identifier, statusCode: res.statusCode });
+            }
+          } catch (err) {
+            report.continuationCapFailures.push({ id: issue.id, identifier, reason: err?.message || 'patch_failed' });
+          }
+        }
+        continue;
+      }
+    }
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const [activity, comments] = await Promise.all(['activity', 'comments'].map((endpoint) =>
-        httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null)));
+      const [activity, comments] = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
+        const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders).catch(() => null);
+        return completeProofList(response, endpoint);
+      }));
       const identifier = issue.identifier || issue.id;
-      if (![activity, comments].every((response) => response?.statusCode === 200 && Array.isArray(response.json))) {
+      if (!activity || !comments) {
         report.proofChecksUnavailable.push(identifier);
         continue;
       }
-      const currentComments = commentsSinceCheckout(issue, activity.json, comments.json);
-      const stalledClosure = hasStalledClosure(issue, currentComments);
-      // Automatic closure needs ACK and scope=assignment proof since the latest checkout.
+      // #27/#48 stored-proof close: ACK and scope=assignment proof since the latest checkout or reassignment.
       // Unscoped or older proof is reported with its reason and left blocked for review.
-      const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments.json) : null;
+      const currentComments = commentsSinceCheckout(issue, activity, comments);
+      const stalledClosure = hasStalledClosure(issue, currentComments);
+      const refusal = stalledClosure ? storedAssigneeProofRefusal(issue, currentComments, comments) : null;
       if (refusal === 'unscoped_assignee_proof' || refusal === 'stale_assignee_proof') {
         report.provenCloseIneligible.push({ identifier, reason: refusal });
       }
-      if (stalledClosure && findStoredAssigneeProof(issue, currentComments)) {
+      const storedProof = stalledClosure && findStoredAssigneeProof(issue, currentComments);
+      // JOSA-543: the close also needs the assignee's newest comments to carry complete assignment evidence
+      // from the latest checkout's run, re-read against the issue's latest run and unchanged issue row.
+      const unbound = () => {
+        if (storedProof) report.provenCloseIneligible.push({ identifier, reason: 'proof_not_bound_to_latest_run' });
+      };
+      const proof = checkAssigneeProof(issue, activity, comments);
+      if (proof === null) {
+        unbound();
+        report.proofChecksUnavailable.push(identifier);
+        continue;
+      }
+      let bound = false;
+      if (proof) {
+        const read = path => httpJson(paperclipHost, paperclipPort, 'GET', path, authHeaders).catch(() => null);
+        const runs = await read(`${issuePath}/runs`);
+        const latest = runs?.statusCode === 200 && Array.isArray(runs.json) ? runs.json[0] : null;
+        const detail = (latest?.runId ?? latest?.id) === proof ? await read(issuePath) : null;
+        const row = detail?.statusCode === 200 ? detail.json : null;
+        bound = Boolean(row && !trackingOnly(row) && Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          ['id','companyId','status','statusVersion','assigneeAgentId','assigneeUserId','executionRunId',
+           'checkoutRunId','executionLockedAt','title','description'].every(key => row[key] === issue[key]) &&
+          assignmentEvidencePlan(row, proof).digest === assignmentEvidencePlan(issue, proof).digest);
+        if (!bound) {
+          unbound();
+          report.proofChecksUnavailable.push(identifier);
+          continue;
+        }
+      }
+      if (storedProof && !bound) unbound();
+      if (storedProof && bound) {
         report.provenCloseCandidates.push(identifier);
         if (applyProvenClose) {
           // The guard re-reads the stored proof and current assignee before forwarding this status change.
@@ -747,7 +913,7 @@ export async function sweepOnce(options = {}) {
           report.provenCloseRefused.push({ identifier, httpStatus: result.statusCode });
         }
       }
-      if (stalledClosure || hasAssigneeProofSinceCheckout(issue, activity.json, comments.json)) {
+      if (bound || stalledClosure) {
         report.provenButBlocked.push(identifier);
         continue;
       }
@@ -776,6 +942,11 @@ export async function sweepOnce(options = {}) {
       const id = current?.runId || current?.id;
       latestRun = id ? { ...(latestRun?.id === id ? latestRun : {}), ...current, id } : null;
     }
+    if (report.leaseStatusUnknown || leased.has(issue.id) || issue.executionRunId ||
+        issue.checkoutRunId || issue.executionLockedAt || issue.assigneeUserId) {
+      if (issue.status === 'blocked') report.usageChecksUnavailable.push(issue.identifier || issue.id);
+      continue;
+    }
     const priorRetry = state.usageRetries?.[issue.id];
     const usage = issue.status === 'blocked'
       ? decideUsageRetry(latestRun, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name)
@@ -784,31 +955,38 @@ export async function sweepOnce(options = {}) {
       const identifier = issue.identifier || issue.id;
       if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
       if (usage === 'retry') {
+        // A past quota error cannot authorize a new wake. Legacy holds stay parked.
+        const matchesHold = row => row?.id === issue.id && row.status === 'blocked' &&
+          Number.isSafeInteger(issue.statusVersion) && issue.statusVersion >= 0 &&
+          !trackingOnly(row) && row.statusVersion === issue.statusVersion && row.assigneeAgentId === issue.assigneeAgentId &&
+          Boolean(row.assigneeAgentId) && row.assigneeUserId === null && row.executionRunId === null &&
+          row.checkoutRunId === null && row.executionLockedAt === null &&
+          row.metadata?.usageHold?.statusVersion === issue.statusVersion &&
+          row.metadata.usageHold.runId === latestRun.id;
+        if (!matchesHold(issue)) {
+          report.usageChecksUnavailable.push(identifier);
+          continue;
+        }
         const entry = { identifier, attempt: (priorRetry?.count || 0) + 1 };
         report.usageRetries.push(entry);
         if (applyUsageRetry) {
-          // Persist before the write so an interrupted sweep cannot repeat this attempt.
-          state.usageRetries ??= {};
-          state.usageRetries[issue.id] = { count: entry.attempt, runId: latestRun.id };
-          saveSweeperState(stateFile, state);
-          const result = await httpJson(paperclipHost, paperclipPort, 'PATCH',
-            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { status: 'todo' });
-          entry.httpStatus = result.statusCode;
-          if (result.statusCode >= 200 && result.statusCode < 300) {
-            report.requeued.push(issue.id);
+          const fresh = await httpJson(paperclipHost, paperclipPort, 'GET',
+            `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders).catch(() => null);
+          if (fresh?.statusCode !== 200 || !matchesHold(fresh.json)) {
+            report.usageChecksUnavailable.push(identifier);
             continue;
           }
+          // expectedStatusVersion only fences backlog -> todo, not this blocked hold.
+          report.usageRetryReconciliation.push({
+            identifier, issueId: issue.id, runId: latestRun.id, statusVersion: issue.statusVersion,
+            reason: 'legacy_usage_retry_requires_atomic_hold',
+          });
         }
       }
     }
 
-    if (issue.status === 'blocked') {
-      // Clear abandoned checkouts while preserving the blocked status.
-      for (const lease of expiredLeases) {
-        if (lease.issueId === issue.id) await releaseExpiredLease(lease);
-      }
-      if (usage) continue;
-    }
+    // A label alone cannot lift a block or authorize canary cancellation.
+    if (issue.status === 'blocked') continue;
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
@@ -1016,7 +1194,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

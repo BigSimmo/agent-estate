@@ -8,6 +8,7 @@ import {
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
+  isIssueWideLocalProof,
   ownsActiveIssue,
   parseWrapperArgs,
   reportRunResult,
@@ -21,6 +22,19 @@ export function shouldRetryStartFailure(res, runId) {
   // The CLI prints session_id at exit. Only an OS spawn failure proves
   // there was no child to perform work under this Paperclip run ID.
   return UUID_RE.test(runId) && res?.spawnFailed === true && res.exitCode !== 0 && !res.timedOut;
+}
+
+// Process success is not the outcome of the assignment. The shared helper
+// still checks ownership, pending reviews and the server's proof policy.
+export function localOutcome(output, issueId) {
+  const text = String(output ?? '').trim();
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  if (!text || lines.some(line => /^(?:[-•]\s*)?(?:JOSA-\d+\s*[—:–-]\s*)?(?:status\s*:\s*)?(?:blocked|partly done|incomplete|failed|not recovered)\b/i.test(line.replace(/[*`_]/g, '')))) return 'blocked';
+  const status = lines.filter(line => /^status\s*:/i.test(line));
+  const proof = lines.filter(line => /^\[PROOF\]/.test(line));
+  if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
+      lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
+  return isIssueWideLocalProof(proof[0], issueId) ? 'done' : 'in_review';
 }
 
 const HERMES_EXE = "C:\\Users\\joshs\\AppData\\Local\\hermes\\bin\\hermes.exe";
@@ -264,7 +278,8 @@ async function main() {
 
   const childEnv = route.routePresent ? { ...env, ...route.nextEnv } : env;
   const queryFile = path.join(os.tmpdir(), `paperclip-hermes-query-${process.pid}-${Date.now()}.txt`);
-  writeFileSync(queryFile, prompt, "utf8");
+  const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
+  writeFileSync(queryFile, prompt + receipt, "utf8");
   const activeRunId = (process.env.PAPERCLIP_RUN_ID || "").trim();
   const activeAgentId = (process.env.PAPERCLIP_AGENT_ID || "").trim();
   let activeRunFile = "";
@@ -339,25 +354,31 @@ async function main() {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
+    let disposition = effectiveExitCode === 0 && !res.timedOut ? localOutcome(res.stdout, brief.issue.id) : undefined;
     let summary = effectiveExitCode === 0
-      ? `[hermes-local] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
+      ? `[hermes-local] ${disposition === 'done' ? 'Completed run' : 'Run result'}:\n${(res.stdout || "(no stdout)").trim()}`
       : `[hermes-local] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
-      summary = "[hermes-local] Run completed (output redacted by secret/PHI guard).";
+      disposition = 'blocked';
+      summary = "[hermes-local] Run outcome withheld (output redacted by secret/PHI guard).";
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    const trustedIssueProof = disposition === "done"
+      ? String(res.stdout || "").split(/\r?\n/).map((line) => line.trim()).find((line) => isIssueWideLocalProof(line, brief.issue.id))
+      : undefined;
+    reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason },
+      disposition,
+      { wakeReason: brief.wakeReason, trustedIssueProof },
     );
   }
 
-  process.exit(effectiveExitCode);
+  process.exit(effectiveExitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =

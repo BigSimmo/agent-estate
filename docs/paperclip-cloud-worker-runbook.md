@@ -12,7 +12,7 @@ Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on th
 | Rollback switch | sidecar env `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` | `1` (default, also when unset) = the PC worker still claims the cloud seats. `0` = it does not. |
 | Hermes Cloud transport | `vm/worker/adapters/dispatch-cloud.mjs` | Node port of `dispatch-cloud.ps1` + `_dispatch-cloud-api.py`: same guard words and patterns, same still-running/collect logic (PRs 31, 34). SSH over the tailnet to `/opt/data/bin/api-run` with a new dedicated key. No inbox fallback. |
 | OpenClaw Cloud transport | `vm/worker/adapters/watchdog_gw.py` + `pc/adapters/openclaw-dpapi-task.py` | Linux gateway client. Device key and token are root-only files, not DPAPI. |
-| Shared adapters | `pc/adapters/run-hermes-cloud.mjs`, `run-openclaw.mjs`, `paperclip-run-helper.mjs` | Windows paths unchanged; Linux branches added. |
+| Shared adapters | `pc/adapters/run-hermes-cloud.mjs`, `run-openclaw.mjs`, `paperclip-run-helper.mjs` | Windows paths unchanged; Linux branches added. The helper imports `vm/services/paperclip-completion-evidence.mjs` from its own folder, so the installer copies it into the worker adapters folder too. |
 | Install and secrets | `vm/worker/install-worker.sh`, `fetch-cloud-secrets.sh`, `cloud-secrets.map.example`, `systemd/cloud-worker.env.example` | |
 
 Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset) behaviour is exactly as before this change. The PC worker keeps the cloud seats until the cutover step below.
@@ -36,7 +36,7 @@ If a run cannot finish in reasonable time, wait; do not restart over it. Emergen
 ## Install (after approval)
 
 0. Drain all seats (section above). Do not start step 1 until submissions are stopped and `/worker-leases/status` shows no active leases on a recheck. Keep submissions stopped until step 6 is done.
-1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
+1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports, and `paperclip-completion-evidence.mjs`, which `paperclip-run-helper.mjs` imports from its own folder. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
 2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
 3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_USER`, `OPENCLAW_UPSTREAM_HOST`.
 4. Create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.

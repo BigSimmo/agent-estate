@@ -1,0 +1,150 @@
+diff --git a/server/src/services/public-mcp/capabilities.ts b/server/src/services/public-mcp/capabilities.ts
+index afb0986..00c8f8e 100644
+--- a/server/src/services/public-mcp/capabilities.ts
++++ b/server/src/services/public-mcp/capabilities.ts
+@@ -19,6 +19,7 @@ export type { ApiDispatch } from "./contracts.js";
+ import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
+ import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
+ import { expandedMcpCapabilities } from "./expanded-capabilities.js";
++import { managementCapabilities } from "./management.js";
+ 
+ /** Internal HTTP dispatch reuses domain authorization, validation, audit and scheduling.
+  * Neither an arbitrary path nor an actor is accepted from the MCP client.
+@@ -187,6 +188,7 @@ export const publicMcpCapabilities: Capability[] = [
+       url: origin + "/" + pathId(p.company.issuePrefix) + "/approvals/" + pathId(object(v).id),
+     })) }),
+   },
++  ...managementCapabilities,
+   ...expandedMcpCapabilities, ...fileTransferCapabilities,
+ ];
+ 
+diff --git a/server/src/services/public-mcp/management-core.ts b/server/src/services/public-mcp/management-core.ts
+new file mode 100644
+index 0000000..d478470
+--- /dev/null
++++ b/server/src/services/public-mcp/management-core.ts
+@@ -0,0 +1,99 @@
++// Installed beside contracts.ts. Only caller-authorised, fixed API routes are used.
++import type { ApiDispatch } from "./contracts.js";
++
++type Principal = Parameters<ApiDispatch>[0];
++type Args = Record<string, unknown>;
++const record = (v: unknown): Args =>
++  typeof v === "object" && v !== null && !Array.isArray(v) ? v as Args : {};
++const flag = (v: unknown) => typeof v === "boolean" ? v : null;
++const status = (v: unknown) => typeof v === "string" &&
++  ["active","running","idle","paused","error","pending_approval","terminated","offline"].includes(v) ? v : "unknown";
++
++export function dotSummary(raw: unknown) {
++  const value = record(raw);
++  const b = record(value.binding);
++  const binding = typeof b.status === "string" &&
++    ["ready","pairing","connected","expired","revoked","disconnected"].includes(b.status)
++    ? b.status : value.binding === null ? "absent" : "unknown";
++  const eventVerified = flag(b.subscriptionVerified);
++  const ready = binding === "ready" && b.connected === true && value.enabled === true && eventVerified === true &&
++    b.subscriptionExpired === false && b.hasPendingChallenge === false &&
++    typeof b.readyAt === "string" && Number.isFinite(Date.parse(b.readyAt));
++  const next = value.enabled !== true ? "check_provider" :
++    binding === "absent" ? "operator_pair" :
++    binding === "pairing" ? "finish_existing_pairing" :
++    (binding !== "connected" && binding !== "ready") || b.connected !== true ? "inspect_binding" :
++    b.hasPendingChallenge === true ? "await_existing_test" :
++    b.subscriptionExpired === true || eventVerified === false ? "verify_event_subscription" :
++    ready ? "verify_assignment_receipt" : "check_event_test";
++  return { binding, eventVerified, ready, next };
++}
++
++// Retry transient reads once. Never replay writes, authorisation errors or rate limits.
++async function read(p: Principal, api: ApiDispatch, path: string) {
++  try { return await api(p, "GET", path); }
++  catch (err) {
++    if (![502,503,504].some(code => record(err).status === code)) throw err;
++    await new Promise(resolve => setTimeout(resolve, 250));
++    return api(p, "GET", path);
++  }
++}
++
++async function getAgent(p: Principal, a: Args, api: ApiDispatch) {
++  if (a.companyId !== p.grant.companyId || typeof a.agentId !== "string") throw Error("Invalid scope");
++  const path = "/agents/" + encodeURIComponent(a.agentId);
++  const agent = record(await read(p, api, path));
++  if (agent.id !== a.agentId || agent.companyId !== p.grant.companyId) throw Error("Agent mismatch");
++  return { agent, path };
++}
++
++export async function health(p: Principal, a: Args, api: ApiDispatch, origin: string) {
++  const {agent, path} = await getAgent(p, a, api);
++  const root = origin + "/" + encodeURIComponent(p.company.issuePrefix) + path;
++  const scopes = p.grant.scopes;
++  const permissions = record(agent.permissions);
++  const result: Args = {
++    agentId: a.agentId, status: status(agent.status),
++    setupReady: agent.lifecycleState === "ready",
++    observedAt: new Date().toISOString(),
++    grant: { read: scopes.includes("paperclip:read"), write: scopes.includes("paperclip:write"),
++      configure: scopes.includes("paperclip:configure"), offline: scopes.includes("offline_access") },
++    reportedPermissions: { canAssignTasks: flag(permissions.canAssignTasks),
++      canCreateAgents: flag(permissions.canCreateAgents), canCreateSkills: flag(permissions.canCreateSkills) },
++    operator: { runtime: root + "/runtime", permissions: root + "/permissions",
++      connections: origin + "/assistant-connections" },
++  };
++  if (typeof a.requestId === "string" && a.requestId) {
++    const receipts = Array.isArray(agent.resetReceipts) ? agent.resetReceipts : [];
++    const hit = receipts.map(record).find(item => item.requestId === a.requestId);
++    result.resetReceipt = { requestId: a.requestId, landed: Boolean(hit),
++      taskKey: typeof hit?.taskKey === "string" ? hit.taskKey : null };
++  }
++  if (a.provider === "dot" || a.provider === "grok") {
++    const route = "/companies/" + encodeURIComponent(p.grant.companyId) + path + (a.provider === "dot" ? "/dot-binding" : "/grok-binding");
++    const raw = record(await read(p, api, route));
++    const b = record(raw.binding);
++    if (raw.binding != null && (b.companyId !== a.companyId || b.agentId !== a.agentId ||
++      b.providerKind !== (a.provider === "dot" ? "openai_dot" : "grok_bot"))) throw Error("Binding mismatch");
++    result.connection = a.provider === "dot" ? dotSummary(raw) : {
++      connected: flag(b.connected), wakeVerified: flag(b.wakeVerified),
++      recoveryNeeded: flag(raw.recoveryNeeded),
++    };
++  }
++  return result;
++}
++
++// Public MCP executor supplies scope checks, actor, audit logging and mutation receipts.
++// Reset only the named task session, never restart a process or replay a job.
++export async function resetFailedSession(p: Principal, a: Args, api: ApiDispatch) {
++  if (!p.grant.scopes.includes("paperclip:configure") || !a.requestId) throw Error("Configuration consent required");
++  const {agent, path} = await getAgent(p, a, api);
++  if (typeof a.taskKey !== "string" || !a.taskKey.trim() || a.taskKey.length > 256) throw Error("A single task key is required");
++  if (agent.status !== "error" || agent.lifecycleState !== "ready") return { requested: false, status: status(agent.status) };
++  const receipts = Array.isArray(agent.resetReceipts) ? agent.resetReceipts : [];
++  if (receipts.map(record).some(item => item.requestId === a.requestId)) {
++    return { requested: false, alreadyLanded: true, requestId: a.requestId, jobDispatched: false };
++  }
++  await api(p, "POST", path + "/runtime-state/reset-session", { taskKey: a.taskKey.trim(), requestId: a.requestId });
++  return { requested: true, requiresReadback: true, requestId: a.requestId, jobDispatched: false };
++}
+diff --git a/server/src/services/public-mcp/management.ts b/server/src/services/public-mcp/management.ts
+new file mode 100644
+index 0000000..7f76a2e
+--- /dev/null
++++ b/server/src/services/public-mcp/management.ts
+@@ -0,0 +1,19 @@
++import { z } from "zod";
++import { company, requestId, type Capability } from "./contracts.js";
++import { health, resetFailedSession } from "./management-core.js";
++
++export const managementCapabilities: Capability[] = [
++  {
++    name: "paperclip_agent_health",
++    description: "Check one agent, reported permissions and OAuth scopes. Set provider for a Dot or Grok Runner only. Check pairing and wake readiness separately from agent status. Follow operator links for pairing codes, permission changes or reconnect. No credential is returned. This is not an execution receipt.",
++    schema: z.object({ ...company, agentId: z.uuid(), provider: z.enum(["dot", "grok"]).optional(), requestId: z.string().min(1).optional() }).strict(),
++    run: health,
++  },
++  {
++    name: "paperclip_reset_failed_session",
++    description: "Clear a single failed task session for a fresh start on the next authorised run. Does not dispatch the task or restart the daemon. Never use for a pause, credential failure or uncertain earlier write. Verify through paperclip_agent_health.",
++    configure: true, destructive: true,
++    schema: z.object({ ...company, agentId: z.uuid(), taskKey: z.string().trim().min(1).max(256), requestId }).strict(),
++    run: resetFailedSession,
++  },
++];

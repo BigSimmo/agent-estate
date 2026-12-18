@@ -13,8 +13,6 @@ $PaperclipHome = Join-Path $HOME '.paperclip'
 $ConfigPath = Join-Path $PaperclipHome 'instances\default\config.json'
 $VbsPath = Join-Path $PaperclipHome 'paperclip-launcher.vbs'
 $StartPs1 = Join-Path $PaperclipHome 'start-paperclip.ps1'
-$CloudflaredExe = Join-Path ${env:ProgramFiles(x86)} 'cloudflared\cloudflared.exe'
-$CloudflaredCert = Join-Path $HOME '.cloudflared\cert.pem'
 $ExpectedTailnetBackends = @('127.0.0.1:9119', '127.0.0.1:18889', '127.0.0.1:8642', '127.0.0.1:3100')
 
 function Test-TailscaleFunnelEnabled {
@@ -136,8 +134,6 @@ if ($Mode -eq 'Status') {
   $localRunnerUnauth = Invoke-HttpProbe -Method 'POST' -Uri 'http://127.0.0.1:3100/mcp/runner' -Body '{}' -ContentType 'application/json'
   [ordered]@{
     tailscaleFunnelCapability = if ($null -eq $funnelEnabled) { 'unknown' } elseif ($funnelEnabled) { 'enabled' } else { 'disabled' }
-    cloudflaredExePresent = (Test-Path -LiteralPath $CloudflaredExe)
-    cloudflaredCertPresent = (Test-Path -LiteralPath $CloudflaredCert)
     authDisableSignUp = [bool]$cfg.auth.disableSignUp
     localHealthStatus = $localHealth.Status
     localOauthProtectedResourceStatus = $localOauth.Status

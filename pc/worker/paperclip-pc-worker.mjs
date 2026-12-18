@@ -2,6 +2,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkPaperclipPhiTier, redactForStoreSend } from "./phi-filter.mjs";
@@ -618,7 +619,7 @@ export class PaperclipPcWorker {
     return reapResult;
   }
 
-  async pollOnce({ runnerOverride = null } = {}) {
+  async pollOnce({ runnerOverride = null, deferClaim = false } = {}) {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
     if (freeze.frozen) {
       this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
@@ -626,6 +627,8 @@ export class PaperclipPcWorker {
       return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
     }
     this._estopRelayed = false;
+
+    if (deferClaim) return { status: "waiting_for_capacity" };
 
     const standby = await detectModernStandbyLoginScreen({
       queryUserRunner: this.queryUserRunner,
@@ -853,6 +856,86 @@ export class PaperclipPcWorker {
   }
 }
 
+
+// One shared sample across polling loops. Never spawn a process for telemetry.
+const PRESSURE_SAMPLE_MS = 5000;
+const PRESSURE_STALE_MS = 60000;
+
+function sampleWorkerLoad() {
+  let total = 0, idle = 0;
+  const cpus = os.cpus();
+  for (const { times } of cpus) {
+    total += times.user + times.nice + times.sys + times.idle + times.irq;
+    idle += times.idle;
+  }
+  return { total, idle, cores: cpus.length, free: os.freemem() };
+}
+
+export function createPressureCheck(read = sampleWorkerLoad, clock = () => performance.now()) {
+  let last, at = -Infinity, hot = 0, cool = 0, limited = false;
+  const check = () => {
+    const now = clock();
+    if (now - at < PRESSURE_SAMPLE_MS) return limited;
+    const gap = now - at;
+    at = now;
+    let next;
+    try { next = read(); } catch { next = null; }
+    const old = last;
+    last = next;
+    const elapsed = next?.total - old?.total;
+    const idle = next?.idle - old?.idle;
+    if (gap > PRESSURE_STALE_MS || !next?.cores || next.cores !== old?.cores ||
+        !(elapsed > 0 && idle >= 0 && idle <= elapsed) || !Number.isFinite(next.free) || next.free < 0) {
+      hot = cool = 0;
+      return limited = false;
+    }
+    const busy = 1 - idle / elapsed;
+    const gib = next.free / 2 ** 30;
+    hot = busy >= 0.95 || gib < 1 ? hot + 1 : 0;
+    cool = busy < 0.85 && gib >= 1.5 ? cool + 1 : 0;
+    if (hot >= 3) limited = true;
+    if (cool >= 2) limited = false;
+    return limited;
+  };
+  // Claim decisions must read this. Sampling from a slot that just finished a long
+  // lease sees a gap over PRESSURE_STALE_MS and would clear the limit.
+  check.limited = () => limited;
+  return check;
+}
+
+// Sample on its own cadence. Poll loops wait out the whole lease, so they cannot
+// be the only place a sample is taken. Extra slots re-read the limit before each claim.
+export async function runPollSlots(worker, {
+  slots,
+  underPressure,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sampleIntervalMs = PRESSURE_SAMPLE_MS,
+  staggerMs = 700,
+  pauseMs = 2000,
+  running = () => true,
+} = {}) {
+  const limited = () => (typeof underPressure.limited === "function" ? underPressure.limited() : underPressure());
+  const sample = async () => {
+    while (running()) {
+      underPressure();
+      await sleep(sampleIntervalMs);
+    }
+  };
+  const loop = async (slot) => {
+    if (slot > 0) await sleep(slot * staggerMs);
+    while (running()) {
+      try {
+        await worker.pollOnce({ deferClaim: slot > 0 && limited() });
+      } catch (err) {
+        worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
+      }
+      if (!running()) break;
+      await sleep(pauseMs);
+    }
+  };
+  await Promise.all([sample(), ...Array.from({ length: slots }, (_, i) => loop(i))]);
+}
+
 async function main() {
   const args = new Set(process.argv.slice(2));
   const worker = new PaperclipPcWorker();
@@ -874,20 +957,9 @@ async function main() {
   // Continuous poll loops. 12 Dec 2026: several slots, so one long run (up to 30 min) no longer
   // holds every other PC agent's task in the queue. PAPERCLIP_PC_WORKER_SLOTS=1 restores the old serial worker.
   const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_PC_WORKER_SLOTS) || 4));
+  const underPressure = createPressureCheck();
   worker.logFn(`[pc-worker] starting ${slots} poll slot(s)`);
-  const loop = async (slot) => {
-    if (slot > 0) await new Promise((r) => setTimeout(r, slot * 700)); // stagger the first claims
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      try {
-        await worker.pollOnce();
-      } catch (err) {
-        worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
-      }
-      await new Promise((r) => setTimeout(r, 2000));
-    }
-  };
-  await Promise.all(Array.from({ length: slots }, (_, i) => loop(i)));
+  await runPollSlots(worker, { slots, underPressure });
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

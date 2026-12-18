@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -248,12 +248,12 @@ export function sessionSlugFromKey(sessionKey) {
   return m ? m[1] : null;
 }
 
-/** Read (and remove) the chat slug the helper recorded on admission; null if none or invalid. */
-export function readSessionChoice(file) {
+/** Read the chat slug the helper recorded on admission; null if none or invalid. */
+export function readSessionChoice(file, { keep = false } = {}) {
   try {
     if (!file || !existsSync(file)) return null;
     const slug = readFileSync(file, "utf8").trim();
-    rmSync(file, { force: true });
+    if (!keep) rmSync(file, { force: true });
     return /^[a-z0-9-]{1,40}$/.test(slug) ? slug : null;
   } catch {
     return null;
@@ -268,14 +268,14 @@ export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attac
  * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
  * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
  * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
- * "issue_monitor_due"), which re-attaches via the pending record. Monitors fire once, so
- * every still-pending wake sets a new one. Existing executionPolicy fields are kept.
+ * "issue_monitor_due"). The wake can re-attach only if it still owns the original
+ * dispatch generation. Existing executionPolicy fields are kept.
  */
 export async function setLongRunMonitor(
   issueId,
   summary,
   delaySec,
-  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim() } = {},
+  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), origin } = {},
 ) {
   if (!issueId) return { ok: false, reason: "no_issue" };
   const route = `/issues/${encodeURIComponent(issueId)}`;
@@ -286,6 +286,7 @@ export async function setLongRunMonitor(
   if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
     return { ok: false, reason: "not_owner" };
   }
+  if (origin && !matchesOrigin(origin, current.body)) return { ok: false, reason: "stale_dispatch" };
   const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
     ? current.body.executionPolicy
     : {};
@@ -331,14 +332,90 @@ export function pendingRunFile(target, issueId, env = process.env) {
   return path.join(pendingRunDir(env), `${target}-${safeId}.json`);
 }
 
-export function readPendingRun(target, issueId, env = process.env) {
-  if (!issueId) return null;
+function readRunRecord(file) {
   try {
-    const rec = JSON.parse(readFileSync(pendingRunFile(target, issueId, env), "utf8"));
-    return rec && typeof rec === "object" && rec.token && rec.sessionSlug ? rec : null;
-  } catch {
-    return null;
+    const rec = JSON.parse(readFileSync(file, "utf8"));
+    if (typeof rec?.token === "string" && rec.token.trim() &&
+        typeof rec.sessionSlug === "string" && /^[a-z0-9-]{1,40}$/.test(rec.sessionSlug)) return rec;
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
   }
+  // A damaged or unreadable receipt does not establish that no run was sent.
+  return { unreadable: true };
+}
+
+export function readPendingRun(target, issueId, env = process.env) {
+  return issueId ? readRunRecord(pendingRunFile(target, issueId, env)) : null;
+}
+
+function dispatchOrigin(issue) {
+  if (!ownsActiveIssue(issue) || typeof issue.id !== "string" || !issue.id.trim() ||
+      !Number.isSafeInteger(issue.statusVersion) || issue.statusVersion < 0) return null;
+  return {
+    issueId: issue.id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
+    statusVersion: issue.statusVersion, runId: process.env.PAPERCLIP_RUN_ID.trim(),
+    executionRunId: issue.executionRunId ?? null, checkoutRunId: issue.checkoutRunId ?? null,
+  };
+}
+
+function matchesOrigin(saved, issue) {
+  const current = dispatchOrigin(issue);
+  return Boolean(saved && current && Object.keys(current).every((key) => saved[key] === current[key]));
+}
+
+function dispatchFile(issue) {
+  if (!issue.companyId) throw new Error("Missing OpenClaw dispatch identity; nothing sent.");
+  // A target, route, assignee, or wake change cannot authorize a second send for the task.
+  const key = createHash("sha256").update(JSON.stringify([issue.companyId, issue.id])).digest("hex");
+  return path.join(pendingRunDir(), "dispatch", `${key}.json`);
+}
+
+function readDispatch(issue, target, stop) {
+  const reservationFile = dispatchFile(issue);
+  const reservation = readRunRecord(reservationFile);
+  if (reservation?.unreadable || (reservation && (!/^[0-9a-f]{16}$/.test(reservation.token) ||
+      !["local", "cloud"].includes(reservation.target) || !["dpapi", "tray"].includes(reservation.route) ||
+      !matchesOrigin(reservation.origin, issue)))) {
+    stop("the saved reservation is unreadable, unbound, or belongs to a different issue generation");
+  }
+  const runTarget = reservation?.target ?? target;
+  const savedRun = readPendingRun(runTarget, issue.id);
+  if (readPendingRun(runTarget === "local" ? "cloud" : "local", issue.id)) {
+    stop("a receipt exists under the other OpenClaw target");
+  }
+  if (savedRun && (savedRun.unreadable || !matchesOrigin(savedRun.origin, issue) ||
+      (reservation && savedRun.token !== reservation.token))) {
+    stop("the saved receipt is unreadable, unbound, or conflicts with the original dispatch");
+  }
+  return { reservationFile, reservation, runTarget, savedRun };
+}
+
+function syncDirectory(dir) {
+  if (process.platform === "win32") return; // Node cannot fsync a directory on Windows.
+  const fd = openSync(dir, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function reserveDispatch(file, record) {
+  const dir = path.dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${record.token}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(record), "utf8");
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    try {
+      // Publish the complete record atomically and exclusively, never replacing a prior claim.
+      linkSync(tmp, file);
+    } catch (err) {
+      if (err?.code === "EEXIST") return false;
+      throw err;
+    }
+    for (const parent of [dir, path.dirname(dir), path.dirname(path.dirname(dir))]) syncDirectory(parent);
+    return true;
+  } finally { rmSync(tmp, { force: true }); }
 }
 
 export function writePendingRun(target, issueId, record, env = process.env) {
@@ -380,22 +457,13 @@ export function parseLastJsonLine(stdout) {
   }
 }
 
-/**
- * Classify a `wait --token` result: "pending" (keep waiting next wake), "lost" (resend with a
- * continue note), "retry_later" (transport trouble, keep the record) or "final" (report it).
- */
-// A chat counts as stalled only after it has been unchanged for long enough that the command
-// it waits on can no longer be running: past the command's own stated deadline (from the
-// yielded tool result) plus a grace period, or, with no deadline, past the longest command
-// OpenClaw allows (tools.exec.timeoutSeconds 7200) plus a margin. Time-based, so short wait
-// or re-wake settings cannot trigger an early resend.
+// Escalate an unchanged chat only past the yielded command's deadline plus grace,
+// or, with no deadline, past the longest command timeout plus a margin.
 export const STALL_GRACE_MS = 10 * 60 * 1000;
 export const STALL_NO_DEADLINE_MS = (2 * 60 + 20) * 60 * 1000;
 
 /**
- * Track whether a pending run's chat is still moving between re-attach legs and decide
- * whether it has stalled (treat as lost: resend once with the "check what is already done"
- * note). JOSA-547: the background job finished but OpenClaw never delivered the exit wake.
+ * Track progress across re-attach attempts. A stall warrants reconciliation, not a resend.
  */
 export function assessPendingProgress(record, waitOut, now = Date.now()) {
   const sig = typeof waitOut?.lastSig === "string" ? waitOut.lastSig : null;
@@ -404,7 +472,8 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
   const unchangedSince = sameAsBefore && Number.isFinite(Number(record?.unchangedSince))
     ? Number(record.unchangedSince)
     : now;
-  const deadlineMs = Number.isFinite(Number(waitOut?.yieldDeadline)) ? Number(waitOut.yieldDeadline) * 1000 : null;
+  const deadline = Number(waitOut?.yieldDeadline);
+  const deadlineMs = Number.isFinite(deadline) && deadline > 0 ? deadline * 1000 : null;
   let stalled = false;
   if (sameAsBefore) {
     if (yielded && deadlineMs !== null) stalled = now >= deadlineMs + STALL_GRACE_MS;
@@ -414,12 +483,13 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
 }
 
 export function classifyRewait(res) {
-  if (res.timedOut) return "pending";
+  if (res.timedOut) return "retry_later";
   const out = parseLastJsonLine(res.stdout);
   if (out?.pending === true) return "pending";
-  if (out?.lost === true) return "lost";
-  if (res.exitCode === 0 && out?.ok === true) return "final";
-  if (out?.gatewayError === true || String(out?.status || "").toLowerCase() === "blocked") return "final";
+  if (out?.lost === true) return ["gateway_restarted", "stale"].includes(out.reason) ? "reconcile" : "retry_later";
+  if (out?.gatewayError === true) return "reconcile";
+  if (res.exitCode === 0 && out?.ok === true && typeof out.reply === "string" && out.reply.trim()) return "final";
+  if (String(out?.status || "").toLowerCase() === "blocked") return "reconcile";
   return "retry_later";
 }
 
@@ -469,8 +539,42 @@ if (parsed.helpOnly) {
 }
 
 const startedAt = Date.now();
+const stopForReconciliation = (reason) => {
+  process.stderr.write(`[run-openclaw] Original dispatch needs reconciliation: ${reason}. No receipt cleared.\n`);
+  // A failed Paperclip run can itself trigger a repair/retry on the newer issue.
+  process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "dispatch_needs_reconciliation" })}\n`);
+  process.exit(0);
+};
+let originalDispatch = null;
+const readIssue = (id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`);
+if (!parsed.checkOnly && !parsed.dryRun) {
+  // The brief resolver can write an earlier result during disposition repair.
+  // Fence any saved dispatch before letting that resolver act on this wake.
+  let wakeIssueId = (process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID || "").trim();
+  const wakeRunId = process.env.PAPERCLIP_RUN_ID?.trim();
+  if (!wakeIssueId && wakeRunId) {
+    const run = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(wakeRunId)}`);
+    const snap = run.ok ? run.body?.contextSnapshot : null;
+    wakeIssueId = String(snap?.issueId || snap?.taskId || "").trim();
+    if (!wakeIssueId) stopForReconciliation("the wake has no verifiable issue identity");
+  }
+  if (wakeIssueId) {
+    const current = await readIssue(wakeIssueId);
+    if (!current.ok || current.body?.id !== wakeIssueId || !current.body.companyId) {
+      stopForReconciliation("the wake issue could not be verified");
+    }
+    const saved = readDispatch(current.body, target, stopForReconciliation);
+    originalDispatch = saved.reservation?.origin ?? saved.savedRun?.origin ?? null;
+  }
+}
 const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
   parsedArgs: parsed,
+  verifyIssueSnapshot: (full) => {
+    if (originalDispatch && !matchesOrigin(originalDispatch, full)) {
+      stopForReconciliation("the issue changed before receipt recovery");
+    }
+    if (full.companyId) readDispatch(full, target, stopForReconciliation);
+  },
   isLegacyResult: (body) => {
     const oldReply = body.match(/^\[openclaw-(?:local|cloud)\] Run finished \(no structured completion marker\):\n([\s\S]+)$/i);
     return Boolean(oldReply && oldReply[1] !== "(no stdout)" && classifyOpenClawReply(oldReply[1]) === "done");
@@ -598,6 +702,14 @@ if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(br
 }
 
 const issueId = brief.issue?.id || null;
+const origin = issueId ? dispatchOrigin(brief.issue) : null;
+const readCurrentIssue = () => readIssue(issueId);
+const requireCurrentOrigin = async () => {
+  const current = await readCurrentIssue();
+  if (!current.ok || !matchesOrigin(origin, current.body)) {
+    stopForReconciliation("the original assignment and run could not be verified against Paperclip");
+  }
+};
 const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
   recordBridgeTelemetry({
     adapter: "run-openclaw",
@@ -611,7 +723,7 @@ const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
     ...extra,
   });
 const reportFinal = async (res, envelope = "") => {
-  if (!brief.issue?.id) return;
+  if (!brief.issue?.id) return true;
   const evaluated = evaluateOpenClawOutput({
     exitCode: res.exitCode,
     timedOut: res.timedOut,
@@ -626,11 +738,11 @@ const reportFinal = async (res, envelope = "") => {
   }
   if (envelope) summary = `${envelope}\n${summary}`;
   if (evaluated.disposition === "done") {
-    // Structured receipt from the verified gateway run, so Paperclip's [PROOF] gate accepts the close.
+    // Transport receipt only; Paperclip still requires independent task proof to close.
     summary += `\n\n[PROOF] command=openclaw-gateway target=${target} exit_code=${res.exitCode ?? 0} ` +
       `reply_sha256=${createHash("sha256").update(summary).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`;
   }
-  await reportRunResult(brief.issue, summary, evaluated.disposition, {
+  return reportRunResult(brief.issue, summary, evaluated.disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
   });
@@ -638,43 +750,60 @@ const reportFinal = async (res, envelope = "") => {
 
 const parkPendingRun = async (summary) => {
   // Preferred: a Paperclip monitor (durable wait Paperclip accepts, wakes us itself).
-  const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds());
+  const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds(), { origin });
   if (monitor.ok) {
     process.stderr.write(`[run-openclaw] Long run parked with a Paperclip monitor (next check ${monitor.nextCheckAt}).\n`);
-    return;
+    return true;
   }
-  // Fallback (monitor refused, e.g. no runtime:manage): self-owned block + detached re-waker.
-  process.stderr.write(`[run-openclaw] Monitor park failed (${monitor.reason}); falling back to block + re-waker.\n`);
-  await reportRunResult(brief.issue, summary, "blocked", {
+  // A detached unblock/requeue changes generations and cannot prove continuity.
+  await requireCurrentOrigin();
+  process.stderr.write(`[run-openclaw] Monitor park failed (${monitor.reason}); requesting manual reconciliation.\n`);
+  return reportRunResult(brief.issue, summary, "blocked", {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
-    unblockAction: PENDING_UNBLOCK_ACTION,
+    unblockAction: "Reconcile the original OpenClaw run and inspect its effects before resuming.",
   });
-  startRewaker(issueId, pendingRunFile(target, issueId));
 };
 
-let continueNote = "";
-const pendingRun = issueId ? readPendingRun(target, issueId) : null;
+const reconcile = async (reason) => {
+  await requireCurrentOrigin();
+  const reported = await reportRunResult(
+    brief.issue,
+    `[openclaw-${target}] Original run needs reconciliation: ${reason}. No task was resent.`,
+    "blocked",
+    {
+      wakeReason: brief.wakeReason,
+      agentName: `openclaw-${target}`,
+      unblockAction: "Reconcile the original OpenClaw run and inspect its effects before resuming.",
+    },
+  );
+  process.exit(reported ? 0 : 1);
+};
+if (issueId && !origin) stopForReconciliation("missing an owned dispatch identity");
+const { reservationFile, reservation, runTarget, savedRun } = issueId
+  ? readDispatch(brief.issue, target, stopForReconciliation) : {};
+const sessionOutFile = reservationFile ? `${reservationFile}.session` : null;
+if (issueId) await requireCurrentOrigin();
+const pendingRun = reservation ? {
+  ...savedRun,
+  ...reservation,
+  sessionSlug: readSessionChoice(sessionOutFile, { keep: true }) || savedRun?.sessionSlug || reservation.sessionSlug,
+} : savedRun;
 if (pendingRun) {
+  if (reservation?.route === "tray") await reconcile("the tray route cannot re-attach to the original send");
   const maxHours = pendingMaxHours();
   if (planPendingAction(pendingRun, Date.now(), maxHours) === "expired") {
-    clearPendingRun(target, issueId);
-    await reportRunResult(
-      brief.issue,
-      `[openclaw-${target}] Run blocked: the OpenClaw run started ${pendingRun.startedAt || "earlier"} gave no final reply within ${maxHours}h (session ${pendingRun.sessionSlug}).`,
-      "blocked",
-      { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` },
-    );
-    process.exit(1);
+    await reconcile(`no final reply within the ${maxHours}h limit or the start time is unknown (session ${pendingRun.sessionSlug})`);
   }
-  if (routeMode === "dpapi") {
+  let kind = "retry_later";
+  if (reservation ? hasDpapiRoute : routeMode === "dpapi") {
     const waitRes = await execChecked({
-      executable: execBin,
+      executable: PYTHON_EXE,
       args: [
-        ...baseArgs,
+        "-B", DPAPI_TASK_PY,
         "wait",
         "--from",
-        `paperclip-${target}`,
+        `paperclip-${runTarget}`,
         "--session",
         pendingRun.sessionSlug,
         "--token",
@@ -688,43 +817,52 @@ if (pendingRun) {
       ],
       env: baseChildEnv,
       defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+      streamOutput: false,
     });
-    let kind = classifyRewait(waitRes);
+    await requireCurrentOrigin();
+    const out = parseLastJsonLine(waitRes.stdout);
+    kind = out?.runToken && out.runToken !== pendingRun.token ? "reconcile" : classifyRewait(waitRes);
     if (kind === "pending") {
-      const progress = assessPendingProgress(pendingRun, parseLastJsonLine(waitRes.stdout));
+      const progress = assessPendingProgress(pendingRun, out);
       if (progress.stalled) {
-        process.stderr.write(
-          `[run-openclaw] Long run stalled (chat unchanged since ${new Date(progress.fields.unchangedSince).toISOString()}${progress.fields.lastYielded ? ", last turn yielded past its command deadline" : ""}); resending with a continue note.\n`,
-        );
         recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_stalled" });
-        kind = "lost";
-      } else {
-        writePendingRun(target, issueId, { ...pendingRun, ...progress.fields });
+        await reconcile(`session ${pendingRun.sessionSlug} stalled beyond the progress deadline`);
+      } else if (progress.fields.lastSig) {
+        writePendingRun(runTarget, issueId, Object.assign(pendingRun, progress.fields));
       }
     }
-    if (kind === "pending" || kind === "retry_later") {
-      recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
-      await parkPendingRun(
-        `[openclaw-${target}] Still working on a long run (session ${pendingRun.sessionSlug}, started ${pendingRun.startedAt || "earlier"}). Re-attaching automatically.`,
-      );
-      process.stdout.write(
-        `${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true, rewait: kind, sessionSlug: pendingRun.sessionSlug })}\n`,
-      );
-      process.exit(0);
+    if (kind === "reconcile") {
+      recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_needs_reconciliation" });
+      await reconcile(`the gateway could not confirm the outcome of session ${pendingRun.sessionSlug}`);
     }
-    clearPendingRun(target, issueId);
     if (kind === "final") {
-      const out = parseLastJsonLine(waitRes.stdout);
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
-      await reportFinal(waitRes);
-      process.exit(waitRes.exitCode);
+      const reported = await reportFinal(waitRes);
+      if (reported && !waitRes.dryRun) {
+        // The shared reporter can return true for a stale no-op. Only retire the
+        // pending copy if the original generation remains or completion is read back.
+        const current = await readCurrentIssue();
+        const done = current.body;
+        if (current.ok && (matchesOrigin(origin, done) || (done?.id === origin.issueId &&
+            done.companyId === origin.companyId && done.assigneeAgentId === origin.agentId &&
+            !done.assigneeUserId && done.status === "done" && done.statusVersion === origin.statusVersion + 1 &&
+            done.executionRunId == null && done.checkoutRunId == null && done.executionLockedAt == null))) {
+          clearPendingRun(runTarget, issueId);
+        }
+      }
+      process.exit(waitRes.exitCode || (reported ? 0 : 1));
     }
-  } else {
-    clearPendingRun(target, issueId);
+    recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
   }
-  continueNote =
-    `Note: an earlier run of this task (OpenClaw chat peer-${pendingRun.sessionSlug}) could not be re-attached or stopped making progress. ` +
-    "Check what is already done first (files, background jobs, outputs), then continue to the end without redoing finished steps.\n\n";
+  if (reservation && !savedRun) writePendingRun(runTarget, issueId, pendingRun);
+  const parked = await parkPendingRun(
+    `[openclaw-${target}] Original run has no confirmed final reply (session ${pendingRun.sessionSlug}). Nothing was resent.`,
+  );
+  if (!parked) process.exit(1);
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true, rewait: kind, sessionSlug: pendingRun.sessionSlug })}\n`,
+  );
+  process.exit(0);
 }
 
 const originRefusal = agentOriginRefusal(`${brief?.issue?.title ?? ""}\n${prompt}`);
@@ -804,72 +942,78 @@ if (!route.allowed) {
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
 const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
-// The helper writes the chat that took the run here as soon as it is admitted, so a wrapper
-// timeout still re-attaches to the right chat when the task's own chat was archived.
-const sessionOutFile = path.join(os.tmpdir(), `openclaw-session-${runToken}.txt`);
+const requestedSlug = (brief.sessionSlug || `paperclip-${target}`).toLowerCase()
+  .replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+// An uncertain DPAPI send must not attach to a full history window from an older run.
+const sessionSlug = reservationFile && routeMode === "dpapi"
+  ? `${requestedSlug.slice(0, 15).replace(/-+$/g, "") || "paperclip"}-${runToken}`
+  : brief.sessionSlug || `paperclip-${target}`;
+const startingRecord = {
+  token: runToken, sessionSlug: routeMode === "tray" ? `paperclip-${target}` : sessionSlug,
+  startedAt: new Date(startedAt).toISOString(), target, route: routeMode, origin,
+};
+// Retain the fence even after reporting: an overlapping wake can have a stale active snapshot.
+if (reservationFile) {
+  let reserved;
+  try { reserved = reserveDispatch(reservationFile, startingRecord); } catch {
+    await reconcile("the dispatch reservation could not be safely written");
+  }
+  if (!reserved) {
+    process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "dispatch_already_reserved" })}\n`);
+    process.exit(0);
+  }
+}
 const sendArgs = [
   ...baseArgs,
   "send",
-  `${continueNote}${prompt}`,
+  prompt,
   "--from",
   `paperclip-${target}`,
   "--session",
-  brief.sessionSlug || `paperclip-${target}`,
+  sessionSlug,
   "--wait",
   String(OPENCLAW_WAIT_SECONDS),
-  ...(routeMode === "dpapi" ? ["--token", runToken, "--session-out", sessionOutFile] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
-let res = await execChecked({
+if (issueId) await requireCurrentOrigin();
+const res = await execChecked({
   executable: execBin,
   args: sendArgs,
   env: childEnv,
   defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+  streamOutput: !issueId,
 });
-let firstOutJson = null;
-try {
-  firstOutJson = JSON.parse((res.stdout || "").trim().split(/\r?\n/).pop() || "{}");
-} catch {
-  firstOutJson = null;
-}
-const canRetryPreAdmission =
-  !res.timedOut &&
-  res.exitCode !== 0 &&
-  res.exitCode !== 2 &&
-  firstOutJson?.pending !== true &&
-  firstOutJson?.gatewayError !== true;
-if (canRetryPreAdmission && process.env.PAPERCLIP_OPENCLAW_NO_RETRY !== "1") {
-  process.stderr.write(`[run-openclaw] Pre-admission transport failure (exit=${res.exitCode}); retrying once in 3s...\n`);
-  await new Promise((r) => setTimeout(r, 3000));
-  res = await execChecked({
-    executable: execBin,
-    args: sendArgs,
-    env: childEnv,
-    defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
-  });
+if (issueId) {
+  await requireCurrentOrigin();
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
 }
 
 const sendOut = parseLastJsonLine(res.stdout);
-const usedSessionSlug =
-  sessionSlugFromKey(sendOut?.sessionKey) ||
-  readSessionChoice(sessionOutFile) ||
-  brief.sessionSlug ||
-  `paperclip-${target}`;
-const stillRunning = routeMode === "dpapi" && Boolean(issueId) && (res.timedOut || sendOut?.pending === true);
-if (stillRunning) {
+const sendKind = classifyRewait(res);
+if (reservationFile && routeMode === "dpapi" && sendOut?.runToken && sendOut.runToken !== runToken) {
+  await reconcile("the gateway returned a different run token");
+}
+if (reservationFile && (sendKind === "reconcile" ||
+    (routeMode === "tray" && (res.timedOut || res.exitCode !== 0 || sendOut?.pending || !res.stdout?.trim())))) {
+  await reconcile("the send did not return a confirmed reply");
+}
+if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
+  const usedSessionSlug = readSessionChoice(sessionOutFile, { keep: true }) ||
+    (sendOut?.runToken === runToken ? sessionSlugFromKey(sendOut.sessionKey) : null) || sessionSlug;
   writePendingRun(target, issueId, {
-    token: sendOut?.runToken || runToken,
+    ...startingRecord,
     sessionSlug: usedSessionSlug,
-    startedAt: new Date(startedAt).toISOString(),
-    identifier: brief.issue?.identifier || null,
   });
   recordTelemetry(res, `openclaw-${target}`, {
     outcome: "pending_long_run",
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
-  await parkPendingRun(
-    `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). Paperclip checks back automatically and re-attaches to the same run; nothing is resent.`,
+  const parked = await parkPendingRun(
+    `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). A wake can re-attach only while the original dispatch is still owned; nothing is resent.`,
   );
+  if (!parked) process.exit(res.exitCode || 1);
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
   process.exit(0);
 }
@@ -877,9 +1021,9 @@ if (stillRunning) {
 recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
-await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
+const reported = await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
 
-process.exit(res.exitCode);
+process.exit(res.exitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =

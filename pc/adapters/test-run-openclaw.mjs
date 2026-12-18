@@ -79,15 +79,17 @@ test("a pending run is re-attached until it is older than the limit", () => {
   assert.equal(planPendingAction({ startedAt: "not a date" }, now, 48), "expired");
 });
 
-test("re-attach results: still running waits, transport trouble retries, lost resends, replies report", () => {
+test("re-attach results distinguish pending, uncertain, reconciliation and final replies", () => {
   const j = (o) => JSON.stringify(o);
-  assert.equal(classifyRewait({ exitCode: 1, timedOut: true, stdout: "" }), "pending");
+  assert.equal(classifyRewait({ exitCode: 1, timedOut: true, stdout: "" }), "retry_later");
   assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, pending: true }) }), "pending");
   assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, error: "gateway connect failed" }) }), "retry_later");
   assert.equal(classifyRewait({ exitCode: 1, stdout: "" }), "retry_later");
-  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, lost: true }) }), "lost");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, lost: true }) }), "retry_later");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, lost: true, reason: "gateway_restarted" }) }), "reconcile");
+  assert.equal(classifyRewait({ exitCode: 0, stdout: j({ ok: true, reply: " " }) }), "retry_later");
   assert.equal(classifyRewait({ exitCode: 0, stdout: j({ ok: true, reply: "done" }) }), "final");
-  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, gatewayError: true, error: "x" }) }), "final");
+  assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, gatewayError: true, error: "x" }) }), "reconcile");
 });
 
 test("a parked long run starts one detached re-waker with the configured delay", () => {

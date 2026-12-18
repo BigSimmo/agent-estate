@@ -70,6 +70,8 @@ function resolveClaudeExe() {
 }
 
 const DEFAULT_CLAUDE_MODEL = "sonnet";
+// Preserve JOSA-636 installed routing for review and read-only tasks.
+const LIGHT_CLAUDE_MODEL = "haiku";
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -97,9 +99,9 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
 
-  const claudeModel = process.env.PAPERCLIP_CLAUDE_MODEL?.trim() || DEFAULT_CLAUDE_MODEL;
+  let claudeModel = process.env.PAPERCLIP_CLAUDE_MODEL?.trim() || DEFAULT_CLAUDE_MODEL;
   const claudeEffort = process.env.PAPERCLIP_CLAUDE_EFFORT?.trim() || "";
-  const modelLabel = claudeEffort ? `${claudeModel}:${claudeEffort}` : claudeModel;
+  let modelLabel = claudeEffort ? `${claudeModel}:${claudeEffort}` : claudeModel;
 
   const buildClaudeArgs = (promptText, forwardedArgs = []) => {
     const safeForwarded = [];
@@ -153,7 +155,7 @@ if (!isPaperclipMode) {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
@@ -167,6 +169,11 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
+  const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
+  if (lightRun && !process.env.PAPERCLIP_CLAUDE_MODEL?.trim()) {
+    claudeModel = LIGHT_CLAUDE_MODEL;
+    modelLabel = claudeEffort ? `${claudeModel}:${claudeEffort}` : claudeModel;
+  }
 
   // 12 Dec 2026 (ai-rules PR 312): exclusion-aware label check for the dispatch guard only.
   // If the shared module cannot load, the guard stays strict.
@@ -232,7 +239,7 @@ if (!isPaperclipMode) {
   }
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
-  const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
   const res = await execChecked({
     executable: claudeExe,
     args: buildClaudeArgs(prompt, forwardedArgs),
@@ -258,6 +265,7 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
       ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
@@ -268,7 +276,7 @@ if (!isPaperclipMode) {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    await reportRunResult(
+    reported = await reportRunResult(
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
@@ -280,5 +288,5 @@ if (!isPaperclipMode) {
     // The PC worker forwards the tail of stdout through the remote-run shim.
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
-  process.exitCode = quotaReset === null ? effectiveExitCode : CLAUDE_QUOTA_EXIT;
+  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : CLAUDE_QUOTA_EXIT;
 }

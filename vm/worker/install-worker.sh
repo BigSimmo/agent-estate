@@ -19,6 +19,9 @@ run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/work
 for f in paperclip-run-helper.mjs run-hermes-cloud.mjs run-openclaw.mjs openclaw-rewake.mjs owner-approval.mjs openclaw-dpapi-task.py; do
   run install -m 0644 "$ROOT/pc/adapters/$f" "$W/adapters/"
 done
+# paperclip-run-helper.mjs imports the completion-evidence parser from its own folder (JOSA-543); the repository
+# fallback path does not exist under /opt, so the parser is installed beside the worker's copy of the helper.
+run install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$W/adapters/"
 # The worker imports ../services/*, which resolves to /opt/paperclip/services (already deployed beside the sidecar).
 run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" /opt/paperclip/services/
 run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" /etc/systemd/system/

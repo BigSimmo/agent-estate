@@ -52,6 +52,8 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
+| `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
 | `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
 | `vm/worker/fetch-cloud-secrets.sh` | `/opt/paperclip/worker/fetch-cloud-secrets.sh` |
 | `vm/worker/adapters/dispatch-cloud.mjs` | `/opt/paperclip/worker/adapters/dispatch-cloud.mjs` |
@@ -61,8 +63,13 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `vm/worker/cloud-secrets.map.example` | `template for /etc/paperclip/cloud-secrets.map (not installed)` |
 | `vm/worker/install-worker.sh` | `run once from the repository; not deployed` |
 | pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC paths above` |
+| `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/worker/adapters/paperclip-completion-evidence.mjs` (beside the VM cloud worker's copy of `paperclip-run-helper.mjs`; `vm/worker/install-worker.sh` installs it) |
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
+
+## Completion evidence deployment
+
+Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
 
 ## OpenClaw PC node ESTOP guard (on merge; not installed yet)
 
