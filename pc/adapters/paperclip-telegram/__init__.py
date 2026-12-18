@@ -17,7 +17,7 @@ def _relay(data):
     mac = hmac.new(os.environ["TELEGRAM_BOT_TOKEN"].encode(),
                    b"paperclip-hint-v1\n" + encoded, hashlib.sha256).hexdigest()
     req = urllib.request.Request(URL, data=encoded, headers={"Content-Type": "application/json", "X-Hint": mac})
-    with urllib.request.urlopen(req, timeout=45) as response:
+    with urllib.request.urlopen(req, timeout=20) as response:
         return json.load(response)["result"]
 
 
@@ -35,7 +35,9 @@ async def on_message(platform="", source=None, message_id=None, text="", **kwarg
     if match[2]:
         request["answer"] = text
     try:
-        result = await asyncio.to_thread(_relay, request)
+        # Consume the command before Hermes' 30s fail-open hook deadline.
+        # A timed-out request might still commit. Never retry it here.
+        result = await asyncio.wait_for(asyncio.to_thread(_relay, request), timeout=23)
     except Exception:
         result = "check-board"
     replies = {"recorded": "Paperclip confirmed acceptance of " + request["issue"] + ".",
