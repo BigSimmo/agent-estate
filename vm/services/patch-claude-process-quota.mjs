@@ -32,7 +32,7 @@ const legacyHandler = String.raw`    // JOSA-413: Claude PC quota refusal
 `;
 
 // Older installations are upgraded only when the complete known handler matches.
-const handler = legacyHandler.replace("(unknown|", String.raw`(unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z|`).replace(
+const datedHandler = legacyHandler.replace("(unknown|", String.raw`(unknown|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z|`).replace(
   'const reset = parseProviderQuotaClockReset("resets " + marker[1], now);',
   `const dated = marker[1].endsWith("Z");
             const reset = dated ? new Date(marker[1]) : parseProviderQuotaClockReset("resets " + marker[1], now);
@@ -42,6 +42,13 @@ const handler = legacyHandler.replace("(unknown|", String.raw`(unknown|\d{4}-\d{
             }`,
 );
 
+// Require a real 12- or 24-hour clock even for markers sent by an older PC.
+// Keep both previous handlers recognisable for exact, idempotent upgrades.
+const handler = datedHandler.replace(
+  String.raw`\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*`,
+  String.raw`(?:(?:0?[1-9]|1[0-2])(?::[0-5]\d)?[ \t]*(?:am|pm)|(?:[01]?\d|2[0-3])(?::[0-5]\d)?)(?:[ \t]*`,
+);
+
 export function patchProcessAdapter(source) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const normalized = source.replaceAll("\r\n", "\n");
@@ -49,8 +56,10 @@ export function patchProcessAdapter(source) {
     if (normalized.startsWith(imports) && normalized.split(marker).length === 2 &&
         normalized.split(anchor).length === 2) {
       if (normalized.includes(handler + anchor)) return source;
-      if (normalized.includes(legacyHandler + anchor)) {
-        return normalized.replace(legacyHandler + anchor, handler + anchor).replaceAll("\n", newline);
+      for (const previous of [datedHandler, legacyHandler]) {
+        if (normalized.includes(previous + anchor)) {
+          return normalized.replace(previous + anchor, handler + anchor).replaceAll("\n", newline);
+        }
       }
     }
     throw new Error("Claude quota patch is incomplete");
