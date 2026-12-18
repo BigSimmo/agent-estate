@@ -12,6 +12,7 @@ import {
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { chatAcceptance } from './paperclip-chat-accept.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -50,7 +51,7 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/connections(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?trust-rules(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?board-api-keys(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|reject)(?:\/|$)/i,
+  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|chat-approve|reject)(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?agents\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?members\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
@@ -102,10 +103,10 @@ function verifyGithubWebhook(req, rawBody, secret) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {}) {
+function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {}, body, signal) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: upstreamHost, port: upstreamPort, method, path, headers },
+      { hostname: upstreamHost, port: upstreamPort, method, path, headers, signal },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -122,7 +123,7 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {})
       },
     );
     req.on('error', reject);
-    req.end();
+    req.end(body);
   });
 }
 
@@ -331,6 +332,21 @@ export function createGuardProxyServer(userOptions = {}) {
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
   };
+
+  const acceptReply = chatAcceptance({
+    publicKey: userOptions.chatPublicKey ?? process.env.PAPERCLIP_CHAT_PUBLIC_KEY,
+    companyId: userOptions.chatCompanyId ?? process.env.PAPERCLIP_CHAT_COMPANY_ID,
+    stopped: () => readEstop(opts.estopFile).active,
+    async request(path, data) {
+      if (!opts.boardKey) throw Error('Chat acceptance unavailable');
+      const response = await upstreamRequest(opts.upstreamHost, opts.upstreamPort,
+        data ? 'POST' : 'GET', path, {
+          authorization: 'Bearer ' + opts.boardKey, 'content-type': 'application/json',
+        }, JSON.stringify(data), AbortSignal.timeout(10_000));
+      if (response.statusCode !== 200) throw Error('Decision unavailable');
+      return response.json;
+    },
+  });
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
   const meCache = new Map();
@@ -843,6 +859,15 @@ export function createGuardProxyServer(userOptions = {}) {
         if (phiRes.blocked) {
           return sendJson(res, 422, { error: 'phi_blocked', tier: 'paperclip', reasons: phiRes.reasons });
         }
+      }
+
+      if (pathname === '/api/chat-accept') {
+        if (method !== 'POST' || !parsedBody || rawBody.length > 4096) {
+          return sendJson(res, 400, { error: 'invalid_receipt' });
+        }
+        const status = await acceptReply(parsedBody);
+        return sendJson(res, status, status === 200 ? { accepted: true } :
+          { error: status === 502 ? 'verify_board_before_retry' : 'chat_decision_refused' });
       }
 
       // 5. State-aware checks on Issue mutations
