@@ -190,6 +190,34 @@ export function selectWeeklyDoneSpotAudit(issues, nowMs = Date.now(), rng = Math
 // ---------------------------------------------------------------------------
 
 export const OPEN_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
+export const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE = 5;
+export const DEFAULT_CONTINUATION_WINDOW_MS = 6 * HOUR_MS;
+
+export function resolveMaxContinuationsPerIssue(options = {}, env = process.env) {
+  const raw = options.maxContinuationsPerIssue ?? env?.PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  return Math.floor(n);
+}
+
+export function countRecentIssueRuns(runs, issueId, windowMs = DEFAULT_CONTINUATION_WINDOW_MS, nowMs = Date.now()) {
+  if (!Array.isArray(runs) || !issueId) return 0;
+  const cutoff = nowMs - Math.max(60_000, Number(windowMs) || DEFAULT_CONTINUATION_WINDOW_MS);
+  let count = 0;
+  for (const r of runs) {
+    const iid = r?.issueId || r?.contextSnapshot?.issueId;
+    if (iid !== issueId) continue;
+    const rawTs = r?.createdAt ?? r?.startedAt ?? r?.finishedAt ?? r?.updatedAt;
+    if (!rawTs) {
+      count += 1;
+      continue;
+    }
+    const ts = typeof rawTs === 'number' ? rawTs : Date.parse(rawTs);
+    if (Number.isFinite(ts) && ts >= cutoff) count += 1;
+  }
+  return count;
+}
 // Interactive seats, agents that must be re-paired first, and paused agents are never auto-woken.
 export const NO_REWAKE_AGENT_NAMES = new Set(['claude-desktop', 'dot', 'grokbot']);
 export const STALE_HOURS = {
@@ -683,6 +711,8 @@ export async function sweepOnce(options = {}) {
     expiredTests: [],
     testExpiryFailures: [],
     spotAuditIds: [],
+    continuationCapHit: [],
+    continuationCapFailures: [],
   };
 
   // Expiry is evidence for reconciliation, not authority to release a newer run.
@@ -759,11 +789,18 @@ export async function sweepOnce(options = {}) {
     ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=200`, authHeaders).catch(() => null)
     : null;
   const lastRunByIssue = new Map();
+  const runsByIssue = new Map();
   const runsJson = runsRes?.json;
   for (const r of (Array.isArray(runsJson) ? runsJson : runsJson?.runs || runsJson?.items || [])) {
     const iid = r?.issueId || r?.contextSnapshot?.issueId;
-    if (iid && !lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    if (!iid) continue;
+    if (!lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    const list = runsByIssue.get(iid);
+    if (list) list.push(r);
+    else runsByIssue.set(iid, [r]);
   }
+  const maxContinuations = resolveMaxContinuationsPerIssue(options, process.env);
+  const continuationWindowMs = Number(options.continuationWindowMs ?? process.env.PAPERCLIP_CONTINUATION_WINDOW_MS) || DEFAULT_CONTINUATION_WINDOW_MS;
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
@@ -782,6 +819,37 @@ export async function sweepOnce(options = {}) {
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
     if (issue.id === briefIssueId) continue;
+
+    if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
+      const recentRuns = countRecentIssueRuns(runsByIssue.get(issue.id), issue.id, continuationWindowMs, nowMs);
+      if (recentRuns >= maxContinuations) {
+        const identifier = issue.identifier || issue.id;
+        const windowHours = Math.max(1, Math.round(continuationWindowMs / HOUR_MS));
+        const action = `Hard continuation-loop cap hit (${recentRuns} runs in ${windowHours}h, cap ${maxContinuations}); inspect recent runs before resuming.`;
+        if (dryRun) {
+          report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations, dryRun: true });
+        } else {
+          try {
+            const res = await httpJson(
+              paperclipHost,
+              paperclipPort,
+              'PATCH',
+              `/api/issues/${encodeURIComponent(issue.id)}`,
+              authHeaders,
+              { status: 'blocked', unblockDescriptor: { owner: 'board', action } },
+            );
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations });
+            } else {
+              report.continuationCapFailures.push({ id: issue.id, identifier, statusCode: res.statusCode });
+            }
+          } catch (err) {
+            report.continuationCapFailures.push({ id: issue.id, identifier, reason: err?.message || 'patch_failed' });
+          }
+        }
+        continue;
+      }
+    }
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
