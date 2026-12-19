@@ -1,0 +1,82 @@
+--- a/paperclip-run-helper.mjs
++++ b/paperclip-run-helper.mjs
+@@ -6,6 +6,7 @@
+ import https from "node:https";
+ import path from "node:path";
+ import { pathToFileURL } from "node:url";
++import { resolveBudgetStartMs } from "./run-budget.mjs";
+ 
+ const BRIDGE_TELEMETRY_LOG = "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl";
+ const DEFAULT_HERMES_FREEZE_DIR = "C:\\Users\\joshs\\AppData\\Local\\hermes";
+@@ -530,58 +531,8 @@
+   return Number.isFinite(parsed) && parsed > 0 ? Math.min(defaultTimeoutMs, parsed) : defaultTimeoutMs;
+ }
+ 
+-export function computeRemainingRunTimeoutMs({
+-  defaultTimeoutMs,
+-  runStartedAtMs = null,
+-  env = process.env,
+-  nowMs = Date.now(),
+-  serverMarginMs = 120_000,
+-  minTimeoutMs = 15_000,
+-  defaultServerMarginMs = 60_000,
+-} = {}) {
+-  const baseTimeoutMs = resolveTimeoutMs(defaultTimeoutMs, true, env);
+-  const rawEnvTimeout = env?.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
+-  const parsedEnvTimeout = rawEnvTimeout ? Number(rawEnvTimeout) : NaN;
+-  const envTimeoutMs = Number.isFinite(parsedEnvTimeout) && parsedEnvTimeout > 0 ? parsedEnvTimeout : null;
+-  const serverCeilingMs = (envTimeoutMs !== null ? envTimeoutMs : defaultTimeoutMs) + defaultServerMarginMs;
+-
+-  const parsedEnvStart = Date.parse(String(env?.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
+-  const effectiveStartMs = Number.isFinite(runStartedAtMs)
+-    ? runStartedAtMs
+-    : Number.isFinite(parsedEnvStart)
+-      ? parsedEnvStart
+-      : null;
+-
+-  if (effectiveStartMs !== null && effectiveStartMs <= nowMs) {
+-    const elapsedQueueMs = nowMs - effectiveStartMs;
+-    const remainingServerMs = serverCeilingMs - elapsedQueueMs;
+-    const remainingSafeMs = remainingServerMs - serverMarginMs;
+-    if (remainingSafeMs < minTimeoutMs) {
+-      return {
+-        timeoutMs: 0,
+-        preExpired: true,
+-        elapsedQueueMs,
+-        remainingServerMs: Math.max(0, remainingServerMs),
+-        serverCeilingMs,
+-      };
+-    }
+-    return {
+-      timeoutMs: Math.min(baseTimeoutMs, remainingSafeMs),
+-      preExpired: false,
+-      elapsedQueueMs,
+-      remainingServerMs,
+-      serverCeilingMs,
+-    };
+-  }
+-
+-  return {
+-    timeoutMs: baseTimeoutMs,
+-    preExpired: false,
+-    elapsedQueueMs: 0,
+-    remainingServerMs: serverCeilingMs,
+-    serverCeilingMs,
+-  };
+-}
++// JOSA-996: the budget now starts at the lease grant; the shared, tested copy lives in run-budget.mjs.
++export { computeRemainingRunTimeoutMs } from "./run-budget.mjs";
+ 
+ function resolveExecutablePath(executable, env = process.env) {
+   const candidate = String(executable || "").trim();
+@@ -993,6 +944,10 @@
+     }
+   }
+ 
++  // JOSA-996: time spent queued before the PC lease is not part of the run's budget.
++  const budgetStart = resolveBudgetStartMs({ runStartedAtMs, env: process.env });
++  if (budgetStart.source === "lease") runStartedAtMs = budgetStart.startMs;
++
+   const repairWake = wakeReason === DISPOSITION_REPAIR_WAKE;
+   let active = null;
+   if (!targetIssueId && !repairWake) {

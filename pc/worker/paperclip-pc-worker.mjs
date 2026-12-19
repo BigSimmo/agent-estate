@@ -520,6 +520,14 @@ export function forceKillWindowsTree(pid, execFileFn = execFile) {
   }
 }
 
+// JOSA-996: the adapter's run budget starts at the lease grant (see pc/adapters/run-budget.mjs).
+export function leaseStartEnv(lease) {
+  const claimedAt = Number(lease?.claimedAt);
+  return Number.isFinite(claimedAt) && claimedAt > 0
+    ? { PAPERCLIP_LEASE_STARTED_AT: new Date(claimedAt).toISOString() }
+    : {};
+}
+
 export function sanitizeWorktreeSegment(raw, fallback = "task") {
   const cleaned = String(raw ?? "")
     .trim()
@@ -763,7 +771,7 @@ export class PaperclipPcWorker {
     return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
   }
 
-  async pollOnce({ runnerOverride = null, deferClaim = false, running = () => true } = {}) {
+  async pollOnce({ runnerOverride = null, deferClaim = false, running = () => true, lane = null } = {}) {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
     if (freeze.frozen) return this.frozenResult(freeze);
     this._estopRelayed = false;
@@ -781,7 +789,8 @@ export class PaperclipPcWorker {
     }
     if (!running()) return { status: "stopped" };
 
-    const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
+    const laneParam = lane === "cloud" || lane === "pc" ? `&lane=${lane}` : "";
+    const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}${laneParam}`;
     // A long-poll must still end: the wait plus headroom bounds the request.
     const pollTimeoutMs = Math.max(15_000, (Number(this.pollWaitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
     const res = await this.fetchFn(pollUrl, {
@@ -906,6 +915,9 @@ export class PaperclipPcWorker {
     if (Number(lease.timeoutMs) > 15 * 60 * 1000 && !childEnv.PAPERCLIP_WRAPPER_TIMEOUT_MS) {
       childEnv.PAPERCLIP_WRAPPER_TIMEOUT_MS = String(Number(lease.timeoutMs) - 60 * 1000);
     }
+    // JOSA-996: the run budget starts when the lease is granted, not when the run was queued. The sidecar's
+    // own deadline is claimedAt + timeoutMs, so the adapter measures from the same moment.
+    Object.assign(childEnv, leaseStartEnv(lease));
 
     // Applied last, so nothing from the lease or the server can clear or replace the mark.
     if (origin.cloud) {
@@ -1223,6 +1235,10 @@ export function createPressureCheck(read = sampleWorkerLoad, clock = () => perfo
 // be the only place a sample is taken. Extra slots re-read the limit before each claim.
 export async function runPollSlots(worker, {
   slots,
+  // JOSA-996 (interim until the JOSA-925 cloud-worker cutover): extra loops that claim only cloud-to-cloud
+  // runs (hermes-cloud, openclaw-cloud). Those runs only relay to the cloud, so they never wait for, or take,
+  // one of the PC slots above, and they are not held back by PC memory pressure.
+  cloudSlots = 0,
   underPressure,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   sampleIntervalMs = PRESSURE_SAMPLE_MS,
@@ -1241,7 +1257,7 @@ export async function runPollSlots(worker, {
     if (slot > 0) await sleep(slot * staggerMs);
     while (running()) {
       try {
-        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running });
+        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running, lane: cloudSlots > 0 ? "pc" : null });
       } catch (err) {
         worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
       }
@@ -1249,7 +1265,22 @@ export async function runPollSlots(worker, {
       await sleep(pauseMs);
     }
   };
-  await Promise.all([sample(), ...Array.from({ length: slots }, (_, i) => loop(i))]);
+  const cloudLoop = async (slot) => {
+    while (running()) {
+      try {
+        await worker.pollOnce({ lane: "cloud", running });
+      } catch (err) {
+        worker.logFn(`[pc-worker] Poll loop error (cloud slot ${slot}): ${err.message}`);
+      }
+      if (!running()) break;
+      await sleep(pauseMs);
+    }
+  };
+  await Promise.all([
+    sample(),
+    ...Array.from({ length: slots }, (_, i) => loop(i)),
+    ...Array.from({ length: Math.max(0, cloudSlots) }, (_, i) => cloudLoop(i)),
+  ]);
 }
 
 async function main() {
@@ -1274,8 +1305,11 @@ async function main() {
   // holds every other PC agent's task in the queue. PAPERCLIP_PC_WORKER_SLOTS=1 restores the old serial worker.
   const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_PC_WORKER_SLOTS) || 4));
   const underPressure = createPressureCheck();
-  worker.logFn(`[pc-worker] starting ${slots} poll slot(s)`);
-  await runPollSlots(worker, { slots, underPressure });
+  // PAPERCLIP_PC_WORKER_CLOUD_SLOTS=0 is the one-step undo for the cloud lane.
+  const rawCloud = Number(process.env.PAPERCLIP_PC_WORKER_CLOUD_SLOTS ?? 1);
+  const cloudSlots = Number.isFinite(rawCloud) ? Math.max(0, Math.min(4, Math.trunc(rawCloud))) : 1;
+  worker.logFn(`[pc-worker] starting ${slots} poll slot(s) + ${cloudSlots} cloud lane slot(s)`);
+  await runPollSlots(worker, { slots, cloudSlots, underPressure });
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
