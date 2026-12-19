@@ -3,8 +3,8 @@
 //
 // Claims server-created remote runs for hermes-cloud and openclaw-cloud ONLY, from the lease sidecar, with the same
 // lease protocol as the PC worker (GET /worker-leases/poll, POST .../heartbeat, .../complete, .../release): 60 s
-// heartbeat, 409/410 fencing that kills the child, a run timeout, ESTOP checks, the same exit codes (124 timeout,
-// 143 fenced/stopped), the same sanitised run environment and the same origin marking. The agent's adapter does the
+// heartbeat, mandatory confirmation before spawn, fencing on lost renewal, a run timeout, ESTOP checks, the same exit
+// codes (124 timeout, 143 fenced/stopped), the same sanitised run environment and origin marking. The adapter does the
 // work; this process only runs it and reports. Nothing here reads or prints a secret: the worker key comes from a
 // root-only file (or env) and is stripped from the child environment.
 //
@@ -12,7 +12,7 @@
 // this unit. See docs/paperclip-cloud-worker-runbook.md.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,6 +30,12 @@ export const DEFAULT_HEARTBEAT_MS = 60_000;
 export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_OUTPUT_CHARS = 1_000_000;
+const MAX_COMPLETION_BYTES = 256 * 1024; // Sidecar cap for the whole UTF-8 JSON request body.
+const COMPLETION_TIMEOUT_MS = 15_000; // Leave time to record an unresolved completion before shutdown exits.
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+const RELEASE_TIMEOUT_MS = 10_000;
+const UNRESOLVED_COMPLETION_MARKER = ".completion-unresolved";
+const UNRESOLVED_RELEASE_MARKER = ".release-unresolved";
 
 // The only seats this worker runs. A lease for anything else is handed back, never executed.
 export const CLOUD_AGENT_ADAPTERS = Object.freeze({
@@ -92,12 +98,13 @@ export function paperclipOriginTask(issue) {
   return { createdBy: [...creators, ...markers] };
 }
 
-export async function originForLease({ issue, intakePath = DEFAULT_CLOUD_INTAKE, importFn = (u) => import(u) } = {}) {
+export async function originForLease({ issue, intakePath = DEFAULT_CLOUD_INTAKE, importFn = (u) => import(u), isStopping = () => false } = {}) {
   const task = paperclipOriginTask(issue);
   const via = "paperclip";
   let env;
   try {
     const intake = await importFn(pathToFileURL(intakePath).href);
+    if (isStopping()) return null;
     env = intake.originEnv(task ?? undefined, { board: "paperclip", via });
     if (!env || typeof env !== "object") throw new Error("no answer");
   } catch {
@@ -148,13 +155,15 @@ export function resolveRunDir({ runsDir = DEFAULT_RUNS_DIR, issueKey, runId }) {
   return path.join(runsDir, `${sanitizeSegment(issueKey, "JOSA-0")}-${sanitizeSegment(runId, "run")}`);
 }
 
-/** Remove run directories nobody has touched for `maxAgeMs` (boot housekeeping). */
+/** Reap stale run directories except evidence awaiting completion reconciliation. */
 export function reapOldRunDirs({ runsDir = DEFAULT_RUNS_DIR, maxAgeMs = 24 * 60 * 60 * 1000, nowMs = Date.now() } = {}) {
   const reaped = [];
   if (!existsSync(runsDir)) return reaped;
   for (const entry of readdirSync(runsDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const full = path.join(runsDir, entry.name);
+    if (existsSync(path.join(full, UNRESOLVED_COMPLETION_MARKER)) ||
+        existsSync(path.join(full, UNRESOLVED_RELEASE_MARKER))) continue;
     try {
       if (nowMs - statSync(full).mtimeMs > maxAgeMs) {
         rmSync(full, { recursive: true, force: true });
@@ -262,8 +271,10 @@ export class PaperclipCloudWorker {
     this.baseEnv = options.baseEnv || process.env;
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${redactForStoreSend(msg)}\n`));
     this.stopping = false;
-    this.active = new Map(); // leaseId -> AbortController of the running child
-    this.running = 0; // leases being executed, including the final report back to the sidecar
+    this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
+    this.running = 0; // includes an in-flight poll and any settlement following it
+    this.unresolvedReleases = 0;
+    this.unresolvedCompletions = 0;
     this.preservedRunDirs = [];
   }
 
@@ -287,6 +298,15 @@ export class PaperclipCloudWorker {
 
   async pollOnce({ runnerOverride = null } = {}) {
     if (this.stopping) return { status: "stopping" };
+    this.running += 1;
+    try {
+      return await this._pollOnce(runnerOverride);
+    } finally {
+      this.running -= 1;
+    }
+  }
+
+  async _pollOnce(runnerOverride) {
     const estop = this.estopActive();
     if (estop.active) {
       this.logFn(`[cloud-worker] Poll skipped: ESTOP active (${estop.reason})`);
@@ -300,27 +320,88 @@ export class PaperclipCloudWorker {
     const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
     const issue = payload?.issue ?? null;
     if (!lease || !lease.leaseId) return { status: "idle" };
-    return await this.executeLease(lease, { issue, runnerOverride });
+    return await this._executeLease(lease, { issue, runnerOverride });
   }
 
-  async sendHeartbeat(leaseId) {
-    const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-    });
-    return { status: res.status, fenced: res.status === 409 || res.status === 410 };
+  async sendHeartbeat(leaseId, stopSignal) {
+    const timeout = AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS);
+    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
+    let status = null;
+    try {
+      const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`, {
+        method: "POST",
+        headers: this._headers(),
+        body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
+        redirect: "error",
+        signal,
+      });
+      status = res.status;
+      if (status === 200) {
+        const receipt = await res.json();
+        const expiresAt = receipt?.lease?.expiresAt;
+        if (!signal.aborted && receipt?.ok === true && receipt.lease?.leaseId === leaseId &&
+            Number.isSafeInteger(expiresAt) && expiresAt > Date.now()) {
+          return { status, expiresAt };
+        }
+      } else {
+        // Don't parse or log heartbeat bodies on failure; they can carry private data.
+        void res.body?.cancel().catch(() => {});
+      }
+    } catch {
+      // A transport or body-read failure is not proof of ownership.
+    }
+    return { status, fenced: status === 409 || status === 410 };
   }
 
-  async _finish(leaseId, action, body) {
-    return this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/${action}`, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({ workerId: this.workerId, ...body }),
-    });
+  async _release({ leaseId, runId, issueId }, { exitCode, reason }, runDir) {
+    let statusCode = null;
+    let receipt;
+    const signal = AbortSignal.timeout(RELEASE_TIMEOUT_MS);
+    try {
+      const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
+        method: "POST",
+        headers: this._headers(),
+        body: JSON.stringify({ workerId: this.workerId, exitCode, reason }),
+        redirect: "error",
+        signal,
+      });
+      statusCode = res.status;
+      if (statusCode === 200) receipt = await res.json();
+      else void res.body?.cancel().catch(() => {});
+    } catch {
+      // A disconnect can happen after settlement. Never retry or send a completion instead.
+    }
+    const outcome = { reason, leaseId, ...(runDir && { runDir, runDirPreserved: true }) };
+    if (runDir) this.preservedRunDirs.push(runDir);
+    if (!signal.aborted && statusCode === 200 && receipt?.ok === true && receipt.action === "release" &&
+        receipt.lease?.leaseId === leaseId &&
+        (receipt.lease.runId === undefined || receipt.lease.runId === runId) &&
+        (receipt.lease.issueId === undefined || receipt.lease.issueId === issueId) &&
+        (receipt.disposition?.issueId === undefined || receipt.disposition.issueId === issueId) &&
+        (receipt.disposition?.unlocked === undefined || receipt.disposition.unlocked === true)) {
+      return { ...outcome, status: "released", closed: true };
+    }
+    // An unverified release stays unresolved for the life of the worker: a later drain must
+    // still report it rather than claim the seat is idle.
+    this.unresolvedReleases += 1;
+    if (runDir) {
+      try {
+        writeFileSync(path.join(runDir, UNRESOLVED_RELEASE_MARKER), "", { flag: "wx" });
+      } catch (err) {
+        if (err.code !== "EEXIST") this.logFn(`[cloud-worker] Lease ${leaseId}: could not mark run directory for retention`);
+      }
+    }
+    this.logFn(`[cloud-worker] Lease ${leaseId}: release unresolved (${statusCode === null ? "no HTTP response" : `HTTP ${statusCode}`})`);
+    return { ...outcome, status: "release_unresolved", statusCode, closed: false };
+  }
+
+  async _releaseForShutdown(lease, runDir) {
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId: lease.leaseId, closed: false };
+    return this._release(lease, { exitCode: 143, reason: "worker_shutdown" }, runDir);
   }
 
   async executeLease(lease, options = {}) {
+    if (this.stopping) return { status: "stopping", leaseId: lease.leaseId, closed: false };
     this.running += 1;
     try {
       return await this._executeLease(lease, options);
@@ -331,13 +412,14 @@ export class PaperclipCloudWorker {
 
   async _executeLease(lease, { issue = null, runnerOverride = null } = {}) {
     const leaseId = lease.leaseId;
+    if (this.stopping) return this._releaseForShutdown(lease);
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const slug = String(lease.agentSlug || "").trim().toLowerCase();
 
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
     if (!CLOUD_AGENT_SLUGS.has(slug)) {
       this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a cloud seat; releasing it unrun`);
-      const res = await this._finish(leaseId, "release", { exitCode: 3, reason: "agent_not_cloud_executable" }).catch(() => null);
-      return { status: "released", reason: "agent_not_cloud_executable", leaseId, closed: Boolean(res?.ok) };
+      return this._release(lease, { exitCode: 3, reason: "agent_not_cloud_executable" });
     }
 
     const issueKey = lease.identifier || lease.issueKey || issue?.identifier || "JOSA-0";
@@ -353,7 +435,8 @@ export class PaperclipCloudWorker {
         PAPERCLIP_ESTOP_FILE: this.estopPath,
       },
     });
-    const origin = await originForLease({ issue, intakePath: this.cloudIntakePath, importFn: this.importFn });
+    const origin = await originForLease({ issue, intakePath: this.cloudIntakePath, importFn: this.importFn, isStopping: () => this.stopping });
+    if (this.stopping) return this._releaseForShutdown(lease, runDir);
 
     // Server-created remote run: hand the adapter that run's own identity (run id + run token) so its comments and
     // updates are attributed exactly as if Paperclip had spawned it itself. The adapter then reads the task itself.
@@ -376,26 +459,52 @@ export class PaperclipCloudWorker {
     const executable = process.execPath;
     const args = [resolveAgentAdapterScript(slug, this.adaptersDir), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
 
+    if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const abortController = new AbortController();
     this.active.set(leaseId, abortController);
+    // Poll delivery does not prove the lease is still ours; confirm after preparing the adapter.
+    const confirmation = await this.sendHeartbeat(leaseId, abortController.signal);
+    const stopped = this.estopActive().active;
+    if (this.stopping || stopped || !(confirmation.expiresAt > Date.now())) {
+      this.active.delete(leaseId);
+      if (stopped) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
+      if (this.stopping && !confirmation.fenced) return this._releaseForShutdown(lease, runDir);
+      this.logFn(`[cloud-worker] Lease ${leaseId}: pre-spawn heartbeat did not confirm ownership`);
+      return confirmation.fenced
+        ? { status: "fenced", fencedStatus: confirmation.status, leaseId, closed: false }
+        : { status: "lease_unconfirmed", statusCode: confirmation.status, leaseId, closed: false };
+    }
     let fencedStatus = null;
+    let expiresAt = confirmation.expiresAt;
+    let expiryTimer;
+    let renewing = false;
+    const fence = (status) => {
+      if (abortController.signal.aborted) return;
+      fencedStatus = status;
+      abortController.abort();
+      this.logFn(`[cloud-worker] Lease ${leaseId} fenced (${status}); stopping the child, keeping ${runDir}`);
+    };
+    const armExpiry = () => {
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => fence("lease_expired"), expiresAt - Date.now());
+      expiryTimer.unref?.();
+    };
+    // Enforce the last confirmed expiry independently of a heartbeat in flight.
+    armExpiry();
     const hbTimer = setInterval(async () => {
-      try {
-        if (this.estopActive().active) {
-          fencedStatus = "estop";
-          this.logFn(`[cloud-worker] Lease ${leaseId}: ESTOP active; stopping the child`);
-          abortController.abort();
-          return;
-        }
-        const hb = await this.sendHeartbeat(leaseId);
-        if (hb.fenced) {
-          fencedStatus = hb.status;
-          this.logFn(`[cloud-worker] Lease ${leaseId} fenced (${hb.status}); killing the child, keeping ${runDir}`);
-          abortController.abort();
-        }
-      } catch (err) {
-        this.logFn(`[cloud-worker] Heartbeat error for ${leaseId}: ${err.message}`);
-      }
+      if (abortController.signal.aborted) return;
+      if (this.estopActive().active) return fence("estop");
+      if (Date.now() >= expiresAt) return fence("lease_expired");
+      if (renewing) return;
+      renewing = true;
+      const hb = await this.sendHeartbeat(leaseId, abortController.signal);
+      renewing = false;
+      if (abortController.signal.aborted) return;
+      if (Date.now() >= expiresAt) return fence("lease_expired");
+      if (hb.fenced) return fence(hb.status);
+      if (!(hb.expiresAt > Date.now())) return fence("renewal_unconfirmed");
+      expiresAt = hb.expiresAt;
+      armExpiry();
     }, this.heartbeatMs);
     hbTimer.unref?.();
 
@@ -407,17 +516,17 @@ export class PaperclipCloudWorker {
             executable, args, cwd: runDir, env: childEnv, timeoutMs: lease.timeoutMs || DEFAULT_TIMEOUT_MS,
             postExitMs: this.postExitMs, spawnFn: this.spawnFn, abortSignal: abortController.signal,
           });
+      if (this.estopActive().active) fence("estop");
+      else if (Date.now() >= expiresAt) fence("lease_expired");
     } finally {
       clearInterval(hbTimer);
+      clearTimeout(expiryTimer);
+      abortController.abort();
       this.active.delete(leaseId);
     }
 
     // Stopped by shutdown (systemd stop): hand the lease back now so the shim fails fast instead of waiting out the TTL.
-    if (this.stopping && runResult?.fenced && !fencedStatus) {
-      await this._finish(leaseId, "release", { exitCode: 143, reason: "worker_shutdown" }).catch(() => {});
-      this.preservedRunDirs.push(runDir);
-      return { status: "released", reason: "worker_shutdown", leaseId, runDir };
-    }
+    if (this.stopping && !fencedStatus) return this._releaseForShutdown(lease, runDir);
     if (fencedStatus || runResult?.fenced) {
       this.preservedRunDirs.push(runDir);
       return { status: "fenced", fencedStatus: fencedStatus || 409, leaseId, runDir, runDirPreserved: true, closed: false };
@@ -433,15 +542,58 @@ export class PaperclipCloudWorker {
       exitCode = exitCode === 0 ? 1 : exitCode;
     }
 
-    const completeRes = await this._finish(leaseId, "complete", { exitCode, worktreePath: runDir, summary });
-    if (completeRes.status === 409 || completeRes.status === 410) {
-      this.preservedRunDirs.push(runDir);
-      return { status: "fenced", fencedStatus: completeRes.status, leaseId, runDir, runDirPreserved: true, closed: false };
+    const completion = { workerId: this.workerId, exitCode, worktreePath: runDir, summary };
+    let body = JSON.stringify(completion);
+    const withheldForSize = Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
+    if (withheldForSize && !phi.blocked) {
+      // The sidecar maps zero to done. Preserve the adapter result locally, not as delivery proof.
+      if (completion.exitCode === 0) completion.exitCode = 1;
+      completion.summary = "[cloud-worker] Result withheld: the completion exceeded the sidecar size limit.";
+      body = JSON.stringify(completion);
     }
-    if (exitCode === 0 && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
+    let statusCode = null;
+    let receipt;
+    const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
+    if (!bodyTooLarge) {
+      try {
+        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`, {
+          method: "POST",
+          headers: this._headers(),
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) receipt = await res.json();
+        else await res.body?.cancel();
+      } catch {
+        // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+    }
+    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId ||
+        (receipt.lease?.runId !== undefined && receipt.lease.runId !== lease.runId) ||
+        (receipt.lease?.issueId !== undefined && receipt.lease.issueId !== lease.issueId) ||
+        (receipt.disposition?.issueId !== undefined && receipt.disposition.issueId !== lease.issueId)) {
+      this.preservedRunDirs.push(runDir);
+      try {
+        writeFileSync(path.join(runDir, UNRESOLVED_COMPLETION_MARKER), "", { flag: "wx" });
+      } catch (err) {
+        if (err.code !== "EEXIST") this.logFn(`[cloud-worker] Lease ${leaseId}: could not mark ${runDir} to survive boot housekeeping`);
+      }
+      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
+        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      this.logFn(`[cloud-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); keeping ${runDir}`);
+      const outcome = { statusCode, reason, leaseId, runDir, exitCode, runDirPreserved: true, closed: false };
+      if (statusCode === 409 || statusCode === 410) return { ...outcome, status: "fenced", fencedStatus: statusCode };
+      // An unconfirmed settlement stays unresolved for the life of the worker: a later drain
+      // must still report it rather than claim the seat is idle.
+      this.unresolvedCompletions += 1;
+      return { ...outcome, status: "completion_unresolved" };
+    }
+    if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
-      status: phi.blocked ? "withheld" : exitCode === 0 ? "completed" : "failed",
-      leaseId, runDir, exitCode, closed: completeRes.ok,
+      status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
+      leaseId, runDir, exitCode, closed: true,
     };
   }
 
@@ -450,7 +602,16 @@ export class PaperclipCloudWorker {
     this.stopping = true;
     for (const ac of this.active.values()) ac.abort();
     const deadline = Date.now() + graceMs;
-    while (this.running > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    let remaining;
+    while (this.running > 0 && (remaining = deadline - Date.now()) > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(100, remaining)));
+    }
+    const pending = this.running;
+    const { unresolvedReleases, unresolvedCompletions } = this;
+    return {
+      status: pending || unresolvedReleases || unresolvedCompletions ? "drain_unresolved" : "drained",
+      pending, unresolvedReleases, unresolvedCompletions,
+    };
   }
 }
 
@@ -473,17 +634,27 @@ async function main() {
     process.stderr.write("[cloud-worker] Fatal: no worker key (PAPERCLIP_WORKER_TOKEN or PAPERCLIP_WORKER_TOKEN_FILE); refusing to start\n");
     process.exit(78); // EX_CONFIG
   }
+  const stop = () => {
+    if (worker.stopping) return;
+    void worker.shutdown().then(({ status, pending, unresolvedReleases, unresolvedCompletions }) => {
+      if (status === "drained") process.exit(0);
+      try {
+        writeSync(2, `[cloud-worker] Shutdown drain unresolved (pending=${pending}; unverified releases=${unresolvedReleases}; unverified completions=${unresolvedCompletions})\n`);
+      } finally {
+        process.exit(1);
+      }
+    }, () => process.exit(1));
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
   if (flags.has("--once")) {
-    process.stdout.write(`${JSON.stringify(await worker.pollOnce())}\n`);
+    const result = await worker.pollOnce();
+    if (!worker.stopping) process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
 
   const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_CLOUD_WORKER_SLOTS) || 2));
   worker.logFn(`[cloud-worker] starting ${slots} poll slot(s)`);
-  const stop = () => { worker.shutdown().then(() => process.exit(0), () => process.exit(1)); };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
-
   const loop = async (slot) => {
     if (slot > 0) await new Promise((r) => setTimeout(r, slot * 700));
     while (!worker.stopping) {
