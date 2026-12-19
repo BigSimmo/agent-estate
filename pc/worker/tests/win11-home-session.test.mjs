@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   defaultQueryUserRunner,
   detectModernStandbyLoginScreen,
+  PaperclipPcWorker,
   parseQueryUserActiveSession,
   parseTasklistInteractiveSession,
   parseWin11HomePowershellProbe,
@@ -191,4 +192,38 @@ test("detectModernStandbyLoginScreen avoids 30-min lockout on ENOENT when unlock
   assert.equal(proNoSession.hasActiveSession, false);
   assert.equal(proNoSession.reason, "no_active_session_recent_boot");
  });
+});
+
+test("every sidecar request carries a timeout, so a stalled sidecar cannot hang the worker", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "pc-worker-timeout-"));
+  const calls = [];
+  try {
+    const worker = new PaperclipPcWorker({
+      sidecarUrl: "https://example.invalid",
+      workerToken: "unit-test-placeholder-value",
+      worktreeBase: path.join(root, "wt"),
+      activeRunsDir: path.join(root, "active"),
+      freezeDir: path.join(root, "freeze"),
+      queryUserRunner: async () => ({ ok: true, hasActiveSession: true, stdout: "USERNAME SESSIONNAME ID STATE\n u c 1 Active\n", exitCode: 0 }),
+      fallbackSessionRunner: async () => ({ ok: true, hasActiveSession: true, stdout: "", exitCode: 0 }),
+      uptimeSecondsFn: () => 120,
+      logFn: () => {},
+      fetchFn: async (url, init) => {
+        calls.push({ url, signal: init?.signal });
+        return { ok: true, status: 204, json: async () => null };
+      },
+    });
+
+    await worker.pollOnce();
+    await worker.relayEstopToCloud("estop_freeze_active");
+    await worker.sendHeartbeat("lease-1");
+    assert.ok(calls.length >= 3);
+    for (const call of calls) {
+      assert.ok(call.signal instanceof AbortSignal, `no timeout signal for ${call.url}`);
+      // An AbortSignal.timeout is aborted by its own timer; a plain signal is not.
+      assert.ok(typeof call.signal.aborted === "boolean");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

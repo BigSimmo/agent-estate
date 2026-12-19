@@ -31,6 +31,7 @@ export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
 const COMPLETION_TIMEOUT_MS = 15_000;
 const HEARTBEAT_TIMEOUT_MS = 15_000;
+const RELAY_TIMEOUT_MS = 15_000;
 
 export const PC_AGENT_SLUGS = new Set([
   "claude-cli",
@@ -737,6 +738,7 @@ export class PaperclipPcWorker {
         method: "POST",
         headers: this._headers(),
         body: JSON.stringify({ reason: `pc_${reason}`.slice(0, 120), ...(expiresAt ? { expires_at: expiresAt } : {}) }),
+        signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
       });
       if (res && res.ok) {
         this._estopRelayed = true;
@@ -780,9 +782,12 @@ export class PaperclipPcWorker {
     if (!running()) return { status: "stopped" };
 
     const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
+    // A long-poll must still end: the wait plus headroom bounds the request.
+    const pollTimeoutMs = Math.max(15_000, (Number(this.pollWaitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
     const res = await this.fetchFn(pollUrl, {
       method: "GET",
       headers: this._headers(),
+      signal: AbortSignal.timeout(pollTimeoutMs),
     });
 
     if (res.status === 204) {
