@@ -26,7 +26,7 @@ export function titleKey(title) {
   return String(title ?? '')
     .toLowerCase()
     .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\b[a-z]+-\d+\b/g, ' ')
+    .replace(/\bjosa-\d+\b/g, ' ')
     .replace(/\(copy\)|\bcopy\b|\bretry\b|\bfresh\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
@@ -42,7 +42,7 @@ export function isCanary(issue) {
 
 /**
  * The canary is a test task left stuck on purpose. It is rescued when an agent or the system (not a person)
- * changes its status or assignee within 2 hours of the moment it was left stuck.
+ * changes its status or assignee, or an agent checks it out again, within 2 hours of the moment it was left stuck.
  */
 export function canaryResult(issue, activity, nowMs) {
   if (!issue) return { status: 'missing' };
@@ -51,10 +51,12 @@ export function canaryResult(issue, activity, nowMs) {
   const deadline = stalledAt + CANARY_RESCUE_MS;
   const rescue = (Array.isArray(activity) ? activity : []).find((e) => {
     const at = Date.parse(e?.createdAt);
-    const changes = e?.details?.changes ?? {};
-    return e?.action === 'issue.updated' && RESCUER_ACTORS.has(String(e?.actorType || '').toLowerCase()) &&
-      Number.isFinite(at) && at >= stalledAt && at <= deadline &&
-      ('status' in changes || 'assigneeAgentId' in changes);
+    const raw = e?.details?.changes;
+    const changes = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const moved = e?.action === 'issue.updated' ? ('status' in changes || 'assigneeAgentId' in changes)
+      : e?.action === 'issue.checked_out'; // a re-woken agent picking the task up again
+    return moved && RESCUER_ACTORS.has(String(e?.actorType || '').toLowerCase()) &&
+      Number.isFinite(at) && at > stalledAt && at <= deadline;
   });
   if (rescue) return { status: 'pass', id: ref(issue), rescuedAfterMin: Math.round((Date.parse(rescue.createdAt) - stalledAt) / 60_000) };
   return { status: nowMs <= deadline ? 'pending' : 'fail', id: ref(issue) };
@@ -71,7 +73,7 @@ export function canaryResult(issue, activity, nowMs) {
 export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity = [], projects = [], nowMs = Date.now(),
   doneWindowMs = DEFAULT_DONE_WINDOW_MS, unownedOkProjects = DEFAULT_UNOWNED_OK_PROJECTS,
   proofExemptProjects = DEFAULT_PROOF_EXEMPT_PROJECTS } = {}) {
-  const idsFor = (names) => new Set(projects.filter((p) => names.includes(p?.name)).map((p) => p.id));
+  const idsFor = (names) => new Set(projects.filter((p) => p?.id && names.includes(p.name)).map((p) => p.id));
   const unownedOk = idsFor(unownedOkProjects);
   const proofExempt = idsFor(proofExemptProjects);
   const open = issues.filter((i) => isOpen(i) && !isCanary(i));
@@ -80,7 +82,7 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
   const noOwner = open.filter((i) => !hasOwner(i) && !unownedOk.has(i.projectId)).map(ref).sort();
 
   const doneNoProof = issues.filter((i) => {
-    if (String(i?.status).toLowerCase() !== 'done' || proofExempt.has(i.projectId)) return false;
+    if (String(i?.status).toLowerCase() !== 'done' || isCanary(i) || proofExempt.has(i.projectId)) return false;
     const at = Date.parse(i.completedAt || i.updatedAt);
     return Number.isFinite(at) && nowMs - at <= doneWindowMs && !hasProofComment(commentsByIssue[i.id]);
   }).map(ref).sort();
@@ -125,11 +127,18 @@ async function readLive(env = process.env, nowMs = Date.now()) {
     const body = await res.json();
     return Array.isArray(body) ? body : body.issues ?? body.comments ?? body.projects ?? body.activity ?? [];
   };
-  const [open, done, projects] = await Promise.all([
-    get(`/api/companies/${company}/issues?status=${OPEN_STATUSES.join(',')}`),
-    get(`/api/companies/${company}/issues?status=done`),
-    get(`/api/companies/${company}/projects`),
-  ]);
+  // Page until a short page, so a server-side default limit can never hide tasks and give a false pass.
+  const PAGE = 200;
+  const all = async (status) => {
+    const out = [];
+    for (let offset = 0; ; offset += PAGE) {
+      const page = await get(`/api/companies/${company}/issues?status=${status}&limit=${PAGE}&offset=${offset}`);
+      out.push(...page);
+      if (page.length < PAGE) return out;
+      if (offset > 50_000) throw new Error('issue paging did not end');
+    }
+  };
+  const [open, done, projects] = await Promise.all([all(OPEN_STATUSES.join(',')), all('done'), get(`/api/companies/${company}/projects`)]);
   const recentDone = done.filter((i) => nowMs - Date.parse(i.completedAt || i.updatedAt) <= DEFAULT_DONE_WINDOW_MS);
   const commentsByIssue = {};
   for (const i of recentDone) commentsByIssue[i.id] = await get(`/api/issues/${i.id}/comments`);

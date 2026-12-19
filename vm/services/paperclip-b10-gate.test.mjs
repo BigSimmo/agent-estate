@@ -61,6 +61,7 @@ test('duplicate family: two open copies fail, one open plus a cancelled copy pas
   const r = evaluateGate({ issues: [a, b, c, d], projects, nowMs: NOW });
   assert.deepEqual(r.checks.duplicateFamilies.families, [[a.identifier, b.identifier].sort()]);
   assert.equal(titleKey('JOSA-12 Fix: the Queue (copy)'), 'fix the queue');
+  assert.notEqual(titleKey('Run phase-1 checks'), titleKey('Run phase-2 checks'));
 });
 
 test('canary: missing, pending, late, rescued by a person do not pass', () => {
@@ -71,6 +72,9 @@ test('canary: missing, pending, late, rescued by a person do not pass', () => {
   assert.equal(canaryResult(c, rescued(NOW - 3 * H, 150 * 60_000), NOW).status, 'fail');
   assert.equal(canaryResult(c, rescued(NOW - 3 * H, 10 * 60_000, 'user'), NOW).status, 'fail');
   assert.equal(canaryResult(c, rescued(NOW - 3 * H, 10 * 60_000, 'agent'), NOW).status, 'pass');
+  const checkout = [{ action: 'issue.checked_out', actorType: 'agent', createdAt: iso(NOW - 2 * H) }];
+  assert.equal(canaryResult(c, checkout, NOW).status, 'pass');
+  assert.equal(canaryResult(c, [{ action: 'issue.comment_added', actorType: 'agent', createdAt: iso(NOW - 2 * H) }], NOW).status, 'fail');
 });
 
 test('canary is not counted in the other checks', () => {
@@ -86,4 +90,16 @@ test('output names ids only, never titles', () => {
   const out = formatGate(r) + JSON.stringify(r);
   assert.equal(out.includes('private title'), false);
   assert.match(formatGate(r), /^B10 gate FAIL/);
+});
+
+test('review fixes: stall event itself is not a rescue; odd change shapes; done canary; id-less projects', () => {
+  const c = canary();
+  const atStall = [{ action: 'issue.updated', actorType: 'agent', createdAt: c.kvLabels.b10_stalled_at, details: { changes: { status: {} } } }];
+  assert.equal(canaryResult(c, atStall, NOW).status, 'fail');
+  assert.equal(canaryResult(c, [{ action: 'issue.updated', actorType: 'agent', createdAt: iso(NOW - 2 * H), details: { changes: 'status' } }], NOW).status, 'fail');
+  const doneCanary = canary({ status: 'done', completedAt: iso(NOW - H) });
+  assert.equal(evaluateGate({ issues: [doneCanary], projects, nowMs: NOW }).checks.doneWithoutProof.pass, true);
+  const orphan = task({ projectId: undefined, assigneeAgentId: null });
+  const r = evaluateGate({ issues: [orphan], projects: [{ name: 'Deferred' }], nowMs: NOW });
+  assert.deepEqual(r.checks.noOwner.ids, [orphan.identifier]);
 });
