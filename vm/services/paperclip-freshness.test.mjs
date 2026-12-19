@@ -276,3 +276,49 @@ test('a write with an unknown outcome holds the issue for an hour', async () => 
   assert.equal(state.freshness.i1.uncertainAt, NOW);
   assert.deepEqual(plan([i], { state }), []);
 });
+
+// Review round 3 on #78.
+test('a PC-waiting task with closed dependencies still needs a healthy PC route', async () => {
+  const blocked = pcBlock({ blockedByIssueIds: ['d1'] });
+  const down = { ok: false, checkedAt: ago(0.05) };
+  const planned = plan([blocked], { pcHealth: down });
+  assert.ok(!planned.some((a) => a.patch?.status === 'todo'));
+  const [ok] = plan([blocked]);
+  assert.equal(ok.kind, 'pc_resume');
+  assert.deepEqual(ok.verify, { depsClosed: ['d1'] });
+  // Applying under a down route re-plans and writes nothing that resumes.
+  const api = fakeApi({ i1: { ...blocked }, d1: { id: 'd1', status: 'done' } });
+  const r = await applyFreshness({ actions: [ok], call: api.call, nowMs: NOW, state: {}, dryRun: false,
+    replan: replanWith([blocked], { pcHealth: down }) });
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:changed']);
+});
+
+test('a checkout held only by checkoutRunId (or executionAgentId) is locked', () => {
+  assert.deepEqual(plan([pcBlock({ checkoutRunId: 'run-1' })]), []);
+  assert.deepEqual(plan([pcBlock({ executionAgentId: 'a-codex' })]), []);
+});
+
+test('human-only reviews and existing reviewer labels are respected', () => {
+  const base = { status: 'in_review', executionPolicy: null };
+  assert.deepEqual(plan([issue({ ...base, kvLabels: { reviewPolicy: 'human_only' } })]), []);
+  assert.deepEqual(plan([issue({ ...base, kvLabels: { reviewer: 'human' } })]), []);
+  const [kept] = plan([issue({ ...base, kvLabels: { reviewer: 'hermes-cloud' } })]);
+  assert.equal(kept.patch.executionPolicy.stages[0].participants[0].agentId, 'a-cloud');
+  assert.equal(kept.patch.kvLabels.reviewer, 'hermes-cloud');
+  const agents = AGENTS.map((a) => (a.name === 'hermes-cloud' ? { ...a, status: 'paused' } : a));
+  const [held] = plan([issue({ ...base, kvLabels: { reviewer: 'hermes-cloud' } })], { agents });
+  assert.equal(held.reportOnly, 'labelled_reviewer_unavailable');
+});
+
+test('a handoff is reassigned at most once and never back to its sender', () => {
+  const h = (over) => issue({ createdAt: ago(8), kvLabels: { handoff_from: 'hermes-cloud', ...over.kv }, ...over.issue });
+  const first = plan([h({ kv: {} })])[0];
+  assert.equal(first.kind, 'handoff_reassign');
+  assert.equal(first.patch.kvLabels.handoff_reassigned, 'true');
+  // Codex -> claude-cli happened; claude-cli is now silent too: no bounce back, a nudge instead.
+  const bounced = plan([h({ kv: { handoff_reassigned: 'true' }, issue: { assigneeAgentId: 'a-cli' } })])[0];
+  assert.equal(bounced.kind, 'handoff_rewake');
+  // Fallback would be the sender itself: nudge, not reassign.
+  const toSender = plan([h({ kv: { handoff_from: 'codex' }, issue: { assigneeAgentId: 'a-cli' } })])[0];
+  assert.equal(toSender.kind, 'handoff_rewake');
+});

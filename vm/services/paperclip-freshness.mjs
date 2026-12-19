@@ -133,6 +133,12 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
   return null; // nobody on the route can run: reported, not assigned
 }
 
+/** Human review: reviewPolicy=human_only, or a reviewer label that is not an agent's name. */
+function humanReview(kv, agentsByName) {
+  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return true;
+  return Boolean(kv.reviewer) && !agentsByName.has(String(kv.reviewer).toLowerCase());
+}
+
 function stageReviewerName(issue, agentsById) {
   for (const stage of issue?.executionPolicy?.stages || []) {
     for (const p of stage?.participants || []) {
@@ -163,7 +169,9 @@ export function reviewPolicyFor(issue, reviewer) {
 
 /** A live run holds the task: never write under it. */
 function isLocked(issue) {
-  return Boolean(issue?.executionLockedAt || issue?.executionRunId);
+  // Same fields as the sweeper's executionLocked(): any live checkout or run holds the task.
+  return ['checkoutRunId', 'executionRunId', 'executionLockedAt', 'executionAgentId', 'checkedOutBy']
+    .some((field) => issue?.[field] != null);
 }
 
 /** Deferred with revisit=YYYY-MM-DD still in the future (Perth date): leave it parked. */
@@ -198,6 +206,7 @@ export function snapshotOf(issue) {
     executionRunId: issue?.executionRunId ?? null,
     executionLockedAt: issue?.executionLockedAt ?? null,
     checkoutRunId: issue?.checkoutRunId ?? null,
+    statusVersion: issue?.statusVersion ?? null,
     updatedAt: issue?.updatedAt ?? null,
   });
 }
@@ -231,16 +240,21 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
 
     // 1. Review path, only for the aged review cases.
     const reviewerBlock = issue.status === 'blocked' && NEEDS_REVIEWER.test(text);
-    if (owner && (reviewerBlock || issue.status === 'in_review') && hasReviewStage(issue) && !kv.reviewer) {
+    const reviewCase = owner && (reviewerBlock || issue.status === 'in_review');
+    if (reviewCase && humanReview(kv, agentsByName)) continue; // a person reviews this one: never route an agent
+    if (reviewCase && hasReviewStage(issue) && !kv.reviewer) {
       const named = stageReviewerName(issue, agentsById);
       if (named && !recently(id, 'reviewer_label', 24 * HOUR_MS)) push('reviewer_label', { kvLabels: { ...kv, reviewer: named } });
       continue;
     }
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
       if (idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
-        const reviewer = pickReviewer(ownerName, agentsByName, nowMs, limits);
+        // An existing reviewer label is respected; routing only fills a gap.
+        const labelled = kv.reviewer ? agentsByName.get(String(kv.reviewer).toLowerCase()) : null;
+        const reviewer = labelled && agentRunnable(labelled, nowMs, limits) && labelled.id !== owner.id
+          ? labelled : kv.reviewer ? null : pickReviewer(ownerName, agentsByName, nowMs, limits);
         if (!reviewer) {
-          push('review_path', {}, { reportOnly: 'no_reviewer_available' });
+          push('review_path', {}, { reportOnly: kv.reviewer ? 'labelled_reviewer_unavailable' : 'no_reviewer_available' });
         } else if (reviewer.id !== owner.id) {
           push('review_path', {
             executionPolicy: reviewPolicyFor(issue, reviewer),
@@ -255,10 +269,12 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     }
 
     if (issue.status === 'blocked') {
-      // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled.
+      // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled. A PC-waiting task
+      // also needs the PC route healthy, so it is left to the PC branch below.
       const deps = Array.isArray(issue.blockedByIssueIds) ? issue.blockedByIssueIds : [];
+      const pcWait = (String(kv.requires) === 'pc' && /PC|route|online/i.test(text)) || PC_WAIT.test(text);
       if (deps.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
-      if (deps.length) {
+      if (deps.length && !pcWait) {
         if (!recently(id, 'deps_resume', limits.resumeEveryMs)) {
           push('deps_resume', { status: 'todo', unblockDescriptor: null,
             comment: 'Sweeper: every blocking task reads done or cancelled, so this task is resumed.' },
@@ -268,7 +284,6 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       }
 
       // 2. PC-waiting blocks.
-      const pcWait = (String(kv.requires) === 'pc' && /PC|route|online/i.test(text)) || PC_WAIT.test(text);
       if (pcWait && owner && !ownerIsUser(issue)) {
         const resumedAt = lastAt(id, 'pc_resume');
         if (resumedAt && nowMs - resumedAt < limits.resumeEveryMs) {
@@ -322,13 +337,15 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
             comment: 'Sweeper: this handoff has not been picked up for 24 h. Listed for Josh.' }, { verify });
         }
       } else if (age >= limits.handoffReassignMs) {
-        const fallback = agentsByName.get(HANDOFF_FALLBACK[ownerName] || '');
-        if (fallback && fallback.id !== owner.id && agentRunnable(fallback, nowMs, limits)) {
-          if (!recently(id, 'handoff_reassign', limits.handoffReassignMs)) {
-            push('handoff_reassign', { assigneeAgentId: fallback.id,
-              comment: `Sweeper: ${owner.name} has not acknowledged this handoff in 6 h; reassigned to ${fallback.name}.` },
-            { verify });
-          }
+        // One fallback attempt per handoff, recorded on the task so it survives lost sweeper state.
+        const alreadyMoved = kv.handoff_reassigned === 'true' || lastAt(id, 'handoff_reassign') > 0;
+        const fallback = alreadyMoved ? null : agentsByName.get(HANDOFF_FALLBACK[ownerName] || '');
+        const source = String(kv.handoff_from).toLowerCase();
+        if (fallback && fallback.id !== owner.id && String(fallback.name).toLowerCase() !== source &&
+            agentRunnable(fallback, nowMs, limits)) {
+          push('handoff_reassign', { assigneeAgentId: fallback.id, kvLabels: { ...kv, handoff_reassigned: 'true' },
+            comment: `Sweeper: ${owner.name} has not acknowledged this handoff in 6 h; reassigned to ${fallback.name}.` },
+          { verify });
         } else if (!recently(id, 'handoff_rewake', limits.handoffRewakeMs)) {
           push('handoff_rewake', { comment: `Sweeper: ${owner.name}, please ACK this handoff (josa-board-rules rule 13). No fallback agent is available.` }, { verify });
         }
