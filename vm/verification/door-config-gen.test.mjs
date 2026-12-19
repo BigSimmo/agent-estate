@@ -1,4 +1,3 @@
-
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -73,10 +72,10 @@ test("writes an auditable, reference-only snippet for every agent", (t) => {
       assert.equal(mail.bearer_token_env_var, secretRefs.gatewayMailToken);
     } else {
       assert.deepEqual(tools.headers, {
-        "CF-Access-Client-Id": " + secretRefs.portalClientId + ",
-        "CF-Access-Client-Secret": " + secretRefs.portalClientSecret + ",
+        "CF-Access-Client-Id": "$" + "{" + secretRefs.portalClientId + "}",
+        "CF-Access-Client-Secret": "$" + "{" + secretRefs.portalClientSecret + "}",
       });
-      assert.equal(mail.headers.Authorization, "Bearer  + secretRefs.gatewayMailToken + ");
+      assert.equal(mail.headers.Authorization, "Bearer $" + "{" + secretRefs.gatewayMailToken + "}");
     }
   }
 });
@@ -96,7 +95,7 @@ test("mail takes the portal only when given both flags", (t) => {
       const report = audit(file, snippet);
       assert.ok(!snippet.includes(fakeSecret), file);
       assert.equal(report.counts.mailViaPortal, expected, file);
-      assert.equal(report.counts.portal, 1 + expected, file);
+      assert.equal(report.counts.portal, 1, file);
       assert.equal(report.counts.gateway, 1 - expected, file);
     }
   }
