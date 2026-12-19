@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   TRIM_STUB, validateRetentionDays, trimAgedNdjsonRunLogs, trimSnapshotInMemory,
-  generateTrimSql, generateLogMetadataSql,
+  generateTrimSql, generateLogMetadataSql, isWaHealthContent,
 } from "./trim-wa-health-90d.mjs";
 
 const NOW = Date.parse("2026-12-19T00:00:00Z");
@@ -30,10 +30,10 @@ function fixture() {
   return { dir, path: (k) => join(dir, "co", `${files[k][0]}.ndjson`), content: (k) => files[k][1] };
 }
 
-test("validateRetentionDays rejects 0, negatives, fractions and junk", () => {
-  for (const bad of [0, -1, -90, 1.5, "abc", "", NaN, null]) assert.throws(() => validateRetentionDays(bad), RangeError);
+test("validateRetentionDays rejects anything under 90, fractions and junk", () => {
+  for (const bad of [0, -1, -90, 1, 30, 89, 90.5, "abc", "", NaN, null]) assert.throws(() => validateRetentionDays(bad), RangeError);
   assert.equal(validateRetentionDays("90"), 90);
-  assert.equal(validateRetentionDays(1), 1);
+  assert.equal(validateRetentionDays(120), 120);
 });
 
 test("ndjson trimming only touches aged WA Health logs and reports consistent metadata", () => {
@@ -58,7 +58,7 @@ test("ndjson trimming only touches aged WA Health logs and reports consistent me
 test("days 0 or negative never wipes logs and never builds SQL", () => {
   const f = fixture();
   try {
-    for (const days of [0, -5]) {
+    for (const days of [0, -5, 30, 89]) {
       assert.throws(() => trimAgedNdjsonRunLogs({ runLogsDir: f.dir, retentionDays: days, nowMs: NOW, dryRun: false }), RangeError);
       assert.throws(() => generateTrimSql({ retentionDays: days }), RangeError);
     }
@@ -95,6 +95,9 @@ test("CLI: rejects bad --days, defaults to dry-run, --apply needs a metadata SQL
   const run = (...a) => spawnSync(process.execPath, [script, ...a], { encoding: "utf8" });
   try {
     assert.notEqual(run("--days", "0").status, 0);
+    assert.notEqual(run("--days", "30", "--run-logs-dir", f.dir).status, 0);
+    assert.notEqual(run("--days", "89", "--run-logs-dir", f.dir, "--apply", "--run-log-sql-out", join(f.dir, "x.sql")).status, 0);
+    assert.equal(run("--days", "90", "--run-logs-dir", f.dir).status, 0);
     assert.notEqual(run("--days", "-3", "--run-logs-dir", f.dir, "--apply").status, 0);
     const dry = run("--run-logs-dir", f.dir);
     assert.equal(dry.status, 0);
@@ -106,5 +109,26 @@ test("CLI: rejects bad --days, defaults to dry-run, --apply needs a metadata SQL
     assert.equal(run("--run-logs-dir", f.dir, "--apply", "--run-log-sql-out", sqlOut).status, 0);
     assert.ok(readFileSync(sqlOut, "utf8").includes("log_sha256"));
     assert.ok(readFileSync(f.path("waOld"), "utf8").includes(TRIM_STUB));
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("WA Health matching is specific and whole-word", () => {
+  for (const yes of ["WA Health ward", "see Health WA policy", "healthwa portal", "UMRN 123", "MRN: 99", "wa_health export", "https://health.wa.gov.au/x"])
+    assert.equal(isWaHealthContent(yes), true, yes);
+  for (const no of ["Triage the open PRs", "task-admission", "patient admission queue", "clozapine", "ward 7", "psychiatric review", "MHA 2014", "discharged", "MRNA vaccine", "forward health was", "Whealth"])
+    assert.equal(isWaHealthContent(no), false, no);
+  assert.ok(generateTrimSql({ retentionDays: 90 }).includes("\\ymrn\\y"));
+});
+
+test("CLI: --apply writes and verifies metadata SQL before touching logs; unwritable SQL path leaves logs intact", () => {
+  const f = fixture();
+  const script = new URL("./trim-wa-health-90d.mjs", import.meta.url).pathname;
+  try {
+    // A directory at the SQL path cannot be written as a file.
+    const bad = join(f.dir, "sqldir");
+    mkdirSync(bad);
+    const r = spawnSync(process.execPath, [script, "--run-logs-dir", f.dir, "--apply", "--run-log-sql-out", bad], { encoding: "utf8" });
+    assert.notEqual(r.status, 0);
+    assert.equal(readFileSync(f.path("waOld"), "utf8"), f.content("waOld"));
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });

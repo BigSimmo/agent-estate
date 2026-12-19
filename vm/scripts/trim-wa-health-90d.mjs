@@ -96,25 +96,27 @@ export const IN_PLACE_TEXT_TABLES = [
   { table: "cases", columns: ["title", "summary", "clinicalNotes"] },
 ];
 
-/** Reject anything but a whole number of days >= 1 (0, negatives, NaN, fractions would widen or garble the cutoff). */
+/** Reject anything but a whole number of days >= 90 (josh's 90-day retention; shorter would trim data still inside retention). */
 export function validateRetentionDays(value) {
   const n = typeof value === "number" ? value : Number(String(value ?? "").trim());
-  if (!Number.isInteger(n) || n < 1) {
-    throw new RangeError(`--days must be a whole number >= 1 (got ${JSON.stringify(value)})`);
+  if (!Number.isInteger(n) || n < DEFAULT_RETENTION_DAYS) {
+    throw new RangeError(`--days must be a whole number >= ${DEFAULT_RETENTION_DAYS} (got ${JSON.stringify(value)})`);
   }
   return n;
 }
 
-// JS equivalent of WA_HEALTH_SQL_REGEX, used to scope file and in-memory trimming to WA Health content only.
+// Specific WA Health markers only, matched as whole words. Generic clinical/ops words (triage, admission, ...) are
+// deliberately excluded: they appear in ordinary task text such as "Triage the open PRs".
 export const WA_HEALTH_JS_REGEX =
-  /(wa[\s_-]*health|health\.wa\.gov\.au|umrn|mrn|mha\s*2014|clozapine|ward\s*[0-9]+|admission|discharged|triage|psychiatri)/i;
+  /(?:\bwa[\s_-]*health\b|\bhealth[\s_-]*wa\b|\bhealthwa\b|\bhealth\.wa\.gov\.au\b|\bumrn\b|\bmrn\b)/i;
 
 export function isWaHealthContent(text) {
   return WA_HEALTH_JS_REGEX.test(String(text ?? ""));
 }
 
+// Postgres ARE: \y is a word boundary.
 export const WA_HEALTH_SQL_REGEX =
-  "(wa[[:space:]_-]*health|health\\.wa\\.gov\\.au|umrn|mrn|mha[[:space:]]*2014|clozapine|ward[[:space:]]*[0-9]+|admission|discharged|triage|psychiatri)";
+  "(\\ywa[[:space:]_-]*health\\y|\\yhealth[[:space:]_-]*wa\\y|\\yhealthwa\\y|\\yhealth\\.wa\\.gov\\.au\\y|\\yumrn\\y|\\ymrn\\y)";
 
 // Partial-index keys that MUST be preserved on heartbeat_runs & heartbeat_run_events
 export const PRESERVED_HEARTBEAT_KEYS = new Set(["issueId", "taskId", "status", "prpEvent"]);
@@ -443,14 +445,27 @@ export function main(argv = process.argv.slice(2)) {
     writeFileSync(args["sql-out"], sql, "utf8");
   }
 
-  const ndjsonUpdates = args["run-logs-dir"]
-    ? trimAgedNdjsonRunLogs({ runLogsDir: args["run-logs-dir"], retentionDays, dryRun })
-    : [];
+  // One fixed clock so the preview and the real pass produce identical stubs (and so identical hashes).
+  const nowMs = Date.now();
+  const runOpts = { runLogsDir: args["run-logs-dir"], retentionDays, nowMs };
+  const preview = args["run-logs-dir"] ? trimAgedNdjsonRunLogs({ ...runOpts, dryRun: true }) : [];
 
-  if (!dryRun && args["run-log-sql-out"] && ndjsonUpdates.length) {
-    mkdirSync(path.dirname(path.resolve(args["run-log-sql-out"])), { recursive: true });
-    writeFileSync(args["run-log-sql-out"], generateLogMetadataSql(ndjsonUpdates), "utf8");
+  // Write and verify the metadata SQL BEFORE rewriting any log file, so a failure leaves the logs untouched.
+  if (!dryRun && args["run-log-sql-out"] && preview.length) {
+    const metaSql = generateLogMetadataSql(preview);
+    try {
+      mkdirSync(path.dirname(path.resolve(args["run-log-sql-out"])), { recursive: true });
+      writeFileSync(args["run-log-sql-out"], metaSql, "utf8");
+      if (readFileSync(args["run-log-sql-out"], "utf8") !== metaSql) throw new Error("read-back mismatch");
+    } catch (err) {
+      process.stderr.write(`could not write metadata SQL to ${args["run-log-sql-out"]}: ${err.message}; no log files were changed\n`);
+      return 1;
+    }
   }
+
+  const ndjsonUpdates = args["run-logs-dir"] && !dryRun
+    ? trimAgedNdjsonRunLogs({ ...runOpts, dryRun: false })
+    : preview;
 
   process.stdout.write(
     `${JSON.stringify({ ok: true, dryRun, retentionDays, ndjsonTrimmed: ndjsonUpdates.length })}\n`,
