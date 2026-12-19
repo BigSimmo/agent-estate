@@ -6,7 +6,7 @@ const sources = [
     name: 'openclaw-backups-enc',
     repo: 'BigSimmo/openclaw-backups-enc',
     check: 'commit',
-    path: 'hermes/',
+    path: 'hermes',
     private: true,
     // Set retired: true after the JOSA-1048 cutover is verified.
   },
@@ -36,9 +36,12 @@ async function syncIssue(api, endpoint, result) {
   const title = 'Backup stale: ' + result.source;
   const issue = await findIssue(api, endpoint, title);
 
-  if (result.status === 'fresh') {
+  if (result.status !== 'stale') {
     if (issue?.state === 'open') {
-      await api(endpoint + '/' + issue.number, 'PATCH', { state: 'closed', state_reason: 'completed' });
+      await api(endpoint + '/' + issue.number, 'PATCH', {
+        state: 'closed',
+        state_reason: result.status === 'retired' ? 'not_planned' : 'completed',
+      });
     }
     return issue?.number;
   }
@@ -46,7 +49,7 @@ async function syncIssue(api, endpoint, result) {
   const body = [
     'Backup source: ' + result.repo,
     'Newest backup: ' + result.newestAt,
-    'Backup age: ' + result.ageHours.toFixed(2) + ' h (limit ' + result.maxAgeHours + ' h).',
+    'Freshness limit: ' + result.maxAgeHours + ' h.',
   ].join('\n');
   if (!issue) {
     const created = await api(endpoint, 'POST', { title, body });
@@ -87,24 +90,24 @@ export async function monitorBackups({
   for (const source of config) {
     const result = { source: source.name, repo: source.repo };
     results.push(result);
-    if (source.retired) {
-      result.status = 'retired';
-      continue;
-    }
-    if (source.private && !backupReadToken) {
+    if (!source.retired && source.private && !backupReadToken) {
       result.status = 'skipped: no token';
       continue;
     }
 
     try {
-      const check = checks[source.check];
-      const read = path => request('/repos/' + source.repo + path, source.private ? backupReadToken : undefined);
-      const date = Date.parse(await check(source, read));
-      if (!Number.isFinite(date) || date > now) throw new Error('Missing or invalid backup timestamp');
-      result.newestAt = new Date(date).toISOString();
-      result.ageHours = (now - date) / 3_600_000;
-      result.maxAgeHours = source.maxAgeHours ?? 36;
-      result.status = result.ageHours > result.maxAgeHours ? 'stale' : 'fresh';
+      if (source.retired) {
+        result.status = 'retired';
+      } else {
+        const check = checks[source.check];
+        const read = path => request('/repos/' + source.repo + path, source.private ? backupReadToken : undefined);
+        const date = Date.parse(await check(source, read));
+        if (!Number.isFinite(date) || date > now) throw new Error('Missing or invalid backup timestamp');
+        result.newestAt = new Date(date).toISOString();
+        result.ageHours = (now - date) / 3_600_000;
+        result.maxAgeHours = source.maxAgeHours ?? 36;
+        result.status = result.ageHours > result.maxAgeHours ? 'stale' : 'fresh';
+      }
       if (!issueRepo || !issueToken) throw new Error('Missing issue repository or token');
       const api = (path, method, body) => request(path, issueToken, method, body);
       result.issue = await syncIssue(api, '/repos/' + issueRepo + '/issues', result);
@@ -123,5 +126,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     backupReadToken: process.env.BACKUP_READ_TOKEN,
   });
   console.log(JSON.stringify(results, null, 2));
+  const skipped = results.filter(result => result.status === 'skipped: no token');
+  const checked = results.some(result => result.status === 'fresh' || result.status === 'stale');
+  if (skipped.length && !checked) {
+    console.error('No active backup source checked: skipped: no token');
+    process.exitCode = 1;
+  }
   if (results.some(result => result.status === 'error')) process.exitCode = 1;
 }
