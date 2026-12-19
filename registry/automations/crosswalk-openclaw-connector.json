@@ -1,0 +1,19 @@
+{
+  "name": "Crosswalk OpenClaw connector (removed 18 Dec 2026)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "crosswalk-openclaw-connector",
+    "owner": "unknown",
+    "host": "openclaw-cloud",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "Crosswalk OpenClaw connector (removed 18 Dec 2026)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "retired",
+    "undo": "Already removed"
+  },
+  "checkerOrder": 34
+}

@@ -1,0 +1,6 @@
+{
+  "name": "AI Model Atlas refresh",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "ChatGPT",
+  "cadence": "Weekly MO 08:00 Australia/Perth"
+}

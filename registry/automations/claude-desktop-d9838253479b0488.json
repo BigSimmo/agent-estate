@@ -1,0 +1,6 @@
+{
+  "name": "deferred-ledger-review",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "Claude Desktop",
+  "cadence": "0 8 * * *"
+}

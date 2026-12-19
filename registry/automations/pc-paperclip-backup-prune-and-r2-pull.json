@@ -1,0 +1,24 @@
+{
+  "name": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-paperclip-backup-prune-and-r2-pull",
+    "aliases": [
+      "48128d5c0f6c2b91",
+      "Paperclip_R2_Backup_Pull"
+    ],
+    "owner": "unknown",
+    "host": "pc",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "unknown",
+    "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1"
+  },
+  "checkerOrder": 30
+}

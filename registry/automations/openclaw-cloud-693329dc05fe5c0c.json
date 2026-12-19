@@ -1,0 +1,6 @@
+{
+  "name": "main-stuck-watchdog",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "2-59/5 * * * * Etc/GMT-8"
+}
