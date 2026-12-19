@@ -1,0 +1,11 @@
+# codex config
+model = "fake"
+
+[mcp_servers.files]
+command = "npx"
+args = ["-y", "fake-server"]
+env = { FAKE_KEY = "fake-value" }
+
+[mcp_servers.portal]
+url = "https://mcp-portal.joshsimpson.me/mcp"
+http_headers = { "X-Fake" = "fake" }

@@ -17,5 +17,5 @@
     "source": "vm/services/paperclip-wa-health-trim.timer"
   },
   "dashboard": false,
-  "checkerOrder": 15
+  "checkerOrder": 17
 }

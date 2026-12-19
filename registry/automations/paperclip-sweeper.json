@@ -16,5 +16,5 @@
     "undo": "Stop the paperclip-sweeper service on the VM, or set the cloud ESTOP (PAPERCLIP_STALE_LOCK_RELEASE=off disables only the lock release)",
     "source": "vm/services/paperclip-sweeper.mjs (intervalMs = 5 min)"
   },
-  "checkerOrder": 10
+  "checkerOrder": 12
 }

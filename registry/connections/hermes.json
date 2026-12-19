@@ -1,12 +1,14 @@
 {
   "name": "hermes",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-cloud",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
     "antigravity",
     "claude_code",
     "codex"
-  ]
+  ],
+  "renewOn": "2027-01-07",
+  "replacementPath": "identify"
 }

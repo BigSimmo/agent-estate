@@ -16,5 +16,5 @@
     "undo": "Roll back josh-edge-hub to the previous Worker version",
     "source": "BigSimmo/cloudflare-edge-hub src/index.ts scheduled handler"
   },
-  "checkerOrder": 9
+  "checkerOrder": 11
 }

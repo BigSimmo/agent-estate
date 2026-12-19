@@ -1,0 +1,8 @@
+{
+  "name": "Status and check-ins",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Edge Hub D1",
+  "infoKind": "health and status records",
+  "privacyClass": "internal",
+  "owner": "josh"
+}

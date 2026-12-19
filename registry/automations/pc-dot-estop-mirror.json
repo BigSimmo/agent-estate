@@ -16,5 +16,5 @@
     "undo": "Disable the mirror task or set ESTOP",
     "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
   },
-  "checkerOrder": 23
+  "checkerOrder": 25
 }

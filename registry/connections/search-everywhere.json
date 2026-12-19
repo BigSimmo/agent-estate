@@ -1,7 +1,7 @@
 {
   "name": "search-everywhere",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-local",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
@@ -10,5 +10,8 @@
     "codex",
     "grok",
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-28",
+  "replacementPath": "identify",
+  "version": "1.0.0"
 }

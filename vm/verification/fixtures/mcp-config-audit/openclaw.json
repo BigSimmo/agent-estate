@@ -1,0 +1,1 @@
+{"mcp":{"servers":{"files":{"command":"npx","args":["fake-server"]},"portal":{"url":"https://mcp-portal.joshsimpson.me/mcp","headers":{"X-Fake":"fake"}}}}}

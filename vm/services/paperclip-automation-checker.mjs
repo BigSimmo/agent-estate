@@ -26,6 +26,8 @@ export const MAX_CREATES_PER_PASS = 5;
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
 const EDGE_INBOX_JOB = 'edge-hub-inbox-drain';
+const AGENT_MERGE_JOB = 'gha-ai-rules-agent-approved-merge';
+const AGENT_MERGE_RUNS = 'https://api.github.com/repos/BigSimmo/ai-rules/actions/workflows/agent-approved-merge.yml/runs?event=schedule&status=success&per_page=1';
 
 export async function readEdgeInboxEvidence(nowMs, request = fetch) {
   try {
@@ -38,6 +40,24 @@ export async function readEdgeInboxEvidence(nowMs, request = fetch) {
     if (body.service === 'josh-edge-hub' && body.ok === true &&
         Number.isFinite(timestamp) && timestamp <= nowMs + 60_000) return timestamp;
   } catch { /* no current evidence */ }
+  return undefined;
+}
+
+// null means GitHub confirmed there are no successful runs. undefined means the lookup failed.
+async function readAgentMergeEvidence(nowMs, request) {
+  try {
+    const response = await request(AGENT_MERGE_RUNS, {
+      redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store',
+    });
+    if (!response.ok) return undefined;
+    const { total_count, workflow_runs } = await response.json();
+    if (!Array.isArray(workflow_runs)) return undefined;
+    if (total_count === 0 && workflow_runs.length === 0) return null;
+    const run = workflow_runs[0];
+    if (run?.event !== 'schedule' || run.status !== 'completed' || run.conclusion !== 'success') return undefined;
+    const timestamp = Date.parse(run.created_at);
+    if (Number.isFinite(timestamp) && timestamp <= nowMs + MAX_FUTURE_SKEW_MS) return timestamp;
+  } catch { /* hold the alert when GitHub cannot be read */ }
   return undefined;
 }
 
@@ -200,7 +220,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
   const lines = [
     `# Automation Overview`,
     '',
-    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: registry/automations/ in agent-estate, evidence: ${hub} Schedule directory documents).`,
+    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: registry/automations/ in agent-estate, evidence: ${hub} Schedule directory and direct checks).`,
     '',
     `Active ${results.filter((r) => r.status === 'active').length} · fresh ${count('fresh')} · stale ${count('stale')} · awaiting first evidence ${count('awaiting-first-evidence')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
     '',
@@ -224,7 +244,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
 
 /**
  * One check pass. `call(method, route, body)` is the sweeper's Paperclip caller.
- * `issues` are the sweeper's open issues. Returns a report; never throws for a single failed write.
+ * `issues` includes prior alerts, including closed records. Returns a report; never throws for a single failed write.
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS }) {
@@ -245,8 +265,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     }
   }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
-  // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
-  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB, LOCAL_CHATS_JOB]);
+  // Direct evidence must not be replaced by a Schedule directory timestamp.
+  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB, LOCAL_CHATS_JOB, AGENT_MERGE_JOB]);
   const matched = register.jobs.filter((job) => !ignoreDirectory.has(job.id) &&
     Number.isFinite(directoryEvidence(job, directory, nowMs))).map((job) => job.id);
   report.evidenceMatched = matched;
@@ -254,10 +274,19 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   // Rows that match no register id or alias mean the directory format drifted: hold back, don't mark all stale.
   if (!directoryProblem && matched.length === 0) directoryProblem = 'Schedule directory evidence matches no register id or alias';
   const localChatsJob = register.jobs.find((job) => job.id === LOCAL_CHATS_JOB && job.status === 'active');
-  if (directoryProblem && !edgeJob && !localChatsJob) { report.skipped = directoryProblem; return report; }
+  const agentMergeJob = register.jobs.find((job) => job.id === AGENT_MERGE_JOB && job.status === 'active');
+  const independentJobs = [edgeJob, localChatsJob, agentMergeJob].filter(Boolean);
+  if (directoryProblem && !independentJobs.length) { report.skipped = directoryProblem; return report; }
   if (directoryProblem) report.directoryProblem = directoryProblem;
-  const observed = { ...register, jobs: directoryProblem ? [edgeJob, localChatsJob].filter(Boolean) : register.jobs };
-  const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
+  const observed = { ...register, jobs: directoryProblem ? independentJobs : register.jobs };
+  const [edgeEvidence, agentMergeEvidence] = await Promise.all([
+    edgeJob && readEdgeInboxEvidence(nowMs, request),
+    agentMergeJob && readAgentMergeEvidence(nowMs, request),
+  ]);
+  if (agentMergeJob && agentMergeEvidence === undefined) {
+    report.failures.push({ id: AGENT_MERGE_JOB, reason: 'GitHub scheduled runs unreadable' });
+    observed.jobs = observed.jobs.filter((job) => job.id !== AGENT_MERGE_JOB);
+  }
   let localChatsEvidence;
   if (localChatsJob) {
     const receiptPath = `/api/issues/${LOCAL_CHATS_RECEIPT_ISSUE}`;
@@ -292,18 +321,28 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   }
   const results = evaluateJobs(observed, directory, nowMs, {
     ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
-    [LOCAL_CHATS_JOB]: localChatsEvidence,
+    [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
   }, { ignoreDirectory });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
   const agents = [...agentsById.values()];
-  const existing = new Map();
+  const existing = new Map(), previous = new Map(), duplicates = new Set();
   for (const issue of issues) {
-    if (String(issue.title || '').startsWith(STALE_TITLE_PREFIX) && OPEN.includes(issue.status)) {
-      const id = issue.title.slice(STALE_TITLE_PREFIX.length);
-      if (!existing.has(id)) existing.set(id, issue);
+    if (!String(issue.title || '').startsWith(STALE_TITLE_PREFIX)) continue;
+    const id = issue.title.slice(STALE_TITLE_PREFIX.length);
+    if (OPEN.includes(issue.status)) {
+      if (existing.has(id) && existing.get(id).id !== issue.id) duplicates.add(id);
+      existing.set(id, issue);
+    } else if (['done', 'cancelled'].includes(issue.status) &&
+               (!previous.has(id) || issue.issueNumber > previous.get(id).issueNumber)) {
+      previous.set(id, issue);
     }
+  }
+  // Do not pick a winner or close either live duplicate without owner confirmation.
+  for (const id of duplicates) {
+    existing.delete(id);
+    report.failures.push({ id, reason: 'duplicate open alerts require confirmation' });
   }
   const write = async (kind, id, fn) => {
     if (dryRun) { report[kind].push(id); return; }
@@ -316,6 +355,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
 
   for (const entry of results) {
     const job = byId.get(entry.id);
+    if (duplicates.has(entry.id)) continue;
     const open = existing.get(entry.id);
     if (entry.state === 'stale') {
       report.stale.push(entry.id);
@@ -327,12 +367,23 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         await write('updated', entry.id, async () =>
           ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, { description: body })));
       } else {
+        const prior = previous.get(entry.id);
+        if (prior) {
+          if (prior.status !== 'done' || !prior.projectId || !prior.description?.startsWith(`Automation \`${entry.id}\` has no fresh evidence.`)) {
+            report.failures.push({ id: entry.id, reason: 'prior alert needs review' });
+            continue;
+          }
+          await write('updated', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(prior.id)}`,
+            { status: 'todo', description: body })));
+          continue;
+        }
+        if (!projectId?.trim()) { report.failures.push({ id: entry.id, reason: 'project required' }); continue; }
         // Cap new issues per pass so a bad evidence feed can't flood the board.
         if (report.created.length >= MAX_CREATES_PER_PASS) { report.failures.push({ id: entry.id, reason: 'create cap reached' }); continue; }
         const owner = agents.find((a) => String(a.name || '').toLowerCase() === String(job.owner || '').toLowerCase());
         await write('created', entry.id, async () => ok(await call('POST', `${companyPath}/issues`, {
           title: staleIssueTitle(entry.id), description: body, status: 'todo', priority: 'medium',
-          ...(projectId ? { projectId } : {}), ...(owner ? { assigneeAgentId: owner.id } : {}),
+          projectId, ...(owner ? { assigneeAgentId: owner.id } : {}),
         })));
       }
     } else if (open && entry.state !== 'awaiting-first-evidence') {

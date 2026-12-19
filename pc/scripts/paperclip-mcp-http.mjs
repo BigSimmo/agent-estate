@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const MCP_PKG = 'C:\\Users\\joshs\\.paperclip\\runtime\\node_modules\\@paperclipai\\mcp-server\\dist\\index.js';
@@ -46,12 +46,42 @@ function parseArgs(argv) {
   return { port, smokeTest, idleReapMinutes };
 }
 
+// Provision a dedicated random client token in a user-only file. Client and server read the
+// same file. Never expose the upstream agent credential to MCP clients.
+export function readClientToken(file) {
+  if (!file) throw new Error('Configure PAPERCLIP_MCP_HTTP_TOKEN_FILE');
+  const token = readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{32,256}$/.test(token) || token === process.env.PAPERCLIP_API_KEY) {
+    throw new Error('Expected a dedicated random base64url client token');
+  }
+  return token;
+}
+
+export function authorizeLocalRequest(req, port, token) {
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  const { host, origin, authorization } = req.headers;
+  if (!hosts.includes(host) || (origin !== undefined && origin !== `http://${host}`)) return 403;
+  if (req.method === 'GET' && req.url === '/health') return 200;
+  const expected = Buffer.from(`Bearer ${token}`);
+  const supplied = Buffer.from(authorization ?? '');
+  if (!token || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return 401;
+
+  // The transport can read raw headers as well as Node's normalized header map.
+  const agentHeader = 'x-paperclip-agent-id';
+  delete req.headers[agentHeader];
+  for (let i = req.rawHeaders.length - 2; i >= 0; i -= 2) {
+    if (req.rawHeaders[i].toLowerCase() === agentHeader) req.rawHeaders.splice(i, 2);
+  }
+  return 200;
+}
+
 async function main() {
   const { port, smokeTest, idleReapMinutes } = parseArgs(process.argv.slice(2));
   if (!existsSync(MCP_PKG) || !existsSync(TRANSPORT_PKG)) {
     throw new Error('Missing @paperclipai/mcp-server or @modelcontextprotocol/sdk runtime');
   }
   hydratePaperclipEnv();
+  const token = readClientToken(process.env.PAPERCLIP_MCP_HTTP_TOKEN_FILE);
 
   const { createPaperclipMcpServer } = await import(pathToFileURL(MCP_PKG).href);
   const { StreamableHTTPServerTransport } = await import(pathToFileURL(TRANSPORT_PKG).href);
@@ -73,6 +103,14 @@ async function main() {
 
   const httpServer = http.createServer(async (req, res) => {
     try {
+      const localPort = req.socket.localPort;
+      const status = authorizeLocalRequest(req, localPort, token);
+      if (status !== 200) {
+        req.resume();
+        res.writeHead(status);
+        res.end();
+        return;
+      }
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       if (req.method === 'GET' && url.pathname === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -99,6 +137,9 @@ async function main() {
       }
       if (req.method === 'POST') {
         const transport = new StreamableHTTPServerTransport({
+          enableDnsRebindingProtection: true,
+          allowedHosts: [`127.0.0.1:${localPort}`, `localhost:${localPort}`],
+          allowedOrigins: [`http://127.0.0.1:${localPort}`, `http://localhost:${localPort}`],
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSid) => {
             sessions.set(newSid, { server, transport, lastSeen: Date.now() });
@@ -149,7 +190,7 @@ async function main() {
   }
 }
 
-main().catch((err) => {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((err) => {
   console.error(JSON.stringify({ ok: false, error: err?.message || String(err) }));
   process.exit(1);
 });

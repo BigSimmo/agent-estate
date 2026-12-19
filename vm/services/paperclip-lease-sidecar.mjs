@@ -38,8 +38,17 @@ const QUEUE_UNCLAIMED = {
   status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
   summary: 'queue_unclaimed: worker unavailable before claim',
 };
+// JOSA-996: a task whose runs have waited this long in total for a worker raises one Paperclip task and its
+// further runs fail fast for QUEUE_ALERT_HOLD_MS instead of queueing again.
+const DEFAULT_MAX_QUEUE_WAIT_MS = 10 * 60_000;
+const DEFAULT_QUEUE_ALERT_HOLD_MS = 30 * 60_000;
+const QUEUE_WAIT_EXCEEDED = {
+  status: 'failed', exitCode: 75, reason: 'queue_wait_exceeded',
+  summary: 'queue_wait_exceeded: no worker within the queue limit; not retrying (an alert task is raised once it is confirmed)',
+};
 const FIXED_RUN_SUMMARIES = {
   queue_unclaimed: QUEUE_UNCLAIMED.summary,
+  queue_wait_exceeded: QUEUE_WAIT_EXCEEDED.summary,
   cancelled: 'remote run cancelled',
   lease_lost: 'lease lost (worker stopped heartbeating or ESTOP)',
 };
@@ -464,6 +473,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     pcClaimsCloudAgents:
       userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
     maxPcGlobalWip: userOptions.maxPcGlobalWip ?? 2,
+    // JOSA-996 (interim until the JOSA-925 cutover): cloud-to-cloud runs claimed by a PC worker do not count
+    // against, or wait for, the PC slots above. They have their own small cap instead.
+    maxCloudLaneWip: userOptions.maxCloudLaneWip ?? Number(process.env.PAPERCLIP_CLOUD_LANE_WIP || 2),
+    maxQueueWaitMs: userOptions.maxQueueWaitMs ?? DEFAULT_MAX_QUEUE_WAIT_MS,
+    queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
     maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
@@ -480,6 +494,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const remoteRuns = new Map();
   const terminalSummaries = new Map();
   const pendingRegistrations = new Map();
+  // issue (or run) key -> { firstQueuedAt, queuedMs, touchedAt, exhaustedAt, alertedAt, alertPending, alertAmbiguous }:
+  // queuedMs is the time the task's runs spent *queued* (gaps between attempts do not count); alertedAt is set
+  // only once Paperclip confirmed the alert task, alertPending/alertAmbiguous track an unconfirmed post.
+  const queueWaits = new Map();
   const shutdown = new AbortController();
   let pollFence = new AbortController();
   const terminalRunStatuses = new Set(['done', 'failed', 'cancelled']);
@@ -491,12 +509,79 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
 
+  // Add a leaving queued run's time in the queue to its task's total (never past its own deadline).
+  function settleQueued(rec, now = opts.nowFn()) {
+    if (rec.status !== 'queued' || rec.queuedAt == null || !rec.queueWait) return;
+    const end = Math.min(now, rec.queueDeadline ?? now);
+    rec.queueWait.queuedMs += Math.max(0, end - rec.queuedAt);
+    rec.queueWait.touchedAt = end;
+    // When the allowance ran out: the fail-fast hold runs from here if the alert is never confirmed.
+    if (rec.queueWait.queuedMs >= opts.maxQueueWaitMs) rec.queueWait.exhaustedAt ??= end;
+    rec.queuedAt = null;
+  }
+
   function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
+    settleQueued(rec);
     clearTimeout(rec.queueTimer);
     rec.queueFence.abort();
     delete rec.env;
     Object.assign(rec, { status, exitCode, summary, outcomeKind });
-    if (outcomeKind === QUEUE_UNCLAIMED.reason) rec.reason = outcomeKind;
+    if (outcomeKind === QUEUE_UNCLAIMED.reason || outcomeKind === QUEUE_WAIT_EXCEEDED.reason) rec.reason = outcomeKind;
+  }
+
+  const queueKey = (rec) => rec.issueId || `run:${rec.runId}`;
+
+  function pruneQueueWaits(now) {
+    for (const [key, w] of queueWaits) {
+      const last = Math.max(w.alertedAt ?? 0, w.touchedAt ?? w.firstQueuedAt);
+      if (now - last > opts.queueAlertHoldMs + opts.maxQueueWaitMs) queueWaits.delete(key);
+    }
+  }
+
+  // Raise exactly one task per held queue wait. The hold (alertedAt) starts only when Paperclip confirms the
+  // task; a failed post leaves it unset so the next attempt retries, and an ambiguous outcome (timeout, reset,
+  // 5xx) is reconciled against the issue list first so a created-but-unacknowledged task is not duplicated.
+  function raiseQueueAlert(rec, waitedMs, now) {
+    const w = queueWaits.get(queueKey(rec));
+    if (!w || w.alertedAt != null || w.alertPending) return;
+    w.alertPending = true;
+    const minutes = Math.round(waitedMs / 60_000);
+    const marker = `queue-alert-key: ${queueKey(rec)}@${w.firstQueuedAt}`;
+    const body = {
+      title: `Run queue wait over ${Math.round(opts.maxQueueWaitMs / 60_000)} min: ${rec.agentSlug} on ${rec.issueId || 'an unknown task'}`,
+      description: [
+        `A ${rec.agentSlug} run for task ${rec.issueId || '(unknown)'} waited ${minutes} min for a worker and was not started.`,
+        `Retries for this task now fail fast for ${Math.round(opts.queueAlertHoldMs / 60_000)} min instead of queueing again (JOSA-996).`,
+        'Check /worker-leases/status for busy slots, the PC worker and the cloud lane, then retry the task.',
+        marker,
+      ].join('\n\n'),
+      status: 'todo',
+      priority: 'high',
+    };
+    const base = `/api/companies/${encodeURIComponent(opts.companyId)}/issues`;
+    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; };
+    (async () => {
+      if (w.alertAmbiguous) {
+        const found = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+          `${base}?q=${encodeURIComponent(marker)}`, automationHeaders());
+        if (!found || found.statusCode >= 300) throw new Error('reconcile failed');
+        const list = Array.isArray(found.json) ? found.json : (found.json?.issues ?? found.json?.items ?? []);
+        if (list.some((i) => typeof i?.description === 'string' && i.description.includes(marker))) return confirm();
+      }
+      let r;
+      try {
+        r = await httpJson(opts.paperclipHost, opts.paperclipPort, 'POST', base,
+          { ...automationHeaders(), 'content-type': 'application/json' }, body);
+      } catch (e) {
+        w.alertAmbiguous = true; // the request may have been processed before the connection failed
+        throw e;
+      }
+      if (r && r.statusCode < 300) return confirm();
+      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) w.alertAmbiguous = true;
+      throw new Error(`HTTP ${r?.statusCode}`);
+    })()
+      .catch((e) => process.stderr.write(`[lease-sidecar] queue alert not confirmed, will retry on the next attempt (${e?.message || 'request failed'})\n`))
+      .finally(() => { w.alertPending = false; });
   }
 
   function archiveRun(rec, status = rec.status, exitCode = rec.exitCode, outcomeKind = rec.outcomeKind, summary = rec.summary) {
@@ -515,7 +600,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
   function expireQueued(rec, now = opts.nowFn()) {
     if (shutdown.signal.aborted || remoteRuns.get(rec.runId) !== rec) return;
     if (rec.status === 'queued' && rec.queueDeadline <= now) {
-      stopRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+      const w = queueWaits.get(queueKey(rec));
+      const waited = w ? w.queuedMs + Math.max(0, Math.min(now, rec.queueDeadline) - (rec.queuedAt ?? now)) : 0;
+      if (w && waited >= opts.maxQueueWaitMs) {
+        stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+        raiseQueueAlert(rec, waited, now);
+      } else {
+        stopRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+      }
     }
     if (rec.outcomeKind) archiveRun(rec);
   }
@@ -558,7 +650,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // An admin disposition without a recoverable token is a fence, not a replayable result.
     if (saved?.status && saved.tokenHash) return {
       runId, ...saved, summary: terminalSummaries.get(key) ?? FIXED_RUN_SUMMARIES[saved.outcomeKind] ?? '',
-      reason: saved.outcomeKind === QUEUE_UNCLAIMED.reason ? saved.outcomeKind : undefined,
+      reason: [QUEUE_UNCLAIMED.reason, QUEUE_WAIT_EXCEEDED.reason].includes(saved.outcomeKind) ? saved.outcomeKind : undefined,
     };
   }
 
@@ -568,9 +660,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
   }
 
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
-  function claimScopeFor(worker) {
+  function claimScopeFor(worker, lane = null) {
     if (worker?.profile === 'cloud') return { profile: 'cloud', agents: opts.cloudAgents, remoteOnly: true };
-    if (opts.pcClaimsCloudAgents) return { profile: 'pc', agents: null, remoteOnly: false };
+    // JOSA-996: a PC worker's cloud lane takes only cloud-to-cloud runs, and only while PCs still claim them.
+    if (lane === 'cloud') {
+      return { profile: 'pc', agents: opts.pcClaimsCloudAgents ? opts.cloudAgents : new Set(), remoteOnly: true };
+    }
+    if (lane !== 'pc' && opts.pcClaimsCloudAgents) return { profile: 'pc', agents: null, remoteOnly: false };
     const agents = new Set([...opts.remotePcAgents].filter((a) => !opts.cloudAgents.has(a)));
     return { profile: 'pc', agents, remoteOnly: false };
   }
@@ -754,12 +850,19 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   function canClaimUnderWip(candidate, agentFilterSlug, now, profile = 'pc') {
     const active = store.getActiveLeases(now);
+    const targetSlug = agentFilterSlug || candidate.targetAgentSlug;
     // The global limit is per worker profile: VM cloud-worker leases do not use the PC's slots or the
     // reverse. Leases from before profiles were recorded count as PC leases. Repo limits stay shared.
-    if (active.filter((l) => (l.workerProfile || 'pc') === profile).length >= opts.maxPcGlobalWip) {
+    // JOSA-996: on the PC profile, cloud-to-cloud runs neither count toward nor wait for the PC slots.
+    const mine = active.filter((l) => (l.workerProfile || 'pc') === profile);
+    const cloudLane = profile === 'pc' && opts.cloudAgents.has(targetSlug);
+    if (cloudLane) {
+      if (mine.filter((l) => opts.cloudAgents.has(l.agentSlug)).length >= opts.maxCloudLaneWip) {
+        return { ok: false, reason: 'wip_cloud_lane_limit' };
+      }
+    } else if (mine.filter((l) => profile !== 'pc' || !opts.cloudAgents.has(l.agentSlug)).length >= opts.maxPcGlobalWip) {
       return { ok: false, reason: 'wip_pc_global_limit' };
     }
-    const targetSlug = agentFilterSlug || candidate.targetAgentSlug;
     if (targetSlug === 'openclaw-local') {
       const openclawCount = active.filter((l) => l.agentSlug === 'openclaw-local').length;
       if (openclawCount >= opts.maxOpenclawLocalWip) {
@@ -966,6 +1069,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
           heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs, workerProfile:profile,
         };
         store.addLease(lease);
+        queueWaits.delete(queueKey(rec));
+        if (rec.issueId !== issue.id) queueWaits.delete(issue.id);
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
@@ -980,6 +1085,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const attemptedIssues = new Set();
       for (const cand of candidates) {
         checkPoll();
+        if (scope.agents && opts.cloudAgents.has(cand.targetAgentSlug)) continue;
         const now = opts.nowFn();
         if (attemptedIssues.has(cand.issueId) || Object.hasOwn(store.state.legacyClaimHolds, cand.issueId)) continue;
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
@@ -1196,20 +1302,47 @@ export function createLeaseSidecarServer(userOptions = {}) {
               return sendJson(res, 409, { error: 'remote_run_reconciliation_required' });
             }
             const queuedAt = opts.nowFn();
+            pruneQueueWaits(queuedAt);
+            const waitKey = env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || `run:${runId}`;
+            let wait = queueWaits.get(waitKey);
+            // A hold that has run out starts a fresh wait (and, if it is also too long, one new alert). The hold runs
+            // from the confirmed alert, or, if Paperclip never confirmed it, from when the allowance ran out, so an
+            // alert that keeps failing cannot block the task forever.
+            const heldSince = wait ? (wait.alertedAt ?? wait.exhaustedAt) : null;
+            if (!wait || (heldSince != null && queuedAt - heldSince >= opts.queueAlertHoldMs)) {
+              wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, exhaustedAt: null, alertedAt: null, alertPending: false, alertAmbiguous: false };
+              queueWaits.set(waitKey, wait);
+            }
             const rec = {
               runId, agentId: ident.agentId, agentSlug,
               issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
               env, tokenHash, status: 'queued', leaseId: null, exitCode: null, summary: '',
               timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
-              queueDeadline: queuedAt + opts.queueTtlMs, queueFence: new AbortController(),
+              queuedAt, queueWait: wait,
+              queueDeadline: queuedAt + Math.max(0, Math.min(opts.queueTtlMs, opts.maxQueueWaitMs - wait.queuedMs)),
+              queueFence: new AbortController(),
             };
             remoteRuns.set(runId, rec);
+            // After the one alert, retries fail fast for the hold window instead of queueing again.
+            if (wait.alertedAt != null && queuedAt - wait.alertedAt < opts.queueAlertHoldMs) {
+              stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+              if (!archiveRun(rec)) throw runStateUnavailable();
+              return sendJson(res, 200, { ok: true, status: rec.status });
+            }
+            // The queue allowance is spent (e.g. the alert was not confirmed last time): fail now, retry the alert.
+            if (wait.queuedMs >= opts.maxQueueWaitMs) {
+              stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+              raiseQueueAlert(rec, wait.queuedMs, queuedAt);
+              if (!archiveRun(rec)) throw runStateUnavailable();
+              return sendJson(res, 200, { ok: true, status: rec.status });
+            }
             if (pending.cancelled) {
               stopRun(rec, 'cancelled', 143, 'cancelled');
               if (!archiveRun(rec)) throw runStateUnavailable();
               return sendJson(res, 200, { ok: true, status: rec.status });
             }
-            rec.queueTimer = setTimeout(() => expireQueued(rec, rec.queueDeadline), opts.queueTtlMs).unref();
+            rec.queueTimer = setTimeout(() => expireQueued(rec, rec.queueDeadline),
+              Math.max(0, rec.queueDeadline - queuedAt)).unref();
             return sendJson(res, 202, { ok: true, status: 'queued', agentSlug });
           } finally {
             if (--pending.count === 0) pendingRegistrations.delete(pendingKey);
@@ -1365,8 +1498,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
           Math.max(0, waitParam.endsWith('s') ? parseFloat(waitParam) * 1000 : Number(waitParam) || 0),
         );
 
-        const scope = claimScopeFor(worker);
-        lastPoll[scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
+        const requestedLane = urlObj.searchParams.get('lane');
+        const lane = ['pc', 'cloud'].includes(requestedLane) ? requestedLane : null;
+        const scope = claimScopeFor(worker, lane);
+        lastPoll[lane === 'cloud' ? `${scope.profile}:${lane}` : scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
         let result = await tryClaimWork(agentId, scope, signal, checkPoll);
         if (result.ok && !result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;

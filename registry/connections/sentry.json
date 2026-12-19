@@ -1,10 +1,13 @@
 {
   "name": "sentry",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "josh",
   "signInMethod": "service credential",
   "expiresOn": null,
   "clients": [
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-30",
+  "replacementPath": "issuer",
+  "testCall": "whoami"
 }

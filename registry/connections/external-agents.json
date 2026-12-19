@@ -1,10 +1,12 @@
 {
   "name": "external-agents",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-cloud",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2027-01-02",
+  "replacementPath": "identify"
 }

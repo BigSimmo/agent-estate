@@ -10,14 +10,20 @@ Run from the repository root with Python 3.10 or later. For fingerprints, point 
 | `python registry/build.py paperclip` | Paperclip inventory with provenance and existing Paperclip IDs where available. |
 | `python registry/build.py fingerprints --rules-root ../ai-rules` | Canonical rule check-in payload for the Hub: `agent=ai-rules`, `kind=source`, and SHA-256 hashes of the files listed in `rules.json`. Hash UTF-8 file bytes with CRLF converted to LF on all hosts. |
 | `python registry/build.py automation-register` | Existing Paperclip checker format. Only records with a `checker` object enter this view. The checker still reads run evidence from JOSA-770. |
+| `python registry/build.py status [--as-of YYYY-MM-DD]` | Compact status for the Hub dashboard (JOSA-1043): `generatedAt`, `counts` (total, expiring30, expiring14, expired, retired, stale) and `items` with owner, expectedVersion, expiresOn, checkedOn and stale. Credentials are counted only, never listed. The date defaults to today in Perth (+08:00). The committed copy is `registry/views/status.json`; regenerate it with `--as-of <date> --output registry/views/status.json` (a test fails if it is out of date or over 20 KB). |
+| `python registry/build.py incidents` | Incident register (JOSA-1073): one line per incident with `id`, `owner`, `status`, `openedOn`, `closedOn`, sorted by `openedOn`. |
+| `python registry/build.py data-map` | Where each kind of information lives (JOSA-1077): records grouped by `privacyClass`, each with `id`, `name`, `location`, `infoKind`, `owner`. |
+| `python registry/build.py connection-tests` | Connection test coverage (JOSA-1098): one row per connection, sorted by ID, with `id`, `owner`, `version`, `testCall` and `missing` (which of `version` and `testCall` are not recorded). |
+| `python registry/build.py manual [--output registry/views/manual.md]` | Generated start-here manual (JOSA-1111) in Markdown: a short intro and one section per category with a table of name, owner and checked-on date (or "not checked"). Credentials and renewals appear as counts only. It lists no sources or URLs and is deterministic. The committed copy is `registry/views/manual.md`; regenerate it after any registry change (a test fails if it is out of date). |
 
-Each record needs a `name` and a `source`. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
+Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD, last verification). Without `checkedOn`, or when it is over 30 days before the as-of date, the item counts as stale. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
 
 ## Connection, credential and browser inventory
 
 - Connections carry an owner, sign-in method and expiry field. The audited
   manifest supplies installed client assignments and authentication methods
   when identifiable. Unknown metadata stays explicit.
+- Connections may also carry an optional `testCall` (the name of the tool to call as a test) and `version`, both non-empty strings. Never invent values: leave them out until verified. Any other new key on a connection record fails to load.
 - Credential records contain a pseudonymous vault inventory ID and coarse
   service label. They exclude vault references, usernames, URLs and secret
   values. The 1Password metadata route does not report expiry dates.
@@ -38,6 +44,14 @@ Each record needs a `name` and a `source`. Agent and project records can link to
   configurations are outside this move. Grok Bot stays listed as paused
   with its documented recovery path under JOSA-932. Antigravity stays active.
 
+## Incidents
+
+`registry/incidents/` holds one JSON record per incident: `name`, `source`, `owner`, `openedOn`, `status` (`open` or `closed`) and, for closed incidents, `closedOn`. A missing owner, other status, or a closed record without `closedOn` fails to load. The folder may be empty or absent. Incidents are a separate register: they are excluded from the `status`, `dashboard` and `paperclip` views. Keep patient detail and credentials out of incident records. Synthetic examples for tests live in `registry/fixtures/incidents/`.
+
+## Data map
+
+`registry/data-map/` records where each kind of information lives, never what it contains. Fields: `name`, `source`, `location`, `infoKind`, `owner` and `privacyClass` (`public`, `internal`, `private`, `work-mail` or `patient`). Loading fails on any other class, and on any string value that has an `@` sign or a run of six or more digits. Write locations as places only: no sample content, people, numbers, subjects or file names. Like incidents, the data map is excluded from the `status`, `dashboard` and `paperclip` views.
+
 ## Inventory and existing consumers
 
 - [Adapter manifest](https://github.com/BigSimmo/ai-rules/blob/main/adapter-manifest.json) lists client rule-loading paths and evidence. Use the registry for the estate roster and reference fingerprints. Keep the manifest for adapter installation, reviewed hashes and rollout checks.
@@ -47,3 +61,42 @@ Each record needs a `name` and a `source`. Agent and project records can link to
 - [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
 
 Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.
+## Renewal and removal (JOSA-981)
+
+`python -B registry/build.py check-keys` reruns the offline twin rehearsal for
+all credentials and, conservatively, every connection (including unknown methods).
+These are records, not a count of distinct secrets. `owner` is accountable for
+coordinating the work, not authority to grant access. Initial internal renewal
+deadlines (`renewOn`) are spread over four weeks starting 21 Dec 2026 in registry
+order per category. Move earlier for provider deadlines. Never infer a provider
+`expiresOn` from this schedule. Set the next renewal after an actual renewal.
+
+Follow the record's `replacementPath` using its stable category/ID:
+
+- `issuer`: confirm the issuer and consumers privately, request a second scoped
+  credential via the approved issuer flow, and stage it in the agent vault.
+- `login`: have the owner establish a separate replacement session via the
+  supported login flow. Keep the working session until verification.
+- `consent`: Josh authorises a parallel grant for the same client and scopes.
+- `identify`: first resolve the method and consumers with the owner, then use
+  the matching flow above. Stop if unresolved or parallel staging is unsupported.
+
+For each, bind only an isolated test consumer to the candidate reference. Check
+identity and least privilege with a read-only operation. Reject failure or wrong
+target without switching. On success, switch the binding, repeat the probe and
+restore the previous binding on failure. Retain the original until separately
+approved revocation. The checker simulates these binding decisions in memory
+with record-specific references, not issuer issuance, real login or live rotation.
+No credential values, vault paths or runtime receipts belong here.
+
+`python -B registry/build.py check-retirements` includes the retired-agents
+archive outside the active views. `removeOn` is the planned removal deadline
+or the recorded removal date for `already-removed`. Ownership is on the registry
+row, not inside the frozen historical checker payload. The `needsYou` output is
+the Needs-you list: irreversible removal requires Josh's explicit decision;
+no date authorises deletion. Preserve the historical records.
+
+
+## Cloudflare export (JOSA-1102)
+
+`CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b | --repos-file FILE] [--dry-run]` reads Cloudflare with GET requests only and writes one sorted JSON file per area under `registry/cloudflare/` (accounts, zones, dns, access, workers, pages, r2). Any field whose name contains secret, token, key, password or value is stripped recursively; TXT record content is omitted. It prints the I71 list (Workers and Pages projects with no linked GitHub repo, or whose repo is not in the `--repos` list) as JSON on stdout. Workers expose no repo link in the API, so a Worker counts as linked only if it has a `github:owner/name` tag. Tests: `node --test registry/test-cloudflare-export.mjs`.

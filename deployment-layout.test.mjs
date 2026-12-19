@@ -1,9 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, copyFileSync, constants, readFileSync } from 'node:fs';
+import { mkdtempSync, copyFileSync, constants, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const shared = 'paperclip-completion-evidence.mjs';
 const source = name => new URL(`./vm/services/${name}`, import.meta.url);
@@ -50,4 +51,22 @@ test('the VM cloud worker install puts the evidence parser beside its copy of th
   const { completionProof } = await import(worker('paperclip-run-helper.mjs'));
   assert.ok(completionProof('[PROOF] command="node --test fixture.mjs" exit_code=0 scope=assignment',
     { id: 'test', status: 'blocked', title: 'Check one result', assigneeAgentId: 'a', checkoutRunId: 'r' }));
+});
+
+test('Windows worker entry can run Hermes Cloud without replacing the live shared helper', () => {
+  const pc = stage('hermes-cloud-entry', [
+    ['run-hermes-cloud.mjs', new URL('./pc/adapters/hermes-cloud-pc-entry.mjs', import.meta.url)],
+  ]);
+  const bundle = new URL('./hermes-cloud-release/', pc('run-hermes-cloud.mjs'));
+  mkdirSync(bundle);
+  for (const name of ['run-hermes-cloud.mjs', 'paperclip-run-helper.mjs', 'cloud-dispatch-journal.mjs', 'dispatch-guard-retry.mjs',
+    'owner-approval.mjs', 'board-notice.mjs']) {
+    copyFileSync(new URL(`./pc/adapters/${name}`, import.meta.url), new URL(name, bundle));
+  }
+  copyFileSync(source(shared), new URL(shared, bundle));
+  // These remain in place for the other installed seats. The entry must not load this file.
+  copyFileSync(new URL('./pc/adapters/hermes-cloud-pc-entry.mjs', import.meta.url), pc('paperclip-run-helper.mjs'));
+  const stdout = execFileSync(process.execPath, [fileURLToPath(pc('run-hermes-cloud.mjs')), '--dry-run'], { encoding: 'utf8' });
+  const result = JSON.parse(stdout);
+  assert.equal(result.wrapper, 'run-hermes-cloud');
 });
