@@ -114,6 +114,17 @@ def credential_alerts(records, as_of):
     return alerts
 
 
+def dashboard_item(kind, item):
+    fields = ["id", "name"]
+    if kind == "agents":
+        fields.append("status")
+    if kind == "connections":
+        fields.extend(("signInMethod", "expiresOn"))
+    if kind == "browser-routes":
+        fields.extend(("testCadence", "lastTest"))
+    return {key: item[key] for key in fields if key in item}
+
+
 def build(view, registry, rules_root=None, as_of=None):
     if view == "credential-expiries":
         return credential_alerts(registry["credentials"], as_of)
@@ -128,10 +139,7 @@ def build(view, registry, rules_root=None, as_of=None):
     if view == "dashboard":
         return {
             kind: [
-                {
-                    "id": item["id"], "name": item["name"],
-                    **({"status": item["status"]} if kind == "agents" and "status" in item else {}),
-                }
+                dashboard_item(kind, item)
                 for item in items
                 if item.get("dashboard", True)
             ]

@@ -17,13 +17,14 @@ class RegistryTests(unittest.TestCase):
         registry = build.load_registry()
         dashboard = build.build("dashboard", registry)
         for kind, items in dashboard.items():
-            self.assertEqual(items, [
-                {
-                    "id": item["id"], "name": item["name"],
-                    **({"status": item["status"]} if "status" in item else {}),
-                }
-                for item in registry[kind] if item.get("dashboard", True)
-            ])
+            self.assertEqual(
+                [item["id"] for item in items],
+                [item["id"] for item in registry[kind] if item.get("dashboard", True)],
+            )
+            for item in items:
+                self.assertFalse({"owner", "source", "paperclipId", "checker"} & item.keys())
+        self.assertTrue(all("signInMethod" in item and "expiresOn" in item for item in dashboard["connections"]))
+        self.assertTrue(all(item["testCadence"] == "daily" for item in dashboard["browser-routes"]))
         self.assertNotIn("wa-health", {item["id"] for item in dashboard["mailboxes"]})
 
     def test_fingerprints_are_independent_of_checkout_line_endings(self):
