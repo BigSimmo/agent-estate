@@ -67,6 +67,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
 
+The Hermes upstream memory patient mask (JOSA-985) has a [separate staging and rollback runbook](hermes/README.md). It is not part of the Paperclip worker installer.
+
 ## Completion evidence deployment
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.

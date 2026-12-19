@@ -1,0 +1,96 @@
+diff --git a/agent/memory_manager.py b/agent/memory_manager.py
+index 5610da064069ce4722a5a0bbc3fe18e2874eb6bd..83bba2cde03674d78922ad81f64e4a0326b3dfbe 100644
+--- a/agent/memory_manager.py
++++ b/agent/memory_manager.py
+@@ -17,6 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
+ from functools import partial
+ from typing import Any, Callable, Dict, List, Optional
+ 
++from agent.memory_patient_filter import mask_patient_details
+ from agent.redact import redact_for_egress
+ 
+ from agent.memory_caller_scope import SessionHistory, bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
+@@ -91,9 +92,10 @@ def _accepts_require_checkpoint(fn: Callable[..., Any]) -> bool:
+ def _scrub(text: str, *, urls: bool = True) -> str:
+     """The shared egress scrub. Like chat-platform and cron delivery it holds even when
+     ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
+-    and fails closed. ``urls`` also masks URL query credentials: right for what a provider stores,
++    and fails closed. Apply the optional patient-detail mask after secret redaction.
++    ``urls`` also masks URL query credentials: right for what a provider stores,
+     wrong for a tool argument it may fetch (a pre-signed ``?X-Amz-Signature=`` URL to index)."""
+-    return redact_for_egress(text, urls=urls)
++    return mask_patient_details(redact_for_egress(text, urls=urls))
+ 
+ 
+ _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
+diff --git a/agent/memory_patient_filter.py b/agent/memory_patient_filter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b3591066cd41b73c5915f3511c3ffff579af494
+--- /dev/null
++++ b/agent/memory_patient_filter.py
+@@ -0,0 +1,65 @@
++"""Optional patient-detail mask for everything handed to a memory provider.
++
++Off unless the ``HERMES_PATIENT_FILTER`` environment variable names a ``patient_filter.py``
++(the shared filter from the ai-rules repo, with its ``sensitive-patterns.json`` beside it).
++When it is set, every string the MemoryManager hands a provider (turn sync, session-end and
++pre-compress transcripts, memory-tool mirrors, recall queries) goes through that filter's write
++tier: a hospital number next to a likely patient name becomes "[patient details removed]".
++
++Fails closed: if the filter is configured but cannot load, or raises, the text is withheld.
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import os
++import threading
++from typing import Any
++
++ENV_VAR = "HERMES_PATIENT_FILTER"
++UNAVAILABLE = "[patient-filter-unavailable]"
++_DEFAULT_MASK = "[patient details removed]"
++
++_lock = threading.Lock()
++_cache: dict[str, Any] = {}  # path -> loaded module, or None on failure
++
++
++def _load(path: str) -> Any:
++    with _lock:
++        if path not in _cache:
++            try:
++                spec = importlib.util.spec_from_file_location("_hermes_patient_filter", path)
++                if spec is None or spec.loader is None:
++                    raise ImportError(f"cannot load patient filter from {path}")
++                module = importlib.util.module_from_spec(spec)
++                spec.loader.exec_module(module)
++                if not callable(getattr(module, "redact_object_patient_data", None)):
++                    raise ImportError("patient filter has no redact_object_patient_data")
++                _cache[path] = module
++            except Exception:  # noqa: BLE001 - any failure must fail closed
++                _cache[path] = None
++        return _cache[path]
++
++
++def is_enabled() -> bool:
++    return bool(os.environ.get(ENV_VAR, "").strip())
++
++
++def mask_patient_details(text: str) -> str:
++    """``text`` with patient details masked, unchanged when the filter is off."""
++    path = os.environ.get(ENV_VAR, "").strip()
++    if not path or not isinstance(text, str) or not text:
++        return text
++    module = _load(path)
++    if module is None:
++        return UNAVAILABLE
++    try:
++        result = module.redact_object_patient_data(text)
++        if not isinstance(result, dict) or type(result.get("blocked")) is not bool:
++            return UNAVAILABLE
++        if result["blocked"]:
++            return _DEFAULT_MASK
++        value = result.get("value")
++        return value if isinstance(value, str) else UNAVAILABLE
++    except Exception:  # noqa: BLE001
++        return UNAVAILABLE
