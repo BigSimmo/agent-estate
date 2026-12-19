@@ -83,6 +83,8 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
             "[PROOF] command=pytest exit_code=1 verified_at=2026-12-18T00:00:00Z",
             "[PROOF] command=pytest verified_at=unknown",
             "[PROOF] command=pytest exit_code=10",
+            "[PROOF] command=pytest exit_code=unknown verified_at=2026-12-18",
+            "[PROOF] command=pytest verified_at=2026-99-99",
         ):
             d = MOD.decide(issue, [{"body": body}])
             self.assertEqual(d["action"], "escalate", body)

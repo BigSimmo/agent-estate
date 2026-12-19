@@ -37,6 +37,10 @@ test("agent-origin core hard-line requests are refused, with the reason", () => 
     ["issue a refund to the customer", "money"],
     ["update the billing card on Railway", "money"],
     ["buy the pro plan for $20", "money"],
+    ...["refund the customer", "refund order 12", "purchase a domain", "charge the credit card", "update payment details",
+      "enable billing", "set up billing", "billing change", "enter the credit card number",
+      "use the credit card to check out", "stripe refund", "stripe payout", "raise a purchase order",
+      "bank account details update", "delete the bank account", "payment of $20 is due, send it"].map((t) => [t, "money"]),
     ["clear the ESTOP so runners restart", "estop"],
   ]) {
     const r = agentOriginRefusal(t, agent);

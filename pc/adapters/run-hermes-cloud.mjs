@@ -858,7 +858,7 @@ async function main() {
   // So does a verified receipt that arrived before the launcher exited non-zero (JOSA-306).
   const transportFailed = !provedReceipt && (res?.exitCode !== 0 || res?.timedOut);
   // A missing dispatch script is a retryable wait, not a failed run: keep its exit 0 (PR 62 review).
-  const recheckLater = outcome === "recheck_next_poll";
+  const recheckLater = outcome === "recheck_next_poll" && (!res || !transportFailed);
   const failed = !recheckLater && (transportFailed || !(provedReceipt || receivedPending));
   const exitCode = failed ? 1 : reportExitCode;
 
