@@ -12,6 +12,7 @@ Run from the repository root with Python 3.10 or later. For fingerprints, point 
 | `python registry/build.py automation-register` | Existing Paperclip checker format. Only records with a `checker` object enter this view. The checker still reads run evidence from JOSA-770. |
 | `python registry/build.py status [--as-of YYYY-MM-DD]` | Compact status for the Hub dashboard (JOSA-1043): `generatedAt`, `counts` (total, expiring30, expiring14, expired, retired, stale) and `items` with owner, expectedVersion, expiresOn, checkedOn and stale. Credentials are counted only, never listed. The date defaults to today in Perth (+08:00). The committed copy is `registry/views/status.json`; regenerate it with `--as-of <date> --output registry/views/status.json` (a test fails if it is out of date or over 20 KB). |
 | `python registry/build.py incidents` | Incident register (JOSA-1073): one line per incident with `id`, `owner`, `status`, `openedOn`, `closedOn`, sorted by `openedOn`. |
+| `python registry/build.py data-map` | Where each kind of information lives (JOSA-1077): records grouped by `privacyClass`, each with `id`, `name`, `location`, `infoKind`, `owner`. |
 
 Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD, last verification). Without `checkedOn`, or when it is over 30 days before the as-of date, the item counts as stale. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
 
@@ -43,6 +44,10 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 ## Incidents
 
 `registry/incidents/` holds one JSON record per incident: `name`, `source`, `owner`, `openedOn`, `status` (`open` or `closed`) and, for closed incidents, `closedOn`. A missing owner, other status, or a closed record without `closedOn` fails to load. The folder may be empty or absent. Incidents are a separate register: they are excluded from the `status`, `dashboard` and `paperclip` views. Keep patient detail and credentials out of incident records. Synthetic examples for tests live in `registry/fixtures/incidents/`.
+
+## Data map
+
+`registry/data-map/` records where each kind of information lives, never what it contains. Fields: `name`, `source`, `location`, `infoKind`, `owner` and `privacyClass` (`public`, `internal`, `private`, `work-mail` or `patient`). Loading fails on any other class, and on any string value that has an `@` sign or a run of six or more digits. Write locations as places only: no sample content, people, numbers, subjects or file names. Like incidents, the data map is excluded from the `status`, `dashboard` and `paperclip` views.
 
 ## Inventory and existing consumers
 

@@ -8,10 +8,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
-KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials", "renewals", "incidents")
-OPTIONAL_KINDS = ("renewals", "incidents")
+KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials", "renewals", "incidents", "data-map")
+OPTIONAL_KINDS = ("renewals", "incidents", "data-map")
 # Registers that are views of their own: never part of status, dashboard or Paperclip inventories.
-SEPARATE_KINDS = ("incidents",)
+SEPARATE_KINDS = ("incidents", "data-map")
+PRIVACY_CLASSES = ("public", "internal", "private", "work-mail", "patient")
+DIGIT_RUN = re.compile(r"\d{6,}")
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 EXPECTED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}")
 INCIDENT_STATUS = ("open", "closed")
@@ -47,6 +49,18 @@ def check_incident(path, item):
         raise ValueError(f"{path}: open incident cannot have closedOn")
 
 
+def check_data_map(path, item):
+    # Locations only: no content, no identifiers. Any 6+ digit run or "@" is refused in every string value.
+    for key in ("location", "infoKind", "owner"):
+        if not isinstance(item.get(key), str) or not item[key].strip():
+            raise ValueError(f"{path}: data-map record needs {key}")
+    if item.get("privacyClass") not in PRIVACY_CLASSES:
+        raise ValueError(f"{path}: privacyClass must be one of {', '.join(PRIVACY_CLASSES)}")
+    for key, value in item.items():
+        if isinstance(value, str) and ("@" in value or DIGIT_RUN.search(value)):
+            raise ValueError(f"{path}: {key} must not contain an @ sign or a long number")
+
+
 def load_registry():
     registry = {}
     for kind in KINDS:
@@ -77,6 +91,7 @@ def load_category(kind, category):
             "credentials": {"owner", "signInMethod", "expiresOn"},
             "renewals": {"kind", "owner", "expiresOn"},
             "incidents": {"owner", "openedOn", "status", "closedOn"},
+            "data-map": {"location", "infoKind", "privacyClass", "owner"},
             "browser-routes": {"order", "testCadence", "lastTest"},
             "mailboxes": {"dashboard"},
             "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
@@ -114,6 +129,8 @@ def load_category(kind, category):
                 raise ValueError(f"{path}: missing connection or credential metadata")
         if kind == "incidents":
             check_incident(path, item)
+        if kind == "data-map":
+            check_data_map(path, item)
         expires = item.get("expiresOn")
         if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
             raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
@@ -198,6 +215,13 @@ def incidents_view(registry):
              "openedOn": item["openedOn"], "closedOn": item.get("closedOn")} for item in rows]
 
 
+def data_map_view(registry):
+    groups = {name: [] for name in PRIVACY_CLASSES}
+    for item in sorted(registry.get("data-map", []), key=lambda item: item["id"]):
+        groups[item["privacyClass"]].append({key: item[key] for key in ("id", "name", "location", "infoKind", "owner")})
+    return groups
+
+
 def status_view(registry, as_of):
     # Compact status for the Hub dashboard. Credentials are counted, never listed.
     counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
@@ -255,6 +279,8 @@ def build(view, registry, rules_root=None, as_of=None):
         # Paperclip inventory: provenance and Paperclip IDs, never the credential
         # or renewal inventories (those reach Paperclip only via credential-expiries).
         return {kind: items for kind, items in inventory(registry).items() if kind not in ("credentials", "renewals")}
+    if view == "data-map":
+        return data_map_view(registry)
     if view == "incidents":
         return incidents_view(registry)
     raise ValueError(f"unknown view: {view}")
@@ -262,7 +288,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")

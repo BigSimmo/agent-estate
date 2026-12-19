@@ -216,6 +216,43 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(build.build(view, with_incidents, as_of=as_of), build.build(view, registry, as_of=as_of))
             self.assertNotIn("incidents", json.dumps(build.build(view, registry, as_of=as_of)))
 
+    def test_data_map_seed_records_load_and_group_by_privacy_class(self):
+        registry = build.load_registry()
+        records = registry["data-map"]
+        self.assertGreaterEqual(len(records), 10)
+        view = build.build("data-map", registry)
+        self.assertEqual(list(view), list(build.PRIVACY_CLASSES))
+        self.assertEqual(sum(len(rows) for rows in view.values()), len(records))
+        self.assertEqual({row["id"] for row in view["patient"]}, {"work-documents"})
+        self.assertEqual({row["id"] for row in view["work-mail"]}, {"wa-health-work-mail"})
+        for rows in view.values():
+            self.assertEqual([row["id"] for row in rows], sorted(row["id"] for row in rows))
+        for kind in build.SEPARATE_KINDS:
+            for name in ("status", "dashboard", "paperclip"):
+                self.assertNotIn(kind, json.dumps(build.build(name, registry, as_of=date(2026, 12, 19))))
+
+    def test_data_map_validation_failures(self):
+        base = {"name": "Example", "source": "test", "location": "A place", "infoKind": "docs",
+                "privacyClass": "private", "owner": "josh"}
+        bad = [
+            {**base, "privacyClass": "secret"},
+            {key: value for key, value in base.items() if key != "privacyClass"},
+            {key: value for key, value in base.items() if key != "owner"},
+            {**base, "location": "Folder 1234567"},
+            {**base, "name": "someone@example.test"},
+            {**base, "infoKind": "ref 12345678901"},
+            {**base, "extra": "x"},
+        ]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("data-map", Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            record = {**base, "location": "Version 12345 of a store"}
+            (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(len(build.load_category("data-map", Path(tmp))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
