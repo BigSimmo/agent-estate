@@ -1207,7 +1207,8 @@ export async function sweepOnce(options = {}) {
       if (currentLeases.some((lease) => lease.issueId === issue.id)) throw new Error('lease_present');
       const proof = `Closed by the sweeper: agent ${agent.name} has reported status "${agent.status}" (not error) ` +
         `since ${new Date(since).toISOString()} (30+ minutes, checked ${new Date(nowMs).toISOString()}). ` +
-        'Reopen this issue if the alert fires again.';
+        'Reopen this issue if the alert fires again.\n\n' +
+        `[PROOF] command=paperclip-sweeper-alert-auto-close agent=${agent.name} verified_at=${new Date(nowMs).toISOString()}`;
       const result = await call('PATCH', route, { status: 'done', comment: proof });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       report.alertAutoClosed.push(issue.id);
