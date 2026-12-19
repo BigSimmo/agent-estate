@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, latestHumanStatusChange, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -969,12 +969,9 @@ export function proofReopenMode(env = process.env) {
   if (/^(report|dry|dry-run)$/.test(v)) return 'report';
   return 'on';
 }
-// A person closing a task is their call. Skip when the issue names a human completer, or the newest comment is a person's.
-export function completedByPerson(issue, comments = []) {
-  if (issue.completedByUserId || issue.closedByUserId || issue.completedBy?.userId || issue.completedBy?.type === 'user') return true;
-  const sorted = [...comments].filter((c) => !c.deletedAt).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-  const last = sorted[sorted.length - 1];
-  return Boolean(last && last.authorUserId && !last.authorAgentId);
+// JOSA-804: only a board user may change a human-set done. True when the newest human status change on the issue is done.
+export function completedByPerson(activity) {
+  return latestHumanStatusChange(activity)?.status === 'done';
 }
 export function hasPriorNoProofReopen(comments = []) {
   return comments.some((c) => !c.deletedAt && String(c.body || '').includes(NO_PROOF_MARKER));
@@ -1614,7 +1611,10 @@ export async function sweepOnce(options = {}) {
         // Fail closed: an unreadable comment list never reopens anything.
         if (comments.statusCode !== 200 || !Array.isArray(comments.json)) { report.doneWithoutProofFailures.push({ id: issue.id, reason: `HTTP ${comments.statusCode}` }); continue; }
         if (hasDoneProof(comments.json, issue, nowMs)) continue;
-        if (completedByPerson(issue, comments.json)) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'completed_by_person' }); continue; }
+        // Fail closed: if the activity feed cannot be read whole, we cannot tell who closed it, so skip.
+        const activity = completeProofList(await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
+        if (!activity) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'activity_unreadable' }); continue; }
+        if (completedByPerson(activity)) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'completed_by_person' }); continue; }
         // Each task is reopened at most once ever: state plus a marker comment from an earlier reopen.
         if (state.noProofReopenedOnce[issue.id] || hasPriorNoProofReopen(comments.json)) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'already_reopened_once' }); continue; }
         if (proofReopens >= NO_PROOF_MAX_REOPENS_PER_SWEEP) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'sweep_cap' }); continue; }

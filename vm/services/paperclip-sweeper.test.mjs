@@ -1570,12 +1570,13 @@ test('JOSA-999 I88: unreadable comments or no writer credential never reopen any
 test('JOSA-999 guards: kill switch, per-sweep cap, once-ever, and person-closed tasks', async (t) => {
   const mk = (id, extra = {}) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z', ...extra });
   const ids = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'];
-  const human = mk('human', { completedByUserId: 'user-1' });
+  const human = mk('human');
   const lastHuman = mk('lasthuman');
   const marked = mk('marked');
   const routes = {
     '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [...ids.map((i) => mk(i)), human, lastHuman, marked] : [],
-    '/api/issues/lasthuman/comments': [{ id: 'c', authorUserId: 'josh', createdAt: '2026-12-12T05:09:00Z', body: 'closing' }],
+    '/api/issues/human/activity': [{ action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-12T05:10:00Z', details: { status: 'done' } }],
+    '/api/issues/lasthuman/activity': { statusCode: 500 },
     '/api/issues/marked/comments': [{ id: 'm', authorAgentId: 'x', createdAt: '2026-12-12T04:00:00Z', body: '[sweeper:no-proof-reopen] Reopened earlier' }],
   };
   for (const i of [...ids, 'human']) routes[`/api/issues/${i}/comments`] = routes[`/api/issues/${i}/comments`] || [];
@@ -1596,7 +1597,7 @@ test('JOSA-999 guards: kill switch, per-sweep cap, once-ever, and person-closed 
     assert.equal(writes().length, 5);
     const reasons = Object.fromEntries(report.doneWithoutProofSkipped.map((x) => [x.id, x.reason]));
     assert.equal(reasons.human, 'completed_by_person');
-    assert.equal(reasons.lasthuman, 'completed_by_person');
+    assert.equal(reasons.lasthuman, 'activity_unreadable');
     assert.equal(reasons.marked, 'already_reopened_once');
     assert.equal(reasons.a6, 'sweep_cap');
     // Next sweep: the first five are never reopened again, the rest go through.
