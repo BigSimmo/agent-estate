@@ -637,7 +637,8 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
     "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
     // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
-    "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567"]) {
+    "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567", "Mary-Jane Smith MRN 12345678", "Anna Smith-Jones UMRN 1234567",
+    "Smith-Jones, Anna UMRN 1234567"]) {
     assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
   }
   assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);

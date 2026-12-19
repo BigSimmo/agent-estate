@@ -529,7 +529,9 @@ const LIKELY_NAME_RES = [
 const NAME_WORD_RE = /[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{0,24}\.?/g;
 const ID_WORDS = new Set(["UMRN", "MRN", "URN", "IHI", "PR", "CI", "API", "JOSA", "MCP", "PC", "VM"]);
 const titleCase = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
-const isCapWord = (w) => /^[A-Z\u00c0-\u00de][a-z\u00df-\u024f'’-]{1,24}$/.test(w) || /^[A-Z]{3,20}$/.test(w);
+const CAP_PART = "[A-Z\\u00c0-\\u00de][a-z\\u00df-\\u024f]{1,24}";
+const CAP_WORD_RE = new RegExp(`^${CAP_PART}(?:['’-]${CAP_PART}|['’-][a-z\\u00df-\\u024f]{1,24})*$`);
+const isCapWord = (w) => CAP_WORD_RE.test(w) || /^[A-Z]{3,20}(?:-[A-Z]{2,20})?$/.test(w);
 const isInitial = (w) => /^[A-Z]\.$/.test(w);
 const nameish = (w) => !NON_NAME_WORDS.has(titleCase(w.replace(/\.$/, ""))) && !ID_WORDS.has(w.toUpperCase());
 
