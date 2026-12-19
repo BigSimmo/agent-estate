@@ -1,7 +1,7 @@
 {
   "name": "colab-headless",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-local",
   "signInMethod": "OAuth",
   "expiresOn": null,
   "clients": [
@@ -10,5 +10,8 @@
     "codex",
     "grok",
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-26",
+  "replacementPath": "consent",
+  "testCall": "colab_status"
 }

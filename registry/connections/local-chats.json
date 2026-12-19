@@ -1,10 +1,12 @@
 {
   "name": "local-chats",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-local",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
     "codex"
-  ]
+  ],
+  "renewOn": "2027-01-14",
+  "replacementPath": "identify"
 }

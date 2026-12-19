@@ -1,8 +1,10 @@
 {
   "name": "vercel",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "josh",
   "signInMethod": "unknown",
   "expiresOn": null,
-  "clients": []
+  "clients": [],
+  "renewOn": "2027-01-04",
+  "replacementPath": "identify"
 }

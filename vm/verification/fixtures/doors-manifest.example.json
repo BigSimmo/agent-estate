@@ -1,0 +1,49 @@
+{
+  "_note": "Env reference NAMES only; never values.",
+  "agents": [
+    {
+      "name": "claude-code",
+      "format": "claude",
+      "clientIdEnv": "PORTAL_CF_ID_CLAUDE_CODE",
+      "clientSecretEnv": "PORTAL_CF_SECRET_CLAUDE_CODE"
+    },
+    {
+      "name": "codex",
+      "format": "codex",
+      "clientIdEnv": "PORTAL_CF_ID_CODEX",
+      "clientSecretEnv": "PORTAL_CF_SECRET_CODEX"
+    },
+    {
+      "name": "antigravity",
+      "format": "claude",
+      "clientIdEnv": "PORTAL_CF_ID_ANTIGRAVITY",
+      "clientSecretEnv": "PORTAL_CF_SECRET_ANTIGRAVITY"
+    },
+    {
+      "name": "hermes-local",
+      "format": "hermes",
+      "clientIdEnv": "PORTAL_CF_ID_HERMES_LOCAL",
+      "clientSecretEnv": "PORTAL_CF_SECRET_HERMES_LOCAL"
+    },
+    {
+      "name": "hermes-cloud",
+      "format": "hermes",
+      "clientIdEnv": "PORTAL_CF_ID_HERMES_CLOUD",
+      "clientSecretEnv": "PORTAL_CF_SECRET_HERMES_CLOUD",
+      "gatewayAuthEnv": "GATEWAY_AUTH_HERMES_CLOUD"
+    },
+    {
+      "name": "openclaw-cloud",
+      "format": "openclaw",
+      "clientIdEnv": "PORTAL_CF_ID_OPENCLAW_CLOUD",
+      "clientSecretEnv": "PORTAL_CF_SECRET_OPENCLAW_CLOUD",
+      "gatewayAuthEnv": "GATEWAY_AUTH_OPENCLAW_CLOUD"
+    },
+    {
+      "name": "grok-bot",
+      "format": "claude",
+      "clientIdEnv": "PORTAL_CF_ID_GROK_BOT",
+      "clientSecretEnv": "PORTAL_CF_SECRET_GROK_BOT"
+    }
+  ]
+}

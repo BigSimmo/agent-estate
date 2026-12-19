@@ -1,12 +1,14 @@
 {
   "name": "openclaw-tray",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-local",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
     "claude_code",
     "codex",
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-21",
+  "replacementPath": "identify"
 }

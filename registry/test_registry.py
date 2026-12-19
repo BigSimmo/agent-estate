@@ -76,6 +76,23 @@ class RegistryTests(unittest.TestCase):
             ],
         })
 
+    def test_lifecycle(self):
+        records = build.load_registry()
+        report = build.lifecycle(records)
+        self.assertGreater(report['dryRuns'], 0)
+        self.assertGreaterEqual(report['retirements'], 4)
+        self.assertEqual(report['invalidKeys'] + report['invalidRetirements'], 0)
+        key = records['credentials'][0]
+        for field, value in [('owner', 'unknown'), ('renewOn', '2027-02-30'),
+                             ('replacementPath', 'untested'), ('renewOn', None)]:
+            saved = key[field]
+            key[field] = value
+            self.assertEqual(build.lifecycle(records)['invalidKeys'], 1)
+            key[field] = saved
+        records['projects'].extend([{'id': 'old-item'}, {'id': 'x', 'name': 'Legacy'},
+                                    {'id': 'y', 'checker': {'status': 'retired'}}])
+        self.assertEqual(build.lifecycle(records)['invalidRetirements'], 3)
+
     def test_cli_writes_utf8_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "output.json"
@@ -281,7 +298,7 @@ class RegistryTests(unittest.TestCase):
         ])
         real = build.build("connection-tests", build.load_registry())
         self.assertEqual([row["id"] for row in real], sorted(item["id"] for item in build.load_registry()["connections"]))
-        self.assertTrue(all(row["missing"] == ["version", "testCall"] for row in real))
+        self.assertTrue(all(set(row["missing"]) <= {"version", "testCall"} for row in real))
 
     def test_committed_manual_is_current_deterministic_and_clean(self):
         registry = build.load_registry()

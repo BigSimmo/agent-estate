@@ -72,10 +72,9 @@ Credentials and renewals are shown as counts only.
 | openclaw-crosswalk-relay | - | not checked |
 | Review Hermes PC link after 24 hours | - | not checked |
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |
-| Track Hostinger’s OpenClaw Desktop reply | - | not checked |
 | Estate follow-up while Josh is away | - | not checked |
 | Reconcile agent instructions with Paperclip | - | not checked |
-| Atlas Tuesday recovery pass | - | not checked |
+| Atlas Tuesday recovery pass | codex | not checked |
 | Cloudflare recovery / Paperclip health alerts (4h) | - | not checked |
 | Continue Ward Flow visual rebuild | - | not checked |
 | Fills JOSA-770 Automation Hub documents daily (PC-only) | - | not checked |
@@ -83,9 +82,9 @@ Credentials and renewals are shown as counts only.
 | OpenClaw JOSA-197 idle window | - | not checked |
 | Refresh Local Chats every 4 hours | - | not checked |
 | Retry Remember dispatch (30m) | - | not checked |
-| Weekly Atlas review (PC-only; needs local Codex) | - | not checked |
-| Crosswalk OpenClaw connector (removed 18 Dec 2026) | - | not checked |
-| Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | - | not checked |
+| Weekly Atlas review (PC-only; needs local Codex) | codex | not checked |
+| Crosswalk OpenClaw connector (removed 18 Dec 2026) | hermes-cloud | not checked |
+| Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
@@ -293,58 +292,58 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| agentvault | unknown | not checked |
-| browser-use | unknown | not checked |
-| chrome-devtools-mcp | unknown | not checked |
-| clinical-rag | unknown | not checked |
-| cloudflare | unknown | not checked |
-| colab-headless | unknown | not checked |
-| colab-mcp | unknown | not checked |
-| composio | unknown | not checked |
-| context7 | unknown | not checked |
-| deepwiki | unknown | not checked |
-| edge-hub | unknown | not checked |
-| estate-heal | unknown | not checked |
-| external-agents | unknown | not checked |
-| figma | unknown | not checked |
-| gh-cli | unknown | not checked |
-| github-mcp-server | unknown | not checked |
-| hermes | unknown | not checked |
-| hermes-cloud | unknown | not checked |
-| hugging_face | unknown | not checked |
-| josh-estate-mcp-portal | unknown | not checked |
-| josh-gateway | unknown | not checked |
-| josh-mcp-broker | unknown | not checked |
-| josh-mcp-comms | unknown | not checked |
-| josh-mcp-control | unknown | not checked |
-| local-chats | unknown | not checked |
-| node_repl | unknown | not checked |
-| notion | unknown | not checked |
-| onepassword | unknown | not checked |
-| openclaw-tray | unknown | not checked |
-| outlook-local | unknown | not checked |
-| paperclip | unknown | not checked |
-| parallel-search | unknown | not checked |
-| pc-monitor | unknown | not checked |
-| playwright | unknown | not checked |
-| railway | unknown | not checked |
-| search-everywhere | unknown | not checked |
-| semgrep | unknown | not checked |
-| sentry | unknown | not checked |
-| supabase | unknown | not checked |
-| supermemory | unknown | not checked |
-| supermemory-docs | unknown | not checked |
-| telegram | unknown | not checked |
-| vercel | unknown | not checked |
-| wispr-flow | unknown | not checked |
-| zotero | unknown | not checked |
+| agentvault | hermes-local | not checked |
+| browser-use | hermes-local | not checked |
+| chrome-devtools-mcp | hermes-local | not checked |
+| clinical-rag | hermes-local | not checked |
+| cloudflare | josh | not checked |
+| colab-headless | hermes-local | not checked |
+| colab-mcp | hermes-cloud | not checked |
+| composio | josh | not checked |
+| context7 | josh | not checked |
+| deepwiki | josh | not checked |
+| edge-hub | hermes-cloud | not checked |
+| estate-heal | hermes-local | not checked |
+| external-agents | hermes-cloud | not checked |
+| figma | josh | not checked |
+| gh-cli | josh | not checked |
+| github-mcp-server | josh | not checked |
+| hermes | hermes-cloud | not checked |
+| hermes-cloud (connection) | hermes-cloud | not checked |
+| hugging_face | josh | not checked |
+| josh-estate-mcp-portal | hermes-cloud | not checked |
+| josh-gateway | hermes-cloud | not checked |
+| josh-mcp-broker | hermes-cloud | not checked |
+| josh-mcp-comms | hermes-cloud | not checked |
+| josh-mcp-control | hermes-cloud | not checked |
+| local-chats | hermes-local | not checked |
+| node_repl | hermes-local | not checked |
+| notion | josh | not checked |
+| onepassword | josh | not checked |
+| openclaw-tray | hermes-local | not checked |
+| outlook-local | hermes-local | not checked |
+| paperclip | hermes-cloud | not checked |
+| parallel-search | josh | not checked |
+| pc-monitor | hermes-local | not checked |
+| playwright | hermes-local | not checked |
+| railway | josh | not checked |
+| search-everywhere | hermes-local | not checked |
+| semgrep | josh | not checked |
+| sentry | josh | not checked |
+| supabase | josh | not checked |
+| supermemory | josh | not checked |
+| supermemory-docs | josh | not checked |
+| telegram | josh | not checked |
+| vercel | josh | not checked |
+| wispr-flow | josh | not checked |
+| zotero | hermes-local | not checked |
 
 ## servers
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
 | Clinical RAG local MCP | - | not checked |
-| Cloudflare Edge Hub | - | not checked |
+| Cloudflare Edge Hub (server) | - | not checked |
 | Codex local MCP hub | - | not checked |
 | Colab Headless MCP | - | not checked |
 | Hermes Cloud host | - | not checked |
@@ -396,7 +395,7 @@ Credentials and renewals are shown as counts only.
 
 ## renewals
 
-0 recorded. Names are not listed here.
+20 recorded. Names are not listed here.
 
 ## incidents
 

@@ -1,8 +1,10 @@
 {
   "name": "gh-cli",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "josh",
   "signInMethod": "service credential",
   "expiresOn": null,
-  "clients": []
+  "clients": [],
+  "renewOn": "2027-01-04",
+  "replacementPath": "issuer"
 }

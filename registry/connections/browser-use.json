@@ -1,7 +1,7 @@
 {
   "name": "browser-use",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-local",
   "signInMethod": "service credential",
   "expiresOn": null,
   "clients": [
@@ -10,5 +10,7 @@
     "codex",
     "grok",
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-22",
+  "replacementPath": "issuer"
 }
