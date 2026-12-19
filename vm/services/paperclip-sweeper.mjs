@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
-import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck } from './paperclip-automation-checker.mjs';
+import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -651,7 +651,7 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   }
   const needs = issues.filter((i) =>
     (joshUserId && i.assigneeUserId === joshUserId) || i.kvLabels?.needs === 'josh' ||
-    issueLabels(i).includes('needs=josh') || (i.status === 'blocked' && i.unblockDescriptor?.owner === 'board'))
+    issueLabels(i).some(label => ['needs-josh', 'needs=josh', 'needs_josh'].includes(label)))
     .sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || issueLine(a).localeCompare(issueLine(b)));
   const deferred = issues.filter((i) => issueLabels(i).includes('deferred') &&
     /^\d{4}-\d{2}-\d{2}$/.test(i.kvLabels?.revisit || '') &&
@@ -665,7 +665,8 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
     // Only structured kvLabels may supply a recommendation; never mine free-text descriptions.
     const answer = issue.visibility !== 'private' &&
       briefText(issue.kvLabels?.recommended ?? issue.kvLabels?.recommendedAnswer, 140);
-    return `${index + 1}. ${issueLine(issue)}${answer ? ` — Recommended answer: ${answer}` : ''}`;
+    const ask = issue.visibility !== 'private' && briefText(issue.kvLabels?.josh_ask, 240);
+    return `${index + 1}. ${issueLine(issue)}${ask ? ` — ${ask}` : ''}${answer ? ` — Recommended answer: ${answer}` : ''}`;
   });
   if (needs.length > 5) needsLines.push(`- ${needs.length - 5} more`);
   section('Needs you', needsLines);
@@ -1514,8 +1515,17 @@ export async function sweepOnce(options = {}) {
       const hubId = options.automationHubIssueId ?? process.env.PAPERCLIP_AUTOMATION_HUB_ISSUE_ID ??
         issues.find((i) => i.identifier === (register.hubIssue || 'JOSA-770'))?.id;
       const dayEvidence = (d, clock) => (d ? Date.parse(`${d}T${clock}+08:00`) : undefined);
+      // The normal open-only snapshot loses the identity of completed stale alerts.
+      const alerts = new Map(issues.map(i => [i.id, i]));
+      for (let offset = 0; ; offset += 100) {
+        const page = await call('GET', `${companyPath}/issues?q=${encodeURIComponent(STALE_TITLE_PREFIX.trim())}&limit=100&offset=${offset}`);
+        if (page.statusCode !== 200 || !Array.isArray(page.json) || offset >= 10000) throw new Error('Alert history unavailable');
+        for (const row of page.json) if (row.title?.startsWith(STALE_TITLE_PREFIX)) alerts.set(row.id, row);
+        if (page.json.length < 100) break;
+      }
+      const alertProject = projectId || issues.find(i => i.id === hubId && i.identifier === register.hubIssue)?.projectId;
       report.automationCheck = await runAutomationCheck({
-        call, companyPath, issues, agentsById, register, hubIssueId: hubId, projectId, nowMs, dryRun,
+        call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
         writerKey: Boolean(writerKey),
         docKeys: options.automationDocKeys ?? parseDocKeys(process.env.PAPERCLIP_AUTOMATION_DOC_KEYS),
         selfEvidence: {
