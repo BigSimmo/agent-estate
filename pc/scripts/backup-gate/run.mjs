@@ -10,7 +10,7 @@
 //   - Running a kind file directly (node kind.mjs [tmpDir]) prints its JSON result; end the file with `await runDirect(import.meta.url, check)` from lib/kind-util.mjs.
 // The runner turns a throw into { kind:<file basename>, ok:false, reason } and runs each kind in its own child process and kills it on timeout.
 //
-// Usage: node run.mjs [--only a,b] [--out FILE] [--strict] [--timeout-ms N] [--kinds-dir DIR]
+// Usage: node run.mjs [--only KIND_OR_FILE,...] [--out FILE] [--strict] [--timeout-ms N] [--kinds-dir DIR]
 // Prints one JSON line {checkedAt, ok, passed, failed, skipped, kinds}; exit 0 if ok else 1.
 // Exit 2 on bad arguments. ok:false (exit 1) if --only names an unknown kind or no kinds run.
 // ok = no failures (and, with --strict, no skipped kinds).
@@ -23,6 +23,10 @@ import { rmTree } from './lib/kind-util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WIN = process.platform === 'win32';
+const KIND_FILES = new Map([
+  ['paperclip', 'paperclip-age'],
+  ['wardflow-bundle', 'git-bundle'],
+]);
 
 // Runs one kind file in its own child process so a blocking kind can still be killed on timeout.
 function runKind(file, tmpDir, timeoutMs) {
@@ -50,8 +54,10 @@ function runKind(file, tmpDir, timeoutMs) {
 
 export async function runGate({ kindsDir = path.join(HERE, 'kinds'), only, strict = false, timeoutMs = 120000 } = {}) {
   const found = fs.readdirSync(kindsDir).filter((f) => f.endsWith('.mjs') && !f.startsWith('test-')).map((f) => f.slice(0, -4)).sort();
-  const unknown = (only || []).filter((n) => !found.includes(n));
-  const names = only?.length ? found.filter((n) => only.includes(n)) : found;
+  const fileFor = (name) => found.includes(name) ? name : KIND_FILES.get(name);
+  const unknown = (only || []).filter((name) => !found.includes(fileFor(name)));
+  const selected = new Set((only || []).map(fileFor));
+  const names = only?.length ? found.filter((name) => selected.has(name)) : found;
   const kinds = [];
   for (const name of names) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `backup-gate-${name}-`));

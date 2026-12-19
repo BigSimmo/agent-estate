@@ -25,3 +25,28 @@ jobs:
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py
+      - name: Run the synthetic backup gate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $producer = Join-Path $env:RUNNER_TEMP 'openclaw-backup.mjs'
+          $uri = 'https://api.github.com/repos/BigSimmo/openclaw-backups-enc/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw+json' }
+          $response = Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $producer -PassThru -SkipHttpErrorCheck
+          Remove-Item Env:GH_TOKEN
+          if ($response.StatusCode -eq 200) {
+            $env:OCENC_PRODUCER = $producer
+          } elseif ($response.StatusCode -in 401, 403, 404) {
+            Write-Host 'The workflow token cannot read the pinned OpenClaw backup producer. ocenc will skip.'
+          } else {
+            throw "OpenClaw backup producer download failed (HTTP $($response.StatusCode))."
+          }
+
+          node --test pc/scripts/backup-gate/test-run.mjs pc/scripts/backup-gate/lib/test-ocenc-decrypt.mjs 'pc/scripts/backup-gate/kinds/test-*.mjs'
+          $report = node pc/scripts/backup-gate/run.mjs
+          Write-Output $report
+          $edgehub = ($report | ConvertFrom-Json).kinds | Where-Object kind -eq 'edgehub'
+          if (!$edgehub.ok -or $edgehub.skipped) { throw 'Edge Hub must pass on the Windows runner.' }

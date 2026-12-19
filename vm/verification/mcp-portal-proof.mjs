@@ -360,7 +360,7 @@ function extractMcpToolErrorText(result) {
   return textParts.join(" ").slice(0, 200);
 }
 
-async function mcpRpcCall({ url, method, params, id, headers, timeoutMs, redact }) {
+export async function mcpRpcCall({ url, method, params, id, headers, timeoutMs, redact }) {
   const started = performance.now();
   let response;
   try {
