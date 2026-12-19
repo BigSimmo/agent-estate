@@ -789,7 +789,7 @@ export class PaperclipPcWorker {
     }
     if (!running()) return { status: "stopped" };
 
-    const laneParam = lane === "cloud" ? "&lane=cloud" : "";
+    const laneParam = lane === "cloud" || lane === "pc" ? `&lane=${lane}` : "";
     const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}${laneParam}`;
     // A long-poll must still end: the wait plus headroom bounds the request.
     const pollTimeoutMs = Math.max(15_000, (Number(this.pollWaitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
@@ -1257,7 +1257,7 @@ export async function runPollSlots(worker, {
     if (slot > 0) await sleep(slot * staggerMs);
     while (running()) {
       try {
-        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running });
+        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running, lane: cloudSlots > 0 ? "pc" : null });
       } catch (err) {
         worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
       }

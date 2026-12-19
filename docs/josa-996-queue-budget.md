@@ -19,9 +19,12 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`
-and the VM's `paperclip-lease-sidecar.mjs` to dated `.bak-josa996` files.
+and the VM files `paperclip-remote-run.mjs` and `paperclip-lease-sidecar.mjs` to dated `.bak-josa996` files.
 
-1. VM: deploy `vm/services/paperclip-lease-sidecar.mjs`, restart the sidecar.
+1. VM: deploy `vm/services/paperclip-remote-run.mjs` (both queue failures emit the sweeper's existing
+   no-replay marker), then `vm/services/paperclip-lease-sidecar.mjs`, restart the sidecar. Deploy this before
+   the PC worker: its normal loops request `lane=pc` when the cloud loop is enabled. An older sidecar ignores
+   lane selection and could give the extra loop PC work.
 2. PC adapters: copy `pc/adapters/run-budget.mjs` into `~/.paperclip/adapters/`, then apply
    `pc/adapters/patches/JOSA-996-live-run-helper.patch` to the live helper (the repo copy of the helper lags the live
    one, so the patch targets the live file).

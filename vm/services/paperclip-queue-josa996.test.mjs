@@ -70,6 +70,16 @@ async function harness(options, fn) {
   }
 }
 
+test('dedicated PC slots never pick up either cloud seat, even when idle', async () => {
+  await harness({}, async ({ register, poll }) => {
+    await register('hermes-cloud', 'hc-idle');
+    await register('openclaw-cloud', 'oc-idle');
+    assert.equal((await poll('pc-key', 'pc')).json.lease, null);
+    assert.equal((await poll('pc-key', 'cloud')).json.lease.agentSlug, 'hermes-cloud');
+    assert.equal((await poll('pc-key', 'cloud')).json.lease.agentSlug, 'openclaw-cloud');
+  });
+});
+
 test('(b) an OpenClaw Cloud run starts while all 4 PC slots are busy', async () => {
   await harness({ maxPcGlobalWip: 4 }, async ({ register, poll }) => {
     for (let i = 1; i <= 5; i++) assert.equal((await register('codex', `pc-${i}`)).status, 202);

@@ -629,7 +629,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     if (lane === 'cloud') {
       return { profile: 'pc', agents: opts.pcClaimsCloudAgents ? opts.cloudAgents : new Set(), remoteOnly: true };
     }
-    if (opts.pcClaimsCloudAgents) return { profile: 'pc', agents: null, remoteOnly: false };
+    if (lane !== 'pc' && opts.pcClaimsCloudAgents) return { profile: 'pc', agents: null, remoteOnly: false };
     const agents = new Set([...opts.remotePcAgents].filter((a) => !opts.cloudAgents.has(a)));
     return { profile: 'pc', agents, remoteOnly: false };
   }
@@ -1048,6 +1048,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const attemptedIssues = new Set();
       for (const cand of candidates) {
         checkPoll();
+        if (scope.agents && opts.cloudAgents.has(cand.targetAgentSlug)) continue;
         const now = opts.nowFn();
         if (attemptedIssues.has(cand.issueId) || Object.hasOwn(store.state.legacyClaimHolds, cand.issueId)) continue;
         if (store.hasActiveIssueLease(cand.issueId, now)) continue;
@@ -1449,9 +1450,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
           Math.max(0, waitParam.endsWith('s') ? parseFloat(waitParam) * 1000 : Number(waitParam) || 0),
         );
 
-        const lane = urlObj.searchParams.get('lane') === 'cloud' ? 'cloud' : null;
+        const requestedLane = urlObj.searchParams.get('lane');
+        const lane = ['pc', 'cloud'].includes(requestedLane) ? requestedLane : null;
         const scope = claimScopeFor(worker, lane);
-        lastPoll[lane ? `${scope.profile}:${lane}` : scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
+        lastPoll[lane === 'cloud' ? `${scope.profile}:${lane}` : scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
         let result = await tryClaimWork(agentId, scope, signal, checkPoll);
         if (result.ok && !result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;
