@@ -113,7 +113,7 @@ test("CLI: rejects bad --days, defaults to dry-run, --apply needs a metadata SQL
 });
 
 test("WA Health matching is specific and whole-word", () => {
-  for (const yes of ["WA Health ward", "see Health WA policy", "healthwa portal", "UMRN 123", "MRN: 99", "wa_health export", "https://health.wa.gov.au/x"])
+  for (const yes of ["WA Health ward", "see Health WA policy", "healthwa portal", "UMRN A0000001", "MRN: 00000002", "wa_health export", "https://health.wa.gov.au/x"])
     assert.equal(isWaHealthContent(yes), true, yes);
   for (const no of ["Triage the open PRs", "task-admission", "patient admission queue", "clozapine", "ward 7", "psychiatric review", "MHA 2014", "discharged", "MRNA vaccine", "forward health was", "Whealth"])
     assert.equal(isWaHealthContent(no), false, no);
@@ -131,4 +131,20 @@ test("CLI: --apply writes and verifies metadata SQL before touching logs; unwrit
     assert.notEqual(r.status, 0);
     assert.equal(readFileSync(f.path("waOld"), "utf8"), f.content("waOld"));
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("MRN/UMRN only count when an ID-shaped value follows", () => {
+  for (const text of ["Add MRN detection to guard proxy", "PHI guard: mask UMRN patterns", "umrn", "MRN: pending"]) {
+    assert.equal(isWaHealthContent(text), false, text);
+  }
+  for (const text of ["UMRN: A1234567", "mrn 12345678", "UMRN # Z7654321", "MRN number 1234567"]) {
+    assert.equal(isWaHealthContent(text), true, text);
+  }
+  assert.equal(isWaHealthContent("WA Health roster"), true);
+});
+
+test("SQL regex uses ID-shaped MRN/UMRN", () => {
+  const sql = generateTrimSql({ retentionDays: 90 });
+  assert.ok(!sql.includes("\\yumrn\\y|"));
+  assert.ok(sql.includes("(umrn|mrn)"));
 });

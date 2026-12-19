@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -108,7 +108,7 @@ export function validateRetentionDays(value) {
 // Specific WA Health markers only, matched as whole words. Generic clinical/ops words (triage, admission, ...) are
 // deliberately excluded: they appear in ordinary task text such as "Triage the open PRs".
 export const WA_HEALTH_JS_REGEX =
-  /(?:\bwa[\s_-]*health\b|\bhealth[\s_-]*wa\b|\bhealthwa\b|\bhealth\.wa\.gov\.au\b|\bumrn\b|\bmrn\b)/i;
+  /(?:\bwa[\s_-]*health\b|\bhealth[\s_-]*wa\b|\bhealthwa\b|\bhealth\.wa\.gov\.au\b|\b(?:umrn|mrn)\b[\s:#-]*(?:(?:no\.?|number)[\s:#-]*)?[a-z]?\d{6,}\b)/i;
 
 export function isWaHealthContent(text) {
   return WA_HEALTH_JS_REGEX.test(String(text ?? ""));
@@ -116,7 +116,7 @@ export function isWaHealthContent(text) {
 
 // Postgres ARE: \y is a word boundary.
 export const WA_HEALTH_SQL_REGEX =
-  "(\\ywa[[:space:]_-]*health\\y|\\yhealth[[:space:]_-]*wa\\y|\\yhealthwa\\y|\\yhealth\\.wa\\.gov\\.au\\y|\\yumrn\\y|\\ymrn\\y)";
+  "(\\ywa[[:space:]_-]*health\\y|\\yhealth[[:space:]_-]*wa\\y|\\yhealthwa\\y|\\yhealth\\.wa\\.gov\\.au\\y|\\y(umrn|mrn)\\y[[:space:]:#-]*((no\\.?|number)[[:space:]:#-]*)?[a-zA-Z]?[0-9]{6,}\\y)";
 
 // Partial-index keys that MUST be preserved on heartbeat_runs & heartbeat_run_events
 export const PRESERVED_HEARTBEAT_KEYS = new Set(["issueId", "taskId", "status", "prpEvent"]);
@@ -223,9 +223,11 @@ export function trimAgedNdjsonRunLogs({
   retentionDays = DEFAULT_RETENTION_DAYS,
   nowMs = Date.now(),
   dryRun = true,
+  onlyPaths = null,
 } = {}) {
   const days = validateRetentionDays(retentionDays);
   const updates = [];
+  const allowed = onlyPaths ? new Set(onlyPaths) : null;
   if (!runLogsDir || !existsSync(runLogsDir)) return updates;
 
   const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
@@ -238,13 +240,17 @@ export function trimAgedNdjsonRunLogs({
       } else if (entry.isFile() && entry.name.endsWith(".ndjson")) {
         const runId = path.basename(entry.name, ".ndjson");
         if (!RUN_ID_RE.test(runId)) continue;
+        if (allowed && !allowed.has(fullPath)) continue;
         const st = statSync(fullPath);
         if (!(st.mtimeMs < cutoffMs)) continue;
         const content = readFileSync(fullPath, "utf8");
         if (content.includes(TRIM_STUB) || !isWaHealthContent(content)) continue;
         const stub = buildNdjsonPointerStub({ runId, trimmedAt: new Date(nowMs).toISOString() });
         if (!dryRun) {
-          writeFileSync(fullPath, stub.content, "utf8");
+          // Atomic: write a temp file then rename over the original.
+          const tmp = `${fullPath}.${process.pid}.tmp`;
+          writeFileSync(tmp, stub.content, "utf8");
+          renameSync(tmp, fullPath);
         }
         updates.push({
           filePath: fullPath,
@@ -464,7 +470,7 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   const ndjsonUpdates = args["run-logs-dir"] && !dryRun
-    ? trimAgedNdjsonRunLogs({ ...runOpts, dryRun: false })
+    ? trimAgedNdjsonRunLogs({ ...runOpts, dryRun: false, onlyPaths: preview.map((u) => u.filePath) })
     : preview;
 
   process.stdout.write(
