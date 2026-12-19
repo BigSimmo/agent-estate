@@ -18,6 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssign
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
+import { titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -2002,6 +2003,13 @@ export async function sweepOnce(options = {}) {
     const hygiene = report.taskHygiene = {
       openMissingProjectOrOwner: { count: openIds.length, ids: openIds },
     };
+    hygiene.agentsOverWipLimit = agentsOverWipLimit(open);
+    const projectsRes = await call('GET', `${companyPath}/projects`).catch(() => null);
+    if (projectsRes?.statusCode === 200 && Array.isArray(projectsRes.json)) {
+      hygiene.duplicateFamilies = duplicateTaskFamilies(open, projectsRes.json);
+    } else {
+      hygiene.duplicateFamiliesUnavailable = true; // Deferred cannot be skipped reliably, so report nothing.
+    }
 
     let done;
     try {
@@ -2052,6 +2060,38 @@ export async function sweepOnce(options = {}) {
     }
   }
   return report;
+}
+
+// Task-hygiene additions (JOSA-1094). Pure, ids only: never return titles. S2 build rule: at most 2 todo/in_progress per agent.
+export const HYGIENE_WIP_LIMIT = 2;
+export const HYGIENE_DEFERRED_PROJECT = 'Deferred';
+// Same floor as the B10 gate's duplicate families, so very short titles ("Fix bug") are not reported as families.
+export const HYGIENE_MIN_TITLE_KEY = 8;
+
+/** Open tasks grouped by normalised title (titleKey); families of 2+ as id lists. Skips the Deferred project. */
+export function duplicateTaskFamilies(open, projects = []) {
+  const deferred = new Set((Array.isArray(projects) ? projects : [])
+    .filter(project => project?.id && project.name === HYGIENE_DEFERRED_PROJECT).map(project => project.id));
+  const families = new Map();
+  for (const issue of open) {
+    if (!OPEN_STATUSES.includes(issue?.status) || deferred.has(issue.projectId)) continue;
+    const key = titleKey(issue.title);
+    if (key.length < HYGIENE_MIN_TITLE_KEY) continue;
+    families.set(key, [...(families.get(key) ?? []), issue.id]);
+  }
+  return [...families.values()].filter(ids => ids.length >= 2).map(ids => ids.sort());
+}
+
+/** Agents holding more than the limit of todo/in_progress tasks, with their task ids. */
+export function agentsOverWipLimit(open, limit = HYGIENE_WIP_LIMIT) {
+  const byAgent = new Map();
+  for (const issue of open) {
+    if (!issue?.assigneeAgentId || (issue.status !== 'todo' && issue.status !== 'in_progress')) continue;
+    byAgent.set(issue.assigneeAgentId, [...(byAgent.get(issue.assigneeAgentId) ?? []), issue.id]);
+  }
+  return [...byAgent].filter(([, ids]) => ids.length > limit)
+    .map(([agentId, taskIds]) => ({ agentId, count: taskIds.length, taskIds: taskIds.sort() }))
+    .sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
 const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to report proven issues only. Closures, wakes and retries are report-only.';
