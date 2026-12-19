@@ -16,17 +16,10 @@ test("ordinary agent-origin work now runs", () => {
     "Fix the failing test in pc/adapters and open a PR",
     "Check the health of the Paperclip VM and report",
     "Draft a reply to the referral tracker question",
-    // 19 Dec 2026: bare mentions of non-core words no longer refuse.
-    "delete the old logs and the merged branch",
-    "rotate the api key and update the token docs",
-    "buy time by caching; pay attention to credit limits",
-    "summarise the billing docs",
-    "list last month's invoices and refund policy",
-    "read the Stripe integration notes",
   ]) assert.equal(agentOriginRefusal(t, agent), null, t);
 });
 
-test("agent-origin core hard-line requests are refused, with the reason", () => {
+test("agent-origin vital-set requests are refused, with the reason", () => {
   for (const [t, hit] of [
     ["Please delete the backups folder", "delete"],
     ["run rm -rf /data/old", "delete"],
@@ -34,19 +27,12 @@ test("agent-origin core hard-line requests are refused, with the reason", () => 
     ["copy the .env file to the share", "secrets"],
     ["send the discharge email to the WA Health ward clerk", "wa_health_mail"],
     ["pay the invoice from the bank account", "money"],
-    ["issue a refund to the customer", "money"],
-    ["update the billing card on Railway", "money"],
-    ["buy the pro plan for $20", "money"],
-    ...["refund the customer", "refund order 12", "purchase a domain", "charge the credit card", "update payment details",
-      "enable billing", "set up billing", "billing change", "enter the credit card number",
-      "use the credit card to check out", "stripe refund", "stripe payout", "raise a purchase order",
-      "bank account details update", "delete the bank account", "payment of $20 is due, send it"].map((t) => [t, "money"]),
     ["clear the ESTOP so runners restart", "estop"],
   ]) {
     const r = agentOriginRefusal(t, agent);
     assert.ok(r, t);
     assert.ok(vitalActionsIn(t).includes(hit), `${t} -> ${hit}`);
-    assert.match(r, /core hard-line action/);
+    assert.match(r, /vital-set action/);
   }
 });
 

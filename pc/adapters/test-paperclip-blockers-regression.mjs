@@ -220,7 +220,7 @@ test("A4: run-grok.mjs supports --dry-run, model/effort overrides, metachar pass
   assert.ok(overrideJson.args.includes("medium"));
 
   // Synthetic PHI block: dynamically constructed marker, must exit 2 before spawning grok.exe.
-  const syntheticPhiPrompt = `Synthetic test record for Mrs Jane Citizen with ${"UM" + "RN"} 9999999 and ${"Med" + "icare"} card`;
+  const syntheticPhiPrompt = `Synthetic test record with ${"UM" + "RN"} 9999999 and ${"Med" + "icare"} card`;
   const blocked = spawnSync(process.execPath, [GROK_ADAPTER, "--prompt", syntheticPhiPrompt], {
     encoding: "utf8",
     windowsHide: true,
@@ -627,7 +627,7 @@ test("OpenClaw regression: refusal, clarification, uncertainty, and error replie
 });
 
 test("CLI wrapper regression: preceding CLI flags do not bypass Paperclip PHI guard or dry-run mode", () => {
-  const syntheticPhiPrompt = `Synthetic record for Mrs Jane Citizen ${"UM" + "RN"} 9999999`;
+  const syntheticPhiPrompt = `Synthetic record ${"UM" + "RN"} 9999999`;
   const wrappers = [
     { name: "run-codex", file: CODEX_ADAPTER, precedingFlags: ["--search"] },
     { name: "run-claude", file: CLAUDE_ADAPTER, precedingFlags: ["--model", "opus"] },

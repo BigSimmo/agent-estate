@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import {
+  appendLongRunInstructions,
   checkAndAdvanceRoute,
+  evaluateCliRunResult,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
@@ -27,7 +29,7 @@ function hasCliFlag(args, flagNames) {
 }
 
 const rawArgs = process.argv.slice(2);
-const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--paperclip", "--help", "-h"]);
+const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--check", "--paperclip", "--help", "-h"]);
 const isPaperclipMode =
   process.env.PAPERCLIP_WRAPPER_DRY_RUN !== "1" &&
   (rawArgs.length === 0 ||
@@ -38,8 +40,13 @@ if (!isPaperclipMode) {
 } else {
   const parsed = parseWrapperArgs(rawArgs.filter((a) => a !== "--paperclip"));
   if (parsed.helpOnly) {
-    process.stdout.write("Usage: node run-agy.mjs [--prompt TEXT] [--dry-run] | [raw agy.exe args]\n");
+    process.stdout.write("Usage: node run-agy.mjs [--prompt TEXT] [--check] [--dry-run] | [raw agy.exe args]\n");
     process.exit(0);
+  }
+  if (parsed.checkOnly) {
+    const ok = existsSync(executable);
+    process.stdout.write(`${JSON.stringify({ ok, wrapper: "run-agy", executable })}\n`);
+    process.exit(ok ? 0 : 127);
   }
 
   const agyModel = process.env.PAPERCLIP_AGY_MODEL?.trim() || "";
@@ -159,13 +166,14 @@ if (!isPaperclipMode) {
   }
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const execPrompt = brief.issue?.id ? appendLongRunInstructions(prompt) : prompt;
   const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
   const maxAttempts = 3;
   let res;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     res = await execChecked({
       executable,
-      args: buildAgyArgs(prompt, forwardedArgs),
+      args: buildAgyArgs(execPrompt, forwardedArgs),
       env: childEnv,
       cwd: brief.projectCwd,
       defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
@@ -207,27 +215,38 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
-  let reported = true;
   if (brief.issue?.id) {
-    let summary =
-      effectiveExitCode === 0 && !res.timedOut
-        ? `[antigravity] Completed run:\n${trimmedStdout || "(no stdout)"}`
-        : silentHeadlessFailure
-          ? `[antigravity] Run produced no stdout (exit 0; headless error):\n${trimmedStderr.slice(0, 1500)}`
-          : `[antigravity] Run exited ${effectiveExitCode}:\n${(trimmedStderr || trimmedStdout || "(no output)").slice(0, 1500)}`;
+    let summary;
+    let disposition;
+    if (silentHeadlessFailure) {
+      summary = `[antigravity] Run produced no stdout (exit 0; headless error):\n${trimmedStderr.slice(0, 1500)}`;
+      disposition = undefined;
+    } else {
+      const evaluated = evaluateCliRunResult({
+        adapter: "run-agy",
+        worker: "antigravity",
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitCode: effectiveExitCode,
+        timedOut: res.timedOut,
+      });
+      summary = evaluated.summary;
+      disposition = evaluated.disposition;
+    }
     if (hasSensitiveContent(summary).blocked) {
       summary = "[antigravity] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    reported = await reportRunResult(
+    await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      disposition,
       { wakeReason: brief.wakeReason },
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(effectiveExitCode);
 }

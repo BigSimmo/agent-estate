@@ -3,12 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  appendLongRunInstructions,
   checkAndAdvanceRoute,
   cleanupStaleActiveRuns,
+  evaluateCliRunResult,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
-  isIssueWideLocalProof,
   ownsActiveIssue,
   parseWrapperArgs,
   reportRunResult,
@@ -17,24 +18,11 @@ import {
 } from "./paperclip-run-helper.mjs";
 
 const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_540_000; // 59 min: just under the 60-min Paperclip timeoutSec (16 Dec 2026)
 
-export function shouldRetryStartFailure(res, runId) {
-  // The CLI prints session_id at exit. Only an OS spawn failure proves
-  // there was no child to perform work under this Paperclip run ID.
-  return UUID_RE.test(runId) && res?.spawnFailed === true && res.exitCode !== 0 && !res.timedOut;
-}
-
-// Process success is not the outcome of the assignment. The shared helper
-// still checks ownership, pending reviews and the server's proof policy.
-export function localOutcome(output, issueId) {
-  const text = String(output ?? '').trim();
-  const lines = text.split(/\r?\n/).map(line => line.trim());
-  if (!text || lines.some(line => /^(?:[-•]\s*)?(?:JOSA-\d+\s*[—:–-]\s*)?(?:status\s*:\s*)?(?:blocked|partly done|incomplete|failed|not recovered)\b/i.test(line.replace(/[*`_]/g, '')))) return 'blocked';
-  const status = lines.filter(line => /^status\s*:/i.test(line));
-  const proof = lines.filter(line => /^\[PROOF\]/.test(line));
-  if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
-      lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
-  return isIssueWideLocalProof(proof[0], issueId) ? 'done' : 'in_review';
+export function shouldRetryStartFailure(res) {
+  if (!res || res.exitCode === 0 || res.timedOut) return false;
+  return !/session_id:/i.test(`${res.stdout || ""}\n${res.stderr || ""}`);
 }
 
 const HERMES_EXE = "C:\\Users\\joshs\\AppData\\Local\\hermes\\bin\\hermes.exe";
@@ -49,7 +37,7 @@ const AGENT_OPS_RE = /\bagent[\s_-]*ops\b/i;
 const SIMPLE_TRIAGE_RE =
   /\b(?:triage|status|digest|summary|summarize|classify|ping|canary|heartbeat|echo|label|tag|smoke)\b/i;
 const TOOL_HEAVY_RE =
-  /\b(?:notion|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
+  /\b(?:notion|crosswalk|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -186,7 +174,7 @@ async function main() {
       executable: HERMES_EXE,
       args: dryArgs,
       env,
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-hermes-local",
@@ -277,9 +265,9 @@ async function main() {
   }
 
   const childEnv = route.routePresent ? { ...env, ...route.nextEnv } : env;
+  const execPrompt = brief.issue?.id ? appendLongRunInstructions(prompt) : prompt;
   const queryFile = path.join(os.tmpdir(), `paperclip-hermes-query-${process.pid}-${Date.now()}.txt`);
-  const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
-  writeFileSync(queryFile, prompt + receipt, "utf8");
+  writeFileSync(queryFile, execPrompt, "utf8");
   const activeRunId = (process.env.PAPERCLIP_RUN_ID || "").trim();
   const activeAgentId = (process.env.PAPERCLIP_AGENT_ID || "").trim();
   let activeRunFile = "";
@@ -316,11 +304,14 @@ async function main() {
       args: chatArgs,
       env: childEnv,
       cwd: brief.projectCwd,
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     });
     res = await runHermes();
-    if (shouldRetryStartFailure(res, childEnv.PAPERCLIP_RUN_ID)) {
-      process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
+    // 13 Dec 2026 (JOSA-445): Hermes's client gives a new session a fixed 30 s to start. When the
+    // gateway is busy it quits before reaching the model, with no "session_id:" printed. That run
+    // never started, so one retry after a short pause cannot duplicate any work.
+    if (shouldRetryStartFailure(res)) {
+      process.stderr.write("[run-hermes-local] Hermes session never started; retrying once in 20 s.\n");
       await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
       res = await runHermes();
     }
@@ -354,31 +345,33 @@ async function main() {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
-  let reported = true;
   if (brief.issue?.id) {
-    let disposition = effectiveExitCode === 0 && !res.timedOut ? localOutcome(res.stdout, brief.issue.id) : undefined;
-    let summary = effectiveExitCode === 0
-      ? `[hermes-local] ${disposition === 'done' ? 'Completed run' : 'Run result'}:\n${(res.stdout || "(no stdout)").trim()}`
-      : `[hermes-local] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    const evaluated = evaluateCliRunResult({
+      adapter: "run-hermes-local",
+      worker: "hermes-local",
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: effectiveExitCode,
+      timedOut: res.timedOut,
+    });
+    let summary = evaluated.summary;
+    let disposition = evaluated.disposition;
     if (hasSensitiveContent(summary).blocked) {
-      disposition = 'blocked';
-      summary = "[hermes-local] Run outcome withheld (output redacted by secret/PHI guard).";
+      summary = "[hermes-local] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    const trustedIssueProof = disposition === "done"
-      ? String(res.stdout || "").split(/\r?\n/).map((line) => line.trim()).find((line) => isIssueWideLocalProof(line, brief.issue.id))
-      : undefined;
-    reported = await reportRunResult(
+    await reportRunResult(
       brief.issue,
       summary,
       disposition,
-      { wakeReason: brief.wakeReason, trustedIssueProof },
+      { wakeReason: brief.wakeReason },
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(effectiveExitCode);
 }
 
 const isDirectRun =

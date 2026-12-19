@@ -169,7 +169,6 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
-  let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
       ? `[grokbot] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
@@ -180,7 +179,7 @@ if (!isPaperclipMode) {
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    reported = await reportRunResult(
+    await reportRunResult(
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
@@ -188,5 +187,5 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(effectiveExitCode);
 }

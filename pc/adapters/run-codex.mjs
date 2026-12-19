@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import {
+  appendLongRunInstructions,
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
+  evaluateCliRunResult,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
@@ -20,9 +23,10 @@ const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
   "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
 const DEFAULT_CODEX_MODEL = "gpt-6.2-sol";
-// Preserve JOSA-636 installed routing for review and read-only tasks.
+// 14 Dec 2026 (JOSA-636): reviews and read-only (ask/planning) runs use the cheapest listed model.
 const LIGHT_CODEX_MODEL = "gpt-6-luna";
 const DEFAULT_CODEX_REASONING_EFFORT = "medium";
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -86,7 +90,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: NODE_EXE,
       args: buildCodexArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-codex",
@@ -104,7 +108,7 @@ if (!isPaperclipMode) {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
   let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
@@ -118,8 +122,7 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
-  const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
-  if (lightRun && !process.env.PAPERCLIP_CODEX_MODEL?.trim()) {
+  if ((reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""))) && !process.env.PAPERCLIP_CODEX_MODEL?.trim()) {
     model = LIGHT_CODEX_MODEL;
   }
 
@@ -179,6 +182,7 @@ if (!isPaperclipMode) {
   }
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const execPrompt = brief.issue?.id ? appendLongRunInstructions(prompt, { reviewWake }) : prompt;
   const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
   // Codex API lane (josh 20 Dec 2026): PAPERCLIP_CODEX_HOME + US$200 spend guard, fails closed. Unset to undo.
   const lane = resolveCodexApiLane({ env: process.env });
@@ -195,13 +199,25 @@ if (!isPaperclipMode) {
     process.exit(2);
   }
   const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
-  const res = await execChecked({
-    executable: NODE_EXE,
-    args: buildCodexArgs(prompt, forwardedArgs),
-    env: runEnv,
-    cwd: brief.projectCwd,
-    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
+    runStartedAtMs: brief.runStartedAtMs,
   });
+  const res = timeoutBudget.preExpired
+    ? {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-codex] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      }
+    : await execChecked({
+        executable: NODE_EXE,
+        args: buildCodexArgs(execPrompt, forwardedArgs),
+        env: runEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: timeoutBudget.timeoutMs,
+        allowEnvTimeoutOverride: false,
+      });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
@@ -219,24 +235,31 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
-  let reported = true;
   if (brief.issue?.id) {
-    let summary = effectiveExitCode === 0
-      ? `[codex] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
-      : `[codex] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    const evaluated = evaluateCliRunResult({
+      adapter: "run-codex",
+      worker: "codex",
+      stdout: res.stdout,
+      stderr: res.stderr,
+      exitCode: effectiveExitCode,
+      timedOut: res.timedOut,
+    });
+    let summary = evaluated.summary;
+    let disposition = evaluated.disposition;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[codex] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    reported = await reportRunResult(
+    await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      disposition,
       { wakeReason: brief.wakeReason },
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(effectiveExitCode);
 }

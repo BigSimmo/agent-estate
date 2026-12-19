@@ -1,5 +1,5 @@
-import { spawnSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { closeSync, existsSync, openSync } from "node:fs";
 
 function resolveTimeoutMs(defaultTimeoutMs) {
   const raw = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
@@ -8,22 +8,17 @@ function resolveTimeoutMs(defaultTimeoutMs) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultTimeoutMs;
 }
 
-const windows = process.platform === "win32";
-
-// On Windows child.kill terminates the leader immediately. taskkill must
-// get the still-live PID first so it can discover descendants.
-function stopTree(child, signal) {
-  if (!child.pid) return;
-  if (windows) {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const result = spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
-      { windowsHide: true, stdio: "ignore", timeout: 5000 });
-    if (result.status !== 0) child.kill("SIGKILL");
-    return;
-  }
-  try { process.kill(-child.pid, signal); }
-  catch (error) {
-    if (error.code !== "ESRCH") child.kill(signal);
+function forceKillWindowsTree(pid) {
+  if (process.platform !== "win32" || !pid || pid <= 0) return;
+  try {
+    execFile(
+      "taskkill.exe",
+      ["/PID", String(pid), "/T", "/F"],
+      { windowsHide: true },
+      () => {},
+    );
+  } catch {
+    // Best-effort cleanup after SIGTERM/SIGKILL.
   }
 }
 
@@ -46,10 +41,10 @@ export function runCliWrapper({
   const timeoutMs = resolveTimeoutMs(defaultTimeoutMs);
   const spawnOptions = {
     shell: false,
-    detached: !windows, // own process group, including descendants
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
-    env: process.env,
+    // GitHub App: agents' gh runs as bigsimmo-agents[bot] (undo: restore "env: process.env,")
+    env: { ...process.env, PATH: `C:\\Users\\joshs\\.agent-bin;${process.env.PATH ?? process.env.Path ?? ""}`, Path: undefined },
   };
 
   if (process.env.PAPERCLIP_WRAPPER_DRY_RUN === "1") {
@@ -66,26 +61,51 @@ export function runCliWrapper({
     process.exit(0);
   }
 
-  const child = spawn(executable, fullArgs, spawnOptions);
+  let nulStdinFd = null;
+  let child;
+  try {
+    const childStdio =
+      process.platform === "win32"
+        ? ((nulStdinFd = openSync("\\\\.\\NUL", "r")), [nulStdinFd, "pipe", "pipe"])
+        : spawnOptions.stdio;
+    child = spawn(executable, fullArgs, { ...spawnOptions, stdio: childStdio });
+  } finally {
+    if (nulStdinFd !== null) {
+      try {
+        closeSync(nulStdinFd);
+      } catch {
+        // Ignore NUL descriptor cleanup errors.
+      }
+    }
+  }
 
   child.stdout?.pipe(process.stdout);
   child.stderr?.pipe(process.stderr);
 
-  let interrupted;
-  let forceKillTimer;
-  const stop = (code) => {
-    if (interrupted) return;
-    interrupted = code;
-    stopTree(child, "SIGTERM");
-    if (!windows) forceKillTimer = setTimeout(() => stopTree(child, "SIGKILL"), graceMs);
-  };
-  process.on("SIGINT", () => stop(130));
-  process.on("SIGTERM", () => stop(143));
-  if (windows) process.on("SIGBREAK", () => stop(131));
+  let timedOut = false;
+  let forceKillTimer = null;
 
   const timeoutTimer = setTimeout(() => {
-    process.stderr.write(`[paperclip-wrapper] Timeout after ${timeoutMs}ms\n`);
-    stop(124);
+    timedOut = true;
+    process.stderr.write(
+      `[paperclip-wrapper] Timeout after ${timeoutMs}ms; terminating ${executable}\n`,
+    );
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Child may already be exiting.
+    }
+    forceKillTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore if already dead.
+        }
+        forceKillWindowsTree(child.pid);
+      }
+    }, graceMs);
+    forceKillTimer.unref?.();
   }, timeoutMs);
   timeoutTimer.unref?.();
 
@@ -104,9 +124,8 @@ export function runCliWrapper({
 
   child.on("close", (code, signal) => {
     clearTimers();
-    if (interrupted) {
-      if (!windows) stopTree(child, "SIGKILL");
-      process.exit(interrupted);
+    if (timedOut) {
+      process.exit(124);
     }
     if (typeof code === "number") {
       process.exit(code);
