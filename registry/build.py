@@ -163,6 +163,8 @@ def dashboard_item(kind, item):
 
 
 def build(view, registry, rules_root=None, as_of=None):
+    if view == "parked-workers":
+        return [agent["paperclipId"] for agent in registry["agents"] if agent.get("status") == "parked"]
     if view == "hub-checks":
         return hub_checks(registry)
     if view == "credential-expiries":
@@ -189,7 +191,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "parked-workers"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")

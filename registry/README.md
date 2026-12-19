@@ -40,6 +40,10 @@ Each record needs a `name` and a `source`. Agent and project records can link to
   (JOSA-991). The dashboard and Paperclip projections retain both rows.
   The Hub check roster excludes parked workers. Keep Grok Bot's JOSA-932
   recovery prerequisites when preparing its return.
+  Generate the sweeper's private ID list with
+  `python registry/build.py parked-workers --output parked-workers.json`.
+  Point `PAPERCLIP_PARKED_WORKERS_PATH` to that generated file and replace it
+  alongside the dashboard projection when a worker's registry state changes.
 
 ## Inventory and existing consumers
 

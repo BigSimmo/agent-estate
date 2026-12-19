@@ -819,6 +819,12 @@ export async function sweepOnce(options = {}) {
   const automationKey = options.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? 'automation-key';
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
+  const parkedRosterPath = options.parkedRosterPath ?? process.env.PAPERCLIP_PARKED_WORKERS_PATH;
+  const parkedRoster = parkedRosterPath ? JSON.parse(fs.readFileSync(parkedRosterPath, 'utf8')) : [];
+  if (!Array.isArray(parkedRoster) || parkedRoster.some(id => typeof id !== 'string' || !id)) {
+    throw new Error('Invalid parked worker roster');
+  }
+  const parkedWorkers = new Set(parkedRoster);
   const timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   const paperclip = (method, route, headers, body = null) =>
     httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
@@ -920,7 +926,8 @@ export async function sweepOnce(options = {}) {
     return asList(result);
   };
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
-  report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
+  report.staleCanaryCandidates = open.filter((issue) => !parkedWorkers.has(issue.assigneeAgentId) &&
+    isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
     .map(({ id }) => id);
   const staleCanaryIds = new Set(report.staleCanaryCandidates);
   // Tracking-only issues allow no automatic closure, so test expiry leaves them alone.
@@ -984,7 +991,9 @@ export async function sweepOnce(options = {}) {
 
   const held = new Set(issues.filter(trackingOnly).map(i => i.id));
 
-  Object.assign(report, staleDigestLists(issues, nowMs));
+  const parkedIssues = new Set(issues.filter(issue => parkedWorkers.has(issue.assigneeAgentId)).map(issue => issue.id));
+  const monitoredIssues = issues.filter(issue => !parkedIssues.has(issue.id));
+  Object.assign(report, staleDigestLists(monitoredIssues, nowMs));
 
   const agentsRes = companyId
     ? await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/agents`, authHeaders)
@@ -1228,7 +1237,7 @@ export async function sweepOnce(options = {}) {
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
     if (alertClosed.has(issue.id)) continue;
-    if (issue.id === briefIssueId || staleCanaryIds.has(issue.id)) continue;
+    if (issue.id === briefIssueId || staleCanaryIds.has(issue.id) || parkedIssues.has(issue.id)) continue;
     if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
       const history = runHistoryByIssue.get(issue.id) ?? [];
       const recentRuns = countRecentIssueRuns(history, issue.id, continuationWindowMs, nowMs);
@@ -1414,14 +1423,20 @@ export async function sweepOnce(options = {}) {
 
   // 2c-bis. Agent drift, checked hourly: one alert when an agent goes into error, one when it recovers.
   if (agentsById.size && nowMs - (state.lastAgentCheckAt || 0) >= HOUR_MS) {
-    const { changes, next } = agentDriftChanges([...agentsById.values()], state.agentDrift || {}, nowMs);
+    const { changes, next } = agentDriftChanges([...agentsById.values()].filter(agent => !parkedWorkers.has(agent.id)), state.agentDrift || {}, nowMs);
     report.agentDrift = changes;
     newEscalations.push(...changes);
     if (!dryRun) { state.agentDrift = next; state.lastAgentCheckAt = nowMs; }
   }
 
   // 2d. Notify once per new escalation; hold during Perth quiet hours and send after 07:00.
-  if (!dryRun) state.pendingNotify = [...(state.pendingNotify || []), ...newEscalations];
+  if (!dryRun) {
+    const parkedIdentifiers = new Set([
+      ...issues.filter(issue => parkedIssues.has(issue.id)).map(issue => issue.identifier || issue.id),
+      ...[...agentsById.values()].filter(agent => parkedWorkers.has(agent.id)).map(agent => `agent ${agent.name || agent.id}`),
+    ]);
+    state.pendingNotify = [...(state.pendingNotify || []).filter(entry => !parkedIdentifiers.has(entry.identifier)), ...newEscalations];
+  }
   const toSend = dryRun ? newEscalations : state.pendingNotify;
   if (toSend.length && !isQuietHoursAWST(nowMs)) {
     const text = formatEscalationAlert(toSend);
@@ -1471,7 +1486,8 @@ export async function sweepOnce(options = {}) {
           // Missing or invalid billing data is displayed as not connected.
         }
       }
-      await publishMorningBrief({ call, companyPath, readIssues, issues, state, report, agentsById,
+      const monitoredAgents = new Map([...agentsById].filter(([id]) => !parkedWorkers.has(id)));
+      await publishMorningBrief({ call, companyPath, readIssues, issues: monitoredIssues, state, report, agentsById: monitoredAgents,
         lastRunByIssue, briefing: { issueId: briefIssueId, projectId, cost,
           spendSummary: report.spendSummary ?? (state.lastSpendDate === todayAwst ? state.lastSpendSummary : undefined),
           joshUserId: options.joshUserId ?? process.env.PAPERCLIP_JOSH_USER_ID }, nowMs, dryRun });

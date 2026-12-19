@@ -150,6 +150,35 @@ async function mockSweep(t, routes = {}) {
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
+test('parked workers produce neither stale task reminders nor agent error alerts', async t => {
+  const old = { status: 'todo', updatedAt: '2026-12-01T00:00:00Z', createdAt: '2026-12-01T00:00:00Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [
+      { ...old, id: 'parked-task', identifier: 'JOSA-1', assigneeAgentId: 'parked' },
+      { ...old, id: 'active-task', identifier: 'JOSA-2', assigneeAgentId: 'active' },
+    ],
+    '/api/companies/company/agents': [
+      { id: 'parked', name: 'parked-worker', status: 'error' },
+      { id: 'active', name: 'active-worker', status: 'idle' },
+    ],
+  });
+  const parkedRosterPath = options.stateFile + '.parked.json';
+  writeFileSync(parkedRosterPath, JSON.stringify(['parked']));
+  writeFileSync(options.stateFile, JSON.stringify({
+    pendingNotify: [{ identifier: 'JOSA-1' }, { identifier: 'agent parked-worker' }],
+  }));
+  const report = await sweepOnce({ ...options, parkedRosterPath, dryRun: true });
+  assert.deepEqual(report.stale7d, ['JOSA-2']);
+  assert.ok(!report.escalated.some(entry => entry.issueId === 'parked-task'));
+  assert.deepEqual(report.agentDrift, []);
+  assert.deepEqual(report.notified, []);
+  assert.deepEqual(writes(), []);
+  const liveMock = await sweepOnce({ ...options, parkedRosterPath });
+  assert.deepEqual(liveMock.notified, []);
+  assert.deepEqual(JSON.parse(readFileSync(options.stateFile, 'utf8')).pendingNotify, []);
+  assert.deepEqual(writes(), []);
+});
+
 test('old quota failures and overdue labels cannot reopen unrelated or changed holds', async t => {
   const quota = { ...run, error: 'Usage limit reached; resets 05:20Z' };
   for (const runs of [[], [quota]]) {
