@@ -118,3 +118,23 @@ test('a service named "." or ".." cannot escape its service folder', async () =>
   assert.equal(await exists(join(f.drive, 'Exit copies', 'note.txt')), false);
   assert.equal(await exists(join(year, 'a.txt')), false);
 });
+
+test('a hung export command is killed after --export-timeout-ms and its args never appear in output', async () => {
+  const f = await fixture();
+  const config = join(f.root, 'hang.json');
+  const secretArg = ['tok', 'en-', 'shh123'].join('');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'hang', kind: 'command', command: [process.execPath, '-e', `setTimeout(() => {}, 60000) // ${secretArg}`] },
+  ] }));
+  const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.ok(!JSON.stringify(dry.json).includes(secretArg));
+  assert.ok(!JSON.stringify(dry.json).includes('setTimeout'));
+  const started = Date.now();
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply', '--export-timeout-ms', '300']);
+  assert.ok(Date.now() - started < 10000);
+  assert.equal(code, 1);
+  assert.equal(json.items[0].ok, false);
+  assert.equal(json.items[0].reason, 'export timed out');
+  assert.ok(!JSON.stringify(json).includes(secretArg));
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'hang', 'hang.export')), false);
+});

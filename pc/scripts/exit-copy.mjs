@@ -14,18 +14,20 @@ const sha256 = async path => createHash('sha256').update(await readFile(path)).d
 const present = async path => lstat(path).then(() => true, () => false);
 
 export function parseArgs(argv, env = {}) {
-  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear() };
+  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--apply') opts.apply = true;
     else if (arg === '--config') opts.config = argv[++i];
     else if (arg === '--drive-root') opts.driveRoot = argv[++i];
     else if (arg === '--year') opts.year = Number(argv[++i]);
+    else if (arg === '--export-timeout-ms') opts.exportTimeoutMs = Number(argv[++i]);
     else throw new Error('Unknown argument: ' + arg);
   }
   if (!opts.config) throw new Error('--config is required');
   if (!opts.driveRoot) throw new Error('--drive-root or EXIT_COPY_DRIVE_ROOT is required');
   if (!Number.isInteger(opts.year) || opts.year < 1970 || opts.year > 9999) throw new Error('Invalid --year');
+  if (!Number.isInteger(opts.exportTimeoutMs) || opts.exportTimeoutMs < 1) throw new Error('Invalid --export-timeout-ms');
   return opts;
 }
 
@@ -58,7 +60,8 @@ export async function plan(config, { driveRoot, year }) {
   const items = [];
   for (const source of config.sources ?? []) {
     const destDir = join(driveRoot, 'Exit copies', String(year), sanitise(source.name));
-    const entry = { name: source.name, kind: source.kind, source: source.kind === 'command' ? source.command : source.path, destination: destDir, bytes: 0, exists: false, pairs: [], error: undefined };
+    const entry = { name: source.name, kind: source.kind, // Only the command's program name is shown, never its arguments (they may carry a token).
+      source: source.kind === 'command' ? basename(String(source.command?.[0] ?? '')) : source.path, destination: destDir, bytes: 0, exists: false, pairs: [], error: undefined };
     try {
       entry.pairs = await expand(source, destDir);
       entry.bytes = source.kind === 'command' ? null : entry.pairs.reduce((n, p) => n + p.bytes, 0);
@@ -72,7 +75,7 @@ export async function plan(config, { driveRoot, year }) {
   return items;
 }
 
-async function applyItem(source, item) {
+async function applyItem(source, item, exportTimeoutMs) {
   if (item.error) return { name: item.name, ok: false, files: 0, bytes: 0, reason: item.error };
   if (item.exists) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'exists' };
   if (item.pairs.some(p => p.unsupported)) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'unsupported entry (not a regular file)' };
@@ -84,7 +87,7 @@ async function applyItem(source, item) {
       let sourceHash;
       if (source.kind === 'command') {
         const [file, ...args] = source.command;
-        const { stdout } = await run(file, args, { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 });
+        const { stdout } = await run(file, args, { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: exportTimeoutMs, killSignal: 'SIGKILL' });
         sourceHash = createHash('sha256').update(stdout).digest('hex');
         await writeFile(pair.to, stdout, { flag: 'wx' });
       } else {
@@ -98,7 +101,8 @@ async function applyItem(source, item) {
       bytes += (await lstat(pair.to)).size;
     }
   } catch (err) {
-    return { name: item.name, ok: false, files, bytes, reason: err.code === 'EEXIST' ? 'exists' : 'error: ' + (err.code ?? err.message) };
+    const reason = err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message);
+    return { name: item.name, ok: false, files, bytes, reason };
   }
   return { name: item.name, ok: true, files, bytes };
 }
@@ -123,7 +127,7 @@ export async function main(argv, env = process.env, write = s => process.stdout.
     return 0;
   }
   const results = [];
-  for (const [i, item] of items.entries()) results.push(await applyItem(config.sources[i], item));
+  for (const [i, item] of items.entries()) results.push(await applyItem(config.sources[i], item, opts.exportTimeoutMs));
   const ok = results.every(r => r.ok);
   write(JSON.stringify({ mode: 'apply', ok, items: results }, null, 2) + '\n');
   return ok ? 0 : 1;
