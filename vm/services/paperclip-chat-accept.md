@@ -2,11 +2,9 @@
 
 This route records only a pending request_board_approval with one linked JOSA issue. No review-stage override, hire, spending authority, deployment or other downstream action is granted. The existing board decision routes keep their restrictions.
 
-## Hermes Local on Telegram
+## Telegram is not an approved host
 
-Send `Paperclip JOSA-123` in the owner's private chat, using the actual issue number. Read the complete question and use its one-time Accept button within ten minutes. A bare yes has no effect here. Only one prompt can be open. The gateway must be online. If confirmation is uncertain, check the board before retrying.
-
-The plugin in pc/adapters/paperclip-telegram uses the existing gateway polling connection. It relays a message ID and command over the private tailnet. The VM checks Telegram's copies of the exact owner reply and the original prompt, then signs the decision. The board note contains the message references and answer. Never log the hint, receipt, credentials or raw Telegram messages.
+Telegram approval was removed on 19 December 2026 (josh: "The telegram approval should be removed"). This follows the standing rule from 12 December that no agent takes approvals over Telegram. Telegram stays a one-way urgent pager only. Do not add a Telegram, Desktop or other bot ingress for this route. Approvals come from Josh's Claude chat.
 
 ## Generic host contract
 
@@ -25,11 +23,3 @@ Deployment requires separate owner approval. Keep the service disabled until a v
 Run `node stage-chat-approval.mjs SERVER_DIST NEW_STAGING_DIRECTORY` against the exact server package. Review the generated routes and library diff. Stage all three outputs together under the matching server dist paths. The new board-only chat-approve route reuses Paperclip's existing approval effects and locks the request and linked issue inside its write transaction. The guard never falls back to the unconditional approve endpoint. Check an isolated database for simultaneous revision, cancellation and relinking before live activation. Recheck after every server upgrade.
 
 Duplicate suppression during uncertain writes is process-local. Reconcile in-flight requests before restarting. Roll back by disabling the ingress, removing the chat verification configuration and restoring the prior guard and server bundles. Do not reverse any recorded decision automatically.
-
-## Telegram deployment and renewal
-
-After the transaction patch above, prepare a flat input directory with the patched approvals.js, access.js, middleware auth.js and the original chat-enabled paperclip-guard-proxy.mjs. Run `node stage-telegram-chat.mjs INPUT NEW_OUTPUT COMPANY_UUID BOARD_USER_ID`. Use the resulting four files as a matched set with the transaction library and current chat module. This replaces the generic credential configuration above. Keep the canonical patient filter installed. Validate both chat test suites against the staged guard.
-
-Keep the bot token, owner, companyId and signer PEM in the encrypted systemd credential, with only the public verification key in /etc/paperclip/chat-signing.pub. Expose the exact /_paperclip_chat path only on the private listener to loopback port 43810. Enrol through /api/chat-enrol in the authenticated owner's browser, then start paperclip-telegram.service and enable the Hermes plugin. Verify linked reads, denial of unrelated reads and denial of unsigned writes.
-
-The locked profile relies on the patched auth middleware. Before upgrading Paperclip or rolling back, disable ingress and revoke the dedicated key while restrictions are still in place. Re-stage and check the restrictions before re-enrolling. To renew at 30 days, revoke the old credential, retire its server-side board file securely, enrol once and restart the verifier to refresh its systemd credential. No fallback to a shared key.
