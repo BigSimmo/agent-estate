@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  agentRunnable, applyFreshness, freshnessEnabled, pcRouteState, pickReviewer, planFreshness,
+  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, pickReviewer, planFreshness,
   pruneFreshnessState, reviewPolicyFor,
 } from './paperclip-freshness.mjs';
 
@@ -321,4 +321,31 @@ test('a handoff is reassigned at most once and never back to its sender', () => 
   // Fallback would be the sender itself: nudge, not reassign.
   const toSender = plan([h({ kv: { handoff_from: 'codex' }, issue: { assigneeAgentId: 'a-cli' } })])[0];
   assert.equal(toSender.kind, 'handoff_rewake');
+});
+
+test('round 4: requires=pc alone gates every resume on PC health, even with a dependency-only blocker text', () => {
+  const blocked = issue({ status: 'blocked', blockedByIssueIds: ['d1'], kvLabels: { requires: 'pc' },
+    unblockDescriptor: { owner: { agentId: 'a-codex' }, action: 'finish JOSA-2' } });
+  const down = plan([blocked], { pcHealth: { ok: false, checkedAt: ago(0.05) } });
+  assert.ok(!down.some((a) => a.patch?.status === 'todo'), 'no resume while the PC route is down');
+  const none = plan([blocked], { pcHealth: null });
+  assert.ok(none.every((a) => a.patch?.status !== 'todo' || a.reportOnly));
+  const [ok] = plan([blocked]);
+  assert.equal(ok.kind, 'pc_resume');
+  assert.deepEqual(ok.verify.depsClosed, ['d1']);
+});
+
+test('round 4: a dry run lists the reason for each report-only action', async () => {
+  const [action] = plan([pcBlock()], { pcHealth: null });
+  const { calls, call } = fakeApi({});
+  const r = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: true });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:no_pc_health_check']);
+});
+
+test('round 4: trackers and future revisit= backlog are exempt from backlog escalation', () => {
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { kind: 'tracker' } }), NOW), true);
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2027-01-15' } }), NOW), true);
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2026-12-01' } }), NOW), false);
+  assert.equal(backlogExempt(issue({ status: 'backlog' }), NOW), false);
 });

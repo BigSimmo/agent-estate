@@ -174,6 +174,11 @@ function isLocked(issue) {
     .some((field) => issue?.[field] != null);
 }
 
+/** Backlog the per-item stale escalation must skip: trackers, held work, and future revisit= dates. */
+export function backlogExempt(issue, nowMs) {
+  return isHeld(issue) || parkedUntilLater(issue, nowMs);
+}
+
 /** Deferred with revisit=YYYY-MM-DD still in the future (Perth date): leave it parked. */
 function parkedUntilLater(issue, nowMs) {
   const revisit = String(labels(issue).revisit || '');
@@ -272,7 +277,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled. A PC-waiting task
       // also needs the PC route healthy, so it is left to the PC branch below.
       const deps = Array.isArray(issue.blockedByIssueIds) ? issue.blockedByIssueIds : [];
-      const pcWait = (String(kv.requires) === 'pc' && /PC|route|online/i.test(text)) || PC_WAIT.test(text);
+      // The requires=pc label alone gates every automatic resume on PC health, whatever the blocker text says.
+      const pcWait = String(kv.requires) === 'pc' || PC_WAIT.test(text);
       if (deps.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
       if (deps.length && !pcWait) {
         if (!recently(id, 'deps_resume', limits.resumeEveryMs)) {
@@ -391,7 +397,11 @@ function readBackMatches(after, patch) {
 export async function applyFreshness({ actions, call, nowMs, state, dryRun, replan = null }) {
   const report = { planned: actions.map((a) => `${a.identifier}:${a.kind}${a.reportOnly ? ' (report only)' : ''}`),
     applied: [], skipped: [], failed: [], escalations: [] };
-  if (dryRun) return report;
+  if (dryRun) {
+    // A no-write preview still says why each report-only action would not be written.
+    for (const a of actions) if (a.reportOnly) report.skipped.push(`${a.identifier}:${a.kind}:${a.reportOnly}`);
+    return report;
+  }
   state.freshness = state.freshness || {};
   for (const action of actions) {
     if (action.reportOnly) { report.skipped.push(`${action.identifier}:${action.kind}:${action.reportOnly}`); continue; }
