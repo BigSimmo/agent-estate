@@ -18,15 +18,47 @@ export function stripSecrets(v) {
   return v;
 }
 
-export function createClient({ fetch: fetchImpl = globalThis.fetch, token }) {
+const EMAIL_RE = /[^\s@"']+@[^\s@"']+\.[^\s@"']+/g;
+const TOKEN_TYPE = /token/i;
+
+// Redact one Access policy rule list (include/exclude/require): keep rule types, drop identities/ids.
+export function redactAccessRules(rules) {
+  if (!Array.isArray(rules)) return rules;
+  const redactAll = (v) =>
+    Array.isArray(v) ? v.map(redactAll)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactAll(x)]))
+    : v == null ? v : "<redacted>";
+  const scrub = (v) =>
+    Array.isArray(v) ? v.map(scrub)
+    : v && typeof v === "object" ? Object.fromEntries(Object.entries(stripSecrets(v)).map(([k, x]) => [k, scrub(x)]))
+    : typeof v === "string" ? v.replace(EMAIL_RE, "<redacted-email>")
+    : v;
+  return rules.map((rule) => {
+    if (!rule || typeof rule !== "object") return rule;
+    return Object.fromEntries(Object.entries(rule).map(([type, body]) => [
+      type,
+      TOKEN_TYPE.test(type) ? redactAll(body)
+        : type === "email" ? (body && typeof body === "object" ? { ...scrub(body), email: "<redacted-email>" } : "<redacted-email>")
+        : scrub(body),
+    ]));
+  });
+}
+
+export function createClient({ fetch: fetchImpl = globalThis.fetch, token, timeoutMs = 30000 }) {
   if (!token) throw new Error("CLOUDFLARE_API_TOKEN is not set");
   async function request(method, p, params = {}) {
     if (String(method).toUpperCase() !== "GET") throw new Error(`Refusing non-GET request (${method}); this exporter is read-only`);
     const url = new URL(BASE + p);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
-    const res = await fetchImpl(url.toString(), { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
-    let body = null;
-    try { body = await res.json(); } catch { /* handled below */ }
+    const signal = AbortSignal.timeout(timeoutMs);
+    let res, body = null;
+    try {
+      res = await fetchImpl(url.toString(), { method: "GET", signal, headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+      try { body = await res.json(); } catch (e) { if (signal.aborted) throw e; /* handled below */ }
+    } catch (e) {
+      const timedOut = signal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError";
+      throw new Error(`Cloudflare GET ${p} failed: ${timedOut ? `timed out after ${timeoutMs}ms` : "network error"}`);
+    }
     if (!res.ok || !body || body.success === false) {
       const msg = (body?.errors || []).map((e) => e.message).join("; ") || "no detail";
       throw new Error(`Cloudflare GET ${p} failed: HTTP ${res.status}: ${msg}`);
@@ -43,7 +75,21 @@ export function createClient({ fetch: fetchImpl = globalThis.fetch, token }) {
     }
     return all;
   }
-  return { request, list };
+  // Cursor paging (R2): follow result_info.cursor until absent.
+  async function listCursor(p, params = {}, pick = (r) => r) {
+    const all = [];
+    let cursor;
+    const seen = new Set();
+    for (let i = 0; i < 1000; i++) {
+      const body = await request("GET", p, { ...params, per_page: 50, ...(cursor ? { cursor } : {}) });
+      all.push(...(pick(body.result) || []));
+      cursor = body.result_info?.cursor;
+      if (!cursor || seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    return all;
+  }
+  return { request, list, listCursor };
 }
 
 const byKey = (...keys) => (a, b) => {
@@ -84,7 +130,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
   for (const a of accounts) {
     for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
       const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
-        stripSecrets({ name: p.name, decision: p.decision, include: p.include, exclude: p.exclude, require: p.require })
+        ({ name: p.name, decision: p.decision, include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
       ).sort(byKey("name"));
       access.push({ account: a.name, name: app.name, domain: app.domain, policies });
     }
@@ -96,7 +142,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       const cfg = p.source?.config;
       pages.push({ account: a.name, name: p.name, repo: cfg?.owner && cfg?.repo_name ? `${cfg.owner}/${cfg.repo_name}` : null });
     }
-    for (const b of await c.list(`/accounts/${a.id}/r2/buckets`, {}, (r) => r?.buckets)) r2.push({ account: a.name, name: b.name });
+    for (const b of await c.listCursor(`/accounts/${a.id}/r2/buckets`, {}, (r) => r?.buckets)) r2.push({ account: a.name, name: b.name });
   }
 
   const files = {
@@ -108,7 +154,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     "pages.json": pages.sort(byKey("account", "name")),
     "r2.json": r2.sort(byKey("account", "name")),
   };
-  for (const k of Object.keys(files)) files[k] = stripSecrets(files[k]);
+  for (const k of Object.keys(files)) if (k !== "access.json") files[k] = stripSecrets(files[k]); // access.json is redacted rule-by-rule
 
   const known = repos ? new Set(repos.map((r) => r.toLowerCase())) : null;
   const i71 = [];

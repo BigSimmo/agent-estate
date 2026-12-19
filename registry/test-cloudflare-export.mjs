@@ -122,3 +122,66 @@ test("a failed API call throws without leaking the token", async () => {
   const f = async () => new Response(JSON.stringify({ success: false, errors: [{ message: "bad" }] }), { status: 403 });
   await assert.rejects(() => runExport({ fetch: f, token: TOKEN, outDir: tmp() }), (e) => !e.message.includes(TOKEN));
 });
+
+test("every fetch carries an abort signal and a timeout surfaces cleanly without the token", async () => {
+  let sawSignal = false;
+  const hang = (url, init) => new Promise((_, rej) => {
+    sawSignal = !!init.signal;
+    const keep = setTimeout(() => {}, 1000); // AbortSignal.timeout is unref'd; keep the loop alive in the test
+    init.signal.addEventListener("abort", () => clearTimeout(keep));
+    init.signal.addEventListener("abort", () => rej(Object.assign(new Error(`aborted ${init.headers.Authorization}`), { name: "TimeoutError" })));
+  });
+  const c = createClient({ fetch: hang, token: TOKEN, timeoutMs: 20 });
+  await assert.rejects(() => c.request("GET", "/accounts"), (e) => /timed out after 20ms/.test(e.message) && !e.message.includes(TOKEN));
+  assert.ok(sawSignal);
+  const net = async () => { throw new Error(`boom ${TOKEN}`); };
+  await assert.rejects(() => createClient({ fetch: net, token: TOKEN }).request("GET", "/x"), (e) => !e.message.includes(TOKEN));
+});
+
+test("R2 bucket list follows result_info.cursor across pages", async () => {
+  const calls = [];
+  const base = makeFetch();
+  const f = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/r2/buckets")) {
+      calls.push(u.searchParams.get("cursor"));
+      const cur = u.searchParams.get("cursor");
+      const body = !cur
+        ? { success: true, result: { buckets: [{ name: "b1" }] }, result_info: { cursor: "c2" } }
+        : cur === "c2"
+          ? { success: true, result: { buckets: [{ name: "b2" }] }, result_info: { cursor: "c3" } }
+          : { success: true, result: { buckets: [{ name: "b3" }] }, result_info: {} };
+      return new Response(JSON.stringify(body), { status: 200 });
+    }
+    return base(url, init);
+  };
+  const out = tmp();
+  await runExport({ fetch: f, token: TOKEN, outDir: out });
+  assert.deepEqual(calls, [null, "c2", "c3"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, "r2.json"), "utf8")).map((b) => b.name), ["b1", "b2", "b3"]);
+});
+
+test("access rules: emails redacted, token rule types kept with id/value redacted", async () => {
+  const base = makeFetch();
+  const f = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/policies")) {
+      return new Response(JSON.stringify(page([{
+        id: "p1", name: "P", decision: "allow",
+        include: [{ email: { email: "j@example.com" } }, { service_token: { token_id: "tid-123" } }, { any_valid_service_token: {} }, { email_domain: { domain: "example.com" } }],
+        exclude: [{ email: { email: "x@example.com" } }],
+      }])), { status: 200 });
+    }
+    return base(url, init);
+  };
+  const out = tmp();
+  await runExport({ fetch: f, token: TOKEN, outDir: out });
+  const text = fs.readFileSync(path.join(out, "access.json"), "utf8");
+  assert.ok(!text.includes("example.com\"") || text.includes("email_domain"));
+  assert.ok(!text.includes("j@example.com") && !text.includes("x@example.com") && !text.includes("tid-123"));
+  const pol = JSON.parse(text)[0].policies[0];
+  assert.deepEqual(pol.include[0], { email: { email: "<redacted-email>" } });
+  assert.deepEqual(pol.include[1], { service_token: { token_id: "<redacted>" } });
+  assert.deepEqual(pol.include[2], { any_valid_service_token: {} });
+  assert.deepEqual(pol.exclude[0], { email: { email: "<redacted-email>" } });
+});
