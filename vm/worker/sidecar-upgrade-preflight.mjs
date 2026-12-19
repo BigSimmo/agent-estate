@@ -3,40 +3,58 @@
 //
 // The 14 Dec lease sidecar has no /worker-leases/drain-readiness, so the runbook drain check cannot run
 // before the first upgrade to a sidecar that has it. This script is the bootstrap substitute. It never
-// changes the board, the sidecar or any file outside a private temporary directory, and never prints a key.
+// writes to the board or to any file outside a private temporary directory, and never prints a key. One
+// caveat: on the old sidecar, GET /worker-leases/status runs its boot reconciliation, which may rebuild
+// in-memory leases from the board (normally already done at its first poll). It is only a check, not a hold:
+// the runbook requires a proved hold to be in place first.
 //
 // Checks (all must pass, at two observations at least --recheck-sec apart):
 //   env     the sidecar env file has what the NEW sidecar needs to start (state file path, strong automation
-//           key, strong worker token or per-agent keys). Names only are reported.
-//   state   a private COPY of the saved lease state (and its run ledger, if any) loads in the NEW LeaseStore.
+//           key, strong worker token or loadable per-agent keys). Names only are reported.
+//   state   the NEW sidecar module imports (from --services-dir, default the checkout) and its LeaseStore loads
+//           a private COPY of the saved lease state and any run ledger (or an empty temp path if none).
 //   legacy  the running (old) sidecar's authenticated /worker-leases/status reports no active leases.
-//   board   the board lists no non-terminal heartbeat run on any seat (the old sidecar keeps remote runs only
-//           in memory, so the board is the only durable view of them).
+//   board   the board lists no non-terminal heartbeat run for any agent, queried per agent (the old sidecar keeps
+//           remote runs only in memory, so the board is the only durable view of them).
 //
 // Usage (on the VM, as root, from the reviewed checkout):
 //   node vm/worker/sidecar-upgrade-preflight.mjs --env-file <sidecar env file> \
 //     [--state-file <path>] [--legacy-status-url http://127.0.0.1:3102/worker-leases/status] \
-//     [--board-url http://127.0.0.1:3101] [--company-id <uuid>] [--recheck-sec 60] [--run-limit 500] [--out report.json]
+//     [--board-url http://127.0.0.1:3101] [--company-id <uuid>] [--services-dir /opt/paperclip/services]
+//     [--recheck-sec 60] [--run-limit 200] [--out report.json]
+// URLs must be loopback (keys are sent as bearer tokens).
 // Keys: PAPERCLIP_WORKER_TOKEN and PAPERCLIP_API_KEY from the environment, else PAPERCLIP_WORKER_TOKEN and
 // PAPERCLIP_AUTOMATION_KEY from the env file. Exit 0 = PASS, 1 = FAIL, 2 = bad input.
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 class InputError extends Error {}
 
-const TERMINAL = new Set(['succeeded', 'success', 'completed', 'complete', 'done', 'failed', 'cancelled',
-  'canceled', 'timed_out', 'timeout', 'error', 'errored', 'skipped', 'lost']);
+// Exactly Paperclip's terminal list (server/src/services/issues.ts, mirrored in paperclip-sweeper.mjs).
+// Any other status counts as not finished.
+const TERMINAL = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
 const LEDGER_SUFFIXES = ['.runs.sqlite', '.runs.sqlite-journal', '.runs.sqlite-wal', '.runs.sqlite-shm'];
-const MIN_SECRET = 24;
-const PLACEHOLDERS = new Set(['changeme', 'change-me', 'replace-me', 'replace_me', 'placeholder', 'todo', 'xxx', 'secret']);
+const MIN_RECHECK_SEC = 30;
+const DEFAULT_SERVICES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../services');
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export function loopbackUrl(value, flag) {
+  let u;
+  try { u = new URL(value); } catch { throw new InputError(`${flag} is not a URL`); }
+  if (!['http:', 'https:'].includes(u.protocol) || !LOOPBACK.has(u.hostname) || u.username || u.password) {
+    throw new InputError(`${flag} must be a loopback http(s) URL`);
+  }
+  return u.href.replace(/\/$/, '');
+}
 
 export function parseArgs(argv) {
-  const f = { recheckSec: 60, runLimit: 500, legacyStatusUrl: 'http://127.0.0.1:3102/worker-leases/status',
-    boardUrl: 'http://127.0.0.1:3101' };
+  const f = { recheckSec: 60, runLimit: 200, legacyStatusUrl: 'http://127.0.0.1:3102/worker-leases/status',
+    boardUrl: 'http://127.0.0.1:3101', servicesDir: DEFAULT_SERVICES_DIR };
   const valued = { 'env-file': 'envFile', 'state-file': 'stateFile', 'legacy-status-url': 'legacyStatusUrl',
-    'board-url': 'boardUrl', 'company-id': 'companyId', 'recheck-sec': 'recheckSec', 'run-limit': 'runLimit', out: 'out' };
+    'board-url': 'boardUrl', 'company-id': 'companyId', 'recheck-sec': 'recheckSec', 'run-limit': 'runLimit',
+    'services-dir': 'servicesDir', out: 'out' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const k = a.startsWith('--') ? valued[a.slice(2)] : undefined;
@@ -48,8 +66,14 @@ export function parseArgs(argv) {
   if (!f.envFile) throw new InputError('--env-file is required');
   f.recheckSec = Number(f.recheckSec);
   f.runLimit = Number(f.runLimit);
-  if (!Number.isFinite(f.recheckSec) || f.recheckSec < 0) throw new InputError('--recheck-sec must be >= 0');
-  if (!Number.isInteger(f.runLimit) || f.runLimit < 1) throw new InputError('--run-limit must be a positive integer');
+  if (!Number.isFinite(f.recheckSec) || f.recheckSec < MIN_RECHECK_SEC) {
+    throw new InputError(`--recheck-sec must be >= ${MIN_RECHECK_SEC}`);
+  }
+  if (!Number.isInteger(f.runLimit) || f.runLimit < 1 || f.runLimit > 200) {
+    throw new InputError('--run-limit must be an integer from 1 to 200 (the board may cap pages at 200)');
+  }
+  f.legacyStatusUrl = loopbackUrl(f.legacyStatusUrl, '--legacy-status-url');
+  f.boardUrl = loopbackUrl(f.boardUrl, '--board-url');
   return f;
 }
 
@@ -67,41 +91,49 @@ export function parseEnvFile(text) {
   return out;
 }
 
-const weak = (v) => { const s = String(v ?? '').trim(); return !s || s.length < MIN_SECRET || PLACEHOLDERS.has(s.toLowerCase()); };
-
 // Mirrors the new sidecar's start-up refusals (paperclip-lease-sidecar.mjs main block). Names only.
-export function checkEnv(env) {
+export function checkEnv(env, common) {
   const problems = [];
   if (!String(env.PAPERCLIP_SIDECAR_STATE_FILE ?? '').trim()) problems.push('PAPERCLIP_SIDECAR_STATE_FILE missing');
-  if (weak(env.PAPERCLIP_AUTOMATION_KEY)) problems.push('PAPERCLIP_AUTOMATION_KEY missing or weak');
+  if (common.isWeakSecret(env.PAPERCLIP_AUTOMATION_KEY)) problems.push('PAPERCLIP_AUTOMATION_KEY missing or weak');
   if (env.PAPERCLIP_WORKER_TOKEN_DISABLED === '1') {
-    const keysFile = env.PAPERCLIP_WORKER_KEYS_FILE || '/etc/paperclip/worker-keys.json';
-    if (!existsSync(keysFile)) problems.push('PAPERCLIP_WORKER_TOKEN_DISABLED=1 but worker keys file absent');
-  } else if (weak(env.PAPERCLIP_WORKER_TOKEN)) {
+    let ok = false;
+    try { ok = new common.WorkerKeyStore(env.PAPERCLIP_WORKER_KEYS_FILE || undefined).hasKeys(); } catch { ok = false; }
+    if (!ok) problems.push('PAPERCLIP_WORKER_TOKEN_DISABLED=1 but no loadable per-agent worker keys');
+  } else if (common.isWeakSecret(env.PAPERCLIP_WORKER_TOKEN)) {
     problems.push('PAPERCLIP_WORKER_TOKEN missing or weak');
   }
   return { ok: problems.length === 0, problems };
 }
 
-// Loads a private copy, so the new LeaseStore cannot touch the live state or create a ledger beside it.
-export async function checkStateCompat(stateFile, loadStore) {
+export async function loadModules(servicesDir) {
+  const url = (f) => pathToFileURL(path.join(servicesDir, f)).href;
+  const [sidecar, common] = await Promise.all([import(url('paperclip-lease-sidecar.mjs')), import(url('paperclip-ops-common.mjs'))]);
+  return { LeaseStore: sidecar.LeaseStore, common };
+}
+
+// Always builds the new LeaseStore, on a private copy (or an empty temp path when there is no saved state),
+// so the live state directory is never touched. Ledger files are copied even without a state file, because
+// the new sidecar refuses an unpaired ledger.
+export async function checkStateCompat(stateFile, LeaseStore) {
   if (!stateFile) return { ok: false, reason: 'no state file path' };
-  if (!existsSync(stateFile)) return { ok: true, reason: 'no saved state (fresh start)', activeLeases: 0 };
+  if (typeof LeaseStore !== 'function') return { ok: false, reason: 'new sidecar module did not load' };
   const dir = mkdtempSync(path.join(tmpdir(), 'sidecar-preflight-'));
   try {
     const copy = path.join(dir, path.basename(stateFile));
-    copyFileSync(stateFile, copy);
+    const hadState = existsSync(stateFile);
+    if (hadState) copyFileSync(stateFile, copy);
+    let ledgerFiles = 0;
     for (const s of LEDGER_SUFFIXES) {
-      const src = stateFile.replace(/\.runs\.sqlite$/, '') + s;
-      if (existsSync(src)) copyFileSync(src, copy + s);
+      if (existsSync(stateFile + s)) { copyFileSync(stateFile + s, copy + s); ledgerFiles++; }
     }
-    const Store = loadStore ? await loadStore() : (await import('../services/paperclip-lease-sidecar.mjs')).LeaseStore;
-    const store = new Store(copy);
+    const store = new LeaseStore(copy);
     const active = Object.keys(store.state.activeLeases || {}).length;
     const holds = Object.keys(store.state.legacyClaimHolds || {}).length;
     try { store.runLedger?.db?.close?.(); } catch { /* closing a copy */ }
-    return { ok: active === 0 && holds === 0, activeLeases: active, legacyClaimHolds: holds,
-      reason: active || holds ? 'saved state still holds leases or claim holds' : 'loads in the new sidecar' };
+    return { ok: active === 0 && holds === 0, savedState: hadState, ledgerFiles, activeLeases: active, legacyClaimHolds: holds,
+      reason: active || holds ? 'saved state still holds leases or claim holds'
+        : hadState ? 'loads in the new sidecar' : 'no saved state; new sidecar starts fresh' };
   } catch (err) {
     return { ok: false, reason: `new sidecar refuses the saved state: ${String(err?.message || err).slice(0, 160)}` };
   } finally {
@@ -131,25 +163,38 @@ export async function checkLegacy(url, token, fetchImpl = fetch) {
   }
 }
 
+const listOf = (json, ...keys) => Array.isArray(json) ? json : keys.map((k) => json?.[k]).find(Array.isArray);
+
+// Queries each agent separately so one busy agent cannot push another's open run off a capped page.
 export async function checkBoard(boardUrl, companyId, apiKey, runLimit, fetchImpl = fetch) {
   if (!apiKey) return { ok: false, reason: 'no board key' };
   if (!companyId) return { ok: false, reason: 'no company id' };
-  const url = `${boardUrl.replace(/\/$/, '')}/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=${runLimit}`;
+  const base = `${boardUrl}/api/companies/${encodeURIComponent(companyId)}`;
   try {
-    const { status, json } = await getJson(url, apiKey, fetchImpl);
-    const runs = Array.isArray(json) ? json : (json?.runs ?? json?.items ?? json?.data);
-    if (status !== 200 || !Array.isArray(runs)) return { ok: false, reason: `board runs HTTP ${status}` };
-    // A full page may hide older non-terminal runs, so it cannot prove an empty queue.
-    if (runs.length >= runLimit) return { ok: false, reason: `run feed truncated at ${runLimit}; raise --run-limit` };
+    const a = await getJson(`${base}/agents`, apiKey, fetchImpl);
+    const agents = listOf(a.json, 'agents', 'items', 'data');
+    if (a.status !== 200 || !Array.isArray(agents) || agents.length === 0) return { ok: false, reason: `board agents HTTP ${a.status}` };
     const byStatus = {};
     const activeByAgent = {};
     let active = 0;
-    for (const r of runs) {
-      const s = String(r?.status ?? 'unknown').toLowerCase();
-      byStatus[s] = (byStatus[s] || 0) + 1;
-      if (!TERMINAL.has(s)) { active++; const a = String(r?.agentId ?? 'unknown'); activeByAgent[a] = (activeByAgent[a] || 0) + 1; }
+    let scanned = 0;
+    for (const agent of agents) {
+      const id = agent?.id;
+      if (typeof id !== 'string' || !id) return { ok: false, reason: 'agent without id' };
+      const r = await getJson(`${base}/heartbeat-runs?agentId=${encodeURIComponent(id)}&limit=${runLimit}`, apiKey, fetchImpl);
+      const runs = listOf(r.json, 'runs', 'items', 'data');
+      if (r.status !== 200 || !Array.isArray(runs)) return { ok: false, reason: `board runs HTTP ${r.status}` };
+      // A full page may hide older non-terminal runs, so it cannot prove an empty queue.
+      if (runs.length >= runLimit) return { ok: false, reason: `run feed for an agent reached ${runLimit}; cannot prove it empty` };
+      for (const run of runs) {
+        if (run?.agentId && run.agentId !== id) return { ok: false, reason: 'board ignored the agentId filter' };
+        const s = String(run?.status ?? 'unknown').toLowerCase();
+        byStatus[s] = (byStatus[s] || 0) + 1;
+        if (!TERMINAL.has(s)) { active++; const name = String(agent.name ?? agent.urlKey ?? id); activeByAgent[name] = (activeByAgent[name] || 0) + 1; }
+      }
+      scanned += runs.length;
     }
-    return { ok: active === 0, active, byStatus, activeByAgent, scanned: runs.length,
+    return { ok: active === 0, active, byStatus, activeByAgent, agents: agents.length, scanned,
       reason: active ? 'board has non-terminal runs' : 'no non-terminal runs' };
   } catch (err) {
     return { ok: false, reason: `board unreachable: ${err?.name || 'error'}` };
@@ -170,9 +215,12 @@ export async function observe(f, env, deps = {}) {
 
 export async function runPreflight(f, deps = {}) {
   const env = parseEnvFile(deps.envText ?? readFileSync(f.envFile, 'utf8'));
-  const envCheck = checkEnv(env);
+  let mods = null;
+  let loadError = null;
+  try { mods = await (deps.loadModules ?? loadModules)(f.servicesDir); } catch (err) { loadError = err?.code || err?.name || 'error'; }
+  const envCheck = mods ? checkEnv(env, mods.common) : { ok: false, problems: [`new sidecar modules failed to import (${loadError})`] };
   const stateFile = f.stateFile || env.PAPERCLIP_SIDECAR_STATE_FILE;
-  const state = await checkStateCompat(stateFile, deps.loadStore);
+  const state = await checkStateCompat(stateFile, mods?.LeaseStore);
   const first = await observe(f, env, deps);
   let second = null;
   if (first.ok) {
