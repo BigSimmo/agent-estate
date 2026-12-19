@@ -87,9 +87,9 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 
 ## Import exclusions
 
-Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. The proxy still uses its installed vendor dependency. This list is kept in line with `AGENTS.md`: do not import excluded host-specific scripts unless explicitly approved.
+Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. Some tracked scripts contain host-specific settings; review those settings before sharing or deploying a copy. The proxy still uses its installed vendor dependency. This list is kept in line with `AGENTS.md`: do not import excluded host-specific scripts unless explicitly approved.
 
-The following source paths were omitted because they refer to private infrastructure. Each was checked absent from the repository on 19 Dec 2026.
+The deployment table includes the tracked Hermes Cloud adapter. The following source paths were omitted because they refer to private infrastructure. Each was checked absent from the repository on 19 Dec 2026.
 
 - `pc/bridges/cf-worker/src/index.js`
 - `pc/bridges/notion-to-hermes-cloud.py`
