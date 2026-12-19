@@ -566,6 +566,33 @@ function httpJson(host, port, method, reqPath, headers, body, timeoutMs) {
 const ALERT_CLEAR_MS = 30 * 60 * 1000;
 const AGENT_ERROR_TITLE = /^\s*Agent in error:\s*(.+?)\s*$/i;
 
+// Stale execution-lock reconciler (19 Dec 2026). A run that ended without releasing its issue leaves
+// checkoutRunId/executionRunId set, and the board then refuses close/cancel with HTTP 409 "an agent
+// currently owns execution". Upstream Paperclip treats these statuses (and a missing run) as stale:
+// server/src/services/issues.ts TERMINAL_HEARTBEAT_RUN_STATUSES and heartbeatRunIsTerminalOrMissing.
+export const STALE_LOCK_MIN_AGE_MS = 30 * 60 * 1000;
+export const STALE_LOCK_MAX_RELEASES_PER_PASS = 10;
+const STALE_LOCK_TERMINAL = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
+const LOCK_FIELDS = ['checkoutRunId', 'executionRunId', 'executionLockedAt', 'executionAgentId', 'checkedOutBy',
+  'assigneeAgentId', 'assigneeUserId', 'status'];
+
+export function staleLockReleaseEnabled(options = {}, env = process.env) {
+  const raw = options.staleLockRelease ?? env.PAPERCLIP_STALE_LOCK_RELEASE ?? 'on';
+  return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+function lockRunIds(issue) {
+  return [...new Set([issue.checkoutRunId, issue.executionRunId].filter((id) => typeof id === 'string' && id))];
+}
+
+function runEndedMs(run) {
+  for (const key of ['finishedAt', 'completedAt', 'endedAt', 'updatedAt']) {
+    const ms = trustedTimestamp(run?.[key]);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return NaN;
+}
+
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
 
 function issueLabels(issue) {
@@ -964,6 +991,107 @@ export async function sweepOnce(options = {}) {
   const continuationWindowMs = Number(options.continuationWindowMs ?? process.env.PAPERCLIP_CONTINUATION_WINDOW_MS) || DEFAULT_CONTINUATION_WINDOW_MS;
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
+  // Stale execution locks: release an issue's lock only when every run it names has ended (or no longer
+  // exists) for 30+ minutes, its owner is not running it, no worker lease covers it, and a re-read just
+  // before the write shows the same lock. POST /api/issues/:id/admin/force-release (board key; keeps the
+  // assignee and status) has no compare-and-set, so the response's `previous` run ids are checked after
+  // the write and any mismatch is reported for reconciliation. Never throws out of the sweep.
+  report.staleLocks = { enabled: staleLockReleaseEnabled(options), candidates: [], released: [], held: [], failures: [] };
+  try {
+    const sl = report.staleLocks;
+    const cap = Number.isInteger(options.staleLockMaxReleases) && options.staleLockMaxReleases >= 0
+      ? options.staleLockMaxReleases : STALE_LOCK_MAX_RELEASES_PER_PASS;
+    const minAge = Number.isFinite(options.staleLockMinAgeMs) ? options.staleLockMinAgeMs : STALE_LOCK_MIN_AGE_MS;
+    const estopFile = options.estopFile;
+    const slHold = (issue, reason) => sl.held.push({ issueId: issue.id, identifier: issue.identifier || issue.id, reason });
+    const runFeedOk = Array.isArray(companyRuns);
+    const liveRunOnIssue = (issueId) => (companyRuns || []).some((r) =>
+      (r?.issueId || r?.contextSnapshot?.issueId) === issueId && !STALE_LOCK_TERMINAL.has(r?.status));
+    const readLockRun = async (runId) => {
+      const res = await paperclip('GET', `/api/heartbeat-runs/${encodeURIComponent(runId)}`, authHeaders).catch(() => null);
+      if (res?.statusCode === 404) return { runId, missing: true };
+      if (res?.statusCode !== 200 || res.json?.id !== runId || typeof res.json.status !== 'string') return null;
+      return { runId, status: res.json.status, endedMs: runEndedMs(res.json) };
+    };
+    const lockedIssues = sl.enabled ? issues.filter((issue) => executionLocked(issue)) : [];
+    let stopped = false;
+    for (const issue of lockedIssues) {
+      if (stopped) break;
+      if (trackingOnly(issue)) { slHold(issue, 'tracking_only'); continue; }
+      // A recovery hold is settled through the board's recovery flow, not by clearing the lock.
+      if (issue.executionUncertain || issue.recoveryHold || issue.executionRecovery || issue.executionRecoveryAction ||
+          issue.executionBlocker || issue.metadata?.executionRecovery || issue.metadata?.recoveryHold) {
+        slHold(issue, 'execution_recovery_pending');
+        continue;
+      }
+      const runIds = lockRunIds(issue);
+      if (!runIds.length) { slHold(issue, 'no_run_id'); continue; }
+      if (!leases) { slHold(issue, 'lease_state_unavailable'); continue; }
+      if (leasedIds.has(issue.id)) { slHold(issue, 'lease_present'); continue; }
+      const owners = [issue.executionAgentId, issue.assigneeAgentId, issue.checkedOutBy]
+        .filter((id) => typeof id === 'string' && id);
+      if (owners.length && !agentsById.size) { slHold(issue, 'agent_state_unavailable'); continue; }
+      if (owners.some((id) => agentsById.get(id)?.status === 'running') && (!runFeedOk || liveRunOnIssue(issue.id))) {
+        slHold(issue, runFeedOk ? 'agent_running_on_issue' : 'agent_running_run_feed_unavailable');
+        continue;
+      }
+      const runs = await Promise.all(runIds.map(readLockRun));
+      if (runs.some((r) => !r)) { slHold(issue, 'run_state_unavailable'); continue; }
+      const live = runs.find((r) => !r.missing && !STALE_LOCK_TERMINAL.has(r.status));
+      if (live) { slHold(issue, 'run_not_terminal'); continue; }
+      const lockMs = trustedTimestamp(issue.executionLockedAt) || trustedTimestamp(issue.updatedAt);
+      const endedMs = runs.map((r) => r.missing ? lockMs : r.endedMs);
+      if (endedMs.some((ms) => !Number.isFinite(ms))) { slHold(issue, 'run_age_unknown'); continue; }
+      if (endedMs.some((ms) => nowMs - ms < minAge)) { slHold(issue, 'run_recent'); continue; }
+      const summary = runs.map((r) => ({ runId: r.runId, state: r.missing ? 'not_found' : r.status }));
+      const candidate = { issueId: issue.id, identifier: issue.identifier || issue.id, runs: summary };
+      sl.candidates.push(candidate);
+      if (dryRun) continue;
+      if (sl.released.length >= cap) { slHold(issue, 'release_cap_reached'); continue; }
+      const fail = (reason) => sl.failures.push({ issueId: issue.id, identifier: candidate.identifier, reason });
+      if (!writerKey) { fail('writer credential required'); continue; }
+      if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
+      const currentLeases = await readLeases();
+      if (!currentLeases) { slHold(issue, 'lease_state_unavailable'); continue; }
+      if (currentLeases.some((lease) => lease.issueId === issue.id)) { slHold(issue, 'lease_present'); continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const reread = await call('GET', route).catch(() => null);
+      const fresh = reread?.json?.issue ?? reread?.json;
+      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { slHold(issue, 'issue_state_unavailable'); continue; }
+      if (LOCK_FIELDS.some((key) => (fresh[key] ?? null) !== (issue[key] ?? null))) { slHold(issue, 'lock_changed'); continue; }
+      const released = await call('POST', `${route}/admin/force-release`).catch(() => null);
+      if (!released || released.statusCode < 200 || released.statusCode >= 300) {
+        const reason = released ? `HTTP ${released.statusCode}` : 'request failed';
+        fail(reason);
+        // A refused credential fails the same way for every issue: stop rather than repeat it.
+        if (released?.statusCode === 401 || released?.statusCode === 403) stopped = true;
+        continue;
+      }
+      const prev = released.json?.previous;
+      const after = released.json?.issue ?? released.json;
+      if (!prev || (prev.checkoutRunId ?? null) !== (issue.checkoutRunId ?? null) ||
+          (prev.executionRunId ?? null) !== (issue.executionRunId ?? null)) {
+        // The lock changed between the re-read and the write (or the board did not say what it cleared).
+        report.unconfirmedWrites.push({ issueId: issue.id, action: 'stale_lock_release', reason: 'lock_changed_during_release' });
+        report.pendingReconciliation.push({ issueId: issue.id, identifier: candidate.identifier, action: 'stale_lock_release',
+          sourceStatus: issue.status, runId: runIds.join(','), reason: 'lock_changed_during_release',
+          nextStep: 'Check whether a new run checked this issue out just before the release, and re-wake it if so.' });
+        continue;
+      }
+      if (after?.checkoutRunId || after?.executionRunId) { fail('release_unconfirmed'); continue; }
+      sl.released.push(candidate);
+      const text = redactForStoreSend(`Released a stale execution lock (sweeper): ${summary.map((r) =>
+        `run ${r.runId} is ${r.state === 'not_found' ? 'not found' : r.state}`).join('; ')}, ended 30+ minutes ago, ` +
+        'with no live run or worker lease on this issue. Assignee and status are unchanged.');
+      const posted = await call('POST', `${route}/comments`, { body: text }).catch(() => null);
+      if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
+        fail(posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed');
+      }
+    }
+  } catch (error) {
+    report.staleLocks.error = String(error?.message || error).slice(0, 200);
+  }
+
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
     paperclip('GET', path, authHeaders).catch(() => null);
@@ -1041,6 +1169,10 @@ export async function sweepOnce(options = {}) {
     const since = state.alertClear[issue.id] ?? nowMs;
     if (!dryRun) state.alertClear[issue.id] = since;
     if (nowMs - since < ALERT_CLEAR_MS) continue;
+    // Never close an alert that a run still owns or a worker holds (reviewer request on PR 74).
+    const alertHold = executionLocked(issue) ? 'execution_locked' : !leases ? 'lease_state_unavailable'
+      : leasedIds.has(issue.id) ? 'lease_present' : null;
+    if (alertHold) { report.alertAutoCloseFailures.push({ id: issue.id, reason: alertHold }); continue; }
     if (dryRun) { report.alertAutoClosed.push(issue.id); alertClosed.add(issue.id); continue; }
     try {
       if (!writerKey) throw new Error('writer credential required');
@@ -1048,6 +1180,10 @@ export async function sweepOnce(options = {}) {
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
       if (current.json?.id !== issue.id || !OPEN_STATUSES.includes(current.json.status) || trackingOnly(current.json)) continue;
+      if (executionLocked(current.json)) throw new Error('execution_locked');
+      const currentLeases = await readLeases();
+      if (!currentLeases) throw new Error('lease_state_unavailable');
+      if (currentLeases.some((lease) => lease.issueId === issue.id)) throw new Error('lease_present');
       const proof = `Closed by the sweeper: agent ${agent.name} has reported status "${agent.status}" (not error) ` +
         `since ${new Date(since).toISOString()} (30+ minutes, checked ${new Date(nowMs).toISOString()}). ` +
         'Reopen this issue if the alert fires again.';
@@ -1057,7 +1193,7 @@ export async function sweepOnce(options = {}) {
       alertClosed.add(issue.id);
       delete state.alertClear[issue.id];
     } catch (error) {
-      report.alertAutoCloseFailures.push({ id: issue.id, reason: /^HTTP \d+$/.test(error.message) ?
+      report.alertAutoCloseFailures.push({ id: issue.id, reason: /^(?:HTTP \d+|execution_locked|lease_present|lease_state_unavailable)$/.test(error.message) ?
         error.message : writerKey ? 'request failed' : 'writer credential required' });
     }
   }
@@ -1399,7 +1535,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

@@ -147,11 +147,11 @@
         "cron": "*/5 * * * *",
         "tz": "UTC"
       },
-      "purpose": "Paperclip sweeper daemon: leases, stale issues, escalation, alert auto-close (cloud, no PC needed)",
+      "purpose": "Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed)",
       "maxGapMinutes": 30,
       "evidence": "sweeper-state lastSweepAt (reported by the automation checker itself)",
       "status": "active",
-      "undo": "Stop the paperclip-sweeper service on the VM, or set the cloud ESTOP",
+      "undo": "Stop the paperclip-sweeper service on the VM, or set the cloud ESTOP (PAPERCLIP_STALE_LOCK_RELEASE=off disables only the lock release)",
       "source": "vm/services/paperclip-sweeper.mjs (intervalMs = 5 min)"
     },
     {

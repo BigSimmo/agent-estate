@@ -2,7 +2,7 @@ import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, re
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1192,4 +1192,189 @@ test('continuation cap is report-only at the real automation guard', async (t) =
   await accepted.json();
   assert.deepEqual(writes(), [['PATCH', loopRoute, { status: 'blocked' }]]);
   assert.equal((await (await readOrPatch()).json()).status, 'blocked');
+});
+
+// Stale execution-lock reconciler (JOSA-860 class: close/cancel refused with 409 while the owner is idle).
+const staleLockedIssue = { id: 'L1', identifier: 'JOSA-860', title: 'Stuck task', status: 'in_progress', assigneeAgentId: 'a1',
+  assigneeUserId: null, checkoutRunId: 'run-old', executionRunId: 'run-old', executionLockedAt: '2026-12-12T04:00:00Z',
+  createdAt: '2026-12-12T03:00:00Z', updatedAt: '2026-12-12T04:00:00Z' };
+
+async function lockSweep(t, { issue = staleLockedIssue, runs = { 'run-old': { id: 'run-old', status: 'failed', finishedAt: '2026-12-12T04:30:00Z' } },
+  agentStatus = 'idle', leases = { activeLeases: [] }, reread = (i) => i, previous, companyRuns = [], extraIssues = [], release } = {}) {
+  const issues = [issue, ...extraIssues];
+  const state = Object.fromEntries(issues.map((i) => [i.id, { ...i }]));
+  const routes = {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'claude-cli', status: agentStatus }],
+    '/api/companies/company/heartbeat-runs': companyRuns,
+    '/worker-leases/status': leases,
+  };
+  for (const [id, value] of Object.entries(runs)) {
+    routes[`/api/heartbeat-runs/${id}`] = value === 404 ? { statusCode: 404, error: 'Heartbeat run not found' } : value;
+  }
+  for (const i of issues) {
+    routes[`/api/issues/${i.id}`] = () => reread(state[i.id]);
+    routes[`/api/issues/${i.id}/admin/force-release`] = release ?? (() => {
+      const prev = previous ?? { checkoutRunId: state[i.id].checkoutRunId, executionRunId: state[i.id].executionRunId };
+      state[i.id] = { ...state[i.id], checkoutRunId: null, executionRunId: null, executionLockedAt: null };
+      return { issue: state[i.id], previous: prev };
+    });
+    routes[`/api/issues/${i.id}/comments`] = (req, body) => ({ id: 'c1', body: body?.body });
+  }
+  const mock = await mockSweep(t, routes);
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mock.options = { ...mock.options, writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) };
+  mock.lockWrites = () => mock.writes().filter(([, url]) => /force-release|comments/.test(url));
+  mock.dir = dir;
+  return mock;
+}
+
+test('stale lock: releases when the run ended 30+ minutes ago, owner idle and no lease, then comments with the run', async (t) => {
+  const { options, lockWrites } = await lockSweep(t);
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.staleLocks.released.map((c) => c.identifier), ['JOSA-860']);
+  const writes = lockWrites();
+  assert.deepEqual(writes.map(([m, u]) => [m, u]), [['POST', '/api/issues/L1/admin/force-release'], ['POST', '/api/issues/L1/comments']]);
+  assert.match(writes[1][2].body, /run run-old is failed/);
+});
+
+test('stale lock: a missing (404) run counts as ended once the lock is 30+ minutes old', async (t) => {
+  const { options, lockWrites } = await lockSweep(t, { runs: { 'run-old': 404 } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.staleLocks.released[0].runs, [{ runId: 'run-old', state: 'not_found' }]);
+  assert.match(lockWrites()[1][2].body, /run run-old is not found/);
+});
+
+test('stale lock: holds when the run is still running, recent, leased, lease state unknown, or agent running on it', async (t) => {
+  const cases = [
+    [{ runs: { 'run-old': { id: 'run-old', status: 'running', updatedAt: '2026-12-12T04:00:00Z' } } }, 'run_not_terminal'],
+    [{ runs: { 'run-old': { id: 'run-old', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' } } }, 'run_recent'],
+    [{ runs: { 'run-old': { id: 'run-old', status: 'failed' } } }, 'run_age_unknown'],
+    [{ runs: { 'run-old': { statusCode: 500 } } }, 'run_state_unavailable'],
+    [{ leases: { activeLeases: [{ leaseId: 'l1', issueId: 'L1', expiresAt: at('06:00:00') }] } }, 'lease_present'],
+    [{ leases: { statusCode: 503 } }, 'lease_state_unavailable'],
+    [{ agentStatus: 'running', companyRuns: [{ id: 'run-new', issueId: 'L1', status: 'running' }] }, 'agent_running_on_issue'],
+    [{ agentStatus: 'running', companyRuns: { statusCode: 500 } }, 'agent_running_run_feed_unavailable'],
+    [{ issue: { ...staleLockedIssue, executionBlocker: { cause: 'legacy_execution_requires_reconciliation' } } }, 'execution_recovery_pending'],
+  ];
+  for (const [input, reason] of cases) {
+    const { options, lockWrites } = await lockSweep(t, input);
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.staleLocks.released, [], reason);
+    assert.deepEqual(report.staleLocks.held.map((h) => h.reason), [reason], reason);
+    assert.deepEqual(lockWrites(), [], reason);
+  }
+});
+
+test('stale lock: agent running something else does not block the release', async (t) => {
+  const { options } = await lockSweep(t, { agentStatus: 'running', companyRuns: [{ id: 'run-x', issueId: 'other', status: 'running' }] });
+  assert.equal((await sweepOnce(options)).staleLocks.released.length, 1);
+});
+
+test('stale lock: refuses when the re-read shows different run ids (compare-and-release)', async (t) => {
+  const { options, lockWrites } = await lockSweep(t, { reread: (i) => ({ ...i, checkoutRunId: 'run-new', executionRunId: 'run-new' }) });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.staleLocks.held.map((h) => h.reason), ['lock_changed']);
+  assert.deepEqual(lockWrites(), []);
+});
+
+test('stale lock: a lock that changed during the write is reported for reconciliation, not as released', async (t) => {
+  const { options, lockWrites } = await lockSweep(t, { previous: { checkoutRunId: 'run-new', executionRunId: 'run-new' } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.staleLocks.released, []);
+  assert.ok(report.pendingReconciliation.some((p) => p.issueId === 'L1' && p.reason === 'lock_changed_during_release'));
+  assert.deepEqual(lockWrites().map(([, u]) => u), ['/api/issues/L1/admin/force-release']);
+});
+
+test('stale lock: dry run lists candidates and writes nothing; the off switch disables it', async (t) => {
+  const dry = await lockSweep(t);
+  const report = await sweepOnce({ ...dry.options, dryRun: true });
+  assert.deepEqual(report.staleLocks.candidates.map((c) => c.identifier), ['JOSA-860']);
+  assert.deepEqual(report.staleLocks.released, []);
+  assert.deepEqual(dry.writes(), []);
+  const off = await lockSweep(t);
+  const offReport = await sweepOnce({ ...off.options, staleLockRelease: 'off' });
+  assert.equal(offReport.staleLocks.enabled, false);
+  assert.deepEqual(offReport.staleLocks.candidates, []);
+  assert.deepEqual(off.lockWrites(), []);
+  const prior = process.env.PAPERCLIP_STALE_LOCK_RELEASE;
+  process.env.PAPERCLIP_STALE_LOCK_RELEASE = 'off';
+  t.after(() => { if (prior === undefined) delete process.env.PAPERCLIP_STALE_LOCK_RELEASE; else process.env.PAPERCLIP_STALE_LOCK_RELEASE = prior; });
+  const envOff = await lockSweep(t);
+  assert.equal((await sweepOnce(envOff.options)).staleLocks.enabled, false);
+  assert.deepEqual(envOff.lockWrites(), []);
+});
+
+test('stale lock: caps releases per pass, stops on ESTOP, and needs the writer key', async (t) => {
+  const many = Array.from({ length: 4 }, (_, n) => ({ ...staleLockedIssue, id: `L${n + 2}`, identifier: `JOSA-${n + 2}` }));
+  const capped = await lockSweep(t, { extraIssues: many });
+  const report = await sweepOnce({ ...capped.options, staleLockMaxReleases: 2 });
+  assert.equal(report.staleLocks.released.length, 2);
+  assert.equal(report.staleLocks.held.filter((h) => h.reason === 'release_cap_reached').length, 3);
+  assert.equal(capped.lockWrites().filter(([, u]) => u.endsWith('force-release')).length, 2);
+
+  const stopped = await lockSweep(t);
+  writeFileSync(join(stopped.dir, 'estop'), JSON.stringify({ reason: 'test' }));
+  const estopReport = await sweepOnce(stopped.options);
+  assert.deepEqual(estopReport.staleLocks.failures.map((f) => f.reason), ['estop_active']);
+  assert.deepEqual(stopped.lockWrites(), []);
+
+  const keyless = await lockSweep(t);
+  const keylessReport = await sweepOnce({ ...keyless.options, writerKey: undefined });
+  assert.deepEqual(keylessReport.staleLocks.failures.map((f) => f.reason), ['writer credential required']);
+  assert.deepEqual(keyless.lockWrites(), []);
+});
+
+test('stale lock: a dropped connection or refused key on release is recorded and never throws out of the sweep', async (t) => {
+  const dropped = await lockSweep(t, { release: (req, body, res) => { res.destroy(); } });
+  const report = await sweepOnce(dropped.options);
+  assert.deepEqual(report.staleLocks.failures.map((f) => f.reason), ['request failed']);
+  assert.deepEqual(report.staleLocks.released, []);
+  const many = Array.from({ length: 3 }, (_, n) => ({ ...staleLockedIssue, id: `R${n}`, identifier: `JOSA-R${n}` }));
+  const refused = await lockSweep(t, { extraIssues: many, release: () => ({ statusCode: 403, error: 'Board access required' }) });
+  const refusedReport = await sweepOnce(refused.options);
+  // One refusal stops the pass instead of repeating the same 403 for every issue.
+  assert.deepEqual(refusedReport.staleLocks.failures.map((f) => f.reason), ['HTTP 403']);
+  assert.equal(refused.lockWrites().length, 1);
+});
+
+test('"Agent in error" alert auto-close is held while the alert is execution-locked, leased, or lease state is unknown', async (t) => {
+  const alert = { id: 'alert', title: 'Agent in error: codex', status: 'todo', createdAt: '2026-12-19T00:00:00Z' };
+  const cases = [
+    [{ ...alert, executionRunId: 'run-live' }, { activeLeases: [] }, 'execution_locked'],
+    [alert, { activeLeases: [{ leaseId: 'l1', issueId: 'alert', expiresAt: at('06:00:00') }] }, 'lease_present'],
+    [alert, { statusCode: 503 }, 'lease_state_unavailable'],
+  ];
+  for (const [issue, leases, reason] of cases) {
+    const { options, writes } = await mockSweep(t, {
+      '/api/companies/company/issues': [issue],
+      '/api/companies/company/agents': [{ id: 'a1', name: 'codex', status: 'idle' }],
+      '/worker-leases/status': leases,
+      '/api/issues/alert': issue,
+    });
+    const input = { ...options, writerKey: 'synthetic', staleLockRelease: 'off', notify: async () => ({ sent: true }) };
+    await sweepOnce(input);
+    for (const dryRun of [false, true]) {
+      const report = await sweepOnce({ ...input, dryRun, nowMs: at('05:20:00') + 31 * 60 * 1000 });
+      assert.deepEqual(report.alertAutoClosed, [], reason);
+      assert.ok(report.alertAutoCloseFailures.some((f) => f.id === 'alert' && f.reason === reason), reason);
+    }
+    assert.deepEqual(writes().filter(([, url]) => url === '/api/issues/alert'), [], reason);
+  }
+});
+
+test('"Agent in error" alert auto-close re-checks lock and lease just before writing', async (t) => {
+  const alert = { id: 'alert', title: 'Agent in error: codex', status: 'todo', createdAt: '2026-12-19T00:00:00Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [alert],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'codex', status: 'idle' }],
+    '/api/issues/alert': { ...alert, checkoutRunId: 'run-new' },
+  });
+  const input = { ...options, writerKey: 'synthetic', staleLockRelease: 'off', notify: async () => ({ sent: true }) };
+  await sweepOnce(input);
+  const report = await sweepOnce({ ...input, nowMs: at('05:20:00') + 31 * 60 * 1000 });
+  assert.deepEqual(report.alertAutoClosed, []);
+  assert.deepEqual(report.alertAutoCloseFailures, [{ id: 'alert', reason: 'execution_locked' }]);
+  assert.deepEqual(writes(), []);
 });
