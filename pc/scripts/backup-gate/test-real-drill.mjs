@@ -167,3 +167,51 @@ test('CLI: dry run default, JSON shape, exit codes', async (t) => {
   const a = spawnSync(process.execPath, [path.join(HERE, 'real-drill.mjs'), '--config', cfg, '--apply'], { encoding: 'utf8', env: { PATH: process.env.PATH } });
   assert.equal(a.status, 1); assert.equal(JSON.parse(a.stdout).kinds.find((k) => k.kind === 'ocenc').reason, 'key unavailable');
 });
+
+test('a failing temp wipe fails that kind only, later kinds still run', async (t) => {
+  const { loc, keys } = fixtures(t, { age: false, git: false }); const tmpRoot = mk(t);
+  const real = (d) => fs.rmSync(d, { recursive: true, force: true });
+  const r = await runDrill({ locations: loc, apply: true, tmpRoot, keyProvider: provider(keys), rm: (d) => { real(d); if (path.basename(d).startsWith('real-drill-ocenc-')) throw new Error('EBUSY ' + PASS); } });
+  const by = Object.fromEntries(r.kinds.map((k) => [k.kind, k]));
+  assert.equal(by.ocenc.ok, false); assert.equal(by.ocenc.reason, 'temp wipe failed');
+  assert.equal(by.browsernode.ok, true);
+  assert.equal(r.ok, false); noNames(r);
+});
+
+test('missing tool under --apply fails (not skipped)', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: true }); const tmpRoot = mk(t);
+  const oldPath = process.env.PATH; process.env.PATH = mk(t);
+  let r; try { r = await runDrill({ locations: { wardflow: loc.wardflow }, apply: true, tmpRoot }); } finally { process.env.PATH = oldPath; }
+  const k = r.kinds.find((x) => x.kind === 'wardflow-bundle');
+  assert.equal(k.ok, false); assert.equal(k.reason, 'tool missing'); assert.ok(!k.skipped);
+});
+
+test('zip entry inflating past its declared size is rejected', async (t) => {
+  const { verifyZip } = await import('./real-drill.mjs');
+  const z = makeZip({ 'manifest.json': Buffer.from('{}'), a: Buffer.alloc(5000, 1) });
+  assert.equal(verifyZip(z), 1);
+  const i = z.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02], 0)); // central header of first entry
+  const bad = Buffer.from(z); bad.writeUInt32LE(2, i + 24); // usize too small
+  assert.throws(() => verifyZip(bad));
+});
+
+test('CLI: null / non-object config is a clean usage error', async (t) => {
+  const d = mk(t);
+  for (const body of ['null', '[]', '5']) {
+    const cfg = path.join(d, 'c.json'); fs.writeFileSync(cfg, body);
+    const r = spawnSync(process.execPath, [path.join(HERE, 'real-drill.mjs'), '--config', cfg], { encoding: 'utf8' });
+    assert.equal(r.status, 2); assert.ok(!r.stderr.includes('TypeError'));
+  }
+});
+
+test('symlink in restored paperclip archive is an integrity failure', { skip: !HAS_AGE }, async (t) => {
+  const root = mk(t), tmpRoot = mk(t); const loc = path.join(root, 'pc'); fs.mkdirSync(loc);
+  const kf = path.join(root, 'k.key'); spawnSync('age-keygen', ['-o', kf], { stdio: 'ignore' });
+  const key = fs.readFileSync(kf, 'utf8').split('\n').find((l) => l.startsWith('AGE-SECRET-KEY-'));
+  const pub = spawnSync('age-keygen', ['-y', kf]).stdout.toString().trim();
+  const src = path.join(root, 'src'); fs.mkdirSync(src); fs.writeFileSync(path.join(src, 'a'), 'x'); fs.symlinkSync('a', path.join(src, 'ln'));
+  const tgz = path.join(root, 'p.tar.gz'); spawnSync('tar', ['-czf', tgz, '-C', src, 'a', 'ln']);
+  spawnSync('age', ['-e', '-r', pub, '-o', path.join(loc, 'p.tar.gz.age'), tgz]);
+  const r = await runDrill({ locations: { paperclip: loc }, apply: true, tmpRoot, keyProvider: async () => key });
+  assert.equal(r.kinds[0].ok, false); assert.equal(r.kinds[0].reason, 'integrity check failed'); tmpClean(tmpRoot);
+});

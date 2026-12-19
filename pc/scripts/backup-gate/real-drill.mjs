@@ -80,7 +80,7 @@ export function verifyZip(buf) {
     if (buf.readUInt32LE(lho) !== 0x04034b50) throw new Error('zip');
     const ds = lho + 30 + buf.readUInt16LE(lho + 26) + buf.readUInt16LE(lho + 28);
     const raw = buf.subarray(ds, ds + csize);
-    const data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw) : (() => { throw new Error('zip'); })();
+    const data = method === 0 ? raw : method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, usize) }) : (() => { throw new Error('zip'); })();
     if (data.length !== usize || crc32(data) !== crc) throw new Error('zip');
     if (name === 'manifest.json') hasManifest = true; else count++;
   }
@@ -101,7 +101,11 @@ const RESTORE = {
     if (!entries.every(isSafeTarMember)) throw new DrillError('integrity check failed');
     const out = path.join(tmp, 'x'); fs.mkdirSync(out);
     if (run('tar', ['-xzf', tgz, '-C', out], { tmp, timeoutMs }).status !== 0) throw new DrillError('integrity check failed');
-    const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce((n, e) => n + (e.isDirectory() ? walk(path.join(dir, e.name)) : e.isFile() ? 1 : 0), 0);
+    const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce((n, e) => {
+      if (e.isDirectory()) return n + walk(path.join(dir, e.name));
+      if (e.isFile()) return n + 1;
+      throw new DrillError('integrity check failed'); // symlink or special file
+    }, 0);
     const files = walk(out);
     if (!files) throw new DrillError('empty backup');
     return files;
@@ -137,7 +141,7 @@ const RESTORE = {
   },
 };
 
-export async function runDrill({ locations = {}, apply = false, keyProvider = envKeyProvider, timeoutMs = 120000, tmpRoot = os.tmpdir(), now = Date.now() } = {}) {
+export async function runDrill({ locations = {}, apply = false, keyProvider = envKeyProvider, timeoutMs = 120000, tmpRoot = os.tmpdir(), now = Date.now(), rm = rmTree } = {}) {
   const kinds = [];
   for (const { kind, ext } of KINDS) {
     const t0 = Date.now();
@@ -148,7 +152,7 @@ export async function runDrill({ locations = {}, apply = false, keyProvider = en
     try { newest = newestBackup(dir, ext, now); } catch { done({ ok: false, reason: 'location unreadable' }); continue; }
     if (!newest) { done({ ok: false, reason: 'no backup found' }); continue; }
     if (!apply) { done({ ok: true, newest: { name: newest.name, ageHours: newest.ageHours, bytes: newest.bytes } }); continue; }
-    let tmp;
+    let tmp, result;
     try {
       tmp = fs.mkdtempSync(path.join(tmpRoot, `real-drill-${kind}-`));
       let timer;
@@ -158,11 +162,14 @@ export async function runDrill({ locations = {}, apply = false, keyProvider = en
       })();
       restore.catch(() => {}); // a late rejection after timeout must not go unhandled
       const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new DrillError('timeout')), timeoutMs); });
-      try { done({ ok: true, files: await Promise.race([restore, limit]) }); } finally { clearTimeout(timer); }
+      try { result = { ok: true, files: await Promise.race([restore, limit]) }; } finally { clearTimeout(timer); }
     } catch (e) {
-      if (e?.missing) done({ ok: true, skipped: true, reason: e.reason });
-      else done({ ok: false, reason: e instanceof DrillError ? e.reason : 'restore failed' });
-    } finally { if (tmp) rmTree(tmp); }
+      result = e?.missing ? { ok: false, reason: 'tool missing' } : { ok: false, reason: e instanceof DrillError ? e.reason : 'restore failed' };
+    }
+    if (tmp) {
+      try { rm(tmp); } catch { result = { ok: false, reason: 'temp wipe failed' }; }
+    }
+    done(result);
   }
   const skipped = kinds.filter((k) => k.skipped).length;
   const failed = kinds.filter((k) => !k.ok).length;
@@ -184,6 +191,7 @@ export function parseArgs(a) {
   }
   if (config) {
     let c; try { c = JSON.parse(fs.readFileSync(config, 'utf8')); } catch { usage('cannot read --config'); }
+    if (!c || typeof c !== 'object' || Array.isArray(c)) usage('--config must be a JSON object');
     for (const k of ['paperclip', 'ocenc', 'browsernode', 'wardflow']) if (typeof c[k] === 'string' && !o.locations[k]) o.locations[k] = path.resolve(c[k]);
   }
   return o;
