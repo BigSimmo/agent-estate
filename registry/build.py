@@ -235,6 +235,36 @@ def connection_tests_view(registry):
     return rows
 
 
+COUNT_ONLY = ("credentials", "renewals")
+
+
+def manual_view(registry):
+    """Start-here manual in Markdown. Deterministic: no clock, no sources, no URLs. Credentials and renewals by count only."""
+    def cell(text):
+        return str(text).replace("|", "\\|").replace("\n", " ")
+
+    lines = [
+        "# Start here: the estate registry",
+        "",
+        "This page is generated from `registry/` by `python registry/build.py manual`. Do not edit it by hand.",
+        "Each section lists one category: the item name, its owner where one is recorded, and the date it was last checked.",
+        "Credentials and renewals are shown as counts only.",
+    ]
+    for kind in KINDS:
+        records = registry.get(kind, [])
+        lines += ["", f"## {kind}", ""]
+        if kind in COUNT_ONLY:
+            lines.append(f"{len(records)} recorded. Names are not listed here.")
+            continue
+        if not records:
+            lines.append("No records.")
+            continue
+        lines += ["| Name | Owner | Checked on |", "| --- | --- | --- |"]
+        for item in sorted(records, key=lambda item: item["id"]):
+            lines.append(f"| {cell(item['name'])} | {cell(item.get('owner') or '-')} | {item.get('checkedOn') or 'not checked'} |")
+    return "\n".join(lines) + "\n"
+
+
 def status_view(registry, as_of):
     # Compact status for the Hub dashboard. Credentials are counted, never listed.
     counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
@@ -292,6 +322,8 @@ def build(view, registry, rules_root=None, as_of=None):
         # Paperclip inventory: provenance and Paperclip IDs, never the credential
         # or renewal inventories (those reach Paperclip only via credential-expiries).
         return {kind: items for kind, items in inventory(registry).items() if kind not in ("credentials", "renewals")}
+    if view == "manual":
+        return manual_view(registry)
     if view == "connection-tests":
         return connection_tests_view(registry)
     if view == "data-map":
@@ -303,7 +335,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
@@ -314,7 +346,7 @@ def main():
         parser.error("credential-expiries requires --as-of")
     try:
         payload = build(args.view, load_registry(), args.rules_root, args.as_of)
-        content = json.dumps(payload, indent=2) + "\n"
+        content = payload if isinstance(payload, str) else json.dumps(payload, indent=2) + "\n"
         if args.output:
             args.output.write_bytes(content.encode("utf-8"))
         else:

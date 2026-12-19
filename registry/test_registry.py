@@ -283,6 +283,33 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in real], sorted(item["id"] for item in build.load_registry()["connections"]))
         self.assertTrue(all(row["missing"] == ["version", "testCall"] for row in real))
 
+    def test_committed_manual_is_current_deterministic_and_clean(self):
+        registry = build.load_registry()
+        manual = build.build("manual", registry)
+        path = build.REGISTRY / "views" / "manual.md"
+        self.assertEqual(path.read_bytes(), manual.encode("utf-8"), "registry/views/manual.md is out of date")
+        self.assertEqual(build.build("manual", build.load_registry()), manual)
+        self.assertNotIn("://", manual)
+        self.assertNotIn("@", manual)
+        for item in registry["credentials"] + registry["renewals"]:
+            self.assertNotIn(item["name"], manual)
+            self.assertNotIn(item["id"], manual)
+        self.assertIn(f"{len(registry['credentials'])} recorded.", manual)
+        for kind in build.KINDS:
+            self.assertIn(f"## {kind}\n", manual)
+
+    def test_manual_table_and_count_only_sections(self):
+        registry = {kind: [] for kind in build.KINDS}
+        registry["servers"] = [{"id": "s", "name": "A|B", "source": "x"}, {"id": "a", "name": "Alpha", "source": "x",
+                               "checkedOn": "2026-12-01"}]
+        registry["credentials"] = [{"id": "secret-id", "name": "Secret name", "owner": "o", "expiresOn": None}]
+        manual = build.build("manual", registry)
+        self.assertIn("| Alpha | - | 2026-12-01 |\n| A\\|B | - | not checked |", manual)
+        self.assertIn("## credentials\n\n1 recorded.", manual)
+        self.assertNotIn("Secret name", manual)
+        self.assertNotIn("secret-id", manual)
+        self.assertIn("## incidents\n\nNo records.", manual)
+
 
 if __name__ == "__main__":
     unittest.main()
