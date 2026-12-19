@@ -231,7 +231,114 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
   }
 
   const disposition = explicitlyCompleted ? "done" : reportsBlocked ? "blocked" : undefined;
-  return { summary, explicitlyCompleted, reportsBlocked, disposition };
+  const earlyStop = !disposition && isEarlyStop({ exitCode, timedOut, stdout });
+  const outcome = disposition ?? (earlyStop ? "incomplete" : "open");
+  return { summary, explicitlyCompleted, reportsBlocked, disposition, outcome, earlyStop };
+}
+
+// JOSA-1140 (I57): an OpenClaw run that ends without a final result. Detected from the process result:
+// non-zero exit, timeout, empty output, an unparseable/empty reply, or a reply that is itself unfinished
+// (status incomplete/partial/timed_out, or an "incomplete" classification). Pending long runs
+// (pending:true), clarification questions and explicit blocks are NOT early stops.
+const EARLY_STOP_STATUSES = new Set(["incomplete", "partial", "timed_out", "timeout"]);
+export function isEarlyStop({ exitCode, timedOut = false, stdout = "" }) {
+  if (timedOut || exitCode !== 0) return true;
+  const raw = String(stdout ?? "").trim();
+  if (!raw) return true;
+  let parsed = null;
+  try {
+    const candidate = JSON.parse(raw.split(/\r?\n/).pop() || "");
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) parsed = candidate;
+  } catch {
+    parsed = null;
+  }
+  if (parsed) {
+    if (parsed.pending === true) return false;
+    const status = String(parsed.status ?? "").trim().toLowerCase();
+    if (EARLY_STOP_STATUSES.has(status)) return true;
+    if (!String(parsed.reply ?? "").trim()) return parsed.ok !== false || status === "";
+    // An explicit non-closing status (e.g. in_progress) is accepted progress, not an early stop.
+    if (status && !DONE_STATUSES.has(status)) return false;
+    return classifyOpenClawReply(String(parsed.reply)) === "incomplete";
+  }
+  return classifyOpenClawReply(raw) === "incomplete";
+}
+
+// Mirrors DEFAULT_MAX_CONTINUATIONS_PER_ISSUE in vm/services/paperclip-sweeper.mjs (the VM module is not
+// deployed beside this file; a test pins the two together). An early stop gets at most one automatic
+// continuation, never more than that cap.
+export const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE = 5;
+export const EARLY_STOP_AUTO_CONTINUATIONS = 1;
+
+export function earlyStopFile(target, issueId, env = process.env) {
+  return pendingRunFile(target, issueId, env).replace(/\.json$/, ".earlystop.json");
+}
+
+export function readEarlyStopState(target, issueId, env = process.env) {
+  try {
+    const rec = JSON.parse(readFileSync(earlyStopFile(target, issueId, env), "utf8"));
+    return { continuations: Math.max(0, Number(rec?.continuations) || 0), escalated: rec?.escalated === true };
+  } catch {
+    return { continuations: 0, escalated: false };
+  }
+}
+
+export function writeEarlyStopState(target, issueId, state, env = process.env) {
+  const file = earlyStopFile(target, issueId, env);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(state));
+}
+
+export function clearEarlyStopState(target, issueId, env = process.env) {
+  rmSync(earlyStopFile(target, issueId, env), { force: true });
+}
+
+/** "continue" (once), then "escalate" (once), then "none" so a repeating early stop never loops. */
+export function planEarlyStop(state, cap = DEFAULT_MAX_CONTINUATIONS_PER_ISSUE) {
+  const max = Math.min(EARLY_STOP_AUTO_CONTINUATIONS, Math.max(0, cap));
+  if ((state?.continuations ?? 0) < max) return "continue";
+  return state?.escalated ? "none" : "escalate";
+}
+
+export const EARLY_STOP_CONTINUE_PROMPT =
+  "Your previous run ended before a final result. Continue the same task from where you stopped and finish with a final result and a [PROOF] line.";
+export const EARLY_STOP_UNBLOCK_ACTION =
+  "OpenClaw stopped early twice without a final result. Inspect the session, then resume or reassign the task.";
+
+/**
+ * Evaluate a run; if it stopped early, continue once via rerun(), then escalate once.
+ * Returns { res, evaluated, action } where evaluated.disposition is what to report.
+ */
+export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, env = process.env, cap }) {
+  let evaluated = evaluate(res);
+  if (!issueId || !evaluated.earlyStop) {
+    if (issueId && evaluated.outcome !== "incomplete") clearEarlyStopState(target, issueId, env);
+    return { res, evaluated, action: "none" };
+  }
+  let state = readEarlyStopState(target, issueId, env);
+  let action = planEarlyStop(state, cap);
+  if (action === "continue") {
+    state = { ...state, continuations: state.continuations + 1 };
+    writeEarlyStopState(target, issueId, state, env);
+    res = await rerun();
+    evaluated = evaluate(res);
+    if (!evaluated.earlyStop) {
+      clearEarlyStopState(target, issueId, env);
+      return { res, evaluated, action: "continued" };
+    }
+    action = planEarlyStop(state, cap);
+  }
+  if (action === "escalate") {
+    writeEarlyStopState(target, issueId, { ...state, escalated: true }, env);
+    evaluated = {
+      ...evaluated,
+      disposition: "blocked",
+      outcome: "blocked",
+      summary: `[openclaw-${target}] Run stopped early twice without a final result; escalating once.\n${evaluated.summary}`,
+    };
+    return { res, evaluated, action: "escalated" };
+  }
+  return { res, evaluated, action: "none" };
 }
 
 
@@ -749,16 +856,16 @@ const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
     worker: `openclaw-${target}`,
     ...extra,
   });
-const reportFinal = async (res, envelope = "") => {
+const evaluateRes = (r) => evaluateOpenClawOutput({
+  exitCode: r.exitCode,
+  timedOut: r.timedOut,
+  stdout: r.stdout,
+  stderr: r.stderr,
+  issueIdentifier: brief.issue?.identifier || brief.issue?.id || "",
+  target,
+});
+const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => {
   if (!brief.issue?.id) return true;
-  const evaluated = evaluateOpenClawOutput({
-    exitCode: res.exitCode,
-    timedOut: res.timedOut,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    issueIdentifier: brief.issue.identifier || brief.issue.id,
-    target,
-  });
   let summary = evaluated.summary;
   if (hasSensitiveContent(summary).blocked) {
     summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
@@ -773,6 +880,7 @@ const reportFinal = async (res, envelope = "") => {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
     runStartedAt: startedAt,
+    ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
 
@@ -1049,9 +1157,22 @@ if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
 recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
-const reported = await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
+const early = await resolveEarlyStop({
+  res,
+  evaluate: evaluateRes,
+  target,
+  issueId,
+  rerun: async () => {
+    // Same session, fresh run token; the continuation prompt replaces the task text.
+    const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
+    const contArgs = sendArgs.map((a) => (a === prompt ? EARLY_STOP_CONTINUE_PROMPT : a === runToken ? contToken : a));
+    await requireCurrentOrigin();
+    return execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS, streamOutput: false });
+  },
+});
+const reported = await reportFinal(early.res, route.routePresent && route.envelope ? route.envelope : "", early.evaluated);
 
-process.exit(res.exitCode || (reported ? 0 : 1));
+process.exit(early.res.exitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =
