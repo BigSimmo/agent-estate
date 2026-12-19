@@ -1,6 +1,22 @@
 // Shared Paperclip Option A PHI filter, strict store_send egress redaction,
 // and secret token detection (Node 24 ESM, zero external deps).
 
+import { existsSync } from 'node:fs';
+
+// Load the canonical filter from the same ./vendor/patient-filter.mjs layout
+// as paperclip-guard-proxy.mjs (/opt/paperclip/services/vendor/ on the VM, or
+// staged by CI). Fall back to the single tracked copy at pc/worker/vendor/
+// only when running from an unstaged repository checkout; fail closed (throw
+// on import) if neither exists.
+const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
+const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
+const { checkObjectCoreContent } = await import(
+  (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
+);
+if (typeof checkObjectCoreContent !== 'function') {
+  throw new Error('Vendored patient-filter.mjs does not export checkObjectCoreContent');
+}
+
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
 
 // --- UMRN / MRN patterns (Option A) ---
@@ -256,23 +272,50 @@ function hasNameSignal(text) {
 
 /**
  * Evaluate Option A `paperclip` PHI tier on a payload (string or JSON object).
- * Rejects UMRN/MRN paired ANYWHERE in the payload with ANY name-like signal.
- * Allows standalone UMRN and Name + clinical prose without UMRN.
+ * Routes through the canonical ai-rules core filter (`checkObjectCoreContent`)
+ * while keeping local heuristics in force (tighten-only: blocked if either
+ * the canonical filter or the local check blocks). Fails closed on canonical
+ * filter errors or malformed verdicts.
  */
-export function checkPaperclipPhi(payload) {
+export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
+  let canonical;
+  try {
+    canonical = canonicalCheck(payload ?? '');
+  } catch {
+    canonical = { blocked: true, reasons: ['canonical_filter_error'] };
+  }
+  if (canonical === null || typeof canonical !== 'object' || typeof canonical.blocked !== 'boolean') {
+    canonical = { blocked: true, reasons: ['canonical_filter_malformed'] };
+  }
+  const canonicalBlocked = canonical.blocked;
+  const canonicalReasons = Array.isArray(canonical.reasons)
+    ? canonical.reasons.filter((r) => typeof r === 'string' && r.length > 0)
+    : [];
+
   const joined = normalizeForScan(
     typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
   );
-  if (!joined.trim()) return { blocked: false, tier: 'paperclip', reasons: [] };
+  const hasText = Boolean(joined.trim());
+  const umrn = hasText && hasUmrnSignal(joined);
+  const nameKind = hasText ? hasNameSignal(joined) : null;
+  const localBlocked = Boolean(umrn && nameKind);
 
-  const umrn = hasUmrnSignal(joined);
-  const nameKind = hasNameSignal(joined);
-
-  if (umrn && nameKind) {
+  if (localBlocked || canonicalBlocked) {
+    const reasons = [];
+    if (localBlocked) reasons.push(`umrn_and_${nameKind}`);
+    if (canonicalBlocked) {
+      if (!localBlocked) {
+        reasons.push(...(canonicalReasons.length ? canonicalReasons : ['canonical_filter_blocked']));
+      } else {
+        for (const r of canonicalReasons) {
+          if (r !== 'paperclip_umrn_and_name') reasons.push(r);
+        }
+      }
+    }
     return {
       blocked: true,
       tier: 'paperclip',
-      reasons: [`umrn_and_${nameKind}`],
+      reasons: [...new Set(reasons)],
     };
   }
   return { blocked: false, tier: 'paperclip', reasons: [] };
