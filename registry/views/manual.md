@@ -395,7 +395,7 @@ Credentials and renewals are shown as counts only.
 
 ## renewals
 
-0 recorded. Names are not listed here.
+20 recorded. Names are not listed here.
 
 ## incidents
 
