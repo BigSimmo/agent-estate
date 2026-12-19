@@ -76,7 +76,7 @@ export function parseArgs(argv) {
     if (r !== undefined) args.repos = r.split(',').map((s) => s.trim()).filter(Boolean);
     const t = val('--tasks-path');
     if (t !== undefined) {
-      if (!t.startsWith('/') || t.startsWith('//')) throw new Error('--tasks-path must be a path starting with /');
+      if (!/^\/[^/\\]/.test(t)) throw new Error('--tasks-path must be a path starting with /');
       args.tasksPath = t;
     }
   }
@@ -86,7 +86,9 @@ export function parseArgs(argv) {
 function makeClient(baseUrl, token, extraHeaders = {}) {
   return async ({ method, path }) => {
     if (method !== 'GET') throw new Error('read-only client');
-    const res = await fetch(new URL(path, baseUrl), {
+    const url = new URL(path, baseUrl);
+    if (url.origin !== new URL(baseUrl).origin) throw new Error('refusing to send credentials to another host');
+    const res = await fetch(url, {
       method: 'GET',
       headers: { accept: 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}), ...extraHeaders },
     });
