@@ -514,9 +514,13 @@ test("real chmod 000 deployed file is reported in errors (skipped when root)", (
   writeRel(deployedDir, "adapters/b.mjs", "b\n");
   const locked = path.join(deployedDir, "adapters", "a.mjs");
   chmodSync(locked, 0o000);
-  t.after(() => chmodSync(locked, 0o644));
-
-  const result = checkDeployedVsRepo({ deployedDir, repoPcDir });
+  let result;
+  try {
+    result = checkDeployedVsRepo({ deployedDir, repoPcDir });
+  } finally {
+    // Restore before the temp-dir cleanup hook removes the tree.
+    chmodSync(locked, 0o644);
+  }
   assert.deepEqual(result.errors, [{ path: "adapters/a.mjs", code: "EACCES" }]);
   assert.equal(result.matched, 1);
 });
