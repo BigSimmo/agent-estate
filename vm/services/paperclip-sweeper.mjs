@@ -18,6 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssign
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
+import { applyFreshness, freshnessEnabled, planFreshness, pruneFreshnessState } from './paperclip-freshness.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -228,7 +229,8 @@ export const STALE_HOURS = {
   todoUnowned: 4,
   backlogUnowned: 24,
   inReview: 24,
-  blocked: 48,
+  blocked: 24, // JOSA-871: was 48; escalations now repeat every 24 h while still stale
+  reEscalateEvery: 24,
 };
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-control/sweeper-state.json';
 
@@ -329,7 +331,7 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
     return { action: 'rewake', reason: 'retry_after_timeout', timeoutRunId: lastRun.id };
   }
 
-  if (s === 'blocked') return age >= STALE_HOURS.blocked ? { action: 'escalate', reason: 'blocked_over_48h' } : { action: null };
+  if (s === 'blocked') return age >= STALE_HOURS.blocked ? { action: 'escalate', reason: 'blocked_over_24h' } : { action: null };
   if (s === 'in_review') return age >= STALE_HOURS.inReview ? { action: 'escalate', reason: 'in_review_over_24h' } : { action: null };
   if (s === 'backlog') {
     // Owned backlog is parked by design (mirrors, Josh's list); only ownerless backlog goes stale.
@@ -1070,8 +1072,11 @@ export async function sweepOnce(options = {}) {
       }
     } else if (decision.action === 'escalate') {
       report.escalated.push({ issueId: issue.id, identifier: issue.identifier, reason: decision.reason });
-      if (!state.escalations[issue.id]) {
-        const entry = { identifier: issue.identifier || issue.id, title: issue.title || '', reason: decision.reason, firstAt: nowMs };
+      const prior = state.escalations[issue.id];
+      // JOSA-871: a still-stale issue is raised again every 24 h instead of only once.
+      if (!prior || nowMs - (prior.lastAt || prior.firstAt || 0) >= STALE_HOURS.reEscalateEvery * HOUR_MS) {
+        const entry = { identifier: issue.identifier || issue.id, title: issue.title || '', reason: decision.reason,
+          firstAt: prior?.firstAt || nowMs, lastAt: nowMs, repeat: Boolean(prior) };
         newEscalations.push(entry);
         if (!dryRun) {
           state.escalations[issue.id] = entry;
@@ -1080,6 +1085,19 @@ export async function sweepOnce(options = {}) {
         }
       }
     }
+  }
+
+  // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
+  if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
+    const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
+    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state });
+    if (!dryRun && !writerKey) {
+      report.freshness = { planned: actions.map((a) => `${a.identifier}:${a.kind}`), applied: [], skipped: [],
+        failed: actions.length ? [{ id: '*', kind: '*', reason: 'writer credential required' }] : [] };
+    } else {
+      report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun });
+    }
+    if (!dryRun) pruneFreshnessState(state, openIds);
   }
 
   // Forget state for issues that closed or moved (a status change resets the clock).
@@ -1207,7 +1225,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, freshness: r.freshness && { planned: r.freshness.planned.length, applied: r.freshness.applied, failed: r.freshness.failed } })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
