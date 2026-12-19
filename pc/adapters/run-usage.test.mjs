@@ -22,6 +22,52 @@ function fixture() {
 }
 const asst = (id, model, u, text = "SECRET-PROMPT-TEXT") => ({ type: "assistant", message: { id, model, content: [{ type: "text", text }], usage: u } });
 const after = START + 60_000;
+const SESSION = "019bc0e0-0000-7000-8000-000000000001";
+const PEER_SESSION = "019bc0e0-0000-7000-8000-000000000002";
+
+test("no workspace means no usage and no cost event, even with an active session", async (t) => {
+  const f = fixture();
+  t.after(f.done);
+  f.put(`.claude/projects/-work-shared/${SESSION}.jsonl`, [asst("m1", "c", { output_tokens: 5 })], after);
+  f.put(`.codex/sessions/2026/12/19/rollout-2026-12-19T10-00-00-${SESSION}.jsonl`, [
+    { type: "turn_context", payload: { cwd: "/work/shared", model: "c" } }, tcount(0, 0, 5),
+  ], after);
+  const calls = [];
+  for (const kind of ["claude", "codex"]) {
+    await reportRunUsage({ kind, startedAtMs: START, env: ids, home: f.home, sessionId: SESSION,
+      post: async (...args) => { calls.push(args); return { ok: true, status: 201 }; } });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("Claude: a Windows workspace matches across case, and only the selected session and its subagents count", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const project = ".claude/projects/C--Work-Shared";
+  const line = (id, n) => asst(id, "c", { output_tokens: n });
+  f.put(`${project}/${SESSION}.jsonl`, [line("ours", 5)], after);
+  f.put(`${project}/${SESSION}/subagents/agent-1.jsonl`, [line("ours-subagent", 2)], after);
+  f.put(`${project}/${PEER_SESSION}.jsonl`, [line("peer", 99)], after);
+  f.put(`${project}/${PEER_SESSION}/subagents/agent-1.jsonl`, [line("peer-subagent", 8)], after);
+  const options = { sinceMs: START, home: f.home, env: {}, cwd: "c:\\work\\SHARED", platform: "win32" };
+  assert.deepEqual(readClaudeUsage({ ...options, sessionId: SESSION }),
+    [{ provider: "anthropic", model: "c", inputTokens: 0, cachedInputTokens: 0, outputTokens: 7 }]);
+  assert.deepEqual(readClaudeUsage({ ...options, cwd: "C:\\Work\\Shared" }), []);
+});
+
+test("Codex: two concurrent rollouts in the same folder are attributed by session ID", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const options = { sinceMs: START, home: f.home, env: {}, cwd: "/work/shared" };
+  for (const [sessionId, n] of [[SESSION, 5], [PEER_SESSION, 99]]) {
+    f.put(`.codex/sessions/2026/12/19/rollout-2026-12-19T10-00-00-${sessionId}.jsonl`, [
+      { type: "turn_context", payload: { cwd: options.cwd, model: "c" } }, tcount(0, 0, n),
+    ], after);
+  }
+  assert.deepEqual(readCodexUsage({ ...options, sessionId: SESSION }),
+    [{ provider: "openai", model: "c", inputTokens: 0, cachedInputTokens: 0, outputTokens: 5 }]);
+  assert.deepEqual(readCodexUsage(options), []);
+});
 
 test("Claude: counts each message id once and sums per model", () => {
   const f = fixture();

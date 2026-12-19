@@ -9,6 +9,11 @@ const rate = { rate: 0.5, date: '2026-12-18' };
 const makeMeter = (amount, month = period) => summarizeSpend(month,
   { Railway: { amounts: [{ amount, currency: 'AUD' }] } }, null);
 
+test('a configured cap that rounds to zero uses AUD 60, while one cent is valid', () => {
+  assert.equal(spendCapAud({ PAPERCLIP_SPEND_CAP_AUD: '0.0049' }), 60);
+  assert.equal(spendCapAud({ PAPERCLIP_SPEND_CAP_AUD: '0.005' }), 0.01);
+});
+
 test('Perth month boundary and RBA age, partial data, and unknown totals', () => {
   assert.equal(spendPeriod(Date.parse('2026-12-31T15:59:59Z')).month, '2026-12');
   assert.equal(spendPeriod(Date.parse('2026-12-31T16:00:00Z')).month, '2027-01');
