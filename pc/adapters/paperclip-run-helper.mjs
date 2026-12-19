@@ -1207,10 +1207,10 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     const plan = assignmentEvidencePlan(full);
     if (plan.criteria.length > 1) {
       lines.push("For this multi-step assignment, report one distinct verification per criterion in the current run. Do not reuse earlier receipts. Use:",
-        `[PROOF] command="actual verification command" exit_code=0 assignment_sha256=${plan.digest} criterion=N scope=assignment`,
+        `[PROOF] command=... exit_code=0 assignment_sha256=${plan.digest} criterion=N scope=assignment`,
         ...plan.criteria.map((criterion, index) => `${index + 1}. ${criterion}`));
     } else {
-      lines.push('[PROOF] command="actual verification command" exit_code=0 scope=assignment');
+      lines.push('[PROOF] command=... exit_code=0 scope=assignment');
     }
   }
   const slug = String(full.identifier || full.id || "paperclip")

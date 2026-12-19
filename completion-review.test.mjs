@@ -160,12 +160,32 @@ test('Hermes Cloud: complete native multi-step reply reaches the issue-aware don
   assert.equal(board.read().status, 'done');
 });
 
-test('Hermes Cloud: a timestamp without command remains diagnostic', async t => {
+test('Hermes Cloud: incomplete and echoed example proof remain diagnostic', async t => {
   const board = fakeBoard(t, routine);
-  const result = await reportCloud(routine, `Verified.\n[PROOF] verified_at=${posted} scope=assignment`);
-  assert.match(result.note, /returned a diagnostic receipt .* for plan synthetic-plan/);
-  assert.doesNotMatch(result.note, /\[PROOF\]/);
+  for (const proof of [
+    `[PROOF] verified_at=${posted} scope=assignment`,
+    '[PROOF] command=... exit_code=0 scope=assignment',
+    single.replace(' scope=assignment', ''),
+  ]) {
+    const result = await reportCloud(routine, `Verified.\n${proof}`);
+    assert.match(result.note, /returned a diagnostic receipt .* for plan synthetic-plan/);
+    assert.doesNotMatch(result.note, /\[PROOF\]/);
+  }
   assert.equal(board.writes().some(x => x.payload?.status === 'done'), false);
+});
+
+test('Hermes Cloud: sensitive replies and unbound replies cannot carry assignment proof', async t => {
+  const board = fakeBoard(t, routine);
+  const sensitiveMarker = ['-----BEGIN', 'PRIVATE KEY-----'].join(' ');
+  const redacted = await reportCloud(routine, `${sensitiveMarker}\n${single}`);
+  assert.match(redacted.note, /returned a diagnostic receipt/);
+  assert.doesNotMatch(redacted.note, /\[PROOF\]/);
+  assert.ok(board.writes().every(x => !JSON.stringify(x.payload).includes(sensitiveMarker)));
+  assert.equal(board.writes().some(x => x.payload?.status === 'done'), false);
+
+  const unbound = await reportCloud(undefined, single);
+  assert.match(unbound.note, /returned a diagnostic receipt/);
+  assert.doesNotMatch(unbound.note, /\[PROOF\]/);
 });
 
 test('Hermes Cloud: transport-only and fallback replies do not close an assignment', async t => {

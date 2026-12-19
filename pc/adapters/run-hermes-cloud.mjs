@@ -436,7 +436,7 @@ export function waitingNote(event, issueIdentifier, reason) {
   return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${how}`;
 }
 
-async function main() {
+export async function runHermesCloud() {
   const parsed = parseWrapperArgs();
 
   if (parsed.helpOnly) {
@@ -885,5 +885,5 @@ const isDirectRun =
   path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 
 if (isDirectRun) {
-  await main();
+  await runHermesCloud();
 }
