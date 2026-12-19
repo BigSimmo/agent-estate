@@ -39,3 +39,19 @@ test("blocked results never set CODEX_HOME", () => {
   const r = resolveCodexApiLane({ env, nowMs: now, readFile: fresh({ paused: true }) });
   assert.deepEqual(r.envPatch, {});
 });
+
+import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
+test("hermes lane off: allowed without reading state", () => {
+  const r = checkHermesApiSpendGuard({ env: {}, nowMs: now, readFile: () => { throw new Error("must not read"); } });
+  assert.deepEqual(r, { active: false, allowed: true });
+});
+test("hermes lane on, under cap: allowed", () => {
+  const r = checkHermesApiSpendGuard({ env: { PAPERCLIP_HERMES_API_LANE: "1" }, nowMs: now, readFile: fresh() });
+  assert.equal(r.allowed, true);
+});
+test("hermes lane on, paused or stale or missing: blocked", () => {
+  for (const rf of [fresh({ paused: true }), fresh({ spendUsd: 250 }), fresh({ checkedAt: "2026-12-19T01:00:00Z" }), () => { throw new Error("x"); }]) {
+    const r = checkHermesApiSpendGuard({ env: { PAPERCLIP_HERMES_API_LANE: "1" }, nowMs: now, readFile: rf });
+    assert.equal(r.allowed, false);
+  }
+});

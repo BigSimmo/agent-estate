@@ -25,7 +25,14 @@ try {
   Remove-Item Env:OPENAI_ADMIN_KEY -ErrorAction SilentlyContinue
 }
 $notify = Join-Path $pcControl 'notify-josh.ps1'
-if ($rc -eq 20) { & $notify "RED: Codex API lane paused at the US`$200 cap ($out). Paperclip codex runs are blocked until josh decides." | Out-Null }
+if ($rc -eq 20) {
+  & $notify "RED: OpenAI API spend reached the US`$200 cap ($out). Paperclip codex and hermes-cloud API runs are blocked until josh decides." | Out-Null
+  if (Test-Path (Join-Path $env:USERPROFILE '.paperclip\hermes-api-lane.on')) {
+    $rv = (& ssh hermes-cloud /opt/data/bin/hermes-api-lane-revert.sh 2>&1 | Out-String).Trim()
+    Log "hermes_api_revert $rv"
+    & $notify "RED: Hermes Cloud model set back to the ChatGPT plan ($rv). A graceful gateway restart applies it." | Out-Null
+  }
+}
 elseif ($rc -eq 10) {
   $flag = Join-Path $env:USERPROFILE '.paperclip\codex-api-spend-warned.flag'
   if (-not (Test-Path $flag)) { & $notify "AMBER: Codex API lane spend near the US`$200 cap ($out)." | Out-Null; New-Item -ItemType File $flag -Force | Out-Null }

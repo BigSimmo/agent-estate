@@ -38,3 +38,22 @@ export function resolveCodexApiLane({
   }
   return { active: true, allowed: true, spendUsd: spend, capUsd: cap, envPatch: { CODEX_HOME: home } };
 }
+
+// Hermes Cloud API lane (josh 20 Dec 2026 00:32 AWST: "use hermes on API credits"; US$200 cap).
+// When PAPERCLIP_HERMES_API_LANE=1, every Paperclip hermes-cloud dispatch first checks the same
+// spend-guard state and is blocked (fail closed) when paused, at the cap, missing, stale or invalid.
+export function checkHermesApiSpendGuard({
+  env = process.env,
+  nowMs = Date.now(),
+  readFile = (p) => readFileSync(p, "utf8"),
+} = {}) {
+  if (String(env.PAPERCLIP_HERMES_API_LANE || "").trim() !== "1") return { active: false, allowed: true };
+  const probe = resolveCodexApiLane({
+    env: { PAPERCLIP_CODEX_HOME: "hermes-api-lane", PAPERCLIP_CODEX_SPEND_STATE: env.PAPERCLIP_CODEX_SPEND_STATE },
+    nowMs,
+    readFile,
+  });
+  return probe.allowed
+    ? { active: true, allowed: true, spendUsd: probe.spendUsd, capUsd: probe.capUsd }
+    : { active: true, allowed: false, reason: probe.reason };
+}
