@@ -857,7 +857,9 @@ async function main() {
   // A successful, correlated terminal poll replaces the failed submit/wait transport.
   // So does a verified receipt that arrived before the launcher exited non-zero (JOSA-306).
   const transportFailed = !provedReceipt && (res?.exitCode !== 0 || res?.timedOut);
-  const failed = transportFailed || !(provedReceipt || receivedPending);
+  // A missing dispatch script is a retryable wait, not a failed run: keep its exit 0 (PR 62 review).
+  const recheckLater = outcome === "recheck_next_poll";
+  const failed = !recheckLater && (transportFailed || !(provedReceipt || receivedPending));
   const exitCode = failed ? 1 : reportExitCode;
 
   recordBridgeTelemetry({

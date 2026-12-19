@@ -77,6 +77,28 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
         self.assertEqual(d["action"], "escalate")
         self.assertIn("no valid [PROOF] line", d["reasons"])
 
+    def test_rejects_failed_or_unverified_proof(self) -> None:
+        issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
+        for body in (
+            "[PROOF] command=pytest exit_code=1 verified_at=2026-12-18T00:00:00Z",
+            "[PROOF] command=pytest verified_at=unknown",
+            "[PROOF] command=pytest exit_code=10",
+        ):
+            d = MOD.decide(issue, [{"body": body}])
+            self.assertEqual(d["action"], "escalate", body)
+            self.assertIn("no valid [PROOF] line", d["reasons"])
+
+    def test_accepts_dated_proof_without_exit_code(self) -> None:
+        issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
+        d = MOD.decide(issue, [{"body": "[PROOF] command=health-check verified_at=2026-12-19"}])
+        self.assertEqual(d["action"], "close")
+
+    def test_full_comment_page_escalates(self) -> None:
+        issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
+        comments = [{"body": "[PROOF] command=pytest exit_code=0"}]
+        d = MOD.decide(issue, comments, truncated=True)
+        self.assertEqual(d["action"], "escalate")
+
 
 if __name__ == "__main__":
     unittest.main()

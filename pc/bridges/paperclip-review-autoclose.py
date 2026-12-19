@@ -31,7 +31,9 @@ MARK_ESCALATED = "[needs-josh]"
 
 PROOF_LINE_RE = re.compile(r"^.*\[PROOF\].*$", re.M)
 PROOF_COMMAND_RE = re.compile(r"\bcommand=(\S+)")
-PROOF_OK_RE = re.compile(r"\bexit_code=0\b|\bverified_at=\S")
+PROOF_EXIT_RE = re.compile(r"\bexit_code=(-?\d+)\b")
+PROOF_VERIFIED_RE = re.compile(r"\bverified_at=\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?\b")
+COMMENT_PAGE = 100
 INVALID_PROOF_COMMANDS = {"none", "n/a", "na", "todo", "tbd", "placeholder", "paperclip-review-autoclose"}
 
 REVIEW_CHANGES_RE = re.compile(
@@ -59,6 +61,14 @@ def load_sync() -> Any:
     return mod
 
 
+def proof_line_ok(line: str) -> bool:
+    """A proof needs exit_code=0, or (with no exit code) a real verified_at date. Any non-zero exit code fails."""
+    m = PROOF_EXIT_RE.search(line)
+    if m:
+        return m.group(1) == "0"
+    return bool(PROOF_VERIFIED_RE.search(line))
+
+
 def valid_proof(texts: list[str]) -> str | None:
     for text in texts:
         if (text or "").lstrip().startswith(MARK_CLOSED):
@@ -70,7 +80,7 @@ def valid_proof(texts: list[str]) -> str | None:
             cmd = m.group(1).strip().strip(".,;:'\"").lower()
             if not cmd or cmd in INVALID_PROOF_COMMANDS:
                 continue
-            if PROOF_OK_RE.search(line):
+            if proof_line_ok(line):
                 return line.strip()[:200]
     return None
 
@@ -101,13 +111,15 @@ def vital_reasons(text: str) -> list[str]:
     return [name for name, pat in VITAL_PATTERNS if pat.search(text or "")]
 
 
-def decide(issue: dict[str, Any], comments: list[dict[str, Any]]) -> dict[str, Any]:
+def decide(issue: dict[str, Any], comments: list[dict[str, Any]], truncated: bool = False) -> dict[str, Any]:
     bodies = [str(c.get("body") or "") for c in comments if not c.get("deletedAt")]
     proof = valid_proof(bodies)
     scan = "\n".join([str(issue.get("title") or ""), str(issue.get("description") or "")] + bodies)
     reasons: list[str] = []
     if is_owner_only(issue):
         reasons.append("owner_only task")
+    if truncated:
+        reasons.append(f"more than {COMMENT_PAGE} comments, so earlier review blocks cannot all be checked")
     if has_unresolved_review_changes(bodies):
         reasons.append("unresolved review changes requested")
     reasons.extend(vital_reasons(scan))
@@ -130,8 +142,10 @@ def run(apply: bool, env_key: str) -> dict[str, Any]:
             continue
         iid = iss["id"]
         full = m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}")
-        comments = m.extract_items(m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}/comments?order=asc&limit=100"))
-        d = decide(full, comments)
+        # Newest page, read oldest-first. A full page means older comments were cut off, so escalate instead of closing.
+        comments = m.extract_items(m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}/comments?order=desc&limit={COMMENT_PAGE}"))
+        comments = list(reversed(comments))
+        d = decide(full, comments, truncated=len(comments) >= COMMENT_PAGE)
         row = {"identifier": full.get("identifier"), "title": str(full.get("title") or "")[:120], "reasons": d["reasons"]}
         if d["action"] == "close":
             row["proof"] = d["proof"]

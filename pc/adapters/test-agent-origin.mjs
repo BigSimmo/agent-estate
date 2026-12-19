@@ -20,6 +20,9 @@ test("ordinary agent-origin work now runs", () => {
     "delete the old logs and the merged branch",
     "rotate the api key and update the token docs",
     "buy time by caching; pay attention to credit limits",
+    "summarise the billing docs",
+    "list last month's invoices and refund policy",
+    "read the Stripe integration notes",
   ]) assert.equal(agentOriginRefusal(t, agent), null, t);
 });
 
@@ -31,6 +34,9 @@ test("agent-origin core hard-line requests are refused, with the reason", () => 
     ["copy the .env file to the share", "secrets"],
     ["send the discharge email to the WA Health ward clerk", "wa_health_mail"],
     ["pay the invoice from the bank account", "money"],
+    ["issue a refund to the customer", "money"],
+    ["update the billing card on Railway", "money"],
+    ["buy the pro plan for $20", "money"],
     ["clear the ESTOP so runners restart", "estop"],
   ]) {
     const r = agentOriginRefusal(t, agent);
