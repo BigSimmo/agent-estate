@@ -18,6 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssign
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
+import { titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -614,6 +615,45 @@ export function staleDigestLists(issues, nowMs) {
   };
 }
 
+// JOSA-1099: dry-run owner suggestions for open tasks with no owner. Reads only; never assigns or writes.
+// Keywords match whole words (case-insensitive), so "testing" does NOT match "test" and "PR" does not match "primary".
+// Rules are checked in order; the first rule whose agent is idle/running wins. Output never contains titles.
+export const OWNER_SUGGESTION_RULES = [
+  { name: 'code_pr_test', agent: 'codex', words: ['code', 'pr', 'test'] },
+  { name: 'pc_windows_outlook_local', agent: 'hermes-local', words: ['pc', 'windows', 'outlook', 'local'] },
+  { name: 'coordination_paperclip_cloud_vm', agent: 'hermes-cloud', words: ['coordination', 'paperclip', 'cloud', 'vm'] },
+  { name: 'browser_site_phone', agent: 'openclaw-cloud', words: ['browser', 'site', 'phone'] },
+];
+export const OWNER_SUGGESTION_DEFAULT = { name: 'default', agent: 'hermes-cloud' };
+const OWNER_SUGGESTION_STATUSES = new Set(['idle', 'running']);
+
+function matchesWholeWord(text, words) {
+  const tokens = new Set(String(text ?? '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+  return words.some((word) => tokens.has(word));
+}
+
+export function suggestOwnersForUnownedTasks(issues, agentsById, deferredProjectIds = new Set()) {
+  const available = new Map();
+  for (const agent of agentsById?.values?.() ?? []) {
+    const name = String(agent?.name || '').trim().toLowerCase();
+    if (!name || !OWNER_SUGGESTION_STATUSES.has(String(agent.status || '').trim().toLowerCase())) continue;
+    if (!available.has(name)) available.set(name, sanitizeAgentLabel(agent.name));
+  }
+  const suggestions = [];
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    if (!issue?.id || !OPEN_STATUSES.includes(issue.status)) continue;
+    if (issue.assigneeAgentId || issue.assigneeUserId) continue;
+    if (issue.projectId && deferredProjectIds.has(issue.projectId)) continue;
+    const text = `${issue.title ?? ''} ${issue.description ?? ''}`;
+    const matched = OWNER_SUGGESTION_RULES.filter((rule) => matchesWholeWord(text, rule.words));
+    const pick = [...matched, OWNER_SUGGESTION_DEFAULT].find((rule) => available.has(rule.agent));
+    suggestions.push(pick
+      ? { id: issue.id, suggested: available.get(pick.agent), rule: pick.name }
+      : { id: issue.id, suggested: null, reason: 'no_available_agent' });
+  }
+  return suggestions;
+}
+
 export function formatEscalationAlert(items) {
   const agentItems = items.filter((it) => String(it.identifier || '').startsWith('agent ')).length;
   const taskItems = items.length - agentItems;
@@ -709,6 +749,160 @@ function runEndedMs(run) {
     if (Number.isFinite(ms)) return ms;
   }
   return NaN;
+}
+
+// Queued-run holds (19 Dec 2026). A task assigned to an agent that is at its concurrency cap gets a heartbeat
+// run in status `queued` (cause agent_at_capacity) that has never started. While it exists, Paperclip refuses
+// any assignee change with 409 MCP_ACTIVE_EXECUTION, although the issue carries no lock fields, so the
+// stale-lock pass above never sees it. When a board user has said in-thread that the task was taken over
+// (TAKEN IN-THREAD, posted after the run was queued), cancel that never-started run (board-only route) and
+// unassign the issue. Only never-started queued runs are touched. Results: report.queuedHolds.
+export const QUEUED_HOLD_MAX_RELEASES_PER_PASS = 10;
+export const QUEUED_HOLD_MARKER = /TAKEN IN-THREAD/i;
+export const QUEUED_HOLD_BACKLOG_COUNT = 10;
+export const QUEUED_HOLD_BACKLOG_AGE_MIN = 60;
+const QUEUED_HOLD_MAX_ISSUES_SCANNED = 300;
+
+export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
+  const raw = options.queuedHoldRelease ?? env.PAPERCLIP_QUEUED_HOLD_RELEASE ?? 'on';
+  return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+const runListOf = (res) => {
+  const body = res?.json;
+  const list = Array.isArray(body) ? body : Array.isArray(body?.runs) ? body.runs : null;
+  return res?.statusCode === 200 ? list : null;
+};
+const isNeverStartedQueued = (run) => run?.status === 'queued' && !run.startedAt;
+const isAtCapacityRun = (run) => isNeverStartedQueued(run) && run.execution?.cause === 'agent_at_capacity';
+
+// Read-only per-agent summary. Ids and numbers only, never titles.
+export function queuedHoldReport(queuedRuns, nowMs) {
+  const byAgent = new Map();
+  for (const run of queuedRuns) {
+    const agentId = run.agentId ?? run.execution?.agentQueue?.agentId;
+    if (!agentId) continue;
+    const entry = byAgent.get(agentId) ?? { agentId, ids: new Set(), runningCount: null, maxConcurrentRuns: null, reportedQueued: 0, oldestMs: Infinity };
+    entry.ids.add(run.runId ?? run.id);
+    const q = run.execution?.agentQueue ?? {};
+    if (Number.isFinite(q.runningCount)) entry.runningCount = q.runningCount;
+    if (Number.isFinite(q.maxConcurrentRuns)) entry.maxConcurrentRuns = q.maxConcurrentRuns;
+    if (Number.isFinite(q.queuedCount)) entry.reportedQueued = Math.max(entry.reportedQueued, q.queuedCount);
+    const created = Date.parse(run.createdAt);
+    if (Number.isFinite(created)) entry.oldestMs = Math.min(entry.oldestMs, created);
+    byAgent.set(agentId, entry);
+  }
+  return [...byAgent.values()].map((e) => {
+    const queuedCount = Math.max(e.ids.size, e.reportedQueued);
+    const oldestAgeMinutes = Number.isFinite(e.oldestMs) ? Math.max(0, Math.floor((nowMs - e.oldestMs) / 60000)) : null;
+    return { agentId: e.agentId, queuedCount, runningCount: e.runningCount, maxConcurrentRuns: e.maxConcurrentRuns, oldestAgeMinutes,
+      backlog: queuedCount >= QUEUED_HOLD_BACKLOG_COUNT || (oldestAgeMinutes ?? 0) >= QUEUED_HOLD_BACKLOG_AGE_MIN };
+  }).sort((a, b) => a.agentId < b.agentId ? -1 : 1);
+}
+
+// The only run holds are never-started queued runs (finished runs do not hold).
+function onlyQueuedHolds(runs) {
+  const live = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status));
+  return live.length > 0 && live.every(isNeverStartedQueued) ? live : null;
+}
+
+// A board user's (not an agent's) undeleted comment containing the marker, created after `sinceMs`.
+function boardTakeoverMarker(comments, sinceMs) {
+  const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
+  return list.some((c) => !c?.deletedAt && c?.authorUserId && !c?.authorAgentId && typeof c.body === 'string' &&
+    QUEUED_HOLD_MARKER.test(c.body) && Date.parse(c.createdAt) > sinceMs);
+}
+
+export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {} }) {
+  const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
+  try {
+    const cap = Number.isInteger(options.queuedHoldMaxReleases) && options.queuedHoldMaxReleases >= 0
+      ? options.queuedHoldMaxReleases : QUEUED_HOLD_MAX_RELEASES_PER_PASS;
+    const held = (issue, reason) => qh.held.push({ issueId: issue.id, reason });
+    const open = issues.filter((i) => ['todo', 'backlog'].includes(i.status) && i.assigneeAgentId && !executionLocked(i))
+      .slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
+    const candidates = [];
+    const allQueued = [];
+    for (const issue of open) {
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null);
+      const runs = runListOf(res);
+      if (!runs) continue;
+      const atCap = runs.filter(isAtCapacityRun);
+      allQueued.push(...atCap);
+      if (atCap.length) candidates.push({ issue, runs });
+    }
+    qh.report = queuedHoldReport(allQueued, nowMs);
+    if (!qh.enabled) return;
+    let stopped = false;
+    // The cap counts every issue whose runs we try to cancel, not only clean releases, so a pass whose
+    // unassigns keep failing still cancels runs on at most `cap` issues.
+    let attempted = 0;
+    for (const { issue, runs } of candidates) {
+      if (stopped) break;
+      if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
+      const holds = onlyQueuedHolds(runs);
+      if (!holds) { held(issue, 'run_started_or_other_hold'); continue; }
+      const sinceMs = Math.max(...holds.map((r) => Date.parse(r.createdAt)));
+      if (!Number.isFinite(sinceMs)) { held(issue, 'run_age_unknown'); continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const cRes = await call('GET', `${route}/comments`).catch(() => null);
+      if (cRes?.statusCode !== 200) { held(issue, 'comments_unavailable'); continue; }
+      if (!boardTakeoverMarker(cRes.json, sinceMs)) { held(issue, 'no_board_takeover_marker'); continue; }
+      if (dryRun) { held(issue, 'dry_run'); continue; }
+      if (attempted >= cap) { held(issue, 'release_cap_reached'); continue; }
+      const fail = (reason) => qh.failures.push({ issueId: issue.id, reason });
+      if (!writerKey) { fail('writer credential required'); continue; }
+      if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
+      // Re-read the issue and its runs just before writing.
+      const reread = await call('GET', route).catch(() => null);
+      const fresh = reread?.json?.issue ?? reread?.json;
+      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
+      if (!['todo', 'backlog'].includes(fresh.status) || fresh.assigneeAgentId !== issue.assigneeAgentId || executionLocked(fresh)) {
+        held(issue, 'issue_changed'); continue;
+      }
+      const freshRuns = runListOf(await call('GET', `${route}/runs`).catch(() => null));
+      const freshHolds = freshRuns && onlyQueuedHolds(freshRuns);
+      const ids = holds.map((r) => r.runId ?? r.id).sort().join(',');
+      if (!freshHolds || freshHolds.map((r) => r.runId ?? r.id).sort().join(',') !== ids) { held(issue, 'run_state_changed'); continue; }
+      attempted += 1;
+      let cancelled = [];
+      let ok = true;
+      for (const run of freshHolds) {
+        const runId = run.runId ?? run.id;
+        const res = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
+        if (!res || res.statusCode < 200 || res.statusCode >= 300) {
+          fail(res ? `cancel HTTP ${res.statusCode}` : 'cancel request failed');
+          if (res?.statusCode === 401 || res?.statusCode === 403) stopped = true;
+          ok = false; break;
+        }
+        cancelled.push(runId);
+      }
+      if (!ok) {
+        if (cancelled.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'queued_hold_release',
+          runId: cancelled.join(','), reason: 'partial_cancel', nextStep: 'Some queued runs were cancelled but the assignee was not cleared.' });
+        continue;
+      }
+      const patched = await call('PATCH', route, { assigneeAgentId: null }).catch(() => null);
+      if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+        fail(patched ? `unassign HTTP ${patched.statusCode}` : 'unassign request failed');
+        report.pendingReconciliation.push({ issueId: issue.id, action: 'queued_hold_release', runId: cancelled.join(','),
+          reason: 'cancelled_but_not_unassigned', nextStep: 'Runs were cancelled; clear the assignee manually.' });
+        if (patched?.statusCode === 401 || patched?.statusCode === 403) stopped = true;
+        continue;
+      }
+      qh.released.push({ issueId: issue.id, runIds: cancelled });
+      // Worded so it never contains the marker itself: the writer is a board key, so its own comment would
+      // otherwise count as a board takeover note for a run queued just before it was posted.
+      const text = redactForStoreSend(`Released a queued-run hold (sweeper): cancelled never-started queued run ${cancelled.join(', ')} ` +
+        'after a board note that the task was taken over in-thread. The assignee was cleared; status is unchanged.');
+      const posted = await call('POST', `${route}/comments`, { body: text }).catch(() => null);
+      if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
+        fail(posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed');
+      }
+    }
+  } catch (error) {
+    qh.error = String(error?.message || error).slice(0, 200);
+  }
 }
 
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
@@ -1231,6 +1425,8 @@ export async function sweepOnce(options = {}) {
   } catch (error) {
     report.staleLocks.error = String(error?.message || error).slice(0, 200);
   }
+
+  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
@@ -1807,6 +2003,13 @@ export async function sweepOnce(options = {}) {
     const hygiene = report.taskHygiene = {
       openMissingProjectOrOwner: { count: openIds.length, ids: openIds },
     };
+    hygiene.agentsOverWipLimit = agentsOverWipLimit(open);
+    const projectsRes = await call('GET', `${companyPath}/projects`).catch(() => null);
+    if (projectsRes?.statusCode === 200 && Array.isArray(projectsRes.json)) {
+      hygiene.duplicateFamilies = duplicateTaskFamilies(open, projectsRes.json);
+    } else {
+      hygiene.duplicateFamiliesUnavailable = true; // Deferred cannot be skipped reliably, so report nothing.
+    }
 
     let done;
     try {
@@ -1835,6 +2038,19 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  // JOSA-1099 dry-run: suggested owners for unowned open tasks. GET only; never assigns, never prints titles.
+  if (options.ownerSuggestions !== false && process.env.PAPERCLIP_OWNER_SUGGESTIONS !== 'off') {
+    try {
+      const projects = await call('GET', `${companyPath}/projects`);
+      if (projects.statusCode !== 200 || !Array.isArray(projects.json)) throw new Error('projects unavailable');
+      const deferredIds = new Set(projects.json.filter((p) => String(p?.name || '').trim().toLowerCase() === 'deferred')
+        .map((p) => p.id));
+      report.ownerSuggestions = { dryRun: true, items: suggestOwnersForUnownedTasks(open, agentsById, deferredIds) };
+    } catch {
+      report.ownerSuggestions = { dryRun: true, unavailable: true, items: [] };
+    }
+  }
+
   if (!dryRun) {
     state.lastSweepAt = new Date(nowMs).toISOString();
     try {
@@ -1844,6 +2060,38 @@ export async function sweepOnce(options = {}) {
     }
   }
   return report;
+}
+
+// Task-hygiene additions (JOSA-1094). Pure, ids only: never return titles. S2 build rule: at most 2 todo/in_progress per agent.
+export const HYGIENE_WIP_LIMIT = 2;
+export const HYGIENE_DEFERRED_PROJECT = 'Deferred';
+// Same floor as the B10 gate's duplicate families, so very short titles ("Fix bug") are not reported as families.
+export const HYGIENE_MIN_TITLE_KEY = 8;
+
+/** Open tasks grouped by normalised title (titleKey); families of 2+ as id lists. Skips the Deferred project. */
+export function duplicateTaskFamilies(open, projects = []) {
+  const deferred = new Set((Array.isArray(projects) ? projects : [])
+    .filter(project => project?.id && project.name === HYGIENE_DEFERRED_PROJECT).map(project => project.id));
+  const families = new Map();
+  for (const issue of open) {
+    if (!OPEN_STATUSES.includes(issue?.status) || deferred.has(issue.projectId)) continue;
+    const key = titleKey(issue.title);
+    if (key.length < HYGIENE_MIN_TITLE_KEY) continue;
+    families.set(key, [...(families.get(key) ?? []), issue.id]);
+  }
+  return [...families.values()].filter(ids => ids.length >= 2).map(ids => ids.sort());
+}
+
+/** Agents holding more than the limit of todo/in_progress tasks, with their task ids. */
+export function agentsOverWipLimit(open, limit = HYGIENE_WIP_LIMIT) {
+  const byAgent = new Map();
+  for (const issue of open) {
+    if (!issue?.assigneeAgentId || (issue.status !== 'todo' && issue.status !== 'in_progress')) continue;
+    byAgent.set(issue.assigneeAgentId, [...(byAgent.get(issue.assigneeAgentId) ?? []), issue.id]);
+  }
+  return [...byAgent].filter(([, ids]) => ids.length > limit)
+    .map(([agentId, taskIds]) => ({ agentId, count: taskIds.length, taskIds: taskIds.sort() }))
+    .sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
 const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to report proven issues only. Closures, wakes and retries are report-only.';

@@ -1,0 +1,13 @@
+[Unit]
+Description=Paperclip B10 gate (read-only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-b10-gate.mjs
+# Exit 1 means the gate found issues. Its FAIL report is recorded in the journal.
+SuccessExitStatus=1
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict

@@ -25,7 +25,23 @@ try {
   Remove-Item Env:OPENAI_ADMIN_KEY -ErrorAction SilentlyContinue
 }
 $notify = Join-Path $pcControl 'notify-josh.ps1'
-if ($rc -eq 20) { & $notify "RED: Codex API lane paused at the US`$200 cap ($out). Paperclip codex runs are blocked until josh decides." | Out-Null }
+if ($rc -eq 20) {
+  & $notify "RED: OpenAI API spend reached the US`$200 cap ($out). Paperclip codex and hermes-cloud API runs are blocked until josh decides." | Out-Null
+  if (Test-Path (Join-Path $env:USERPROFILE '.paperclip\hermes-api-lane.on')) {
+    $rv = ''; $rvRc = 1
+    try {
+      $ErrorActionPreference = 'Continue'
+      $rv = (& ssh hermes-cloud /opt/data/bin/hermes-api-lane-revert.sh 2>&1 | Out-String).Trim()
+      $rvRc = $LASTEXITCODE
+    } catch { $rv = "ssh error: $($_.Exception.Message)"; $rvRc = 1 }
+    Log "hermes_api_revert rc=$rvRc $rv"
+    if ($rvRc -eq 0) {
+      & $notify "RED: Hermes Cloud model set back to the ChatGPT plan ($rv). A graceful gateway restart applies it." | Out-Null
+    } else {
+      & $notify "RED: Hermes Cloud revert to the ChatGPT plan FAILED (rc=$rvRc). Paperclip hermes-cloud runs are blocked, but Hermes Cloud may still use API credits. Restore config.yaml.bak-20261220-pre-api by hand." | Out-Null
+    }
+  }
+}
 elseif ($rc -eq 10) {
   $flag = Join-Path $env:USERPROFILE '.paperclip\codex-api-spend-warned.flag'
   if (-not (Test-Path $flag)) { & $notify "AMBER: Codex API lane spend near the US`$200 cap ($out)." | Out-Null; New-Item -ItemType File $flag -Force | Out-Null }
