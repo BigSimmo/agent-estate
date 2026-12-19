@@ -16,7 +16,7 @@ function stage(label, files) {
 test('detached Windows adapter and VM sweeper both load the shipped evidence parser, not a repository fallback', async () => {
   const helper = 'paperclip-run-helper.mjs';
   const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], [shared,source(shared)]]);
-  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs','paperclip-automation-checker.mjs','paperclip-freshness.mjs'].map(name=>[name,source(name)]));
+  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs','paperclip-automation-checker.mjs','paperclip-spend-meter.mjs','paperclip-spend-readers.mjs','paperclip-freshness.mjs'].map(name=>[name,source(name)]));
   assert.deepEqual(readFileSync(pc(shared)),readFileSync(vm(shared)));
   const { completionProof } = await import(pc(helper));
   const { hasAssigneeProofSinceCheckout } = await import(vm('paperclip-sweeper.mjs'));
