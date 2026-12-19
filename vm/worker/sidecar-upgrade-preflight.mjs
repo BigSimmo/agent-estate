@@ -14,8 +14,9 @@
 //   state   the NEW sidecar module imports (from --services-dir, default the checkout) and its LeaseStore loads
 //           a private COPY of the saved lease state and any run ledger (or an empty temp path if none).
 //   legacy  the running (old) sidecar's authenticated /worker-leases/status reports no active leases.
-//   board   the board lists no non-terminal heartbeat run for any agent, queried per agent (the old sidecar keeps
-//           remote runs only in memory, so the board is the only durable view of them).
+//   board   the board's live runs include no running run (queued and scheduled-retry runs are held work)
+//   hold    the instance task drain is on and reports no active runs (the old sidecar keeps remote runs only in
+//           memory, so the board and the drain are the only durable view of them).
 //
 // Usage (on the VM, as root, from the reviewed checkout):
 //   node vm/worker/sidecar-upgrade-preflight.mjs --env-file <sidecar env file> \
@@ -37,6 +38,7 @@ class InputError extends Error {}
 const TERMINAL = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
 const LEDGER_SUFFIXES = ['.runs.sqlite', '.runs.sqlite-journal', '.runs.sqlite-wal', '.runs.sqlite-shm'];
 const MIN_RECHECK_SEC = 30;
+const LIVE_RUNS_DEFAULT_PAGE = 50;
 const DEFAULT_SERVICES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../services');
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
@@ -70,7 +72,7 @@ export function parseArgs(argv) {
     throw new InputError(`--recheck-sec must be >= ${MIN_RECHECK_SEC}`);
   }
   if (!Number.isInteger(f.runLimit) || f.runLimit < 1 || f.runLimit > 200) {
-    throw new InputError('--run-limit must be an integer from 1 to 200 (the board may cap pages at 200)');
+    throw new InputError('--run-limit must be an integer from 1 to 200');
   }
   f.legacyStatusUrl = loopbackUrl(f.legacyStatusUrl, '--legacy-status-url');
   f.boardUrl = loopbackUrl(f.boardUrl, '--board-url');
@@ -165,39 +167,60 @@ export async function checkLegacy(url, token, fetchImpl = fetch) {
 
 const listOf = (json, ...keys) => Array.isArray(json) ? json : keys.map((k) => json?.[k]).find(Array.isArray);
 
-// Queries each agent separately so one busy agent cannot push another's open run off a capped page.
+// Live runs only (Paperclip returns running runs first, then queued). Running runs must be zero. Queued runs
+// are held work while the task drain is on: reported, not failed, because the drain keeps them queued on
+// purpose. live-runs does not list scheduled retries; one that starts shows as running or in drain activeRuns.
+// The ordering assumption is why checkHold (drain activeRuns === 0) is mandatory alongside this check.
 export async function checkBoard(boardUrl, companyId, apiKey, runLimit, fetchImpl = fetch) {
   if (!apiKey) return { ok: false, reason: 'no board key' };
   if (!companyId) return { ok: false, reason: 'no company id' };
-  const base = `${boardUrl}/api/companies/${encodeURIComponent(companyId)}`;
+  const url = `${boardUrl}/api/companies/${encodeURIComponent(companyId)}/live-runs?limit=${runLimit}`;
   try {
-    const a = await getJson(`${base}/agents`, apiKey, fetchImpl);
-    const agents = listOf(a.json, 'agents', 'items', 'data');
-    if (a.status !== 200 || !Array.isArray(agents) || agents.length === 0) return { ok: false, reason: `board agents HTTP ${a.status}` };
+    const r = await getJson(url, apiKey, fetchImpl);
+    const runs = listOf(r.json, 'runs', 'items', 'data');
+    if (r.status !== 200 || !Array.isArray(runs)) return { ok: false, reason: `board live runs HTTP ${r.status}` };
     const byStatus = {};
-    const activeByAgent = {};
-    let active = 0;
-    let scanned = 0;
-    for (const agent of agents) {
-      const id = agent?.id;
-      if (typeof id !== 'string' || !id) return { ok: false, reason: 'agent without id' };
-      const r = await getJson(`${base}/heartbeat-runs?agentId=${encodeURIComponent(id)}&limit=${runLimit}`, apiKey, fetchImpl);
-      const runs = listOf(r.json, 'runs', 'items', 'data');
-      if (r.status !== 200 || !Array.isArray(runs)) return { ok: false, reason: `board runs HTTP ${r.status}` };
-      // A full page may hide older non-terminal runs, so it cannot prove an empty queue.
-      if (runs.length >= runLimit) return { ok: false, reason: `run feed for an agent reached ${runLimit}; cannot prove it empty` };
-      for (const run of runs) {
-        if (run?.agentId && run.agentId !== id) return { ok: false, reason: 'board ignored the agentId filter' };
-        const s = String(run?.status ?? 'unknown').toLowerCase();
-        byStatus[s] = (byStatus[s] || 0) + 1;
-        if (!TERMINAL.has(s)) { active++; const name = String(agent.name ?? agent.urlKey ?? id); activeByAgent[name] = (activeByAgent[name] || 0) + 1; }
-      }
-      scanned += runs.length;
+    let running = 0;
+    let held = 0;
+    let other = 0;
+    for (const run of runs) {
+      const s = String(run?.status ?? 'unknown').toLowerCase();
+      byStatus[s] = (byStatus[s] || 0) + 1;
+      if (s === 'queued' || s === 'scheduled_retry') held++;
+      else if (TERMINAL.has(s)) continue;
+      else if (s === 'running') running++;
+      else other++; // unknown live status: treat as running
     }
-    return { ok: active === 0, active, byStatus, activeByAgent, agents: agents.length, scanned,
-      reason: active ? 'board has non-terminal runs' : 'no non-terminal runs' };
+    // A full page proves nothing about running runs unless it ends in held work (running runs come first).
+    // The server's default page is 50 and it may ignore a larger limit, so 50 also counts as possibly full.
+    if (runs.length >= Math.min(runLimit, LIVE_RUNS_DEFAULT_PAGE)) {
+      const last = String(runs.at(-1)?.status ?? '').toLowerCase();
+      if (last !== 'queued' && last !== 'scheduled_retry') {
+        return { ok: false, reason: `live-runs page of ${runs.length} may be cut off before its running runs end`, byStatus };
+      }
+    }
+    const active = running + other;
+    return { ok: active === 0, active, running, held, byStatus, scanned: runs.length,
+      reason: active ? 'board has running runs' : 'no running runs' };
   } catch (err) {
     return { ok: false, reason: `board unreachable: ${err?.name || 'error'}` };
+  }
+}
+
+// The instance task drain must be on (so held work stays held) and report no active runs.
+export async function checkHold(boardUrl, apiKey, fetchImpl = fetch) {
+  if (!apiKey) return { ok: false, reason: 'no board key' };
+  try {
+    const r = await getJson(`${boardUrl}/api/instance/task-drain`, apiKey, fetchImpl);
+    const j = r.json ?? {};
+    if (r.status !== 200 || typeof j.draining !== 'boolean') return { ok: false, reason: `task drain HTTP ${r.status}` };
+    const activeRuns = Number.isFinite(j.activeRuns) ? j.activeRuns : null;
+    const pendingWakes = Number.isFinite(j.pendingWakes) ? j.pendingWakes : null;
+    const ok = j.draining === true && activeRuns === 0;
+    return { ok, draining: j.draining, activeRuns, pendingWakes,
+      reason: !j.draining ? 'task drain is not on' : activeRuns !== 0 ? 'task drain still has active runs' : 'held, no active runs' };
+  } catch (err) {
+    return { ok: false, reason: `task drain unreachable: ${err?.name || 'error'}` };
   }
 }
 
@@ -206,11 +229,12 @@ export async function observe(f, env, deps = {}) {
   const workerToken = deps.processEnv?.PAPERCLIP_WORKER_TOKEN || env.PAPERCLIP_WORKER_TOKEN;
   const boardKey = deps.processEnv?.PAPERCLIP_API_KEY || env.PAPERCLIP_AUTOMATION_KEY;
   const companyId = f.companyId || env.PAPERCLIP_COMPANY_ID;
-  const [legacy, board] = await Promise.all([
+  const [legacy, board, hold] = await Promise.all([
     checkLegacy(f.legacyStatusUrl, workerToken, fetchImpl),
     checkBoard(f.boardUrl, companyId, boardKey, f.runLimit, fetchImpl),
+    checkHold(f.boardUrl, boardKey, fetchImpl),
   ]);
-  return { at: new Date((deps.now ?? Date.now)()).toISOString(), legacy, board, ok: legacy.ok && board.ok };
+  return { at: new Date((deps.now ?? Date.now)()).toISOString(), legacy, board, hold, ok: legacy.ok && board.ok && hold.ok };
 }
 
 export async function runPreflight(f, deps = {}) {
@@ -235,7 +259,9 @@ export function proofLine(report) {
   const last = report.observations.at(-1);
   return `[PROOF] sidecar-upgrade-preflight ${report.ok ? 'PASS' : 'FAIL'}: env=${report.env.ok ? 'ok' : 'fail'} ` +
     `state=${report.state.ok ? 'ok' : 'fail'} legacyActiveLeases=${last.legacy.activeLeases ?? 'n/a'} ` +
-    `boardActiveRuns=${last.board.active ?? 'n/a'} observations=${report.observations.length}`;
+    `boardRunningRuns=${last.board.active ?? 'n/a'} heldRuns=${last.board.held ?? 'n/a'} ` +
+    `drain=${last.hold.draining === true ? 'on' : 'off'} drainActiveRuns=${last.hold.activeRuns ?? 'n/a'} ` +
+    `observations=${report.observations.length}`;
 }
 
 async function main() {
