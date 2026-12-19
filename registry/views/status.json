@@ -6,7 +6,7 @@
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 572
+    "stale": 566
   },
   "items": [
     {
@@ -449,6 +449,60 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "mailboxes:examined-learning",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
+    },
+    {
+      "id": "mailboxes:personal-gmail",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
+    },
+    {
+      "id": "mailboxes:personal-outlook",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
+    },
+    {
+      "id": "mailboxes:psychexplained",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
+    },
+    {
+      "id": "mailboxes:stoicable",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
+    },
+    {
+      "id": "mailboxes:wa-health",
+      "kind": "mailboxes",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-19",
+      "stale": false
     },
     {
       "id": "renewals:chatgpt-pro-apple-plan",

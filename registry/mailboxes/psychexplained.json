@@ -1,5 +1,9 @@
 {
   "name": "Psych Explained Outlook",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/global-rules.md",
+  "owner": "hermes-cloud",
+  "backupCandidate": "dot",
+  "backup": null,
+  "checkedOn": "2026-12-19",
   "dashboard": true
 }
