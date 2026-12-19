@@ -103,9 +103,9 @@ export function buildAdapterTaskEnv({ lease, issue, worktreePath, apiUrl, compan
 // 13 Dec 2026 (Lane 2, docs/hermes-cloud-pc-shell-approval-spec.md "Other routes in", route paperclip): every task an
 // agent made (Hermes Cloud or any other) starts its PC agent marked PC_TASK_ORIGIN=hermes-cloud, so the agent's
 // cloud-origin shell guard sends risky commands to Josh's approval card. Only an issue Josh made himself
-// (createdByUserId, no createdByAgentId: the board's only user is Josh) runs unmarked. A Crosswalk task bridged into
-// Paperclip carries a "pc-task-origin:" line naming who posted it (crosswalk-to-paperclip.py), which can only add a
-// mark, never clear one. Anything unreadable fails closed. OpenClaw seats get Cloud work marked; run-openclaw.mjs refuses only
+// (createdByUserId, no createdByAgentId: the board's only user is Josh) runs unmarked. A "pc-task-origin:" line in an
+// issue description can only add a mark, never clear one (kept as a fail-closed extra; Crosswalk, its former writer,
+// was retired 15-18 Dec 2026 and the route is gone). Anything unreadable fails closed. OpenClaw seats get Cloud work marked; run-openclaw.mjs refuses only
 // vital-set requests. The rules live in ai-rules/cloud-intake.mjs.
 export const ORIGIN_ENV_KEYS = Object.freeze(["PC_TASK_ORIGIN", "PC_TASK_VIA", "PC_TASK_APPROVED_ID", "HERMES_TASK_ORIGIN"]);
 export const DEFAULT_CLOUD_INTAKE = path.join(process.env.AI_RULES_DIR || path.join(os.homedir(), "ai-rules"), "cloud-intake.mjs");
@@ -117,12 +117,12 @@ export function paperclipOriginTask(issue) {
   if (issue.createdByAgentId) creators.push(`agent ${issue.createdByAgentId}`);
   else if (issue.createdByUserId) creators.push("josh");
   const markers = [...String(issue.description || "").matchAll(/^\s*pc-task-origin:\s*(.+?)\s*$/gim)].map((m) => m[1]);
-  return { createdBy: [...creators, ...markers], crosswalk: markers.length > 0 };
+  return { createdBy: [...creators, ...markers] };
 }
 
 export async function originForLease({ lease, issue, intakePath = DEFAULT_CLOUD_INTAKE, importFn = (u) => import(u) } = {}) {
   const task = paperclipOriginTask(issue);
-  const via = task?.crosswalk ? "crosswalk" : "paperclip";
+  const via = "paperclip";
   let env;
   try {
     const intake = await importFn(pathToFileURL(intakePath).href);
