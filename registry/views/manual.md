@@ -73,7 +73,7 @@ Credentials and renewals are shown as counts only.
 | Review Hermes PC link after 24 hours | - | not checked |
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |
 | Estate follow-up while Josh is away | - | not checked |
-| Reconcile agent instructions with Paperclip | - | not checked |
+| Reconcile agent instructions with Paperclip | codex | not checked |
 | Atlas Tuesday recovery pass | codex | not checked |
 | Cloudflare recovery / Paperclip health alerts (4h) | - | not checked |
 | Continue Ward Flow visual rebuild | - | not checked |

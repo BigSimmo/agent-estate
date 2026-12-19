@@ -110,11 +110,11 @@
         "cron": "40 8 * * *",
         "tz": "Australia/Perth"
       },
-      "purpose": "Reconcile agent instructions with Paperclip",
+      "purpose": "Retired because Paperclip already reconciles agent instructions.",
       "maxGapMinutes": 1560,
       "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
-      "status": "active",
-      "undo": "Pause the automation in Codex app > Automations",
+      "status": "retired",
+      "undo": "Re-enable in Codex app > Automations",
       "source": "seen on PC 19 Dec 2026"
     },
     {

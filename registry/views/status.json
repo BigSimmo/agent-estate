@@ -10,6 +10,15 @@
   },
   "items": [
     {
+      "id": "automations:codex-agent-instructions-paperclip-reconciliation",
+      "kind": "automations",
+      "owner": "codex",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
       "id": "automations:codex-atlas-tuesday-recovery",
       "kind": "automations",
       "owner": "codex",
