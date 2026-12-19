@@ -701,11 +701,14 @@ const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join
 const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
+// The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
 const prompt = await (async () => {
-  if (!boardPrompt || !brief.issue?.id) return boardPrompt;
+  if (!boardPrompt) return boardPrompt;
+  const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
+  if (!brief.issue?.id) return noRecord();
   try {
     const keys = loadOwnerPublicKeys();
-    if (!keys.size) return boardPrompt;
+    if (!keys.size) return noRecord();
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
@@ -713,7 +716,7 @@ const prompt = await (async () => {
       issue: brief.issue, target, publicKeys: keys,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
     }).prompt;
-  } catch { return boardPrompt; }
+  } catch { return noRecord(); }
 })();
 if (!prompt) {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "no_assigned_issue" })}\n`);
