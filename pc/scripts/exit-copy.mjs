@@ -8,7 +8,8 @@ import { promisify } from 'node:util';
 
 // Yearly exit-copy. Dry-run by default. Never deletes, moves or overwrites.
 const run = promisify(execFile);
-const sanitise = name => String(name).replace(/[^A-Za-z0-9._-]/g, '_') || '_';
+// All-dot names ('.', '..') would escape the service folder, so they become '_'.
+const sanitise = name => { const s = String(name).replace(/[^A-Za-z0-9._-]/g, '_'); return /^\.*$/.test(s) ? '_' : s; };
 const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 const present = async path => lstat(path).then(() => true, () => false);
 

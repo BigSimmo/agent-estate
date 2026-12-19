@@ -102,3 +102,19 @@ test('missing drive root or config is a usage error, not a write', async () => {
   assert.equal(r.code, 2);
   assert.ok(r.json.error);
 });
+
+test('a service named "." or ".." cannot escape its service folder', async () => {
+  const f = await fixture();
+  const config = join(f.root, 'dots.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: '..', kind: 'file', path: join(f.src, 'note.txt') },
+    { name: '.', kind: 'file', path: join(f.src, 'folder', 'a.txt') },
+  ] }));
+  const { json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(json.ok, true);
+  const year = join(f.drive, 'Exit copies', '2026');
+  assert.equal(await exists(join(year, '_', 'note.txt')), true);
+  assert.equal(await exists(join(year, '_', 'a.txt')), true);
+  assert.equal(await exists(join(f.drive, 'Exit copies', 'note.txt')), false);
+  assert.equal(await exists(join(year, 'a.txt')), false);
+});
