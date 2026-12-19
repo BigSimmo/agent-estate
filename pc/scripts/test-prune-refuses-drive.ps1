@@ -10,5 +10,13 @@ foreach ($d in $bad) {
 # A normal temp folder must not be refused as Drive.
 $tmp = Join-Path $env:TEMP 'prune-test-empty'; New-Item -ItemType Directory -Force $tmp | Out-Null
 try { & $script -BackupDir $tmp -DryRun -LogPath (Join-Path $env:TEMP 'prune-test.log') | Out-Null } catch { if ($_.Exception.Message -match 'refusing Google Drive') { Write-Output "FAIL wrongly refused: $tmp"; $fail++ } }
+# A junction whose target is a "My Drive" folder must be refused too.
+$drv = Join-Path $env:TEMP 'prune-test-fake\My Drive\b'; New-Item -ItemType Directory -Force $drv | Out-Null
+$jx = Join-Path $env:TEMP 'prune-test-junction'; if (Test-Path $jx) { cmd /c rmdir "$jx" | Out-Null }
+cmd /c mklink /J "$jx" "$drv" | Out-Null
+$refused = $false
+try { & $script -BackupDir $jx -DryRun -LogPath (Join-Path $env:TEMP 'prune-test.log') | Out-Null } catch { $refused = $_.Exception.Message -match 'refusing Google Drive' }
+if (-not $refused) { Write-Output "FAIL junction to Drive not refused"; $fail++ }
+cmd /c rmdir "$jx" | Out-Null
 if ($fail) { exit 1 }
 Write-Output 'OK all Drive path forms refused'

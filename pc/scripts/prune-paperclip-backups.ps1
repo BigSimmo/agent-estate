@@ -33,7 +33,13 @@ function Test-IsDrivePath([string]$Path) {
     $full = [System.IO.Path]::GetFullPath($p)
     $candidates += $full
     $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-    if ($item -and $item.LinkTarget) { $candidates += ($item.LinkTarget -replace '/', '\') }
+    if ($item) {
+      # PS 5.1 has .Target (no .LinkTarget); PS 7 has both. StrictMode forbids reading a missing property, so probe by name.
+      foreach ($prop in 'LinkTarget', 'Target') {
+        $pp = $item.PSObject.Properties[$prop]
+        if ($pp -and $pp.Value) { foreach ($t in @($pp.Value)) { $candidates += ([string]$t -replace '/', '\') } }
+      }
+    }
     if ($item) { $candidates += $item.FullName }
   } catch { return $true }  # cannot normalise: fail closed
   foreach ($c in $candidates) {
