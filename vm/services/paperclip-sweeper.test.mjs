@@ -6,7 +6,60 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideUsageRetry, formatMorningBrief, hasAssigneeProofSinceCheckout, parseSweeperArgs, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+import { decideUsageRetry, formatMorningBrief, hasAssigneeProofSinceCheckout, parseSweeperArgs, pingSweeperHealthcheck, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+
+const pingUrl = 'https://hc-ping.com/test-check';
+
+test('outside watch stays quiet when the ping URL is unset', async (t) => {
+  const fetch = t.mock.fn();
+  const warn = t.mock.fn();
+  await pingSweeperHealthcheck({ pingUrl: '', fetch, warn });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+test('outside watch sends one bounded GET on success', async (t) => {
+  const fetch = t.mock.fn(async () => new Response(null));
+  await pingSweeperHealthcheck({ pingUrl, fetch });
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(String(url), pingUrl);
+  assert.equal(options.method, 'GET');
+  assert.equal(options.redirect, 'error');
+  assert.ok(options.signal instanceof AbortSignal);
+});
+
+test('outside watch appends /fail to the URL path when the sweep throws', async (t) => {
+  const fetch = t.mock.fn(async () => new Response(null));
+  await pingSweeperHealthcheck({ pingUrl: `${pingUrl}/?test=1`, failed: true, fetch });
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(String(url), `${pingUrl}/fail?test=1`);
+  assert.equal(options.method, 'GET');
+});
+
+test('outside watch ignores invalid URLs and logs without revealing them', async (t) => {
+  const fetch = t.mock.fn();
+  const warn = t.mock.fn();
+  const invalidUrls = [
+    'https://hc-ping.com.example.test/test-check',
+    'http://hc-ping.com/test-check',
+    'not-a-url/test-check',
+  ];
+  for (const pingUrl of invalidUrls) await pingSweeperHealthcheck({ pingUrl, fetch, warn });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(warn.mock.callCount(), invalidUrls.length);
+  for (const { arguments: args } of warn.mock.calls) assert.doesNotMatch(args.join(' '), /test-check/);
+});
+
+test('outside watch logs fetch failures without throwing or leaking the ping URL', async (t) => {
+  const fetch = t.mock.fn(async () => { throw new Error(`request failed for ${pingUrl}`); });
+  const warn = t.mock.fn();
+  await assert.doesNotReject(pingSweeperHealthcheck({ pingUrl, fetch, warn }));
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /test-check/);
+});
 
 const run = { id: 'run-1', status: 'failed', finishedAt: '2026-12-12T05:00:00Z' };
 const at = (clock) => Date.parse('2026-12-12T' + clock + 'Z');

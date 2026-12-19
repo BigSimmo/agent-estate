@@ -52,7 +52,7 @@ Refresh Local Chats runs every four hours. The checker uses the server timestamp
 
 The directory-based pass is held back when any listed document is unreadable, when no evidence row parses, or when no evidence row matches a register id or alias. Direct checks can still reconcile their own alerts. The Edge inbox job uses its own health pulse, Local Chats uses its scheduled receipt, and the ai-rules merge job uses the latest successful scheduled run from GitHub's public Actions API. An unreadable GitHub response holds the merge job's alert state. The daily directory remains the schedule inventory.
 
-Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` writes nothing), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
+Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` makes no Paperclip writes), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
 
 ## Known gaps (19 Dec 2026)
 

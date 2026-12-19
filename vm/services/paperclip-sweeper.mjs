@@ -1590,6 +1590,31 @@ export async function sweepOnce(options = {}) {
 
 const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to report proven issues only. Closures, wakes and retries are report-only.';
 
+export async function pingSweeperHealthcheck({
+  pingUrl = process.env.HEALTHCHECKS_SWEEPER_PING_URL,
+  failed = false,
+  fetch = globalThis.fetch,
+  warn = console.warn,
+} = {}) {
+  if (!pingUrl) return;
+
+  const url = URL.parse(pingUrl);
+  if (!url || url.protocol !== 'https:' || url.host !== 'hc-ping.com' || url.username || url.password) {
+    warn('[paperclip-sweeper] ignoring invalid HEALTHCHECKS_SWEEPER_PING_URL');
+    return;
+  }
+  if (failed) url.pathname = `${url.pathname.replace(/\/$/, '')}/fail`;
+
+  try {
+    const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(10_000), redirect: 'error' });
+    if (!response.ok) warn(`[paperclip-sweeper] Healthchecks ping returned HTTP ${response.status}`);
+    await response.body?.cancel();
+  } catch {
+    // Fetch errors can contain the private ping URL.
+    warn('[paperclip-sweeper] Healthchecks ping failed');
+  }
+}
+
 /**
  * Command-line options. A one-shot run (no --daemon) with no action flag is a preview, so an
  * unflagged manual run never writes. --apply-usage-retry retains normal sweep actions
@@ -1627,12 +1652,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       // A one-shot run with no action flag only previews. Say so, so a timer that drops its flag is noticed.
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
+    let failed = false;
     return sweepOnce(sweepOptions)
       .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene })}`))
       .catch((err) => {
-      console.error('[paperclip-sweeper] error:', err.message);
-      if (!daemon) process.exitCode = 1;
-    });
+        failed = true;
+        console.error('[paperclip-sweeper] error:', err.message);
+        if (!daemon) process.exitCode = 1;
+      })
+      .finally(() => pingSweeperHealthcheck({ failed }));
   };
   await run();
   if (daemon) {
