@@ -153,7 +153,9 @@ test('checkSecrets secret_assignment is linear-time and ignores plain-word value
   const tokLabel = 'tok' + 'en';
   const secLabel = 'sec' + 'ret';
   const big = 'word-'.repeat(20000);
-  for (const payload of [big, `${big}${tokLabel}`, `${big}${pwLabel}: x`]) {
+  const aUnder = 'a_'.repeat(50000);
+  const abUnder = 'A_B_'.repeat(25000);
+  for (const payload of [big, `${big}${tokLabel}`, `${big}${pwLabel}: x`, aUnder, `${aUnder}${pwLabel}: x`, abUnder, `${abUnder}${tokLabel}`]) {
     const t0 = performance.now();
     checkSecrets(payload);
     const ms = performance.now() - t0;
@@ -171,6 +173,10 @@ test('checkSecrets secret_assignment is linear-time and ignores plain-word value
   for (const v of ['abcdefgh1', 'abcdefgh!', 'abcdefghIJ']) {
     assert.equal(checkSecrets(`${pwLabel}: ${v}`).blocked, true, v);
   }
-  // prefix is bounded: 4 segments of up to 32 chars still match
+  // long names and long unseparated passphrases (reviewer examples, assembled at run time)
+  const longName = ['MY', 'SUPER', 'LONG', 'SERVICE', 'ACCOUNT', 'DATABASE', 'PASS' + 'WORD'].join('_');
+  const passphrase = ['correct', 'horse', 'battery', 'staple'].join('');
+  assert.equal(checkSecrets(`${longName}=${['Hunter2', 'Example!'].join('-')}`).blocked, true);
+  assert.equal(checkSecrets(`${pwLabel}: ${passphrase}`).blocked, true);
   assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
 });

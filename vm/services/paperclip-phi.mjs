@@ -85,15 +85,24 @@ function unquoteSecretValue(raw) {
 
 // Plain words joined by _ or - ("refreshed", "none-configured") are prose, not credentials.
 function hasSecretEntropyShape(val) {
-  return /\d/.test(val) || /[^A-Za-z0-9_\s-]/.test(val) || (/[a-z]/.test(val) && /[A-Z]/.test(val));
+  return (
+    /\d/.test(val) ||
+    /[^A-Za-z0-9_\s-]/.test(val) ||
+    (/[a-z]/.test(val) && /[A-Z]/.test(val)) ||
+    // Long unseparated run ("correcthorsebatterystaple") is a passphrase, not prose.
+    (val.length >= 16 && !/[\s_-]/.test(val))
+  );
 }
 
 function isSecretAssignmentMatch(m, text) {
-  if (NON_SECRET_ASSIGN_NAME_RE.test(m[1])) return false;
+  // Recover the full variable name (any length) by scanning back from the keyword: keeps the regex linear.
+  let nameStart = m.index;
+  while (nameStart > 0 && /[A-Za-z0-9_-]/.test(text[nameStart - 1])) nameStart -= 1;
+  if (NON_SECRET_ASSIGN_NAME_RE.test(text.slice(nameStart, m.index + m[1].length))) return false;
   const raw = m[2];
   // Prose that quotes a label with its separator (e.g. `"password:" lines and "token:"`) closes the quote right after `:`/`=`.
   const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : '';
-  if (quote && m.index > 0 && text[m.index - 1] === quote) {
+  if (quote && nameStart > 0 && text[nameStart - 1] === quote) {
     const sepAndQuote = m[0].slice(m[1].length, m[1].length + 2);
     if (sepAndQuote === `:${quote}` || sepAndQuote === `=${quote}`) return false;
   }
@@ -128,7 +137,7 @@ const SECRET_PATTERNS = [
   { id: 'cli_secret_flag', re: /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)[^\s,;'"`<>]{6,}/gi },
   {
     id: 'secret_assignment',
-    re: /\b((?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,4}(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?[ \t]*[:=][ \t]*("(?:[^"\\\n]|\\.){0,}"|'(?:[^'\\\n]|\\.){0,}'|[^\s,;"'`<>]+)/gi,
+    re: /((?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?[ \t]*[:=][ \t]*("(?:[^"\\\n]|\\.){0,}"|'(?:[^'\\\n]|\\.){0,}'|[^\s,;"'`<>]+)/gi,
     keep: isSecretAssignmentMatch,
   },
 ];
