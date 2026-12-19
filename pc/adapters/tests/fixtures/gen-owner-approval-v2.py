@@ -1,4 +1,4 @@
-"""Regenerate owner-approval-v2.fixture.json from ai-rules PR 648's approval_record.py (JOSA-1110).
+"""Regenerate owner-approval-v2.fixture.json from ai-rules PR 658's approval_record.py (JOSA-1110).
 
 Usage: python3 gen-owner-approval-v2.py /path/to/ai-rules-checkout > owner-approval-v2.fixture.json
 
@@ -52,12 +52,25 @@ for n, w in {"words_e_stop_sep": "yes, clear the e_stop", "words_dot_estop": "ye
              "words_re_enable": "yes, re-enable it", "words_reenable_agent": "yes, reenable agent hermes", "words_unfreeze_agents": "yes, unfreeze agents",
              "words_reactivate_agent": "yes, reactivate agent hermes", "words_turn_agents_back_on": "yes, turn agents back on",
              "words_e_combining_stop": "yes, lift the e\u0301stop",
-             "words_restart_agent_hermes": "yes, restart agent hermes", "words_merge_pr": "yes, merge pr"}.items():
+             "words_restart_agent_hermes": "yes, restart agent hermes", "words_merge_pr": "yes, merge pr",
+             "words_clear_pause_hermes": "yes, clear the pause on agent hermes", "words_paused_agents": "yes, paused agents",
+             "words_pause_emails": "yes, pause emails", "words_lift_pause": "yes, lift the pause",
+             "words_hard_dont": "yes, don\u2019t send the WA Health letter"}.items():
     var(n, mk("v-" + n, words=w))
 var("target_reenable", mk("v-t4", targets=("re-enable",), words="yes"), {"target": "re-enable", "step": "restart"})
 var("step_unfreeze_agents", mk("v-s3", steps=("unfreeze_agents",), words="yes"), {"target": "test-service-x", "step": "unfreeze_agents"})
 var("step_reactivate", mk("v-s4", steps=("Reactivate",), words="yes"), {"target": "test-service-x", "step": "Reactivate"})
 var("step_restart_agent_hermes", mk("v-s5", steps=("restart agent hermes",), words="yes"), {"target": "test-service-x", "step": "restart agent hermes"})
+var("step_pausedagent", mk("v-s7", steps=("pausedagent",), words="yes"), {"target": "test-service-x", "step": "pausedagent"})
+var("step_Paused_Agent", mk("v-s8", steps=("Paused_Agent",), words="yes"), {"target": "test-service-x", "step": "Paused_Agent"})
+var("step_pause_emails", mk("v-s9", steps=("pause emails",), words="yes"), {"target": "test-service-x", "step": "pause emails"})
+var("target_paused_agents", mk("v-t5", targets=("paused agents",), words="yes"), {"target": "paused agents", "step": "restart"})
+var("record_question_owner_only", mk("v-q3", words="yes", extra={"question": "Resume alpha?"}))
+var("record_question_pause", mk("v-q4", words="yes", extra={"question": "Clear the pause on agent hermes?"}))
+var("record_question_benign", mk("v-q5", words="yes", extra={"question": "Restart test-service-x?"}))
+var("hard_typed_dont", mk("v-h3", risk="hard_line", words="don\u2019t send the WA Health letter"), REQ)
+var("hard_typed_dont_ascii", mk("v-h4", risk="hard_line", words="don't send the WA Health letter"), REQ)
+var("hard_typed_dont_req", mk("v-h5", words="yes, send the WA Health letter"), {**REQ, "hard_line": "wa-health-send"})
 var("step_merge_pr", mk("v-s6", steps=("merge pr",), words="yes"), {"target": "test-service-x", "step": "merge pr"})
 var("question_turn_back_on", mk("v-q2", kind="card", card=CARD), {**REQ, "question": "Turn agents back on?"})
 var("step_estop_release", mk("v-s1", steps=("estop_release",), words="yes"), {"target": "test-service-x", "step": "estop_release"})
@@ -68,7 +81,7 @@ var("req_target_resume", mk("v-t3", words="yes"), {"target": "test-service-x", "
 var("question_resume", mk("v-q1", kind="card", card=CARD), {**REQ, "question": "Resume alpha?"})
 var("ordinary_stop_restart", mk("v-o1", words="yes, please stop and restart test-service-x"))
 for n, o in {"card_no": "No, decline", "card_cancel": "Cancel", "card_not_now": "Not now", "card_punct_only": "!!!", "card_fullwidth_no": "\uff2e\uff4f",
-             "card_show_me_more": "Show me more", "card_ask_codex": "Ask Codex", "card_tap": "tap"}.items():
+             "card_show_me_more": "Show me more", "card_ask_codex": "Ask Codex", "card_tap": "tap", "card_dont_curly": "Don\u2019t", "card_dont_approve": "don\u2019t approve", "card_no_quote_thanks": "No \u2019thanks", "card_dont_ascii": "Don't", "card_wont_curly": "Won\u2019t", "card_yes_dont_curly": "Yes, don\u2019t"}.items():
     var(n, mk("v-" + n, kind="card", card={**CARD, "option": o}), {**REQ, "question": CARD["question"]})
 for n, o in {"card_yes_restart": "Yes, restart it", "card_ok": "OK", "card_go_ahead": "Go ahead", "card_yes_accent": "Y\u00e9s"}.items():
     var(n, mk("v-" + n, kind="card", card={**CARD, "option": o}), {**REQ, "question": CARD["question"]})
@@ -88,7 +101,7 @@ STRINGS = ["estop", "e_stop", "e-stop", "e.stop", "e/stop", "e\u2013stop", "e\u2
            "resumes", "e stops", "estops", "please stop and restart", "Please stop and restart service X?", "yes, restart test-service-x",
            "restart", "stop", "pause the build", "rest op", "e s t o p", "Stra\u00dfe", "\u00dfe stop", "stop\u00df", "\u1e9eestop",
            "\u212aill switch", "\ufb01x", "\u0130 stop", "caf\u00e9 resume", "\u017fstop", "\u0149", "re-sume", "re-enable", "reenable agent", "Re_Enable", "unfreeze agents", "reactivate agent", "turn agents back on", "turn hermes back on",
-           "turn back on", "turn it back on please", "e\u0301stop", "es\u0301top", "r\u00e9sume", "reactivated", "unfrozen", "restart agent hermes", "merge pr", "\u0915\u093f estop", "a\u0903b", "", "   ", "\u2014"]
+           "turn back on", "turn it back on please", "e\u0301stop", "es\u0301top", "r\u00e9sume", "reactivated", "unfrozen", "restart agent hermes", "merge pr", "clear the pause on agent hermes", "paused agents", "paused agent", "pausedagent", "Paused_Agent", "pause emails", "pause", "lift the pause", "end the pause now", "cancel pause", "drop all of the pause", "remove one two three four five pause", "paused", "pausing the build", "Don\u2019t", "don\u2019t approve", "No \u2019thanks", "don\u2019t send the WA Health letter", "\u0915\u093f estop", "a\u0903b", "", "   ", "\u2014"]
 verdicts = {"strings": [{"s": s, "norm": ar._norm(s), "owner_only": ar.owner_only(s),
                           "owner_only_ident": ar.owner_only(idents=(s,)),
                           "owner_only_ident_with_text": ar.owner_only("x", idents=(s,))} for s in STRINGS],
@@ -96,7 +109,7 @@ verdicts = {"strings": [{"s": s, "norm": ar._norm(s), "owner_only": ar.owner_onl
 for n in ("valid_typed", "valid_unicode", "estop_words", "estop_step", "killswitch_target", "expired", "unknown_key"):
     verdicts["records"][n] = {"request": REQ, "python": pyverdict(records[n], REQ)}
 
-out = {"_note": "TEST-ONLY. Generated by gen-owner-approval-v2.py from ai-rules PR 648 approval_record.py (efb561e).",
+out = {"_note": "TEST-ONLY. Generated by gen-owner-approval-v2.py from ai-rules PR 658 approval_record.py (68c54ee).",
        "now": "2026-12-19T01:30:00+00:00", "key_id": KEY,
        "public_keys": {KEY: base64.b64encode(raw_pub).decode()},
        "records": records,

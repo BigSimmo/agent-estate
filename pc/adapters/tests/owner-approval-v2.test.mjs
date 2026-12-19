@@ -151,6 +151,51 @@ test("resume synonyms and combining marks: norm and owner-only match Python; res
   }
 });
 
+test("PR 658: curly-apostrophe and quote negations on card options are refused like Python", () => {
+  for (const n of ["card_dont_curly", "card_dont_approve", "card_no_quote_thanks", "card_dont_ascii", "card_wont_curly", "card_yes_dont_curly"]) {
+    assert.equal(PV.records[n].python, "card-not-affirmative", n);
+    assert.equal(v(rec(n), PV.records[n].request).reason, "card-not-affirmative", n);
+  }
+  for (const s of ["Don\u2019t", "don\u2019t approve", "No \u2019thanks", "don\u2019t send the WA Health letter"]) {
+    assert.equal(v2Norm(s), PV.strings.find(x => x.s === s).norm, s);
+  }
+  // hard-line typed words containing "don\u2019t": Python does not negation-check typed words, so JS must agree (both verify)
+  for (const n of ["hard_typed_dont", "hard_typed_dont_ascii", "hard_typed_dont_req", "words_hard_dont"]) {
+    assert.equal(v(rec(n), PV.records[n].request).ok ? null : v(rec(n), PV.records[n].request).reason, PV.records[n].python, n);
+  }
+});
+
+test("PR 658: the record's own signed question counts toward owner-only", () => {
+  assert.equal(v(rec("record_question_owner_only")).reason, "estop-josh-only");
+  assert.equal(v(rec("record_question_pause")).reason, "estop-josh-only");
+  assert.equal(v(rec("record_question_benign")).ok, true);
+  for (const n of ["record_question_owner_only", "record_question_pause", "record_question_benign"]) {
+    assert.equal(v(rec(n), PV.records[n].request).ok ? null : v(rec(n), PV.records[n].request).reason, PV.records[n].python, n);
+  }
+});
+
+test("PR 658: pause wording and the pausedagent fused identifier are owner-only; pause emails is not", () => {
+  for (const s of ["clear the pause on agent hermes", "paused agents", "paused agent", "pausedagent", "Paused_Agent", "lift the pause",
+    "end the pause now", "cancel pause", "drop all of the pause"]) {
+    const x = PV.strings.find(y => y.s === s);
+    assert.equal(ownerOnlyV2([s], []), x.owner_only, `text ${s}`);
+    assert.equal(ownerOnlyV2([], [s]), x.owner_only_ident, `ident ${s}`);
+    assert.equal(x.owner_only_ident, true, s);
+  }
+  assert.equal(ownerOnlyV2(["pausedagent"], []), false);   // fused check is for identifiers only (same as Python)
+  for (const s of ["pause emails", "pause", "paused", "pausing the build", "remove one two three four five pause"]) {
+    const x = PV.strings.find(y => y.s === s);
+    assert.equal(ownerOnlyV2([s], []), x.owner_only, s);
+  }
+  for (const n of ["words_clear_pause_hermes", "words_paused_agents", "words_lift_pause", "step_pausedagent", "step_Paused_Agent", "target_paused_agents"]) {
+    assert.equal(v(rec(n), PV.records[n].request).reason, "estop-josh-only", n);
+  }
+  for (const n of ["words_pause_emails", "step_pause_emails"]) {
+    assert.equal(PV.records[n].python, null, n);
+    assert.equal(v(rec(n), PV.records[n].request).ok, true, n);
+  }
+});
+
 // --- run prompt (records signed here with a throwaway test key; scope is the run's issue and the fixed run step) ---
 const kp = generateKeyPairSync("ed25519");
 const rawPub = kp.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
