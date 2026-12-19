@@ -21,6 +21,7 @@ function makeKinds(spec) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-kinds-'));
   const files = {
     pass: kind(res('pass')),
+    'paperclip-age': kind(res('paperclip')),
     fail: kind(`return { kind: 'fail', ok: false, files: 0, msElapsed: 0, reason: 'bad' };`),
     throw: kind(`throw new Error('boom');`),
     skip: kind(`return { kind: 'skip', ok: true, files: 0, msElapsed: 0, skipped: true, reason: 'no tool' };`),
@@ -61,6 +62,15 @@ test('--only filters kinds', async () => {
   const r = await runGate({ kindsDir: makeKinds(['pass', 'fail']), only: ['pass'] });
   assert.equal(r.kinds.length, 1);
   assert.equal(r.ok, true);
+});
+
+test('CLI: --only accepts the kind name, file name, or both', () => {
+  const d = makeKinds(['paperclip-age', 'fail']);
+  for (const name of ['paperclip', 'paperclip-age', 'paperclip,paperclip-age']) {
+    const result = spawnSync(process.execPath, [RUN, '--kinds-dir', d, '--only', name], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout);
+    assert.deepEqual(JSON.parse(result.stdout).kinds.map(({ kind }) => kind), ['paperclip']);
+  }
 });
 
 test('timeout fails a slow kind', async () => {
