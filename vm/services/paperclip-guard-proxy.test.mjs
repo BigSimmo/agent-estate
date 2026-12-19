@@ -2,6 +2,7 @@
 // sensitive-patterns.json staged under vm/services/vendor/ (excluded from the deployment snapshot).
 // Without them it is skipped. The validator test is portable.
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -354,6 +355,16 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
     { description: masked },
     { method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: masked } } },
   ]);
+});
+
+test('a rejected upgrade handles a socket error while sending the response', { skip: !vendorStaged }, async () => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const proxy = createGuardProxyServer({ boardUserId: 'josh' });
+  const socket = new EventEmitter();
+  socket.end = () => socket.emit('error', new Error('synthetic reset'));
+  socket.destroy = () => { socket.destroyed = true; };
+  proxy.emit('upgrade', {}, socket);
+  assert.equal(socket.destroyed, true);
 });
 
 async function boardFixture(t, options = {}) {

@@ -771,6 +771,7 @@ export function createGuardProxyServer(userOptions = {}) {
 
   // SSE remains available over normal GET. No authenticated read-only upgrade protocol is defined.
   server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => socket.destroy());
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
 
