@@ -35,8 +35,11 @@ Each record needs a `name` and a `source`. Agent and project records can link to
   cadence. Check-in evidence and scheduling remain with the runtime owner.
 - Gemini CLI and Copilot CLI registry records are archived under
   `retired-agents/`; neither appears in active views. The installed
-  configurations are outside this move. Grok Bot stays listed as paused
-  with its documented recovery path under JOSA-932. Antigravity stays active.
+  configurations are outside this move. Grok Bot and Antigravity are full
+  workers under the agent contract and parked while credits are unavailable
+  (JOSA-991). The dashboard and Paperclip projections retain both rows.
+  The Hub check roster excludes parked workers. Keep Grok Bot's JOSA-932
+  recovery prerequisites when preparing its return.
 
 ## Inventory and existing consumers
 

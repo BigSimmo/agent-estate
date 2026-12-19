@@ -2,6 +2,7 @@
   "name": "grokbot",
   "source": "Paperclip company inventory, 2026-12-19 AWST",
   "paperclipId": "fdde17aa-4e47-44b7-b032-53889560cf1b",
-  "status": "paused",
+  "status": "parked",
+  "role": "worker",
   "recovery": "JOSA-932: verify runner connectivity, own vault access, rule pull, Hub check-in and a Paperclip receipt before resuming."
 }

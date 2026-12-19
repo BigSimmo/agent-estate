@@ -46,7 +46,7 @@ def load_registry():
                 raise ValueError(f"{path}: missing name or source")
             allowed = {"name", "source"}
             allowed |= {
-                "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
+                "agents": {"paperclipId", "status", "role", "recovery", "expectedVersion"},
                 "projects": {"paperclipId"},
                 "connections": {"owner", "signInMethod", "expiresOn", "clients"},
                 "credentials": {"owner", "signInMethod", "expiresOn"},
@@ -57,6 +57,10 @@ def load_registry():
             }.get(kind, set())
             if item.keys() - allowed:
                 raise ValueError(f"{path}: unknown fields")
+            if kind == "agents" and item.get("status") == "parked" and (
+                item.get("role") != "worker" or "paperclipId" not in item
+            ):
+                raise ValueError(f"{path}: a parked worker needs a Paperclip identity")
             if "expectedVersion" in item and (
                 not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
             ):
@@ -135,7 +139,8 @@ def hub_checks(registry):
     return {
         "agents": [
             {"id": agent["id"], "expectedVersion": agent["expectedVersion"]}
-            for agent in registry["agents"] if "expectedVersion" in agent
+            for agent in registry["agents"]
+            if "expectedVersion" in agent and agent.get("status") != "parked"
         ],
         "connections": [connection["id"] for connection in registry["connections"]],
         "expiries": [
@@ -149,7 +154,7 @@ def hub_checks(registry):
 def dashboard_item(kind, item):
     fields = ["id", "name"]
     if kind == "agents":
-        fields.append("status")
+        fields.extend(("status", "role"))
     if kind == "connections":
         fields.extend(("signInMethod", "expiresOn"))
     if kind == "browser-routes":

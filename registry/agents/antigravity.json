@@ -1,5 +1,7 @@
 {
   "name": "antigravity",
   "source": "Paperclip company inventory, 2026-12-19 AWST",
-  "paperclipId": "a2ea37c4-b712-47e9-9b70-55e111eed6f8"
+  "paperclipId": "a2ea37c4-b712-47e9-9b70-55e111eed6f8",
+  "status": "parked",
+  "role": "worker"
 }
