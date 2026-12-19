@@ -23,6 +23,7 @@ import {
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
+import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
 
 // JOSA-560: this adapter also runs on the Linux cloud VM. There the "shell" is node itself, the dispatch script is
 // dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), and there is no inbox fallback (ask-cloud) or approval relay
@@ -543,7 +544,14 @@ export async function runHermesCloud() {
 
   // A missing receipt is not evidence of no submission. Check before routing.
   let journal;
+  let guardRetry;
   let releaseReservation;
+  const stopAtGuardCap = async () => {
+    if (!guardRetry?.capped()) return;
+    const raised = await guardRetry.escalate(paperclipFetch);
+    if (!raised) process.stderr.write("[run-hermes-cloud] Dispatch capped; Paperclip escalation not confirmed.\n");
+    process.exit(raised ? 0 : 2);
+  };
   const park = () => {
     process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
     process.exit(1);
@@ -552,6 +560,8 @@ export async function runHermesCloud() {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
       if (journal.occupied()) park();
+      guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
+      await stopAtGuardCap();
     }
   } catch { park(); }
   const reserve = async (transport, planId) => {
@@ -559,6 +569,11 @@ export async function runHermesCloud() {
     try {
       releaseReservation = journal.reserve(transport, planId);
       if (!releaseReservation) park();
+      // Check again under the same lock used to record definitive refusals.
+      if (guardRetry?.capped()) {
+        releaseReservation();
+        await stopAtGuardCap();
+      }
       if (!reviewWake) {
         // A concurrent wrapper may have handed off a pending run while this
         // wake was checking transport health. Recheck under our reservation.
@@ -754,7 +769,10 @@ export async function runHermesCloud() {
   // "did not return a verified result". The filter itself is unchanged: nothing more or less is blocked.
   if (!pendingDispatch && useApi && receipt?.transport === "guard" && receipt?.blocked) {
     // Explicit pre-submit refusal, not an ambiguous transport failure.
-    try { releaseReservation?.(); } catch { park(); }
+    try {
+      guardRetry?.recordRefusal();
+      releaseReservation?.();
+    } catch { park(); }
     const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
     process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);
     // Mark the issue blocked and exit 0 once reported for this explicit guard disposition: a failed (non-zero) run
@@ -767,7 +785,8 @@ export async function runHermesCloud() {
           { wakeReason: brief.wakeReason },
         )
       : false;
-    const exitCode = reported ? 0 : 2;
+    const escalated = !guardRetry?.capped() || await guardRetry.escalate(paperclipFetch);
+    const exitCode = reported && escalated ? 0 : 2;
     recordBridgeTelemetry({
       adapter: "run-hermes-cloud",
       model: "hermes-cloud",
