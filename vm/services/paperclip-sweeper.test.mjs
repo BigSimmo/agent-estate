@@ -732,9 +732,11 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
     notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true, asOf: '2026-12-12T22:00:00Z' } };
   await sweepOnce({ ...input, nowMs: nowMs - 1 });
-  assert.deepEqual(writes(), []);
+  // JOSA-999 I88: JOSA-17 is done without proof, so the first sweep reopens it (once); the brief itself writes nothing early.
+  const reopen = [['PATCH', '/api/issues/17']];
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), reopen);
   const preview = await sweepOnce({ ...input, dryRun: true });
-  assert.deepEqual(writes(), []);
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), reopen);
   const first = await sweepOnce(input);
   assert.equal(first.morningBrief, preview.morningBrief);
   assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
@@ -755,7 +757,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.match(body, /Held for review\n- None\n/);
   assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
   await sweepOnce(input);
-  assert.deepEqual(writes().map(([method, url]) => [method, url]), [['PUT', route]]);
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), [...reopen, ['PUT', route]]);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
@@ -1376,5 +1378,44 @@ test('"Agent in error" alert auto-close re-checks lock and lease just before wri
   const report = await sweepOnce({ ...input, nowMs: at('05:20:00') + 31 * 60 * 1000 });
   assert.deepEqual(report.alertAutoClosed, []);
   assert.deepEqual(report.alertAutoCloseFailures, [{ id: 'alert', reason: 'execution_locked' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('JOSA-999 I88: a recently done agent task with no [PROOF] comment is reopened once, with one comment', async (t) => {
+  const done = { id: 'nop', identifier: 'JOSA-951', title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' };
+  const proofId = '11111111-2222-3333-4444-555555555555';
+  const withProof = { ...done, id: 'yes', identifier: 'JOSA-952' };
+  const old = { ...done, id: 'old', identifier: 'JOSA-1', completedAt: '2026-12-11T00:00:00Z' };
+  const comments = {
+    '/api/issues/nop/comments': [{ id: '99999999-2222-3333-4444-555555555555', authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: 'all done' }],
+    '/api/issues/yes/comments': [{ id: proofId, authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }],
+  };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done, withProof, old] : [],
+    ...comments,
+    '/api/issues/nop': { ...done, status: 'todo' },
+  });
+  const input = { ...options, writerKey: 'synthetic' };
+  const dry = await sweepOnce({ ...input, dryRun: true });
+  assert.deepEqual(dry.doneWithoutProof, ['nop']);
+  assert.deepEqual(writes(), []);
+  const report = await sweepOnce(input);
+  assert.deepEqual(report.doneWithoutProof, ['nop']);
+  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /\[PROOF\]/.test(body.comment)]), [['PATCH', '/api/issues/nop', 'todo', true]]);
+  // Same completion is never reopened twice.
+  assert.deepEqual((await sweepOnce(input)).doneWithoutProof, []);
+  assert.equal(writes().length, 1);
+});
+
+test('JOSA-999 I88: unreadable comments or no writer credential never reopen anything', async (t) => {
+  const done = { id: 'nop', identifier: 'JOSA-951', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done] : [],
+    '/api/issues/nop/comments': { statusCode: 500 },
+  });
+  const failed = await sweepOnce({ ...options, writerKey: 'synthetic' });
+  assert.deepEqual(failed.doneWithoutProof, []);
+  assert.equal(failed.doneWithoutProofFailures[0].id, 'nop');
+  await sweepOnce(options);
   assert.deepEqual(writes(), []);
 });
