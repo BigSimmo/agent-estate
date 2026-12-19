@@ -100,3 +100,12 @@ test("error class never carries message text", () => {
   assert.equal(errorClassOf(new Error("secret words")), "EXCEPTION");
   assert.equal(errorClassOf({ status: "completed" }), null);
 });
+
+test("a clean poll clears a past error class", async () => {
+  const { HubCheckin } = await import("../hub-checkin.mjs");
+  const c = new HubCheckin({ env: {}, fetchFn: async () => ({ ok: true }) });
+  c.record({ status: "poll_error", statusCode: 503 });
+  assert.equal(c.payload(Date.now()).status, "warn");
+  c.record({ status: "idle" });
+  assert.equal(c.payload(Date.now()).status, "ok");
+});

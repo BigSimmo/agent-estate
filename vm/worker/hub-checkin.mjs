@@ -63,7 +63,7 @@ export class HubCheckin {
     if (result?.leaseId && !NOT_A_RUN.has(result.status)) this.started += 1;
     if (result?.closed === true) this.finished += 1;
     const cls = errorClassOf(result);
-    if (cls) this.lastError = cls;
+    this.lastError = cls; // a clean poll clears a past error, so status returns to ok
   }
 
   /** Fire and forget: returns at once; a send happens when the interval has passed. */
