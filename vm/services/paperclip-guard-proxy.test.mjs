@@ -6,7 +6,8 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import {
-  findStoredAssigneeProof, isCompletionProof, storedAssigneeProofRefusal, textHasValidProof,
+  findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
+  textHasValidProof,
 } from './paperclip-ops-common.mjs';
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
@@ -185,4 +186,98 @@ test('guard accepts status-only automation closure only with stored assignment-s
     assert.equal((await close()).status, 409);
   }
   assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }, { status: 'done' }]);
+});
+
+// JOSA-804 (19 Dec 2026): a comment on a cancelled issue woke the agent and its run report re-blocked it.
+const humanCancel = { action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-19T03:34:34Z', details: { status: 'cancelled' } };
+
+test('terminal status refusal: only the human may change a cancelled/done issue or their latest terminal decision', () => {
+  const agentEvent = { action: 'issue.updated', actorType: 'agent', createdAt: '2026-12-19T03:40:10Z', details: { status: 'blocked' } };
+  assert.equal(terminalStatusRefusal({ status: 'cancelled' }, 'blocked'), 'issue_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'done' }, 'todo'), 'issue_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'cancelled' }, 'cancelled'), null);
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, undefined), null);
+  assert.equal(terminalStatusRefusal(null, 'blocked'), 'issue_status_unverified');
+  // Core moved the cancelled issue to in_progress on the comment wake: the human's cancel still stands.
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [humanCancel, agentEvent]), 'human_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', null), 'issue_status_unverified');
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', undefined), null);
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [agentEvent]), null);
+  // A later human reopen (to todo) lifts the hold.
+  const reopen = { ...humanCancel, createdAt: '2026-12-19T05:00:00Z', details: { changes: { status: { from: 'cancelled', to: 'todo' } } } };
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [humanCancel, reopen]), null);
+  assert.deepEqual(latestHumanStatusChange([humanCancel, reopen, agentEvent])?.status, 'todo');
+  assert.equal(latestHumanStatusChange([agentEvent]), null);
+});
+
+test('guard refuses agent status changes on cancelled/done issues and lets the board through', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  let issue = { id: 'issue', companyId: 'company', status: 'cancelled', assigneeAgentId: 'agent' };
+  let activity = [humanCancel];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = {};
+    if (req.method === 'PATCH' || req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ method: req.method, path: url.pathname, body: JSON.parse(Buffer.concat(chunks) || '{}') });
+      body = issue;
+    } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
+      body = { id: 'agent' };
+    } else if (url.pathname === '/api/issues/issue/activity') {
+      // The proxy reads activity with the board key, never the agent's own key.
+      if (req.headers.authorization !== 'Bearer board-key-fixture') res.statusCode = 403;
+      else if (activity === null) res.statusCode = 503;
+      body = activity ?? {};
+    } else if (url.pathname === '/api/issues/issue/comments' || url.pathname === '/api/issues/issue/children') {
+      body = [];
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else {
+      res.statusCode = 404;
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const warn = t.mock.method(console, 'warn', () => {});
+  const send = (key, body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  // Agent reopening / re-blocking a cancelled issue is refused with a reason, and logged.
+  const reblock = await send('agent-key', { status: 'blocked', comment: 'Run reported blocked' });
+  assert.equal(reblock.status, 409);
+  assert.deepEqual(await reblock.json().then(({ error, reason, currentStatus }) => ({ error, reason, currentStatus })),
+    { error: 'status_change_refused', reason: 'issue_terminal_status', currentStatus: 'cancelled' });
+  assert.match(warn.mock.calls.at(-1).arguments[0], /refused agent status change on issue issue: issue_terminal_status/);
+  assert.equal((await send('agent-key', { status: 'todo' })).status, 409);
+  assert.equal((await send('agent-key', {}, '/api/issues/issue/checkout', 'POST')).status, 409);
+  issue = { ...issue, status: 'done' };
+  assert.equal((await send('agent-key', { status: 'in_progress' })).status, 409);
+  // A comment-only PATCH (no status) on a terminal issue still goes through.
+  assert.equal((await send('agent-key', { comment: 'note' })).status, 200);
+  // The board may reopen.
+  assert.equal((await send('board-key-fixture', { status: 'todo' })).status, 200);
+
+  // Core moved the cancelled issue to in_progress on the comment wake: the human's cancel still stands.
+  issue = { ...issue, status: 'in_progress' };
+  const afterWake = await send('agent-key', { status: 'blocked' });
+  assert.equal(afterWake.status, 409);
+  assert.equal((await afterWake.json()).reason, 'human_terminal_status');
+  // Activity unreadable: the status field fails closed.
+  activity = null;
+  const unverified = await send('agent-key', { status: 'blocked' });
+  assert.equal(unverified.status, 409);
+  assert.equal((await unverified.json()).reason, 'issue_status_unverified');
+  // Ordinary agent status changes are unaffected.
+  activity = [];
+  assert.equal((await send('agent-key', { status: 'blocked' })).status, 200);
+  assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
 });

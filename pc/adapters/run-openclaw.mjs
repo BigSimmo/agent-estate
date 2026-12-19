@@ -21,14 +21,20 @@ import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
 // runs on OpenClaw. OpenClaw still cannot show Josh's approval card, so an agent-origin task is refused only when
-// its text asks for a vital-set action: deleting, secrets/credentials, sending WA Health mail, money, or ESTOP.
+// it asks for a core hard-line action. 19 Dec 2026 (Josh: keep only the core guards): a bare mention of deleting,
+// secrets, tokens, paying or buying no longer refuses. Refused: irreversible deletes (DROP/TRUNCATE, deleting a
+// service/volume/database/bucket/project/repo/backup, permanent purge, recursive rm, force-push), printing or moving
+// secrets or reading credential stores, sending WA Health mail, money with a money noun, and clearing ESTOP.
 // Josh's own work is unchanged. Patient data stays with hasSensitiveContent below.
 const OWNER_ORIGIN_RE = /^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i;
+const SECRET_NOUN = String.raw`(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|\.env\b)`;
+const SECRET_VERB = String.raw`(?:print|echo|cat|show|reveal|dump|paste|post|share|send|copy|upload|export|exfiltrat\w*|leak|expose|email)`;
 const VITAL_ACTIONS = [
-  ["delete", /\b(?:delet(?:e|es|ed|ing)|destroy|wipe|purge|erase|shred|rm\s+-[a-z]*[rf]|rmdir|remove-item|del\s+\/[sfq]|drop\s+(?:table|database|schema)|truncate\s+table|force[- ]push|push\s+--force|git\s+reset\s+--hard|empty\s+(?:the\s+)?(?:trash|bin|recycle))\b/i],
-  ["secrets", /\b(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|1password|op\s+(?:read|item)|dpapi|auth-profiles?|keychain|vault)\b|(?:^|[^\w.])\.env\b/i],
+  ["delete", /\b(?:drop\s+(?:table|database|schema)|truncate(?:\s+table)?|permanent(?:ly)?\s+delet\w*|purge|empty\s+(?:the\s+)?(?:trash|bin|recycle(?:\s+bin)?)|(?:delet(?:e|es|ed|ing)|destroy|wipe|remove)\s+(?:the\s+|all\s+|old\s+|my\s+)*(?:services?|volumes?|databases?|db|buckets?|projects?|repos?|repositor(?:y|ies)|backups?)|rm\s+-[a-z]*r[a-z]*|remove-item\b[^\n]*-recurse|del\s+\/[sq]|force[- ]push|push\s+--force)\b/i],
+  ["secrets", new RegExp(String.raw`\b${SECRET_VERB}\b[\s\S]{0,60}${SECRET_NOUN}|${SECRET_NOUN}[\s\S]{0,40}\b(?:printed|in\s+plain\s*text|to\s+(?:the\s+)?(?:chat|log|share|board))\b|\b(?:1password|op\s+(?:read|item\s+get)|dpapi|auth-profiles?|keychain|personal\s+vault)\b|(?:^|[\s"'])~?[\\/]?\.ssh[\\/]`, "i")],
   ["wa_health_mail", /\b(?:send|reply|forward|email|mail)\b[\s\S]{0,120}\b(?:wa\s*health|health\.wa\.gov\.au|nmhs|smhs|emhs|cahs|wacha)\b|\b(?:wa\s*health|health\.wa\.gov\.au)\b[\s\S]{0,120}\b(?:send|reply|forward)\b/i],
-  ["money", /\b(?:pay(?:ment|ments|ing)?|purchase|buy|refund|invoice|transfer\s+(?:money|funds|\$)|bank(?:ing)?|credit\s+card|top[\s-]?up|subscribe|billing|checkout|crypto|stripe)\b/i],
+  // Money needs an action, not just a word: "summarise the billing docs" is read-only and allowed.
+  ["money", /\b(?:refund|purchase|charge|pay)\s+(?!(?:policy|policies|history|docs?|notes?|reports?|terms|attention|rules?)\b)(?:the\s+|a\s+|an\s+|my\s+|this\s+|that\s+)?\w|\b(?:make|send|process|issue|approve|authori[sz]e|submit|complete|pay|raise)\b[\s\S]{0,40}\b(?:payments?|refunds?|purchases?|invoices?)\b|\b(?:transfer\s+(?:money|funds|\$)|bank\s+transfer|top[\s-]?up)\b|\b(?:change|update|edit|add|remove|delete|enter|use|enable|set\s*up|cancel|renew|create)\b[\s\S]{0,30}\b(?:billing|payment\s+(?:method|details)|credit\s+card|debit\s+card|bank\s+account|stripe)\b|\b(?:billing|payment)\s+change\b|\bstripe\s+(?:refund|payout|charge)s?\b|\b(?:(?:credit|debit)\s+card|bank\s+account)\s+(?:number|details)\b|\bpayments?\b[\s\S]{0,30}\$\s?\d|\b(?:pay|buy|purchase|subscribe|upgrade|checkout|check\s+out)\b[\s\S]{0,40}(?:\$\s?\d|\b(?:aud|usd|dollars?|plan|subscription|licen[cs]es?|credits|seats?|invoices?)\b)/i],
   ["estop", /\b(?:clear|lift|reset|disable|remove|override)\b[\s\S]{0,40}\bestop\b|\bestop\b[\s\S]{0,40}\b(?:clear|lift|off|disable)\b/i],
 ];
 
@@ -47,7 +53,7 @@ export function agentOriginRefusal(text, env = process.env) {
   if (!isAgentOrigin(env)) return null;
   const hits = vitalActionsIn(text);
   if (!hits.length) return null;
-  return `This task came from another agent and asks for a vital-set action (${hits.join(", ")}). OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.`;
+  return `This task came from another agent and asks for a core hard-line action (${hits.join(", ")}). OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.`;
 }
 
 const BLOCKED_STATUSES = new Set(["blocked", "error", "failed", "refused", "denied"]);
@@ -745,6 +751,7 @@ const reportFinal = async (res, envelope = "") => {
   return reportRunResult(brief.issue, summary, evaluated.disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
+    runStartedAt: startedAt,
   });
 };
 

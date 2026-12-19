@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { evaluateJobs, formatOverview, parseDirectory, runAutomationCheck, loadRegister, staleIssueTitle } from './paperclip-automation-checker.mjs';
+import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
+  DEFAULT_DOC_KEYS } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -44,7 +46,7 @@ test('observes actual Edge inbox completion and ignores manual or future timesta
 test('checks the Edge pulse independently when the directory is unavailable', async () => {
   const id = 'edge-hub-inbox-drain';
   const report = await runAutomationCheck({
-    call: async () => ({ statusCode: 503 }), companyPath: '/api/companies/test', issues: [],
+    call: async () => ({ statusCode: 503 }), companyPath: '/api/companies/test', issues: [], projectId: 'ops',
     agentsById: new Map(), register: { jobs: [job(id), job('directory-only')] },
     hubIssueId: 'hub', nowMs: NOW, dryRun: true, request: async () => new Response(null, { status: 503 }),
   });
@@ -72,8 +74,8 @@ function fakePaperclip({ directory, issues = [] }) {
   const calls = [];
   const call = async (method, route, body) => {
     calls.push({ method, route, body });
-    if (method === 'GET' && route.endsWith('/documents/schedule-directory')) return { statusCode: 200, json: { body: directory } };
     if (method === 'GET' && route.endsWith('/documents/overview')) return { statusCode: 404, json: {} };
+    if (method === 'GET' && route.includes('/documents/')) return { statusCode: 200, json: { body: directory } };
     return { statusCode: 200, json: {} };
   };
   return { call, calls };
@@ -82,6 +84,56 @@ const args = (extra) => ({ companyPath: '/api/companies/c', register, hubIssueId
   agentsById: new Map([['a1', { id: 'a1', name: 'Codex' }]]), ...extra });
 const dirText = `| id | last |\n|---|---|\n| fresh | ${iso(10)} |\n| old | ${iso(300)} |`;
 
+test('Local Chats uses its scheduled receipt independently of the daily directory', async () => {
+  const id = 'codex-refresh-local-chats';
+  const issue = { id: 'receipt-issue', identifier: 'JOSA-722', responsibleUserId: 'owner' };
+  const receipt = (minutes, fields = {}) => ({ issueId: issue.id, origin: 'comment', authorType: 'user',
+    authorUserId: issue.responsibleUserId, createdAt: iso(minutes),
+    body: 'Desktop completed. Dot reported takeover.\n\n💻 Codex scheduled refresh', ...fields });
+  const falseReceipts = [receipt(2, { authorUserId: 'someone-else' }), receipt(3, { deletedAt: iso(0) }),
+    receipt(4, { body: 'Manual check' }), receipt(5, { issueId: 'another-issue' }), receipt(-1)];
+  const register = { jobs: [job(id, { maxGapMinutes: 360 }), job('fresh')] };
+  const run = (comments, directoryStatus = 200) => runAutomationCheck(args({
+    register, dryRun: true, issues: [{ id: 'alert', title: staleIssueTitle(id), status: 'in_progress' }],
+    call: async (_method, route) => {
+      if (route === '/api/issues/JOSA-722') return { statusCode: 200, json: issue };
+      if (route === '/api/issues/receipt-issue/comments?order=desc&limit=20') {
+        return comments ? { statusCode: 200, json: comments } : { statusCode: 503 };
+      }
+      return { statusCode: directoryStatus, json: { body: `${dirText}\n| ${id} | ${iso(1)} |` } };
+    },
+  }));
+  const fresh = await run([...falseReceipts, receipt(30)], 503);
+  assert.equal(fresh.results[0].lastEvidenceAt, iso(30));
+  assert.deepEqual(fresh.closed, [id]);
+  const stale = await run([...falseReceipts, receipt(361)]);
+  assert.equal(stale.results.find((entry) => entry.id === id).lastEvidenceAt, iso(361));
+  assert.deepEqual(stale.stale, [id]);
+  assert.deepEqual(stale.closed, []);
+  const unavailable = await run(null);
+  assert.deepEqual(unavailable.failures, [{ id, reason: 'scheduled receipt source unreadable' }]);
+  assert.deepEqual(unavailable.results.map((entry) => entry.id), ['fresh']);
+});
+
+test('stale recurrence reuses newest closed record; multiple live matches are held', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const rows = ['done', 'done'].map((status, i) => ({ id: `old${i}`, issueNumber: i, status, title: staleIssueTitle('old'), projectId: 'ops', description: 'Automation `old` has no fresh evidence.' }));
+  const live = ['todo', 'blocked'].map((status, i) => ({ id: `live${i}`, status, title: staleIssueTitle('fresh') }));
+  const report = await runAutomationCheck(args({ call: f.call, issues: [...rows, ...live], dryRun: false }));
+  assert.ok(f.calls.some(x => x.route === '/api/issues/old1' && x.body.status === 'todo'));
+  assert.deepEqual(report.created, ['never']);
+  assert.ok(!f.calls.some(x => x.route.includes('/live')));
+  assert.ok(report.failures.some(x => x.id === 'fresh'));
+});
+
+test('no project, no creation', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const r = await runAutomationCheck(args({ call: f.call, issues: [], projectId: null, dryRun: false }));
+  assert.deepEqual(r.created, []);
+  assert.ok(r.failures.some(x => x.id === 'old'));
+  assert.ok(!f.calls.some(x => x.method === 'POST'));
+});
+
 test('creates one issue per stale job under Agent Ops for the owner, then dedupes', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: false });
@@ -89,7 +141,8 @@ test('creates one issue per stale job under Agent Ops for the owner, then dedupe
   const post = f.calls.find((c) => c.method === 'POST' && c.body.title === staleIssueTitle('old'));
   assert.equal(post.body.projectId, 'ops');
   assert.equal(post.body.assigneeAgentId, 'a1');
-  assert.ok(f.calls.some((c) => c.method === 'PUT' && c.route.endsWith('/documents/overview')));
+  assert.ok(f.calls.some((c) => c.method === 'PUT' && c.route.endsWith('/documents/automation-freshness')));
+  assert.ok(!f.calls.some((c) => c.method === 'PUT' && c.route.endsWith('/documents/overview')));
   // second pass with the issues now open: no new POST
   const open = ['old', 'never'].map((id) => ({ id: `i-${id}`, title: staleIssueTitle(id), status: 'todo', description: 'x' }));
   const f2 = fakePaperclip({ directory: dirText });
@@ -106,6 +159,58 @@ test('auto-closes the issue when the job is fresh again', async () => {
   const patch = f.calls.find((c) => c.method === 'PATCH');
   assert.equal(patch.body.status, 'done');
   assert.match(patch.body.comment, /fresh evidence/);
+  // The VM guard refuses a done close without structured [PROOF] (HTTP 422 missing_issue_wide_proof).
+  assert.equal(textHasValidProof(patch.body.comment).valid, true);
+});
+
+test('cancels, not completes, the issue of a paused job', async () => {
+  const paused = { ...register, jobs: register.jobs.map((j) => (j.id === 'old' ? { ...j, status: 'paused' } : j)) };
+  const f = fakePaperclip({ directory: dirText });
+  const open = [{ id: 'i-old', title: staleIssueTitle('old'), status: 'todo' }];
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: open }), register: paused, dryRun: false });
+  assert.deepEqual(r.closed, ['old']);
+  const patch = f.calls.find((c) => c.method === 'PATCH' && c.route.includes('i-old'));
+  assert.equal(patch.body.status, 'cancelled');
+  assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
+});
+
+test('cancels, not completes, the issue of a job removed from the register', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const open = [{ id: 'i-gone', title: staleIssueTitle('gone'), status: 'todo' }];
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: open }), dryRun: false });
+  assert.deepEqual(r.closed, ['gone']);
+  const patch = f.calls.find((c) => c.method === 'PATCH' && c.route.includes('i-gone'));
+  assert.equal(patch.body.status, 'cancelled');
+});
+
+test('Atlas waits for its first evidence deadline and keeps existing alerts open until evidence arrives', async () => {
+  const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const id = 'codex-weekly-atlas-review';
+  const atlas = reg.jobs.find((j) => j.id === id);
+  const due = Date.parse(atlas.firstEvidenceDueAt);
+  assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
+  const monitored = { jobs: [atlas, job('fresh')] };
+  const directory = (last) => [
+    '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+    '|---|---|---|---|---|---|',
+    `| fresh | Other job | Daily | Active | ${iso(5)} | — |`,
+    `| Codex f03cd94b7614f305 | Weekly AI Productivity Atlas review | Weekly MO 08:00 | Active | ${last} | 2026-12-21 08:01 |`,
+  ].join('\n');
+  const open = [{ id: 'atlas-alert', title: staleIssueTitle(id), status: 'in_progress', description: 'original alert' }];
+  const check = (nowMs, last, issues) => runAutomationCheck({
+    ...args({ call: fakePaperclip({ directory: directory(last) }).call, issues }),
+    nowMs, register: monitored, dryRun: true,
+  });
+  const pending = await check(NOW, '—', open);
+  assert.equal(pending.results[0].state, 'awaiting-first-evidence');
+  assert.match(pending.overview, /codex-weekly-atlas-review.*first evidence due/);
+  assert.deepEqual([...pending.created, ...pending.updated, ...pending.closed], []);
+  const overdue = await check(due, '—', []);
+  assert.ok(overdue.created.includes(id));
+  const fresh = await check(due, '2026-12-21 08:01', open);
+  assert.ok(fresh.closed.includes(id));
+  const later = await check(due + 8 * 24 * 60 * 60 * 1000, '2026-12-21 08:01', []);
+  assert.ok(later.created.includes(id));
 });
 
 test('dry run and missing writer credential write nothing', async () => {
@@ -122,7 +227,7 @@ test('dry run and missing writer credential write nothing', async () => {
 
 test('PHI filter blocks a write whose text carries patient detail', async () => {
   const reg = { hubIssue: 'JOSA-770', jobs: [job('x', { purpose: 'UMRN 1234567 patient John Smith DOB 01/02/1960 diagnosis schizophrenia' })] };
-  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
+  const f = fakePaperclip({ directory: `| x | ${iso(500)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: reg, dryRun: false });
   assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
   assert.ok(r.failures.some((x) => x.reason === 'phi_filter'));
@@ -147,8 +252,8 @@ test('sweepOnce wires the check in as a dry run without writes', async () => {
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     res.setHeader('content-type', 'application/json');
-    if (req.url.includes('/documents/schedule-directory')) return res.end(JSON.stringify({ body: dirText }));
-    if (req.url.includes('/issues')) return res.end(JSON.stringify([{ id: 'hub', identifier: 'JOSA-770', status: 'todo', title: 'Automation Hub', updatedAt: new Date(NOW).toISOString() }]));
+    if (req.url.includes('/documents/') && !req.url.includes('/documents/overview')) return res.end(JSON.stringify({ body: dirText }));
+    if (req.url.includes('/issues')) return res.end(JSON.stringify([{ id: 'hub', identifier: 'JOSA-770', projectId: 'ops', status: 'todo', title: 'Automation Hub', updatedAt: new Date(NOW).toISOString() }]));
     res.end('[]');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -169,7 +274,7 @@ test('empty or unparseable directory is skipped, not a burst of stale issues', a
 
 test('new stale issues are capped per pass', async () => {
   const many = { hubIssue: 'JOSA-770', jobs: Array.from({ length: 12 }, (_, i) => job(`j${i}`)) };
-  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
+  const f = fakePaperclip({ directory: `| j0 | ${iso(500)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: many, dryRun: false });
   assert.equal(r.created.length, 5);
   assert.ok(r.failures.some((x) => x.reason === 'create cap reached'));
@@ -189,4 +294,153 @@ test('an empty register is refused', async () => {
   const f = join(mkdtempSync(join(tmpdir(), 'reg-')), 'r.json');
   writeFileSync(f, JSON.stringify({ jobs: [] }));
   assert.throws(() => loadRegister(f), /empty/);
+});
+
+// Synthetic fixtures shaped like the live JOSA-770 split documents (19 Dec 2026). No real data.
+const perth = (minAgo) => {
+  const d = new Date(NOW - minAgo * 60000 + 8 * 3600000).toISOString();
+  return `${d.slice(0, 10)} ${d.slice(11, 16)}`;
+};
+const liveAgents = [
+  '# Schedule directory · agents',
+  `**${perth(0)} Perth** · 3 tracked records · JOSA-770`,
+  '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+  '|---|---|---|---|---|---|',
+  `| Codex aaaaaaaaaaaaaaaa | Refresh the demo register | Daily 09:35 | observed · ACTIVE · Last trigger only | ${perth(30)} | ${perth(-600)} |`,
+  `| Codex bbbbbbbbbbbbbbbb | Demo weekly review | Weekly MO 08:00 | observed · ACTIVE · No last trigger recorded | — | ${perth(-60)} |`,
+  `| Hermes Cloud cccccccccccccccc | Demo mirror | Map estimate · hourly | observed · Enabled · mirrored · ok as of ${perth(1)} | ${perth(400)} | ${perth(-20)} |`,
+  `| Claude Desktop dddddddddddddddd | demo-ledger | 0 8 \\* \\* \\* | observed · Enabled · Last trigger ${iso(45)} | — | — |`,
+].join('\n');
+const liveProjects = [
+  '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+  '|---|---|---|---|---|---|',
+  `| GitHub · demo-repo eeeeeeeeeeeeeeee | demo-merge | \\*/15 \\* \\* \\* \\* UTC | observed · active · success | ${perth(20)} | — |`,
+].join('\n');
+const liveWindowsAL = ['| Source and ID | Inventory |', '|---|---|', '| Windows ffffffffffffffff | observed |'].join('\n');
+const liveWindowsMZ = ['| Source and ID | Job | State | Evidence |', '|---|---|---|---|',
+  '| Windows 1111111111111111 | Demo\\_Task | Ready | Scheduler code 0 |'].join('\n');
+const liveDocs = { agents: liveAgents, projects: liveProjects, 'windows-a-l': liveWindowsAL, 'windows-m-z': liveWindowsMZ };
+const liveCall = (docs = liveDocs) => {
+  const calls = [];
+  const call = async (method, route, body) => {
+    calls.push({ method, route, body });
+    const key = decodeURIComponent(route.split('/documents/')[1] ?? '');
+    if (method === 'GET' && key === 'automation-freshness') return { statusCode: 404, json: {} };
+    if (method === 'GET' && route.includes('/documents/')) {
+      return key in docs ? { statusCode: 200, json: { body: docs[key] } } : { statusCode: 404, json: {} };
+    }
+    return { statusCode: 200, json: {} };
+  };
+  return { call, calls };
+};
+test('fleet freshness requires a complete published edition even with a fresh launch or edit', async () => {
+  const id = 'codex-fleet-automation-register';
+  const register = { jobs: [job(id, { aliases: ['aaaaaaaaaaaaaaaa'] }), job('demo-merge')] };
+  const complete = (age) => `# Automation Hub\n**${perth(age)} Perth** · 3 tracked records · JOSA-770`;
+  const open = { id: 'fleet-incident', title: staleIssueTitle(id), status: 'in_progress' };
+  for (const [body, expected] of [
+    [complete(15), 'fresh'],
+    [complete(75), 'stale'],
+    [complete(-20), 'stale'],
+    [complete(15) + '\nPartial directory refresh', 'stale'],
+    ['# Automation Overview\nGenerated by checker', 'stale'],
+    [undefined, 'stale'],
+  ]) {
+    const docs = { ...liveDocs };
+    if (body !== undefined) docs.overview = body;
+    const f = liveCall(docs);
+    const report = await runAutomationCheck({
+      ...args({ register, issues: [open], dryRun: false, call: async (method, route, value) => {
+        const response = await f.call(method, route, value);
+        if (method === 'GET' && route.endsWith('/documents/overview') && response.statusCode === 200) {
+          response.json.updatedAt = iso(0);
+        }
+        return response;
+      }}),
+    });
+    assert.equal(report.results.find((row) => row.id === id).state, expected);
+    assert.equal(report.closed.includes(id), expected === 'fresh');
+    assert.ok(!f.calls.some(({ method, route }) => method === 'PUT' && route.endsWith('/documents/overview')));
+  }
+});
+
+const liveRegister = { hubIssue: 'JOSA-770', jobs: [
+  job('demo-register', { aliases: ['aaaaaaaaaaaaaaaa'], maxGapMinutes: 60 }),
+  job('demo-weekly', { aliases: ['Demo weekly review'], maxGapMinutes: 60 }),
+  job('demo-mirror', { aliases: ['Demo Mirror  '], maxGapMinutes: 60 }),
+  job('demo-ledger', { maxGapMinutes: 60 }),
+  job('demo-merge', { aliases: ['GitHub · demo-repo eeeeeeeeeeeeeeee'], maxGapMinutes: 60 }),
+  job('demo-task', { aliases: ['Demo_Task'], maxGapMinutes: 60 }),
+] };
+
+test('default document keys match the live JOSA-770 split directory and the env override is validated', () => {
+  assert.deepEqual(DEFAULT_DOC_KEYS, ['agents', 'projects', 'windows-a-l', 'windows-m-z']);
+  assert.deepEqual(parseDocKeys(undefined), [...DEFAULT_DOC_KEYS]);
+  assert.deepEqual(parseDocKeys(' agents, extra-doc ,agents'), ['agents', 'extra-doc']);
+  assert.deepEqual(parseDocKeys('agents,../etc'), [...DEFAULT_DOC_KEYS]);
+});
+
+test('parseDirectory reads the live row shape: Last column in Perth time, never Next or mirror times', () => {
+  const m = parseDirectory(liveAgents);
+  assert.equal(m.get('aaaaaaaaaaaaaaaa'), NOW - 30 * 60000);
+  assert.equal(m.get('codex aaaaaaaaaaaaaaaa'), NOW - 30 * 60000);
+  assert.equal(m.get('refresh the demo register'), NOW - 30 * 60000);
+  assert.equal(m.has('bbbbbbbbbbbbbbbb'), false, 'a Next time is not evidence');
+  assert.equal(m.get('cccccccccccccccc'), NOW - 400 * 60000, 'the "ok as of" mirror time is not evidence');
+  assert.equal(m.get('demo-ledger'), NOW - 45 * 60000, '"Last trigger <ISO>" text counts');
+  assert.equal(parseDirectory(liveWindowsAL).size, 0);
+  assert.equal(parseDirectory(liveWindowsMZ).size, 0);
+});
+
+test('reads every split document and matches register ids or aliases case-insensitively', async () => {
+  const f = liveCall();
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: liveRegister, dryRun: true });
+  const gets = f.calls.filter((c) => c.method === 'GET').map((c) => c.route.split('/documents/')[1]);
+  for (const key of DEFAULT_DOC_KEYS) assert.ok(gets.includes(key), `read ${key}`);
+  const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
+  assert.deepEqual(by, { 'demo-register': 'fresh', 'demo-weekly': 'stale', 'demo-mirror': 'stale', 'demo-ledger': 'fresh',
+    'demo-merge': 'fresh', 'demo-task': 'stale' });
+  assert.deepEqual(r.evidenceMatched.sort(), ['demo-ledger', 'demo-merge', 'demo-mirror', 'demo-register']);
+  assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
+});
+
+test('one unreadable split document holds the pass back instead of marking its jobs stale', async () => {
+  const { 'windows-m-z': _omit, ...rest } = liveDocs;
+  const f = liveCall(rest);
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: liveRegister, dryRun: false });
+  assert.match(r.skipped, /"windows-m-z" unreadable \(HTTP 404\)/);
+  assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
+});
+
+test('evidence that matches no register id or alias is skipped, not a burst of stale issues', async () => {
+  const f = liveCall();
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: { jobs: [job('unlisted')] }, dryRun: false });
+  assert.match(r.skipped, /matches no register id or alias/);
+  assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('an alias cannot mask the directly observed Edge pulse, and future rows are ignored', async () => {
+  const docs = { ...liveDocs, projects: `${liveProjects}\n| Cloudflare 2222222222222222 | edge interval | x | y | ${perth(1)} | — |\n| Codex 3333333333333333 | future | x | y | ${perth(-120)} | — |` };
+  const reg = { jobs: [job('edge-hub-inbox-drain', { aliases: ['2222222222222222'], maxGapMinutes: 30 }),
+    job('demo-register', { aliases: ['aaaaaaaaaaaaaaaa'] }), job('future-job', { aliases: ['3333333333333333'] })] };
+  const r = await runAutomationCheck({ ...args({ call: liveCall(docs).call, issues: [] }), register: reg, dryRun: true,
+    request: async () => new Response(null, { status: 503 }) });
+  const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
+  assert.equal(by['edge-hub-inbox-drain'], 'stale');
+  assert.equal(by['future-job'], 'stale');
+  assert.equal(by['demo-register'], 'fresh');
+});
+
+test('real register aliases are unique and match the live label shapes', () => {
+  const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const seen = new Map();
+  for (const j of reg.jobs) {
+    for (const a of [j.id, ...(j.aliases ?? [])]) {
+      const k = a.trim().toLowerCase();
+      assert.ok(!seen.has(k) || seen.get(k) === j.id, `alias ${a} used by ${seen.get(k)} and ${j.id}`);
+      seen.set(k, j.id);
+    }
+    if (j.aliases) assert.ok(Array.isArray(j.aliases) && j.aliases.every((a) => typeof a === 'string' && a.trim()));
+  }
+  assert.ok(reg.jobs.filter((j) => j.aliases?.length).length >= 10);
 });

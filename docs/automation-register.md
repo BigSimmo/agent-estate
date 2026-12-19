@@ -11,11 +11,13 @@ Any new cron, systemd timer, Windows scheduled task, GitHub Actions `schedule:`,
 | Field | Meaning |
 |---|---|
 | `id` | Stable kebab-case id. Never reuse an id. |
+| `aliases` | Optional. Labels for this job as they appear in the JOSA-770 Schedule directory documents: the 16-hex source id (for example `c0806f4859bc2f20`), the job name, or the whole first cell. Matching is case-insensitive and trimmed. |
 | `owner` | Agent name as it appears in Paperclip (the stale issue is assigned to it). |
 | `host` | `pc`, `hermes-cloud`, `openclaw-cloud`, `paperclip-vm`, `cloudflare`, `railway`, `github-actions`, `claude-routine`, `codex-automation` (or `unknown`). |
 | `schedule` | `cron` (5-field, or `@logon`/`@startup`) and `tz` (`Australia/Perth`, `UTC`, `local`). |
 | `purpose` | One line. No patient details, secrets or WA Health content. |
 | `maxGapMinutes` | Longest acceptable time between runs, including slack. `unknown` means unmonitored. |
+| `firstEvidenceDueAt` | Optional ISO timestamp with offset. For a new job with no evidence, the first alert is due at this fixed time. Once evidence exists, the normal max gap applies. |
 | `evidence` | How to tell it ran (log, document, run list, state field). |
 | `status` | `active`, `paused` or `retired`. |
 | `undo` | The one step that disables or removes it. |
@@ -25,25 +27,31 @@ Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are l
 ## How agents add, change or retire a job
 
 1. Open a PR against `review-base` editing `docs/automation-register.json` (add the entry, change `status` to `paused`, or set `retired`; do not delete retired entries).
-2. Update JOSA-770: add or update the job's row in the **Schedule directory** document (`| id | last evidence ISO time |`), and say what changed in a comment.
+2. Update JOSA-770: make sure the job has a row in one of the **Schedule directory** documents with a `Last` time, and add its source id or job name to `aliases`. Say what changed in a comment.
 3. After merge, deploy the file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
 
 ## How staleness is detected (cloud, no PC needed)
 
-The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** document (read-only), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
+The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** documents (read-only; default keys `agents`, `projects`, `windows-a-l`, `windows-m-z`, override with `PAPERCLIP_AUTOMATION_DOC_KEYS`), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
 
 - **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job.
 - **Fresh again, paused, retired or removed:** the issue is closed with a comment.
-- Rewrites the JOSA-770 **Overview** document (only when its content changed).
+- Updates JOSA-770 **Automation freshness** (only when its content changed). The Hub publisher owns **Overview**.
 
-Evidence comes from two places: rows in the Schedule directory (jobs report by updating their row, or a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}`), and sweeper state for the jobs the VM observes itself. A job with no recorded evidence counts as stale.
+Evidence comes from two places: rows in the Schedule directory documents, and sweeper state for the jobs the VM observes itself. A row is matched to a job by the register `id` or any of its `aliases`. In the live table shape (`| Source and ID | Job | Schedule | State and evidence | Last | Next |`) only the `Last` column counts, read as Perth time when it has no offset, plus `Last trigger <ISO>` text; `Next` and `ok as of` times never count. Tables without a `Last` column use the original `| id | ... ISO time ... |` shape, and a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}` is also read. For the Codex fleet register, the checker reads the Perth edition timestamp in the publisher's complete JOSA-770 **Overview**. A recent launch, partial edition, or document edit time cannot close its stale issue.
 
-Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` writes nothing), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
+A job with no recorded evidence counts as stale unless its fixed `firstEvidenceDueAt` is still in the future. While awaiting first evidence, the checker leaves any existing alert open and lists the deadline in **Automation freshness**.
+
+Refresh Local Chats runs every four hours. The checker uses the server timestamp of the scheduled receipt posted by the responsible account on JOSA-722. This measures run reporting. JOSA-722 tracks Work, ChatGPT and Dot outcomes. If Paperclip cannot read the receipts, the checker holds this job's alert state and continues checking the other jobs.
+
+The pass is held back (no issues, no Automation freshness write) when any listed document is unreadable, when no evidence row parses, or when no evidence row matches a register id or alias. The Edge inbox job is always checked from its own health pulse.
+
+Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` writes nothing), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
 
 ## Known gaps (19 Dec 2026)
 
 - Hermes Cloud and OpenClaw Cloud job lists are not visible from the repositories; `hermes-cloud-cron-jobs` and `openclaw-cloud-cron-jobs` are placeholders to replace with real entries.
-- Most PC tasks have no `maxGapMinutes` evidence wiring yet; the PC-only Codex automation (JOSA-770 fill at 09:35) is the single point that writes their rows.
+- Most PC tasks have no `maxGapMinutes` evidence wiring yet; the PC-only Codex automation (JOSA-770 fill at 09:35) is the single point that writes their rows. The Windows directory documents carry no run times, so Windows tasks cannot be shown fresh from them yet.
 - `owner` for VM jobs is `paperclip-ops`; change it if the Paperclip agent has another name.
 
 ## AUD spend meter (JOSA-878)
