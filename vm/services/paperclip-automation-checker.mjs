@@ -1,5 +1,6 @@
 // Automation register checker (cloud side, read-only against the register and the JOSA-770 documents).
-// Reads docs/automation-register.json plus the JOSA-770 "Schedule directory" document, raises ONE
+// Reads docs/automation-register.json plus the JOSA-770 Schedule directory documents (split by source:
+// agents, projects, windows-a-l, windows-m-z by default), raises ONE
 // "Automation stale: <id>" issue per active job whose last evidence is older than its expected max gap,
 // auto-closes it when fresh again, and refreshes the JOSA-770 "Overview" document.
 // Called by paperclip-sweeper.mjs on its normal schedule. Dry run writes nothing. Node 24 ESM, zero deps.
@@ -10,7 +11,13 @@ export const STALE_TITLE_PREFIX = 'Automation stale: ';
 export const DEFAULT_REGISTER_PATH = '/opt/paperclip/automation-register.json';
 export const DEFAULT_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 export const OVERVIEW_KEY = 'overview';
-export const DIRECTORY_KEY = 'schedule-directory';
+// Live JOSA-770 holds the Schedule directory as split documents (19 Dec 2026). Override with
+// PAPERCLIP_AUTOMATION_DOC_KEYS (comma separated). Every listed document must be readable.
+export const DEFAULT_DOC_KEYS = Object.freeze(['agents', 'projects', 'windows-a-l', 'windows-m-z']);
+// Directory times without an offset ("2026-12-18 09:38") are Perth local time; Perth has no DST.
+export const NAIVE_TIME_OFFSET = '+08:00';
+// Evidence later than this past the check time is ignored (a typo cannot keep a job fresh).
+export const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 export const MAX_CREATES_PER_PASS = 5;
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
@@ -43,45 +50,110 @@ export function loadRegister(file) {
   return reg;
 }
 
+/** Parse PAPERCLIP_AUTOMATION_DOC_KEYS. Invalid or empty input falls back to the defaults. */
+export function parseDocKeys(value) {
+  const keys = String(value ?? '').split(',').map((k) => k.trim()).filter(Boolean);
+  if (!keys.length || keys.some((k) => !/^[a-z0-9][a-z0-9_-]{0,99}$/.test(k))) return [...DEFAULT_DOC_KEYS];
+  return [...new Set(keys)];
+}
+
+/** Normalise a row label or register id/alias for matching: markdown unescaped, trimmed, case-insensitive. */
+export function normaliseKey(value) {
+  return String(value ?? '').replace(/\\(.)/g, '$1').replace(/^`|`$/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+const ISO_RE = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})/g;
+const NAIVE_RE = /(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?![\d.:]|\s*(?:Z|[+-]\d{2}))/g;
+const SEPARATOR_RE = /^\|?\s*:?-{3,}/;
+
+/** Every timestamp in a cell, as ms. ISO times keep their offset; bare "YYYY-MM-DD HH:MM" is Perth time. */
+function cellTimes(cell) {
+  const text = String(cell ?? '');
+  const out = [];
+  for (const m of text.matchAll(ISO_RE)) out.push(Date.parse(m[0]));
+  for (const m of text.replace(ISO_RE, ' ').matchAll(NAIVE_RE)) {
+    out.push(Date.parse(`${m[1]}T${m[2].length === 5 ? `${m[2]}:00` : m[2]}${NAIVE_TIME_OFFSET}`));
+  }
+  return out.filter(Number.isFinite);
+}
+
+const splitRow = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+
 /**
- * Parse the Schedule directory document into { id -> last evidence ms }.
- * Accepts markdown table rows ("| id | ... 2026-12-19T01:35:00Z ... |": first cell is the id, the newest
- * ISO timestamp in the row is the evidence) and an optional fenced JSON block {"jobs":{"id":{"lastEvidenceAt":"..."}}}.
+ * Parse Schedule directory documents into { normalised label -> last evidence ms }.
+ * Live shape (JOSA-770, 19 Dec 2026): "| Source and ID | Job | Schedule | State and evidence | Last | Next |"
+ * where the first cell is "<Source> <16-hex id>" and Last is Perth local time. Each row is stored under
+ * the whole first cell, its 16-hex id and the Job name. Only "Last…" columns (and "Last trigger <ISO>"
+ * text) count as evidence; "Next" times never do. Tables without a Last column fall back to the original
+ * format: "| id | ... ISO time ... |" (first cell is the id, the newest time in the other cells counts).
+ * A fenced JSON block {"jobs":{"id":{"lastEvidenceAt":"..."}}} is also read.
  */
 export function parseDirectory(body) {
   const out = new Map();
   const text = String(body ?? '');
-  const put = (id, iso) => {
-    const ms = Date.parse(iso);
-    if (!id || !Number.isFinite(ms)) return;
-    if (!out.has(id) || ms > out.get(id)) out.set(id, ms);
+  const put = (label, ms) => {
+    const key = normaliseKey(label);
+    if (!key || !Number.isFinite(ms)) return;
+    if (!out.has(key) || ms > out.get(key)) out.set(key, ms);
   };
   for (const block of text.matchAll(/```json\s*([\s\S]*?)```/g)) {
     try {
       const jobs = JSON.parse(block[1])?.jobs ?? {};
-      for (const [id, v] of Object.entries(jobs)) put(id, typeof v === 'string' ? v : v?.lastEvidenceAt);
+      for (const [id, v] of Object.entries(jobs)) put(id, Date.parse(typeof v === 'string' ? v : v?.lastEvidenceAt));
     } catch { /* malformed block ignored */ }
   }
-  for (const line of text.split('\n')) {
-    if (!line.trim().startsWith('|')) continue;
-    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim().replace(/^`|`$/g, ''));
-    for (const cell of cells.slice(1)) {
-      const m = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})/.exec(cell);
-      if (m) put(cells[0], m[0]);
+  const lines = text.split('\n');
+  let header = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('|')) { header = null; continue; }
+    if (SEPARATOR_RE.test(line.replace(/^\|\s*/, '|'))) continue;
+    const cells = splitRow(line);
+    if (SEPARATOR_RE.test(String(lines[i + 1] ?? '').trim())) {
+      // Header row: remember which columns hold the job name and the last-run evidence.
+      const names = cells.map((c) => c.toLowerCase());
+      header = {
+        job: names.findIndex((n) => /^(job|name|task)$/.test(n)),
+        last: names.map((n, idx) => (/^last\b/.test(n) ? idx : -1)).filter((idx) => idx > 0),
+        next: names.map((n, idx) => (/^next\b/.test(n) ? idx : -1)).filter((idx) => idx > 0),
+      };
+      if (cellTimes(line).length === 0) continue;
     }
+    const evidenceCells = header?.last.length ? header.last.map((idx) => cells[idx])
+      : cells.slice(1).filter((_, idx) => !header?.next.includes(idx + 1));
+    const times = evidenceCells.flatMap(cellTimes);
+    for (const m of line.matchAll(/last (?:trigger|run)[:\s]+(\S+)/gi)) times.push(...cellTimes(m[1]));
+    if (!times.length) continue;
+    const newest = Math.max(...times);
+    put(cells[0], newest);
+    for (const hex of cells[0].match(/\b[0-9a-f]{16}\b/gi) ?? []) put(hex, newest);
+    if (header && header.job > 0) put(cells[header.job], newest);
   }
   return out;
 }
 
+/** The register id plus any aliases, normalised. */
+export function jobLabels(job) {
+  return [job.id, ...(Array.isArray(job.aliases) ? job.aliases : [])].map(normaliseKey).filter(Boolean);
+}
+
+/** Newest directory evidence for a job (id or alias match), ignoring times too far in the future. */
+export function directoryEvidence(job, directory, nowMs) {
+  const seen = jobLabels(job).map((k) => directory.get(k))
+    .filter((ms) => Number.isFinite(ms) && ms <= nowMs + MAX_FUTURE_SKEW_MS);
+  return seen.length ? Math.max(...seen) : undefined;
+}
+
 /** Classify every register job. `selfEvidence` maps job id -> ms for jobs the VM can observe itself. */
-export function evaluateJobs(register, directory, nowMs, selfEvidence = {}) {
+export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set() } = {}) {
   const results = [];
   for (const job of register.jobs) {
     const base = { id: job.id, owner: job.owner, host: job.host, status: job.status };
     if (job.status !== 'active') { results.push({ ...base, state: job.status }); continue; }
     const gap = Number(job.maxGapMinutes);
     if (!Number.isFinite(gap) || gap <= 0) { results.push({ ...base, state: 'unmonitored' }); continue; }
-    const seen = [directory.get(job.id), selfEvidence[job.id]].filter(Number.isFinite);
+    const fromDirectory = ignoreDirectory.has(job.id) ? undefined : directoryEvidence(job, directory, nowMs);
+    const seen = [fromDirectory, selfEvidence[job.id]].filter(Number.isFinite);
     if (!seen.length) { results.push({ ...base, state: 'stale', maxGapMinutes: gap, lastEvidenceAt: null, ageMinutes: null }); continue; }
     const last = Math.max(...seen);
     const age = Math.max(0, Math.round((nowMs - last) / 60000));
@@ -107,7 +179,7 @@ export function staleIssueBody(job, entry, register, nowMs) {
     '',
     // No check time or age here: the body must stay stable between passes so an open issue
     // is only PATCHed when something real changes (new evidence, new schedule, new owner).
-    `Checked against ${register.hubIssue || 'JOSA-770'} "Schedule directory". ` +
+    `Checked against the ${register.hubIssue || 'JOSA-770'} Schedule directory documents. ` +
       'Fix the job or retire it in docs/automation-register.json (PR) and update JOSA-770. ' +
       'This issue closes itself when fresh evidence appears.',
   ].join('\n');
@@ -118,7 +190,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
   const lines = [
     `# Automation Overview`,
     '',
-    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: docs/automation-register.json in agent-estate, evidence: ${hub} Schedule directory).`,
+    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: docs/automation-register.json in agent-estate, evidence: ${hub} Schedule directory documents).`,
     '',
     `Active ${results.filter((r) => ['fresh', 'stale', 'unmonitored'].includes(r.state)).length} · fresh ${count('fresh')} · stale ${count('stale')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
     '',
@@ -142,23 +214,37 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
  * `issues` are the sweeper's open issues. Returns a report; never throws for a single failed write.
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
-  nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch }) {
+  nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS }) {
   const report = { checked: 0, stale: [], created: [], updated: [], closed: [], overviewWritten: false, failures: [], skipped: null };
   if (!hubIssueId) { report.skipped = 'hub issue not found'; return report; }
-  const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`)
-    .catch(() => ({ statusCode: 0 }));
-  const directory = doc.statusCode === 200
-    ? parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '') : new Map();
+  const directory = new Map();
+  let directoryProblem = null;
+  for (const key of docKeys) {
+    const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${encodeURIComponent(key)}`)
+      .catch(() => ({ statusCode: 0 }));
+    if (doc.statusCode !== 200) {
+      // A missing split document would make its jobs look stale, so the whole pass is held back.
+      directoryProblem ??= `Schedule directory document "${key}" unreadable (HTTP ${doc.statusCode})`;
+      continue;
+    }
+    for (const [label, ms] of parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '')) {
+      if (!directory.has(label) || ms > directory.get(label)) directory.set(label, ms);
+    }
+  }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
   // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
-  directory.delete(EDGE_INBOX_JOB);
-  const directoryProblem = doc.statusCode !== 200 ? `Schedule directory unreadable (HTTP ${doc.statusCode})`
-    : directory.size === 0 ? 'Schedule directory has no parseable evidence rows' : null;
+  const ignoreDirectory = new Set([EDGE_INBOX_JOB]);
+  const matched = register.jobs.filter((job) => !ignoreDirectory.has(job.id) &&
+    Number.isFinite(directoryEvidence(job, directory, nowMs))).map((job) => job.id);
+  report.evidenceMatched = matched;
+  if (!directoryProblem && directory.size === 0) directoryProblem = 'Schedule directory has no parseable evidence rows';
+  // Rows that match no register id or alias mean the directory format drifted: hold back, don't mark all stale.
+  if (!directoryProblem && matched.length === 0) directoryProblem = 'Schedule directory evidence matches no register id or alias';
   if (directoryProblem && !edgeJob) { report.skipped = directoryProblem; return report; }
   if (directoryProblem) report.directoryProblem = directoryProblem;
   const observed = directoryProblem ? { ...register, jobs: [edgeJob] } : register;
   const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
-  const results = evaluateJobs(observed, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence });
+  const results = evaluateJobs(observed, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence }, { ignoreDirectory });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
