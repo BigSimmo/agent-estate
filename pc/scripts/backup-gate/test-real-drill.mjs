@@ -190,7 +190,7 @@ test('zip entry inflating past its declared size is rejected', async (t) => {
   const { verifyZip } = await import('./real-drill.mjs');
   const z = makeZip({ 'manifest.json': Buffer.from('{}'), a: Buffer.alloc(5000, 1) });
   assert.equal(verifyZip(z), 1);
-  const i = z.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02], 0)); // central header of first entry
+  const i = z.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])); // central header of first entry
   const bad = Buffer.from(z); bad.writeUInt32LE(2, i + 24); // usize too small
   assert.throws(() => verifyZip(bad));
 });
