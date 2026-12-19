@@ -31,3 +31,13 @@ export async function check({ tmpDir })  // -> { kind, ok, files, msElapsed, ski
   real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else `~/openclaw-backups-enc/tools/openclaw-backup.mjs`, else `/home/user/openclaw-backups-enc/...`) with a throwaway RSA key and
   restores with `lib/ocenc-decrypt.mjs`; also checks that a tampered byte is rejected.
 - `git-bundle` (reports as `wardflow-bundle`) — `git bundle create/verify`, clone, compare heads and file hashes.
+
+## Real-backup drill (`real-drill.mjs`)
+
+Dry run by default: lists the newest real backup per kind (Paperclip `.age`, Hermes/OpenClaw `.enc`, BrowserNode `.ocbackup`, Ward Flow `.bundle`) with name, age and size; writes nothing.
+`--apply` restores each into a fresh temp folder (always wiped), counts files, and prints the same JSON shape as `run.mjs` (counts only, generic reasons). Keys only via `agentvault run` env (`DRILL_AGE_IDENTITY`, `DRILL_OCENC_PRIVATE_KEY`, `DRILL_BROWSERNODE_PASSPHRASE`); never written to disk or logged.
+
+```
+node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; {"paperclip":DIR,"ocenc":DIR,"browsernode":DIR,"wardflow":DIR}
+agentvault run -- node pc/scripts/backup-gate/real-drill.mjs --config drill.json --apply
+```
