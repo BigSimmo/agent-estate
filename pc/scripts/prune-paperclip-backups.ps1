@@ -24,7 +24,24 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Owner rule 19 Dec 2026 (P49): anything saved in Google Drive is kept. Never prune there.
-if ($BackupDir -match '(?i)(^[A-Za-z]:\\My Drive|^G:\\|Google ?Drive|\\My Drive\\|GoogleDriveFS)') {
+# The path is normalised first (slashes, \\?\ prefix, full path, symlink/junction targets) so no spelling slips past.
+function Test-IsDrivePath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
+  $p = ($Path -replace '/', '\') -replace '^\\\\\?\\(UNC\\)?', ''
+  $candidates = @($p)
+  try {
+    $full = [System.IO.Path]::GetFullPath($p)
+    $candidates += $full
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkTarget) { $candidates += ($item.LinkTarget -replace '/', '\') }
+    if ($item) { $candidates += $item.FullName }
+  } catch { return $true }  # cannot normalise: fail closed
+  foreach ($c in $candidates) {
+    if ($c -match '(?i)(^G:|^[A-Za-z]:\\My Drive|My ?Drive|Google ?Drive|GoogleDriveFS|drive\.google\.com|^https?:)') { return $true }
+  }
+  return $false
+}
+if (Test-IsDrivePath $BackupDir) {
   throw "prune-paperclip-backups: refusing Google Drive path '$BackupDir' (Drive contents are never deleted)"
 }
 
