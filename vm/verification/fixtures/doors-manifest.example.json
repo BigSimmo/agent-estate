@@ -1,0 +1,74 @@
+{
+  "agents": [
+    {
+      "id": "claude-code",
+      "client": "claude",
+      "format": "json",
+      "secretRefs": {
+        "portalClientId": "CLAUDE_CODE_PORTAL_CLIENT_ID",
+        "portalClientSecret": "CLAUDE_CODE_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "CLAUDE_CODE_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "codex",
+      "client": "codex",
+      "format": "toml",
+      "secretRefs": {
+        "portalClientId": "CODEX_PORTAL_CLIENT_ID",
+        "portalClientSecret": "CODEX_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "CODEX_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "antigravity",
+      "client": "antigravity",
+      "format": "json",
+      "secretRefs": {
+        "portalClientId": "ANTIGRAVITY_PORTAL_CLIENT_ID",
+        "portalClientSecret": "ANTIGRAVITY_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "ANTIGRAVITY_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "hermes-local",
+      "client": "hermes",
+      "format": "yaml",
+      "secretRefs": {
+        "portalClientId": "HERMES_LOCAL_PORTAL_CLIENT_ID",
+        "portalClientSecret": "HERMES_LOCAL_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "HERMES_LOCAL_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "hermes-cloud",
+      "client": "hermes",
+      "format": "yaml",
+      "secretRefs": {
+        "portalClientId": "HERMES_CLOUD_PORTAL_CLIENT_ID",
+        "portalClientSecret": "HERMES_CLOUD_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "HERMES_CLOUD_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "openclaw-cloud",
+      "client": "openclaw",
+      "format": "json",
+      "secretRefs": {
+        "portalClientId": "OPENCLAW_CLOUD_PORTAL_CLIENT_ID",
+        "portalClientSecret": "OPENCLAW_CLOUD_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "OPENCLAW_CLOUD_GATEWAY_MAIL_TOKEN"
+      }
+    },
+    {
+      "id": "grok-bot",
+      "client": "grok",
+      "format": "json",
+      "secretRefs": {
+        "portalClientId": "GROK_BOT_PORTAL_CLIENT_ID",
+        "portalClientSecret": "GROK_BOT_PORTAL_CLIENT_SECRET",
+        "gatewayMailToken": "GROK_BOT_GATEWAY_MAIL_TOKEN"
+      }
+    }
+  ]
+}
