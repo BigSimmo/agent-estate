@@ -14,6 +14,7 @@ import {
   parseWrapperArgs,
   reportRunResult,
   recordBridgeTelemetry,
+  resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 import { reportRunUsage } from "./run-usage.mjs";
@@ -129,6 +130,28 @@ if (!isPaperclipMode) {
     }
     if (claudeEffort && !hasCliFlag(args, ["--effort"])) {
       args.push("--effort", claudeEffort);
+    }
+    const paperclipMcp = resolvePaperclipMcpBypass({ envKey: "PAPERCLIP_AGENT_KEY_CLAUDE_CLI" });
+    if (paperclipMcp.bypassHub && process.env.PAPERCLIP_API_KEY?.trim()) {
+      // The shared HTTP server has no per-run environment. Use the same tool namespace
+      // with the stdio launcher's run identity. Keep the token out of the CLI arguments.
+      const env = {
+        PAPERCLIP_RUN_ID: "${PAPERCLIP_RUN_ID}",
+        PAPERCLIP_API_KEY: "${PAPERCLIP_API_KEY}",
+      };
+      for (const name of ["PAPERCLIP_API_URL", "PAPERCLIP_COMPANY_ID", "PAPERCLIP_AGENT_ID"]) {
+        if (process.env[name]?.trim()) env[name] = "${" + name + "}";
+      }
+      args.push("--mcp-config", JSON.stringify({
+        mcpServers: {
+          paperclip: {
+            type: "stdio",
+            command: process.execPath,
+            args: [paperclipMcp.launcherPath, "--env-key", paperclipMcp.envKey],
+            env,
+          },
+        },
+      }));
     }
     return args;
   };
