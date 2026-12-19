@@ -3,7 +3,6 @@
 // Node 24 ESM, zero external npm dependencies.
 
 import http from 'node:http';
-import net from 'node:net';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
@@ -22,6 +21,13 @@ const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
+
+function matchesKey(token, key) {
+  if (!token || !key) return false;
+  const presented = Buffer.from(token);
+  const expected = Buffer.from(key);
+  return presented.length === expected.length && timingSafeEqual(presented, expected);
+}
 
 // Exact isApprovalReviewComment semantics from @paperclipai/server routes/issues.js:1202-1219
 const APPROVAL_NEGATION_REGEX =
@@ -114,6 +120,7 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {},
         });
       },
     );
+    req.setTimeout(10_000, () => req.destroy(new Error('Upstream lookup timed out')));
     req.on('error', reject);
     req.end(body);
   });
@@ -155,7 +162,6 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
   const fwdHeaders = {};
   if (reqHeaders.authorization) fwdHeaders.authorization = reqHeaders.authorization;
   if (reqHeaders.cookie) fwdHeaders.cookie = reqHeaders.cookie;
-  if (reqHeaders['x-paperclip-agent-id']) fwdHeaders['x-paperclip-agent-id'] = reqHeaders['x-paperclip-agent-id'];
 
   const [issueRes, commentsRes, childrenRes] = await Promise.all([
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}`, fwdHeaders),
@@ -255,7 +261,9 @@ function forwardToUpstream(req, rawBody, res, opts) {
   delete headers.host;
   // Strip spoofable actor headers before forwarding upstream
   delete headers['x-paperclip-actor-role'];
+  delete headers['x-paperclip-agent-id'];
   delete headers['x-github-webhook-verified'];
+  delete headers['transfer-encoding'];
 
   if (rawBody.length > 0) {
     headers['content-length'] = String(rawBody.length);
@@ -270,7 +278,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
       method: req.method,
       path: req.url,
       headers,
-      timeout: isSse ? SSE_TIMEOUT_MS : 0,
+      timeout: isSse ? SSE_TIMEOUT_MS : 60_000,
     },
     (upRes) => {
       if (isSse) {
@@ -280,6 +288,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
       upRes.pipe(res);
     },
   );
+  upReq.on('timeout', () => upReq.destroy(new Error('Upstream timed out')));
   upReq.on('error', (err) => {
     if (!res.headersSent) {
       sendJson(res, 502, { error: 'upstream_error', message: err.message });
@@ -299,10 +308,15 @@ export function createGuardProxyServer(userOptions = {}) {
     upstreamPort: userOptions.upstreamPort ?? DEFAULT_UPSTREAM_PORT,
     automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
     estopFile: userOptions.estopFile ?? estopFile(),
+    boardUserId: (userOptions.boardUserId ?? process.env.PAPERCLIP_BOARD_USER_ID ?? '').trim(),
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
   };
+
+  if (!opts.boardUserId) {
+    console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is unset or empty. Retaining existing authenticated board role detection.');
+  }
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
   const meCache = new Map();
@@ -317,16 +331,16 @@ export function createGuardProxyServer(userOptions = {}) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 
     // (b) Dedicated automation key
-    if (opts.automationKey && token && token === opts.automationKey) {
+    if (matchesKey(token, opts.automationKey)) {
       return { role: 'paperclip-automation', agentId: null, userId: 'paperclip-automation' };
     }
-    if (opts.boardKey && token && token === opts.boardKey) {
+    if (matchesKey(token, opts.boardKey)) {
       return { role: 'board', agentId: null, userId: 'board' };
     }
 
     // (c) Better Auth cookie / token lookup via :3100 /api/me (never trust X-Paperclip-Actor-Role!)
     const cookie = String(req.headers.cookie || '');
-    const cacheKey = `${auth}|${cookie}`;
+    const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
       const cached = meCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
@@ -361,8 +375,10 @@ export function createGuardProxyServer(userOptions = {}) {
         if (meRes.statusCode === 200 && meRes.json && typeof meRes.json === 'object') {
           const me = meRes.json;
           let caller;
-          if (me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true) {
-            caller = { role: 'board', agentId: null, userId: me.userId || me.id || 'board' };
+          const userId = me.userId || me.id;
+          const board = me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true;
+          if (board && (!opts.boardUserId || userId === opts.boardUserId)) {
+            caller = { role: 'board', agentId: null, userId: userId || 'board' };
           } else if (me.actorType === 'agent' || me.agentId) {
             caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
           } else {
@@ -376,14 +392,7 @@ export function createGuardProxyServer(userOptions = {}) {
       }
     }
 
-    const agentId = req.headers['x-paperclip-agent-id']
-      ? String(req.headers['x-paperclip-agent-id'])
-      : null;
-    return {
-      role: agentId ? 'agent' : 'unknown',
-      agentId,
-      userId: null,
-    };
+    return { role: 'unknown', agentId: null, userId: null };
   }
 
   function terminalStatusResponse(issueId, caller, reason, currentStatus, requested) {
@@ -596,12 +605,12 @@ export function createGuardProxyServer(userOptions = {}) {
         });
       }
 
-      // Cloud ESTOP: freeze all non-board writes. Humans (board) keep full access so they can
-      // inspect and fix things; automation may only hand work back (release/force-release).
-      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && caller.role !== 'board') {
+      // Cloud ESTOP freezes board writes too. Josh clears the marker via the root-only VM command.
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
         const estop = readEstop(opts.estopFile);
         if (estop.active) {
-          const isRelease = /\/(?:release|force-release|admin\/force-release)(?:\/|$)/i.test(pathname);
+          const isRelease = method === 'POST' &&
+            /^\/(?:api\/)?(?:issues\/[^/]+\/(?:release|force-release|admin\/force-release)|admin\/force-release)\/?$/i.test(pathname);
           if (!(caller.role === 'paperclip-automation' && isRelease)) {
             req.resume?.();
             return sendJson(res, 423, { error: 'estop_active', reason: estop.reason, since: estop.since });
@@ -612,9 +621,15 @@ export function createGuardProxyServer(userOptions = {}) {
       let parsedBody = null;
       let forwardBody = rawBody;
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
-      if (rawBody.length > 0 && contentType.includes('application/json')) {
+      if (rawBody.length > 0) {
+        if (contentType.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) {
+          return sendJson(res, 415, { error: 'json_required' });
+        }
         try {
           parsedBody = JSON.parse(rawBody.toString('utf8'));
+          if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+            return sendJson(res, 400, { error: 'json_object_required' });
+          }
         } catch {
           return sendJson(res, 400, { error: 'invalid_json' });
         }
@@ -650,7 +665,10 @@ export function createGuardProxyServer(userOptions = {}) {
           if (toolName === 'paperclipApiRequest' && typeof args.path === 'string') {
             const subMethod = String(args.method || 'GET').toUpperCase();
             const subPath = new URL(args.path, 'http://127.0.0.1').pathname;
-            const subBody = args.body && typeof args.body === 'object' ? args.body : null;
+            if (args.body != null && (typeof args.body !== 'object' || Array.isArray(args.body))) {
+              return sendJson(res, 400, { error: 'json_object_required' });
+            }
+            const subBody = args.body ?? null;
             if (caller.role !== 'board' && isRestrictedNonBoardRoute(subMethod, subPath)) {
               return sendJson(res, 403, {
                 error: 'forbidden_non_board_route',
@@ -748,22 +766,12 @@ export function createGuardProxyServer(userOptions = {}) {
     }
   });
 
-  server.requestTimeout = 0;
-  server.headersTimeout = 0;
+  server.requestTimeout = 60_000;
+  server.headersTimeout = 15_000;
 
-  server.on('upgrade', (req, socket, head) => {
-    const upSocket = net.connect(opts.upstreamPort, opts.upstreamHost, () => {
-      const headerLines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
-      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-        headerLines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
-      }
-      upSocket.write(headerLines.join('\r\n') + '\r\n\r\n');
-      if (head && head.length) upSocket.write(head);
-      socket.pipe(upSocket);
-      upSocket.pipe(socket);
-    });
-    upSocket.on('error', () => socket.destroy());
-    socket.on('error', () => upSocket.destroy());
+  // SSE remains available over normal GET. No authenticated read-only upgrade protocol is defined.
+  server.on('upgrade', (_req, socket) => {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
 
   return server;

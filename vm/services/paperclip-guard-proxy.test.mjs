@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import {
   findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
   textHasValidProof,
@@ -311,6 +311,7 @@ test('configured board identity preserves the root-only ESTOP clear path', { ski
     assert.equal(await send('/api/board-api-keys', headers), 423);
     assert.equal(await send('/api/admin/estop/clear', headers), 423);
   }
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
   assert.deepEqual(writes, []);
   // Simulate the existing administrator command against this disposable marker.
   unlinkSync(stopFile);
@@ -336,15 +337,23 @@ test('board and automation credentials use the timing-safe comparison from PR 54
 });
 
 test('guard requires inspectable payloads and retains PHI screening for authenticated board writes', { skip: !vendorStaged }, async (t) => {
-  const { send, writes } = await boardFixture(t, { boardUserId: 'josh' });
+  const { send, writes, payloads, upgradeStatus } = await boardFixture(t, { boardUserId: 'josh' });
   const cookie = 'josh';
   assert.equal(await send('/api/board-api-keys', { cookie, 'content-type': 'text/plain' }, 'POST', '{}'), 415);
   assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', '[]'), 400);
   assert.equal(await send('/api/board-api-keys', { cookie, 'content-encoding': 'gzip' }), 415);
-  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', JSON.stringify({
-    description: 'patient: Jane Citizen. UMRN: A1234567',
-  })), 422);
+  assert.equal(await upgradeStatus(), 403);
   assert.deepEqual(writes, []);
+  const sensitive = { description: 'patient: Jane Citizen. UMRN: A1234567' };
+  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', JSON.stringify(sensitive)), 200);
+  assert.equal(await send('/mcp', { cookie }, 'POST', JSON.stringify({
+    method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: sensitive.description } },
+  })), 200);
+  const masked = '[patient details removed]. [patient details removed]';
+  assert.deepEqual(payloads, [
+    { description: masked },
+    { method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: masked } } },
+  ]);
 });
 
 async function boardFixture(t, options = {}) {
@@ -352,7 +361,8 @@ async function boardFixture(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-test-'));
   const stopFile = join(dir, 'ESTOP');
   const writes = [];
-  const upstream = createServer((req, res) => {
+  const payloads = [];
+  const upstream = createServer(async (req, res) => {
     const cookie = req.headers.cookie;
     if (req.url === '/api/me' && ['josh', 'other'].includes(cookie)) {
       return res.end(JSON.stringify({ actorType: 'user', userId: cookie }));
@@ -361,8 +371,12 @@ async function boardFixture(t, options = {}) {
       return res.end(JSON.stringify({ user: { id: cookie.split('-')[0] } }));
     }
     if (['/api/me', '/api/auth/get-session', '/api/agents/me'].includes(req.url)) return res.writeHead(401).end('{}');
-    if (req.method !== 'GET') writes.push(req.url);
-    req.resume();
+    if (req.method !== 'GET') {
+      writes.push(req.url);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      payloads.push(JSON.parse(Buffer.concat(chunks)));
+    }
     res.end('{}');
   });
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
@@ -377,7 +391,17 @@ async function boardFixture(t, options = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   return {
-    stopFile, writes,
+    stopFile, writes, payloads,
+    upgradeStatus() {
+      return new Promise((resolve, reject) => {
+        const req = request({
+          hostname: '127.0.0.1', port: proxy.address().port,
+          headers: { connection: 'Upgrade', upgrade: 'websocket' },
+        }, res => { res.resume(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.end();
+      });
+    },
     async send(route, headers = {}, method = 'POST', body = '{}') {
       const res = await fetch('http://127.0.0.1:' + proxy.address().port + route, {
         method, headers: { 'content-type': 'application/json', ...headers },
