@@ -34,3 +34,22 @@
 2. Export the clean rebuild material for each service. For Hermes Cloud and OpenClaw Cloud, include install notes, versions, rules, skills and scrubbed settings and schedule templates. For Paperclip, include deployment source and scrubbed board, agent, project and workflow definitions. For BrowserNode, include installer notes and scrubbed node settings. For Ward Flow, include the synthetic-only Git bundle, refs and build instructions. For Edge Hub, include source, binding and route maps, scrubbed settings and recovery notes for state stores.
 3. Include clean GitHub repo bundles and exported rules and release metadata, Cloudflare Worker and routing definitions, and 1Password recovery instructions and item names. Record Anthropic and OpenAI setup requirements, model settings and scrubbed prompt templates. Export clean setup material and supported metadata for any other active service in the [automation register](./automation-register.md). Cloudflare settings export completeness, full service inventory and provider-specific data portability are unverified.
 4. Include a manifest with the date, service, source revision, filename, size, SHA-256, restore instructions and any omissions. Keep keys, vault exports, raw databases, live backup payloads with credentials, browser profiles, private conversations and patient data out of the Drive copy. For those recovery artifacts, record the approved storage location and access owner in the manifest. Reopen the saved files from Drive and verify the hashes. Record the folder and result in B5.
+
+## F135 Two of everything
+
+The structured redundancy register lives in [`registry/redundancy.json`](../registry/redundancy.json) and is validated by `node --test registry/test-redundancy.mjs`. Every critical agent, service, route and backup records its primary, its secondary (or an explicit `GAP`), whether the secondary is proven (`true`, `false`, or `GAP`), and a `proof_ref` pointing back to this runbook or `pc/scripts/backup-gate/`.
+
+Current explicit `GAP`s (no second exists — 10 of 17 entries):
+
+- `paperclip` (`service`) — no live standby Paperclip service; outage requires an offline incident note and cold rebuild from R2.
+- `edge-hub` (`service`) — no second hub off Cloudflare; outage falls back to direct provider checks and source rebuild.
+- `cloudflare-account` (`service`) — single Cloudflare account; no second account or alternate edge provider.
+- `github` (`service`) — no second hosted Git remote; local clones and Drive Git bundles cover source and refs only, not issues, reviews, rules or releases.
+- `onepassword` (`service`) — no second password manager or verified independent escrow for recovery keys.
+- `pc-from-cloud` (`route`) — single Cloudflare named tunnel (`cloudflared`) from the Windows PC; no verified alternative cloud-to-PC route.
+- `backup-openclaw` (`backup`) — only the Google Drive `Estate Backups` copy (12 Dec) is documented; no second off-Drive copy.
+- `backup-browsernode` (`backup`) — Windows PC copy only; no off-PC copy.
+- `backup-edgehub` (`backup`) — Cloudflare-only (R2 with KV fallback in the same account); no off-Cloudflare copy or standalone restore.
+- `backup-recovery-kit` (`backup`) — W5 recovery scripts on the PC only and offline emergency card publication/access unverified.
+
+The remaining 7 entries (`hermes-cloud`, `openclaw-cloud`, `model-route-anthropic`, `model-route-openai`, `backup-hermes`, `backup-paperclip`, `backup-wardflow`) have a documented secondary, but all 7 are currently `secondary_proven: false` until failover or clean-machine restore is verified.
