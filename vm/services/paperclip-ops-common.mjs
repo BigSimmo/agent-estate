@@ -238,6 +238,55 @@ export function textHasValidProof(text, { allowWebhookProof = false } = {}) {
   return { valid: hasRealProof, forgedWebhookProof: sawForgedWebhook && !hasRealProof };
 }
 
+// 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent and
+// its run report set the issue back to "blocked". Terminal states and a human's latest status decision
+// belong to the human: agent and automation keys may comment on them but must not change their status.
+export const TERMINAL_ISSUE_STATUSES = new Set(['cancelled', 'done']);
+const HUMAN_ACTOR_TYPES = new Set(['user', 'board']);
+
+function activityStatus(event) {
+  const d = event?.details;
+  if (!d || typeof d !== 'object') return null;
+  if (typeof d.status === 'string') return d.status.toLowerCase();
+  const to = d.changes?.status?.to;
+  return typeof to === 'string' ? to.toLowerCase() : null;
+}
+
+/** The newest status change a human (board user) made, from the issue activity list; null if none. */
+export function latestHumanStatusChange(activity) {
+  let latest = null;
+  for (const event of Array.isArray(activity) ? activity : []) {
+    if (event?.action !== 'issue.updated' || !HUMAN_ACTOR_TYPES.has(String(event.actorType || '').toLowerCase())) continue;
+    const status = activityStatus(event);
+    const at = Date.parse(event.createdAt);
+    if (!status || !Number.isFinite(at)) continue;
+    if (!latest || at > latest.at) latest = { status, at, createdAt: event.createdAt, actorId: event.actorId ?? null };
+  }
+  return latest;
+}
+
+/**
+ * Why a non-board status change must be refused, or null when it may go ahead.
+ * - the issue is cancelled or done now (only a board user may reopen it);
+ * - the human's latest status decision was cancelled/done (a comment wake can move the issue to
+ *   in_progress in Paperclip core; that is not the human reopening it);
+ * - the current status or activity could not be read (fail closed for the status field only).
+ * `activity` may be undefined when the caller has not read it; then only the current status is checked.
+ */
+export function terminalStatusRefusal(issue, requestedStatus, activity) {
+  if (requestedStatus === undefined) return null;
+  if (!issue || typeof issue !== 'object') return 'issue_status_unverified';
+  const current = String(issue.status || '').toLowerCase();
+  const wanted = String(requestedStatus ?? '').toLowerCase();
+  if (wanted === current) return null;
+  if (TERMINAL_ISSUE_STATUSES.has(current)) return 'issue_terminal_status';
+  if (activity === undefined) return null;
+  if (activity === null) return 'issue_status_unverified';
+  const human = latestHumanStatusChange(activity);
+  if (human && TERMINAL_ISSUE_STATUSES.has(human.status)) return 'human_terminal_status';
+  return null;
+}
+
 /**
  * Comments posted at or after the issue's latest checkout or assignment change.
  * Proof or ACK from an earlier checkout or an earlier assignee must not close the current one.

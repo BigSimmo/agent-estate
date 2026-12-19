@@ -1,0 +1,24 @@
+{
+  "name": "Saved alerts (task SearchEverywhere_SavedAlerts)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-search-everywhere-saved-alerts",
+    "aliases": [
+      "7d189f586d809c6e",
+      "SearchEverywhere_SavedAlerts"
+    ],
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "30 7 * * *",
+      "tz": "local"
+    },
+    "purpose": "Saved alerts (task SearchEverywhere_SavedAlerts)",
+    "maxGapMinutes": 1560,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
+    "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
+  },
+  "checkerOrder": 29
+}

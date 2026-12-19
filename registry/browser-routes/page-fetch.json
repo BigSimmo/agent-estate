@@ -1,0 +1,7 @@
+{
+  "name": "Page fetch",
+  "source": "JOSA-930 approved additions, 2026-12-19 AWST",
+  "order": 2,
+  "testCadence": "daily",
+  "lastTest": "unknown"
+}

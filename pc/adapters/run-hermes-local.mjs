@@ -18,6 +18,12 @@ import {
 
 const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
 
+export function shouldRetryStartFailure(res, runId) {
+  // The CLI prints session_id at exit. Only an OS spawn failure proves
+  // there was no child to perform work under this Paperclip run ID.
+  return UUID_RE.test(runId) && res?.spawnFailed === true && res.exitCode !== 0 && !res.timedOut;
+}
+
 // Process success is not the outcome of the assignment. The shared helper
 // still checks ownership, pending reviews and the server's proof policy.
 export function localOutcome(output, issueId) {
@@ -29,11 +35,6 @@ export function localOutcome(output, issueId) {
   if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
       lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
   return isIssueWideLocalProof(proof[0], issueId) ? 'done' : 'in_review';
-}
-
-export function shouldRetryStartFailure(res) {
-  if (!res || res.exitCode === 0 || res.timedOut) return false;
-  return !/session_id:/i.test(`${res.stdout || ""}\n${res.stderr || ""}`);
 }
 
 const HERMES_EXE = "C:\\Users\\joshs\\AppData\\Local\\hermes\\bin\\hermes.exe";
@@ -48,7 +49,7 @@ const AGENT_OPS_RE = /\bagent[\s_-]*ops\b/i;
 const SIMPLE_TRIAGE_RE =
   /\b(?:triage|status|digest|summary|summarize|classify|ping|canary|heartbeat|echo|label|tag|smoke)\b/i;
 const TOOL_HEAVY_RE =
-  /\b(?:notion|crosswalk|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
+  /\b(?:notion|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -318,11 +319,8 @@ async function main() {
       defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
     });
     res = await runHermes();
-    // 13 Dec 2026 (JOSA-445): Hermes's client gives a new session a fixed 30 s to start. When the
-    // gateway is busy it quits before reaching the model, with no "session_id:" printed. That run
-    // never started, so one retry after a short pause cannot duplicate any work.
-    if (shouldRetryStartFailure(res)) {
-      process.stderr.write("[run-hermes-local] Hermes session never started; retrying once in 20 s.\n");
+    if (shouldRetryStartFailure(res, childEnv.PAPERCLIP_RUN_ID)) {
+      process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
       await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
       res = await runHermes();
     }

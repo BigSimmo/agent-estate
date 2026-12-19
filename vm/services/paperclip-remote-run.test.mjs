@@ -84,7 +84,7 @@ test('registration conflict recovers only the authenticated matching run', async
 
 test('unclaimed queue reaches the sweeper without treating worker exit 75 as proof', async () => {
   const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
-  for (const reason of ['queue_unclaimed', undefined]) {
+  for (const reason of ['queue_unclaimed', 'queue_wait_exceeded', undefined]) {
     let stderrExcerpt = '';
     const exitCode = await runShim((req, res) => {
       if (req.method === 'POST') setTimeout(() => queued(res), 125);
@@ -95,7 +95,7 @@ test('unclaimed queue reaches the sweeper without treating worker exit 75 as pro
     const issue = { id: 'task', status: 'todo', updatedAt: new Date(now).toISOString() };
     const snapshot = { status: 'failed', exitCode, stderrExcerpt };
     const result = classifyStaleIssue(issue, new Map(), now, {}, new Map([[issue.id, snapshot]]));
-    assert.equal(result.reason, reason);
+    assert.equal(result.reason, reason ? 'queue_unclaimed' : undefined);
     assert.notEqual(result.action, 'rewake');
   }
 });

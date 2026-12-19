@@ -1,0 +1,6 @@
+{
+  "name": "openclaw-offsite-weekly",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "25 4 * * 0 Australia/Perth"
+}

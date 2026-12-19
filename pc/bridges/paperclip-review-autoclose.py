@@ -6,8 +6,9 @@ it carries a valid [PROOF] line, has no unresolved review-change requests, is no
 nothing in it touches the vital set. A vital or guarded task is left in_review for Josh (it shows in
 the 08:30 Needs-Josh digest) and gets one [needs-josh] comment saying why.
 
-Vital set: clinical sign-off, rule-text or hard-line guard merges, spending/billing, WA Health mail
-send, secrets, irreversible production steps. Matching is deliberately broad: when unsure, escalate.
+Vital set (core hard lines only, josh 19 Dec 2026): clinical sign-off or medication, spending/billing,
+WA Health or outward mail send, secret printing, irreversible delete/drop/purge or push to main.
+Merges, deploys, production work, migrations, guard/hook/rule changes and token mentions are not vital.
 
 Dry run is the default; pass --apply to write. Uses the configured agent/board key from Credential
 Manager via paperclip-notion-sync.resolve_paperclip_config; the key is never printed.
@@ -30,7 +31,9 @@ MARK_ESCALATED = "[needs-josh]"
 
 PROOF_LINE_RE = re.compile(r"^.*\[PROOF\].*$", re.M)
 PROOF_COMMAND_RE = re.compile(r"\bcommand=(\S+)")
-PROOF_OK_RE = re.compile(r"\bexit_code=0\b|\bverified_at=\S")
+PROOF_EXIT_RE = re.compile(r"\bexit_code=(\S*)")
+PROOF_VERIFIED_RE = re.compile(r"\bverified_at=\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?\b")
+COMMENT_PAGE = 100
 INVALID_PROOF_COMMANDS = {"none", "n/a", "na", "todo", "tbd", "placeholder", "paperclip-review-autoclose"}
 
 REVIEW_CHANGES_RE = re.compile(
@@ -39,14 +42,14 @@ REVIEW_CHANGES_RE = re.compile(
 )
 REVIEW_APPROVE_RE = re.compile(r"\bREVIEW\s*:\s*APPROVE\b", re.I)
 
+# Core hard lines only (josh, 19 Dec 2026): merges, deploys, migrations, production work, guard/hook/rule
+# changes and token mentions close like any other proven task.
 VITAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("clinical sign-off", re.compile(r"\bclinical\s+(sign[\s-]?off|approval|review|decision)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(e|ing)\b|\bmedication\b", re.I)),
-    ("rule-text or guard merge", re.compile(r"\brule[\s-]?text\b|\bhard[\s-]?lines?\b|\bguard\b|\bhardstop\b|\bhooks?\b|\bcore\.md\b|\bglobal-rules\b|\bworking-rules\b|\bLane[\s-]?2\b", re.I)),
-    ("merge needing Josh", re.compile(r"\b(josh|you)\s+(to\s+)?merges?\b|\bneeds?\s+(josh'?s|your)\s+merge\b|\bmerge\s+(it\s+)?yourself\b", re.I)),
     ("spending or billing", re.compile(r"\bbilling\b|\bspend(ing)?\b|\bpayment\b|\binvoice\b|\bpurchase\b|\btop[\s-]?up\b|\bsubscription\b|\bresize\b|(US|AU|A)?\$\s?\d|\bAUD\b", re.I)),
     ("WA Health mail send", re.compile(r"health\.wa\.gov\.au|\bsend(s|ing)?\b[^.\n]{0,40}\b(e-?mail|mail|message)\b|\bWA\s+Health\b[^.\n]{0,40}\bsend", re.I)),
-    ("secrets", re.compile(r"\bsecrets?\b|\bapi[\s_-]?keys?\b|\btokens?\b|\bcredentials?\b|\bpasswords?\b|\brotat(e|ion)\b", re.I)),
-    ("irreversible production step", re.compile(r"\bdeploy(s|ed|ing|ment)?\b|\bproduction\b|\bprod\b|\bmigrations?\b|\bdrop\s+table\b|\bforce[\s-]?push\b|\bpush(ed)?\s+to\s+main\b|\bpermanent(ly)?\s+delet|\bpurge\b", re.I)),
+    ("secret printing", re.compile(r"\b(print|echo|cat|dump|reveal|expos|exfiltrat|paste|log)\w*\b[^.\n]{0,40}\b(secrets?|api[\s_-]?keys?|credentials?|passwords?|private[\s_-]?keys?)\b|\b(secrets?|api[\s_-]?keys?|credentials?|passwords?|private[\s_-]?keys?)\b[^.\n]{0,40}\b(printed|echoed|dumped|revealed|exposed|exfiltrated|pasted|logged|in\s+plain\s*text)\b", re.I)),
+    ("irreversible delete", re.compile(r"\bdrop\s+(table|database|schema)\b|\btruncate\b|\bpermanent(ly)?\s+delet|\bpurge\b|\bdelet\w*\s+(the\s+)?(service|volume|database|db|bucket|project|repo(sitory)?|backups?)\b|\bforce[\s-]?push\b|\bpush(ed)?\s+to\s+main\b", re.I)),
 ]
 
 
@@ -56,6 +59,21 @@ def load_sync() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def proof_line_ok(line: str) -> bool:
+    """A proof needs exit_code=0, or (with no exit code) a real verified_at date. Any non-zero exit code fails."""
+    m = PROOF_EXIT_RE.search(line)
+    if m:
+        return m.group(1).rstrip(".,;:'\"") == "0"
+    v = PROOF_VERIFIED_RE.search(line)
+    if not v:
+        return False
+    try:
+        datetime.fromisoformat(v.group(0).split("=", 1)[1].replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def valid_proof(texts: list[str]) -> str | None:
@@ -69,7 +87,7 @@ def valid_proof(texts: list[str]) -> str | None:
             cmd = m.group(1).strip().strip(".,;:'\"").lower()
             if not cmd or cmd in INVALID_PROOF_COMMANDS:
                 continue
-            if PROOF_OK_RE.search(line):
+            if proof_line_ok(line):
                 return line.strip()[:200]
     return None
 
@@ -100,13 +118,15 @@ def vital_reasons(text: str) -> list[str]:
     return [name for name, pat in VITAL_PATTERNS if pat.search(text or "")]
 
 
-def decide(issue: dict[str, Any], comments: list[dict[str, Any]]) -> dict[str, Any]:
+def decide(issue: dict[str, Any], comments: list[dict[str, Any]], truncated: bool = False) -> dict[str, Any]:
     bodies = [str(c.get("body") or "") for c in comments if not c.get("deletedAt")]
     proof = valid_proof(bodies)
     scan = "\n".join([str(issue.get("title") or ""), str(issue.get("description") or "")] + bodies)
     reasons: list[str] = []
     if is_owner_only(issue):
         reasons.append("owner_only task")
+    if truncated:
+        reasons.append(f"more than {COMMENT_PAGE} comments, so earlier review blocks cannot all be checked")
     if has_unresolved_review_changes(bodies):
         reasons.append("unresolved review changes requested")
     reasons.extend(vital_reasons(scan))
@@ -129,8 +149,10 @@ def run(apply: bool, env_key: str) -> dict[str, Any]:
             continue
         iid = iss["id"]
         full = m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}")
-        comments = m.extract_items(m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}/comments?order=asc&limit=100"))
-        d = decide(full, comments)
+        # Newest page, read oldest-first. A full page means older comments were cut off, so escalate instead of closing.
+        comments = m.extract_items(m.paperclip_request(api_url, api_key, "GET", f"/issues/{iid}/comments?order=desc&limit={COMMENT_PAGE}"))
+        comments = list(reversed(comments))
+        d = decide(full, comments, truncated=len(comments) >= COMMENT_PAGE)
         row = {"identifier": full.get("identifier"), "title": str(full.get("title") or "")[:120], "reasons": d["reasons"]}
         if d["action"] == "close":
             row["proof"] = d["proof"]

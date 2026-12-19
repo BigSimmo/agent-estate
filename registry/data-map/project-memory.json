@@ -1,0 +1,8 @@
+{
+  "name": "Project memory",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Claude project memory",
+  "infoKind": "notes and context",
+  "privacyClass": "private",
+  "owner": "josh"
+}

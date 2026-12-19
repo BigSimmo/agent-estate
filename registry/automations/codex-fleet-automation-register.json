@@ -1,0 +1,24 @@
+{
+  "name": "Fills JOSA-770 Automation Hub documents daily (PC-only)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-fleet-automation-register",
+    "aliases": [
+      "c0806f4859bc2f20",
+      "Refresh the fleet automation register"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "35 9 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Fills JOSA-770 Automation Hub documents daily (PC-only)",
+    "maxGapMinutes": 1560,
+    "evidence": "Perth edition timestamp in the fully published JOSA-770 Overview",
+    "status": "active",
+    "undo": "Pause the automation in Codex app > Automations",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 4
+}
