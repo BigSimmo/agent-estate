@@ -68,6 +68,54 @@ const DOB_RE =
   /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/i;
 
 // --- Secret token patterns ---
+const SECRET_PLACEHOLDER_RE =
+  /^(?:\[REDACTED(?::[^\]]+)?\]|\[[^\]]{0,}removed\]|<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|\$[A-Za-z_][A-Za-z0-9_]{0,}|%[A-Za-z_][A-Za-z0-9_]{0,}%|(?:your|example|placeholder|replace|insert|changeme|redacted|dummy|sample|fake|test)(?:[-_ ].{0,})?|password|passwd|token|api[-_]?key|secret|xxx+|\*+|\.+|•+)$/i;
+const SECRET_REFERENCE_VALUE_RE =
+  /^(?:(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|env|secrets|vars|config|settings|self|this|ctx|context|req|request|args|options|opts|params)\b[.[(]|[A-Za-z_$][\w$.]{0,}\()|^(?:loaded|stored|read|fetched|managed|configured|resolved|sourced|injected|retrieved|pulled|kept|held|saved|defined|set|provided)_(?:from|in|by|via|at|into|on)_/i;
+const SECRET_STORE_REF_RE =
+  /^(?:op:\/\/.+|[A-Za-z][\w.-]{0,}(?:\/[A-Za-z][\w.-]{0,}){0,}\/[A-Z][A-Z0-9]{0,}(?:_[A-Z0-9]+)+)$/;
+const NON_SECRET_ASSIGN_NAME_RE =
+  /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
+
+function unquoteSecretValue(raw) {
+  return (raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))
+    ? raw.slice(1, -1)
+    : raw;
+}
+
+// Plain words joined by _ or - ("refreshed", "none-configured") are prose, not credentials.
+function hasSecretEntropyShape(val) {
+  return (
+    /\d/.test(val) ||
+    /[^A-Za-z0-9_\s-]/.test(val) ||
+    (/[a-z]/.test(val) && /[A-Z]/.test(val)) ||
+    // Long unseparated run ("correcthorsebatterystaple") is a passphrase, not prose.
+    (val.length >= 16 && !/[\s_-]/.test(val))
+  );
+}
+
+function isSecretAssignmentMatch(m, text) {
+  // Recover the full variable name (any length) by scanning back from the keyword: keeps the regex linear.
+  let nameStart = m.index;
+  while (nameStart > 0 && /[A-Za-z0-9_-]/.test(text[nameStart - 1])) nameStart -= 1;
+  if (NON_SECRET_ASSIGN_NAME_RE.test(text.slice(nameStart, m.index + m[1].length))) return false;
+  const raw = m[2];
+  // Prose that quotes a label with its separator (e.g. `"password:" lines and "token:"`) closes the quote right after `:`/`=`.
+  const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : '';
+  if (quote && nameStart > 0 && text[nameStart - 1] === quote) {
+    const sepAndQuote = m[0].slice(m[1].length, m[1].length + 2);
+    if (sepAndQuote === `:${quote}` || sepAndQuote === `=${quote}`) return false;
+  }
+  const val = unquoteSecretValue(raw);
+  return (
+    val.length >= 8 &&
+    hasSecretEntropyShape(val) &&
+    !SECRET_PLACEHOLDER_RE.test(val) &&
+    !SECRET_REFERENCE_VALUE_RE.test(val) &&
+    !SECRET_STORE_REF_RE.test(val)
+  );
+}
+
 const SECRET_PATTERNS = [
   { id: 'openai_or_anthropic_key', re: /sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}/g },
   { id: 'supermemory_key', re: /sm_[A-Za-z0-9_-]{20,}/g },
@@ -87,6 +135,11 @@ const SECRET_PATTERNS = [
   { id: 'paperclip_api_key', re: /\bpcp_[A-Za-z0-9_-]{6,}\b/g },
   { id: 'pem_private_key', re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g },
   { id: 'cli_secret_flag', re: /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)[^\s,;'"`<>]{6,}/gi },
+  {
+    id: 'secret_assignment',
+    re: /((?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?[ \t]*[:=][ \t]*("(?:[^"\\\n]|\\.){0,}"|'(?:[^'\\\n]|\\.){0,}'|[^\s,;"'`<>]+)/gi,
+    keep: isSecretAssignmentMatch,
+  },
 ];
 
 export function normalizeForScan(text) {
@@ -226,16 +279,25 @@ export function checkPaperclipPhi(payload) {
 }
 
 /**
- * Detect provider secrets, Paperclip API keys, PEM keys, or CLI secret flags.
+ * Detect provider secrets, Paperclip API keys, PEM keys, CLI secret flags, or labelled secret assignments.
  */
 export function checkSecrets(payload) {
   const joined = normalizeForScan(
     typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
   );
   const reasons = [];
-  for (const { id, re } of SECRET_PATTERNS) {
+  for (const { id, re, keep } of SECRET_PATTERNS) {
     re.lastIndex = 0;
-    if (re.test(joined)) reasons.push(id);
+    if (!keep) {
+      if (re.test(joined)) reasons.push(id);
+    } else {
+      for (const m of joined.matchAll(re)) {
+        if (keep(m, joined)) {
+          reasons.push(id);
+          break;
+        }
+      }
+    }
   }
   return {
     blocked: reasons.length > 0,

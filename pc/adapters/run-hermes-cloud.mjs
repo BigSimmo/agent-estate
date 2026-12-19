@@ -22,7 +22,9 @@ import {
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
+import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
+import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
 
 // JOSA-560: this adapter also runs on the Linux cloud VM. There the "shell" is node itself, the dispatch script is
 // dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), and there is no inbox fallback (ask-cloud) or approval relay
@@ -56,6 +58,10 @@ export function cloudWaitBudget(remainingMs) {
     waitSeconds: Math.max(5, Math.min(CLOUD_WAIT_SECONDS, Math.floor((remainingMs - STATUS_CHECK_RESERVE_MS) / 1000))),
     processTimeoutMs: Math.max(1000, remainingMs - DISPATCH_KILL_RESERVE_MS),
   };
+}
+export function inboxFallbackBudget(remainingMs) {
+  const available = remainingMs - REPORT_RESERVE_MS;
+  return available >= 90_000 ? Math.min(445_000, available) : 0;
 }
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
@@ -541,9 +547,31 @@ export async function runHermesCloud() {
     process.exit(2);
   }
 
+  // Hermes Cloud API lane spend guard (josh 20 Dec 2026, US$200 cap). Fails closed; unset PAPERCLIP_HERMES_API_LANE to undo.
+  const apiGuard = checkHermesApiSpendGuard({ env: process.env });
+  if (!apiGuard.allowed) {
+    process.stderr.write(`[run-hermes-cloud] Blocked by OpenAI API spend guard: ${apiGuard.reason}\n`);
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[hermes-cloud] Dispatch paused by the OpenAI API spend guard (${apiGuard.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
   // A missing receipt is not evidence of no submission. Check before routing.
   let journal;
+  let guardRetry;
   let releaseReservation;
+  const stopAtGuardCap = async () => {
+    if (!guardRetry?.capped()) return;
+    const raised = await guardRetry.escalate(paperclipFetch);
+    if (!raised) process.stderr.write("[run-hermes-cloud] Dispatch capped; Paperclip escalation not confirmed.\n");
+    process.exit(raised ? 0 : 2);
+  };
   const park = () => {
     process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
     process.exit(1);
@@ -552,6 +580,8 @@ export async function runHermesCloud() {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
       if (journal.occupied()) park();
+      guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
+      await stopAtGuardCap();
     }
   } catch { park(); }
   const reserve = async (transport, planId) => {
@@ -559,6 +589,11 @@ export async function runHermesCloud() {
     try {
       releaseReservation = journal.reserve(transport, planId);
       if (!releaseReservation) park();
+      // Check again under the same lock used to record definitive refusals.
+      if (guardRetry?.capped()) {
+        releaseReservation();
+        await stopAtGuardCap();
+      }
       if (!reviewWake) {
         // A concurrent wrapper may have handed off a pending run while this
         // wake was checking transport health. Recheck under our reservation.
@@ -654,6 +689,11 @@ export async function runHermesCloud() {
     useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
     if (useApi) break;
   }
+  // When the inbox fallback is unavailable (e.g. on Linux), keep attempting API
+  // dispatch if the dispatch script exists so a preflight blip does not block it.
+  if (!pendingDispatch && dispatchAvailable && !useApi && !fallbackAvailable) {
+    useApi = true;
+  }
   const inboxStale = useApi ? "" : staleInboxReason();
 
 
@@ -714,9 +754,8 @@ export async function runHermesCloud() {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
-    const remainingMs = startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now();
-    const fallbackMs = Math.min(445_000, remainingMs - 30_000);
-    if (fallbackMs >= 90_000) {
+    const fallbackMs = inboxFallbackBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
+    if (fallbackMs) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
       await reserve("inbox", planId);
       res = await execChecked({
@@ -754,7 +793,10 @@ export async function runHermesCloud() {
   // "did not return a verified result". The filter itself is unchanged: nothing more or less is blocked.
   if (!pendingDispatch && useApi && receipt?.transport === "guard" && receipt?.blocked) {
     // Explicit pre-submit refusal, not an ambiguous transport failure.
-    try { releaseReservation?.(); } catch { park(); }
+    try {
+      guardRetry?.recordRefusal();
+      releaseReservation?.();
+    } catch { park(); }
     const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
     process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);
     // Mark the issue blocked and exit 0 once reported for this explicit guard disposition: a failed (non-zero) run
@@ -767,7 +809,8 @@ export async function runHermesCloud() {
           { wakeReason: brief.wakeReason },
         )
       : false;
-    const exitCode = reported ? 0 : 2;
+    const escalated = !guardRetry?.capped() || await guardRetry.escalate(paperclipFetch);
+    const exitCode = reported && escalated ? 0 : 2;
     recordBridgeTelemetry({
       adapter: "run-hermes-cloud",
       model: "hermes-cloud",

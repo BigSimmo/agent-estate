@@ -1,0 +1,20 @@
+{
+  "name": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "hermes-cloud-cron-jobs",
+    "owner": "hermes",
+    "host": "hermes-cloud",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "unknown",
+    "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job"
+  },
+  "checkerOrder": 32
+}

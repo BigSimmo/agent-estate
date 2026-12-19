@@ -1,0 +1,6 @@
+{
+  "name": "WA psychiatry 2027 vacancies",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "ChatGPT",
+  "cadence": "FREQ=WEEKLY;BYDAY=MO Australia/Perth"
+}

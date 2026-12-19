@@ -1,0 +1,8 @@
+{
+  "name": "WA Health work mail",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Outlook on josh's PC",
+  "infoKind": "email",
+  "privacyClass": "work-mail",
+  "owner": "josh"
+}

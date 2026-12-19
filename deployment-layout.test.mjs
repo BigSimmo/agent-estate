@@ -59,7 +59,7 @@ test('Windows worker entry can run Hermes Cloud without replacing the live share
   ]);
   const bundle = new URL('./hermes-cloud-release/', pc('run-hermes-cloud.mjs'));
   mkdirSync(bundle);
-  for (const name of ['run-hermes-cloud.mjs', 'paperclip-run-helper.mjs', 'cloud-dispatch-journal.mjs',
+  for (const name of ['run-hermes-cloud.mjs', 'paperclip-run-helper.mjs', 'cloud-dispatch-journal.mjs', 'dispatch-guard-retry.mjs',
     'owner-approval.mjs', 'board-notice.mjs']) {
     copyFileSync(new URL(`./pc/adapters/${name}`, import.meta.url), new URL(name, bundle));
   }

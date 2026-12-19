@@ -1,0 +1,6 @@
+{
+  "name": "Josh daily config and workspace backup",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "10 3 * * * Australia/Perth"
+}

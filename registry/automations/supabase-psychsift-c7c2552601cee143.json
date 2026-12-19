@@ -1,0 +1,6 @@
+{
+  "name": "worker-auto-toggle-by-backlog",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "Supabase \u00b7 PsychSift",
+  "cadence": "* * * * * UTC"
+}

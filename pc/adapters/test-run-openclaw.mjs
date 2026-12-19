@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -8,6 +8,11 @@ import {
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
+  resolveEarlyStop,
+  planEarlyStop,
+  isEarlyStop,
+  readEarlyStopState,
+  DEFAULT_MAX_CONTINUATIONS_PER_ISSUE as PC_CAP,
   planPendingAction,
   PENDING_UNBLOCK_ACTION,
   pendingRunFile,
@@ -112,43 +117,38 @@ test("a parked long run starts one detached re-waker with the configured delay",
   assert.equal(pendingRunFile("cloud", "abc", { PAPERCLIP_OPENCLAW_PENDING_DIR: dir }), path.join(dir, "cloud-abc.json"));
 });
 
-test("re-waker bounces only a task parked by this flow, and resumes a stranded backlog bounce", async () => {
+test("re-waker retries only its own unchanged backlog revision", async (t) => {
   assert.deepEqual(parseRewakeArgs(["--issue", "i1", "--after", "30", "--pending-file", "f"]), { issue: "i1", after: 30, pendingFile: "f" });
-  const parked = { status: "blocked", unblockDescriptor: { action: PENDING_UNBLOCK_ACTION } };
-  assert.equal(shouldRewake(parked).wake, true);
-  assert.equal(shouldRewake({ status: "blocked", unblockDescriptor: { action: "Needs Josh's approval" } }).wake, false);
-  assert.equal(shouldRewake({ status: "blocked" }).wake, false);
-  assert.equal(shouldRewake({ status: "backlog" }).fromBacklog, true);
-  assert.equal(shouldRewake({ status: "done" }).wake, false);
-  assert.equal(shouldRewake({ status: "in_progress" }).wake, false);
-  assert.equal(shouldRewake(parked, { pendingFileExists: false }).wake, false);
-  assert.equal(shouldRewake(null).wake, false);
-
-  const run = async (issue, failures = {}) => {
-    const seen = [];
-    const left = { ...failures };
-    const fetchImpl = async (route, opts = {}) => {
-      seen.push(opts.method ? `${opts.method} ${opts.body.status}` : "GET");
-      if (!opts.method) return { ok: true, status: 200, body: issue };
-      const f = left[opts.body.status];
-      if (f && f.times > 0) { f.times -= 1; return { ok: false, status: f.status, body: null }; }
-      return { ok: true, status: 200, body: {} };
+  const agentId = "agent";
+  const parked = { id: "i1", assigneeAgentId: agentId, status: "blocked",
+    unblockDescriptor: { owner: { agentId }, action: PENDING_UNBLOCK_ACTION } };
+  const backlog = { ...parked, status: "backlog", updatedAt: "2026-01-01T00:00:00Z", unblockDescriptor: null };
+  for (const changed of [backlog, { ...parked, assigneeAgentId: "other" }, { ...parked, status: "done" },
+      { ...parked, unblockDescriptor: { owner: "board", action: PENDING_UNBLOCK_ACTION } }, { ...parked, blockedByIssueIds: ["x"] }])
+    assert.equal(shouldRewake(changed, { agentId }).wake, false);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rewake-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { PAPERCLIP_OPENCLAW_PENDING_DIR: dir };
+  const pendingFile = pendingRunFile("cloud", "i1", env);
+  writePendingRun("cloud", "i1", { token: "fixture", sessionSlug: "test" }, env);
+  async function run(reads, failure, token = "fixture") {
+    const writes = [];
+    const fetchImpl = async (route, opts) => {
+      if (!opts) return { ok: true, body: reads.shift() };
+      writes.push(opts.body.status);
+      if (writes.length === 2 && failure) return { ok: false, status: failure };
+      return { ok: true, body: backlog };
     };
-    return { result: await rewakeOnce({ issue: "i1", fetchImpl, delayMs: 0 }), seen };
-  };
-  let r = await run(parked);
-  assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
-  r = await run({ status: "done" });
-  assert.deepEqual(r.seen, ["GET"]);
-  r = await run(parked, { todo: { times: 1, status: 502 } });
-  assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
-  r = await run(parked, { todo: { times: 9, status: 403 } });
-  assert.equal(r.result.reason, "todo_http_403");
-  r = await run({ status: "backlog" });
-  assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
+    await rewakeOnce({ issue: "i1", pendingFile, token, agentId, fetchImpl, delayMs: 0 });
+    return writes;
+  }
+  assert.deepEqual(await run([backlog]), []);
+  assert.deepEqual(await run([parked], undefined, "superseded"), []);
+  assert.deepEqual(await run([parked, backlog]), ["backlog", "todo"]);
+  assert.deepEqual(await run([parked, backlog, backlog], 502), ["backlog", "todo", "todo"]);
+  assert.deepEqual(await run([parked, backlog], 403), ["backlog", "todo"]);
+  assert.deepEqual(await run([parked, { ...backlog, updatedAt: "2026-01-01T00:01:00Z" }]), ["backlog"]);
+  assert.deepEqual(await run([parked, backlog, { ...backlog, status: "done" }], 502), ["backlog", "todo"]);
 });
 
 test("pending runs remember the follow-on chat used when the task chat was archived", () => {
@@ -243,4 +243,74 @@ test("without a stated deadline a quiet chat waits longer than OpenClaw's longes
   assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }, t0 + 2 * 3600 * 1000 + 21 * 60 * 1000).stalled, true);
   // no signature (old helper or empty window): never stalled
   assert.equal(assessPendingProgress({ lastSig: null, unchangedSince: 0 }, { pending: true }, t0).stalled, false);
+});
+
+// JOSA-1140 (I57): early stops are "incomplete", continue once, then escalate once.
+const fakeRuns = {
+  exit1: { exitCode: 1, stdout: "", stderr: "gateway closed" },
+  timeout: { exitCode: 1, timedOut: true, stdout: "" },
+  empty: { exitCode: 0, stdout: "" },
+  noReply: { exitCode: 0, stdout: JSON.stringify({ ok: true, reply: " " }) },
+  partial: { exitCode: 0, stdout: JSON.stringify({ ok: true, status: "partial", reply: "Working through step 2" }) },
+  final: { exitCode: 0, stdout: JSON.stringify({ ok: true, reply: answer }) },
+};
+const evaluate = (r) => evaluateOpenClawOutput({ ...r, issueIdentifier: "JOSA-1" });
+const tmpEnv = () => ({ PAPERCLIP_OPENCLAW_PENDING_DIR: mkdtempSync(path.join(os.tmpdir(), "oc-early-")) });
+
+test("early-stopped runs are incomplete: not done, not failed", () => {
+  for (const key of ["exit1", "timeout", "empty", "noReply", "partial"]) {
+    const ev = evaluate(fakeRuns[key]);
+    assert.equal(ev.outcome, "incomplete", key);
+    assert.equal(ev.earlyStop, true, key);
+    assert.equal(ev.disposition, undefined, key);
+  }
+  assert.equal(evaluate(fakeRuns.final).outcome, "done");
+  assert.equal(evaluate(fakeRuns.final).earlyStop, false);
+});
+
+test("pending, clarification and blocked replies are not early stops", () => {
+  assert.equal(isEarlyStop({ exitCode: 0, stdout: JSON.stringify({ ok: true, pending: true, reply: "x" }) }), false);
+  assert.equal(isEarlyStop({ exitCode: 0, stdout: "Please clarify which folder to use." }), false);
+  assert.equal(evaluate({ exitCode: 0, stdout: "Status: blocked" }).outcome, "blocked");
+});
+
+test("an early stop gets exactly one automatic continuation, then completes", async () => {
+  const env = tmpEnv();
+  let reruns = 0;
+  const out = await resolveEarlyStop({
+    res: fakeRuns.timeout, evaluate, target: "cloud", issueId: "i-1", env,
+    rerun: async () => { reruns += 1; return fakeRuns.final; },
+  });
+  assert.equal(reruns, 1);
+  assert.equal(out.action, "continued");
+  assert.equal(out.evaluated.disposition, "done");
+  assert.deepEqual(readEarlyStopState("cloud", "i-1", env), { continuations: 0, escalated: false });
+});
+
+test("a second early stop escalates once and does not loop", async () => {
+  const env = tmpEnv();
+  let reruns = 0;
+  const rerun = async () => { reruns += 1; return fakeRuns.exit1; };
+  const first = await resolveEarlyStop({ res: fakeRuns.empty, evaluate, target: "local", issueId: "i-2", env, rerun });
+  assert.equal(reruns, 1);
+  assert.equal(first.action, "escalated");
+  assert.equal(first.evaluated.disposition, "blocked");
+  assert.match(first.evaluated.summary, /stopped early twice/);
+  // A later wake that stops early again must not continue or escalate again.
+  const again = await resolveEarlyStop({ res: fakeRuns.empty, evaluate, target: "local", issueId: "i-2", env, rerun });
+  assert.equal(reruns, 1);
+  assert.equal(again.action, "none");
+  assert.equal(again.evaluated.disposition, undefined);
+});
+
+test("continuation across wakes: stop, continue once, next wake's stop escalates", () => {
+  assert.equal(planEarlyStop({ continuations: 0, escalated: false }), "continue");
+  assert.equal(planEarlyStop({ continuations: 1, escalated: false }), "escalate");
+  assert.equal(planEarlyStop({ continuations: 1, escalated: true }), "none");
+  assert.equal(planEarlyStop({ continuations: 0 }, 0), "escalate");
+});
+
+test("the continuation cap mirrors the sweeper's DEFAULT_MAX_CONTINUATIONS_PER_ISSUE", async () => {
+  const { DEFAULT_MAX_CONTINUATIONS_PER_ISSUE } = await import("../../vm/services/paperclip-sweeper.mjs");
+  assert.equal(PC_CAP, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE);
 });
