@@ -28,9 +28,18 @@ $notify = Join-Path $pcControl 'notify-josh.ps1'
 if ($rc -eq 20) {
   & $notify "RED: OpenAI API spend reached the US`$200 cap ($out). Paperclip codex and hermes-cloud API runs are blocked until josh decides." | Out-Null
   if (Test-Path (Join-Path $env:USERPROFILE '.paperclip\hermes-api-lane.on')) {
-    $rv = (& ssh hermes-cloud /opt/data/bin/hermes-api-lane-revert.sh 2>&1 | Out-String).Trim()
-    Log "hermes_api_revert $rv"
-    & $notify "RED: Hermes Cloud model set back to the ChatGPT plan ($rv). A graceful gateway restart applies it." | Out-Null
+    $rv = ''; $rvRc = 1
+    try {
+      $ErrorActionPreference = 'Continue'
+      $rv = (& ssh hermes-cloud /opt/data/bin/hermes-api-lane-revert.sh 2>&1 | Out-String).Trim()
+      $rvRc = $LASTEXITCODE
+    } catch { $rv = "ssh error: $($_.Exception.Message)"; $rvRc = 1 }
+    Log "hermes_api_revert rc=$rvRc $rv"
+    if ($rvRc -eq 0) {
+      & $notify "RED: Hermes Cloud model set back to the ChatGPT plan ($rv). A graceful gateway restart applies it." | Out-Null
+    } else {
+      & $notify "RED: Hermes Cloud revert to the ChatGPT plan FAILED (rc=$rvRc). Paperclip hermes-cloud runs are blocked, but Hermes Cloud may still use API credits. Restore config.yaml.bak-20261220-pre-api by hand." | Out-Null
+    }
   }
 }
 elseif ($rc -eq 10) {
