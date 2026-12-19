@@ -572,6 +572,29 @@ test('expires only still-open test issues at the 24h boundary with one audit lin
   }), [['PATCH', '/api/issues/title'], ['PATCH', '/api/issues/label']]);
 });
 
+test('auto-closes "Agent in error" alerts only after the agent is non-error for 30 minutes, with a proof comment', async (t) => {
+  const alert = (id, name) => ({ id, title: `Agent in error: ${name}`, status: 'todo', createdAt: '2026-12-19T00:00:00Z' });
+  const agents = [{ id: 'a1', name: 'codex', status: 'idle' }, { id: 'a2', name: 'claude-cli', status: 'error' }];
+  const current = { ok: alert('ok', 'codex'), bad: alert('bad', 'claude-cli') };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [current.ok, current.bad],
+    '/api/companies/company/agents': agents,
+    ...Object.fromEntries(Object.keys(current).map((id) => [`/api/issues/${id}`, ({ method }) => {
+      if (method === 'PATCH') current[id] = { ...current[id], status: 'done' };
+      return current[id];
+    }])),
+  });
+  const nowMs = at('05:20:00');
+  const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+  assert.deepEqual((await sweepOnce({ ...input, nowMs })).alertAutoClosed, []);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 29 * 60 * 1000 })).alertAutoClosed, []);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 31 * 60 * 1000 })).alertAutoClosed, ['ok']);
+  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
+    [['PATCH', '/api/issues/ok', 'done', true]]);
+});
+
 test('test expiry never cancels a tracking-only issue', async (t) => {
   const held = { id: 'held', title: '[test] sample', status: 'blocked', createdAt: '2026-12-11T05:20:00Z',
     kvLabels: { 'tracking-only': 'true' } };

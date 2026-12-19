@@ -1,6 +1,8 @@
 # Paperclip cloud worker: install, verify, roll back (JOSA-560, phase 1)
 
-Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only. Nothing here has been deployed.
+Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only.
+
+**Cutover status (19 Dec 2026): NOT DONE.** The sidecar default is unchanged (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset = the PC worker still claims `hermes-cloud` and `openclaw-cloud`), so those seats still depend on the PC being awake. Do not treat the cloud worker as live until the cutover checklist below is complete and recorded in the ledger. Under the 19 Dec rule an agent may carry out the install and cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
 
 ## What changed
 
@@ -17,10 +19,10 @@ Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on th
 
 Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset) behaviour is exactly as before this change. The PC worker keeps the cloud seats until the cutover step below.
 
-## Preconditions (hard-line steps, each needs Josh's approval)
+## Preconditions
 
 1. An independent `REVIEW: APPROVE <sha>` from a non-author agent on this PR.
-2. Josh's approval in his Claude chat (JOSH-APPROVAL v1, 14 Dec 2026, valid 7 days) covers: deploy of the worker and updated sidecar, a dedicated Hermes Cloud key, an OpenClaw Cloud device pairing for the VM, and switching the two seats. Anything outside that, including any Hermes Cloud guard change, needs a fresh yes.
+2. Deploying the worker and the updated sidecar and switching the two seats are agent-doable (backup, one-step undo, verify, ledger). The dedicated Hermes Cloud key and the OpenClaw Cloud device pairing involve new secrets and a Hermes Cloud change, so they follow the secrets rule (1Password only) and the signed-bundle route in Install step 4. A Hermes Cloud guard change still needs Josh's yes in his Claude chat.
 3. New secrets live only in the 1Password agent vault and, at runtime, in `/run/paperclip-secrets` (tmpfs, owned by `paperclip-worker`, mode 0400; the directory is `root:paperclip-worker` 0750. The reader refuses any group or other bit). They never go in code, env files, logs or comments.
 
 ## Drain (before install, cutover and rollback)
@@ -55,9 +57,16 @@ If a run cannot finish in reasonable time, wait; do not restart over it. Emergen
 
 ## Cut over
 
-Drain all seats (section above). Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart the sidecar, then resume the agents. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
+Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
 
-## Roll back (one setting)
+1. Back up the sidecar environment file (copy it with a dated name) and note the undo: restore that copy and restart the sidecar.
+2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue ids.
+3. Drain all seats (section above).
+4. Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart `paperclip-lease-sidecar`. Resume the agents. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
+5. Verify with the PC worker stopped or the PC asleep: `/worker-leases/status` shows `lastPoll.cloud` recent, and one more test issue per seat completes through the cloud worker alone.
+6. Record the cutover (date, test issue ids, backup name) in the ledger and update this status line.
+
+## Roll back (one setting; undo for the cutover)
 
 In-flight runs are not requeued. Releasing a remote-run lease marks that run `failed` (exit 1), and restarting the sidecar discards its in-memory remote-run records, so a shim still polling gets `unknown_run` (404) and the run is lost. Drain first:
 

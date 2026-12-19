@@ -1,6 +1,6 @@
 # Paperclip deployment source
 
-The files in the import are unchanged snapshots. Use this repository for review. Installation is a separate step.
+This repository is the reviewable source snapshot. Merging a pull request updates this repository only; deploying to the PC or the VM is a separate step. Under the 19 Dec 2026 rule an agent may deploy without asking Josh, after taking a backup and noting a one-step undo, then verifying it works and recording the deploy in the ledger. The hard lines in `AGENTS.md` still apply. The table lists the main deploy paths; a few newer files (for example `pc/worker/`, `pc/bridges/paperclip-review-autoclose.py`, `pc/bridges/paperclip-unlock-issue.py`) are not yet listed, so check their deployed path before installing.
 
 | Repository path | Deployed path |
 | --- | --- |
@@ -11,6 +11,7 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
 | `pc/adapters/run-grok.mjs` | `C:\Users\joshs\.paperclip\adapters\run-grok.mjs` |
+| `pc/adapters/run-hermes-cloud.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-cloud.mjs` |
 | `pc/adapters/run-hermes-local.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-local.mjs` |
 | `pc/adapters/run-openclaw.mjs` | `C:\Users\joshs\.paperclip\adapters\run-openclaw.mjs` |
 | `pc/adapters/spawn-wrapper.mjs` | `C:\Users\joshs\.paperclip\adapters\spawn-wrapper.mjs` |
@@ -19,7 +20,6 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `pc/adapters/tests/route-guard.test.mjs` | `C:\Users\joshs\.paperclip\adapters\tests\route-guard.test.mjs` |
 | `pc/bridges/board-review-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\board-review-launcher.vbs` |
 | `pc/bridges/bridge_state.py` | `C:\Users\joshs\.paperclip\bridges\bridge_state.py` |
-| `pc/bridges/crosswalk-to-paperclip.py` | `C:\Users\joshs\.paperclip\bridges\crosswalk-to-paperclip.py` |
 | `pc/bridges/enable-remote-access.ps1` | `C:\Users\joshs\.paperclip\bridges\enable-remote-access.ps1` |
 | `pc/bridges/notion-dispatch-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-dispatch-launcher.vbs` |
 | `pc/bridges/notion-sync-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-sync-launcher.vbs` |
@@ -71,7 +71,7 @@ The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worke
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
 
-## OpenClaw PC node ESTOP guard (on merge; not installed yet)
+## OpenClaw PC node ESTOP guard (merged to this repository; install status not verified here)
 
 Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for the Windows Browser node once installed. Until then that row stays "Pending".
 
@@ -81,17 +81,16 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 | `pc/patches/openclaw-browsernode-supervisor-estop.patch` | applied to `C:\Users\joshs\Tools\OpenClaw\BrowserNode\supervisor.py` (local repo `C:\Users\joshs\Tools\OpenClaw`, `git apply`) |
 
 - **What it does:** the supervisor starts the node with `--require estop-guard.cjs` (forwarded by the OpenClaw launcher to the worker). The guard wraps the `ws` WebSocket the gateway client uses. Each `node.invoke.request` frame (every exec, file, dir, browser, screen and canvas action the gateway routes to this node) first runs `node C:\Users\joshs\ai-rules\scripts\estop.mjs check --json` (the shared parser; `HERMES_ESTOP_CHECK_SCRIPT` overrides the path, `HERMES_ESTOP_PATH` the ESTOP file). Exit 0 passes the frame unchanged (no stop, released or lapsed). Exit 10 (active) or 3 (corrupt), or any other result (missing script, crash, 15 s timeout), refuses it: the gateway gets `node.invoke.result` `ok:false`, code `ESTOP_ACTIVE`, and the node host sees a renamed, ignored frame with the same `seq`. If the guard cannot attach it exits (code 78). If `estop-guard.cjs` is missing, the patched supervisor does not start the worker (`node_estop_guard_missing`). Both paths fail closed.
-- **Install (Josh or an agent with his OK, at a quiet moment):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
+- **Install (an agent may do this without asking Josh, 19 Dec 2026 rule: back up the supervisor and any existing guard first, note the one-step undo, verify, and record it in the ledger; pick a quiet moment, outside 21:00-07:00 AWST):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. Undo: restore the backed-up `supervisor.py`, remove `estop-guard.cjs`, and restart the task. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
 - **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
 - **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.
 
 ## Import exclusions
 
-Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. The proxy still uses its installed vendor dependency.
+Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. The proxy still uses its installed vendor dependency. This list is kept in line with `AGENTS.md`: do not import excluded host-specific scripts unless explicitly approved.
 
-The following source paths were omitted because they refer to private infrastructure.
+The following source paths were omitted because they refer to private infrastructure. Each was checked absent from the repository on 19 Dec 2026.
 
-- `pc/adapters/run-hermes-cloud.mjs`
 - `pc/bridges/cf-worker/src/index.js`
 - `pc/bridges/notion-to-hermes-cloud.py`
 - `pc/bridges/paperclip-board-review.py`
@@ -110,3 +109,9 @@ The following source paths were omitted because they refer to private infrastruc
 - `pc/scripts/test-paperclip-broadcast.mjs`
 - `pc/scripts/test-paperclip-watchdog-alerts.ps1`
 - `pc/scripts/verify-all.mjs`
+
+`pc/adapters/run-hermes-cloud.mjs` was on this list but is in the repository (and in the table above), so it is no longer excluded. `pc/bridges/test_paperclip_notion_sync.py` is present but loads `paperclip-notion-sync.py`, which is excluded, so it cannot run from a clean checkout.
+
+## Retired components
+
+Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
