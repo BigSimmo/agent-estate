@@ -1,7 +1,7 @@
 {
   "name": "local-chats",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "hermes-cloud",
+  "owner": "hermes-local",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [

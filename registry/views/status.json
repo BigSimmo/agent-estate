@@ -48,7 +48,7 @@
     {
       "id": "connections:agentvault",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -57,7 +57,7 @@
     {
       "id": "connections:browser-use",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -66,7 +66,7 @@
     {
       "id": "connections:chrome-devtools-mcp",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -75,7 +75,7 @@
     {
       "id": "connections:clinical-rag",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -93,7 +93,7 @@
     {
       "id": "connections:colab-headless",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -111,7 +111,7 @@
     {
       "id": "connections:composio",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -120,7 +120,7 @@
     {
       "id": "connections:context7",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -129,7 +129,7 @@
     {
       "id": "connections:deepwiki",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -147,7 +147,7 @@
     {
       "id": "connections:estate-heal",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -174,7 +174,7 @@
     {
       "id": "connections:gh-cli",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -183,7 +183,7 @@
     {
       "id": "connections:github-mcp-server",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -210,7 +210,7 @@
     {
       "id": "connections:hugging_face",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -264,7 +264,7 @@
     {
       "id": "connections:local-chats",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -273,7 +273,7 @@
     {
       "id": "connections:node_repl",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -291,7 +291,7 @@
     {
       "id": "connections:onepassword",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -300,7 +300,7 @@
     {
       "id": "connections:openclaw-tray",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -309,7 +309,7 @@
     {
       "id": "connections:outlook-local",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -327,7 +327,7 @@
     {
       "id": "connections:parallel-search",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -336,7 +336,7 @@
     {
       "id": "connections:pc-monitor",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -345,7 +345,7 @@
     {
       "id": "connections:playwright",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -354,7 +354,7 @@
     {
       "id": "connections:railway",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -363,7 +363,7 @@
     {
       "id": "connections:search-everywhere",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -372,7 +372,7 @@
     {
       "id": "connections:semgrep",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -381,7 +381,7 @@
     {
       "id": "connections:sentry",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -390,7 +390,7 @@
     {
       "id": "connections:supabase",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -399,7 +399,7 @@
     {
       "id": "connections:supermemory-docs",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -408,7 +408,7 @@
     {
       "id": "connections:supermemory",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -417,7 +417,7 @@
     {
       "id": "connections:telegram",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -426,7 +426,7 @@
     {
       "id": "connections:vercel",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -435,7 +435,7 @@
     {
       "id": "connections:wispr-flow",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -444,7 +444,7 @@
     {
       "id": "connections:zotero",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,

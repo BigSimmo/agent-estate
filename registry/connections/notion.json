@@ -13,5 +13,6 @@
     "hermes_local"
   ],
   "renewOn": "2027-01-16",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "testCall": "notion-get-self"
 }

@@ -6,5 +6,6 @@
   "expiresOn": null,
   "clients": [],
   "renewOn": "2027-01-03",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "testCall": "whoami"
 }

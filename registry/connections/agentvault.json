@@ -1,7 +1,7 @@
 {
   "name": "agentvault",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "hermes-cloud",
+  "owner": "hermes-local",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
@@ -12,5 +12,6 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-21",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "testCall": "list"
 }
