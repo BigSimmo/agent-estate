@@ -81,14 +81,10 @@ test('real UMRN/MRN beside a name is still blocked, even next to a JOSA id or UU
   }
 });
 
-test('a short commit id after a commit word is not a record number, and real UMRNs still block', () => {
+test('a short commit id next to a name is never exempted (it may be a real UMRN)', () => {
   for (const text of [
-    'From: Hermes Cloud merged as commit d5475172',
-    'Re: Dot Agent, sha d5475172 and commit: b7144e93',
-  ]) {
-    assert.equal(checkPaperclipPhi(text).blocked, false, text);
-  }
-  for (const text of [
+    'Name: Jane Citizen commit a1234567',
+    'Patient Jane Citizen sha d5475172',
     'From: Jane Citizen d5475172',
     'From: Jane Citizen commit A1234567',
     'Name: Jane Citizen commit d5475172 UMRN A1234567',
