@@ -39,14 +39,14 @@ test("Claude: counts each message id once and sums per model", () => {
   f.done();
 });
 
-test("Codex: takes the last total in the file and the turn_context model", () => {
+test("Codex: takes the last total (reasoning tokens are already inside output) and the turn_context model", () => {
   const f = fixture();
   const tc = (n, c, o, r) => ({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: n, cached_input_tokens: c, output_tokens: o, reasoning_output_tokens: r } } } });
   f.put(".codex/sessions/2026/12/19/rollout-1.jsonl", [
     { type: "turn_context", payload: { model: "codex-x" } }, tc(100, 40, 10, 0), tc(300, 100, 50, 20),
   ], after);
   const rows = readCodexUsage({ sinceMs: START, env: {}, home: f.home });
-  assert.deepEqual(rows, [{ provider: "openai", model: "codex-x", inputTokens: 200, cachedInputTokens: 100, outputTokens: 70 }]);
+  assert.deepEqual(rows, [{ provider: "openai", model: "codex-x", inputTokens: 200, cachedInputTokens: 100, outputTokens: 50 }]);
   f.done();
 });
 
@@ -108,5 +108,75 @@ test("disabled flag, missing ids and agy send nothing", async () => {
   await reportRunUsage({ kind: "claude", startedAtMs: START, post, env: { ...ids, PAPERCLIP_API_KEY: "" }, home: f.home });
   await reportRunUsage({ kind: "agy", startedAtMs: START, post, env: ids, home: f.home });
   assert.equal(n, 0);
+  f.done();
+});
+
+const stamp = (obj, iso) => ({ ...obj, timestamp: iso });
+const before = new Date(START - 60_000).toISOString();
+const later = new Date(START + 30_000).toISOString();
+const tcount = (n, c, o) => ({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: n, cached_input_tokens: c, output_tokens: o, reasoning_output_tokens: 5 } } } });
+
+test("Codex: reasoning tokens are not added on top of output tokens", () => {
+  const f = fixture();
+  f.put(".codex/sessions/2026/12/19/rollout-r.jsonl", [{ type: "turn_context", payload: { model: "c" } }, tcount(10, 0, 8)], after);
+  assert.equal(readCodexUsage({ sinceMs: START, env: {}, home: f.home })[0].outputTokens, 8);
+  f.done();
+});
+
+test("Codex: a resumed session only counts usage after the run start", () => {
+  const f = fixture();
+  f.put(".codex/sessions/2026/12/19/rollout-resumed.jsonl", [
+    { type: "turn_context", payload: { model: "c" } },
+    stamp(tcount(1000, 400, 100), before),
+    stamp(tcount(1300, 500, 150), later),
+  ], after);
+  assert.deepEqual(readCodexUsage({ sinceMs: START, env: {}, home: f.home }),
+    [{ provider: "openai", model: "c", inputTokens: 200, cachedInputTokens: 100, outputTokens: 50 }]);
+  f.done();
+});
+
+test("Codex: with a known cwd, rollouts from other directories are ignored", () => {
+  const f = fixture();
+  const rollout = (cwd, n) => [{ type: "turn_context", payload: { model: "c", cwd } }, tcount(n, 0, n)];
+  f.put(".codex/sessions/2026/12/19/rollout-mine.jsonl", rollout("/work/mine", 10), after);
+  f.put(".codex/sessions/2026/12/19/rollout-other.jsonl", rollout("/work/other", 99), after);
+  const mine = readCodexUsage({ sinceMs: START, env: {}, home: f.home, cwd: "/work/mine" });
+  assert.deepEqual(mine, [{ provider: "openai", model: "c", inputTokens: 10, cachedInputTokens: 0, outputTokens: 10 }]);
+  assert.equal(readCodexUsage({ sinceMs: START, env: {}, home: f.home })[0].outputTokens, 109);
+  f.done();
+});
+
+test("Claude: pre-start lines are skipped and a known cwd limits the project folder", () => {
+  const f = fixture();
+  const slug = "-work-my-proj-1";
+  f.put(`.claude/projects/${slug}/s.jsonl`, [
+    stamp(asst("old", "model-a", { input_tokens: 50, output_tokens: 50 }), before),
+    stamp(asst("new", "model-a", { input_tokens: 3, output_tokens: 4 }), later),
+  ], after);
+  f.put(".claude/projects/-work-other/s.jsonl", [stamp(asst("x", "model-a", { input_tokens: 700, output_tokens: 700 }), later)], after);
+  const rows = readClaudeUsage({ sinceMs: START, env: {}, home: f.home, cwd: "/work/my.proj_1" });
+  assert.deepEqual(rows, [{ provider: "anthropic", model: "model-a", inputTokens: 3, cachedInputTokens: 0, outputTokens: 4 }]);
+  const all = readClaudeUsage({ sinceMs: START, env: {}, home: f.home });
+  assert.equal(all[0].inputTokens, 703);
+  f.done();
+});
+
+test("Claude: a repeated message id keeps the per-field maximum, not the first partial line", () => {
+  const f = fixture();
+  f.put(".claude/projects/p/s.jsonl", [
+    asst("m1", "model-a", { input_tokens: 10, output_tokens: 1 }),
+    asst("m1", "model-a", { input_tokens: 10, cache_read_input_tokens: 40, output_tokens: 25 }),
+  ], after);
+  assert.deepEqual(readClaudeUsage({ sinceMs: START, env: {}, home: f.home }),
+    [{ provider: "anthropic", model: "model-a", inputTokens: 10, cachedInputTokens: 40, outputTokens: 25 }]);
+  f.done();
+});
+
+test("Claude: subagent transcripts under projects/<p>/<id>/subagents are counted", () => {
+  const f = fixture();
+  f.put(".claude/projects/p/s.jsonl", [asst("m1", "model-a", { input_tokens: 1, output_tokens: 1 })], after);
+  f.put(".claude/projects/p/sess-id/subagents/agent-1.jsonl", [asst("m2", "model-a", { input_tokens: 5, output_tokens: 6 })], after);
+  const r = readClaudeUsage({ sinceMs: START, env: {}, home: f.home });
+  assert.deepEqual(r, [{ provider: "anthropic", model: "model-a", inputTokens: 6, cachedInputTokens: 0, outputTokens: 7 }]);
   f.done();
 });

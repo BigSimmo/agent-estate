@@ -7,7 +7,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 
 import { homedir } from "node:os";
 import path from "node:path";
 
-export const MAX_FILES = 5;
+export const MAX_FILES = 20;
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const POST_TIMEOUT_MS = 5000;
 
@@ -73,49 +73,82 @@ function parse(line) {
   }
 }
 
-// Claude Code: assistant lines carry message.id, message.model, message.usage. A message id can repeat; count it once.
-export function readClaudeUsage({ sinceMs, env = process.env, home = homedir() } = {}) {
-  const root = path.join(env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude"), "projects");
-  const seen = new Set();
-  const byModel = new Map();
-  for (const file of recentFiles(listJsonl(root, { maxDepth: 2 }), sinceMs)) {
+// Claude Code names a project folder after the working directory with every non-alphanumeric character as "-".
+export const claudeProjectSlug = (cwd) => String(cwd).replace(/[^A-Za-z0-9]/g, "-");
+
+const tsMs = (row) => {
+  const t = typeof row?.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+  return Number.isFinite(t) ? t : null;
+};
+
+// Claude Code: assistant lines carry message.id, message.model, message.usage. A message id can repeat (streamed
+// partial lines): count it once, keeping the per-field maximum. Lines stamped before the run start are skipped, and
+// when the run's working directory is known only that project's folder is read. Subagent transcripts
+// (projects/<p>/<id>/subagents/*.jsonl) are included.
+export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), cwd } = {}) {
+  const projects = path.join(env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude"), "projects");
+  const root = cwd ? path.join(projects, claudeProjectSlug(cwd)) : projects;
+  const byId = new Map();
+  for (const file of recentFiles(listJsonl(root, { maxDepth: 3 }), sinceMs)) {
     for (const line of readLines(file)) {
       const row = parse(line);
       const msg = row?.message;
       const usage = msg?.usage;
-      if (!usage || typeof msg.id !== "string" || typeof msg.model !== "string" || seen.has(msg.id)) continue;
-      seen.add(msg.id);
-      const t = byModel.get(msg.model) || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-      t.inputTokens += num(usage.input_tokens) + num(usage.cache_creation_input_tokens);
-      t.cachedInputTokens += num(usage.cache_read_input_tokens);
-      t.outputTokens += num(usage.output_tokens);
-      byModel.set(msg.model, t);
+      if (!usage || typeof msg.id !== "string" || typeof msg.model !== "string") continue;
+      const ts = tsMs(row);
+      if (ts !== null && ts < sinceMs) continue;
+      const cur = byId.get(msg.id) || { model: msg.model, input: 0, create: 0, read: 0, output: 0 };
+      cur.input = Math.max(cur.input, num(usage.input_tokens));
+      cur.create = Math.max(cur.create, num(usage.cache_creation_input_tokens));
+      cur.read = Math.max(cur.read, num(usage.cache_read_input_tokens));
+      cur.output = Math.max(cur.output, num(usage.output_tokens));
+      byId.set(msg.id, cur);
     }
+  }
+  const byModel = new Map();
+  for (const m of byId.values()) {
+    const t = byModel.get(m.model) || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+    t.inputTokens += m.input + m.create;
+    t.cachedInputTokens += m.read;
+    t.outputTokens += m.output;
+    byModel.set(m.model, t);
   }
   return [...byModel].map(([model, t]) => ({ provider: "anthropic", model, ...t }));
 }
 
-// Codex: take the LAST cumulative total in each rollout file; model from turn_context.
-export function readCodexUsage({ sinceMs, env = process.env, home = homedir() } = {}) {
+// Codex: total_token_usage is cumulative for the whole session file, and a resumed session keeps earlier totals.
+// Baseline = the last total on a line stamped before the run start; report last total minus baseline (floor 0).
+// reasoning_output_tokens is a subset of output_tokens, so it is not added again.
+export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), cwd } = {}) {
   const root = path.join(env.CODEX_HOME?.trim() || path.join(home, ".codex"), "sessions");
+  const wantCwd = cwd ? path.resolve(String(cwd)) : null;
   const byModel = new Map();
   for (const file of recentFiles(listJsonl(root, { match: (n) => n.startsWith("rollout-"), maxDepth: 4 }), sinceMs)) {
     let model = "unknown";
     let last = null;
+    let base = null;
+    let cwdMatch = wantCwd === null;
     for (const line of readLines(file)) {
       const row = parse(line);
-      if (row?.type === "turn_context" && typeof row.payload?.model === "string") model = row.payload.model;
-      else if (row?.type === "event_msg" && row.payload?.type === "token_count") {
+      if (row?.type === "turn_context") {
+        if (typeof row.payload?.model === "string") model = row.payload.model;
+        if (wantCwd && typeof row.payload?.cwd === "string" && path.resolve(row.payload.cwd) === wantCwd) cwdMatch = true;
+      } else if (row?.type === "event_msg" && row.payload?.type === "token_count") {
         const total = row.payload.info?.total_token_usage;
-        if (total && typeof total === "object") last = total;
+        if (total && typeof total === "object") {
+          last = total;
+          const ts = tsMs(row);
+          if (ts !== null && ts < sinceMs) base = total;
+        }
       }
     }
-    if (!last) continue;
+    if (!last || !cwdMatch) continue;
+    const d = (k) => Math.max(0, num(last[k]) - (base ? num(base[k]) : 0));
+    const cached = d("cached_input_tokens");
     const t = byModel.get(model) || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-    const cached = num(last.cached_input_tokens);
-    t.inputTokens += Math.max(0, num(last.input_tokens) - cached); // Codex input_tokens includes the cached part
+    t.inputTokens += Math.max(0, d("input_tokens") - cached); // Codex input_tokens includes the cached part
     t.cachedInputTokens += cached;
-    t.outputTokens += num(last.output_tokens) + num(last.reasoning_output_tokens);
+    t.outputTokens += d("output_tokens");
     byModel.set(model, t);
   }
   return [...byModel].map(([model, t]) => ({ provider: "openai", model, ...t }));
@@ -128,9 +161,10 @@ export function readCodexUsage({ sinceMs, env = process.env, home = homedir() } 
  * @param {(route:string, opts:object)=>Promise<{ok:boolean,status:number}>} o.post paperclipFetch-compatible
  * @param {boolean} [o.apiLane] codex ran on the API lane (metered)
  * @param {string} [o.issueId]
+ * @param {string} [o.cwd] the run's working directory, when known (restricts which session files are read)
  */
 export async function reportRunUsage({
-  kind, startedAtMs, post, env = process.env, home = homedir(), apiLane = false, issueId, nowMs = Date.now(),
+  kind, startedAtMs, post, env = process.env, home = homedir(), apiLane = false, issueId, cwd, nowMs = Date.now(),
   timeoutMs = POST_TIMEOUT_MS,
 }) {
   try {
@@ -147,7 +181,7 @@ export async function reportRunUsage({
     }
     const reader = kind === "claude" ? readClaudeUsage : kind === "codex" ? readCodexUsage : null;
     if (!reader) return { sent: 0, skipped: "unknown_kind" };
-    const rows = reader({ sinceMs: startedAtMs, env, home });
+    const rows = reader({ sinceMs: startedAtMs, env, home, cwd });
     const billingType = kind === "codex" && apiLane ? "metered_api" : "subscription_included";
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

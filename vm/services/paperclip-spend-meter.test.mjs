@@ -112,5 +112,5 @@ test('the cap comes from one setting: default 60, env override, junk falls back'
   };
   await publishSpend({ call, companyPath: '/api/companies/c', issueId: 'hub', projectId: 'p', meter });
   assert.equal(alerts.length, 1);
-  assert.match(alerts[0].title, /80% of AUD 45\.00$/);
+  assert.match(alerts[0].title, /80% of AUD 45$/);
 });

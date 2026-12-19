@@ -251,7 +251,7 @@ if (!isPaperclipMode) {
   });
 
   // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
-  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id });
+  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id, cwd: brief.projectCwd });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
