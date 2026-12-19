@@ -1,0 +1,9 @@
+{
+  "id": "example-expired",
+  "kind": "automation",
+  "owner": "Example Atlas Team",
+  "expectedVersion": "1.0",
+  "expiresOn": "2000-01-01",
+  "retired": false,
+  "notes": "Synthetic overdue fixture."
+}

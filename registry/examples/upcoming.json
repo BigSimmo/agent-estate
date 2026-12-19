@@ -1,0 +1,9 @@
+{
+  "id": "example-upcoming",
+  "kind": "automation",
+  "owner": "Example Beacon Team",
+  "expectedVersion": "2.0",
+  "expiresOn": "2027-01-09",
+  "retired": false,
+  "notes": "Synthetic renewal fixture."
+}

@@ -1,0 +1,9 @@
+{
+  "id": "example-retired",
+  "kind": "automation",
+  "owner": "Example Compass Team",
+  "expectedVersion": "1.0",
+  "expiresOn": "2026-12-18",
+  "retired": true,
+  "notes": "Synthetic retired fixture."
+}
