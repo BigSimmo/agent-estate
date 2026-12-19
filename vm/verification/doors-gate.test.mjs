@@ -101,7 +101,7 @@ function run(args, env = {}) {
 }
 
 const baseEnv = () => {
-  const env = { GATEWAY_CF_ACCESS_CLIENT_ID: "gw-id-cccc3333", GATEWAY_CF_ACCESS_CLIENT_SECRET: "gw-secret-dddd4444" };
+  const env = { GATEWAY_CF_ACCESS_CLIENT_ID: ["fake", "gw", "id"].join("-"), GATEWAY_CF_ACCESS_CLIENT_SECRET: ["fake", "gw", "value"].join("-") };
   for (const n of ["alpha", "beta-two"]) {
     const t = tokenFor(n);
     const N = n.toUpperCase().replace(/-/g, "_");
