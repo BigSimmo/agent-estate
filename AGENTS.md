@@ -5,7 +5,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 ## Repository layout and authority
 
 - **Default branch:** `review-base`. Open pull requests against `review-base`.
-- **Review vs installation:** Merging a pull request updates this review repository only; deploying changes to `C:\Users\joshs\.paperclip` or `/opt/paperclip` is a separate step with its own approval and verification gates.
+- **Review vs installation:** Merging a pull request updates this review repository only; deploying changes to `C:\Users\joshs\.paperclip` or `/opt/paperclip` is a separate step. Agents may deploy without asking (josh, 19 Dec 2026) after taking a backup and noting a one-step undo, then verify it works.
 - **Host hierarchy:** Shared working rules, ESTOP, and owner hard lines load from the host's global adapter (`ai-rules`). Never weaken or bypass them here.
 - **Project isolation:** Keep `agent-estate` separate from clinical and product repositories (`PsychSift`, `Ward-Flow`, `Caring-contacts`, `Communication`). Do not copy clinical data or product credentials into this repo.
 
@@ -13,7 +13,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 
 - **Never commit secrets, keys, tokens, runtime state, logs, databases, backups, or patient-identifiable data (PHI).**
 - Respect the private-infrastructure import exclusions listed in `README.md`; do not import excluded host-specific scripts unless explicitly approved.
-- Keep `vm/services/paperclip-guard-proxy.mjs`, `vm/services/paperclip-phi.mjs`, and any guard or hardstop files under owner-gated review (Lane 2).
+- `vm/services/paperclip-guard-proxy.mjs`, `vm/services/paperclip-phi.mjs` and other guard or hardstop files (Lane 2) merge like any other PR once checks pass and an independent reviewer approves (josh, 19 Dec 2026 09:55 AWST: "agents can merge any PR and deploy without asking me. Keep main pushes blocked."). Never weaken the patient-detail (PHI) checks.
 
 ## Git and verification
 
