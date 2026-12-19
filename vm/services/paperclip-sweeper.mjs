@@ -19,7 +19,7 @@ import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, runAutomationCheck } from './paperclip-automation-checker.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
-import { applyFreshness, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { FRESHNESS_LIMITS, applyFreshness, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -1403,7 +1403,10 @@ export async function sweepOnce(options = {}) {
       report.freshness = { planned: actions.map((a) => `${a.identifier}:${a.kind}`), applied: [], skipped: [],
         failed: actions.length ? [{ id: '*', kind: '*', reason: 'writer credential required' }] : [] };
     } else {
-      report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun });
+      const agentList = [...agentsById.values()];
+      const replan = (fresh) => planFreshness({ issues: live.map((i) => (i.id === fresh.id ? fresh : i)), agents: agentList,
+        nowMs, state, pcHealth, limits: { ...FRESHNESS_LIMITS, maxWritesPerSweep: Infinity } }).find((a) => a.issueId === fresh.id) || null;
+      report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun, replan });
       for (const e of report.freshness.escalations || []) {
         newEscalations.push({ identifier: e.identifier, title: 'PC resume did not hold', reason: e.reason, firstAt: nowMs });
       }

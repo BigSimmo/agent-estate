@@ -35,6 +35,7 @@ export const FRESHNESS_LIMITS = {
   handoffReassignMs: 6 * HOUR_MS,
   handoffEscalateMs: 24 * HOUR_MS,
   maxWritesPerSweep: 25,
+  uncertainHoldMs: HOUR_MS,
 };
 
 export const DEFAULT_PC_HEALTH_FILE = '/var/lib/paperclip-control/pc-health.json';
@@ -129,8 +130,17 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
     const agent = agentsByName.get(name);
     if (agent && agentRunnable(agent, nowMs, limits)) return agent;
   }
-  // Nobody fresh: keep the primary so the review is queued rather than lost.
-  return agentsByName.get(route[0]) || null;
+  return null; // nobody on the route can run: reported, not assigned
+}
+
+function stageReviewerName(issue, agentsById) {
+  for (const stage of issue?.executionPolicy?.stages || []) {
+    for (const p of stage?.participants || []) {
+      const a = p?.agentId ? agentsById.get(p.agentId) : null;
+      if (a) return String(a.name || '').toLowerCase();
+    }
+  }
+  return null;
 }
 
 function hasReviewStage(issue) {
@@ -149,6 +159,11 @@ export function reviewPolicyFor(issue, reviewer) {
     ...current,
     stages: [...stages, { type: 'review', participants: [{ type: 'agent', agentId: reviewer.id }] }],
   };
+}
+
+/** A live run holds the task: never write under it. */
+function isLocked(issue) {
+  return Boolean(issue?.executionLockedAt || issue?.executionRunId);
 }
 
 /** Deferred with revisit=YYYY-MM-DD still in the future (Perth date): leave it parked. */
@@ -178,7 +193,12 @@ export function snapshotOf(issue) {
     assigneeUserId: issue?.assigneeUserId ?? null,
     unblockDescriptor: issue?.unblockDescriptor ?? null,
     blockedByIssueIds: issue?.blockedByIssueIds ?? null,
-    stages: (issue?.executionPolicy?.stages || []).length,
+    executionPolicy: issue?.executionPolicy ?? null,
+    kvLabels: issue?.kvLabels ?? null,
+    executionRunId: issue?.executionRunId ?? null,
+    executionLockedAt: issue?.executionLockedAt ?? null,
+    checkoutRunId: issue?.checkoutRunId ?? null,
+    updatedAt: issue?.updatedAt ?? null,
   });
 }
 
@@ -198,7 +218,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   let pcResumes = 0;
 
   for (const issue of issues) {
-    if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs)) continue;
+    if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs) || isLocked(issue)) continue;
+    if (nowMs - (memory[issue.id]?.uncertainAt || 0) < limits.uncertainHoldMs) continue; // reconcile first
     const kv = labels(issue);
     const owner = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
     const ownerName = String(owner?.name || '').toLowerCase();
@@ -210,10 +231,17 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
 
     // 1. Review path, only for the aged review cases.
     const reviewerBlock = issue.status === 'blocked' && NEEDS_REVIEWER.test(text);
+    if (owner && (reviewerBlock || issue.status === 'in_review') && hasReviewStage(issue) && !kv.reviewer) {
+      const named = stageReviewerName(issue, agentsById);
+      if (named && !recently(id, 'reviewer_label', 24 * HOUR_MS)) push('reviewer_label', { kvLabels: { ...kv, reviewer: named } });
+      continue;
+    }
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
       if (idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
         const reviewer = pickReviewer(ownerName, agentsByName, nowMs, limits);
-        if (reviewer && reviewer.id !== owner.id) {
+        if (!reviewer) {
+          push('review_path', {}, { reportOnly: 'no_reviewer_available' });
+        } else if (reviewer.id !== owner.id) {
           push('review_path', {
             executionPolicy: reviewPolicyFor(issue, reviewer),
             kvLabels: { ...kv, reviewer: String(reviewer.name || '').toLowerCase() },
@@ -229,7 +257,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     if (issue.status === 'blocked') {
       // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled.
       const deps = Array.isArray(issue.blockedByIssueIds) ? issue.blockedByIssueIds : [];
-      if (deps.length && deps.every((d) => !openIds.has(d))) {
+      if (deps.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
+      if (deps.length) {
         if (!recently(id, 'deps_resume', limits.resumeEveryMs)) {
           push('deps_resume', { status: 'todo', unblockDescriptor: null,
             comment: 'Sweeper: every blocking task reads done or cancelled, so this task is resumed.' },
@@ -253,7 +282,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
           pcResumes += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
             comment: `Sweeper: PC health check ok and hermes-local heartbeating at ${new Date(nowMs).toISOString()}; resumed.` },
-          pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' });
+          { verify: { depsClosed: deps }, ...(pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
@@ -292,13 +321,16 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
           push('handoff_escalate', { kvLabels: { ...kv, needs: 'josh' },
             comment: 'Sweeper: this handoff has not been picked up for 24 h. Listed for Josh.' }, { verify });
         }
-      } else if (age >= limits.handoffReassignMs && !agentRunnable(owner, nowMs, limits)) {
+      } else if (age >= limits.handoffReassignMs) {
         const fallback = agentsByName.get(HANDOFF_FALLBACK[ownerName] || '');
-        if (fallback && fallback.id !== owner.id && agentRunnable(fallback, nowMs, limits) &&
-            !recently(id, 'handoff_reassign', limits.handoffReassignMs)) {
-          push('handoff_reassign', { assigneeAgentId: fallback.id,
-            comment: `Sweeper: ${owner.name} has not picked this handoff up in 6 h and is not running; reassigned to ${fallback.name}.` },
-          { verify });
+        if (fallback && fallback.id !== owner.id && agentRunnable(fallback, nowMs, limits)) {
+          if (!recently(id, 'handoff_reassign', limits.handoffReassignMs)) {
+            push('handoff_reassign', { assigneeAgentId: fallback.id,
+              comment: `Sweeper: ${owner.name} has not acknowledged this handoff in 6 h; reassigned to ${fallback.name}.` },
+            { verify });
+          }
+        } else if (!recently(id, 'handoff_rewake', limits.handoffRewakeMs)) {
+          push('handoff_rewake', { comment: `Sweeper: ${owner.name}, please ACK this handoff (josa-board-rules rule 13). No fallback agent is available.` }, { verify });
         }
       } else if (age >= limits.handoffRewakeMs && !recently(id, 'handoff_rewake', limits.handoffRewakeMs)) {
         push('handoff_rewake', { comment: `Sweeper: ${owner.name}, please ACK this handoff (josa-board-rules rule 13).` }, { verify });
@@ -320,7 +352,12 @@ function readBackMatches(after, patch) {
   if ('assigneeAgentId' in patch && after.assigneeAgentId !== patch.assigneeAgentId) return false;
   if ('unblockDescriptor' in patch &&
       JSON.stringify(after.unblockDescriptor ?? null) !== JSON.stringify(patch.unblockDescriptor ?? null)) return false;
-  if (patch.executionPolicy && !hasReviewStage(after)) return false;
+  if (patch.executionPolicy) {
+    const wanted = patch.executionPolicy.stages.at(-1)?.participants?.[0]?.agentId;
+    const stages = after.executionPolicy?.stages || [];
+    if (stages.length !== patch.executionPolicy.stages.length) return false;
+    if (!stages.some((st) => (st?.participants || []).some((p) => p?.agentId === wanted))) return false;
+  }
   if (patch.kvLabels) {
     for (const [k, v] of Object.entries(patch.kvLabels)) if (String(after.kvLabels?.[k]) !== String(v)) return false;
   }
@@ -329,10 +366,12 @@ function readBackMatches(after, patch) {
 
 /**
  * Apply planned writes with the writer credential. `call(method, route, body)` is the sweeper's HTTP helper.
- * Paperclip has no conditional PATCH, so each write is guarded by a fresh re-read (skipped if anything it
- * depends on changed since planning), positive evidence checks (dependencies, ACKs), and a read-back receipt.
+ * Paperclip has no conditional PATCH, so each write is guarded by a fresh re-read and re-plan (skipped unless
+ * the same write is still due, with its body rebuilt from the fresh issue), positive evidence checks
+ * (dependencies, ACKs), and a read-back receipt. A write whose outcome is unknown holds that issue for an hour.
+ * The remaining GET-to-PATCH window is milliseconds; tasks under a live run lock are never written.
  */
-export async function applyFreshness({ actions, call, nowMs, state, dryRun }) {
+export async function applyFreshness({ actions, call, nowMs, state, dryRun, replan = null }) {
   const report = { planned: actions.map((a) => `${a.identifier}:${a.kind}${a.reportOnly ? ' (report only)' : ''}`),
     applied: [], skipped: [], failed: [], escalations: [] };
   if (dryRun) return report;
@@ -343,37 +382,66 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun }) {
     try {
       const current = await call('GET', route);
       if (current.statusCode !== 200 || current.json?.id !== action.issueId) throw new Error(`HTTP ${current.statusCode}`);
-      if (isHeld(current.json) || snapshotOf(current.json) !== action.snapshot) {
+      // Re-plan on the fresh read: the write goes ahead only if the same kind of write is still due, and its
+      // body is rebuilt from the fresh issue (so a newer policy, label or deferral is kept, not overwritten).
+      let todo = action;
+      if (isHeld(current.json) || isLocked(current.json)) {
+        todo = null;
+      } else if (replan) {
+        const again = replan(current.json);
+        todo = again && again.kind === action.kind && !again.reportOnly ? again : null;
+      } else if (snapshotOf(current.json) !== action.snapshot) {
+        todo = null;
+      }
+      if (!todo) {
         report.skipped.push(`${action.identifier}:${action.kind}:changed`);
         continue;
       }
-      if (action.verify?.depsClosed) {
+      if (todo.verify?.depsClosed) {
         let allClosed = true;
-        for (const dep of action.verify.depsClosed) {
+        for (const dep of todo.verify.depsClosed) {
           const d = await call('GET', `/api/issues/${encodeURIComponent(dep)}`);
           if (d.statusCode !== 200 || !CLOSED.has(d.json?.status)) { allClosed = false; break; }
         }
         if (!allClosed) { report.skipped.push(`${action.identifier}:${action.kind}:dependency_not_closed`); continue; }
       }
-      if (action.verify?.noAckFrom) {
+      if (todo.verify?.noAckFrom) {
         const c = await call('GET', `${route}/comments`);
         if (c.statusCode !== 200) throw new Error(`HTTP ${c.statusCode}`);
-        const acked = commentsOf(c).some((m) => m?.authorAgentId === action.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
+        const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
         if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
       }
-      const result = await call('PATCH', route, action.patch);
+      let result;
+      try {
+        result = await call('PATCH', route, todo.patch);
+      } catch {
+        result = null; // outcome unknown
+      }
+      if (!result || result.statusCode >= 500) {
+        // The write may or may not have landed: hold this issue for an hour and let the next plan re-read it.
+        markUncertain(state, todo, nowMs);
+        throw new Error('write outcome unknown');
+      }
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       const after = await call('GET', route);
-      if (after.statusCode !== 200 || !readBackMatches(after.json, action.patch)) throw new Error('read-back mismatch');
+      if (after.statusCode !== 200 || !readBackMatches(after.json, todo.patch)) {
+        markUncertain(state, todo, nowMs);
+        throw new Error('read-back mismatch');
+      }
       state.freshness[action.issueId] = { ...(state.freshness[action.issueId] || {}), [action.kind]: nowMs };
       report.applied.push(`${action.identifier}:${action.kind}`);
-      if (action.escalate) report.escalations.push({ identifier: action.identifier, reason: action.escalate });
+      if (todo.escalate) report.escalations.push({ identifier: action.identifier, reason: todo.escalate });
     } catch (error) {
       report.failed.push({ id: action.identifier, kind: action.kind,
-        reason: /^HTTP \d+$/.test(error.message) || error.message === 'read-back mismatch' ? error.message : 'request failed' });
+        reason: /^HTTP \d+$/.test(error.message) || ['read-back mismatch', 'write outcome unknown'].includes(error.message) ?
+          error.message : 'request failed' });
     }
   }
   return report;
+}
+
+function markUncertain(state, action, nowMs) {
+  state.freshness[action.issueId] = { ...(state.freshness[action.issueId] || {}), uncertainAt: nowMs, uncertainKind: action.kind };
 }
 
 /** Drop memory for issues that are no longer open. */

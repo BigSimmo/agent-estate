@@ -207,3 +207,72 @@ test('apply reports a write that does not read back, and report-only actions nev
   assert.deepEqual(r2.skipped, ['JOSA-1:pc_resume:no_pc_health_check']);
   assert.equal(api.calls.length, before);
 });
+
+// Review round 2 on #78.
+const replanWith = (issues, opts = {}) => (fresh) => planFreshness({ issues: issues.map((i) => (i.id === fresh.id ? fresh : i)),
+  agents: opts.agents || AGENTS, nowMs: NOW, state: opts.state || {}, pcHealth: opts.pcHealth ?? PC_OK }).find((a) => a.issueId === fresh.id) || null;
+
+test('no runnable reviewer: the review case is reported, never assigned to a stale agent', () => {
+  const agents = AGENTS.map((a) => (a.name === 'codex' || a.name === 'claude-cli' ? { ...a, status: 'paused' } : a));
+  const [a] = plan([issue({ status: 'in_review', assigneeAgentId: 'a-local', executionPolicy: null })], { agents });
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.reportOnly, 'no_reviewer_available');
+});
+
+test('existing review stage without a reviewer label gets the label only', () => {
+  const [a] = plan([issue({ status: 'in_review', kvLabels: {} })]);
+  assert.equal(a.kind, 'reviewer_label');
+  assert.deepEqual(a.patch, { kvLabels: { reviewer: 'claude-cli' } });
+});
+
+test('a known open dependency stops every resume, including the PC path', () => {
+  const blocked = pcBlock({ blockedByIssueIds: ['d1'] });
+  assert.deepEqual(plan([blocked, issue({ id: 'd1', identifier: 'JOSA-2', status: 'in_progress' })]), []);
+  const [a] = plan([pcBlock({ blockedByIssueIds: [] })]);
+  assert.deepEqual(a.verify, { depsClosed: [] });
+});
+
+test('a 7 h unacknowledged handoff to a fresh idle receiver is reassigned to the fallback', () => {
+  const h = issue({ createdAt: ago(7), kvLabels: { handoff_from: 'hermes-cloud' } });
+  const [a] = plan([h]);
+  assert.equal(a.kind, 'handoff_reassign');
+  assert.equal(a.patch.assigneeAgentId, 'a-cli');
+});
+
+test('re-plan on the fresh read keeps a newer policy and honours a new deferral', async () => {
+  const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer before resuming.' } });
+  const [action] = plan([blocked]);
+  // Someone set an approval gate meanwhile: the write is rebuilt around it, not over it.
+  const gated = { ...blocked, executionPolicy: { stages: [] , authorizationPolicy: { owner: 'josh' } } };
+  const api = fakeApi({ i1: { ...gated } });
+  const r = await applyFreshness({ actions: [action], call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([blocked]) });
+  assert.deepEqual(r.applied, ['JOSA-1:review_path']);
+  const patch = api.calls.find(([m]) => m === 'PATCH');
+  assert.ok(patch);
+  // Now deferred to a later date: nothing is written.
+  const deferred = fakeApi({ i1: { ...blocked, kvLabels: { revisit: '2026-12-30' } } });
+  const r2 = await applyFreshness({ actions: [action], call: deferred.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([blocked]) });
+  assert.deepEqual(r2.skipped, ['JOSA-1:review_path:changed']);
+});
+
+test('a task under a live run lock is never written', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const api = fakeApi({ i1: { ...i, executionLockedAt: ago(0.01) } });
+  const r = await applyFreshness({ actions: [action], call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([i]) });
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:changed']);
+  assert.ok(!api.calls.some(([m]) => m === 'PATCH'));
+});
+
+test('a write with an unknown outcome holds the issue for an hour', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const api = fakeApi({ i1: { ...i } });
+  const flaky = async (method, route, body) => { if (method === 'PATCH') throw new Error('socket hang up'); return api.call(method, route, body); };
+  const state = {};
+  const r = await applyFreshness({ actions: [action], call: flaky, nowMs: NOW, state, dryRun: false, replan: replanWith([i]) });
+  assert.deepEqual(r.failed, [{ id: 'JOSA-1', kind: 'pc_resume', reason: 'write outcome unknown' }]);
+  assert.equal(state.freshness.i1.uncertainAt, NOW);
+  assert.deepEqual(plan([i], { state }), []);
+});
