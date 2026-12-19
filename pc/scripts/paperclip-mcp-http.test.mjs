@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { authorizeLocalRequest, readClientToken } from './paperclip-mcp-http.mjs';
 
@@ -40,4 +43,44 @@ test('authenticated requests discard client-supplied agent identity', () => {
   assert.equal(authorizeLocalRequest(req, 3101, token), 200);
   assert.deepEqual(req.headers, { host, authorization });
   assert.deepEqual(req.rawHeaders, ['Host', host, 'Authorization', authorization]);
+});
+
+test('readClientToken reads a valid dedicated token file and the local bearer is accepted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-mcp-token-'));
+  const file = join(dir, 'client-token');
+  const fixtureToken = 'fixture-client-token-AAAAAAAAAAAAAAAAAAAAAAAA_0123';
+  const savedKey = process.env.PAPERCLIP_API_KEY;
+  try {
+    writeFileSync(file, `${fixtureToken}\n`, { mode: 0o600 });
+    delete process.env.PAPERCLIP_API_KEY;
+    const token = readClientToken(file);
+    assert.equal(token, fixtureToken);
+    const req = {
+      method: 'POST',
+      url: '/mcp',
+      headers: { host: '127.0.0.1:3101', authorization: `Bearer ${token}` },
+      rawHeaders: ['Host', '127.0.0.1:3101', 'Authorization', `Bearer ${token}`],
+    };
+    assert.equal(authorizeLocalRequest(req, 3101, token), 200);
+  } finally {
+    if (savedKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+    else process.env.PAPERCLIP_API_KEY = savedKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readClientToken refuses a token file whose value equals PAPERCLIP_API_KEY', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-mcp-token-'));
+  const file = join(dir, 'client-token');
+  const fixtureKey = 'fixture-upstream-key-BBBBBBBBBBBBBBBBBBBBBBBBBBBB_4567';
+  const savedKey = process.env.PAPERCLIP_API_KEY;
+  try {
+    writeFileSync(file, `${fixtureKey}\n`, { mode: 0o600 });
+    process.env.PAPERCLIP_API_KEY = fixtureKey;
+    assert.throws(() => readClientToken(file), /dedicated random base64url client token/);
+  } finally {
+    if (savedKey === undefined) delete process.env.PAPERCLIP_API_KEY;
+    else process.env.PAPERCLIP_API_KEY = savedKey;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
