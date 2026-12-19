@@ -27,24 +27,24 @@ Default seam: with the sidecar default (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset
 
 ## Drain (before install, cutover and rollback)
 
-Restarting `paperclip-lease-sidecar` discards its in-memory remote-run records for **every** seat, not just the two cloud seats: a shim still polling gets `unknown_run` (404) and that run is lost, and install step 1 also replaces the sidecar files. So drain all seats before the **first** action of the install (before step 1, which runs `install-worker.sh`), the cutover and the rollback. No install, cutover or rollback step starts until submissions are stopped and `/worker-leases/status` is empty and rechecked:
+Drain **every seat** before replacing any file, restarting the sidecar, cutting over, or rolling back. An empty lease list does not account for queued runs, pending admissions or uncollected outcomes. Restart loses in-memory records; it does not authorize rerunning work.
 
-1. Stop new submissions: pause the company's agents in Paperclip (or hold wakeups) so nothing new is queued. Do this for all seats, not only `hermes-cloud` and `openclaw-cloud`.
-2. Wait until nothing is leased: `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires) must show `"activeLeases": []`. Check every entry, whatever its agent. Recheck after a minute to make sure nothing was claimed in between.
-3. Make the change (the whole install, the cutover or the rollback) with submissions still stopped, then resume the agents once the sidecar is back up and healthy.
+1. Verify an upstream hold covering all submission routes and seats, without preventing existing workers from reporting results. Keep that same hold continuously through the change and health verification.
+2. With worker authentication, read VM-loopback `GET /worker-leases/drain-readiness`. Require HTTP 200, `ok: true`, `sidecarIdle: true`, `bootReconciliationPending: false`, and numeric zero for `inFlightAdmissions`, `queued`, `running`, `terminalUncollected`, `activeLeases`, and `unknownRuns`. If missing or uncertain, stop. `/worker-leases/status` is not a substitute.
+3. Independently reconcile board and worker runs, held claims, terminal receipts and released ownership. A served response is not a durable receipt. Recheck after a minute and immediately before file replacement or restart. Resume intake only after the approved change and health verification.
 
-If a run cannot finish in reasonable time, wait; do not restart over it. Emergency only: restarting with a run in flight fails that run (see Roll back, step 4).
+If a run cannot finish, keep the operation on hold and follow incident reconciliation. Do not restart over it or automatically re-wake it.
 
 ## Install (after approval)
 
-0. Drain all seats (section above). Do not start step 1 until submissions are stopped and `/worker-leases/status` shows no active leases on a recheck. Keep submissions stopped until step 6 is done.
+0. Pass all drain checks above before step 1. Keep intake held through step 6 and health verification.
 1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports, and `paperclip-completion-evidence.mjs`, which `paperclip-run-helper.mjs` imports from its own folder. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
 2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
 3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_USER`, `OPENCLAW_UPSTREAM_HOST`.
 4. Create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.
    **Hermes Cloud side (key and config): signed bundle only.** The Hermes Cloud authorised-key entry and any config for the new dedicated key go to Hermes Cloud ONLY as a signed bundle from Josh's Claude chat, applied with the exact Apply line he gives. No live edits on Hermes Cloud, no always-allow, no Telegram or Desktop approval. If the cutover needs this and the bundle has not been applied, stop and set the issue blocked on Josh with the prepared bundle and Apply line.
 5. Add a worker key to the sidecar key store with `"profile": "cloud"` and agent `"*"` (hash only; the key value goes to the vault). Cloud-profile keys can claim only the two cloud seats.
-6. Confirm `/worker-leases/status` is still empty (nothing may have been claimed since step 0), then restart `paperclip-lease-sidecar` (step 1 already deployed the files) and resume the agents. Behaviour is unchanged: `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
+6. Recheck all drain conditions before restarting `paperclip-lease-sidecar`. Resume intake only after health verification. `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
 7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault.
 
 ## Verify (before cutover)
@@ -68,14 +68,11 @@ Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are com
 
 ## Roll back (one setting; undo for the cutover)
 
-In-flight runs are not requeued. Releasing a remote-run lease marks that run `failed` (exit 1), and restarting the sidecar discards its in-memory remote-run records, so a shim still polling gets `unknown_run` (404) and the run is lost. Drain first:
+For local readiness, the trusted operator adapter can use `readDrain: () => readLocalDrain(workerToken)` from `paperclip-worker-rollback.mjs` with the existing in-memory worker credential and verified loopback port (default 3102). Never supply trust settings or credentials from the recovery files. This adapter reads only the local observer; it cannot close intake or attest upstream receipts. The current evidence reader is restricted to small Linux fixtures and is not an installed rollback executable.
 
-1. Drain all seats (section above): stop new submissions and wait for `/worker-leases/status` to show no active leases, for every agent.
-2. Once idle: set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` (or remove it) and restart `paperclip-lease-sidecar`. The PC worker claims the cloud seats again. Resume the agents.
-3. Then `systemctl stop paperclip-cloud-worker`. Stopping it releases any lease it still holds.
-4. If you must roll back with a run in flight (an emergency), accept that run fails; re-open or re-wake the affected issues afterwards. Check each for a half-finished Hermes Cloud or OpenClaw action before re-running.
-
-No data migration is involved.
+1. Pass all drain checks above. Before any change, use `preflightWorkerRollback` in `vm/services/paperclip-worker-rollback.mjs` through an independently administered caller. It must supply authenticated, read-only drain readiness, the live all-seat hold observation, pinned trust and one-use challenge storage outside the recovery set, and a current reconciliation report bound to the measured candidate. The check re-reads readiness and hold after consuming the challenge. It returns review eligibility only, not authority to restart or restore. If these adapters or independent evidence are unavailable, **stop**; there is no supported operational rollback in this checkout without them.
+2. A matched lease JSON/SQLite pair can be stale. Require every later fence and completion to be accounted for with durable receipts and released ownership. Keep lease JSON, its paired SQLite ledger, and any recovery files together; do not restore only JSON or downgrade to a runtime that ignores the ledger. The operator must pin the measured artifact and enforce the same hold through the separate approved action.
+3. Only after the above gates and separate operational approval, undo the cutover setting (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` or unset), restart the sidecar, and stop the cloud worker while intake remains held. Verify the intended worker route and health before reopening intake. Do not replay an interrupted run.
 
 ## Tests
 

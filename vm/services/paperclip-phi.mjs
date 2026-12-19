@@ -6,7 +6,6 @@ const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
 // --- UMRN / MRN patterns (Option A) ---
 // Matches bare A1234567 (1 letter + 7 digits) even with underscore/hyphen boundaries (e.g. filenames)
 const BARE_UMRN_RE = /(?:^|[^A-Za-z0-9])[A-Za-z]\d{7}(?=$|[^A-Za-z0-9])/g;
-const UUID_TOKEN_RE = /(?<![A-Za-z0-9])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![A-Za-z0-9])/gi;
 const LABELLED_UMRN_RE =
   /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#_-]?\s*[A-Za-z]?\d{6,8}\b/gi;
 
@@ -134,12 +133,16 @@ export function collectPayloadText(value, keyPath = [], out = []) {
   return out;
 }
 
+// Admin comments carry random v1-v8 UUIDs (run, issue and company ids) and JOSA-nnn task ids. A UUID segment such as
+// "a1234567" looks like a bare UMRN (letter + 7 digits), so those two shapes are removed before the BARE check only.
+// The labelled check still sees the full text, and a bare UMRN outside a well-formed UUID is still caught.
+const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
-  // A full UUID can start with a letter and seven digits. Keep the token's
-  // boundary for the bare scan and evaluate explicit record labels as before.
-  return BARE_UMRN_RE.test(text.replace(UUID_TOKEN_RE, ' ')) || LABELLED_UMRN_RE.test(text);
+  const bareText = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
+  return BARE_UMRN_RE.test(bareText) || LABELLED_UMRN_RE.test(text);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case

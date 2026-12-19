@@ -1202,12 +1202,15 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
   }
 
   if (!reviewWake) {
-    lines.push("Only for authorized, verified completion of the entire assignment, end the [PROOF] command and exit_code=0 or verified_at line with scope=assignment. Never use this for a substep, acknowledgement, tracking update or unfinished work.");
+    lines.push("Only for authorized, verified completion of the entire assignment, end your reply with standalone [PROOF] lines. Never use them for a substep, acknowledgement, tracking update or unfinished work.",
+      'Every line requires command=; a timestamp alone is diagnostic. Use the actual command or check name, followed by exit_code=0 or verified_at=<ISO-8601 time of this run>. End each line with scope=assignment.');
     const plan = assignmentEvidencePlan(full);
     if (plan.criteria.length > 1) {
       lines.push("For this multi-step assignment, report one distinct verification per criterion in the current run. Do not reuse earlier receipts. Use:",
-        `[PROOF] command="actual verification command" exit_code=0 assignment_sha256=${plan.digest} criterion=N scope=assignment`,
+        `[PROOF] command=... exit_code=0 assignment_sha256=${plan.digest} criterion=N scope=assignment`,
         ...plan.criteria.map((criterion, index) => `${index + 1}. ${criterion}`));
+    } else {
+      lines.push('[PROOF] command=... exit_code=0 scope=assignment');
     }
   }
   const slug = String(full.identifier || full.id || "paperclip")
