@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, readFile, access, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { main } from './exit-copy.mjs';
+
+const sha = buf => createHash('sha256').update(buf).digest('hex');
+const exists = p => access(p).then(() => true, () => false);
+
+async function fixture() {
+  const root = await mkdtemp(join(tmpdir(), 'exit-copy-'));
+  const src = join(root, 'src');
+  await mkdir(join(src, 'folder', 'sub'), { recursive: true });
+  await writeFile(join(src, 'note.txt'), 'fake note\n');
+  await writeFile(join(src, 'folder', 'a.txt'), 'alpha');
+  await writeFile(join(src, 'folder', 'sub', 'b.bin'), Buffer.from([0, 1, 2, 3, 255]));
+  const drive = join(root, 'drive');
+  await mkdir(drive);
+  const config = join(root, 'config.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'My Notes', kind: 'file', path: join(src, 'note.txt') },
+    { name: 'docs/folder', kind: 'folder', path: join(src, 'folder') },
+    { name: 'export one', kind: 'command', command: [process.execPath, '-e', 'process.stdout.write("exported-data")'] },
+  ] }));
+  return { root, src, drive, config };
+}
+
+async function run(args, env = {}) {
+  let out = '';
+  const code = await main(args, env, s => { out += s; });
+  return { code, json: JSON.parse(out) };
+}
+
+test('dry run is the default, prints a plan and writes nothing', async () => {
+  const f = await fixture();
+  const { code, json } = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 0);
+  assert.equal(json.mode, 'dry-run');
+  assert.equal(json.year, 2026);
+  assert.equal(json.items.length, 3);
+  const [file, folder, cmd] = json.items;
+  assert.equal(file.destination, join(f.drive, 'Exit copies', '2026', 'My_Notes', 'note.txt'));
+  assert.equal(file.bytes, 10);
+  assert.equal(folder.bytes, 5 + 5);
+  assert.match(folder.destination, /docs_folder/);
+  assert.equal(cmd.bytes, null);
+  assert.ok(cmd.destination.endsWith('export_one.export'));
+  assert.ok(json.items.every(i => i.exists === false));
+  assert.equal(await exists(join(f.drive, 'Exit copies')), false);
+  assert.deepEqual(await readdir(f.drive), []);
+});
+
+test('--apply copies files, folders recursively and exports; hashes match', async () => {
+  const f = await fixture();
+  const { code, json } = await run(['--config', f.config, '--apply', '--year', '2026'], { EXIT_COPY_DRIVE_ROOT: f.drive });
+  assert.equal(code, 0);
+  assert.equal(json.mode, 'apply');
+  assert.equal(json.ok, true);
+  assert.ok(json.items.every(i => i.ok));
+  const base = join(f.drive, 'Exit copies', '2026');
+  for (const [rel, srcPath] of [
+    ['My_Notes/note.txt', join(f.src, 'note.txt')],
+    ['docs_folder/a.txt', join(f.src, 'folder', 'a.txt')],
+    ['docs_folder/sub/b.bin', join(f.src, 'folder', 'sub', 'b.bin')],
+  ]) {
+    assert.equal(sha(await readFile(join(base, rel))), sha(await readFile(srcPath)), rel);
+  }
+  assert.equal(await readFile(join(base, 'export_one', 'export_one.export'), 'utf8'), 'exported-data');
+  assert.equal(json.items[1].files, 2);
+});
+
+test('existing destination is refused and left byte-identical', async () => {
+  const f = await fixture();
+  const dest = join(f.drive, 'Exit copies', '2026', 'My_Notes');
+  await mkdir(dest, { recursive: true });
+  await writeFile(join(dest, 'note.txt'), 'PRECIOUS OLD CONTENT');
+  const before = await readFile(join(dest, 'note.txt'));
+  const plan = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(plan.json.items[0].exists, true);
+  const { code, json } = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 1);
+  assert.equal(json.ok, false);
+  assert.equal(json.items[0].ok, false);
+  assert.equal(json.items[0].reason, 'exists');
+  assert.equal(json.items[1].ok, true);
+  assert.deepEqual(await readFile(join(dest, 'note.txt')), before);
+});
+
+test('source contains no delete, prune, move or rename calls', async () => {
+  const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync)\s*\(/);
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync)\b\s*[,}]/);
+  assert.match(text, /COPYFILE_EXCL/);
+});
+
+test('missing drive root or config is a usage error, not a write', async () => {
+  const f = await fixture();
+  const r = await run(['--config', f.config]);
+  assert.equal(r.code, 2);
+  assert.ok(r.json.error);
+});
