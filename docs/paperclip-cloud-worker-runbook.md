@@ -117,7 +117,7 @@ Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to it
    Watch with `systemctl status b6-cutover-gate` and `journalctl -u b6-cutover-gate`. Exit 0 = gate passed. On failure the unit has already run `undo`; verify the PC route afterwards. Remove `/root/b6-gate.env` when done.
 6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
 
-`undo` restores the pinned `<env>.preflip` (falling back to the newest drill only if no pin exists), renames the pin to `<env>.preflip.restored.<time>`, and restarts the sidecar. When the rollback gates below are met, run: Verify health and the previous worker route before reopening intake.
+`undo` restores the pinned `<env>.preflip` (falling back to the newest drill only if no pin exists), renames the pin to `<env>.preflip.restored.<time>`, and restarts the sidecar. Verify health and the previous worker route before reopening intake. When the rollback gates below are met, run:
 
 ```bash
 sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" undo
