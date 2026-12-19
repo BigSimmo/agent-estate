@@ -52,7 +52,7 @@ def load_registry():
                 "credentials": {"owner", "signInMethod", "expiresOn"},
                 "renewals": {"kind", "owner", "expiresOn"},
                 "browser-routes": {"order", "testCadence", "lastTest"},
-                "mailboxes": {"dashboard"},
+                "mailboxes": {"dashboard", "owner", "backupCandidate", "backup", "checkedOn"},
                 "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
             }.get(kind, set())
             if item.keys() - allowed:
@@ -75,6 +75,13 @@ def load_registry():
                 paperclip_ids.add(value)
             if (kind == "mailboxes" or "dashboard" in item) and not isinstance(item.get("dashboard"), bool):
                 raise ValueError(f"{path}: explicitly set dashboard visibility")
+            if kind == "mailboxes":
+                checked = item.get("checkedOn")
+                if (item.get("owner") != "hermes-cloud" or item.get("backupCandidate") != "dot"
+                        or "backup" not in item or item["backup"] is not None
+                        or not isinstance(checked, str) or date.fromisoformat(checked).isoformat() != checked
+                        or (path.stem == "wa-health" and item["dashboard"])):
+                    raise ValueError(f"{path}: invalid mail routing or privacy; Dot test pending")
             if "checker" in item:
                 job = item["checker"]
                 if not isinstance(job, dict) or job.get("id") != path.stem:
