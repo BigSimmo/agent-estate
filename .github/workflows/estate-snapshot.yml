@@ -15,6 +15,8 @@ on:
       - vm/verification/mcp-config-audit.mjs
       - vm/verification/mcp-config-audit.test.mjs
       - vm/verification/fixtures/mcp-config-audit/**
+      - vm/verification/doors-gate.mjs
+      - vm/verification/doors-gate.test.mjs
       - vm/verification/cloud-cutover-gate.mjs
       - vm/verification/cloud-cutover-gate.test.mjs
       - .github/workflows/estate-snapshot.yml
