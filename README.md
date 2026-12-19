@@ -67,6 +67,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
 
+The Hermes upstream memory patient mask (JOSA-985) has a [separate staging and rollback runbook](hermes/README.md). It is not part of the Paperclip worker installer.
+
 ## Sweeper outside watch (deploy day)
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
