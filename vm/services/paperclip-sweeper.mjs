@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
-import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, runAutomationCheck } from './paperclip-automation-checker.mjs';
+import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck } from './paperclip-automation-checker.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -1516,6 +1516,7 @@ export async function sweepOnce(options = {}) {
       report.automationCheck = await runAutomationCheck({
         call, companyPath, issues, agentsById, register, hubIssueId: hubId, projectId, nowMs, dryRun,
         writerKey: Boolean(writerKey),
+        docKeys: options.automationDocKeys ?? parseDocKeys(process.env.PAPERCLIP_AUTOMATION_DOC_KEYS),
         selfEvidence: {
           'paperclip-sweeper': nowMs,
           'paperclip-automation-checker': nowMs,

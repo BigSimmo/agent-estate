@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { evaluateJobs, formatOverview, parseDirectory, runAutomationCheck, loadRegister, staleIssueTitle } from './paperclip-automation-checker.mjs';
+import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
+  DEFAULT_DOC_KEYS } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -72,8 +73,8 @@ function fakePaperclip({ directory, issues = [] }) {
   const calls = [];
   const call = async (method, route, body) => {
     calls.push({ method, route, body });
-    if (method === 'GET' && route.endsWith('/documents/schedule-directory')) return { statusCode: 200, json: { body: directory } };
     if (method === 'GET' && route.endsWith('/documents/overview')) return { statusCode: 404, json: {} };
+    if (method === 'GET' && route.includes('/documents/')) return { statusCode: 200, json: { body: directory } };
     return { statusCode: 200, json: {} };
   };
   return { call, calls };
@@ -122,7 +123,7 @@ test('dry run and missing writer credential write nothing', async () => {
 
 test('PHI filter blocks a write whose text carries patient detail', async () => {
   const reg = { hubIssue: 'JOSA-770', jobs: [job('x', { purpose: 'UMRN 1234567 patient John Smith DOB 01/02/1960 diagnosis schizophrenia' })] };
-  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
+  const f = fakePaperclip({ directory: `| x | ${iso(500)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: reg, dryRun: false });
   assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
   assert.ok(r.failures.some((x) => x.reason === 'phi_filter'));
@@ -147,7 +148,7 @@ test('sweepOnce wires the check in as a dry run without writes', async () => {
   const server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     res.setHeader('content-type', 'application/json');
-    if (req.url.includes('/documents/schedule-directory')) return res.end(JSON.stringify({ body: dirText }));
+    if (req.url.includes('/documents/') && !req.url.includes('/documents/overview')) return res.end(JSON.stringify({ body: dirText }));
     if (req.url.includes('/issues')) return res.end(JSON.stringify([{ id: 'hub', identifier: 'JOSA-770', status: 'todo', title: 'Automation Hub', updatedAt: new Date(NOW).toISOString() }]));
     res.end('[]');
   });
@@ -169,7 +170,7 @@ test('empty or unparseable directory is skipped, not a burst of stale issues', a
 
 test('new stale issues are capped per pass', async () => {
   const many = { hubIssue: 'JOSA-770', jobs: Array.from({ length: 12 }, (_, i) => job(`j${i}`)) };
-  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
+  const f = fakePaperclip({ directory: `| j0 | ${iso(500)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: many, dryRun: false });
   assert.equal(r.created.length, 5);
   assert.ok(r.failures.some((x) => x.reason === 'create cap reached'));
@@ -189,4 +190,122 @@ test('an empty register is refused', async () => {
   const f = join(mkdtempSync(join(tmpdir(), 'reg-')), 'r.json');
   writeFileSync(f, JSON.stringify({ jobs: [] }));
   assert.throws(() => loadRegister(f), /empty/);
+});
+
+// Synthetic fixtures shaped like the live JOSA-770 split documents (19 Dec 2026). No real data.
+const perth = (minAgo) => {
+  const d = new Date(NOW - minAgo * 60000 + 8 * 3600000).toISOString();
+  return `${d.slice(0, 10)} ${d.slice(11, 16)}`;
+};
+const liveAgents = [
+  '# Schedule directory · agents',
+  `**${perth(0)} Perth** · 3 tracked records · JOSA-770`,
+  '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+  '|---|---|---|---|---|---|',
+  `| Codex aaaaaaaaaaaaaaaa | Refresh the demo register | Daily 09:35 | observed · ACTIVE · Last trigger only | ${perth(30)} | ${perth(-600)} |`,
+  `| Codex bbbbbbbbbbbbbbbb | Demo weekly review | Weekly MO 08:00 | observed · ACTIVE · No last trigger recorded | — | ${perth(-60)} |`,
+  `| Hermes Cloud cccccccccccccccc | Demo mirror | Map estimate · hourly | observed · Enabled · mirrored · ok as of ${perth(1)} | ${perth(400)} | ${perth(-20)} |`,
+  `| Claude Desktop dddddddddddddddd | demo-ledger | 0 8 \\* \\* \\* | observed · Enabled · Last trigger ${iso(45)} | — | — |`,
+].join('\n');
+const liveProjects = [
+  '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+  '|---|---|---|---|---|---|',
+  `| GitHub · demo-repo eeeeeeeeeeeeeeee | demo-merge | \\*/15 \\* \\* \\* \\* UTC | observed · active · success | ${perth(20)} | — |`,
+].join('\n');
+const liveWindowsAL = ['| Source and ID | Inventory |', '|---|---|', '| Windows ffffffffffffffff | observed |'].join('\n');
+const liveWindowsMZ = ['| Source and ID | Job | State | Evidence |', '|---|---|---|---|',
+  '| Windows 1111111111111111 | Demo\\_Task | Ready | Scheduler code 0 |'].join('\n');
+const liveDocs = { agents: liveAgents, projects: liveProjects, 'windows-a-l': liveWindowsAL, 'windows-m-z': liveWindowsMZ };
+const liveCall = (docs = liveDocs) => {
+  const calls = [];
+  const call = async (method, route, body) => {
+    calls.push({ method, route, body });
+    const key = decodeURIComponent(route.split('/documents/')[1] ?? '');
+    if (method === 'GET' && key === 'overview') return { statusCode: 404, json: {} };
+    if (method === 'GET' && route.includes('/documents/')) {
+      return key in docs ? { statusCode: 200, json: { body: docs[key] } } : { statusCode: 404, json: {} };
+    }
+    return { statusCode: 200, json: {} };
+  };
+  return { call, calls };
+};
+const liveRegister = { hubIssue: 'JOSA-770', jobs: [
+  job('demo-register', { aliases: ['aaaaaaaaaaaaaaaa'], maxGapMinutes: 60 }),
+  job('demo-weekly', { aliases: ['Demo weekly review'], maxGapMinutes: 60 }),
+  job('demo-mirror', { aliases: ['Demo Mirror  '], maxGapMinutes: 60 }),
+  job('demo-ledger', { maxGapMinutes: 60 }),
+  job('demo-merge', { aliases: ['GitHub · demo-repo eeeeeeeeeeeeeeee'], maxGapMinutes: 60 }),
+  job('demo-task', { aliases: ['Demo_Task'], maxGapMinutes: 60 }),
+] };
+
+test('default document keys match the live JOSA-770 split directory and the env override is validated', () => {
+  assert.deepEqual(DEFAULT_DOC_KEYS, ['agents', 'projects', 'windows-a-l', 'windows-m-z']);
+  assert.deepEqual(parseDocKeys(undefined), [...DEFAULT_DOC_KEYS]);
+  assert.deepEqual(parseDocKeys(' agents, extra-doc ,agents'), ['agents', 'extra-doc']);
+  assert.deepEqual(parseDocKeys('agents,../etc'), [...DEFAULT_DOC_KEYS]);
+});
+
+test('parseDirectory reads the live row shape: Last column in Perth time, never Next or mirror times', () => {
+  const m = parseDirectory(liveAgents);
+  assert.equal(m.get('aaaaaaaaaaaaaaaa'), NOW - 30 * 60000);
+  assert.equal(m.get('codex aaaaaaaaaaaaaaaa'), NOW - 30 * 60000);
+  assert.equal(m.get('refresh the demo register'), NOW - 30 * 60000);
+  assert.equal(m.has('bbbbbbbbbbbbbbbb'), false, 'a Next time is not evidence');
+  assert.equal(m.get('cccccccccccccccc'), NOW - 400 * 60000, 'the "ok as of" mirror time is not evidence');
+  assert.equal(m.get('demo-ledger'), NOW - 45 * 60000, '"Last trigger <ISO>" text counts');
+  assert.equal(parseDirectory(liveWindowsAL).size, 0);
+  assert.equal(parseDirectory(liveWindowsMZ).size, 0);
+});
+
+test('reads every split document and matches register ids or aliases case-insensitively', async () => {
+  const f = liveCall();
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: liveRegister, dryRun: true });
+  const gets = f.calls.filter((c) => c.method === 'GET').map((c) => c.route.split('/documents/')[1]);
+  for (const key of DEFAULT_DOC_KEYS) assert.ok(gets.includes(key), `read ${key}`);
+  const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
+  assert.deepEqual(by, { 'demo-register': 'fresh', 'demo-weekly': 'stale', 'demo-mirror': 'stale', 'demo-ledger': 'fresh',
+    'demo-merge': 'fresh', 'demo-task': 'stale' });
+  assert.deepEqual(r.evidenceMatched.sort(), ['demo-ledger', 'demo-merge', 'demo-mirror', 'demo-register']);
+  assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
+});
+
+test('one unreadable split document holds the pass back instead of marking its jobs stale', async () => {
+  const { 'windows-m-z': _omit, ...rest } = liveDocs;
+  const f = liveCall(rest);
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: liveRegister, dryRun: false });
+  assert.match(r.skipped, /"windows-m-z" unreadable \(HTTP 404\)/);
+  assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
+});
+
+test('evidence that matches no register id or alias is skipped, not a burst of stale issues', async () => {
+  const f = liveCall();
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: { jobs: [job('unlisted')] }, dryRun: false });
+  assert.match(r.skipped, /matches no register id or alias/);
+  assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('an alias cannot mask the directly observed Edge pulse, and future rows are ignored', async () => {
+  const docs = { ...liveDocs, projects: `${liveProjects}\n| Cloudflare 2222222222222222 | edge interval | x | y | ${perth(1)} | — |\n| Codex 3333333333333333 | future | x | y | ${perth(-120)} | — |` };
+  const reg = { jobs: [job('edge-hub-inbox-drain', { aliases: ['2222222222222222'], maxGapMinutes: 30 }),
+    job('demo-register', { aliases: ['aaaaaaaaaaaaaaaa'] }), job('future-job', { aliases: ['3333333333333333'] })] };
+  const r = await runAutomationCheck({ ...args({ call: liveCall(docs).call, issues: [] }), register: reg, dryRun: true,
+    request: async () => new Response(null, { status: 503 }) });
+  const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
+  assert.equal(by['edge-hub-inbox-drain'], 'stale');
+  assert.equal(by['future-job'], 'stale');
+  assert.equal(by['demo-register'], 'fresh');
+});
+
+test('real register aliases are unique and match the live label shapes', () => {
+  const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const seen = new Map();
+  for (const j of reg.jobs) {
+    for (const a of [j.id, ...(j.aliases ?? [])]) {
+      const k = a.trim().toLowerCase();
+      assert.ok(!seen.has(k) || seen.get(k) === j.id, `alias ${a} used by ${seen.get(k)} and ${j.id}`);
+      seen.set(k, j.id);
+    }
+    if (j.aliases) assert.ok(Array.isArray(j.aliases) && j.aliases.every((a) => typeof a === 'string' && a.trim()));
+  }
+  assert.ok(reg.jobs.filter((j) => j.aliases?.length).length >= 10);
 });
