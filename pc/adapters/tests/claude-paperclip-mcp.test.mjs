@@ -83,11 +83,12 @@ test("the Claude run's Paperclip MCP comment sends X-Paperclip-Run-Id", integrat
   // The installed launcher can prefer a host-wide API URL. Fence the test process to the fixture.
   const fence = `
     const fetchFixture = globalThis.fetch;
+    const fixtureOrigin = new URL(process.env.PAPERCLIP_API_URL).origin;
     globalThis.fetch = (input, init) => {
-      if (new URL(input).origin !== new URL(process.env.PAPERCLIP_API_URL).origin) {
+      if (new URL(input).origin !== fixtureOrigin) {
         throw new Error("Unexpected fetch outside the loopback fixture");
       }
-      return fetchFixture(input, init);
+      return fetchFixture(input, { ...init, redirect: "error" });
     };
   `;
   const env = Object.fromEntries(Object.entries(values).map(([key, value]) => {
