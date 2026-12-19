@@ -1,16 +1,17 @@
 // Kind "ocenc" (Hermes Cloud + OpenClaw Cloud): runs the REAL producer (openclaw-backup.mjs) over made-up files
 // with a throwaway RSA key, then restores with our own decryptor and compares sha256 of every file.
-// No upload flag, no token, no network: the child gets only PATH.
+// No upload flag, no token, no network: the child gets only a minimal env (no secrets).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { decryptOcenc, dearmor } from '../lib/ocenc-decrypt.mjs';
-import { sha256, runDirect } from '../lib/kind-util.mjs';
+import { sha256, runDirect, safeEnv } from '../lib/kind-util.mjs';
 
 export function findProducer() {
-  return [process.env.OCENC_PRODUCER, '/home/user/openclaw-backups-enc/tools/openclaw-backup.mjs',
-    'C:\\Users\\joshs\\openclaw-backups-enc\\tools\\openclaw-backup.mjs'].find((p) => p && fs.existsSync(p));
+  return [process.env.OCENC_PRODUCER, path.join(os.homedir(), 'openclaw-backups-enc', 'tools', 'openclaw-backup.mjs'),
+    '/home/user/openclaw-backups-enc/tools/openclaw-backup.mjs'].find((p) => p && fs.existsSync(p));
 }
 
 export async function check({ tmpDir }) {
@@ -36,7 +37,7 @@ export async function check({ tmpDir }) {
   }
   const out = path.join(tmpDir, 'out');
   const p = spawnSync(process.execPath, [producer, '--root', root, '--out', out, '--pubkey', pubFile, '--paths', 'openclaw.json,workspace,cron'],
-    { encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 90000 });
+    { encoding: 'utf8', env: safeEnv(), timeout: 60000 });
   if (p.status !== 0) return { kind: 'ocenc', ok: false, files: 0, msElapsed: Date.now() - t0, reason: `producer exited ${p.status}: ${(p.stderr || '').slice(0, 300)}` };
 
   const enc = fs.readdirSync(out).find((f) => f.endsWith('.enc'));

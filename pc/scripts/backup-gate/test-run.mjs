@@ -4,23 +4,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runGate } from './run.mjs';
 
 const RUN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'run.mjs');
-const body = (k, extra) => `export async function check({ tmpDir }) {
-  (globalThis.__seen ??= []).push(tmpDir);
-  ${extra || ''}
-  return { kind: '${k}', ok: true, files: 1, msElapsed: 0 };
-}\n`;
+const UTIL = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib', 'kind-util.mjs')).href;
+const kind = (code) => `import { runDirect } from '${UTIL}';
+import fs from 'node:fs';
+export async function check({ tmpDir }) {
+  if (process.env.SEEN_FILE) fs.appendFileSync(process.env.SEEN_FILE, tmpDir + '\\n');
+  ${code}
+}
+await runDirect(import.meta.url, check);\n`;
+const res = (k, extra = '') => `return { kind: '${k}', ok: true, files: 1, msElapsed: 0${extra} };`;
 function makeKinds(spec) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-kinds-'));
   const files = {
-    pass: body('pass'),
-    fail: `export async function check() { return { kind: 'fail', ok: false, files: 0, msElapsed: 0, reason: 'bad' }; }\n`,
-    throw: `export async function check({ tmpDir }) { (globalThis.__seen ??= []).push(tmpDir); throw new Error('boom'); }\n`,
-    skip: `export async function check() { return { kind: 'skip', ok: true, files: 0, msElapsed: 0, skipped: true, reason: 'no tool' }; }\n`,
-    slow: `export async function check() { await new Promise(r => setTimeout(r, 3000)); return { kind: 'slow', ok: true, files: 0, msElapsed: 0 }; }\n`,
+    pass: kind(res('pass')),
+    fail: kind(`return { kind: 'fail', ok: false, files: 0, msElapsed: 0, reason: 'bad' };`),
+    throw: kind(`throw new Error('boom');`),
+    skip: kind(`return { kind: 'skip', ok: true, files: 0, msElapsed: 0, skipped: true, reason: 'no tool' };`),
+    slow: kind(`await new Promise(r => setTimeout(r, 3000)); ${res('slow')}`),
+    spin: kind(`const e = Date.now() + 60000; while (Date.now() < e) {} ${res('spin')}`),
     'test-ignored': `throw new Error('must not be imported');\n`,
   };
   for (const k of spec) fs.writeFileSync(path.join(dir, k + '.mjs'), files[k]);
@@ -40,6 +45,7 @@ test('fail and throw count as failures with reasons', async () => {
   assert.equal(r.ok, false);
   assert.equal(r.failed, 2);
   assert.equal(by(r, 'throw').reason, 'boom');
+  assert.equal(by(r, 'throw').kind, 'throw');
   assert.equal(by(r, 'throw').ok, false);
 });
 
@@ -64,11 +70,47 @@ test('timeout fails a slow kind', async () => {
 });
 
 test('temp dirs are removed, even on throw', async () => {
-  globalThis.__seen = [];
-  await runGate({ kindsDir: makeKinds(['pass', 'throw']) });
-  assert.equal(globalThis.__seen.length, 2);
-  assert.notEqual(globalThis.__seen[0], globalThis.__seen[1]);
-  for (const d of globalThis.__seen) assert.equal(fs.existsSync(d), false);
+  const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bg-seen-')), 'seen.txt');
+  process.env.SEEN_FILE = seen;
+  try { await runGate({ kindsDir: makeKinds(['pass', 'throw']) }); } finally { delete process.env.SEEN_FILE; }
+  const dirs = fs.readFileSync(seen, 'utf8').trim().split('\n');
+  assert.equal(dirs.length, 2);
+  assert.notEqual(dirs[0], dirs[1]);
+  for (const d of dirs) assert.equal(fs.existsSync(d), false);
+});
+
+test('timeout kills a kind that blocks the event loop; tmpDir is gone; returns promptly', async () => {
+  const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bg-seen-')), 'seen.txt');
+  process.env.SEEN_FILE = seen;
+  const t0 = Date.now();
+  let r;
+  try { r = await runGate({ kindsDir: makeKinds(['spin']), timeoutMs: 1500 }); } finally { delete process.env.SEEN_FILE; }
+  assert.ok(Date.now() - t0 < 15000, 'took ' + (Date.now() - t0));
+  assert.equal(r.ok, false);
+  assert.equal(by(r, 'spin').reason, 'timeout after 1500 ms');
+  for (const d of fs.readFileSync(seen, 'utf8').trim().split('\n')) assert.equal(fs.existsSync(d), false);
+});
+
+test('unknown --only and zero kinds are not green', async () => {
+  const d = makeKinds(['pass']);
+  const r = await runGate({ kindsDir: d, only: ['nope'] });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /nope/);
+  assert.equal((await runGate({ kindsDir: d, only: ['pass', 'nope'] })).ok, false);
+  const z = await runGate({ kindsDir: makeKinds([]) });
+  assert.equal(z.ok, false);
+  assert.match(z.reason, /no kinds/);
+});
+
+test('CLI: unknown --only exit 1, zero kinds exit 1, bad args exit 2', () => {
+  const d = makeKinds(['pass']);
+  const run = (...a) => spawnSync(process.execPath, [RUN, '--kinds-dir', d, ...a], { encoding: 'utf8' }).status;
+  assert.equal(run('--only', 'nope'), 1);
+  assert.equal(spawnSync(process.execPath, [RUN, '--kinds-dir', makeKinds([])]).status, 1);
+  assert.equal(run('--only'), 2);
+  for (const v of ['abc', '0', '-5', '1.5']) assert.equal(run('--timeout-ms', v), 2, v);
+  assert.equal(run('--timeout-ms'), 2);
+  assert.equal(run('--timeout-ms', '60000'), 0);
 });
 
 test('CLI: one JSON line, exit codes, --out, --only, --strict', () => {

@@ -17,13 +17,16 @@ Prints one JSON line `{checkedAt, ok, passed, failed, skipped, kinds}`; exit 0 i
 export async function check({ tmpDir })  // -> { kind, ok, files, msElapsed, skipped?, reason? }
 ```
 
-- `tmpDir` is fresh per kind and always removed by the runner.
+- `tmpDir` is fresh per kind and always removed by the runner (after the child exits, also after a kill).
+- Each kind runs in its own child process (`node kind.mjs <tmpDir>`); on `--timeout-ms` it is killed and reported `ok:false, reason: "timeout after N ms"`. Kinds end with `await runDirect(import.meta.url, check)`; `spawnSync` calls should carry their own `timeout`.
+- Child env for the producer/git is minimal (PATH, SystemRoot, TEMP, HOME, ComSpec etc. only; never tokens).
+- `--only` with an unknown name, or zero kinds selected/discovered, is `ok:false` (exit 1); bad arguments (`--only` without value, non-positive `--timeout-ms`) exit 2.
 - Tool missing => `{ ok: true, skipped: true, reason }`, never a throw (a throw becomes `ok:false`).
 - Never touch real data. Running a kind file directly prints its JSON.
 
 ## Kinds
 
 - `ocenc` — Hermes/OpenClaw Cloud (OCBK1 -> gzip -> AES-256-GCM -> RSA-OAEP wrap -> OCENC1 -> base64 armor). Runs the
-  real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else default checkout paths) with a throwaway RSA key and
+  real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else `~/openclaw-backups-enc/tools/openclaw-backup.mjs`, else `/home/user/openclaw-backups-enc/...`) with a throwaway RSA key and
   restores with `lib/ocenc-decrypt.mjs`; also checks that a tampered byte is rejected.
 - `git-bundle` (reports as `wardflow-bundle`) — `git bundle create/verify`, clone, compare heads and file hashes.
