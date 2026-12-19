@@ -93,7 +93,7 @@ test('dry run and missing writer credential write nothing', async () => {
 
 test('PHI filter blocks a write whose text carries patient detail', async () => {
   const reg = { hubIssue: 'JOSA-770', jobs: [job('x', { purpose: 'UMRN 1234567 patient John Smith DOB 01/02/1960 diagnosis schizophrenia' })] };
-  const f = fakePaperclip({ directory: '' });
+  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: reg, dryRun: false });
   assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
   assert.ok(r.failures.some((x) => x.reason === 'phi_filter'));
@@ -129,4 +129,35 @@ test('sweepOnce wires the check in as a dry run without writes', async () => {
     assert.deepEqual(report.automationCheck.created.sort(), ['never', 'old']);
     assert.equal(seen.filter((s) => !s.startsWith('GET')).length, 0);
   } finally { server.close(); }
+});
+
+test('empty or unparseable directory is skipped, not a burst of stale issues', async () => {
+  const f = fakePaperclip({ directory: 'nothing useful here' });
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: false });
+  assert.match(r.skipped, /no parseable evidence/);
+  assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('new stale issues are capped per pass', async () => {
+  const many = { hubIssue: 'JOSA-770', jobs: Array.from({ length: 12 }, (_, i) => job(`j${i}`)) };
+  const f = fakePaperclip({ directory: `| other | ${iso(5)} |` });
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: many, dryRun: false });
+  assert.equal(r.created.length, 5);
+  assert.ok(r.failures.some((x) => x.reason === 'create cap reached'));
+});
+
+test('stale issue body is stable between passes', async () => {
+  const { staleIssueBody } = await import('./paperclip-automation-checker.mjs');
+  const [entry] = evaluateJobs({ jobs: [job('old')] }, new Map([['old', NOW - 300 * 60000]]), NOW);
+  const [later] = evaluateJobs({ jobs: [job('old')] }, new Map([['old', NOW - 300 * 60000]]), NOW + 30 * 60000);
+  assert.equal(staleIssueBody(job('old'), entry, register, NOW), staleIssueBody(job('old'), later, register, NOW + 30 * 60000));
+});
+
+test('an empty register is refused', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const f = join(mkdtempSync(join(tmpdir(), 'reg-')), 'r.json');
+  writeFileSync(f, JSON.stringify({ jobs: [] }));
+  assert.throws(() => loadRegister(f), /empty/);
 });

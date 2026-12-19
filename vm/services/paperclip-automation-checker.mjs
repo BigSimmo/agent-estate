@@ -11,12 +11,15 @@ export const DEFAULT_REGISTER_PATH = '/opt/paperclip/automation-register.json';
 export const DEFAULT_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 export const OVERVIEW_KEY = 'overview';
 export const DIRECTORY_KEY = 'schedule-directory';
+export const MAX_CREATES_PER_PASS = 5;
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
 
 export function loadRegister(file) {
   const reg = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (!reg || !Array.isArray(reg.jobs)) throw new Error('register has no jobs array');
+  // An empty register would close every open stale issue, so refuse it.
+  if (reg.jobs.length === 0) throw new Error('register has an empty jobs array');
   const seen = new Set();
   for (const job of reg.jobs) {
     if (!job.id || seen.has(job.id)) throw new Error(`register id missing or duplicated: ${job.id}`);
@@ -83,11 +86,13 @@ export function staleIssueBody(job, entry, register, nowMs) {
     `- Schedule: ${job.schedule?.cron ?? 'unknown'} (${job.schedule?.tz ?? 'unknown'})`,
     `- Purpose: ${job.purpose ?? 'unknown'}`,
     `- Expected max gap: ${entry.maxGapMinutes} min`,
-    `- Last evidence: ${entry.lastEvidenceAt ?? 'none recorded'}${entry.ageMinutes === null ? '' : ` (${entry.ageMinutes} min ago)`}`,
+    `- Last evidence: ${entry.lastEvidenceAt ?? 'none recorded'}`,
     `- How to tell it ran: ${job.evidence ?? 'unknown'}`,
     `- Undo / disable: ${job.undo ?? 'unknown'}`,
     '',
-    `Checked ${new Date(nowMs).toISOString()} against ${register.hubIssue || 'JOSA-770'} "Schedule directory". ` +
+    // No check time or age here: the body must stay stable between passes so an open issue
+    // is only PATCHed when something real changes (new evidence, new schedule, new owner).
+    `Checked against ${register.hubIssue || 'JOSA-770'} "Schedule directory". ` +
       'Fix the job or retire it in docs/automation-register.json (PR) and update JOSA-770. ' +
       'This issue closes itself when fresh evidence appears.',
   ].join('\n');
@@ -128,6 +133,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`);
   if (doc.statusCode !== 200) { report.skipped = `Schedule directory unreadable (HTTP ${doc.statusCode})`; return report; }
   const directory = parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '');
+  // An empty or unparseable directory would make every active job look stale at once: skip instead.
+  if (directory.size === 0) { report.skipped = 'Schedule directory has no parseable evidence rows'; return report; }
   const results = evaluateJobs(register, directory, nowMs, selfEvidence);
   report.checked = results.length;
   report.results = results;
@@ -162,6 +169,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         await write('updated', entry.id, async () =>
           ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, { description: body })));
       } else {
+        // Cap new issues per pass so a bad evidence feed can't flood the board.
+        if (report.created.length >= MAX_CREATES_PER_PASS) { report.failures.push({ id: entry.id, reason: 'create cap reached' }); continue; }
         const owner = agents.find((a) => String(a.name || '').toLowerCase() === String(job.owner || '').toLowerCase());
         await write('created', entry.id, async () => ok(await call('POST', `${companyPath}/issues`, {
           title: staleIssueTitle(entry.id), description: body, status: 'todo', priority: 'medium',
