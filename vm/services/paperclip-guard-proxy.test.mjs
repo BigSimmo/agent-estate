@@ -357,6 +357,16 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
   ]);
 });
 
+test('WebSocket upgrade is forwarded only for GET on the live-events path', { skip: !vendorStaged }, async (t) => {
+  const { upgradeStatus } = await boardFixture(t, { boardUserId: 'josh' });
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws', 'GET'), 101);
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws', 'POST'), 403);
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws/extra', 'GET'), 403);
+  assert.equal(await upgradeStatus('/api/companies/c1/events', 'GET'), 403);
+  assert.equal(await upgradeStatus('/api/board-api-keys', 'GET'), 403);
+  assert.equal(await upgradeStatus('/', 'GET'), 403);
+});
+
 test('a rejected upgrade handles a socket error while sending the response', { skip: !vendorStaged }, async () => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const proxy = createGuardProxyServer({ boardUserId: 'josh' });
@@ -390,6 +400,7 @@ async function boardFixture(t, options = {}) {
     }
     res.end('{}');
   });
+  upstream.on('upgrade', (_req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'); });
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
   const proxy = createGuardProxyServer({
     upstreamPort: upstream.address().port, estopFile: stopFile,
@@ -403,12 +414,13 @@ async function boardFixture(t, options = {}) {
   });
   return {
     stopFile, writes, payloads,
-    upgradeStatus() {
+    upgradeStatus(path = '/', method = 'GET') {
       return new Promise((resolve, reject) => {
         const req = request({
-          hostname: '127.0.0.1', port: proxy.address().port,
+          hostname: '127.0.0.1', port: proxy.address().port, path, method,
           headers: { connection: 'Upgrade', upgrade: 'websocket' },
         }, res => { res.resume(); resolve(res.statusCode); });
+        req.on('upgrade', (res, sock) => { sock.destroy(); resolve(res.statusCode); });
         req.on('error', reject);
         req.end();
       });

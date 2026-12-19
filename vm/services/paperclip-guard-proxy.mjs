@@ -127,6 +127,8 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {},
   });
 }
 
+const WS_EVENTS_PATH_RE = /^\/api\/companies\/[^/]+\/events\/ws$/;
+
 function isRestrictedNonBoardRoute(method, pathname) {
   if (method === 'DELETE' && /^\/(?:api\/)?(?:companies\/[^/]+\/)?(?:issues|projects)(?:\/|$)/i.test(pathname)) {
     return true;
@@ -771,10 +773,61 @@ export function createGuardProxyServer(userOptions = {}) {
   server.requestTimeout = 60_000;
   server.headersTimeout = 15_000;
 
-  // SSE remains available over normal GET. No authenticated read-only upgrade protocol is defined.
-  server.on('upgrade', (_req, socket) => {
+  // Board live updates use a WebSocket at /api/companies/<id>/events/ws. Forward only GET upgrades on exactly
+  // that path (after the same caller checks as normal requests; upstream authorises the upgrade itself).
+  // Every other upgrade is refused.
+  const refuseUpgrade = (socket, status = '403 Forbidden') => {
     socket.on('error', () => socket.destroy());
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  };
+  server.on('upgrade', async (req, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    try {
+      const pathname = new URL(req?.url || '/', 'http://127.0.0.1').pathname;
+      if (String(req?.method || '').toUpperCase() !== 'GET' || !WS_EVENTS_PATH_RE.test(pathname) ||
+          String(req.headers?.upgrade || '').toLowerCase() !== 'websocket') {
+        return refuseUpgrade(socket);
+      }
+      const caller = await resolveCaller(req, Buffer.alloc(0));
+      const claimsWebhook =
+        String(req.headers['x-paperclip-actor-role'] || '').toLowerCase() === 'github-webhook' ||
+        req.headers['x-github-webhook-verified'] !== undefined ||
+        req.headers['x-paperclip-github-webhook'] !== undefined;
+      if (claimsWebhook || (caller.role !== 'board' && isRestrictedNonBoardRoute('GET', pathname))) {
+        return refuseUpgrade(socket);
+      }
+      const headers = { ...req.headers };
+      delete headers.host;
+      delete headers['x-paperclip-actor-role'];
+      delete headers['x-paperclip-agent-id'];
+      delete headers['x-github-webhook-verified'];
+      headers['x-forwarded-host'] = req.headers.host || `${opts.host}:${opts.port}`;
+      headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
+      const upReq = http.request({
+        hostname: opts.upstreamHost, port: opts.upstreamPort, method: 'GET', path: req.url, headers,
+      });
+      upReq.on('upgrade', (upRes, upSocket, upHead) => {
+        const lines = [`HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage}`];
+        for (let i = 0; i < upRes.rawHeaders.length; i += 2) lines.push(`${upRes.rawHeaders[i]}: ${upRes.rawHeaders[i + 1]}`);
+        socket.write(lines.join('\r\n') + '\r\n\r\n');
+        if (upHead?.length) socket.write(upHead);
+        if (head?.length) upSocket.write(head);
+        upSocket.on('error', () => socket.destroy());
+        socket.on('close', () => upSocket.destroy());
+        upSocket.on('close', () => socket.destroy());
+        upSocket.pipe(socket);
+        socket.pipe(upSocket);
+      });
+      // Upstream declined the upgrade (for example 401/403): relay its status and close.
+      upReq.on('response', (upRes) => {
+        socket.end(`HTTP/1.1 ${upRes.statusCode} ${upRes.statusMessage}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        upRes.resume();
+      });
+      upReq.on('error', () => refuseUpgrade(socket, '502 Bad Gateway'));
+      upReq.end();
+    } catch {
+      refuseUpgrade(socket, '502 Bad Gateway');
+    }
   });
 
   return server;
