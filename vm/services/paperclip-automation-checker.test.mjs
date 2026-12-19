@@ -24,6 +24,23 @@ test('real register file is valid and every job has the required fields', () => 
   assert.ok(reg.jobs.find((j) => j.id === 'paperclip-sweeper'));
 });
 
+test('observes actual Edge inbox completion and ignores manual or future timestamps', async () => {
+  const id = 'edge-hub-inbox-drain';
+  const edgeRegister = { jobs: [job(id, { maxGapMinutes: 30 })] };
+  const call = async () => ({ statusCode: 200, json: { body: `| ${id} | ${iso(0)} |` } });
+  for (const [timestamp, expected] of [[iso(5), 'fresh'], [iso(31), 'stale'], [iso(-20), 'stale'], [null, 'stale']]) {
+    const report = await runAutomationCheck({
+      call, companyPath: '/api/companies/test', issues: [], agentsById: new Map(),
+      register: edgeRegister, hubIssueId: 'hub', nowMs: NOW, dryRun: true,
+      request: async (url) => {
+        assert.equal(url, 'https://edge.joshsimpson.me/health');
+        return Response.json({ ok: true, service: 'josh-edge-hub', inboxDrainCompletedAt: timestamp });
+      },
+    });
+    assert.equal(report.results[0].state, expected);
+  }
+});
+
 test('parseDirectory reads table rows and JSON blocks, keeping the newest', () => {
   const m = parseDirectory(['| id | last |', '|---|---|', `| fresh | ${iso(10)} |`, `| fresh | ${iso(500)} |`, '| bad | not a date |',
     '```json', JSON.stringify({ jobs: { old: { lastEvidenceAt: iso(300) } } }), '```'].join('\n'));
