@@ -469,6 +469,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       ? JSON.stringify(result, null, 2)
       : JSON.stringify(result);
     process.stdout.write(`${json}\n`);
+    // Exit 2: the run finished but some deployed files could not be checked.
+    if (result.errors.length > 0) process.exitCode = 2;
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);

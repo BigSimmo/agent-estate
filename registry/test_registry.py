@@ -82,7 +82,12 @@ class RegistryTests(unittest.TestCase):
                 sys.executable, str(build.REGISTRY / "build.py"),
                 "paperclip", "--output", str(path)
             ], check=True)
-            self.assertEqual(build.read_json(path), build.load_registry())
+            expected = {kind: items for kind, items in build.load_registry().items()
+                        if kind not in ("credentials", "renewals")}
+            output = build.read_json(path)
+            self.assertEqual(output, expected)
+            self.assertNotIn("credentials", output)
+            self.assertNotIn("renewals", output)
 
 
 if __name__ == "__main__":

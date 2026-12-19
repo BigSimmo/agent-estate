@@ -179,7 +179,11 @@ def build(view, registry, rules_root=None, as_of=None):
             ]
             for kind, items in registry.items() if kind not in ("credentials", "renewals")
         }
-    return registry
+    if view == "paperclip":
+        # Paperclip inventory: provenance and Paperclip IDs, never the credential
+        # or renewal inventories (those reach Paperclip only via credential-expiries).
+        return {kind: items for kind, items in registry.items() if kind not in ("credentials", "renewals")}
+    raise ValueError(f"unknown view: {view}")
 
 
 def main():
