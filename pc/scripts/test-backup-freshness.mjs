@@ -70,4 +70,3 @@ test('reports freshness, retirement and missing credentials and reconciles one i
   assert.equal(issues[1].state, 'open');
   assert.equal(writes.filter(([method]) => method === 'POST').length, 1);
 });
-
