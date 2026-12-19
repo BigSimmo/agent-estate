@@ -48,7 +48,7 @@ const AGENT_OPS_RE = /\bagent[\s_-]*ops\b/i;
 const SIMPLE_TRIAGE_RE =
   /\b(?:triage|status|digest|summary|summarize|classify|ping|canary|heartbeat|echo|label|tag|smoke)\b/i;
 const TOOL_HEAVY_RE =
-  /\b(?:notion|crosswalk|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
+  /\b(?:notion|mcp|deploy|debug|implement|build|edit|patch|script|audit)\b/i;
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>

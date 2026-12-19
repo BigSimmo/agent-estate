@@ -22,7 +22,6 @@ const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
-const PROJECT_CACHE_TTL_MS = 30_000;
 
 // Exact isApprovalReviewComment semantics from @paperclipai/server routes/issues.js:1202-1219
 const APPROVAL_NEGATION_REGEX =
@@ -45,14 +44,8 @@ export function isApprovalReviewComment(body) {
 }
 
 const RESTRICTED_NON_BOARD_PATTERNS = [
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/policies(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/profiles(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/connections(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?trust-rules(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?board-api-keys(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|chat-approve|reject)(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?agents\/[^/]+\/permissions(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?members\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
@@ -190,27 +183,6 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
   return { issue, comments, children, issueStatus: issueRes.statusCode };
 }
 
-function hasNonSelfPendingReviewPolicy(issue, caller) {
-  if (!issue || issue.status === 'in_review') return false;
-  const policy = issue.executionPolicy;
-  if (!policy || !Array.isArray(policy.stages)) return false;
-
-  const completed = new Set(issue.executionState?.completedStageIds ?? []);
-  const nextStage = policy.stages.find(
-    (s) => s && !completed.has(s.id) && (s.type === 'review' || s.type === 'approval'),
-  );
-  if (!nextStage) return false;
-
-  const participants = Array.isArray(nextStage.participants) ? nextStage.participants : [];
-  if (participants.length === 0) return false;
-
-  return participants.some((p) => {
-    if (caller.agentId && p.agentId) return p.agentId !== caller.agentId;
-    if (caller.userId && p.userId) return p.userId !== caller.userId;
-    return true;
-  });
-}
-
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
@@ -334,122 +306,6 @@ export function createGuardProxyServer(userOptions = {}) {
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
   const meCache = new Map();
-  // Short-lived cache for :3100 project metadata (visibility / privacy check)
-  const projectCache = new Map();
-
-  async function fetchProjectInfo(projectId, companyId, reqHeaders) {
-    if (!projectId) return null;
-    const now = Date.now();
-    const cached = projectCache.get(projectId);
-    if (cached && cached.expiresAt > now) {
-      return cached.project;
-    }
-
-    const fwdHeaders = {};
-    if (opts.automationKey) {
-      fwdHeaders.authorization = `Bearer ${opts.automationKey}`;
-    } else {
-      if (reqHeaders?.authorization) fwdHeaders.authorization = reqHeaders.authorization;
-      if (reqHeaders?.cookie) fwdHeaders.cookie = reqHeaders.cookie;
-    }
-
-    try {
-      const single = await upstreamRequest(
-        opts.upstreamHost,
-        opts.upstreamPort,
-        'GET',
-        `/api/projects/${encodeURIComponent(projectId)}`,
-        fwdHeaders,
-      );
-      if (single.statusCode < 400 && single.json && typeof single.json === 'object' && single.json.id) {
-        const proj = single.json.project || single.json;
-        projectCache.set(proj.id, { project: proj, expiresAt: now + PROJECT_CACHE_TTL_MS });
-        return proj;
-      }
-      if (companyId) {
-        const listRes = await upstreamRequest(
-          opts.upstreamHost,
-          opts.upstreamPort,
-          'GET',
-          `/api/companies/${encodeURIComponent(companyId)}/projects`,
-          fwdHeaders,
-        );
-        const list = Array.isArray(listRes.json)
-          ? listRes.json
-          : Array.isArray(listRes.json?.projects)
-            ? listRes.json.projects
-            : [];
-        for (const p of list) {
-          if (p && p.id) {
-            projectCache.set(p.id, { project: p, expiresAt: now + PROJECT_CACHE_TTL_MS });
-          }
-        }
-        return projectCache.get(projectId)?.project || null;
-      }
-    } catch {
-      // Fail open to upstream Paperclip authorization if project lookup cannot be completed.
-    }
-    return null;
-  }
-
-  async function inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, existingIssue = null) {
-    if (!bodyObj || typeof bodyObj !== 'object') return null;
-
-    const createMatch =
-      method === 'POST' && pathname.match(/^\/(?:api\/)?(?:companies\/([^/]+)\/)?issues$/i);
-    const patchMatch =
-      method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
-    if (!createMatch && !patchMatch) return null;
-
-    const hasProjectField = bodyObj.projectId !== undefined || bodyObj.project_id !== undefined;
-    const hasAssigneeField =
-      bodyObj.assigneeAgentId !== undefined || bodyObj.assignee_agent_id !== undefined;
-    if (patchMatch && !hasProjectField && !hasAssigneeField) return null;
-
-    const effectiveProjectId = hasProjectField
-      ? bodyObj.projectId ?? bodyObj.project_id
-      : existingIssue?.projectId ?? existingIssue?.project_id ?? null;
-    const effectiveAssigneeAgentId = hasAssigneeField
-      ? bodyObj.assigneeAgentId ?? bodyObj.assignee_agent_id
-      : existingIssue?.assigneeAgentId ?? existingIssue?.assignee_agent_id ?? null;
-
-    if (!effectiveProjectId || !effectiveAssigneeAgentId) return null;
-
-    const companyId =
-      (createMatch && createMatch[1] ? decodeURIComponent(createMatch[1]) : null) ??
-      bodyObj.companyId ??
-      bodyObj.company_id ??
-      existingIssue?.companyId ??
-      existingIssue?.company_id ??
-      null;
-
-    const project = await fetchProjectInfo(String(effectiveProjectId), companyId ? String(companyId) : null, reqHeaders);
-    if (!project || project.visibility !== 'private') return null;
-
-    const members = Array.isArray(project.accessMembers)
-      ? project.accessMembers
-      : Array.isArray(project.members)
-        ? project.members
-        : null;
-    const agentIdStr = String(effectiveAssigneeAgentId);
-    const hasAccess = Boolean(
-      members &&
-        members.some((m) => m === agentIdStr || m?.agentId === agentIdStr || m?.id === agentIdStr),
-    );
-    if (hasAccess) return null;
-
-    return {
-      status: 422,
-      payload: {
-        error: 'private_project_agent_blocked',
-        projectId: String(effectiveProjectId),
-        projectName: project.name || null,
-        assigneeAgentId: agentIdStr,
-        suggestedProject: 'Agent Ops',
-        message: `Cannot assign agent to private project "${project.name || effectiveProjectId}" (agent has no access). Use an open project such as "Agent Ops" or leave unassigned.`,
-      },
-    };
-  }
 
   async function resolveCaller(req, rawBody) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
@@ -563,20 +419,10 @@ export function createGuardProxyServer(userOptions = {}) {
   }
 
   async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
-    const createIssueMatch =
-      method === 'POST' && pathname.match(/^\/(?:api\/)?(?:companies\/[^/]+\/)?issues$/i);
-    if (createIssueMatch && bodyObj && typeof bodyObj === 'object') {
-      const privErr = await inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, null);
-      if (privErr) return privErr;
-    }
-
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
-
-      const privErr = await inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, ctx.issue);
-      if (privErr) return privErr;
 
       const existingChat =
         ctx.issue?.originating_chat ?? ctx.issue?.metadata?.originating_chat ?? null;
@@ -623,9 +469,6 @@ export function createGuardProxyServer(userOptions = {}) {
               },
             };
           }
-          if (hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
-            return { status: 422, payload: { error: 'pending_issue_review' } };
-          }
           // The live API exposes children through the company list, not the legacy children route.
           const { companyId, id } = ctx.issue;
           if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
@@ -647,7 +490,7 @@ export function createGuardProxyServer(userOptions = {}) {
               (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
             return { status: 409, payload: { error: 'issue_changed_during_close' } };
           }
-        } else if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+        } else {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -802,13 +645,6 @@ export function createGuardProxyServer(userOptions = {}) {
         if (parsedBody.method === 'tools/call') {
           const toolName = String(parsedBody.params?.name || '');
           const args = parsedBody.params?.arguments || {};
-
-          if (caller.role !== 'board' && toolName === 'paperclipApprovalDecision') {
-            return sendJson(res, 403, {
-              error: 'forbidden_mcp_approval_decision',
-              message: 'Non-board callers cannot invoke paperclipApprovalDecision',
-            });
-          }
 
           // Inspect paperclipApiRequest / API-wrapping MCP tools
           if (toolName === 'paperclipApiRequest' && typeof args.path === 'string') {

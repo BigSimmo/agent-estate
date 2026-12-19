@@ -6,8 +6,9 @@ it carries a valid [PROOF] line, has no unresolved review-change requests, is no
 nothing in it touches the vital set. A vital or guarded task is left in_review for Josh (it shows in
 the 08:30 Needs-Josh digest) and gets one [needs-josh] comment saying why.
 
-Vital set: clinical sign-off, rule-text or hard-line guard merges, spending/billing, WA Health mail
-send, secrets, irreversible production steps. Matching is deliberately broad: when unsure, escalate.
+Vital set (core hard lines only, josh 19 Dec 2026): clinical sign-off or medication, spending/billing,
+WA Health or outward mail send, secret printing, irreversible delete/drop/purge or push to main.
+Merges, deploys, production work, migrations, guard/hook/rule changes and token mentions are not vital.
 
 Dry run is the default; pass --apply to write. Uses the configured agent/board key from Credential
 Manager via paperclip-notion-sync.resolve_paperclip_config; the key is never printed.
@@ -39,14 +40,14 @@ REVIEW_CHANGES_RE = re.compile(
 )
 REVIEW_APPROVE_RE = re.compile(r"\bREVIEW\s*:\s*APPROVE\b", re.I)
 
+# Core hard lines only (josh, 19 Dec 2026): merges, deploys, migrations, production work, guard/hook/rule
+# changes and token mentions close like any other proven task.
 VITAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("clinical sign-off", re.compile(r"\bclinical\s+(sign[\s-]?off|approval|review|decision)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(e|ing)\b|\bmedication\b", re.I)),
-    ("rule-text or guard merge", re.compile(r"\brule[\s-]?text\b|\bhard[\s-]?lines?\b|\bguard\b|\bhardstop\b|\bhooks?\b|\bcore\.md\b|\bglobal-rules\b|\bworking-rules\b|\bLane[\s-]?2\b", re.I)),
-    ("merge needing Josh", re.compile(r"\b(josh|you)\s+(to\s+)?merges?\b|\bneeds?\s+(josh'?s|your)\s+merge\b|\bmerge\s+(it\s+)?yourself\b", re.I)),
     ("spending or billing", re.compile(r"\bbilling\b|\bspend(ing)?\b|\bpayment\b|\binvoice\b|\bpurchase\b|\btop[\s-]?up\b|\bsubscription\b|\bresize\b|(US|AU|A)?\$\s?\d|\bAUD\b", re.I)),
     ("WA Health mail send", re.compile(r"health\.wa\.gov\.au|\bsend(s|ing)?\b[^.\n]{0,40}\b(e-?mail|mail|message)\b|\bWA\s+Health\b[^.\n]{0,40}\bsend", re.I)),
-    ("secrets", re.compile(r"\bsecrets?\b|\bapi[\s_-]?keys?\b|\btokens?\b|\bcredentials?\b|\bpasswords?\b|\brotat(e|ion)\b", re.I)),
-    ("irreversible production step", re.compile(r"\bdeploy(s|ed|ing|ment)?\b|\bproduction\b|\bprod\b|\bmigrations?\b|\bdrop\s+table\b|\bforce[\s-]?push\b|\bpush(ed)?\s+to\s+main\b|\bpermanent(ly)?\s+delet|\bpurge\b", re.I)),
+    ("secret printing", re.compile(r"\b(print|echo|cat|dump|reveal|expos|exfiltrat|paste|log)\w*\b[^.\n]{0,40}\b(secrets?|api[\s_-]?keys?|credentials?|passwords?|private[\s_-]?keys?)\b|\b(secrets?|api[\s_-]?keys?|credentials?|passwords?|private[\s_-]?keys?)\b[^.\n]{0,40}\b(printed|echoed|dumped|revealed|exposed|exfiltrated|pasted|logged|in\s+plain\s*text)\b", re.I)),
+    ("irreversible delete", re.compile(r"\bdrop\s+(table|database|schema)\b|\btruncate\b|\bpermanent(ly)?\s+delet|\bpurge\b|\bdelet\w*\s+(the\s+)?(service|volume|database|db|bucket|project|repo(sitory)?|backups?)\b|\bforce[\s-]?push\b|\bpush(ed)?\s+to\s+main\b", re.I)),
 ]
 
 

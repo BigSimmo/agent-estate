@@ -503,50 +503,78 @@ const HARD_SENSITIVE_PATTERNS = [
   { name: "xai_token", regex: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
   { name: "github_pat", regex: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
   { name: "pem_private_key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { name: "patient_identifier_umrn", regex: /\b(?:umrn|mrn)\s*(?:number|no\.?|id|#|:)?\s*(?:#|:)?\s*[a-z]?\d{5,}\b/i },
   { name: "patient_identifier_medicare", regex: /\bmedicare\s*(?:card|number|no\.?|id|#|:)?\s*(?:#|:)?\s*(?:\d[\s-]?){6,11}\b/i },
   { name: "patient_identifier_ihi", regex: /\bihi\s*(?:number|id|#|:)/i },
 ];
 
-// Josh, 13 Dec 2026 (ai-rules PR 336, batch A): the bare "WA Health" label no longer blocks. WA Health content may go to
-// cloud agents; only patient identifiers (above) and real WA Health mail addresses stay blocked.
-const WA_HEALTH_PATTERNS = [
-  { name: "wa_health_domain", regex: /\bhealth\.wa\.gov\.au\b/i },
+// Josh, 19 Dec 2026: a bare UMRN/MRN may go to agents; only a UMRN/MRN next to a likely patient name is
+// refused (same idea as vm/services/paperclip-phi.mjs, which is not deployed beside this file on the PC).
+// WA Health text and health.wa.gov.au mentions no longer block dispatch; WA Health mail stays draft-only
+// in the mail tools themselves.
+const UMRN_RE = /\b(?:umrn|mrn|urn)\s*(?:number|no\.?|id|#|:)?\s*(?:#|:)?\s*[a-z]?\d{5,}\b|(?:^|[^a-z0-9])[a-z]\d{7}(?=$|[^a-z0-9])/gi;
+const UMRN_NAME_WINDOW = 120;
+const NON_NAME_WORDS = new Set([
+  "WA", "Health", "Paperclip", "Cloud", "Josh", "Perth", "Western", "Australia", "North", "South", "East", "West",
+  "Mental", "Unit", "Ward", "Flow", "Psych", "Sift", "Caring", "Contacts", "Edge", "Hub", "Policy", "Rule", "Rules",
+  "Patient", "Needs", "Follow", "Review", "Clinical", "Summary", "Discharge", "Referral", "Triage", "Note", "Form",
+  "Act", "Status", "Done", "Todo", "Blocked", "Urgent", "Claude", "Codex", "Hermes", "OpenClaw", "Gemini", "Grok",
+  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Medicare", "Number", "Never",
+]);
+const LIKELY_NAME_RES = [
+  /\b(?:patient(?:\s*name)?|pt|name|client|surname|given\s+name|re|from|dear|attn)\s*[:#-]+\s*[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}(?:\s+[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}){1,2}\b/i,
+  /\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof)\.?\s+[A-Za-z][A-Za-z'’-]{1,24}(?:\s+[A-Za-z][A-Za-z'’-]{1,24}){0,2}\b/,
+  /\b[A-Z]{2,20},\s*[A-Z][a-z'’-]{1,20}\b/,
+  /[A-Za-z]{2,24}[_-][A-Za-z]{2,24}[_-][a-z]?\d{6,10}\b/i,
 ];
+const NAME_WORD_RE = /[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{0,24}\.?/g;
+const ID_WORDS = new Set(["UMRN", "MRN", "URN", "IHI", "PR", "CI", "API", "JOSA", "MCP", "PC", "VM"]);
+const titleCase = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+const CAP_PART = "[A-Z\\u00c0-\\u00de][a-z\\u00df-\\u024f]{1,24}";
+const CAP_WORD_RE = new RegExp(`^${CAP_PART}(?:['’-]${CAP_PART}|['’-][a-z\\u00df-\\u024f]{1,24})*$`);
+const isCapWord = (w) => CAP_WORD_RE.test(w) || /^[A-Z]{3,20}(?:-[A-Z]{2,20})?$/.test(w);
+const isInitial = (w) => /^[A-Z]\.$/.test(w);
+const nameish = (w) => !NON_NAME_WORDS.has(titleCase(w.replace(/\.$/, ""))) && !ID_WORDS.has(w.toUpperCase());
 
-const WA_MAIL_OR_PATIENT_SIGNAL_RE =
-  /(?:[a-z0-9._%+-]+@health\.wa\.gov\.au\b|\b(?:patient|clinical\s+note|referral|discharge\s+summary|dob|date\s+of\s+birth|subject\s*:|from\s*:|to\s*:|message-?id\s*:|email\s+body|inbox\s+message|send\s+(?:an?\s+)?email|reply\s+all|outlook\s+drafts?)\b)/i;
-const WA_GOVERNANCE_CONTEXT_RE =
-  /\b(?:rules?|policy|policies|permissions\.md|guard|hook|audit|rollout|draft[- ]only|zero\s+new\s+.*restrictions|never\s+send|josa-\d+|sync\.sh)\b/i;
+// 19 Dec 2026 review fix: scan every neighbouring word pair (not consuming the previous word), so "Patient John Smith"
+// still finds "John Smith"; also "Smith, John", "JOHN SMITH" and "J. Smith". Lower-case names are not detectable here.
+function hasLikelyName(text) {
+  if (LIKELY_NAME_RES.some((re) => re.test(text))) return true;
+  const words = [];
+  for (const m of text.matchAll(NAME_WORD_RE)) words.push({ w: m[0], start: m.index, end: m.index + m[0].length });
+  for (let i = 0; i + 1 < words.length; i += 1) {
+    const a = words[i], b = words[i + 1];
+    const gap = text.slice(a.end, b.start);
+    if (!/^(?:[ _-]+|,\s*)$/.test(gap)) continue;
+    const aw = a.w.replace(/\.$/, ""), bw = b.w.replace(/\.$/, "");
+    const pair = (isCapWord(aw) || isInitial(a.w)) && isCapWord(bw);
+    if (pair && nameish(a.w) && nameish(b.w) && (isInitial(a.w) || aw.length > 1)) return true;
+  }
+  return false;
+}
+
+export function umrnNearName(text) {
+  const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
+  for (const m of input.matchAll(UMRN_RE)) {
+    const start = Math.max(0, m.index - UMRN_NAME_WINDOW);
+    const end = Math.min(input.length, m.index + m[0].length + UMRN_NAME_WINDOW);
+    const near = input.slice(start, m.index) + " " + input.slice(m.index + m[0].length, end);
+    if (hasLikelyName(near) || LIKELY_NAME_RES[3].test(input.slice(start, end))) return true;
+  }
+  return false;
+}
 
 /**
- * labelCheck (optional, 12 Dec 2026, ai-rules PR 312): the shared exclusion-aware check
- * firstBlocking(text, [[name, RegExp], ...]) from ai-rules cloud-dispatch-labels.mjs. When given,
- * a guarded label (e.g. wa_health_domain) mentioned only inside an exclusion rule ("no WA Health mail")
- * does not count as a hit; every other mention still does. Without it the search is strict, as before.
+ * labelCheck is accepted for callers that still pass it (ai-rules cloud-dispatch-labels.mjs); no guarded
+ * label remains that needs exclusion-aware matching, so it is unused.
  */
 export function hasSensitiveContent(text, { labelCheck = null } = {}) {
   const input = String(text ?? "");
-  const hits = (pat) => {
-    if (typeof labelCheck !== "function") return pat.regex.test(input);
-    try {
-      return labelCheck(input, [[pat.name, pat.regex]]) === pat.name;
-    } catch {
-      return pat.regex.test(input);
-    }
-  };
   for (const pat of HARD_SENSITIVE_PATTERNS) {
     if (pat.regex.test(input)) {
       return { blocked: true, reason: pat.name };
     }
   }
-  for (const pat of WA_HEALTH_PATTERNS) {
-    if (hits(pat)) {
-      if (WA_MAIL_OR_PATIENT_SIGNAL_RE.test(input) || !WA_GOVERNANCE_CONTEXT_RE.test(input)) {
-        return { blocked: true, reason: pat.name };
-      }
-    }
-  }
+  if (umrnNearName(input)) return { blocked: true, reason: "patient_identifier_umrn" };
   return { blocked: false, reason: null };
 }
 
@@ -1243,7 +1271,7 @@ export function reviewerPreamble(issue) {
     "Check the task's goal and acceptance criteria against the evidence in its comments and linked PRs.",
     `Approve: PATCH /api/issues/${issue?.id} with {"status":"done","comment":"REVIEW: APPROVE - <one-line reason>"}.`,
     `Request changes: PATCH /api/issues/${issue?.id} with {"status":"in_progress","comment":"REVIEW: CHANGES - <what to fix>"}.`,
-    "Send the decision comment in the same PATCH. An approval here closes the Paperclip task only; merges, deploys and other hard lines still need Josh's own words.",
+    "Send the decision comment in the same PATCH. Merges and deploys are allowed; only core hard lines (clinical sign-off, spend, WA Health mail, secrets, irreversible deletes, push to main) need Josh.",
   ].join("\n");
 }
 

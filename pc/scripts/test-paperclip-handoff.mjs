@@ -39,8 +39,10 @@ assert.ok(expanded.includes('[@codex](agent://5ba497e4-5334-44ca-b6bc-d3edd50d2e
 assert.ok(expanded.includes('[@hermes-cloud](agent://c0ae8356-0fcb-4a9e-b0ee-261aac71383c)'));
 
 // 2. PHI & secret rejection
-assert.throws(() => assertSafePayload({ comment: 'Patient UMRN 12345' }), /safety guard/);
-assert.throws(() => assertSafePayload({ comment: 'Email at health.wa.gov.au' }), /safety guard/);
+// Josh, 19 Dec 2026: only a UMRN next to a likely name blocks; a bare UMRN or a health.wa.gov.au mention passes.
+assert.throws(() => assertSafePayload({ comment: 'Patient: Jane Citizen UMRN 12345' }), /safety guard/);
+assert.doesNotThrow(() => assertSafePayload({ comment: 'Patient UMRN 12345' }));
+assert.doesNotThrow(() => assertSafePayload({ comment: 'Email at health.wa.gov.au' }));
 assert.throws(() => assertSafePayload({ title: `Leak ${['pcp', '_'].join('')}abc123456789` }), /safety guard|token prefix/);
 
 // 3. Paused / interactive-only seat rejection
