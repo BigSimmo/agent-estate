@@ -146,15 +146,26 @@ const reportCloud = (issue, reply, metadata = {}) => reportCloudResult({ issue, 
 
 test('Hermes Cloud: native correlated multi-step reply closes only with its full bundle', async t => {
   const board = fakeBoard(t, multi);
-  await reportCloud(multi, bundle.split('\n')[0]);
+  const result = await reportCloud(multi, bundle.split('\n')[0]);
+  assert.match(result.note, /returned a diagnostic receipt .* for plan synthetic-plan/);
+  assert.doesNotMatch(result.note, /\[PROOF\]/);
   assert.notEqual(board.read().status, 'done');
   assert.equal(board.writes().some(x => x.payload?.status === 'done'), false);
 });
 
 test('Hermes Cloud: complete native multi-step reply reaches the issue-aware done gate', async t => {
   const board = fakeBoard(t, multi);
-  await reportCloud(multi, bundle);
+  const result = await reportCloud(multi, bundle);
+  assert.match(result.note, /returned work evidence via ssh-api-8642 for plan synthetic-plan/);
   assert.equal(board.read().status, 'done');
+});
+
+test('Hermes Cloud: a timestamp without command remains diagnostic', async t => {
+  const board = fakeBoard(t, routine);
+  const result = await reportCloud(routine, `Verified.\n[PROOF] verified_at=${posted} scope=assignment`);
+  assert.match(result.note, /returned a diagnostic receipt .* for plan synthetic-plan/);
+  assert.doesNotMatch(result.note, /\[PROOF\]/);
+  assert.equal(board.writes().some(x => x.payload?.status === 'done'), false);
 });
 
 test('Hermes Cloud: transport-only and fallback replies do not close an assignment', async t => {
