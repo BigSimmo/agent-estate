@@ -10,7 +10,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
-  stuckReassignMode, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
+  stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
@@ -1870,6 +1870,82 @@ test('stuck reassignment respects locks, leases, ESTOP, issue changes, missing w
   assert.equal(rEnvOn.stuckReassign.write, true);
   assert.equal(rEnvOn.stuckReassign.reassigned.length, 1);
   assert.equal(envOn.current['safe-1'].assigneeAgentId, 'ag-codex');
+});
+
+// JOSA-1099: owner suggestions (dry-run)
+const agentFixture = (names, status = 'idle') => new Map(names.map((name) => [`id-${name}`, { id: `id-${name}`, name, status }]));
+const allAgents = () => agentFixture(['codex', 'hermes-local', 'hermes-cloud', 'openclaw-cloud']);
+const unowned = (id, title, extra = {}) => ({ id, status: 'todo', title, description: '', projectId: 'p1', ...extra });
+const suggest = (issues, agents = allAgents(), deferred = new Set(['deferred'])) => suggestOwnersForUnownedTasks(issues, agents, deferred);
+
+test('owner suggestions: each rule maps to its agent and rule name', () => {
+  const out = suggest([
+    unowned('a', 'Fix the code'), unowned('b', 'Review PR 12'), unowned('c', 'Add a test'),
+    unowned('d', 'PC is slow'), unowned('e', 'Windows update'), unowned('f', 'Outlook rule'), unowned('g', 'local files'),
+    unowned('h', 'Coordination notes'), unowned('i', 'Paperclip tidy'), unowned('j', 'cloud cost'), unowned('k', 'VM disk'),
+    unowned('l', 'browser tab'), unowned('m', 'site down'), unowned('n', 'phone call'),
+    unowned('o', 'Something else'),
+  ]);
+  const by = Object.fromEntries(out.map((x) => [x.id, x]));
+  for (const id of 'abc') assert.deepEqual(by[id], { id, suggested: 'codex', rule: 'code_pr_test' });
+  for (const id of 'defg') assert.deepEqual(by[id], { id, suggested: 'hermes-local', rule: 'pc_windows_outlook_local' });
+  for (const id of 'hijk') assert.deepEqual(by[id], { id, suggested: 'hermes-cloud', rule: 'coordination_paperclip_cloud_vm' });
+  for (const id of 'lmn') assert.deepEqual(by[id], { id, suggested: 'openclaw-cloud', rule: 'browser_site_phone' });
+  assert.deepEqual(by.o, { id: 'o', suggested: 'hermes-cloud', rule: 'default' });
+});
+
+test('owner suggestions: first matching rule wins; description is also read; case-insensitive', () => {
+  const out = suggest([unowned('a', 'Open browser to check cloud code'), unowned('b', 'Neutral', { description: 'uses OUTLOOK' })]);
+  assert.deepEqual(out[0], { id: 'a', suggested: 'codex', rule: 'code_pr_test' });
+  assert.deepEqual(out[1], { id: 'b', suggested: 'hermes-local', rule: 'pc_windows_outlook_local' });
+});
+
+test('owner suggestions: whole words only ("testing" does not match "test")', () => {
+  const out = suggest([unowned('a', 'testing the prices, encoded sitemap, pcb, primary'), unowned('b', 'test-run (PR)')]);
+  assert.equal(out[0].rule, 'default');
+  assert.equal(out[1].rule, 'code_pr_test');
+});
+
+test('owner suggestions: skips owned, person-owned, Deferred project, and closed tasks', () => {
+  const out = suggest([
+    unowned('agent', 'code', { assigneeAgentId: 'x' }), unowned('person', 'code', { assigneeUserId: 'u' }),
+    unowned('deferred', 'code', { projectId: 'deferred' }), unowned('done', 'code', { status: 'done' }),
+    unowned('cancelled', 'code', { status: 'cancelled' }), unowned('keep', 'code', { status: 'blocked' }),
+  ]);
+  assert.deepEqual(out.map((x) => x.id), ['keep']);
+});
+
+test('owner suggestions: unavailable agents fall to next matching rule, then hermes-cloud, then null', () => {
+  const agents = new Map([...allAgents()]);
+  agents.set('id-codex', { id: 'id-codex', name: 'codex', status: 'paused' });
+  agents.set('id-hermes-local', { id: 'id-hermes-local', name: 'hermes-local', status: 'running' });
+  let out = suggest([unowned('a', 'code on the PC'), unowned('b', 'code only')], agents);
+  assert.deepEqual(out[0], { id: 'a', suggested: 'hermes-local', rule: 'pc_windows_outlook_local' });
+  assert.deepEqual(out[1], { id: 'b', suggested: 'hermes-cloud', rule: 'default' });
+  agents.set('id-hermes-cloud', { id: 'id-hermes-cloud', name: 'hermes-cloud', status: 'error' });
+  out = suggest([unowned('b', 'code only')], agents);
+  assert.deepEqual(out[0], { id: 'b', suggested: null, reason: 'no_available_agent' });
+});
+
+test('owner suggestions: output has no titles or descriptions', () => {
+  const out = suggest([unowned('a', 'SECRET-TITLE code', { description: 'SECRET-DESC' })]);
+  assert.ok(!JSON.stringify(out).includes('SECRET'));
+});
+
+test('owner suggestions in sweepOnce: dry-run, GET only, Deferred project excluded, no titles', async (t) => {
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [
+      { id: 'u1', status: 'todo', title: 'SECRET-TITLE fix code', projectId: 'p1', assigneeAgentId: null, updatedAt: '2026-12-12T05:19:59Z' },
+      { id: 'u2', status: 'todo', title: 'code', projectId: 'pd', assigneeAgentId: null, updatedAt: '2026-12-12T05:19:59Z' },
+    ],
+    '/api/companies/company/projects': [{ id: 'p1', name: 'Agent Ops' }, { id: 'pd', name: 'Deferred' }],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'codex', status: 'idle' }],
+  });
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.deepEqual(report.ownerSuggestions, { dryRun: true, items: [{ id: 'u1', suggested: 'codex', rule: 'code_pr_test' }] });
+  assert.ok(!JSON.stringify(report.ownerSuggestions).includes('SECRET'));
+  assert.deepEqual(writes(), []);
+  assert.ok(requests.every(([method]) => method === 'GET'));
 });
 
 // Queued-run holds: never-started queued runs (agent_at_capacity) block reassignment with 409 MCP_ACTIVE_EXECUTION.

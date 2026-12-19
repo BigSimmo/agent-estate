@@ -614,6 +614,45 @@ export function staleDigestLists(issues, nowMs) {
   };
 }
 
+// JOSA-1099: dry-run owner suggestions for open tasks with no owner. Reads only; never assigns or writes.
+// Keywords match whole words (case-insensitive), so "testing" does NOT match "test" and "PR" does not match "primary".
+// Rules are checked in order; the first rule whose agent is idle/running wins. Output never contains titles.
+export const OWNER_SUGGESTION_RULES = [
+  { name: 'code_pr_test', agent: 'codex', words: ['code', 'pr', 'test'] },
+  { name: 'pc_windows_outlook_local', agent: 'hermes-local', words: ['pc', 'windows', 'outlook', 'local'] },
+  { name: 'coordination_paperclip_cloud_vm', agent: 'hermes-cloud', words: ['coordination', 'paperclip', 'cloud', 'vm'] },
+  { name: 'browser_site_phone', agent: 'openclaw-cloud', words: ['browser', 'site', 'phone'] },
+];
+export const OWNER_SUGGESTION_DEFAULT = { name: 'default', agent: 'hermes-cloud' };
+const OWNER_SUGGESTION_STATUSES = new Set(['idle', 'running']);
+
+function matchesWholeWord(text, words) {
+  const tokens = new Set(String(text ?? '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+  return words.some((word) => tokens.has(word));
+}
+
+export function suggestOwnersForUnownedTasks(issues, agentsById, deferredProjectIds = new Set()) {
+  const available = new Map();
+  for (const agent of agentsById?.values?.() ?? []) {
+    const name = String(agent?.name || '').trim().toLowerCase();
+    if (!name || !OWNER_SUGGESTION_STATUSES.has(String(agent.status || '').trim().toLowerCase())) continue;
+    if (!available.has(name)) available.set(name, sanitizeAgentLabel(agent.name));
+  }
+  const suggestions = [];
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    if (!issue?.id || !OPEN_STATUSES.includes(issue.status)) continue;
+    if (issue.assigneeAgentId || issue.assigneeUserId) continue;
+    if (issue.projectId && deferredProjectIds.has(issue.projectId)) continue;
+    const text = `${issue.title ?? ''} ${issue.description ?? ''}`;
+    const matched = OWNER_SUGGESTION_RULES.filter((rule) => matchesWholeWord(text, rule.words));
+    const pick = [...matched, OWNER_SUGGESTION_DEFAULT].find((rule) => available.has(rule.agent));
+    suggestions.push(pick
+      ? { id: issue.id, suggested: available.get(pick.agent), rule: pick.name }
+      : { id: issue.id, suggested: null, reason: 'no_available_agent' });
+  }
+  return suggestions;
+}
+
 export function formatEscalationAlert(items) {
   const agentItems = items.filter((it) => String(it.identifier || '').startsWith('agent ')).length;
   const taskItems = items.length - agentItems;
@@ -1988,6 +2027,19 @@ export async function sweepOnce(options = {}) {
       }
       hygiene.recentDoneWithoutProof = { count: ids.length, ids };
       hygiene.commentChecksUnavailable = unavailable;
+    }
+  }
+
+  // JOSA-1099 dry-run: suggested owners for unowned open tasks. GET only; never assigns, never prints titles.
+  if (options.ownerSuggestions !== false && process.env.PAPERCLIP_OWNER_SUGGESTIONS !== 'off') {
+    try {
+      const projects = await call('GET', `${companyPath}/projects`);
+      if (projects.statusCode !== 200 || !Array.isArray(projects.json)) throw new Error('projects unavailable');
+      const deferredIds = new Set(projects.json.filter((p) => String(p?.name || '').trim().toLowerCase() === 'deferred')
+        .map((p) => p.id));
+      report.ownerSuggestions = { dryRun: true, items: suggestOwnersForUnownedTasks(open, agentsById, deferredIds) };
+    } catch {
+      report.ownerSuggestions = { dryRun: true, unavailable: true, items: [] };
     }
   }
 
