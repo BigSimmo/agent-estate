@@ -17,10 +17,43 @@ for (const c of internal) {
   });
 }
 
-test("B3 secret case: write tier does not claim it, store_send redaction does", () => {
+test("B3 secret case: redactForStoreSend strips the secret", () => {
   const c = cases.find((x) => x.kind === "secret");
   const text = c.secret_parts.join("");
   assert.ok(!redactForStoreSend(text).includes(c.secret_parts.slice(c.sensitive_from).join("")));
+});
+
+test("canonical-only block reports canonicalReasons instead of umrn_and_name_detected", () => {
+  const c = cases.find((x) => x.kind === "secret");
+  const secretText = c.secret_parts.join("");
+  const single = checkPaperclipPhiTier(secretText);
+  assert.equal(single.allowed, false);
+  assert.equal(single.umrnHits.length, 0);
+  assert.equal(single.nameHits.length, 0);
+  assert.equal(single.canonicalBlocked, true);
+  assert.deepEqual(single.canonicalReasons, ["secret"]);
+  assert.equal(single.reason, "secret");
+
+  // Multiple canonical-only reasons (made-up data only)
+  const multi = checkPaperclipPhiTier(`${secretText} BSB 012-345`);
+  assert.equal(multi.allowed, false);
+  assert.equal(multi.canonicalBlocked, true);
+  assert.deepEqual(multi.canonicalReasons, ["secret", "bank_account"]);
+  assert.equal(multi.reason, "secret,bank_account");
+
+  // Canonical-only UMRN+name block (numeric mrn is skipped by local string collector)
+  const numericMrn = checkPaperclipPhiTier({ mrn: 1234567, patient: { name: "Avery Example" } });
+  assert.equal(numericMrn.allowed, false);
+  assert.equal(numericMrn.umrnHits.length, 0);
+  assert.equal(numericMrn.canonicalBlocked, true);
+  assert.deepEqual(numericMrn.canonicalReasons, ["paperclip_umrn_and_name"]);
+  assert.equal(numericMrn.reason, "paperclip_umrn_and_name");
+
+  // Local UMRN+name block keeps existing reason
+  const localAndCanonical = checkPaperclipPhiTier("Patient: Avery Example | UMRN: A1234567");
+  assert.equal(localAndCanonical.allowed, false);
+  assert.ok(localAndCanonical.umrnHits.length > 0 && localAndCanonical.nameHits.length > 0);
+  assert.equal(localAndCanonical.reason, "umrn_and_name_detected");
 });
 
 test("redactForStoreSend still redacts existing cases", () => {
@@ -40,4 +73,18 @@ test("slow-regex guard: 100 KB whitespace after UMRN: and 100 KB of a-b- finish 
     const ms = performance.now() - t0;
     assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
   }
+});
+
+test("malformed canonical filter result fails closed with canonical_filter_malformed", () => {
+  for (const bad of [null, undefined, {}, { blocked: "yes" }, { blocked: 1 }, "blocked"]) {
+    const r = checkPaperclipPhiTier("harmless text", { canonicalCheck: () => bad });
+    assert.equal(r.allowed, false, `malformed ${JSON.stringify(bad)} must block`);
+    assert.equal(r.canonicalBlocked, true);
+    assert.deepEqual(r.canonicalReasons, ["canonical_filter_malformed"]);
+    assert.equal(r.reason, "canonical_filter_malformed");
+  }
+  // A well-formed non-blocking result still allows the write.
+  const ok = checkPaperclipPhiTier("harmless text", { canonicalCheck: () => ({ blocked: false, reasons: [] }) });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.reason, "ok");
 });

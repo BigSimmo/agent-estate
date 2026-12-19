@@ -161,7 +161,7 @@ export function detectNameSignals(rawText) {
  * Refuses ONLY when BOTH a UMRN/MRN signal and a name-like signal appear
  * anywhere in the payload (including across different fields like { title, body }).
  */
-export function checkPaperclipPhiTier(payload) {
+export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
   const entries = collectStrings(payload);
   const umrnHits = [];
   const nameHits = [];
@@ -178,19 +178,30 @@ export function checkPaperclipPhiTier(payload) {
   const localBlocked = umrnHits.length > 0 && nameHits.length > 0;
   let canonical;
   try {
-    canonical = checkObjectPatientData(payload ?? "", { tier: PAPERCLIP_WRITE_TIER });
+    canonical = canonicalCheck(payload ?? "", { tier: PAPERCLIP_WRITE_TIER });
   } catch {
     canonical = { blocked: true, reasons: ["canonical_filter_error"] }; // fail closed
   }
-  const blocked = localBlocked || canonical.blocked;
+  // Fail closed: a result that is not an object with a boolean `blocked` must never let a write through.
+  if (canonical === null || typeof canonical !== "object" || typeof canonical.blocked !== "boolean") {
+    canonical = { blocked: true, reasons: ["canonical_filter_malformed"] };
+  }
+  const canonicalReasons = Array.isArray(canonical?.reasons) ? canonical.reasons : [];
+  const canonicalBlocked = Boolean(canonical?.blocked);
+  const blocked = localBlocked || canonicalBlocked;
+  const reason = localBlocked
+    ? "umrn_and_name_detected"
+    : canonicalBlocked
+      ? (canonicalReasons.filter(Boolean).join(",") || "canonical_filter_blocked")
+      : "ok";
   return {
     allowed: !blocked,
     tier: "paperclip",
-    reason: blocked ? "umrn_and_name_detected" : "ok",
+    reason,
     umrnHits,
     nameHits,
-    canonicalBlocked: canonical.blocked,
-    canonicalReasons: canonical.reasons,
+    canonicalBlocked,
+    canonicalReasons,
   };
 }
 
