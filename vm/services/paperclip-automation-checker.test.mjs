@@ -186,7 +186,16 @@ test('cancels, not completes, the issue of a job removed from the register', asy
 test('Atlas waits for its first evidence deadline and keeps existing alerts open until evidence arrives', async () => {
   const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
   const id = 'codex-weekly-atlas-review';
-  const atlas = reg.jobs.find((j) => j.id === id);
+  for (const retired of [id, 'codex-atlas-tuesday-recovery']) {
+    assert.equal(reg.jobs.find(j => j.id === retired).status, 'retired');
+  }
+  for (const replacement of ['cloud-sunday-review', 'cloud-quarterly-rule-prune']) {
+    const current = reg.jobs.find(j => j.id === replacement);
+    assert.equal(current.status, 'active');
+    assert.ok(current.maxGapMinutes > 0 && Date.parse(current.firstEvidenceDueAt));
+  }
+  // Replay the old active policy to retain deadline regression coverage.
+  const atlas = { ...reg.jobs.find((j) => j.id === id), status: 'active' };
   const due = Date.parse(atlas.firstEvidenceDueAt);
   assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
   const monitored = { jobs: [atlas, job('fresh')] };
