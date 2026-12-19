@@ -35,6 +35,23 @@ Drain **every seat** before replacing any file, restarting the sidecar, cutting 
 
 If a run cannot finish, keep the operation on hold and follow incident reconciliation. Do not restart over it or automatically re-wake it.
 
+## First-time upgrade from a sidecar without drain-readiness
+
+The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (HTTP 404 with valid worker auth), so step 2 of Drain cannot run before the first upgrade. Use this bootstrap once; every later change uses Drain as written.
+
+1. **Hold.** Stop new runs starting on every seat without cancelling running ones. Paperclip's Pause action cancels active runs, so it is not a hold. Use only a hold whose behaviour on running and queued runs has been proved and recorded on JOSA-925 (for example an agent status edit, once proved). Record each agent's prior status; the undo restores exactly those. If no gentle hold is proved, wait for a natural lull instead: the preflight below must still pass, and nothing else changes.
+2. **Preflight (read-only).** As root on the VM, from the reviewed checkout:
+
+   ```bash
+   node vm/worker/sidecar-upgrade-preflight.mjs --env-file "$sidecar_env" --out /root/sidecar-preflight.json
+   ```
+
+   It passes only when: the env file has what the new sidecar needs to start (state file path, strong automation key, strong worker token or per-agent keys); a private copy of the saved lease state (and run ledger) loads in the new `LeaseStore` with no leases or claim holds; the old sidecar's authenticated `/worker-leases/status` shows no active leases; and the board lists no non-terminal heartbeat run on any seat. It takes two observations `--recheck-sec` (default 60) apart. The old sidecar keeps remote runs only in memory, so the board is the durable view. Run it again immediately before the restart. Record its `[PROOF]` line.
+3. **Backup.** `tar` `/opt/paperclip/services`, `/etc/paperclip`, the sidecar unit and the saved state file with any `.runs.sqlite*` files into a root-only directory; record the path and sha256.
+4. **Upgrade and install.** Install steps 1-3 and 5 below. Re-run the preflight, then restart `paperclip-lease-sidecar`.
+5. **Verify.** Authenticated `GET /worker-leases/drain-readiness` now answers 200 with `ok: true` and every count zero, the PC worker polls again (`lastPoll.pc` recent in `/worker-leases/status`), then lift the hold by restoring the recorded statuses and confirm runs start.
+6. **Undo.** If the new sidecar refuses to start or fails verification while nothing has been admitted, stop it, restore the backup (including the state file, and remove any `.runs.sqlite*` the new sidecar created), start the old sidecar, and lift the hold. Once the new sidecar has admitted any run, do not roll back to the old binary: it ignores the run ledger. Keep the hold and fix forward under incident reconciliation.
+
 ## Install (after approval)
 
 0. Pass all drain checks above before step 1. Keep intake held through step 6 and health verification.
