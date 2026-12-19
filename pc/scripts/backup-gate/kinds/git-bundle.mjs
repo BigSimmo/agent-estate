@@ -10,7 +10,8 @@ export async function check({ tmpDir }) {
   const env = safeEnv({ HOME: tmpDir, USERPROFILE: tmpDir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(tmpDir, 'none') });
   const git = (cwd, ...a) => {
     const r = spawnSync('git', ['-c', 'user.name=Gate', '-c', 'user.email=gate@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd, env, timeout: 60000 });
-    if (r.error) throw Object.assign(new Error('git missing'), { missing: true });
+    if (r.error?.code === 'ENOENT') throw Object.assign(new Error('git missing'), { missing: true });
+    if (r.error || r.signal) throw new Error(`git ${a[0]} did not finish: ${r.error?.code || r.signal}`);
     if (r.status !== 0) throw new Error(`git ${a[0]} failed: ${String(r.stderr).slice(0, 200)}`);
     return r.stdout;
   };

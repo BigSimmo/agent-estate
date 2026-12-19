@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rmTree } from './lib/kind-util.mjs';
 
@@ -39,7 +39,7 @@ function runKind(file, tmpDir, timeoutMs) {
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      try { WIN ? child.kill() : process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      try { WIN ? spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { timeout: 10000 }) : process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
       child.once('exit', () => finish(null));
       setTimeout(() => finish(null), 5000).unref(); // never hang on a stuck exit
     }, timeoutMs);
@@ -78,13 +78,17 @@ function parseArgs(a) {
   const o = {};
   for (let i = 0; i < a.length; i++) {
     if (a[i] === '--strict') o.strict = true;
-    else if (a[i] === '--only') o.only = need(a, ++i, '--only').split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a[i] === '--only') {
+      o.only = need(a, ++i, '--only').split(',').map((s) => s.trim()).filter(Boolean);
+      if (!o.only.length) usage('--only needs at least one kind name');
+    }
     else if (a[i] === '--out') o.out = need(a, ++i, '--out');
     else if (a[i] === '--timeout-ms') {
       const v = need(a, ++i, '--timeout-ms');
       if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer');
       o.timeoutMs = Number(v);
     } else if (a[i] === '--kinds-dir') o.kindsDir = path.resolve(need(a, ++i, '--kinds-dir'));
+    else usage(`unknown argument ${a[i]}`);
   }
   return o;
 }

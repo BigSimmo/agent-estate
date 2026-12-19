@@ -110,6 +110,9 @@ test('CLI: unknown --only exit 1, zero kinds exit 1, bad args exit 2', () => {
   assert.equal(run('--only'), 2);
   for (const v of ['abc', '0', '-5', '1.5']) assert.equal(run('--timeout-ms', v), 2, v);
   assert.equal(run('--timeout-ms'), 2);
+  assert.equal(run('--onyl', 'x'), 2, 'unknown flag');
+  assert.equal(run('--only', ','), 2, 'empty --only');
+  assert.equal(run('stray'), 2, 'stray arg');
   assert.equal(run('--timeout-ms', '60000'), 0);
 });
 
