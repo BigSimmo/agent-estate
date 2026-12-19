@@ -92,15 +92,16 @@ export function verifyZip(buf) {
 const RESTORE = {
   async paperclip({ file, tmp, key, timeoutMs }) {
     if (!key) throw new DrillError('key unavailable');
+    // tar runs in tmp with relative names: GNU tar reads a Windows 'D:\\…' path as a remote host (JOSA-1008).
     const tgz = path.join(tmp, 'restored.tar.gz');
     const d = run('age', ['-d', '-i', '-', '-o', tgz, file], { input: key + '\n', tmp, timeoutMs });
     if (d.status !== 0) throw new DrillError('decrypt failed');
-    const list = run('tar', ['-tzf', tgz], { tmp, timeoutMs });
+    const list = run('tar', ['-tzf', 'restored.tar.gz'], { cwd: tmp, tmp, timeoutMs });
     if (list.status !== 0) throw new DrillError('integrity check failed');
     const entries = list.stdout.toString('utf8').split('\n').filter(Boolean);
     if (!entries.every(isSafeTarMember)) throw new DrillError('integrity check failed');
     const out = path.join(tmp, 'x'); fs.mkdirSync(out);
-    if (run('tar', ['-xzf', tgz, '-C', out], { tmp, timeoutMs }).status !== 0) throw new DrillError('integrity check failed');
+    if (run('tar', ['-xzf', 'restored.tar.gz', '-C', 'x'], { cwd: tmp, tmp, timeoutMs }).status !== 0) throw new DrillError('integrity check failed');
     const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce((n, e) => {
       if (e.isDirectory()) return n + walk(path.join(dir, e.name));
       if (e.isFile()) return n + 1;
