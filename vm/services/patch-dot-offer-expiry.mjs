@@ -9,7 +9,7 @@ const unblock = "Dot did not accept this offer before it expired. Reassign the t
 // candidate in staging so a changed upstream anchor cannot cause a partial deploy.
 export const replacements = {
   "native-runtime/native-session-executor.js": [
-    ['import { agents } from "@paperclipai/db";', 'import { agents, dotRunnerAssignments } from "@paperclipai/db";'],
+    ['import { agents } from "@paperclipai/db";', 'import { agents, dotRunnerAssignments, dotRunnerOperations } from "@paperclipai/db";'],
     ['                const updated = await tx\n                    .update(nativeRunFinalizations)',
       `                let offerUnaccepted = false;
                 if (phase === "terminal_failure" &&
@@ -17,10 +17,18 @@ export const replacements = {
                     error instanceof NativeProviderTerminalFailure &&
                     error.providerCode === "dot_assignment_expired") {
                     // The runner also uses this code when an accepted lease expires.
-                    // Match the exact run and require a durable, unaccepted offer.
+                    // An accept can reach the runner before its receipt updates the
+                    // offer. Treat an unresolved accept as a possible real failure.
                     const offers = await tx.select({
                         acceptedAt: dotRunnerAssignments.acceptedAt,
                         acceptBy: dotRunnerAssignments.acceptBy,
+                        acceptancePossible: sql \`exists (
+                            select 1 from \${dotRunnerOperations}
+                            where \${dotRunnerOperations.companyId} = \${dotRunnerAssignments.companyId}
+                              and \${dotRunnerOperations.assignmentId} = \${dotRunnerAssignments.id}
+                              and \${dotRunnerOperations.command}->>'action' = 'accept'
+                              and coalesce(\${dotRunnerOperations.outcome}->>'status', '') <> 'rejected'
+                        )\`,
                     }).from(dotRunnerAssignments).where(and(
                         eq(dotRunnerAssignments.runId, input.execution.binding.runId),
                         eq(dotRunnerAssignments.companyId, input.execution.binding.companyId),
@@ -28,6 +36,7 @@ export const replacements = {
                     )).limit(2);
                     offerUnaccepted = offers.length === 1 &&
                         offers[0].acceptedAt === null &&
+                        offers[0].acceptancePossible === false &&
                         offers[0].acceptBy instanceof Date && offers[0].acceptBy <= now;
                 }
                 const settledFailureCode = offerUnaccepted ? "${expiryCode}" : failureCode;

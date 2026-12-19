@@ -23,7 +23,8 @@ class NativeProviderTerminalFailure {
 function classify({ offers, kind = "openai_dot", code = "dot_assignment_expired", phase = "terminal_failure" }) {
   const row = { id: "run-1", companyId: "company-1", agentId: "dot-1" };
   const tx = {
-    select: () => ({ from: () => ({ where: predicates => {
+    select: selection => ({ from: () => ({ where: predicates => {
+      assert.match(selection.acceptancePossible, /'accept'[\s\S]*<> 'rejected'/);
       assert.deepEqual(predicates, [["runId", row.id], ["companyId", row.companyId], ["agentId", row.agentId]]);
       return { limit: max => offers.slice(0, max) };
     } }) }),
@@ -33,15 +34,18 @@ function classify({ offers, kind = "openai_dot", code = "dot_assignment_expired"
     input: { execution: { provider: { kind }, binding: { runId: row.id, companyId: row.companyId, agentId: row.agentId } } },
     NativeProviderTerminalFailure, error: new NativeProviderTerminalFailure(code),
     dotRunnerAssignments: Object.fromEntries(["runId", "companyId", "agentId"].map(key => [key, key])),
+    dotRunnerOperations: {},
+    sql: parts => parts.join(""),
     eq: (column, value) => [column, value], and: (...predicates) => predicates,
   });
 }
 
 test("only an expired, never-accepted Dot offer becomes an actionable refusal", async () => {
-  const expired = { acceptedAt: null, acceptBy: new Date(90) };
+  const expired = { acceptedAt: null, acceptBy: new Date(90), acceptancePossible: false };
   assert.equal(await classify({ offers: [expired] }), "dot_offer_unaccepted");
   for (const input of [
     { offers: [{ ...expired, acceptedAt: new Date(80) }] },
+    { offers: [{ ...expired, acceptancePossible: true }] },
     { offers: [{ ...expired, acceptBy: new Date(110) }] },
     { offers: [{ ...expired, acceptBy: null }] },
     { offers: [] },
