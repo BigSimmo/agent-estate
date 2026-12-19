@@ -803,6 +803,7 @@ export async function sweepOnce(options = {}) {
     escalated: [],
     morningBrief: null,
     expiredTests: [],
+    testExpiryStoppedRuns: [],
     testExpiryFailures: [],
     spotAuditIds: [],
     continuationCapHit: [],
@@ -843,6 +844,17 @@ export async function sweepOnce(options = {}) {
   const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
   const call = (method, route, body) => paperclip(method, route,
     writerKey ? { authorization: `Bearer ${writerKey}` } : authHeaders, body);
+  // A cancel that stops a live run is recorded in the issue activity feed. Use it to tell a clean
+  // expiry from one that interrupted work.
+  const expiryCancelledRun = async (issueId) => {
+    const response = await call('GET', `/api/issues/${encodeURIComponent(issueId)}/activity`).catch(() => null);
+    const events = completeProofList(response, 'activity');
+    if (!events) return null;
+    const stopped = events.find((event) => event?.action === 'heartbeat.cancelled' &&
+      (event?.details?.source === 'issue_status_cancelled' || event?.details?.issueId === issueId));
+    if (!stopped) return null;
+    return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
+  };
   const readIssues = async (status) => {
     const result = await call('GET', `${companyPath}/issues?status=${status}`);
     if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
@@ -883,11 +895,20 @@ export async function sweepOnce(options = {}) {
         recordFailure('execution_locked');
         continue;
       }
-      // Status and audit comment are sent together; the ownership reads are not an atomic precondition.
+      // The board cancels an issue's active run when the status becomes cancelled. A checkout
+      // granted after this read is therefore stopped by our write, so the outcome is only a clean
+      // expiry when the board shows it did not cancel a run.
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       const saved = await call('GET', route).catch(() => null);
       if (saved?.statusCode === 200 && saved.json?.id === issue.id && saved.json.status === 'cancelled') {
+        const cancelledRun = await expiryCancelledRun(issue.id);
+        if (cancelledRun) {
+          // Live work was stopped by this write: report it for reconciliation, never as an expiry.
+          recordFailure('run_cancelled_at_expiry');
+          report.testExpiryStoppedRuns.push({ id: issue.id, runId: cancelledRun });
+          continue;
+        }
         report.expiredTests.push(issue.id);
       } else {
         recordFailure('cancellation_unconfirmed');

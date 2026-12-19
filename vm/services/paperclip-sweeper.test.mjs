@@ -856,6 +856,48 @@ test('test expiry counts only cancellation confirmed by issue readback', async (
   });
 });
 
+test('a test expiry that stopped a live run is reported, not counted as an expiry', async (t) => {
+  const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+  let row = issue;
+  const route = `/api/issues/${issue.id}`;
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': [issue],
+    [route]: ({ method }, body) => {
+      if (method !== 'PATCH') return row;
+      row = { ...row, status: body.status };
+      return row;
+    },
+    [`${route}/activity`]: [
+      { action: 'issue.checked_out', createdAt: '2026-12-18T05:00:00Z', details: { checkoutRunId: 'run-live' } },
+      { action: 'heartbeat.cancelled', createdAt: '2026-12-18T05:20:01Z',
+        entityId: 'run-live', details: { source: 'issue_status_cancelled', runId: 'run-live', issueId: issue.id } },
+    ],
+  });
+  const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+  assert.deepEqual(report.expiredTests, []);
+  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_cancelled_at_expiry' }]);
+  assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'run-live' }]);
+});
+
+test('a clean test expiry is still counted when no run was stopped', async (t) => {
+  const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+  let row = issue;
+  const route = `/api/issues/${issue.id}`;
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': [issue],
+    [route]: ({ method }, body) => {
+      if (method !== 'PATCH') return row;
+      row = { ...row, status: body.status };
+      return row;
+    },
+    [`${route}/activity`]: [],
+  });
+  const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+  assert.deepEqual(report.expiredTests, [issue.id]);
+  assert.deepEqual(report.testExpiryFailures, []);
+  assert.deepEqual(report.testExpiryStoppedRuns, []);
+});
+
 test('ambiguous ordering in either run feed holds quota candidates', async (t) => {
   const quota = { ...run, issueId: blockedIssue.id, createdAt: '2026-12-12T04:00:00Z', error: 'HTTP 429; retry after 1 minute' };
   const older = { ...quota, id: 'prior', status: 'succeeded', createdAt: '2026-12-12T03:00:00Z' };
