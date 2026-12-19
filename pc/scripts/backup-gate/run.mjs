@@ -10,7 +10,7 @@
 //   - Running a kind file directly (node kind.mjs [tmpDir]) prints its JSON result; end the file with `await runDirect(import.meta.url, check)` from lib/kind-util.mjs.
 // The runner turns a throw into { kind:<file basename>, ok:false, reason } and runs each kind in its own child process and kills it on timeout.
 //
-// Usage: node run.mjs [--only a,b] [--out FILE] [--strict] [--timeout-ms N] [--kinds-dir DIR]
+// Usage: node run.mjs [--only KIND_OR_FILE,...] [--out FILE] [--strict] [--timeout-ms N] [--kinds-dir DIR]
 // Prints one JSON line {checkedAt, ok, passed, failed, skipped, kinds}; exit 0 if ok else 1.
 // Exit 2 on bad arguments. ok:false (exit 1) if --only names an unknown kind or no kinds run.
 // ok = no failures (and, with --strict, no skipped kinds).
@@ -23,6 +23,10 @@ import { rmTree } from './lib/kind-util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WIN = process.platform === 'win32';
+const KIND_FILES = new Map([
+  ['paperclip', 'paperclip-age'],
+  ['wardflow-bundle', 'git-bundle'],
+]);
 
 // Runs one kind file in its own child process so a blocking kind can still be killed on timeout.
 function runKind(file, tmpDir, timeoutMs) {
@@ -50,8 +54,10 @@ function runKind(file, tmpDir, timeoutMs) {
 
 export async function runGate({ kindsDir = path.join(HERE, 'kinds'), only, strict = false, timeoutMs = 120000 } = {}) {
   const found = fs.readdirSync(kindsDir).filter((f) => f.endsWith('.mjs') && !f.startsWith('test-')).map((f) => f.slice(0, -4)).sort();
-  const unknown = (only || []).filter((n) => !found.includes(n));
-  const names = only?.length ? found.filter((n) => only.includes(n)) : found;
+  const fileFor = (name) => found.includes(name) ? name : KIND_FILES.get(name);
+  const unknown = (only || []).filter((name) => !found.includes(fileFor(name)));
+  const selected = new Set((only || []).map(fileFor));
+  const names = only?.length ? found.filter((name) => selected.has(name)) : found;
   const kinds = [];
   for (const name of names) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `backup-gate-${name}-`));
@@ -87,17 +93,41 @@ function parseArgs(a) {
       const v = need(a, ++i, '--timeout-ms');
       if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer');
       o.timeoutMs = Number(v);
+    } else if (a[i] === '--post') {
+      o.post = need(a, ++i, '--post');
+      if (!/^https:\/\//.test(o.post)) usage('--post needs an https URL');
     } else if (a[i] === '--kinds-dir') o.kindsDir = path.resolve(need(a, ++i, '--kinds-dir'));
     else usage(`unknown argument ${a[i]}`);
   }
   return o;
 }
 
+// Body for the hub's POST /api/backup-gate: same shape as the report, reasons cut to 160 chars.
+export function hubBody(report) {
+  const cut = (r) => (r === undefined ? undefined : String(r).slice(0, 160));
+  return { ...report, reason: cut(report.reason), kinds: report.kinds.slice(0, 20).map((k) => ({ ...k, reason: cut(k.reason) })) };
+}
+
+// POST the report; token from env EDGE_HUB_TOKEN (never printed). Returns { ok, status }.
+export async function postReport(url, report, { token = process.env.EDGE_HUB_TOKEN, fetchImpl = fetch } = {}) {
+  if (!token) return { ok: false, status: 0, error: 'EDGE_HUB_TOKEN not set' };
+  try {
+    const r = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(hubBody(report)), signal: AbortSignal.timeout(30000) });
+    return { ok: r.ok, status: r.status };
+  } catch (e) { return { ok: false, status: 0, error: e.name }; }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { out, ...opts } = parseArgs(process.argv.slice(2));
+  const { out, post, ...opts } = parseArgs(process.argv.slice(2));
   const report = await runGate(opts);
   const json = JSON.stringify(report);
   if (out) fs.writeFileSync(out, json + '\n');
   console.log(json);
+  if (post) {
+    const p = await postReport(post, report);
+    console.error(`run.mjs: post ${p.ok ? 'stored' : 'FAILED'} (status ${p.status}${p.error ? ', ' + p.error : ''})`);
+    if (!p.ok) process.exit(3);
+  }
   process.exit(report.ok ? 0 : 1);
 }

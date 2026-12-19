@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -92,9 +93,11 @@ test("temp folders: classifies identical, changed, and missing files; ignores de
   assert.deepEqual(Object.keys(result).sort(), [
     "checkedAt",
     "drifted",
+    "errors",
     "matched",
     "missing",
   ]);
+  assert.deepEqual(result.errors, []);
   assert.equal(typeof result.checkedAt, "string");
   assert.ok(!Number.isNaN(Date.parse(result.checkedAt)), "checkedAt must be ISO timestamp");
   assert.equal(result.matched, 2);
@@ -132,9 +135,11 @@ test("CLI prints one valid JSON object with {checkedAt, matched, drifted, missin
   assert.deepEqual(Object.keys(parsed).sort(), [
     "checkedAt",
     "drifted",
+    "errors",
     "matched",
     "missing",
   ]);
+  assert.deepEqual(parsed.errors, []);
   assert.equal(parsed.matched, 1);
   assert.deepEqual(parsed.drifted, ["scripts/drift.mjs"]);
   assert.deepEqual(parsed.missing, ["scripts/absent.mjs"]);
@@ -400,4 +405,122 @@ test("fails closed on nonexistent deployed dir or nonexistent explicit git ref",
       }),
     /ref|resolve|git/i,
   );
+});
+
+function makeRepoAndDeployed(t, prefix) {
+  const root = withTempDir(t, prefix);
+  const repoPcDir = path.join(root, "repo-pc");
+  const deployedDir = path.join(root, "deployed");
+  mkdirSync(repoPcDir, { recursive: true });
+  mkdirSync(deployedDir, { recursive: true });
+  return { repoPcDir, deployedDir };
+}
+
+test("text file differing only by CRLF vs LF counts as matched", (t) => {
+  const { repoPcDir, deployedDir } = makeRepoAndDeployed(t, "deployed-vs-repo-crlf-");
+  writeRel(repoPcDir, "scripts/a.mjs", "line1\nline2\n");
+  writeRel(repoPcDir, "scripts/b.mjs", "line1\r\nline2\r\n");
+  writeRel(repoPcDir, "scripts/c.mjs", "line1\nline2\n");
+  writeRel(deployedDir, "scripts/a.mjs", "line1\r\nline2\r\n");
+  writeRel(deployedDir, "scripts/b.mjs", "line1\nline2\n");
+  writeRel(deployedDir, "scripts/c.mjs", "line1\nlineX\r\n");
+
+  const result = checkDeployedVsRepo({ deployedDir, repoPcDir });
+  assert.equal(result.matched, 2);
+  assert.deepEqual(result.drifted, ["scripts/c.mjs"]);
+  assert.deepEqual(result.missing, []);
+});
+
+test("git mode: CRLF-only difference in a committed text blob counts as matched", (t) => {
+  const root = withTempDir(t, "deployed-vs-repo-crlf-git-");
+  const repoDir = path.join(root, "repo");
+  const deployedDir = path.join(root, "deployed");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(deployedDir, { recursive: true });
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+  git(["init", "-b", "review-base"]);
+  git(["config", "core.autocrlf", "false"]);
+  writeRel(repoDir, "pc/scripts/a.mjs", "x\ny\n");
+  git(["add", "."]);
+  git(["commit", "-m", "snap"]);
+  writeRel(deployedDir, "scripts/a.mjs", "x\r\ny\r\n");
+
+  const result = checkDeployedVsRepo({ deployedDir, repoDir });
+  assert.equal(result.matched, 1);
+  assert.deepEqual(result.drifted, []);
+});
+
+test("binary file (contains NUL) is compared byte for byte, CRLF difference is drifted", (t) => {
+  const { repoPcDir, deployedDir } = makeRepoAndDeployed(t, "deployed-vs-repo-bin-");
+  writeRel(repoPcDir, "adapters/blob.bin", Buffer.from("a\0b\nc\n", "latin1"));
+  writeRel(deployedDir, "adapters/blob.bin", Buffer.from("a\0b\r\nc\r\n", "latin1"));
+  writeRel(repoPcDir, "adapters/same.bin", Buffer.from("a\0b\r\n", "latin1"));
+  writeRel(deployedDir, "adapters/same.bin", Buffer.from("a\0b\r\n", "latin1"));
+
+  const result = checkDeployedVsRepo({ deployedDir, repoPcDir });
+  assert.equal(result.matched, 1);
+  assert.deepEqual(result.drifted, ["adapters/blob.bin"]);
+});
+
+test("unreadable deployed file is listed in errors and the run continues", (t) => {
+  const { repoPcDir, deployedDir } = makeRepoAndDeployed(t, "deployed-vs-repo-err-");
+  writeRel(repoPcDir, "adapters/a-ok.mjs", "ok\n");
+  writeRel(repoPcDir, "adapters/b-unreadable.mjs", "x\n");
+  writeRel(repoPcDir, "adapters/c-drift.mjs", "v1\n");
+  writeRel(repoPcDir, "adapters/d-missing.mjs", "m\n");
+  writeRel(deployedDir, "adapters/a-ok.mjs", "ok\n");
+  writeRel(deployedDir, "adapters/b-unreadable.mjs", "x\n");
+  writeRel(deployedDir, "adapters/c-drift.mjs", "v2\n");
+
+  const result = checkDeployedVsRepo({
+    deployedDir,
+    repoPcDir,
+    readFileFn: (p) => {
+      if (p.startsWith(deployedDir) && p.endsWith("b-unreadable.mjs")) {
+        const err = new Error("EACCES: permission denied");
+        err.code = "EACCES";
+        throw err;
+      }
+      return readFileSync(p);
+    },
+  });
+  assert.deepEqual(result.errors, [{ path: "adapters/b-unreadable.mjs", code: "EACCES" }]);
+  assert.equal(result.matched, 1);
+  assert.deepEqual(result.drifted, ["adapters/c-drift.mjs"]);
+  assert.deepEqual(result.missing, ["adapters/d-missing.mjs"]);
+});
+
+test("real chmod 000 deployed file is reported in errors (skipped when root)", (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("running as root: chmod 000 does not block reads");
+    return;
+  }
+  const { repoPcDir, deployedDir } = makeRepoAndDeployed(t, "deployed-vs-repo-chmod-");
+  writeRel(repoPcDir, "adapters/a.mjs", "a\n");
+  writeRel(repoPcDir, "adapters/b.mjs", "b\n");
+  writeRel(deployedDir, "adapters/a.mjs", "a\n");
+  writeRel(deployedDir, "adapters/b.mjs", "b\n");
+  const locked = path.join(deployedDir, "adapters", "a.mjs");
+  chmodSync(locked, 0o000);
+  let result;
+  try {
+    result = checkDeployedVsRepo({ deployedDir, repoPcDir });
+  } finally {
+    // Restore before the temp-dir cleanup hook removes the tree.
+    chmodSync(locked, 0o644);
+  }
+  assert.deepEqual(result.errors, [{ path: "adapters/a.mjs", code: "EACCES" }]);
+  assert.equal(result.matched, 1);
 });

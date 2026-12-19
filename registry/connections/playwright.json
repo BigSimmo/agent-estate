@@ -1,0 +1,10 @@
+{
+  "name": "playwright",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "hermes-local",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [],
+  "renewOn": "2026-12-26",
+  "replacementPath": "identify"
+}

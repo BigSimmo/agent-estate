@@ -22,6 +22,7 @@ const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
 
+// Constant-time key comparison (JOSA-1037, from PR 54). Length is not secret; the content is.
 function matchesKey(token, key) {
   if (!token || !key) return false;
   const presented = Buffer.from(token);
@@ -392,6 +393,7 @@ export function createGuardProxyServer(userOptions = {}) {
       }
     }
 
+    // X-Paperclip-Agent-Id is client-supplied and never establishes identity.
     return { role: 'unknown', agentId: null, userId: null };
   }
 

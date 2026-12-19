@@ -1,0 +1,24 @@
+{
+  "name": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "gha-openclaw-hermes-backup-checks",
+    "aliases": [
+      "077a9f6bb5ff1a55",
+      "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+    ],
+    "owner": "github-actions",
+    "host": "github-actions",
+    "schedule": {
+      "cron": "23 2 * * 1",
+      "tz": "UTC"
+    },
+    "purpose": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
+    "maxGapMinutes": 11520,
+    "evidence": "GitHub Actions run list for backup-checks.yml",
+    "status": "active",
+    "undo": "Disable the workflow or revert the schedule line",
+    "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
+  },
+  "checkerOrder": 19
+}

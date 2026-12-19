@@ -1,0 +1,6 @@
+{
+  "name": "openclaw-crosswalk-relay",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "Cloudflare",
+  "cadence": "Every 30 min"
+}

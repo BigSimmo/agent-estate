@@ -2,7 +2,9 @@
 // Read-only drift check: hashes files under the installed PC Paperclip folder
 // (default C:\Users\joshs\.paperclip) that have a counterpart in this repo's pc/ tree,
 // compares against the review-base copy, and prints one JSON:
-//   { checkedAt, matched, drifted: [paths], missing: [paths] }
+//   { checkedAt, matched, drifted: [paths], missing: [paths], errors: [{path, code}] }
+// Text files are hashed with CRLF normalised to LF on both sides; binary files (any NUL
+// byte) are hashed byte for byte. Unreadable deployed files go to "errors" and the run continues.
 // Never writes, copies, or deletes anything; skips secrets, .env, logs, and databases.
 
 import { execFileSync } from "node:child_process";
@@ -121,6 +123,14 @@ function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+// Text (no NUL byte): CRLF -> LF before hashing. Binary: raw bytes.
+function hashContent(buf) {
+  if (buf.includes(0)) return sha256Buffer(buf);
+  const text = buf.toString("latin1");
+  if (!text.includes("\r\n")) return sha256Buffer(buf);
+  return sha256Buffer(Buffer.from(text.replace(/\r\n/g, "\n"), "latin1"));
+}
+
 function safeLstat(targetPath) {
   try {
     return lstatSync(targetPath);
@@ -222,7 +232,7 @@ function readGitBlobsBatch(repoDir, entries) {
     if (contentEnd > raw.length) {
       throw new Error(`Truncated git blob content for ${entry.rel}`);
     }
-    hashes.set(entry.rel, sha256Buffer(raw.subarray(contentStart, contentEnd)));
+    hashes.set(entry.rel, hashContent(raw.subarray(contentStart, contentEnd)));
     offset = contentEnd;
     if (raw[offset] === 0x0a) {
       offset += 1;
@@ -278,7 +288,7 @@ function loadRepoHashesFromDir(repoPcDir, readFileFn) {
       if (ent.isDirectory()) {
         walk(full, rel);
       } else if (ent.isFile()) {
-        hashes.set(rel, sha256Buffer(readFileFn(full)));
+        hashes.set(rel, hashContent(readFileFn(full)));
       }
     }
   }
@@ -347,6 +357,7 @@ export function checkDeployedVsRepo(options = {}) {
   let matched = 0;
   const drifted = [];
   const missing = [];
+  const errors = [];
 
   const relPaths = [...expectedHashes.keys()].sort(asciiCompare);
   for (const rel of relPaths) {
@@ -357,25 +368,29 @@ export function checkDeployedVsRepo(options = {}) {
         : rel;
     if (shouldSkipPath(deployedRel)) continue;
 
-    const inspected = inspectDeployedCounterpart(
-      deployedDir,
-      realDeployedRoot,
-      deployedRel,
-    );
-    if (inspected.status === "missing") {
-      missing.push(rel);
-      continue;
-    }
-    if (inspected.status === "drifted") {
-      drifted.push(rel);
-      continue;
-    }
+    try {
+      const inspected = inspectDeployedCounterpart(
+        deployedDir,
+        realDeployedRoot,
+        deployedRel,
+      );
+      if (inspected.status === "missing") {
+        missing.push(rel);
+        continue;
+      }
+      if (inspected.status === "drifted") {
+        drifted.push(rel);
+        continue;
+      }
 
-    const actualHash = sha256Buffer(readFileFn(inspected.fullPath));
-    if (actualHash === expectedHashes.get(rel)) {
-      matched += 1;
-    } else {
-      drifted.push(rel);
+      const actualHash = hashContent(readFileFn(inspected.fullPath));
+      if (actualHash === expectedHashes.get(rel)) {
+        matched += 1;
+      } else {
+        drifted.push(rel);
+      }
+    } catch (err) {
+      errors.push({ path: rel, code: (err && err.code) || "UNKNOWN" });
     }
   }
 
@@ -384,6 +399,7 @@ export function checkDeployedVsRepo(options = {}) {
     matched,
     drifted,
     missing,
+    errors,
   };
 }
 
@@ -429,7 +445,7 @@ function usage() {
     "Usage: node pc/scripts/deployed-vs-repo-check.mjs [options]",
     "",
     "Read-only check comparing installed PC Paperclip files against repo pc/ at review-base.",
-    "Prints one JSON: {checkedAt, matched, drifted:[paths], missing:[paths]}.",
+    "Prints one JSON: {checkedAt, matched, drifted:[paths], missing:[paths], errors:[{path, code}]}.",
     "",
     "Options:",
     `  --deployed <dir>     Installed PC folder (default: ${DEFAULT_DEPLOYED_DIR}, or PAPERCLIP_DEPLOYED_DIR)`,
@@ -453,6 +469,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       ? JSON.stringify(result, null, 2)
       : JSON.stringify(result);
     process.stdout.write(`${json}\n`);
+    // Exit 2: the run finished but some deployed files could not be checked.
+    if (result.errors.length > 0) process.exitCode = 2;
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkPaperclipPhi } from './paperclip-phi.mjs';
+import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 
 const fictionalReference = 'Q7654321';
 const toolList = 'Re: Check connectors (Lumen, Ripple, orbit-agent)';
@@ -97,4 +97,86 @@ test('a short commit id next to a name is never exempted (it may be a real UMRN)
   ]) {
     assert.equal(checkPaperclipPhi(text).blocked, true, text);
   }
+});
+
+test('checkSecrets catches labelled credential lines assembled at run time (JOSA-1053)', () => {
+  const pwLabel = 'pass' + 'word';
+  const pwValue = ['Hunter2', 'Example!'].join('-');
+  const apiLabel = 'api' + '_key';
+  const apiValue = ['K9mN2pQ8', 'rS4tV6wX'].join('');
+  const clientSecretLabel = 'client' + '_secret';
+  const clientSecretValue = ['Z1xC2vB3', 'nM4kL5jH'].join('');
+  const ghToken = ['gh' + 'p', 'A'.repeat(24)].join('_');
+
+  for (const payload of [
+    `${pwLabel}: ${pwValue}`,
+    `${pwLabel}=${pwValue}`,
+    `"${pwLabel}": "${pwValue}"`,
+    `db_${pwLabel}: "${pwValue}"`,
+    `pass\u200Bword: ${pwValue}`,
+    `${pwLabel}: [REDACTED]\n${pwLabel}: ${pwValue}`,
+    { title: 'Account note', body: `${pwLabel}: ${pwValue}` },
+    `${apiLabel}: ${apiValue}`,
+    `${clientSecretLabel}=${clientSecretValue}`,
+  ]) {
+    const res = checkSecrets(payload);
+    assert.equal(res.blocked, true, JSON.stringify(payload));
+    assert.ok(res.reasons.includes('secret_assignment'), JSON.stringify(res));
+  }
+
+  const ghRes = checkSecrets(`token ${ghToken}`);
+  assert.equal(ghRes.blocked, true);
+  assert.ok(ghRes.reasons.includes('github_token'));
+});
+
+test('checkSecrets allows placeholders, secret-store references, non-secret tokens, and quoted label prose', () => {
+  const pwLabel = 'pass' + 'word';
+  const tokLabel = 'tok' + 'en';
+  const pageTokLabel = 'page' + '_token';
+  for (const payload of [
+    `${pwLabel}: [REDACTED]`,
+    `${pwLabel}: op://Agent API Keys/example/credential`,
+    `${pwLabel}: process.env.SERVICE_PASS`,
+    `${pwLabel}: placeholder-value`,
+    `${pageTokLabel}: ${'abcdefgh' + '12345678'}`,
+    `checkSecrets catches "${pwLabel}:" lines (test first)`,
+    `checkSecrets catches "${pwLabel}:" lines and "${tokLabel}:" lines`,
+    `### Agent ${tokLabel}:\nVerified on 2026-12-19`,
+    { title: 'Status update', body: 'All checks passed cleanly.' },
+  ]) {
+    assert.deepEqual(checkSecrets(payload), { blocked: false, reasons: [] }, JSON.stringify(payload));
+  }
+});
+
+test('checkSecrets secret_assignment is linear-time and ignores plain-word values (JOSA-1053)', () => {
+  const pwLabel = 'pass' + 'word';
+  const tokLabel = 'tok' + 'en';
+  const secLabel = 'sec' + 'ret';
+  const big = 'word-'.repeat(20000);
+  const aUnder = 'a_'.repeat(50000);
+  const abUnder = 'A_B_'.repeat(25000);
+  for (const payload of [big, `${big}${tokLabel}`, `${big}${pwLabel}: x`, aUnder, `${aUnder}${pwLabel}: x`, abUnder, `${abUnder}${tokLabel}`]) {
+    const t0 = performance.now();
+    checkSecrets(payload);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 50, `took ${ms.toFixed(1)} ms for ${payload.length} chars`);
+  }
+  for (const payload of [
+    `Tok` + `en: refreshed`,
+    `${secLabel}: none-configured`,
+    `${pwLabel}: unchanged-since-install`,
+    `${tokLabel}: expired_session_value`,
+  ]) {
+    assert.deepEqual(checkSecrets(payload), { blocked: false, reasons: [] }, payload);
+  }
+  // digit, symbol, or mixed case still blocks
+  for (const v of ['abcdefgh1', 'abcdefgh!', 'abcdefghIJ']) {
+    assert.equal(checkSecrets(`${pwLabel}: ${v}`).blocked, true, v);
+  }
+  // long names and long unseparated passphrases (reviewer examples, assembled at run time)
+  const longName = ['MY', 'SUPER', 'LONG', 'SERVICE', 'ACCOUNT', 'DATABASE', 'PASS' + 'WORD'].join('_');
+  const passphrase = ['correct', 'horse', 'battery', 'staple'].join('');
+  assert.equal(checkSecrets(`${longName}=${['Hunter2', 'Example!'].join('-')}`).blocked, true);
+  assert.equal(checkSecrets(`${pwLabel}: ${passphrase}`).blocked, true);
+  assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
 });

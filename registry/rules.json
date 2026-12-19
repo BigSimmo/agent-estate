@@ -1,0 +1,9 @@
+{
+  "source": "ai-rules",
+  "files": [
+    "core.md",
+    "global-rules.md",
+    "hard-lines.md",
+    "working-rules.md"
+  ]
+}

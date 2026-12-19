@@ -1,0 +1,6 @@
+{
+  "name": "pwa-installability",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "GitHub \u00b7 Medications",
+  "cadence": "0 2 * * 1-5 UTC"
+}

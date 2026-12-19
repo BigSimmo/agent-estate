@@ -120,9 +120,10 @@ export async function check({
     }
 
     // 3. Pack fake tar.gz archive and record its archive hash.
+    // tar gets names relative to workDir (its cwd): GNU tar reads a Windows 'D:\\…' archive path as a remote host.
     const tarGzPath = path.join(workDir, 'paperclip-synthetic.tar.gz');
     const topEntries = fs.readdirSync(srcDir).sort();
-    runTool(tarBin, 'tar', ['-czf', tarGzPath, '-C', srcDir, ...topEntries]);
+    runTool(tarBin, 'tar', ['-czf', path.basename(tarGzPath), '-C', srcDir, ...topEntries]);
     const tarBytes = fs.readFileSync(tarGzPath);
     if (tarBytes.length < 2 || tarBytes[0] !== 0x1f || tarBytes[1] !== 0x8b) {
       return { kind, ok: false, files: 0, msElapsed: Date.now() - t0, reason: 'created archive is not gzip' };
@@ -158,7 +159,7 @@ export async function check({
     }
 
     // 6. Inspect tar listing for safe member paths, extract to a fresh folder, and verify every file hash.
-    const listRes = runTool(tarBin, 'tar', ['-tzf', decPath1]);
+    const listRes = runTool(tarBin, 'tar', ['-tzf', path.basename(decPath1)]);
     const members = listRes.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (!members.length) {
       return { kind, ok: false, files: 0, msElapsed: Date.now() - t0, reason: 'decrypted tar archive has no members' };
@@ -171,7 +172,7 @@ export async function check({
 
     const restoredDir = path.join(workDir, 'restored');
     fs.mkdirSync(restoredDir);
-    runTool(tarBin, 'tar', ['-xzf', decPath1, '-C', restoredDir]);
+    runTool(tarBin, 'tar', ['-xzf', path.basename(decPath1), '-C', path.basename(restoredDir)]);
 
     const restoredHashes = collectFiles(restoredDir);
     const want = [...expectedHashes.keys()].sort();

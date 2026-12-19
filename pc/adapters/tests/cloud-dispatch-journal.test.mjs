@@ -79,6 +79,11 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     const body = JSON.parse(data);
     writes.push({ method: req.method, body });
     if (state.rejectWrites) return res.writeHead(503).end();
+    if (req.url === '/api/companies/synthetic-company/issues' && body.idempotencyKey) {
+      state.escalations ??= new Map();
+      if (!state.escalations.has(body.idempotencyKey)) state.escalations.set(body.idempotencyKey, { id: 'follow-up-1' });
+      return reply(res, state.escalations.get(body.idempotencyKey));
+    }
     if (body.comment || body.body) comments.unshift({ id: `c${writes.length}`, authorAgentId: issue.assigneeAgentId, body: body.comment || body.body });
     return reply(res, {});
   });
@@ -110,6 +115,21 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
   };
   return state;
 }
+
+test('fourteen wakes against a refusing dispatcher yield three tries and one follow-up', { skip: process.platform === 'win32', timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  f.send = () => ({ transport: 'guard', blocked: true, reason: 'synthetic_refusal', exitCode: 2 });
+  for (let i = 1; i <= 14; i++) {
+    f.issue.statusVersion += 1;
+    f.issue.executionRunId = `wake-${i}`;
+    const result = await f.start().result;
+    assert.equal(result.code, 0, result.stderr);
+    if (i > 3) assert.equal(result.stderr, '');
+  }
+  assert.equal(f.cloud.filter(({ kind }) => kind === 'submit').length, 3);
+  assert.equal(f.escalations?.size, 1);
+  assert.equal(f.writes.filter(({ body }) => body.idempotencyKey).length, 1);
+});
 
 for (const kind of ["submit", "fallback"]) {
   test(`a crash after ${kind} acceptance parks the next wake across issue versions`, { timeout: 45_000, skip: process.platform === "win32" }, async t => {

@@ -1,0 +1,10 @@
+{
+  "name": "wispr-flow",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "josh",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [],
+  "renewOn": "2027-01-05",
+  "replacementPath": "identify"
+}
