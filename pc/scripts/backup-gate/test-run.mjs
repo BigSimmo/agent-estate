@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runGate } from './run.mjs';
+import { runGate, postReport, hubBody } from './run.mjs';
 
 const RUN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'run.mjs');
 const UTIL = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib', 'kind-util.mjs')).href;
@@ -132,4 +132,34 @@ test('CLI: one JSON line, exit codes, --out, --only, --strict', () => {
   assert.equal(p.status, 0);
   assert.equal(JSON.parse(p.stdout).kinds.length, 1);
   assert.equal(spawnSync(process.execPath, [RUN, '--kinds-dir', makeKinds(['fail'])]).status, 1);
+});
+
+test('post: bearer token, trimmed reasons, no token = no call, failure reported', async () => {
+  const report = { checkedAt: 'x', ok: false, passed: 0, failed: 1, skipped: 0, reason: 'r'.repeat(300),
+    kinds: Array.from({ length: 25 }, (_, i) => ({ kind: `k-${i}`, ok: false, files: 0, msElapsed: 1, reason: 'y'.repeat(200) })) };
+  const calls = [];
+  const fetchImpl = async (url, init) => { calls.push({ url, init }); return { ok: true, status: 200 }; };
+  assert.deepEqual(await postReport('https://h/api/backup-gate', report, { token: 'T', fetchImpl }), { ok: true, status: 200 });
+  const body = JSON.parse(calls[0].init.body);
+  assert.equal(calls[0].init.headers.authorization, 'Bearer T');
+  assert.equal(body.reason.length, 160);
+  assert.equal(body.kinds.length, 20);
+  assert.ok(body.kinds.every((k) => k.reason.length === 160));
+  assert.equal((await postReport('https://h', report, { token: '', fetchImpl })).ok, false);
+  assert.equal(calls.length, 1);
+  const bad = await postReport('https://h', report, { token: 'T', fetchImpl: async () => ({ ok: false, status: 422 }) });
+  assert.deepEqual(bad, { ok: false, status: 422 });
+  const boom = await postReport('https://h', report, { token: 'T', fetchImpl: async () => { throw new TypeError('net'); } });
+  assert.equal(boom.ok, false);
+  assert.equal(hubBody({ ...report, reason: undefined }).reason, undefined);
+});
+
+test('CLI: --post needs https, missing token exits 3 and still prints JSON', () => {
+  const d = makeKinds(['pass']);
+  const env = { ...process.env }; delete env.EDGE_HUB_TOKEN;
+  assert.equal(spawnSync(process.execPath, [RUN, '--kinds-dir', d, '--post', 'http://x']).status, 2);
+  const r = spawnSync(process.execPath, [RUN, '--kinds-dir', d, '--post', 'https://127.0.0.1:9/api'], { encoding: 'utf8', env });
+  assert.equal(r.status, 3);
+  assert.equal(JSON.parse(r.stdout.trim()).ok, true);
+  assert.match(r.stderr, /EDGE_HUB_TOKEN not set/);
 });

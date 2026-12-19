@@ -87,17 +87,41 @@ function parseArgs(a) {
       const v = need(a, ++i, '--timeout-ms');
       if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer');
       o.timeoutMs = Number(v);
+    } else if (a[i] === '--post') {
+      o.post = need(a, ++i, '--post');
+      if (!/^https:\/\//.test(o.post)) usage('--post needs an https URL');
     } else if (a[i] === '--kinds-dir') o.kindsDir = path.resolve(need(a, ++i, '--kinds-dir'));
     else usage(`unknown argument ${a[i]}`);
   }
   return o;
 }
 
+// Body for the hub's POST /api/backup-gate: same shape as the report, reasons cut to 160 chars.
+export function hubBody(report) {
+  const cut = (r) => (r === undefined ? undefined : String(r).slice(0, 160));
+  return { ...report, reason: cut(report.reason), kinds: report.kinds.slice(0, 20).map((k) => ({ ...k, reason: cut(k.reason) })) };
+}
+
+// POST the report; token from env EDGE_HUB_TOKEN (never printed). Returns { ok, status }.
+export async function postReport(url, report, { token = process.env.EDGE_HUB_TOKEN, fetchImpl = fetch } = {}) {
+  if (!token) return { ok: false, status: 0, error: 'EDGE_HUB_TOKEN not set' };
+  try {
+    const r = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify(hubBody(report)), signal: AbortSignal.timeout(30000) });
+    return { ok: r.ok, status: r.status };
+  } catch (e) { return { ok: false, status: 0, error: e.name }; }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { out, ...opts } = parseArgs(process.argv.slice(2));
+  const { out, post, ...opts } = parseArgs(process.argv.slice(2));
   const report = await runGate(opts);
   const json = JSON.stringify(report);
   if (out) fs.writeFileSync(out, json + '\n');
   console.log(json);
+  if (post) {
+    const p = await postReport(post, report);
+    console.error(`run.mjs: post ${p.ok ? 'stored' : 'FAILED'} (status ${p.status}${p.error ? ', ' + p.error : ''})`);
+    if (!p.ok) process.exit(3);
+  }
   process.exit(report.ok ? 0 : 1);
 }
