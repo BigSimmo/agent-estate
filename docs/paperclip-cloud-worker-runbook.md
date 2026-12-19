@@ -53,6 +53,7 @@ If a run cannot finish, keep the operation on hold and follow incident reconcili
 - `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
 - `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key): `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
+- The Edge Hub shows `paperclip-cloud-worker` fresh (under 10 minutes). Needs `EDGE_HUB_CHECKIN_URL` in the unit env and `edge-hub-checkin.key` in the secrets map; optional `CLOUD_WORKER_CHECKIN_SEC` (default 300).
 - ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
 
 Gate check: `vm/verification/cloud-cutover-gate.mjs` automates the per-seat test above. It creates one probe issue per cloud seat, waits for each to be done with a GATE-OK comment and the cloud origin marking, and with the optional flags also checks the sidecar's `lastPoll.cloud` and whether the PC was asleep throughout. Exit 0 means every check passed; it never prints the API key.

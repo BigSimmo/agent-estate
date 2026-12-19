@@ -1,6 +1,6 @@
 """Build the registry views with Python's standard library."""
 import argparse
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -44,7 +44,7 @@ def load_registry():
                 for key in ("name", "source")
             ):
                 raise ValueError(f"{path}: missing name or source")
-            allowed = {"name", "source"}
+            allowed = {"name", "source", "checkedOn"}
             allowed |= {
                 "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
                 "projects": {"paperclipId"},
@@ -89,6 +89,9 @@ def load_registry():
             expires = item.get("expiresOn")
             if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
                 raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
+            checked = item.get("checkedOn")
+            if "checkedOn" in item and (not isinstance(checked, str) or date.fromisoformat(checked).isoformat() != checked):
+                raise ValueError(f"{path}: checkedOn must be YYYY-MM-DD")
             items.append({"id": path.stem, **item})
         if not items and kind != "renewals":
             raise ValueError(f"Empty registry category: {kind}")
@@ -157,7 +160,38 @@ def dashboard_item(kind, item):
     return {key: item[key] for key in fields if key in item}
 
 
+def status_view(registry, as_of):
+    # Compact status for the Hub dashboard. Credentials are counted, never listed.
+    counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
+              "retired": len(list((REGISTRY / "retired-agents").glob("*.json"))), "stale": 0}
+    items = []
+    for kind, records in registry.items():
+        for item in records:
+            expires, checked = item.get("expiresOn"), item.get("checkedOn")
+            stale = checked is None or (as_of - date.fromisoformat(checked)).days > 30
+            counts["total"] += 1
+            counts["stale"] += stale
+            if expires is not None:
+                remaining = (date.fromisoformat(expires) - as_of).days
+                counts["expired"] += remaining < 0
+                counts["expiring14"] += 0 <= remaining <= 14
+                counts["expiring30"] += 0 <= remaining <= 30
+            if kind != "credentials" and any(item.get(key) for key in ("owner", "expectedVersion", "expiresOn")):
+                items.append({
+                    "id": f"{kind}:{item['id']}", "kind": kind, "owner": item.get("owner"),
+                    "expectedVersion": item.get("expectedVersion"), "expiresOn": expires,
+                    "checkedOn": checked, "stale": stale,
+                })
+    return {"generatedAt": as_of.isoformat(), "counts": counts, "items": items}
+
+
+def perth_today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
 def build(view, registry, rules_root=None, as_of=None):
+    if view == "status":
+        return status_view(registry, as_of or perth_today())
     if view == "hub-checks":
         return hub_checks(registry)
     if view == "credential-expiries":
@@ -188,7 +222,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")

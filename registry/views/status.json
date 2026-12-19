@@ -1,0 +1,418 @@
+{
+  "generatedAt": "2026-12-20",
+  "counts": {
+    "total": 553,
+    "expiring30": 0,
+    "expiring14": 0,
+    "expired": 0,
+    "retired": 2,
+    "stale": 553
+  },
+  "items": [
+    {
+      "id": "connections:agentvault",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:browser-use",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:chrome-devtools-mcp",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:clinical-rag",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:cloudflare",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:colab-headless",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:colab-mcp",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:composio",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:context7",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:deepwiki",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:edge-hub",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:estate-heal",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:external-agents",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:figma",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:gh-cli",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:github-mcp-server",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hermes-cloud",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hermes",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hugging_face",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-estate-mcp-portal",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-gateway",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-broker",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-comms",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-control",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:local-chats",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:node_repl",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:notion",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:onepassword",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:openclaw-tray",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:outlook-local",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:paperclip",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:parallel-search",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:pc-monitor",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:playwright",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:railway",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:search-everywhere",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:semgrep",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:sentry",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supabase",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supermemory-docs",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supermemory",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:telegram",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:vercel",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:wispr-flow",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:zotero",
+      "kind": "connections",
+      "owner": "unknown",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    }
+  ]
+}
