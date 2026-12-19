@@ -62,6 +62,26 @@ test('a lost run is not automatically submitted a second time', async () => {
   assert.equal(registrations, 1);
 });
 
+test('registration conflict recovers only the authenticated matching run', async () => {
+  for (const [fields, expected] of [
+    [[{ status: 'queued' }, { status: 'leased' }, { status: 'done', exitCode: 0 }], 0],
+    [[{ status: 'done', exitCode: 0, runId: 'other' }], 4],
+    [null, 4],
+  ]) {
+    const requests = [];
+    let reads = 0;
+    const code = await runShim((req, res) => {
+      requests.push(`${req.method} ${req.url}`);
+      if (req.method === 'POST') res.writeHead(409).end('{}');
+      else if (fields) status(res, fields[Math.min(reads++, fields.length - 1)]);
+      else res.writeHead(404).end('{}');
+    });
+    assert.equal(code, expected);
+    assert.equal(requests.filter(request => request.startsWith('POST')).length, 1);
+    assert.ok(requests.includes('GET /remote-runs/synthetic'));
+  }
+});
+
 test('unclaimed queue reaches the sweeper without treating worker exit 75 as proof', async () => {
   const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
   for (const reason of ['queue_unclaimed', undefined]) {

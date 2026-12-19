@@ -60,12 +60,16 @@ async function main() {
   try {
     const r = await register(stop.signal);
     if (r.status === 422) { log("agent is not PC-executable"); return 3; }
-    if (![200, 202].includes(r.status) || r.json?.ok !== true) {
+    const registrationConflict = r.status === 409;
+    if (registrationConflict) {
+      log("registration conflict; reading existing run status");
+    } else if (![200, 202].includes(r.status) || r.json?.ok !== true) {
       log(`registration not confirmed (HTTP ${r.status}); not resubmitting`);
       if (r.status < 300 || r.status >= 500) await cancel();
       return 4;
+    } else {
+      log("registered for PC worker");
     }
-    log("registered for PC worker");
 
     let lastStatus;
     let failures = 0;
@@ -83,6 +87,10 @@ async function main() {
       if (s?.status !== 200 || s.json?.ok !== true || s.json.runId !== runId ||
           !["queued", "leased", "done", "failed", "cancelled"].includes(st)) {
         if (++failures >= MAX_STATUS_FAILURES || [401, 403].includes(s?.status)) {
+          if (registrationConflict) {
+            log("existing run status not confirmed; reconciliation required");
+            return 4;
+          }
           log("run status not confirmed; requesting cancellation; reconciliation may be required");
           await cancel();
           return 4;
