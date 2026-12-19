@@ -1871,3 +1871,112 @@ test('stuck reassignment respects locks, leases, ESTOP, issue changes, missing w
   assert.equal(rEnvOn.stuckReassign.reassigned.length, 1);
   assert.equal(envOn.current['safe-1'].assigneeAgentId, 'ag-codex');
 });
+
+// Queued-run holds: never-started queued runs (agent_at_capacity) block reassignment with 409 MCP_ACTIVE_EXECUTION.
+const qhIssue = { id: 'Q1', identifier: 'JOSA-Q1', title: 'Synthetic', status: 'todo', assigneeAgentId: 'a1', assigneeUserId: null,
+  statusVersion: 3, createdAt: '2026-12-12T03:00:00Z', updatedAt: '2026-12-12T04:00:00Z' };
+const qhRun = (extra = {}) => ({ runId: 'run-q1', status: 'queued', agentId: 'a1', startedAt: null, createdAt: '2026-12-12T04:00:00Z',
+  invocationSource: 'assignment', execution: { phase: 'queued', cause: 'agent_at_capacity',
+    agentQueue: { agentId: 'a1', agentName: 'x', maxConcurrentRuns: 3, runningCount: 3, position: 1, queuedCount: 2 } }, ...extra });
+const boardNote = { id: 'c1', authorUserId: 'u1', authorAgentId: null, body: 'Taken in-thread, please free it', createdAt: '2026-12-12T04:10:00Z' };
+
+async function queuedSweep(t, { issue = qhIssue, runs = [qhRun()], comments = [boardNote], extraIssues = [], cancel, flipRuns, patch } = {}) {
+  const issues = [issue, ...extraIssues];
+  let reads = 0;
+  const routes = {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+  };
+  for (const i of issues) {
+    routes[`/api/issues/${i.id}`] = (req, body) => body ? { ...i, ...body } : i;
+    routes[`/api/issues/${i.id}/runs`] = () => (++reads > 1 && flipRuns ? flipRuns : runs)
+      .map((r) => i.id === 'Q1' ? r : { ...r, runId: `${r.runId}-${i.id}` });
+    routes[`/api/issues/${i.id}/comments`] = (req, body) => req.method === 'POST' ? { id: 'c9', body: body?.body } : comments;
+  }
+  routes['/api/heartbeat-runs/run-q1/cancel'] = cancel ?? (() => ({ id: 'run-q1', status: 'cancelled' }));
+  if (patch) routes['/api/issues/Q1'] = patch;
+  const mock = await mockSweep(t, routes);
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mock.options = { ...mock.options, writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) };
+  mock.qWrites = () => mock.writes().filter(([, url]) => /\/cancel|comments/.test(url) || (url === '/api/issues/Q1' && true));
+  mock.dir = dir;
+  return mock;
+}
+
+test('queued hold: releases a never-started queued run after a later board TAKEN IN-THREAD note', async (t) => {
+  const { options, writes } = await queuedSweep(t);
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }]);
+  assert.deepEqual(writes().map(([m, u]) => `${m} ${u}`), [
+    'POST /api/heartbeat-runs/run-q1/cancel', 'PATCH /api/issues/Q1', 'POST /api/issues/Q1/comments']);
+  assert.deepEqual(writes()[1][2], { assigneeAgentId: null });
+  assert.match(writes()[2][2].body, /run-q1/);
+});
+
+test('queued hold: holds without a marker, with an agent marker, or a marker older than the run', async (t) => {
+  const cases = [
+    ['no_board_takeover_marker', [{ ...boardNote, body: 'just a note' }]],
+    ['no_board_takeover_marker', [{ ...boardNote, authorUserId: null, authorAgentId: 'a2' }]],
+    ['no_board_takeover_marker', [{ ...boardNote, createdAt: '2026-12-12T03:59:00Z' }]],
+  ];
+  for (const [reason, comments] of cases) {
+    const { options, writes } = await queuedSweep(t, { comments });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason }]);
+    assert.deepEqual(report.queuedHolds.released, []);
+    assert.deepEqual(writes(), []);
+  }
+});
+
+test('queued hold: a run that started or changed between snapshot and write is held with no writes', async (t) => {
+  const started = await queuedSweep(t, { flipRuns: [qhRun({ status: 'running', startedAt: '2026-12-12T04:20:00Z' })] });
+  const report = await sweepOnce(started.options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_state_changed' }]);
+  assert.deepEqual(started.writes(), []);
+  const already = await queuedSweep(t, { runs: [qhRun(), qhRun({ runId: 'run-r', status: 'running', startedAt: '2026-12-12T04:01:00Z' })] });
+  const r2 = await sweepOnce(already.options);
+  assert.deepEqual(r2.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_started_or_other_hold' }]);
+  assert.deepEqual(already.writes(), []);
+});
+
+test('queued hold: switch off, ESTOP and a missing key make no writes; the report still lists the agent', async (t) => {
+  const off = await queuedSweep(t);
+  const offReport = await sweepOnce({ ...off.options, queuedHoldRelease: 'off' });
+  assert.equal(offReport.queuedHolds.enabled, false);
+  assert.equal(offReport.queuedHolds.report.length, 1);
+  assert.deepEqual(off.writes(), []);
+  const estop = await queuedSweep(t);
+  writeFileSync(join(estop.dir, 'estop'), JSON.stringify({ reason: 'test' }));
+  const eReport = await sweepOnce(estop.options);
+  assert.deepEqual(eReport.queuedHolds.failures, [{ issueId: 'Q1', reason: 'estop_active' }]);
+  assert.deepEqual(estop.writes(), []);
+  const keyless = await queuedSweep(t);
+  const kReport = await sweepOnce({ ...keyless.options, writerKey: undefined });
+  assert.deepEqual(kReport.queuedHolds.failures, [{ issueId: 'Q1', reason: 'writer credential required' }]);
+  assert.deepEqual(keyless.writes(), []);
+});
+
+test('queued hold: a 403 on cancel stops further releases and is reported; no unassign happens', async (t) => {
+  const second = { ...qhIssue, id: 'Q2', identifier: 'JOSA-Q2' };
+  const { options, writes } = await queuedSweep(t, { extraIssues: [second], cancel: () => ({ statusCode: 403, error: 'board_access_required' }) });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.failures, [{ issueId: 'Q1', reason: 'cancel HTTP 403' }]);
+  assert.deepEqual(report.queuedHolds.released, []);
+  assert.deepEqual(writes().map(([, u]) => u), ['/api/heartbeat-runs/run-q1/cancel']);
+});
+
+test('queued hold: report flags backlog by count or age and carries ids and numbers only', async (t) => {
+  const many = Array.from({ length: 10 }, (_, n) => ({ ...qhIssue, id: `B${n}`, identifier: `JOSA-B${n}` }));
+  const { options } = await queuedSweep(t, { issue: many[0], extraIssues: many.slice(1), comments: [] });
+  const report = await sweepOnce({ ...options, queuedHoldRelease: 'off' });
+  assert.equal(report.queuedHolds.report.length, 1);
+  assert.deepEqual(report.queuedHolds.report[0], { agentId: 'a1', queuedCount: 10, runningCount: 3, maxConcurrentRuns: 3,
+    oldestAgeMinutes: 80, backlog: true });
+  const calm = await queuedSweep(t, { runs: [qhRun({ createdAt: '2026-12-12T05:00:00Z' })], comments: [] });
+  const calmReport = await sweepOnce({ ...calm.options, queuedHoldRelease: 'off' });
+  assert.equal(calmReport.queuedHolds.report[0].backlog, false);
+  assert.equal(calmReport.queuedHolds.report[0].oldestAgeMinutes, 20);
+  assert.ok(!JSON.stringify(calmReport.queuedHolds).includes('Synthetic'));
+});
