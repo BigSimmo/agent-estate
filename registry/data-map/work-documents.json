@@ -1,0 +1,8 @@
+{
+  "name": "Work documents incl. patient documents",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Google Drive: Health WA > Work Documents",
+  "infoKind": "documents",
+  "privacyClass": "patient",
+  "owner": "josh"
+}

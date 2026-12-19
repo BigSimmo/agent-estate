@@ -1,0 +1,8 @@
+{
+  "name": "Agent tasks",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Paperclip",
+  "infoKind": "task records",
+  "privacyClass": "internal",
+  "owner": "josh"
+}

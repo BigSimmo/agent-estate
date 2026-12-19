@@ -1,0 +1,8 @@
+{"mcpServers":{
+"p":{"type":"http","url":"https://mcp-portal.joshsimpson.me/mcp"},
+"g":{"type":"sse","url":"https://mcp.joshsimpson.me/sse"},
+"l":{"command":"node","args":["server.js"]},
+"l2":{"url":"http://127.0.0.1:8642/mcp"},
+"o":{"url":"https://example.invalid/mcp"},
+"josh-mcp-gateway":{"command":"npx","args":["x"]}
+}}

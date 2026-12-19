@@ -29,3 +29,19 @@ A 401/403 on the release stops further releases in that pass.
 ## Related gate
 
 "Agent in error" alert auto-close is now held (`alertAutoCloseFailures`) while the alert issue is execution-locked, has a worker lease, or lease state is unavailable, and it re-checks lock and lease just before writing.
+
+## Queued-run holds
+
+**Cause.** When an agent is at its concurrency cap (for example antigravity running 3 of 3), a new assignment gets a heartbeat run in status `queued` with `startedAt: null` and `execution.cause: agent_at_capacity`. The issue shows `todo` with no lock fields, yet while that never-started run exists Paperclip refuses any assignee change with HTTP 409 `MCP_ACTIVE_EXECUTION` ("An agent currently owns execution"). Cancelling a run (`POST /api/heartbeat-runs/:runId/cancel`) is board-only, so an agent key gets 403 `board_access_required`. The stale-lock pass only handles terminal or missing runs on locked issues, so it never frees these.
+
+**Report (always, read-only).** `queuedHolds.report` lists, per agent with at least one queued `agent_at_capacity` run: `agentId`, `queuedCount`, `runningCount`, `maxConcurrentRuns`, `oldestAgeMinutes`, and `backlog: true` when `queuedCount >= 10` or the oldest run is 60+ minutes old. Ids and numbers only, never titles.
+
+**Release rule (the TAKEN IN-THREAD marker).** An open issue (`todo` or `backlog`, not execution-locked) is released only when all of these hold:
+
+- Its only run holds are `queued` runs with `startedAt` null (finished runs do not count). A started or running run is never touched.
+- A board user (comment `authorUserId` set, `authorAgentId` null, not deleted) posted a comment containing `TAKEN IN-THREAD` (case-insensitive) created after the newest queued run's `createdAt`. Agent comments, and notes older than the run, do not count.
+- ESTOP is clear, and a re-read just before the write shows the same assignee, no lock, and exactly the same runs still queued and unstarted.
+
+Then the sweeper (writer key, which must be a board key) calls `POST /api/heartbeat-runs/:runId/cancel`, `PATCH /api/issues/:id` with `assigneeAgentId: null` (status kept), and posts a short PHI-checked comment naming the cancelled run id. At most 10 issues have cancels attempted per pass (failed unassigns count toward the cap); the sweeper's own comment never contains the marker; a 401/403 stops further releases and is listed under `queuedHolds.failures`. If the runs were cancelled but the unassign failed, it is added to `pendingReconciliation`.
+
+**Switch.** `PAPERCLIP_QUEUED_HOLD_RELEASE=off` (or the `queuedHoldRelease: 'off'` option) disables the writes; the report stays on. Results are under `queuedHolds: {report, released, held, failures}` in the sweep report. A dry run writes nothing.

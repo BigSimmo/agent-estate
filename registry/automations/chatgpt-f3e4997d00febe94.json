@@ -1,0 +1,6 @@
+{
+  "name": "Subscription Tracker weekly email sweep and renewal alerts",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "ChatGPT",
+  "cadence": "FREQ=WEEKLY;BYDAY=MO Australia/Perth"
+}

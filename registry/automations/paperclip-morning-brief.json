@@ -1,0 +1,20 @@
+{
+  "name": "Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "paperclip-morning-brief",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "0 7 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up)",
+    "maxGapMinutes": 1560,
+    "evidence": "Daily brief issue document morning-brief-<YYYY-MM-DD>",
+    "status": "active",
+    "undo": "Unset PAPERCLIP_DAILY_BRIEF_ISSUE_ID for the sweeper",
+    "source": "vm/services/paperclip-sweeper.mjs"
+  },
+  "checkerOrder": 14
+}
