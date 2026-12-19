@@ -84,7 +84,7 @@ class RegistryTests(unittest.TestCase):
                 "paperclip", "--output", str(path)
             ], check=True)
             expected = {kind: items for kind, items in build.load_registry().items()
-                        if kind not in ("credentials", "renewals")}
+                        if kind not in ("credentials", "renewals") + build.SEPARATE_KINDS}
             output = build.read_json(path)
             self.assertEqual(output, expected)
             self.assertNotIn("credentials", output)
@@ -129,7 +129,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:
-            if kind == "renewals":
+            if kind in build.OPTIONAL_KINDS:
                 continue
             item = build.load_registry()[kind][0]
             self.assertNotIn("checkedOn", item)
@@ -173,6 +173,48 @@ class RegistryTests(unittest.TestCase):
                              check=True, capture_output=True, text=True).stdout
         today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         self.assertEqual(json.loads(out)["generatedAt"], today)
+
+    def test_incidents_fixtures_load_and_view_is_sorted(self):
+        items = build.load_category("incidents", build.REGISTRY / "fixtures" / "incidents")
+        self.assertEqual([item["id"] for item in items], ["sample-closed", "sample-open"])
+        view = build.build("incidents", {"incidents": items})
+        self.assertEqual(view, [
+            {"id": "sample-open", "owner": "test-owner", "status": "open", "openedOn": "2026-01-01", "closedOn": None},
+            {"id": "sample-closed", "owner": "test-owner", "status": "closed", "openedOn": "2026-01-02", "closedOn": "2026-01-03"},
+        ])
+
+    def test_incident_validation_failures(self):
+        base = {"name": "Synthetic", "source": "test", "owner": "o", "openedOn": "2026-01-01", "status": "open"}
+        bad = [
+            {k: v for k, v in base.items() if k != "owner"},
+            {**base, "owner": " "},
+            {**base, "status": "pending"},
+            {**base, "status": "closed"},
+            {**base, "closedOn": "2026-01-02"},
+            {**base, "openedOn": "soon"},
+            {**base, "extra": "x"},
+        ]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("incidents", Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "one.json").write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(len(build.load_category("incidents", Path(tmp))), 1)
+
+    def test_empty_or_missing_incidents_folder_loads_and_leaves_views_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(build.load_category("incidents", Path(tmp)), [])
+            self.assertEqual(build.load_category("incidents", Path(tmp) / "missing"), [])
+        registry = build.load_registry()
+        self.assertEqual(registry["incidents"], [])
+        self.assertEqual(build.build("incidents", registry), [])
+        as_of = date(2026, 12, 19)
+        with_incidents = {**registry, "incidents": build.load_category("incidents", build.REGISTRY / "fixtures" / "incidents")}
+        for view in ("status", "dashboard", "paperclip"):
+            self.assertEqual(build.build(view, with_incidents, as_of=as_of), build.build(view, registry, as_of=as_of))
+            self.assertNotIn("incidents", json.dumps(build.build(view, registry, as_of=as_of)))
 
 
 if __name__ == "__main__":
