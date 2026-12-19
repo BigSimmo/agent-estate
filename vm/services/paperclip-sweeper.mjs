@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, latestHumanStatusChange, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -954,6 +954,45 @@ function proofReference(comments, issue, since, nowMs) {
   });
 }
 
+// JOSA-999 I88: an agent-owned task that was moved to done in the last window but carries no verified [PROOF]
+// comment is reopened once, with one comment. The check is structural (a well-formed [PROOF] line by the
+// assignee or Josh since the task was created); whether the proof matches the pass/fail test stays a reviewer call.
+export const DONE_PROOF_WINDOW_MS = 6 * HOUR_MS;
+export const NO_PROOF_STATE_KEEP_MS = 3 * DAY_MS;
+export const NO_PROOF_ONCE_KEEP_MS = 60 * DAY_MS;
+export const NO_PROOF_MAX_REOPENS_PER_SWEEP = 5;
+export const NO_PROOF_MARKER = '[sweeper:no-proof-reopen]';
+// PAPERCLIP_PROOF_REOPEN: off|0|false|no disables the pass; report|dry only lists candidates; anything else reopens.
+export function proofReopenMode(env = process.env) {
+  const v = String(env?.PAPERCLIP_PROOF_REOPEN ?? '').trim().toLowerCase();
+  if (/^(off|0|false|no)$/.test(v)) return 'off';
+  if (/^(report|dry|dry-run)$/.test(v)) return 'report';
+  return 'on';
+}
+// JOSA-804: only a board user may change a human-set done. True when the newest human status change on the issue is done.
+export function completedByPerson(activity) {
+  return latestHumanStatusChange(activity)?.status === 'done';
+}
+export function hasPriorNoProofReopen(comments = []) {
+  return comments.some((c) => !c.deletedAt && String(c.body || '').includes(NO_PROOF_MARKER));
+}
+export function doneWithoutProofCandidates(doneIssues, state, nowMs) {
+  const seen = state?.noProofReopened ?? {};
+  return doneIssues.filter((issue) => {
+    const completed = Date.parse(issue.completedAt);
+    return issue.status === 'done' && issue.assigneeAgentId && Number.isFinite(completed) &&
+      nowMs - completed <= DONE_PROOF_WINDOW_MS && completed <= nowMs && seen[issue.id] !== issue.completedAt;
+  });
+}
+export function hasDoneProof(comments, issue, nowMs) {
+  return Boolean(proofReference(comments, issue, Date.parse(issue.createdAt) || 0, nowMs));
+}
+export function noProofComment(issue) {
+  return `${NO_PROOF_MARKER} Reopened by the sweeper: ${issue.identifier || issue.id} was marked done without a [PROOF] comment. ` +
+    'Add a line like `[PROOF] command=<the check you ran> exit_code=0 verified_at=<UTC time>` that matches the ' +
+    'task\'s pass/fail test, then mark it done again.';
+}
+
 // Date.parse alone accepts timezone-less strings and normalizes invalid calendar dates.
 function trustedTimestamp(value) {
   if (typeof value !== 'string') return NaN;
@@ -1549,6 +1588,52 @@ export async function sweepOnce(options = {}) {
     }
   }
   for (const id of Object.keys(state.alertClear)) if (!issues.some((i) => i.id === id)) delete state.alertClear[id];
+
+  // JOSA-999 I88: done needs proof. Reopen recently-done agent tasks that have no [PROOF] comment (needs the writer credential).
+  report.doneWithoutProof = [];
+  report.doneWithoutProofFailures = [];
+  state.noProofReopened = state.noProofReopened || {};
+  state.noProofReopenedOnce = state.noProofReopenedOnce || {};
+  for (const [id, at] of Object.entries(state.noProofReopenedOnce)) {
+    if (nowMs - Number(at) > NO_PROOF_ONCE_KEEP_MS) delete state.noProofReopenedOnce[id];
+  }
+  const proofMode = proofReopenMode(process.env);
+  report.doneWithoutProofSkipped = [];
+  let proofReopens = 0;
+  for (const [id, completedAt] of Object.entries(state.noProofReopened)) {
+    if (nowMs - Date.parse(completedAt) > NO_PROOF_STATE_KEEP_MS) delete state.noProofReopened[id];
+  }
+  if (writerKey && proofMode !== 'off') {
+    try {
+      for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs)) {
+        if (trackingOnly(issue)) continue;
+        const comments = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`);
+        // Fail closed: an unreadable comment list never reopens anything.
+        if (comments.statusCode !== 200 || !Array.isArray(comments.json)) { report.doneWithoutProofFailures.push({ id: issue.id, reason: `HTTP ${comments.statusCode}` }); continue; }
+        if (hasDoneProof(comments.json, issue, nowMs)) continue;
+        // Fail closed: if the activity feed cannot be read whole, we cannot tell who closed it, so skip.
+        const activity = completeProofList(await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
+        if (!activity) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'activity_unreadable' }); continue; }
+        if (completedByPerson(activity)) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'completed_by_person' }); continue; }
+        // Each task is reopened at most once ever: state plus a marker comment from an earlier reopen.
+        if (state.noProofReopenedOnce[issue.id] || hasPriorNoProofReopen(comments.json)) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'already_reopened_once' }); continue; }
+        if (proofReopens >= NO_PROOF_MAX_REOPENS_PER_SWEEP) { report.doneWithoutProofSkipped.push({ id: issue.id, reason: 'sweep_cap' }); continue; }
+        report.doneWithoutProof.push(issue.id);
+        proofReopens++;
+        if (dryRun || proofMode === 'report') continue;
+        if (readEstop(options.estopFile).active) { report.doneWithoutProofFailures.push({ id: issue.id, reason: 'estop_active' }); break; }
+        const reopened = await call('PATCH', `/api/issues/${encodeURIComponent(issue.id)}`, { status: 'todo', comment: noProofComment(issue) });
+        if (reopened.statusCode < 200 || reopened.statusCode >= 300) {
+          report.doneWithoutProofFailures.push({ id: issue.id, reason: `HTTP ${reopened.statusCode}` });
+          continue;
+        }
+        state.noProofReopened[issue.id] = issue.completedAt;
+        state.noProofReopenedOnce[issue.id] = nowMs;
+      }
+    } catch {
+      report.doneWithoutProofFailures.push({ id: '*', reason: 'request failed' });
+    }
+  }
 
   const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
   const openIds = new Set(issues.filter((i) => !alertClosed.has(i.id)).map((i) => i.id));

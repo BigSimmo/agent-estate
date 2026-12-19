@@ -879,9 +879,11 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
     notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true, asOf: '2026-12-12T22:00:00Z' } };
   await sweepOnce({ ...input, nowMs: nowMs - 1 });
-  assert.deepEqual(writes(), []);
+  // JOSA-999 I88: JOSA-17 is done without proof, so the first sweep reopens it (once); the brief itself writes nothing early.
+  const reopen = [['PATCH', '/api/issues/17']];
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), reopen);
   const preview = await sweepOnce({ ...input, dryRun: true });
-  assert.deepEqual(writes(), []);
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), reopen);
   const first = await sweepOnce(input);
   assert.equal(first.morningBrief, preview.morningBrief);
   assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
@@ -902,7 +904,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.match(body, /Held for review\n- None\n/);
   assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
   await sweepOnce(input);
-  assert.deepEqual(writes().map(([method, url]) => [method, url]), [['PUT', route]]);
+  assert.deepEqual(writes().map(([method, url]) => [method, url]), [...reopen, ['PUT', route]]);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
@@ -1524,6 +1526,87 @@ test('"Agent in error" alert auto-close re-checks lock and lease just before wri
   assert.deepEqual(report.alertAutoClosed, []);
   assert.deepEqual(report.alertAutoCloseFailures, [{ id: 'alert', reason: 'execution_locked' }]);
   assert.deepEqual(writes(), []);
+});
+
+test('JOSA-999 I88: a recently done agent task with no [PROOF] comment is reopened once, with one comment', async (t) => {
+  const done = { id: 'nop', identifier: 'JOSA-951', title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' };
+  const proofId = '11111111-2222-3333-4444-555555555555';
+  const withProof = { ...done, id: 'yes', identifier: 'JOSA-952' };
+  const old = { ...done, id: 'old', identifier: 'JOSA-1', completedAt: '2026-12-11T00:00:00Z' };
+  const comments = {
+    '/api/issues/nop/comments': [{ id: '99999999-2222-3333-4444-555555555555', authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: 'all done' }],
+    '/api/issues/yes/comments': [{ id: proofId, authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }],
+  };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done, withProof, old] : [],
+    ...comments,
+    '/api/issues/nop': { ...done, status: 'todo' },
+  });
+  const input = { ...options, writerKey: 'synthetic' };
+  const dry = await sweepOnce({ ...input, dryRun: true });
+  assert.deepEqual(dry.doneWithoutProof, ['nop']);
+  assert.deepEqual(writes(), []);
+  const report = await sweepOnce(input);
+  assert.deepEqual(report.doneWithoutProof, ['nop']);
+  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /\[PROOF\]/.test(body.comment)]), [['PATCH', '/api/issues/nop', 'todo', true]]);
+  // Same completion is never reopened twice.
+  assert.deepEqual((await sweepOnce(input)).doneWithoutProof, []);
+  assert.equal(writes().length, 1);
+});
+
+test('JOSA-999 I88: unreadable comments or no writer credential never reopen anything', async (t) => {
+  const done = { id: 'nop', identifier: 'JOSA-951', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done] : [],
+    '/api/issues/nop/comments': { statusCode: 500 },
+  });
+  const failed = await sweepOnce({ ...options, writerKey: 'synthetic' });
+  assert.deepEqual(failed.doneWithoutProof, []);
+  assert.equal(failed.doneWithoutProofFailures[0].id, 'nop');
+  await sweepOnce(options);
+  assert.deepEqual(writes(), []);
+});
+
+test('JOSA-999 guards: kill switch, per-sweep cap, once-ever, and person-closed tasks', async (t) => {
+  const mk = (id, extra = {}) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z', ...extra });
+  const ids = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'];
+  const human = mk('human');
+  const lastHuman = mk('lasthuman');
+  const marked = mk('marked');
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [...ids.map((i) => mk(i)), human, lastHuman, marked] : [],
+    '/api/issues/human/activity': [{ action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-12T05:10:00Z', details: { status: 'done' } }],
+    '/api/issues/lasthuman/activity': { statusCode: 500 },
+    '/api/issues/marked/comments': [{ id: 'm', authorAgentId: 'x', createdAt: '2026-12-12T04:00:00Z', body: '[sweeper:no-proof-reopen] Reopened earlier' }],
+  };
+  for (const i of [...ids, 'human']) routes[`/api/issues/${i}/comments`] = routes[`/api/issues/${i}/comments`] || [];
+  for (const i of ids) routes[`/api/issues/${i}`] = mk(i, { status: 'todo' });
+  const { options, writes } = await mockSweep(t, routes);
+  const input = { ...options, writerKey: 'synthetic' };
+  const prev = process.env.PAPERCLIP_PROOF_REOPEN;
+  try {
+    process.env.PAPERCLIP_PROOF_REOPEN = 'off';
+    assert.deepEqual((await sweepOnce(input)).doneWithoutProof, []);
+    assert.deepEqual(writes(), []);
+    process.env.PAPERCLIP_PROOF_REOPEN = 'report';
+    assert.equal((await sweepOnce(input)).doneWithoutProof.length, 5);
+    assert.deepEqual(writes(), []);
+    delete process.env.PAPERCLIP_PROOF_REOPEN;
+    const report = await sweepOnce(input);
+    assert.deepEqual(report.doneWithoutProof, ['a1', 'a2', 'a3', 'a4', 'a5']);
+    assert.equal(writes().length, 5);
+    const reasons = Object.fromEntries(report.doneWithoutProofSkipped.map((x) => [x.id, x.reason]));
+    assert.equal(reasons.human, 'completed_by_person');
+    assert.equal(reasons.lasthuman, 'activity_unreadable');
+    assert.equal(reasons.marked, 'already_reopened_once');
+    assert.equal(reasons.a6, 'sweep_cap');
+    // Next sweep: the first five are never reopened again, the rest go through.
+    const next = await sweepOnce(input);
+    assert.deepEqual(next.doneWithoutProof, ['a6', 'a7']);
+    assert.equal(writes().length, 7);
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_PROOF_REOPEN; else process.env.PAPERCLIP_PROOF_REOPEN = prev;
+  }
 });
 
 test('JOSA-871 round 4: unowned backlog goes to the weekly list, trackers and future revisit= are skipped', async () => {
