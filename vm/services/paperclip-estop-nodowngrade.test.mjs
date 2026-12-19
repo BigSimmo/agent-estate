@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { readEstop, writeEstop } from './paperclip-ops-common.mjs';
@@ -41,4 +41,12 @@ test('with no active stop, a temporary stop keeps its expiry', (t) => {
   const exp = inMs(60_000);
   writeEstop('temp', 'a', f, exp);
   assert.equal(readEstop(f).expires_at, new Date(Date.parse(exp)).toISOString());
+});
+
+test('an unreadable or malformed ESTOP marker keeps the stop active', (t) => {
+  const file = tmp(t);
+  assert.equal(readEstop(file).active, false);
+  assert.equal(readEstop(path.dirname(file)).active, true);
+  writeFileSync(file, '{ invalid ESTOP marker');
+  assert.equal(readEstop(file).active, true);
 });

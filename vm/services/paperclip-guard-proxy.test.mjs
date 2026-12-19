@@ -2,7 +2,9 @@
 // sensitive-patterns.json staged under vm/services/vendor/ (excluded from the deployment snapshot).
 // Without them it is skipped. The validator test is portable.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import {
@@ -281,3 +283,108 @@ test('guard refuses agent status changes on cancelled/done issues and lets the b
   assert.equal((await send('agent-key', { status: 'blocked' })).status, 200);
   assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
 });
+
+test('unset and empty board user ID warn and preserve authenticated board access', { skip: !vendorStaged }, async (t) => {
+  const previous = process.env.PAPERCLIP_BOARD_USER_ID;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PAPERCLIP_BOARD_USER_ID;
+    else process.env.PAPERCLIP_BOARD_USER_ID = previous;
+  });
+  const warning = t.mock.method(console, 'warn', () => {});
+  for (const value of [undefined, '']) {
+    if (value === undefined) delete process.env.PAPERCLIP_BOARD_USER_ID;
+    else process.env.PAPERCLIP_BOARD_USER_ID = value;
+    const { send } = await boardFixture(t);
+    assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
+  }
+  assert.equal(warning.mock.calls.filter(({ arguments: args }) => String(args[0]).includes('PAPERCLIP_BOARD_USER_ID')).length, 2);
+});
+
+test('configured board identity preserves the root-only ESTOP clear path', { skip: !vendorStaged }, async (t) => {
+  const { send, stopFile, writes } = await boardFixture(t, { boardUserId: 'josh' });
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other' }, 'GET'), 403);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh-fallback' }, 'GET'), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other-fallback' }, 'GET'), 403);
+  writeFileSync(stopFile, 'synthetic stop');
+  for (const headers of [{ cookie: 'josh' }, { cookie: 'other' }, { authorization: 'Bearer fixture-board' }]) {
+    assert.equal(await send('/api/board-api-keys', headers), 423);
+    assert.equal(await send('/api/admin/estop/clear', headers), 423);
+  }
+  assert.deepEqual(writes, []);
+  // Simulate the existing administrator command against this disposable marker.
+  unlinkSync(stopFile);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other' }), 403);
+  assert.deepEqual(writes, ['/api/board-api-keys']);
+});
+
+test('board and automation credentials use the timing-safe comparison from PR 54', { skip: !vendorStaged }, async (t) => {
+  const { send, stopFile } = await boardFixture(t, { boardUserId: 'josh' });
+  const source = readFileSync(new URL('./paperclip-guard-proxy.mjs', import.meta.url), 'utf8');
+  assert.match(source, /presented\.length === expected\.length && timingSafeEqual\(presented, expected\)/);
+  assert.match(source, /matchesKey\(token, opts\.boardKey\)/);
+  assert.match(source, /matchesKey\(token, opts\.automationKey\)/);
+  assert.equal(await send('/api/board-api-keys', { authorization: 'Bearer fixture-board' }, 'GET'), 200);
+  for (const candidate of ['fixture-boar', 'fixture-b0ard']) {
+    assert.equal(await send('/api/board-api-keys', { authorization: 'Bearer ' + candidate }, 'GET'), 403);
+  }
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automation' }), 200);
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automati0n' }), 423);
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automatio' }), 423);
+});
+
+test('guard requires inspectable payloads and retains PHI screening for authenticated board writes', { skip: !vendorStaged }, async (t) => {
+  const { send, writes } = await boardFixture(t, { boardUserId: 'josh' });
+  const cookie = 'josh';
+  assert.equal(await send('/api/board-api-keys', { cookie, 'content-type': 'text/plain' }, 'POST', '{}'), 415);
+  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', '[]'), 400);
+  assert.equal(await send('/api/board-api-keys', { cookie, 'content-encoding': 'gzip' }), 415);
+  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', JSON.stringify({
+    description: 'patient: Jane Citizen. UMRN: A1234567',
+  })), 422);
+  assert.deepEqual(writes, []);
+});
+
+async function boardFixture(t, options = {}) {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-test-'));
+  const stopFile = join(dir, 'ESTOP');
+  const writes = [];
+  const upstream = createServer((req, res) => {
+    const cookie = req.headers.cookie;
+    if (req.url === '/api/me' && ['josh', 'other'].includes(cookie)) {
+      return res.end(JSON.stringify({ actorType: 'user', userId: cookie }));
+    }
+    if (req.url === '/api/auth/get-session' && ['josh-fallback', 'other-fallback'].includes(cookie)) {
+      return res.end(JSON.stringify({ user: { id: cookie.split('-')[0] } }));
+    }
+    if (['/api/me', '/api/auth/get-session', '/api/agents/me'].includes(req.url)) return res.writeHead(401).end('{}');
+    if (req.method !== 'GET') writes.push(req.url);
+    req.resume();
+    res.end('{}');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile,
+    boardKey: 'fixture-board', automationKey: 'fixture-automation', githubWebhookSecret: '', ...options,
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    proxy.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    stopFile, writes,
+    async send(route, headers = {}, method = 'POST', body = '{}') {
+      const res = await fetch('http://127.0.0.1:' + proxy.address().port + route, {
+        method, headers: { 'content-type': 'application/json', ...headers },
+        body: method === 'GET' ? undefined : body,
+      });
+      await res.text();
+      return res.status;
+    },
+  };
+}
