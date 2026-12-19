@@ -67,7 +67,7 @@ function fixtures(t, { age = HAS_AGE, git = HAS_GIT } = {}) {
     const src = path.join(root, 'src'); fs.mkdirSync(src);
     for (const n of SECRET_NAMES) fs.writeFileSync(path.join(src, n), 'data ' + n);
     const tgz = path.join(root, 'p.tar.gz');
-    spawnSync('tar', ['-czf', tgz, '-C', src, ...SECRET_NAMES]);
+    spawnSync('tar', ['-czf', 'p.tar.gz', '-C', src, ...SECRET_NAMES], { cwd: root });
     spawnSync('age', ['-e', '-r', pub, '-o', path.join(loc.paperclip, 'p.tar.gz.age'), tgz]);
     fs.rmSync(kf);
   }
@@ -204,13 +204,14 @@ test('CLI: null / non-object config is a clean usage error', async (t) => {
   }
 });
 
-test('symlink in restored paperclip archive is an integrity failure', { skip: !HAS_AGE }, async (t) => {
+// Windows (MSYS tar) stores the link as a plain copy, so there is no symlink to detect there.
+test('symlink in restored paperclip archive is an integrity failure', { skip: !HAS_AGE || process.platform === 'win32' }, async (t) => {
   const root = mk(t), tmpRoot = mk(t); const loc = path.join(root, 'pc'); fs.mkdirSync(loc);
   const kf = path.join(root, 'k.key'); spawnSync('age-keygen', ['-o', kf], { stdio: 'ignore' });
   const key = fs.readFileSync(kf, 'utf8').split('\n').find((l) => l.startsWith('AGE-SECRET-KEY-'));
   const pub = spawnSync('age-keygen', ['-y', kf]).stdout.toString().trim();
   const src = path.join(root, 'src'); fs.mkdirSync(src); fs.writeFileSync(path.join(src, 'a'), 'x'); fs.symlinkSync('a', path.join(src, 'ln'));
-  const tgz = path.join(root, 'p.tar.gz'); spawnSync('tar', ['-czf', tgz, '-C', src, 'a', 'ln']);
+  const tgz = path.join(root, 'p.tar.gz'); spawnSync('tar', ['-czf', 'p.tar.gz', '-C', src, 'a', 'ln'], { cwd: root });
   spawnSync('age', ['-e', '-r', pub, '-o', path.join(loc, 'p.tar.gz.age'), tgz]);
   const r = await runDrill({ locations: { paperclip: loc }, apply: true, tmpRoot, keyProvider: async () => key });
   assert.equal(r.kinds[0].ok, false); assert.equal(r.kinds[0].reason, 'integrity check failed'); tmpClean(tmpRoot);
