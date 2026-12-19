@@ -8,8 +8,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
-KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials")
+KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials", "renewals")
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
+EXPECTED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}")
+RENEWAL_KIND = {"card", "subscription", "renewal"}
 PAPERCLIP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -31,7 +33,9 @@ def load_registry():
         items = []
         paperclip_ids = set()
         checker_orders = set()
-        for path in sorted((REGISTRY / kind).iterdir()):
+        category = REGISTRY / kind
+        paths = [] if kind == "renewals" and not category.exists() else sorted(category.iterdir())
+        for path in paths:
             if path.suffix != ".json" or not ITEM_ID.fullmatch(path.stem):
                 raise ValueError(f"{path}: expected a JSON file with a stable ID")
             item = read_json(path)
@@ -42,16 +46,28 @@ def load_registry():
                 raise ValueError(f"{path}: missing name or source")
             allowed = {"name", "source"}
             allowed |= {
-                "agents": {"paperclipId", "status", "recovery"},
+                "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
                 "projects": {"paperclipId"},
                 "connections": {"owner", "signInMethod", "expiresOn", "clients"},
                 "credentials": {"owner", "signInMethod", "expiresOn"},
+                "renewals": {"kind", "owner", "expiresOn"},
                 "browser-routes": {"order", "testCadence", "lastTest"},
                 "mailboxes": {"dashboard"},
                 "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
             }.get(kind, set())
             if item.keys() - allowed:
                 raise ValueError(f"{path}: unknown fields")
+            if "expectedVersion" in item and (
+                not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
+            ):
+                raise ValueError(f"{path}: invalid expected version")
+            if kind == "renewals":
+                if item.get("kind") not in RENEWAL_KIND or not item.get("owner") or "expiresOn" not in item:
+                    raise ValueError(f"{path}: missing renewal metadata")
+                if item["kind"] == "card" and any(
+                    not re.fullmatch(r"[A-Za-z _-]+", value) for value in (path.stem, item["name"], item["owner"])
+                ):
+                    raise ValueError(f"{path}: card metadata must use labels without digits")
             if "paperclipId" in item:
                 value = item["paperclipId"]
                 if not isinstance(value, str) or not PAPERCLIP_ID.fullmatch(value) or value in paperclip_ids:
@@ -70,11 +86,11 @@ def load_registry():
             if kind in ("connections", "credentials"):
                 if not item.get("owner") or not item.get("signInMethod") or "expiresOn" not in item:
                     raise ValueError(f"{path}: missing connection or credential metadata")
-                if item["expiresOn"] is not None:
-                    if date.fromisoformat(item["expiresOn"]).isoformat() != item["expiresOn"]:
-                        raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
+            expires = item.get("expiresOn")
+            if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
+                raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
             items.append({"id": path.stem, **item})
-        if not items:
+        if not items and kind != "renewals":
             raise ValueError(f"Empty registry category: {kind}")
         if kind == "browser-routes":
             items.sort(key=lambda item: item["order"])
@@ -114,6 +130,21 @@ def credential_alerts(records, as_of):
     return alerts
 
 
+def hub_checks(registry):
+    # Only metadata needed by the Hub scheduler crosses the repository boundary.
+    return {
+        "agents": [
+            {"id": agent["id"], "expectedVersion": agent["expectedVersion"]}
+            for agent in registry["agents"] if "expectedVersion" in agent
+        ],
+        "expiries": [
+            {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
+            for category in ("credentials", "connections", "renewals")
+            for item in registry[category] if item["expiresOn"] is not None
+        ],
+    }
+
+
 def dashboard_item(kind, item):
     fields = ["id", "name"]
     if kind == "agents":
@@ -126,6 +157,8 @@ def dashboard_item(kind, item):
 
 
 def build(view, registry, rules_root=None, as_of=None):
+    if view == "hub-checks":
+        return hub_checks(registry)
     if view == "credential-expiries":
         return credential_alerts(registry["credentials"], as_of)
     if view == "fingerprints":
@@ -143,14 +176,14 @@ def build(view, registry, rules_root=None, as_of=None):
                 for item in items
                 if item.get("dashboard", True)
             ]
-            for kind, items in registry.items() if kind != "credentials"
+            for kind, items in registry.items() if kind not in ("credentials", "renewals")
         }
     return registry
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")

@@ -24,6 +24,12 @@ Each record needs a `name` and a `source`. Agent and project records can link to
   `python registry/build.py credential-expiries --as-of YYYY-MM-DD` emits
   due and overdue items for the Paperclip sweeper, with one stable key per
   credential and expiry date. The scheduler has yet to consume this output.
+- For JOSA-951, use `expectedVersion` on an agent record for its independently verified
+  desired version. Cards, subscriptions and other renewals belong in optional
+  `registry/renewals/` JSON records with `name`, `source`, `owner`, `kind` and `expiresOn`.
+  Card filenames, display names and owner labels must contain no digits. Keep all card
+  identifiers and secrets out of records. `python registry/build.py hub-checks` emits
+  the expiry date and stable ID, or the agent ID and expected version, for the Hub.
 - The ordered browser ladder is tool door, page fetch, cloud browser, PC
   agent browser and screen control. Each entry declares daily test
   cadence. Check-in evidence and scheduling remain with the runtime owner.

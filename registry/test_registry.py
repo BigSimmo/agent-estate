@@ -57,6 +57,23 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(build.credential_alerts(records, date(2026, 12, 20))[1:], alerts)
         self.assertNotIn("credentials", build.build("dashboard", build.load_registry()))
 
+    def test_hub_checks_use_qualified_ids_and_only_export_required_metadata(self):
+        item = {"id": "example", "name": "Example", "owner": "example", "expiresOn": "2027-01-02"}
+        actual = build.hub_checks({
+            "agents": [{"id": "missing"}, {"id": "expected", "expectedVersion": "v1", "name": "Shown elsewhere"}],
+            "credentials": [item, {**item, "id": "unknown", "expiresOn": None}],
+            "connections": [item],
+            "renewals": [{**item, "kind": "card"}],
+        })
+        self.assertEqual(actual, {
+            "agents": [{"id": "expected", "expectedVersion": "v1"}],
+            "expiries": [
+                {"id": "credentials:example", "expiresOn": "2027-01-02"},
+                {"id": "connections:example", "expiresOn": "2027-01-02"},
+                {"id": "renewals:example", "expiresOn": "2027-01-02"},
+            ],
+        })
+
     def test_cli_writes_utf8_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "output.json"
