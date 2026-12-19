@@ -14,6 +14,21 @@ export const DIRECTORY_KEY = 'schedule-directory';
 export const MAX_CREATES_PER_PASS = 5;
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
+const EDGE_INBOX_JOB = 'edge-hub-inbox-drain';
+
+export async function readEdgeInboxEvidence(nowMs, request = fetch) {
+  try {
+    const response = await request('https://edge.joshsimpson.me/health', {
+      redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store',
+    });
+    if (!response.ok) return undefined;
+    const body = await response.json();
+    const timestamp = typeof body.inboxDrainCompletedAt === 'string' ? Date.parse(body.inboxDrainCompletedAt) : NaN;
+    if (body.service === 'josh-edge-hub' && body.ok === true &&
+        Number.isFinite(timestamp) && timestamp <= nowMs + 60_000) return timestamp;
+  } catch { /* no current evidence */ }
+  return undefined;
+}
 
 export function loadRegister(file) {
   const reg = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -127,15 +142,23 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
  * `issues` are the sweeper's open issues. Returns a report; never throws for a single failed write.
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
-  nowMs, dryRun, selfEvidence = {}, writerKey = true }) {
+  nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch }) {
   const report = { checked: 0, stale: [], created: [], updated: [], closed: [], overviewWritten: false, failures: [], skipped: null };
   if (!hubIssueId) { report.skipped = 'hub issue not found'; return report; }
-  const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`);
-  if (doc.statusCode !== 200) { report.skipped = `Schedule directory unreadable (HTTP ${doc.statusCode})`; return report; }
-  const directory = parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '');
-  // An empty or unparseable directory would make every active job look stale at once: skip instead.
-  if (directory.size === 0) { report.skipped = 'Schedule directory has no parseable evidence rows'; return report; }
-  const results = evaluateJobs(register, directory, nowMs, selfEvidence);
+  const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`)
+    .catch(() => ({ statusCode: 0 }));
+  const directory = doc.statusCode === 200
+    ? parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '') : new Map();
+  const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
+  // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
+  directory.delete(EDGE_INBOX_JOB);
+  const directoryProblem = doc.statusCode !== 200 ? `Schedule directory unreadable (HTTP ${doc.statusCode})`
+    : directory.size === 0 ? 'Schedule directory has no parseable evidence rows' : null;
+  if (directoryProblem && !edgeJob) { report.skipped = directoryProblem; return report; }
+  if (directoryProblem) report.directoryProblem = directoryProblem;
+  const observed = directoryProblem ? { ...register, jobs: [edgeJob] } : register;
+  const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
+  const results = evaluateJobs(observed, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
@@ -183,6 +206,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).` })));
     }
   }
+  if (directoryProblem) return report;
+
   // Issues for ids no longer in the register are closed too.
   for (const [id, open] of existing) {
     if (byId.has(id)) continue;
