@@ -61,3 +61,7 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 - [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
 
 Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.
+
+## Cloudflare export (JOSA-1102)
+
+`CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b | --repos-file FILE] [--dry-run]` reads Cloudflare with GET requests only and writes one sorted JSON file per area under `registry/cloudflare/` (accounts, zones, dns, access, workers, pages, r2). Any field whose name contains secret, token, key, password or value is stripped recursively; TXT record content is omitted. It prints the I71 list (Workers and Pages projects with no linked GitHub repo, or whose repo is not in the `--repos` list) as JSON on stdout. Workers expose no repo link in the API, so a Worker counts as linked only if it has a `github:owner/name` tag. Tests: `node --test registry/test-cloudflare-export.mjs`.

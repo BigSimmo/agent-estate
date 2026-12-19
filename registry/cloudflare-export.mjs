@@ -1,0 +1,160 @@
+#!/usr/bin/env node
+// Read-only Cloudflare inventory export (JOSA-1102). GET requests only.
+// Usage: CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b,c | --repos-file FILE] [--dry-run]
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const BASE = "https://api.cloudflare.com/client/v4";
+const SECRET_KEY = /secret|token|key|password|value/i;
+
+export function stripSecrets(v) {
+  if (Array.isArray(v)) return v.map(stripSecrets);
+  if (v && typeof v === "object") {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) if (!SECRET_KEY.test(k)) out[k] = stripSecrets(val);
+    return out;
+  }
+  return v;
+}
+
+export function createClient({ fetch: fetchImpl = globalThis.fetch, token }) {
+  if (!token) throw new Error("CLOUDFLARE_API_TOKEN is not set");
+  async function request(method, p, params = {}) {
+    if (String(method).toUpperCase() !== "GET") throw new Error(`Refusing non-GET request (${method}); this exporter is read-only`);
+    const url = new URL(BASE + p);
+    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+    const res = await fetchImpl(url.toString(), { method: "GET", headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+    let body = null;
+    try { body = await res.json(); } catch { /* handled below */ }
+    if (!res.ok || !body || body.success === false) {
+      const msg = (body?.errors || []).map((e) => e.message).join("; ") || "no detail";
+      throw new Error(`Cloudflare GET ${p} failed: HTTP ${res.status}: ${msg}`);
+    }
+    return body;
+  }
+  async function list(p, params = {}, pick = (r) => r) {
+    const all = [];
+    for (let page = 1; page <= 1000; page++) {
+      const body = await request("GET", p, { ...params, page, per_page: 50 });
+      all.push(...(pick(body.result) || []));
+      const total = body.result_info?.total_pages ?? 1;
+      if (page >= total) break;
+    }
+    return all;
+  }
+  return { request, list };
+}
+
+const byKey = (...keys) => (a, b) => {
+  for (const k of keys) {
+    const x = String(a[k] ?? ""), y = String(b[k] ?? "");
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+};
+function sortKeys(v) {
+  if (Array.isArray(v)) return v.map(sortKeys);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])]));
+  return v;
+}
+const render = (v) => JSON.stringify(sortKeys(v), null, 2) + "\n";
+const githubTag = (tags) => {
+  const t = (tags || []).find((x) => /^github:/i.test(x));
+  return t ? t.slice(7) : null;
+};
+const repoName = (full) => (full ? full.split("/").pop() : null);
+
+export async function runExport({ fetch, token, outDir = "registry/cloudflare", repos = null, dryRun = false }) {
+  const c = createClient({ fetch, token });
+  const accounts = (await c.list("/accounts")).map((a) => ({ id: a.id, name: a.name }));
+  const zones = (await c.list("/zones")).map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id ?? null }));
+
+  const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [];
+  for (const z of zones) {
+    for (const r of await c.list(`/zones/${z.id}/dns_records`)) {
+      const rec = { zone: z.name, type: r.type, name: r.name, proxied: r.proxied ?? null, ttl: r.ttl ?? null };
+      if (r.type !== "TXT") rec.content = r.content; // TXT content can carry tokens
+      dns.push(rec);
+    }
+    for (const r of await c.list(`/zones/${z.id}/workers/routes`)) {
+      if (r.script) (routesByScript[r.script] ||= []).push(r.pattern);
+    }
+  }
+  for (const a of accounts) {
+    for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
+      const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
+        stripSecrets({ name: p.name, decision: p.decision, include: p.include, exclude: p.exclude, require: p.require })
+      ).sort(byKey("name"));
+      access.push({ account: a.name, name: app.name, domain: app.domain, policies });
+    }
+    for (const s of await c.list(`/accounts/${a.id}/workers/scripts`)) {
+      const name = s.id || s.name;
+      workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
+    }
+    for (const p of await c.list(`/accounts/${a.id}/pages/projects`)) {
+      const cfg = p.source?.config;
+      pages.push({ account: a.name, name: p.name, repo: cfg?.owner && cfg?.repo_name ? `${cfg.owner}/${cfg.repo_name}` : null });
+    }
+    for (const b of await c.list(`/accounts/${a.id}/r2/buckets`, {}, (r) => r?.buckets)) r2.push({ account: a.name, name: b.name });
+  }
+
+  const files = {
+    "accounts.json": accounts.sort(byKey("name", "id")),
+    "zones.json": zones.sort(byKey("name")),
+    "dns.json": dns.sort(byKey("zone", "type", "name", "content")),
+    "access.json": access.sort(byKey("account", "name", "domain")),
+    "workers.json": workers.sort(byKey("account", "name")),
+    "pages.json": pages.sort(byKey("account", "name")),
+    "r2.json": r2.sort(byKey("account", "name")),
+  };
+  for (const k of Object.keys(files)) files[k] = stripSecrets(files[k]);
+
+  const known = repos ? new Set(repos.map((r) => r.toLowerCase())) : null;
+  const i71 = [];
+  for (const [kind, items] of [["worker", workers], ["pages", pages]]) {
+    for (const it of items) {
+      if (!it.repo) i71.push({ kind, account: it.account, name: it.name, reason: "no-linked-repo" });
+      else if (known && !known.has(repoName(it.repo).toLowerCase())) i71.push({ kind, account: it.account, name: it.name, repo: it.repo, reason: "repo-not-in-list" });
+    }
+  }
+  i71.sort(byKey("kind", "account", "name"));
+
+  const written = [];
+  if (!dryRun) {
+    fs.mkdirSync(outDir, { recursive: true });
+    for (const [f, data] of Object.entries(files)) {
+      const text = render(data);
+      const p = path.join(outDir, f);
+      if (!fs.existsSync(p) || fs.readFileSync(p, "utf8") !== text) fs.writeFileSync(p, text);
+      written.push(p);
+    }
+  }
+  const summary = Object.fromEntries(Object.entries(files).map(([f, d]) => [f.replace(".json", ""), d.length]));
+  return { summary, i71, written, dryRun };
+}
+
+function parseArgs(argv) {
+  const o = { dryRun: false, outDir: "registry/cloudflare", repos: null };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--dry-run") o.dryRun = true;
+    else if (a === "--out-dir") o.outDir = argv[++i];
+    else if (a === "--repos") o.repos = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    else if (a === "--repos-file") o.repos = fs.readFileSync(argv[++i], "utf8").split(/[\s,]+/).filter(Boolean);
+    else throw new Error(`Unknown argument: ${a}`);
+  }
+  return o;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const o = parseArgs(process.argv.slice(2));
+    const r = await runExport({ ...o, token: process.env.CLOUDFLARE_API_TOKEN });
+    console.error(`${o.dryRun ? "DRY RUN (nothing written): " : `Wrote ${r.written.length} files to ${o.outDir}: `}${JSON.stringify(r.summary)}`);
+    console.log(JSON.stringify(r.i71, null, 2));
+  } catch (e) {
+    console.error(String(e.message));
+    process.exit(1);
+  }
+}
