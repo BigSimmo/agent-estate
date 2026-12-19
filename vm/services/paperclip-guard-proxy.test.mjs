@@ -2,9 +2,12 @@
 // sensitive-patterns.json staged under vm/services/vendor/ (excluded from the deployment snapshot).
 // Without them it is skipped. The validator test is portable.
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import {
   findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
   textHasValidProof,
@@ -282,6 +285,157 @@ test('guard refuses agent status changes on cancelled/done issues and lets the b
   assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
 });
 
+test('unset and empty board user ID warn and preserve authenticated board access', { skip: !vendorStaged }, async (t) => {
+  const previous = process.env.PAPERCLIP_BOARD_USER_ID;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PAPERCLIP_BOARD_USER_ID;
+    else process.env.PAPERCLIP_BOARD_USER_ID = previous;
+  });
+  const warning = t.mock.method(console, 'warn', () => {});
+  for (const value of [undefined, '']) {
+    if (value === undefined) delete process.env.PAPERCLIP_BOARD_USER_ID;
+    else process.env.PAPERCLIP_BOARD_USER_ID = value;
+    const { send } = await boardFixture(t);
+    assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
+  }
+  assert.equal(warning.mock.calls.filter(({ arguments: args }) => String(args[0]).includes('PAPERCLIP_BOARD_USER_ID')).length, 2);
+});
+
+test('configured board identity preserves the root-only ESTOP clear path', { skip: !vendorStaged }, async (t) => {
+  const { send, stopFile, writes } = await boardFixture(t, { boardUserId: 'josh' });
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other' }, 'GET'), 403);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh-fallback' }, 'GET'), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other-fallback' }, 'GET'), 403);
+  writeFileSync(stopFile, 'synthetic stop');
+  for (const headers of [{ cookie: 'josh' }, { cookie: 'other' }, { authorization: 'Bearer fixture-board' }]) {
+    assert.equal(await send('/api/board-api-keys', headers), 423);
+    assert.equal(await send('/api/admin/estop/clear', headers), 423);
+  }
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }, 'GET'), 200);
+  assert.deepEqual(writes, []);
+  // Simulate the existing administrator command against this disposable marker.
+  unlinkSync(stopFile);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'josh' }), 200);
+  assert.equal(await send('/api/board-api-keys', { cookie: 'other' }), 403);
+  assert.deepEqual(writes, ['/api/board-api-keys']);
+});
+
+test('board and automation credentials use the timing-safe comparison from PR 54', { skip: !vendorStaged }, async (t) => {
+  const { send, stopFile } = await boardFixture(t, { boardUserId: 'josh' });
+  const source = readFileSync(new URL('./paperclip-guard-proxy.mjs', import.meta.url), 'utf8');
+  assert.match(source, /presented\.length === expected\.length && timingSafeEqual\(presented, expected\)/);
+  assert.match(source, /matchesKey\(token, opts\.boardKey\)/);
+  assert.match(source, /matchesKey\(token, opts\.automationKey\)/);
+  assert.equal(await send('/api/board-api-keys', { authorization: 'Bearer fixture-board' }, 'GET'), 200);
+  for (const candidate of ['fixture-boar', 'fixture-b0ard']) {
+    assert.equal(await send('/api/board-api-keys', { authorization: 'Bearer ' + candidate }, 'GET'), 403);
+  }
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automation' }), 200);
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automati0n' }), 423);
+  assert.equal(await send('/api/issues/fixture/release', { authorization: 'Bearer fixture-automatio' }), 423);
+});
+
+test('guard requires inspectable payloads and retains PHI screening for authenticated board writes', { skip: !vendorStaged }, async (t) => {
+  const { send, writes, payloads, upgradeStatus } = await boardFixture(t, { boardUserId: 'josh' });
+  const cookie = 'josh';
+  assert.equal(await send('/api/board-api-keys', { cookie, 'content-type': 'text/plain' }, 'POST', '{}'), 415);
+  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', '[]'), 400);
+  assert.equal(await send('/api/board-api-keys', { cookie, 'content-encoding': 'gzip' }), 415);
+  assert.equal(await upgradeStatus(), 403);
+  assert.deepEqual(writes, []);
+  const sensitive = { description: 'patient: Jane Citizen. UMRN: A1234567' };
+  assert.equal(await send('/api/board-api-keys', { cookie }, 'POST', JSON.stringify(sensitive)), 200);
+  assert.equal(await send('/mcp', { cookie }, 'POST', JSON.stringify({
+    method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: sensitive.description } },
+  })), 200);
+  const masked = '[patient details removed]. [patient details removed]';
+  assert.deepEqual(payloads, [
+    { description: masked },
+    { method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: masked } } },
+  ]);
+});
+
+test('WebSocket upgrade is forwarded only for GET on the live-events path', { skip: !vendorStaged }, async (t) => {
+  const { upgradeStatus } = await boardFixture(t, { boardUserId: 'josh' });
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws', 'GET'), 101);
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws', 'POST'), 403);
+  assert.equal(await upgradeStatus('/api/companies/c1/events/ws/extra', 'GET'), 403);
+  assert.equal(await upgradeStatus('/api/companies/c1/events', 'GET'), 403);
+  assert.equal(await upgradeStatus('/api/board-api-keys', 'GET'), 403);
+  assert.equal(await upgradeStatus('/', 'GET'), 403);
+});
+
+test('a rejected upgrade handles a socket error while sending the response', { skip: !vendorStaged }, async () => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const proxy = createGuardProxyServer({ boardUserId: 'josh' });
+  const socket = new EventEmitter();
+  socket.end = () => socket.emit('error', new Error('synthetic reset'));
+  socket.destroy = () => { socket.destroyed = true; };
+  proxy.emit('upgrade', {}, socket);
+  assert.equal(socket.destroyed, true);
+});
+
+async function boardFixture(t, options = {}) {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-test-'));
+  const stopFile = join(dir, 'ESTOP');
+  const writes = [];
+  const payloads = [];
+  const upstream = createServer(async (req, res) => {
+    const cookie = req.headers.cookie;
+    if (req.url === '/api/me' && ['josh', 'other'].includes(cookie)) {
+      return res.end(JSON.stringify({ actorType: 'user', userId: cookie }));
+    }
+    if (req.url === '/api/auth/get-session' && ['josh-fallback', 'other-fallback'].includes(cookie)) {
+      return res.end(JSON.stringify({ user: { id: cookie.split('-')[0] } }));
+    }
+    if (['/api/me', '/api/auth/get-session', '/api/agents/me'].includes(req.url)) return res.writeHead(401).end('{}');
+    if (req.method !== 'GET') {
+      writes.push(req.url);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      payloads.push(JSON.parse(Buffer.concat(chunks)));
+    }
+    res.end('{}');
+  });
+  upstream.on('upgrade', (_req, sock) => { sock.on('error', () => {}); sock.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'); });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile,
+    boardKey: 'fixture-board', automationKey: 'fixture-automation', githubWebhookSecret: '', ...options,
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    proxy.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    stopFile, writes, payloads,
+    upgradeStatus(path = '/', method = 'GET') {
+      return new Promise((resolve, reject) => {
+        const req = request({
+          hostname: '127.0.0.1', port: proxy.address().port, path, method,
+          headers: { connection: 'Upgrade', upgrade: 'websocket' },
+        }, res => { res.resume(); resolve(res.statusCode); });
+        req.on('upgrade', (res, sock) => { sock.destroy(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.end();
+      });
+    },
+    async send(route, headers = {}, method = 'POST', body = '{}') {
+      const res = await fetch('http://127.0.0.1:' + proxy.address().port + route, {
+        method, headers: { 'content-type': 'application/json', ...headers },
+        body: method === 'GET' ? undefined : body,
+      });
+      await res.text();
+      return res.status;
+    },
+  };
+}
+
 // JOSA-1037 (from PR 54): timing-safe keys, no spoofable agent header, board role bound to the owner id.
 async function authHarness(t, serverOptions = {}) {
   const { mkdtempSync, rmSync } = await import('node:fs');
@@ -363,7 +517,7 @@ test('keys compare exactly (timing-safe) and a spoofed agent-id header grants no
   assert.equal(seen[0].headers['x-paperclip-agent-id'], undefined);
 });
 
-test('ESTOP freezes non-board writes, review-base board access is unchanged, and there is no HTTP clear route', {
+test('ESTOP freezes every write including board, reads stay open, and there is no HTTP clear route', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { writeFileSync } = await import('node:fs');
@@ -374,8 +528,10 @@ test('ESTOP freezes non-board writes, review-base board access is unchanged, and
     assert.equal((await call(headers, 'POST', '/api/admin/estop/clear')).status, 423);
   }
   assert.equal((await call({ cookie: 'someone-else' }, 'POST', '/api/admin/estop/clear')).status, 423);
-  assert.equal((await call({ cookie: 'owner-1' })).status, 200);
-  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 200);
+  // JOSA-1037 hardening: board writes are frozen too; only the root-only VM command clears the marker.
+  assert.equal((await call({ cookie: 'owner-1' })).status, 423);
+  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 423);
+  assert.equal((await call({ cookie: 'owner-1' }, 'GET', '/api/me')).status, 200);
 });
 
 test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', {
