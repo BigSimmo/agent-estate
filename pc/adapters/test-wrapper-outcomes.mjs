@@ -415,6 +415,10 @@ for (const [name, output, pending, tray] of [
 }
 
 for (const [name, output, pending] of [
+  ["stalled progress with no deadline",
+    { pending: true, lastSig: "unchanged", lastYielded: true, yieldDeadline: null },
+    { lastSig: "unchanged", unchangedSince: Date.now() - 3 * 3600_000,
+      startedAt: new Date(Date.now() - 4 * 3600_000).toISOString() }],
   ["past the yielded deadline and grace", { pending: true, lastSig: "yield", lastYielded: true, yieldDeadline: Math.floor(Date.now() / 1000) - 700 }, { lastSig: "yield", unchangedSince: Date.now() - 900_000 }],
   ["gateway restarted", { lost: true, reason: "gateway_restarted" }],
   ["gateway error", { gatewayError: true, ok: false }],

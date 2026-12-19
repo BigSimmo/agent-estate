@@ -85,11 +85,31 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 - **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
 - **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.
 
+## Human status decisions are final for agents (JOSA-804, 19 Dec 2026)
+
+A board user cancelled JOSA-804 with a comment; the comment woke the assigned agent, Paperclip core moved
+the issue to `in_progress` for that run, and the run report set it back to `blocked`. Three layers now stop this:
+
+- **Guard proxy** (`vm/services/paperclip-guard-proxy.mjs`): a non-board key (agent or automation) cannot change
+  the `status` of a `cancelled`/`done` issue, cannot override a board user's latest `cancelled`/`done` decision
+  (read from the issue activity with the board key), and cannot check out a `cancelled`/`done` issue. Refusals are HTTP 409
+  `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
+  change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
+- **Run reports** (`pc/adapters/paperclip-run-helper.mjs` `reportRunResult`): before writing `blocked`, `done` or
+  `in_review`, the adapter reads the issue activity. If a board user's latest status decision is `cancelled`/`done`,
+  or a board user changed the status after the run started, the result is posted as a comment only. A server or
+  network error on the activity read blocks only the `blocked` write; a 401/403/404 leaves the check to the proxy.
+- **Comment wakes**: waking the assignee on a comment, and moving a cancelled issue to `in_progress` for that run,
+  is Paperclip core behaviour, not code in this repository. The lease sidecar already admits only `todo` issues
+  (legacy claims) or `in_progress` server-created runs, so it never checks out a cancelled/done issue itself; the
+  two layers above keep the human's decision. A core-reopened issue can still be left `in_progress` until a
+  board user or the sweeper tidies it.
+
 ## Import exclusions
 
-Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. The proxy still uses its installed vendor dependency. This list is kept in line with `AGENTS.md`: do not import excluded host-specific scripts unless explicitly approved.
+Runtime state, credentials, logs, databases, backups and host-specific code are outside this snapshot. Some tracked scripts contain host-specific settings; review those settings before sharing or deploying a copy. The proxy still uses its installed vendor dependency. This list is kept in line with `AGENTS.md`: do not import excluded host-specific scripts unless explicitly approved.
 
-The following source paths were omitted because they refer to private infrastructure. Each was checked absent from the repository on 19 Dec 2026.
+The deployment table includes the tracked Hermes Cloud adapter. The following source paths were omitted because they refer to private infrastructure. Each was checked absent from the repository on 19 Dec 2026.
 
 - `pc/bridges/cf-worker/src/index.js`
 - `pc/bridges/notion-to-hermes-cloud.py`

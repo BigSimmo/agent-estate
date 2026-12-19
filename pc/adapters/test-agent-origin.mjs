@@ -16,10 +16,14 @@ test("ordinary agent-origin work now runs", () => {
     "Fix the failing test in pc/adapters and open a PR",
     "Check the health of the Paperclip VM and report",
     "Draft a reply to the referral tracker question",
+    // 19 Dec 2026: bare mentions of non-core words no longer refuse.
+    "delete the old logs and the merged branch",
+    "rotate the api key and update the token docs",
+    "buy time by caching; pay attention to credit limits",
   ]) assert.equal(agentOriginRefusal(t, agent), null, t);
 });
 
-test("agent-origin vital-set requests are refused, with the reason", () => {
+test("agent-origin core hard-line requests are refused, with the reason", () => {
   for (const [t, hit] of [
     ["Please delete the backups folder", "delete"],
     ["run rm -rf /data/old", "delete"],
@@ -32,7 +36,7 @@ test("agent-origin vital-set requests are refused, with the reason", () => {
     const r = agentOriginRefusal(t, agent);
     assert.ok(r, t);
     assert.ok(vitalActionsIn(t).includes(hit), `${t} -> ${hit}`);
-    assert.match(r, /vital-set action/);
+    assert.match(r, /core hard-line action/);
   }
 });
 

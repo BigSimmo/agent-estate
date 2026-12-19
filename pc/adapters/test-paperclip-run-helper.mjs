@@ -618,7 +618,60 @@ test("blocked disposition preserves unblockDescriptor", async () => {
   });
 });
 
-test("hasSensitiveContent allows WA Health text and policy prose while blocking WA Health mail addresses, patient IDs, and secrets", () => {
+// JOSA-804 (19 Dec 2026): a board cancel + comment woke the agent; core moved the issue to in_progress
+// and the run report re-blocked it. Run reports never override the human's status decision.
+for (const [name, activity, runStartedAt, expectBlock] of [
+  ["does not re-block an issue the human cancelled (core reopened it on the comment wake)",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:34:34Z", details: { status: "cancelled" } },
+     { action: "issue.updated", actorType: "agent", createdAt: "2026-12-19T03:30:00Z", details: { status: "blocked" } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["does not re-block an issue the human marked done",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-18T01:00:00Z", details: { changes: { status: { from: "blocked", to: "done" } } } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["does not override a human status change made after the run started",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:45:00Z", details: { status: "todo" } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["fails closed for blocked when the activity cannot be read", { status: 503 }, Date.parse("2026-12-19T03:39:00Z"), false],
+  ["still blocks when the human's last change predates the run and was not terminal",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:00:00Z", details: { status: "todo" } }],
+    Date.parse("2026-12-19T03:39:00Z"), true],
+]) {
+  test(`run report ${name}`, async () => {
+    const issue = makeBaseIssue();
+    await withMockPaperclip((method, url) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}/activity`) return Array.isArray(activity) ? { body: activity } : activity;
+      if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "blocked" } };
+      if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { status: 201, body: { id: "c1" } };
+      return { status: 404, body: { error: "unexpected" } };
+    }, async (requests) => {
+      const ok = await reportRunResult(issue, "[openclaw-local] Run reported blocked (model):\nSTATUS: blocked", "blocked",
+        { agentName: "openclaw-local", runStartedAt });
+      assert.equal(ok, true);
+      assert.deepEqual(statuses(requests), expectBlock ? ["blocked"] : []);
+      const comments = writes(requests).filter((r) => r.method === "POST" && r.url.endsWith("/comments"));
+      assert.equal(comments.length, expectBlock ? 0 : 1);
+      if (!expectBlock) assert.match(comments[0].body.body, /Run reported blocked/);
+    });
+  });
+}
+
+test("run report does not mark done over a human cancel", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/activity`) {
+      return { body: [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:34:34Z", details: { status: "cancelled" } }] };
+    }
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { status: 201, body: { id: "c1" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    assert.equal(await reportRunResult(issue, `[codex] Finished\n${PROOF}`, "done"), true);
+    assert.deepEqual(statuses(requests), []);
+  });
+});
+
+test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
   assert.deepEqual(
     hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
     { blocked: false, reason: null },
@@ -627,13 +680,23 @@ test("hasSensitiveContent allows WA Health text and policy prose while blocking 
     hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
     { blocked: false, reason: null },
   );
-  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, true);
-  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, true);
+  // Josh, 19 Dec 2026: health.wa.gov.au mentions and a bare UMRN no longer block dispatch.
+  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
+  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
+  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
+  assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  // A UMRN/MRN next to a likely patient name stays refused.
+  for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+    "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
+    // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
+    "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
+    "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567", "Mary-Jane Smith MRN 12345678", "Anna Smith-Jones UMRN 1234567",
+    "Smith-Jones, Anna UMRN 1234567"]) {
+    assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
+  }
   assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
-  // Josh, 13 Dec 2026 (ai-rules PR 336): the bare "WA Health" label passes; identifiers and health.wa.gov.au addresses still block.
   assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, false);
   assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, true);
   assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
 });
 

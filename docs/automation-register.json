@@ -1,0 +1,565 @@
+{
+  "version": 1,
+  "updated": "2026-12-19",
+  "timezoneNote": "Crons are standard 5-field; tz says how to read them. 'unknown' means not verified; the checker skips jobs whose maxGapMinutes is unknown.",
+  "hubIssue": "JOSA-770",
+  "aliasNote": "aliases: labels as they appear in the live JOSA-770 Schedule directory documents (16-hex source id or job name). The checker matches the id or any alias, case-insensitive.",
+  "jobs": [
+    {
+      "id": "codex-weekly-atlas-review",
+      "aliases": [
+        "f03cd94b7614f305",
+        "Weekly AI Productivity Atlas review"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "0 8 * * 1",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Weekly Atlas review (PC-only; needs local Codex)",
+      "maxGapMinutes": 11520,
+      "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+      "status": "active",
+      "undo": "Pause the automation in Codex app > Automations",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-atlas-tuesday-recovery",
+      "aliases": [
+        "dd3916574d959961",
+        "Atlas · Tuesday recovery check"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "0 8 * * 2",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Atlas Tuesday recovery pass",
+      "maxGapMinutes": 11520,
+      "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+      "status": "active",
+      "undo": "Pause the automation in Codex app > Automations",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-fleet-automation-register",
+      "aliases": [
+        "c0806f4859bc2f20",
+        "Refresh the fleet automation register"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "35 9 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Fills JOSA-770 Automation Hub documents daily (PC-only)",
+      "maxGapMinutes": 1560,
+      "evidence": "JOSA-770 'Overview' document revision time",
+      "status": "active",
+      "undo": "Pause the automation in Codex app > Automations",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-agent-instructions-paperclip-reconciliation",
+      "aliases": [
+        "ac8bf97f37f3a215",
+        "Agent instructions · Paperclip reconciliation"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "40 8 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Reconcile agent instructions with Paperclip",
+      "maxGapMinutes": 1560,
+      "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+      "status": "active",
+      "undo": "Pause the automation in Codex app > Automations",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-refresh-local-chats",
+      "aliases": [
+        "5effff4f68ebd663",
+        "Refresh Local Chats"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "0 */4 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Refresh Local Chats every 4 hours",
+      "maxGapMinutes": 360,
+      "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+      "status": "active",
+      "undo": "Pause the automation in Codex app > Automations",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-cloudflare-paperclip-health-alerts",
+      "aliases": [
+        "11b8b21e17b57a48",
+        "Cloudflare recovery and Paperclip health alerts"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "0 */4 * * *",
+        "tz": "unknown"
+      },
+      "purpose": "Cloudflare recovery / Paperclip health alerts (4h)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "paused",
+      "undo": "Already paused; resume in Codex app > Automations only if still wanted",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-hermes-pc-link-verification",
+      "aliases": [
+        "50c90081276ae6e9",
+        "Hermes PC link · 24-hour verification JOSA-706"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "Hermes PC link verification (24h)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "paused",
+      "undo": "Already paused",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-openclaw-josa-197-idle-window",
+      "aliases": [
+        "8932e19db6900b07",
+        "OpenClaw JOSA-197 next idle window"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "OpenClaw JOSA-197 idle window",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "paused",
+      "undo": "Already paused",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "codex-retry-remember-dispatch",
+      "aliases": [
+        "7b20717a75cb2650",
+        "Retry the 1,000-chat Remember dispatch every 30 minutes"
+      ],
+      "owner": "codex",
+      "host": "codex-automation",
+      "schedule": {
+        "cron": "*/30 * * * *",
+        "tz": "unknown"
+      },
+      "purpose": "Retry Remember dispatch (30m)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "paused",
+      "undo": "Already paused",
+      "source": "seen on PC 19 Dec 2026"
+    },
+    {
+      "id": "edge-hub-inbox-drain",
+      "owner": "paperclip-ops",
+      "host": "cloudflare",
+      "schedule": {
+        "cron": "*/5 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Drain the Edge Hub inbox and report entries stalled without delivery attempts",
+      "maxGapMinutes": 30,
+      "evidence": "Worker /health inboxDrainCompletedAt, observed by the sweeper",
+      "status": "active",
+      "undo": "Roll back josh-edge-hub to the previous Worker version",
+      "source": "BigSimmo/cloudflare-edge-hub src/index.ts scheduled handler"
+    },
+    {
+      "id": "paperclip-sweeper",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/5 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed)",
+      "maxGapMinutes": 30,
+      "evidence": "sweeper-state lastSweepAt (reported by the automation checker itself)",
+      "status": "active",
+      "undo": "Stop the paperclip-sweeper service on the VM, or set the cloud ESTOP (PAPERCLIP_STALE_LOCK_RELEASE=off disables only the lock release)",
+      "source": "vm/services/paperclip-sweeper.mjs (intervalMs = 5 min)"
+    },
+    {
+      "id": "paperclip-spend-meter",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 7 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold",
+      "maxGapMinutes": 1560,
+      "evidence": "Sweeper lastSpendAt after Paperclip document readback and alert reconciliation",
+      "status": "active",
+      "undo": "Remove PAPERCLIP_SPEND_HUB_ISSUE_ID from the sweeper environment"
+    },
+    {
+      "id": "paperclip-morning-brief",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 7 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up)",
+      "maxGapMinutes": 1560,
+      "evidence": "Daily brief issue document morning-brief-<YYYY-MM-DD>",
+      "status": "active",
+      "undo": "Unset PAPERCLIP_DAILY_BRIEF_ISSUE_ID for the sweeper",
+      "source": "vm/services/paperclip-sweeper.mjs"
+    },
+    {
+      "id": "paperclip-weekly-done-spot-audit",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 9 * * 0",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Weekly 10% Done spot-audit notification (sweeper)",
+      "maxGapMinutes": 11520,
+      "evidence": "sweeper state lastSpotAuditDate",
+      "status": "active",
+      "undo": "Stop the paperclip-sweeper service",
+      "source": "vm/services/paperclip-sweeper.mjs"
+    },
+    {
+      "id": "paperclip-automation-checker",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/30 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes the Overview",
+      "maxGapMinutes": 90,
+      "evidence": "sweeper state lastAutomationCheckAt",
+      "status": "active",
+      "undo": "Set PAPERCLIP_AUTOMATION_CHECK=off for the sweeper",
+      "source": "vm/services/paperclip-automation-checker.mjs"
+    },
+    {
+      "id": "paperclip-wa-health-trim-dry-run",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "10 20 * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unit journal",
+      "status": "paused",
+      "undo": "Timer not installed; nothing to undo",
+      "source": "vm/services/paperclip-wa-health-trim.timer"
+    },
+    {
+      "id": "gha-ai-rules-agent-approved-merge",
+      "aliases": [
+        "b9a66de91059aaa6",
+        "GitHub · ai-rules b9a66de91059aaa6"
+      ],
+      "owner": "github-actions",
+      "host": "github-actions",
+      "schedule": {
+        "cron": "*/15 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Bounded retry for the agent-approved merge workflow (ai-rules)",
+      "maxGapMinutes": 120,
+      "evidence": "GitHub Actions run list for agent-approved-merge.yml",
+      "status": "active",
+      "undo": "Disable the workflow in the ai-rules Actions tab or revert the schedule line",
+      "source": "ai-rules .github/workflows/agent-approved-merge.yml"
+    },
+    {
+      "id": "gha-openclaw-hermes-backup-checks",
+      "aliases": [
+        "077a9f6bb5ff1a55",
+        "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+      ],
+      "owner": "github-actions",
+      "host": "github-actions",
+      "schedule": {
+        "cron": "23 2 * * 1",
+        "tz": "UTC"
+      },
+      "purpose": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
+      "maxGapMinutes": 11520,
+      "evidence": "GitHub Actions run list for backup-checks.yml",
+      "status": "active",
+      "undo": "Disable the workflow or revert the schedule line",
+      "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
+    },
+    {
+      "id": "pc-josh-ai-rules-daily-check",
+      "aliases": [
+        "e48a50b6600e5a04",
+        "Josh AI rules daily check"
+      ],
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "daily + guard tripwire every 15 min",
+        "tz": "unknown"
+      },
+      "purpose": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
+      "maxGapMinutes": 1560,
+      "evidence": "daily-rules-check.log; tripwire last-run within 180 min",
+      "status": "active",
+      "undo": "Disable-ScheduledTask 'Josh AI rules daily check'",
+      "source": "ai-rules daily-rules-check.ps1, MAINTENANCE.md; exact trigger unverified"
+    },
+    {
+      "id": "pc-agent-admin-broker",
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "* * * * *",
+        "tz": "unknown"
+      },
+      "purpose": "Runs approved admin requests every minute while logged on (task AgentAdminBroker)",
+      "maxGapMinutes": "unknown",
+      "evidence": "broker log",
+      "status": "active",
+      "undo": "Unregister-ScheduledTask AgentAdminBroker (install-admin-broker.ps1 -Remove)",
+      "source": "ai-rules scripts/admin-broker/install-admin-broker.ps1"
+    },
+    {
+      "id": "pc-pc-monitor",
+      "aliases": [
+        "1ec45bdc96952b55",
+        "PC_Monitor"
+      ],
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "@logon",
+        "tz": "unknown"
+      },
+      "purpose": "pc-monitor MCP server on 127.0.0.1:8752 (task PC_Monitor)",
+      "maxGapMinutes": "unknown",
+      "evidence": "HTTP answer on 127.0.0.1:8752",
+      "status": "active",
+      "undo": "pc-monitor/install.ps1 remove switch",
+      "source": "ai-rules pc-monitor/install.ps1"
+    },
+    {
+      "id": "pc-leak-alarm",
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "0 13 * * * + @logon",
+        "tz": "unknown"
+      },
+      "purpose": "Leak alarm (task 'Josh leak alarm')",
+      "maxGapMinutes": 1560,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Unregister-ScheduledTask -TaskName 'Josh leak alarm'",
+      "source": "ai-rules tools/leak-alarm/install.ps1"
+    },
+    {
+      "id": "pc-dot-pc-door",
+      "owner": "dot",
+      "host": "pc",
+      "schedule": {
+        "cron": "@startup",
+        "tz": "unknown"
+      },
+      "purpose": "Dot PC Door service task (restarts on failure)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Disable-ScheduledTask 'Dot PC Door' or set ESTOP",
+      "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
+    },
+    {
+      "id": "pc-dot-estop-mirror",
+      "owner": "dot",
+      "host": "pc",
+      "schedule": {
+        "cron": "*/5 * * * * + @startup",
+        "tz": "unknown"
+      },
+      "purpose": "Dot ESTOP mirror task",
+      "maxGapMinutes": 20,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Disable the mirror task or set ESTOP",
+      "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
+    },
+    {
+      "id": "pc-pc-local-owner-watchdog",
+      "aliases": [
+        "542dba4391fdcb36",
+        "PC_Local_Owner_Watchdog"
+      ],
+      "owner": "dot",
+      "host": "pc",
+      "schedule": {
+        "cron": "*/5 * * * *",
+        "tz": "unknown"
+      },
+      "purpose": "Watchdog for PC_Local_Owner task",
+      "maxGapMinutes": 20,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Disable-ScheduledTask PC_Local_Owner or ESTOP",
+      "source": "ai-rules dot-pc-door/setup-pc-local.ps1"
+    },
+    {
+      "id": "pc-openclaw-alert-task",
+      "owner": "openclaw",
+      "host": "pc",
+      "schedule": {
+        "cron": "0 9 * * *",
+        "tz": "local"
+      },
+      "purpose": "Fixed local and hosted OpenClaw checks with deduplicated desktop alerts",
+      "maxGapMinutes": 1560,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Unregister the task created by openclaw/install_alert_task.ps1",
+      "source": "ai-rules openclaw/install_alert_task.ps1; task name is a script variable, unverified"
+    },
+    {
+      "id": "pc-library-cloud-sync",
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "30 3 * * *",
+        "tz": "local"
+      },
+      "purpose": "Library cloud sync (task 'Library cloud sync')",
+      "maxGapMinutes": 1560,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Unregister-ScheduledTask 'Library cloud sync'",
+      "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; install is conditional on a first -Apply run, installed state unverified"
+    },
+    {
+      "id": "pc-search-everywhere-saved-alerts",
+      "aliases": [
+        "7d189f586d809c6e",
+        "SearchEverywhere_SavedAlerts"
+      ],
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "30 7 * * *",
+        "tz": "local"
+      },
+      "purpose": "Saved alerts (task SearchEverywhere_SavedAlerts)",
+      "maxGapMinutes": 1560,
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
+      "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
+    },
+    {
+      "id": "pc-paperclip-backup-prune-and-r2-pull",
+      "aliases": [
+        "48128d5c0f6c2b91",
+        "Paperclip_R2_Backup_Pull"
+      ],
+      "owner": "unknown",
+      "host": "pc",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "unknown",
+      "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1"
+    },
+    {
+      "id": "openclaw-cloud-cron-jobs",
+      "owner": "openclaw",
+      "host": "openclaw-cloud",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
+      "maxGapMinutes": "unknown",
+      "evidence": "OpenClaw failureAlert",
+      "status": "active",
+      "undo": "unknown",
+      "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots"
+    },
+    {
+      "id": "hermes-cloud-cron-jobs",
+      "owner": "hermes",
+      "host": "hermes-cloud",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "active",
+      "undo": "unknown",
+      "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job"
+    },
+    {
+      "id": "crosswalk-relay",
+      "owner": "unknown",
+      "host": "unknown",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "retired",
+      "undo": "Already removed"
+    },
+    {
+      "id": "crosswalk-openclaw-connector",
+      "owner": "unknown",
+      "host": "openclaw-cloud",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "unknown"
+      },
+      "purpose": "Crosswalk OpenClaw connector (removed 18 Dec 2026)",
+      "maxGapMinutes": "unknown",
+      "evidence": "unknown",
+      "status": "retired",
+      "undo": "Already removed"
+    }
+  ]
+}
