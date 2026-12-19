@@ -19,6 +19,8 @@ import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, runAutomationCheck } from './paperclip-automation-checker.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
+import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
+import { spendReaders } from './paperclip-spend-readers.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -640,7 +642,7 @@ function trustedTimestamp(value) {
   return Date.parse(value);
 }
 
-export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, nowMs, held = {} }) {
+export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
   const counts = new Map();
@@ -667,6 +669,7 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   });
   if (needs.length > 5) needsLines.push(`- ${needs.length - 5} more`);
   section('Needs you', needsLines);
+  if (spendSummary) section('Spend meter', [spendSummary]);
   section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
     .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
   section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
@@ -702,9 +705,26 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
         vm = `AUD ${aud.toFixed(2)} / AUD 60.00${aud >= 45 ? ' — 75% warning threshold reached' : ''}`;
       }
     }
-    section('Costs month to date', [`- Paperclip VM — ${vm}`, '- Other sources — not connected']);
+    if (!spendSummary) section('Costs month to date', [`- Paperclip VM — ${vm}`, '- Other sources — not connected']);
   }
   return lines.join('\n') + '\n';
+}
+
+async function addSpendToExistingBrief({ call, issueId, date, summary, dryRun }) {
+  const route = `/api/issues/${encodeURIComponent(issueId)}/documents/morning-brief-${date}`;
+  const result = await call('GET', route);
+  if (result.statusCode === 404) return; // The normal publisher will add the section.
+  const doc = result.json;
+  if (result.statusCode !== 200 || typeof doc?.body !== 'string' || !doc.latestRevisionId) {
+    throw new Error('Could not read the current morning brief revision');
+  }
+  if (dryRun || /^## Spend meter$/m.test(doc.body)) return;
+  const body = `${doc.body.trimEnd()}\n\n## Spend meter\n${summary}\n`;
+  await call('PUT', route, { title: doc.title, format: 'markdown', body, baseRevisionId: doc.latestRevisionId });
+  const saved = await call('GET', route);
+  if (saved.statusCode !== 200 || !saved.json?.body?.includes(`## Spend meter\n${summary}\n`)) {
+    throw new Error('Could not verify spend section in the morning brief');
+  }
 }
 
 async function publishMorningBrief({ call, companyPath, readIssues, issues, state, report, agentsById,
@@ -768,7 +788,7 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
     }
   }
   report.morningBrief = formatMorningBrief({ issues: current, completed, failures, agents,
-    joshUserId: briefing.joshUserId, cost: briefing.cost, nowMs, held: {
+    joshUserId: briefing.joshUserId, cost: briefing.cost, spendSummary: briefing.spendSummary, nowMs, held: {
       assignmentEvidence: report.provenButBlocked,
       usageRetryReconciliation: report.usageRetryReconciliation.map((entry) => entry.identifier),
     } });
@@ -1411,6 +1431,26 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  // Same timer and quiet-hours boundary as the morning brief. Systemd serializes sweeps.
+  const spendIssueId = options.spendIssueId ?? process.env.PAPERCLIP_SPEND_HUB_ISSUE_ID;
+  if (spendIssueId && projectId && (writerKey || dryRun) && hour >= 7 && state.lastSpendDate !== todayAwst) {
+    try {
+      const hub = issues.find(issue => issue.id === spendIssueId && issue.identifier === 'JOSA-770' && issue.projectId === projectId);
+      if (!hub) throw new Error('Spend meter requires the verified Automation Hub issue');
+      const meter = await collectSpend(nowMs, options.spendReaders ?? spendReaders(), options.spendFetch);
+      const summary = await publishSpend({ call, companyPath, issueId: hub.id, projectId, meter, dryRun });
+      if (briefIssueId) await addSpendToExistingBrief({ call, issueId: briefIssueId, date: todayAwst, summary, dryRun });
+      report.spendSummary = summary;
+      if (!dryRun) {
+        state.lastSpendDate = todayAwst;
+        state.lastSpendAt = nowMs;
+        state.lastSpendSummary = summary;
+      }
+    } catch (error) {
+      report.spendError = error.message;
+    }
+  }
+
   // Run at 07:00 Perth, with same-day catch-up after downtime.
   if ((options.forceDigest || hour >= 7 && state.lastMorningBriefDate !== todayAwst) &&
       (briefIssueId || projectId || writerKey)) {
@@ -1428,6 +1468,7 @@ export async function sweepOnce(options = {}) {
       }
       await publishMorningBrief({ call, companyPath, readIssues, issues, state, report, agentsById,
         lastRunByIssue, briefing: { issueId: briefIssueId, projectId, cost,
+          spendSummary: report.spendSummary ?? (state.lastSpendDate === todayAwst ? state.lastSpendSummary : undefined),
           joshUserId: options.joshUserId ?? process.env.PAPERCLIP_JOSH_USER_ID }, nowMs, dryRun });
     } catch (error) {
       report.morningBriefError = error.message.startsWith('Morning brief') || error.message.startsWith('Could not') ||
@@ -1474,6 +1515,7 @@ export async function sweepOnce(options = {}) {
         selfEvidence: {
           'paperclip-sweeper': nowMs,
           'paperclip-automation-checker': nowMs,
+          [SPEND_JOB_ID]: state.lastSpendAt,
           'paperclip-morning-brief': dayEvidence(state.lastMorningBriefDate, '07:00:00'),
           'paperclip-weekly-done-spot-audit': dayEvidence(state.lastSpotAuditDate, '09:00:00'),
         },

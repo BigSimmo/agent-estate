@@ -155,6 +155,17 @@
       "source": "vm/services/paperclip-sweeper.mjs (intervalMs = 5 min)"
     },
     {
+      "id": "paperclip-spend-meter",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": { "cron": "0 7 * * *", "tz": "Australia/Perth" },
+      "purpose": "Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold",
+      "maxGapMinutes": 1560,
+      "evidence": "Sweeper lastSpendAt after Paperclip document readback and alert reconciliation",
+      "status": "active",
+      "undo": "Remove PAPERCLIP_SPEND_HUB_ISSUE_ID from the sweeper environment"
+    },
+    {
       "id": "paperclip-morning-brief",
       "owner": "paperclip-ops",
       "host": "paperclip-vm",

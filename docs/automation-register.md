@@ -45,3 +45,38 @@ Same conventions as the rest of the sweeper: dry run by default (a one-shot run 
 - Hermes Cloud and OpenClaw Cloud job lists are not visible from the repositories; `hermes-cloud-cron-jobs` and `openclaw-cloud-cron-jobs` are placeholders to replace with real entries.
 - Most PC tasks have no `maxGapMinutes` evidence wiring yet; the PC-only Codex automation (JOSA-770 fill at 09:35) is the single point that writes their rows.
 - `owner` for VM jobs is `paperclip-ops`; change it if the Paperclip agent has another name.
+
+## AUD spend meter (JOSA-878)
+
+The existing Paperclip VM sweeper runs the spend meter at 07:00 Perth with
+same-day catch-up. It owns the dated `spend-meter-YYYY-MM-DD` documents on
+JOSA-770 and adds the same summary to that day's standing Daily brief.
+Deploy the two `paperclip-spend-*.mjs` modules beside the sweeper and enable
+the meter by setting `PAPERCLIP_SPEND_HUB_ISSUE_ID` to the verified Automation
+Hub UUID. The existing sweeper timer remains the only runner. Removing that
+setting disables the meter.
+
+The meter uses the Perth calendar month and the RBA's latest published USD
+rate. It projects metered usage using elapsed days and keeps already posted
+charges fixed. Railway is counted using its net billing-cycle estimate for a
+cycle started this month. The separate calendar-month list-price usage is
+shown for context. Coverage gaps and excluded amounts are shown in the report.
+The meter reconciles exact alert titles across open and closed issues before
+creating an unassigned `needs=josh` task once per threshold and month.
+
+- `PAPERCLIP_SPEND_RAILWAY_FILE` accepts a fresh connector snapshot with
+  `month`, `asOf`, `bill` (get-bill) and `usage` (get-usage for the Perth
+  calendar range). The collector that refreshes this file must have Railway
+  billing connector access. A one-off snapshot expires after 24 hours.
+- `PAPERCLIP_VM_COST_FILE` is the existing optional GCP VM export reading.
+  The meter requires a same-month, verified-complete, recent reading.
+- Cloudflare posted charges, OpenAI organization costs, Composio organization
+  usage counts, and Browser Use credit balances use the provider read APIs
+  when existing credentials are injected into the process from 1Password.
+  Configure `CLOUDFLARE_SPEND_ACCOUNT_ID` and `CLOUDFLARE_BILLING_READ_TOKEN`,
+  `OPENAI_COSTS_ADMIN_KEY`, `COMPOSIO_ORG_API_KEY`, or `BROWSER_USE_API_KEY`
+  only with an existing authorized account. Store no tokens in the register
+  or in the snapshot. Composio usage counts and Browser Use balances do
+  not establish month-to-date dollar spend.
+- Nous and TinyFish report missing monetary coverage until a verified
+  unattended reader is available.

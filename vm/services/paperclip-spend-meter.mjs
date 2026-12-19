@@ -31,7 +31,7 @@ export function summarizeSpend(period, readings, fx) {
     const row = readings[service];
     const amounts = row?.amounts;
     if (!Array.isArray(amounts) || !amounts.length ||
-        amounts.some(({ amount, currency }) => !money(amount) || !['AUD', 'USD'].includes(currency))) {
+        amounts.some(entry => !money(entry?.amount) || !['AUD', 'USD'].includes(entry.currency))) {
       return { service, note: row?.note ?? 'No verified calendar-month billing data' };
     }
     if (!fx && amounts.some(({ currency }) => currency === 'USD')) {
@@ -49,7 +49,7 @@ export function summarizeSpend(period, readings, fx) {
   });
   const counted = rows.filter(row => money(row.spent));
   const total = counted.length ? counted.reduce((sum, row) => sum + row.spent, 0) : null;
-  const forecast = counted.length ? counted.reduce((sum, row) => sum + row.forecast, 0) : null;
+  const forecast = counted.length ? Number(counted.reduce((sum, row) => sum + row.forecast, 0).toFixed(2)) : null;
   const complete = rows.every(row => row.complete);
   const prefix = complete ? 'Month to date' : 'Partial month-to-date total';
   const summary = total === null ? 'No verified spend total available.' :
@@ -61,7 +61,7 @@ export function spendDocument(meter) {
   const lines = [`# Spend meter · ${meter.period.date} Perth`, '', meter.summary, '',
     `Read at ${new Date(meter.period.nowMs).toISOString()}.`];
   if (meter.fx) lines.push(`RBA ${meter.fx.date} · 1 AUD = ${meter.fx.rate} USD. Conversion is indicative.`);
-  lines.push('', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
+  lines.push(`<!-- spend-forecast-aud=${meter.forecast ?? 'unknown'} -->`, '', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
   return lines.join('\n') + '\n';
 }
 
@@ -84,7 +84,7 @@ export async function collectSpend(nowMs, readers, fetcher = fetch) {
 export async function publishSpend({ call, companyPath, issueId, projectId, meter, dryRun }) {
   const key = `spend-meter-${meter.period.date}`;
   const documentPath = `/api/issues/${encodeURIComponent(issueId)}/documents/${key}`;
-  if (dryRun) return;
+  if (dryRun) return meter.summary;
   const existing = await call('GET', documentPath);
   if (existing.statusCode === 404) {
     // Preserve the first daily reading, even if the runner restarts after an uncertain write.
@@ -92,9 +92,13 @@ export async function publishSpend({ call, companyPath, issueId, projectId, mete
       title: `Spend meter · ${meter.period.date}`, format: 'markdown', body: spendDocument(meter), baseRevisionId: null,
     });
   }
-  const saved = await call('GET', documentPath);
+  const saved = existing.statusCode === 200 ? existing : await call('GET', documentPath);
   if (saved.statusCode !== 200 || saved.json?.key !== key) throw new Error('Could not verify spend document');
-  for (const [pct, crossed] of [[80, meter.forecast > CAP_AUD * 0.8], [100, meter.forecast >= CAP_AUD]]) {
+  const summary = saved.json.body?.split('\n')[2];
+  const amount = /^<!-- spend-forecast-aud=(unknown|-?\d+(?:\.\d{1,2})?) -->$/m.exec(saved.json.body)?.[1];
+  if (!summary || !amount) throw new Error('Spend document has an unexpected format');
+  const forecast = amount === 'unknown' ? null : Number(amount);
+  for (const [pct, crossed] of [[80, forecast > CAP_AUD * 0.8], [100, forecast >= CAP_AUD]]) {
     if (!crossed) continue;
     const title = `Spend forecast · ${meter.period.month} · ${pct}% of AUD 60`;
     const query = `${companyPath}/issues?q=${encodeURIComponent(title)}`;
@@ -106,7 +110,7 @@ export async function publishSpend({ call, companyPath, issueId, projectId, mete
     };
     if (await find()) continue;
     await call('POST', `${companyPath}/issues`, {
-      title, description: `${meter.summary}\n\nReview the spend meter for ${meter.period.date}. Alert only.`,
+      title, description: `${summary}\n\nReview the spend meter for ${meter.period.date}. Alert only.`,
       status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh' },
     });
     const alert = await find();
@@ -114,4 +118,5 @@ export async function publishSpend({ call, companyPath, issueId, projectId, mete
       throw new Error('Could not verify unassigned spend alert and label');
     }
   }
+  return summary;
 }
