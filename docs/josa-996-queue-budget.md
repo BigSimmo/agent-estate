@@ -1,0 +1,38 @@
+# JOSA-996: runs no longer die in the queue
+
+## What failed
+JOSA-949 (openclaw-cloud) never started at 10:00Z and 10:13Z on 19 Dec 2026: "Run queued 762-825s before PC lease;
+remaining server budget below safety margin". The live PC adapters measured the run budget from the heartbeat
+run's start, so time spent waiting for a free PC slot used up the 15-minute budget before the work began.
+
+## The fix
+1. **Budget starts at the lease.** The PC worker passes `PAPERCLIP_LEASE_STARTED_AT` (from `lease.claimedAt`) to the
+   adapter. `pc/adapters/run-budget.mjs` measures from it. The sidecar's own deadline is already
+   `claimedAt + timeoutMs`, so both sides now use the same clock.
+2. **Cloud runs skip the PC slots (interim until the JOSA-925 cutover).** hermes-cloud and openclaw-cloud leases
+   on the PC profile no longer count toward `maxPcGlobalWip`; they have their own cap (`maxCloudLaneWip`, default 2,
+   env `PAPERCLIP_CLOUD_LANE_WIP`). The PC worker runs one extra poll loop (`lane=cloud`) that takes only those seats,
+   so they start even when all PC slots are busy. When `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` the lane is empty.
+3. **One task after 10 minutes, then stop.** The sidecar tracks each task's total queue wait across retries. At
+   10 minutes the run ends `queue_wait_exceeded` (exit 75), the sidecar raises exactly one Paperclip task, and new runs
+   for that task fail at once for 30 minutes instead of queueing again. A granted lease clears the wait.
+
+## Deploy (needs an independent `REVIEW: APPROVE` first)
+Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`
+and the VM's `paperclip-lease-sidecar.mjs` to dated `.bak-josa996` files.
+
+1. VM: deploy `vm/services/paperclip-lease-sidecar.mjs`, restart the sidecar.
+2. PC adapters: copy `pc/adapters/run-budget.mjs` into `~/.paperclip/adapters/`, then apply
+   `pc/adapters/patches/JOSA-996-live-run-helper.patch` to the live helper (the repo copy of the helper lags the live
+   one, so the patch targets the live file).
+3. PC worker: merge this change into the live worker (the live worker also differs from the repo copy), restart it.
+
+One-step undos: `PAPERCLIP_PC_WORKER_CLOUD_SLOTS=0` (no cloud lane); restore the `.bak-josa996` files.
+
+Live check: retry JOSA-949-style openclaw-cloud work while 4 PC runs are active; it must start, and its first
+comment must not be a "queued ... before PC lease" refusal.
+
+## Check before deploy
+The adapter still assumes nothing else kills the shim from the run's start. Confirm the Paperclip server's
+process-adapter timeout for the PC seats is 0 or at least 10 min (queue cap) + the run budget; otherwise a run that
+queued close to 10 minutes could be stopped by the server mid-run.
