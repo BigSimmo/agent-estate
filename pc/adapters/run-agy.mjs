@@ -3,6 +3,7 @@ import { runCliWrapper } from "./spawn-wrapper.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
+  paperclipFetch,
   hasSensitiveContent,
   isMentionWakeReason,
   ownsActiveIssue,
@@ -11,6 +12,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { reportRunUsage } from "./run-usage.mjs";
 
 const AGY_CANDIDATES = [
   "C:\\Users\\joshs\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\agy.exe",
@@ -181,6 +183,9 @@ if (!isPaperclipMode) {
     );
     await new Promise((r) => setTimeout(r, 2000));
   }
+
+  // B12: agy has no documented local usage format yet, so this reports nothing (see TODO in run-usage.mjs).
+  await reportRunUsage({ kind: "agy", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id });
 
   const trimmedStdout = (res.stdout || "").trim();
   const trimmedStderr = (res.stderr || "").trim();

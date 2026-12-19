@@ -1,5 +1,11 @@
 const DAY = 86_400_000;
-export const CAP_AUD = 60;
+export const DEFAULT_CAP_AUD = 60;
+// The one place the monthly cap is resolved. Alert-only: nothing stops or blocks at the cap.
+export function spendCapAud(env = process.env) {
+  const raw = env?.PAPERCLIP_SPEND_CAP_AUD;
+  const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(value) && value > 0 ? Number(value.toFixed(2)) : DEFAULT_CAP_AUD;
+}
 export const JOB_ID = 'paperclip-spend-meter';
 const RBA = 'https://www.rba.gov.au/rss/rss-cb-exchange-rates.xml';
 const SERVICES = ['Railway', 'Cloudflare', 'GCP Paperclip VM', 'OpenAI', 'Composio', 'Nous', 'Browser Use', 'TinyFish'];
@@ -24,7 +30,7 @@ export function parseRbaRate(xml, period) {
   return age >= 0 && age <= 7 * DAY && money(rate) && rate > 0 ? { rate, date: match[2] } : null;
 }
 
-export function summarizeSpend(period, readings, fx) {
+export function summarizeSpend(period, readings, fx, cap = spendCapAud()) {
   const days = (period.end - period.start) / DAY;
   const elapsed = (period.nowMs - period.start) / DAY;
   const rows = SERVICES.map(service => {
@@ -53,15 +59,16 @@ export function summarizeSpend(period, readings, fx) {
   const complete = rows.every(row => row.complete);
   const prefix = complete ? 'Month to date' : 'Partial month-to-date total';
   const summary = total === null ? 'No verified spend total available.' :
-    `${prefix} **${aud(total)}**. Month-end forecast for measured spend **${aud(forecast)} / AUD 60.00**.`;
-  return { period, rows, total, forecast, fx, summary };
+    `${prefix} **${aud(total)}**. Month-end forecast for measured spend **${aud(forecast)} / ${aud(cap)}**.`;
+  return { period, rows, total, forecast, fx, summary, cap };
 }
 
 export function spendDocument(meter) {
   const lines = [`# Spend meter · ${meter.period.date} Perth`, '', meter.summary, '',
     `Read at ${new Date(meter.period.nowMs).toISOString()}.`];
   if (meter.fx) lines.push(`RBA ${meter.fx.date} · 1 AUD = ${meter.fx.rate} USD. Conversion is indicative.`);
-  lines.push(`<!-- spend-forecast-aud=${meter.forecast ?? 'unknown'} -->`, '', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
+  lines.push(`<!-- spend-forecast-aud=${meter.forecast ?? 'unknown'} -->`,
+    `<!-- spend-cap-aud=${Number((meter.cap ?? spendCapAud()).toFixed(2))} -->`, '', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
   return lines.join('\n') + '\n';
 }
 
@@ -98,9 +105,12 @@ export async function publishSpend({ call, companyPath, issueId, projectId, mete
   const amount = /^<!-- spend-forecast-aud=(unknown|-?\d+(?:\.\d{1,2})?) -->$/m.exec(saved.json.body)?.[1];
   if (!summary || !amount) throw new Error('Spend document has an unexpected format');
   const forecast = amount === 'unknown' ? null : Number(amount);
-  for (const [pct, crossed] of [[80, forecast > CAP_AUD * 0.8], [100, forecast >= CAP_AUD]]) {
+  // Older documents have no cap marker: fall back to the current setting.
+  const markerCap = Number(/^<!-- spend-cap-aud=(\d+(?:\.\d{1,2})?) -->$/m.exec(saved.json.body)?.[1]);
+  const cap = markerCap > 0 ? markerCap : (meter.cap ?? spendCapAud());
+  for (const [pct, crossed] of [[80, forecast > cap * 0.8], [100, forecast >= cap]]) {
     if (!crossed) continue;
-    const title = `Spend forecast · ${meter.period.month} · ${pct}% of AUD 60`;
+    const title = `Spend forecast · ${meter.period.month} · ${pct}% of AUD ${Number(cap.toFixed(2))}`;
     const query = `${companyPath}/issues?q=${encodeURIComponent(title)}`;
     const find = async () => {
       const result = await call('GET', query);

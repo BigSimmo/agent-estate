@@ -5,6 +5,7 @@ import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
+  paperclipFetch,
   hasSensitiveContent,
   isMentionWakeReason,
   ownsActiveIssue,
@@ -15,6 +16,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { reportRunUsage } from "./run-usage.mjs";
 
 function parseSemverParts(name) {
   const match = String(name || "").trim().match(/^v?(\d+(?:\.\d+)*)/i);
@@ -247,6 +249,9 @@ if (!isPaperclipMode) {
     cwd: brief.projectCwd,
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });
+
+  // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
+  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id, cwd: brief.projectCwd });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
