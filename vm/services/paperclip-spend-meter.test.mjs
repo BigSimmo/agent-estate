@@ -72,6 +72,7 @@ test('one unassigned needs=josh alert per monthly threshold, including after a l
   const nextDay = spendPeriod(period.nowMs + 86_400_000);
   await assert.rejects(run(makeMeter(60, nextDay)), /connection lost/);
   await run(makeMeter(100, nextDay));
+  alerts[0].assigneeUserId = 'changed by operator';
   await run(makeMeter(60, spendPeriod(nextDay.nowMs + 86_400_000)));
   assert.equal(alerts.length, 2);
   assert.match(alerts[0].title, /80%/);
