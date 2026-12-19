@@ -47,3 +47,37 @@ Each record needs a `name` and a `source`. Agent and project records can link to
 - [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
 
 Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.
+## Renewal and removal (JOSA-981)
+
+`python -B registry/build.py check-keys` reruns the offline twin rehearsal for
+all credentials and, conservatively, every connection (including unknown methods).
+These are records, not a count of distinct secrets. `owner` is accountable for
+coordinating the work, not authority to grant access. Initial internal renewal
+deadlines (`renewOn`) are spread over four weeks starting 21 Dec 2026 in registry
+order per category. Move earlier for provider deadlines. Never infer a provider
+`expiresOn` from this schedule. Set the next renewal after an actual renewal.
+
+Follow the record's `replacementPath` using its stable category/ID:
+
+- `issuer`: confirm the issuer and consumers privately, request a second scoped
+  credential via the approved issuer flow, and stage it in the agent vault.
+- `login`: have the owner establish a separate replacement session via the
+  supported login flow. Keep the working session until verification.
+- `consent`: Josh authorises a parallel grant for the same client and scopes.
+- `identify`: first resolve the method and consumers with the owner, then use
+  the matching flow above. Stop if unresolved or parallel staging is unsupported.
+
+For each, bind only an isolated test consumer to the candidate reference. Check
+identity and least privilege with a read-only operation. Reject failure or wrong
+target without switching. On success, switch the binding, repeat the probe and
+restore the previous binding on failure. Retain the original until separately
+approved revocation. The checker simulates these binding decisions in memory
+with record-specific references, not issuer issuance, real login or live rotation.
+No credential values, vault paths or runtime receipts belong here.
+
+`python -B registry/build.py check-retirements` includes the retired-agents
+archive outside the active views. `removeOn` is the planned removal deadline
+or the recorded removal date for `already-removed`. Ownership is on the registry
+row, not inside the frozen historical checker payload. The `needsYou` output is
+the Needs-you list: irreversible removal requires Josh's explicit decision;
+no date authorises deletion. Preserve the historical records.

@@ -15,5 +15,8 @@
     "status": "retired",
     "undo": "Already removed"
   },
-  "checkerOrder": 31
+  "checkerOrder": 31,
+  "owner": "hermes-cloud",
+  "removeOn": "2026-12-18",
+  "deletion": "already-removed"
 }

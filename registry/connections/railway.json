@@ -1,10 +1,12 @@
 {
   "name": "railway",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-cloud",
   "signInMethod": "service credential",
   "expiresOn": null,
   "clients": [
     "hermes_local"
-  ]
+  ],
+  "renewOn": "2026-12-27",
+  "replacementPath": "issuer"
 }
