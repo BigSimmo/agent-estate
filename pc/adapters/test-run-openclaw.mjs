@@ -8,6 +8,11 @@ import {
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
+  resolveEarlyStop,
+  planEarlyStop,
+  isEarlyStop,
+  readEarlyStopState,
+  DEFAULT_MAX_CONTINUATIONS_PER_ISSUE as PC_CAP,
   planPendingAction,
   PENDING_UNBLOCK_ACTION,
   pendingRunFile,
@@ -238,4 +243,74 @@ test("without a stated deadline a quiet chat waits longer than OpenClaw's longes
   assert.equal(assessPendingProgress(rec, { lastSig: "x", lastYielded: false }, t0 + 2 * 3600 * 1000 + 21 * 60 * 1000).stalled, true);
   // no signature (old helper or empty window): never stalled
   assert.equal(assessPendingProgress({ lastSig: null, unchangedSince: 0 }, { pending: true }, t0).stalled, false);
+});
+
+// JOSA-1140 (I57): early stops are "incomplete", continue once, then escalate once.
+const fakeRuns = {
+  exit1: { exitCode: 1, stdout: "", stderr: "gateway closed" },
+  timeout: { exitCode: 1, timedOut: true, stdout: "" },
+  empty: { exitCode: 0, stdout: "" },
+  noReply: { exitCode: 0, stdout: JSON.stringify({ ok: true, reply: " " }) },
+  partial: { exitCode: 0, stdout: JSON.stringify({ ok: true, status: "partial", reply: "Working through step 2" }) },
+  final: { exitCode: 0, stdout: JSON.stringify({ ok: true, reply: answer }) },
+};
+const evaluate = (r) => evaluateOpenClawOutput({ ...r, issueIdentifier: "JOSA-1" });
+const tmpEnv = () => ({ PAPERCLIP_OPENCLAW_PENDING_DIR: mkdtempSync(path.join(os.tmpdir(), "oc-early-")) });
+
+test("early-stopped runs are incomplete: not done, not failed", () => {
+  for (const key of ["exit1", "timeout", "empty", "noReply", "partial"]) {
+    const ev = evaluate(fakeRuns[key]);
+    assert.equal(ev.outcome, "incomplete", key);
+    assert.equal(ev.earlyStop, true, key);
+    assert.equal(ev.disposition, undefined, key);
+  }
+  assert.equal(evaluate(fakeRuns.final).outcome, "done");
+  assert.equal(evaluate(fakeRuns.final).earlyStop, false);
+});
+
+test("pending, clarification and blocked replies are not early stops", () => {
+  assert.equal(isEarlyStop({ exitCode: 0, stdout: JSON.stringify({ ok: true, pending: true, reply: "x" }) }), false);
+  assert.equal(isEarlyStop({ exitCode: 0, stdout: "Please clarify which folder to use." }), false);
+  assert.equal(evaluate({ exitCode: 0, stdout: "Status: blocked" }).outcome, "blocked");
+});
+
+test("an early stop gets exactly one automatic continuation, then completes", async () => {
+  const env = tmpEnv();
+  let reruns = 0;
+  const out = await resolveEarlyStop({
+    res: fakeRuns.timeout, evaluate, target: "cloud", issueId: "i-1", env,
+    rerun: async () => { reruns += 1; return fakeRuns.final; },
+  });
+  assert.equal(reruns, 1);
+  assert.equal(out.action, "continued");
+  assert.equal(out.evaluated.disposition, "done");
+  assert.deepEqual(readEarlyStopState("cloud", "i-1", env), { continuations: 0, escalated: false });
+});
+
+test("a second early stop escalates once and does not loop", async () => {
+  const env = tmpEnv();
+  let reruns = 0;
+  const rerun = async () => { reruns += 1; return fakeRuns.exit1; };
+  const first = await resolveEarlyStop({ res: fakeRuns.empty, evaluate, target: "local", issueId: "i-2", env, rerun });
+  assert.equal(reruns, 1);
+  assert.equal(first.action, "escalated");
+  assert.equal(first.evaluated.disposition, "blocked");
+  assert.match(first.evaluated.summary, /stopped early twice/);
+  // A later wake that stops early again must not continue or escalate again.
+  const again = await resolveEarlyStop({ res: fakeRuns.empty, evaluate, target: "local", issueId: "i-2", env, rerun });
+  assert.equal(reruns, 1);
+  assert.equal(again.action, "none");
+  assert.equal(again.evaluated.disposition, undefined);
+});
+
+test("continuation across wakes: stop, continue once, next wake's stop escalates", () => {
+  assert.equal(planEarlyStop({ continuations: 0, escalated: false }), "continue");
+  assert.equal(planEarlyStop({ continuations: 1, escalated: false }), "escalate");
+  assert.equal(planEarlyStop({ continuations: 1, escalated: true }), "none");
+  assert.equal(planEarlyStop({ continuations: 0 }, 0), "escalate");
+});
+
+test("the continuation cap mirrors the sweeper's DEFAULT_MAX_CONTINUATIONS_PER_ISSUE", async () => {
+  const { DEFAULT_MAX_CONTINUATIONS_PER_ISSUE } = await import("../../vm/services/paperclip-sweeper.mjs");
+  assert.equal(PC_CAP, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE);
 });
