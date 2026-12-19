@@ -1,7 +1,9 @@
 {
   "version": 1,
-  "source": "registry/automations/",
+  "updated": "2026-12-19",
+  "timezoneNote": "Crons are standard 5-field; tz says how to read them. 'unknown' means not verified; the checker skips jobs whose maxGapMinutes is unknown.",
   "hubIssue": "JOSA-770",
+  "aliasNote": "aliases: labels as they appear in the live JOSA-770 Schedule directory documents (16-hex source id or job name). The checker matches the id or any alias, case-insensitive.",
   "jobs": [
     {
       "id": "cloud-sunday-review",
@@ -63,7 +65,7 @@
       "id": "codex-atlas-tuesday-recovery",
       "aliases": [
         "dd3916574d959961",
-        "Atlas \u00b7 Tuesday recovery check"
+        "Atlas · Tuesday recovery check"
       ],
       "owner": "codex",
       "host": "codex-automation",
@@ -102,7 +104,7 @@
       "id": "codex-agent-instructions-paperclip-reconciliation",
       "aliases": [
         "ac8bf97f37f3a215",
-        "Agent instructions \u00b7 Paperclip reconciliation"
+        "Agent instructions · Paperclip reconciliation"
       ],
       "owner": "codex",
       "host": "codex-automation",
@@ -131,7 +133,7 @@
       },
       "purpose": "Refresh Local Chats every 4 hours",
       "maxGapMinutes": 360,
-      "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history for diagnosis",
+        "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history for diagnosis",
       "status": "active",
       "undo": "Pause the automation in Codex app > Automations",
       "source": "seen on PC 19 Dec 2026"
@@ -159,7 +161,7 @@
       "id": "codex-hermes-pc-link-verification",
       "aliases": [
         "50c90081276ae6e9",
-        "Hermes PC link \u00b7 24-hour verification JOSA-706"
+        "Hermes PC link · 24-hour verification JOSA-706"
       ],
       "owner": "codex",
       "host": "codex-automation",
@@ -320,7 +322,7 @@
       "id": "gha-ai-rules-agent-approved-merge",
       "aliases": [
         "b9a66de91059aaa6",
-        "GitHub \u00b7 ai-rules b9a66de91059aaa6"
+        "GitHub · ai-rules b9a66de91059aaa6"
       ],
       "owner": "github-actions",
       "host": "github-actions",
@@ -330,7 +332,7 @@
       },
       "purpose": "Bounded retry for the agent-approved merge workflow (ai-rules)",
       "maxGapMinutes": 120,
-      "evidence": "Latest successful scheduled run for BigSimmo/ai-rules agent-approved-merge.yml, read directly from the public GitHub Actions API",
+      "evidence": "GitHub Actions run list for agent-approved-merge.yml",
       "status": "active",
       "undo": "Disable the workflow in the ai-rules Actions tab or revert the schedule line",
       "source": "ai-rules .github/workflows/agent-approved-merge.yml"
@@ -339,7 +341,7 @@
       "id": "gha-openclaw-hermes-backup-checks",
       "aliases": [
         "077a9f6bb5ff1a55",
-        "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+        "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55"
       ],
       "owner": "github-actions",
       "host": "github-actions",
@@ -363,15 +365,15 @@
       "owner": "hermes",
       "host": "pc",
       "schedule": {
-        "cron": "50 8 * * *",
-        "tz": "Australia/Perth"
+        "cron": "daily + guard tripwire every 15 min",
+        "tz": "unknown"
       },
-      "purpose": "Daily PC rules freshness audit (Windows task 'Josh AI rules daily check'); the separate guard tripwire repeats hourly",
+      "purpose": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
       "maxGapMinutes": 1560,
-      "evidence": "Match the scheduler run to its completed ai-rules-sync/daily-rules-check.log entry; record exit and audit outcome separately. Verify the separate tripwire state lastRun within 180 min; it cannot stand in for the daily log.",
+      "evidence": "daily-rules-check.log; tripwire last-run within 180 min",
       "status": "active",
       "undo": "Disable-ScheduledTask 'Josh AI rules daily check'",
-      "source": "Windows Task Scheduler (daily 08:50 Perth + up to 30 min random delay), j521-daily.py and JOSA-770 pc-rules-check-evidence"
+      "source": "ai-rules daily-rules-check.ps1, MAINTENANCE.md; exact trigger unverified"
     },
     {
       "id": "pc-agent-admin-broker",
@@ -409,19 +411,18 @@
     },
     {
       "id": "pc-leak-alarm",
-      "aliases": ["5469e6e920660e81", "Josh leak alarm"],
       "owner": "hermes",
       "host": "pc",
       "schedule": {
         "cron": "0 13 * * * + @logon",
-        "tz": "Australia/Perth"
+        "tz": "unknown"
       },
-      "purpose": "PC key-leak alarm (Windows task 'Josh leak alarm')",
+      "purpose": "Leak alarm (task 'Josh leak alarm')",
       "maxGapMinutes": 1560,
-      "evidence": "Publish Last only for Windows Task Scheduler event 201 with result 0 and a matching completion-state update under Tools/leak-alarm/state.json. A trigger or terminated run is not evidence. Publish only the completion time, never scan findings or paths.",
+      "evidence": "unknown",
       "status": "active",
-      "undo": "Disable-ScheduledTask -TaskName 'Josh leak alarm'",
-      "source": "Windows Task Scheduler (daily 13:00 Perth and 15 min after logon), ai-rules tools/leak-alarm/install.ps1 and JOSA-770 pc-leak-alarm-evidence"
+      "undo": "Unregister-ScheduledTask -TaskName 'Josh leak alarm'",
+      "source": "ai-rules tools/leak-alarm/install.ps1"
     },
     {
       "id": "pc-dot-pc-door",
