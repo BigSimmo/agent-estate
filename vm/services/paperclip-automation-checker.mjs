@@ -303,10 +303,15 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         })));
       }
     } else if (open) {
-      const why = entry.state === 'fresh' ? `fresh evidence at ${entry.lastEvidenceAt}` : `job is now ${entry.state}`;
+      // Only fresh evidence is a verified completion; paused, retired or unmonitored jobs are cancelled.
+      const fresh = entry.state === 'fresh';
+      const checked = new Date(nowMs).toISOString();
+      const comment = fresh
+        ? `Closed by the automation checker: fresh evidence at ${entry.lastEvidenceAt} (checked ${checked}).\n\n` +
+          `[PROOF] command=paperclip-automation-checker job=${entry.id} last_evidence_at=${entry.lastEvidenceAt} verified_at=${checked}`
+        : `Cancelled by the automation checker: job is now ${entry.state}, so it is no longer monitored (checked ${checked}).`;
       await write('closed', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
-        status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).\n\n` +
-          `[PROOF] command=paperclip-automation-checker job=${entry.id} verified_at=${new Date(nowMs).toISOString()}` })));
+        status: fresh ? 'done' : 'cancelled', comment })));
     }
   }
   if (directoryProblem) return report;

@@ -113,6 +113,17 @@ test('auto-closes the issue when the job is fresh again', async () => {
   assert.equal(textHasValidProof(patch.body.comment).valid, true);
 });
 
+test('cancels, not completes, the issue of a paused job', async () => {
+  const paused = { ...register, jobs: register.jobs.map((j) => (j.id === 'old' ? { ...j, status: 'paused' } : j)) };
+  const f = fakePaperclip({ directory: dirText });
+  const open = [{ id: 'i-old', title: staleIssueTitle('old'), status: 'todo' }];
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: open }), register: paused, dryRun: false });
+  assert.deepEqual(r.closed, ['old']);
+  const patch = f.calls.find((c) => c.method === 'PATCH' && c.route.includes('i-old'));
+  assert.equal(patch.body.status, 'cancelled');
+  assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
+});
+
 test('cancels, not completes, the issue of a job removed from the register', async () => {
   const f = fakePaperclip({ directory: dirText });
   const open = [{ id: 'i-gone', title: staleIssueTitle('gone'), status: 'todo' }];
