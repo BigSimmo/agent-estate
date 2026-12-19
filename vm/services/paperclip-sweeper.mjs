@@ -719,6 +719,7 @@ async function addSpendToExistingBrief({ call, issueId, date, summary, dryRun })
     throw new Error('Could not read the current morning brief revision');
   }
   if (dryRun || /^## Spend meter$/m.test(doc.body)) return;
+  if (doc.lockedAt) throw new Error('Morning brief is locked');
   const body = `${doc.body.trimEnd()}\n\n## Spend meter\n${summary}\n`;
   await call('PUT', route, { title: doc.title, format: 'markdown', body, baseRevisionId: doc.latestRevisionId });
   const saved = await call('GET', route);
@@ -1439,7 +1440,10 @@ export async function sweepOnce(options = {}) {
       if (!hub) throw new Error('Spend meter requires the verified Automation Hub issue');
       const meter = await collectSpend(nowMs, options.spendReaders ?? spendReaders(), options.spendFetch);
       const summary = await publishSpend({ call, companyPath, issueId: hub.id, projectId, meter, dryRun });
-      if (briefIssueId) await addSpendToExistingBrief({ call, issueId: briefIssueId, date: todayAwst, summary, dryRun });
+      if (!issues.some(issue => issue.id === briefIssueId && issue.title === 'Daily brief' && issue.projectId === projectId)) {
+        throw new Error('Spend meter requires the verified Daily brief issue');
+      }
+      await addSpendToExistingBrief({ call, issueId: briefIssueId, date: todayAwst, summary, dryRun });
       report.spendSummary = summary;
       if (!dryRun) {
         state.lastSpendDate = todayAwst;
