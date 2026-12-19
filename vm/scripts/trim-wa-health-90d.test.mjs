@@ -117,7 +117,7 @@ test("WA Health matching is specific and whole-word", () => {
     assert.equal(isWaHealthContent(yes), true, yes);
   for (const no of ["Triage the open PRs", "task-admission", "patient admission queue", "clozapine", "ward 7", "psychiatric review", "MHA 2014", "discharged", "MRNA vaccine", "forward health was", "Whealth"])
     assert.equal(isWaHealthContent(no), false, no);
-  assert.ok(generateTrimSql({ retentionDays: 90 }).includes("\\ymrn\\y"));
+  assert.ok(generateTrimSql({ retentionDays: 90 }).includes("(umrn|mrn)"));
 });
 
 test("CLI: --apply writes and verifies metadata SQL before touching logs; unwritable SQL path leaves logs intact", () => {
