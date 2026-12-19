@@ -85,7 +85,6 @@ test('a short commit id after a commit word is not a record number, and real UMR
   for (const text of [
     'From: Hermes Cloud merged as commit d5475172',
     'Re: Dot Agent, sha d5475172 and commit: b7144e93',
-    'Name: Claude Code merge d5475172',
   ]) {
     assert.equal(checkPaperclipPhi(text).blocked, false, text);
   }
@@ -95,6 +94,10 @@ test('a short commit id after a commit word is not a record number, and real UMR
     'Name: Jane Citizen commit d5475172 UMRN A1234567',
     'Name: Jane Citizen commit d5475172 UMRN 1234567',
     'Name: Jane Citizen commit d5475172 d1234567',
+    'Name: Jane Citizen merge b1234567',
+    'Name: Jane Citizen hash a1234567',
+    'Name: Jane Citizen commit\na1234567',
+    'Name: Jane Citizen MRN commit d1234567',
   ]) {
     assert.equal(checkPaperclipPhi(text).blocked, true, text);
   }

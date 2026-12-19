@@ -140,7 +140,7 @@ const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 // A short git commit id (e.g. d5475172) also looks like letter + 7 digits. Removed only when a commit word sits right
 // before it and the letter is lowercase a-f; real UMRNs are uppercase or labelled, and the labelled check is unchanged.
-const COMMIT_ID_RE = /\b(?:commits?|sha|hash|revision|rev|merge)\s*(?:id)?\s*[:#]?\s*[a-f]\d{7}(?![A-Za-z0-9])/g;
+const COMMIT_ID_RE = /(?<![Mm][Rr][Nn][ \t:#.]*)\b(?:commit|sha)[ \t]*[:#]?[ \t]*[a-f]\d{7}(?![A-Za-z0-9])/g;
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
