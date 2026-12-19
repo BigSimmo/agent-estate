@@ -4,12 +4,13 @@ Proves each backup **format** can be restored and opened. Uses only made-up data
 temp folder; never reads real backups, keys, secrets or the network.
 
 ```
-node pc/scripts/backup-gate/run.mjs [--only a,b] [--out tile.json] [--strict] [--timeout-ms 120000]
+node pc/scripts/backup-gate/run.mjs [--only a,b] [--out tile.json] [--strict] [--timeout-ms 120000] [--post https://edge.joshsimpson.me/api/backup-gate]
 node --test pc/scripts/backup-gate/test-run.mjs pc/scripts/backup-gate/lib/test-*.mjs pc/scripts/backup-gate/kinds/test-*.mjs
 ```
 
 Prints one JSON line `{checkedAt, ok, passed, failed, skipped, kinds}`; exit 0 if `ok`. `--strict` counts skipped as failure.
 `--out` writes the same JSON for a dashboard tile.
+`--post <https url>` sends the report to the hub (Bearer token from env `EDGE_HUB_TOKEN`, never printed; reasons cut to 160 chars, max 20 kinds). Exit 3 if the post fails; the JSON is still printed.
 
 ## Kind interface (`kinds/<name>.mjs`, files starting `test-` are ignored)
 
