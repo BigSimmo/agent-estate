@@ -381,7 +381,9 @@ export class PaperclipCloudWorker {
         (receipt.disposition?.unlocked === undefined || receipt.disposition.unlocked === true)) {
       return { ...outcome, status: "released", closed: true };
     }
-    if (this.stopping) this.unresolvedReleases += 1;
+    // An unverified release stays unresolved for the life of the worker: a later drain must
+    // still report it rather than claim the seat is idle.
+    this.unresolvedReleases += 1;
     if (runDir) {
       try {
         writeFileSync(path.join(runDir, UNRESOLVED_RELEASE_MARKER), "", { flag: "wx" });
@@ -583,7 +585,9 @@ export class PaperclipCloudWorker {
       this.logFn(`[cloud-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); keeping ${runDir}`);
       const outcome = { statusCode, reason, leaseId, runDir, exitCode, runDirPreserved: true, closed: false };
       if (statusCode === 409 || statusCode === 410) return { ...outcome, status: "fenced", fencedStatus: statusCode };
-      if (this.stopping) this.unresolvedCompletions += 1;
+      // An unconfirmed settlement stays unresolved for the life of the worker: a later drain
+      // must still report it rather than claim the seat is idle.
+      this.unresolvedCompletions += 1;
       return { ...outcome, status: "completion_unresolved" };
     }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });

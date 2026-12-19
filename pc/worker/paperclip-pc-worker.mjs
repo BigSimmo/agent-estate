@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -950,6 +950,34 @@ export class PaperclipPcWorker {
       leaseLoss = failure;
       abortController.abort();
     };
+    // A local stop must not wait for the network: a stalled renewal cannot keep the child alive.
+    // Watch the marker directory so the stop lands at once, with a short poll as the backstop for
+    // markers written before the watch started or outside the watched directory.
+    const freezeWatcher = setInterval(() => {
+      if (renewController.signal.aborted) return;
+      const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (!localFreeze.frozen) return;
+      loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+      freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+    }, Math.min(100, Math.max(25, Math.floor(this.heartbeatMs / 4))));
+    freezeWatcher.unref?.();
+    let freezeWatch = null;
+    try {
+      const watchDir = path.resolve(this.freezeDir || DEFAULT_FREEZE_DIR);
+      if (existsSync(watchDir)) {
+        freezeWatch = watch(watchDir, () => {
+          if (renewController.signal.aborted) return;
+          const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+          if (!localFreeze.frozen) return;
+          loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+          freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+        });
+        freezeWatch.unref?.();
+      }
+    } catch {
+      freezeWatch = null;
+    }
+
     const scheduleHeartbeat = () => {
       // One renewal at a time; a stalled request cannot outlive the last confirmed expiry.
       hbTimer = setTimeout(async () => {
@@ -1006,6 +1034,8 @@ export class PaperclipPcWorker {
       }
     } finally {
       clearTimeout(hbTimer);
+      clearInterval(freezeWatcher);
+      freezeWatch?.close?.();
       renewController.abort();
     }
 

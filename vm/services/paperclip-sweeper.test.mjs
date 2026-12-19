@@ -879,6 +879,41 @@ test('a test expiry that stopped a live run is reported, not counted as an expir
   assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'run-live' }]);
 });
 
+test('a test expiry only attributes a cancellation its own write caused', async (t) => {
+  const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+  const route = `/api/issues/${issue.id}`;
+  for (const [label, event, readable] of [
+    ['an earlier cancellation', { action: 'heartbeat.cancelled', createdAt: '2026-12-11T06:00:00Z',
+      details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'older-run' } }, true],
+    ['a cancellation from another source', { action: 'heartbeat.cancelled', createdAt: '2026-12-18T05:20:01Z',
+      details: { source: 'manual_stop', issueId: issue.id, runId: 'manual-run' } }, true],
+    ['an unreadable activity feed', { action: 'heartbeat.cancelled', createdAt: '2026-12-18T05:20:01Z',
+      details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'unreadable-run' } }, false],
+  ]) await t.test(label, async (t) => {
+    let row = issue;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': [issue],
+      [route]: ({ method }, body) => {
+        if (method !== 'PATCH') return row;
+        row = { ...row, status: body.status };
+        return row;
+      },
+      [`${route}/activity`]: readable ? [event] : { statusCode: 503 },
+    });
+    const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+    if (readable) {
+      // Neither event is this write's cancellation: the expiry stays clean.
+      assert.deepEqual(report.expiredTests, [issue.id]);
+      assert.deepEqual(report.testExpiryFailures, []);
+      assert.deepEqual(report.testExpiryStoppedRuns, []);
+    } else {
+      // The feed could not be read whole, so this write may have stopped a run: fail closed.
+      assert.deepEqual(report.expiredTests, []);
+      assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
+    }
+  });
+});
+
 test('a clean test expiry is still counted when no run was stopped', async (t) => {
   const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
   let row = issue;

@@ -845,13 +845,18 @@ export async function sweepOnce(options = {}) {
   const call = (method, route, body) => paperclip(method, route,
     writerKey ? { authorization: `Bearer ${writerKey}` } : authHeaders, body);
   // A cancel that stops a live run is recorded in the issue activity feed. Use it to tell a clean
-  // expiry from one that interrupted work.
-  const expiryCancelledRun = async (issueId) => {
+  // expiry from one that interrupted work. Returns 'unverified' when the feed cannot be read whole,
+  // because then we cannot prove this write stopped nothing.
+  const expiryCancelledRun = async (issueId, since) => {
     const response = await call('GET', `/api/issues/${encodeURIComponent(issueId)}/activity`).catch(() => null);
     const events = completeProofList(response, 'activity');
-    if (!events) return null;
+    if (!events) return 'unverified';
+    // Only a cancellation this write caused counts: it must be newer than the read and come
+    // from the status change, not from an earlier manual stop.
     const stopped = events.find((event) => event?.action === 'heartbeat.cancelled' &&
-      (event?.details?.source === 'issue_status_cancelled' || event?.details?.issueId === issueId));
+      event?.details?.source === 'issue_status_cancelled' &&
+      event?.details?.issueId === issueId &&
+      (!Number.isFinite(Date.parse(event?.createdAt)) || Date.parse(event.createdAt) >= since));
     if (!stopped) return null;
     return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
   };
@@ -902,7 +907,12 @@ export async function sweepOnce(options = {}) {
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       const saved = await call('GET', route).catch(() => null);
       if (saved?.statusCode === 200 && saved.json?.id === issue.id && saved.json.status === 'cancelled') {
-        const cancelledRun = await expiryCancelledRun(issue.id);
+        const cancelledRun = await expiryCancelledRun(issue.id, nowMs);
+        if (cancelledRun === 'unverified') {
+          // The activity feed could not be read whole, so this write may have stopped a run.
+          recordFailure('run_stop_unverified');
+          continue;
+        }
         if (cancelledRun) {
           // Live work was stopped by this write: report it for reconciliation, never as an expiry.
           recordFailure('run_cancelled_at_expiry');
@@ -1320,7 +1330,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

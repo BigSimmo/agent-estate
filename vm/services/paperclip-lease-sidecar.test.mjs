@@ -769,6 +769,28 @@ test('paired state survives restart and refuses old JSON, missing ledger, and fo
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a heartbeat fence on a lost run leaves it settleable by a later force-release', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-lost-run-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    let leaseId;
+    await withSidecar({ stateFile }, async (call) => {
+      await register(call, 'codex', 'lost-run');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    await withSidecar({ stateFile }, async (call) => {
+      // The live run record is gone after the restart: the renewal is fenced.
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      // The fence must not strand the run: a force-release still settles it durably.
+      const released = await call('POST', '/admin/force-release', {
+        token: 'pc-key', body: { leaseId, runId: 'lost-run' },
+      });
+      assert.equal(released.status, 200);
+      assert.equal((await runStatus(call, 'lost-run')).status, 404);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('restart refuses to renew a saved remote lease without its live run and retains its fence', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'w5-saved-remote-'));
   const stateFile = join(dir, 'leases.json');

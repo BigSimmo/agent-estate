@@ -537,6 +537,19 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
+  // A remote run whose live record is gone (a restart dropped it) still needs a terminal
+  // disposition, so the outcome is never lost and the run id stays fenced.
+  function settleLostRemoteRun(runId) {
+    if (!runId) return false;
+    try {
+      const saved = store.findRemoteRun(sha(runId));
+      if (saved?.status) return true;
+      return store.finishRemoteRun({ runId, tokenHash: null }, 'failed', 1, 'lease_lost');
+    } catch {
+      return false;
+    }
+  }
+
   function getRemoteRun(runId) {
     const live = remoteRuns.get(runId);
     if (live || !runId) return live;
@@ -1389,8 +1402,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (existing.kind === 'remote_run') {
             const run = remoteRuns.get(existing.runId);
             if (run?.status !== 'leased' || run.leaseId !== leaseId) {
-              // Keep the lease ID available for a force-release retry while its archive is blocked.
-              if (!run?.outcomeKind || run.leaseId !== leaseId) store.revokeLease(leaseId, 'missing_remote_run');
+              // The live run record is gone (a restart dropped it). Fence the renewal, but keep the
+              // lease and the unknown run visible: a force-release must still be able to settle the
+              // run durably, and the drain must keep reporting the seat as not idle.
+              if (run && (!run.outcomeKind || run.leaseId !== leaseId)) {
+                store.revokeLease(leaseId, 'missing_remote_run');
+              }
               return sendJson(res, 409, { error: 'lease_revoked', leaseId });
             }
           }
@@ -1473,11 +1490,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
             if (rec.leaseId !== leaseId) throw runStateUnavailable();
             if (!rec.outcomeKind) stopRun(rec, 'failed', 1, 'lease_lost');
             if (!archiveRun(rec)) throw runStateUnavailable();
-          } else {
-            const saved = store.findRemoteRun(sha(lease.runId));
-            if (!saved?.status && !store.finishRemoteRun({ runId: lease.runId, tokenHash: null }, 'failed', 1, 'lease_lost')) {
-              throw runStateUnavailable();
-            }
+          } else if (!settleLostRemoteRun(lease.runId)) {
+            throw runStateUnavailable();
           }
           try {
             store.revokeLease(leaseId, reason || 'admin_force_release');

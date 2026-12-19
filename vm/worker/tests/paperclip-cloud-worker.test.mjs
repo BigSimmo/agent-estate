@@ -918,6 +918,31 @@ writeFileSync("evidence", "synthetic evidence");`);
   });
 }
 
+test("an unconfirmed completion stays unresolved for a later drain", async () => {
+  const lease = { leaseId: "lease-mismatch", kind: "remote_run", issueId: "issue-1", runId: "run-1",
+    agentSlug: "hermes-cloud", identifier: "JOSA-1", skipGitWorktree: true };
+  const worker = new PaperclipCloudWorker({
+    runsDir: mkdtempSync(join(tmpdir(), "cloud-unresolved-")),
+    estopPath: join(tmpdir(), "cloud-unresolved-estop"),
+    cloudIntakePath: join(tmpdir(), "cloud-unresolved-intake"),
+    adaptersDir: tmpdir(),
+    baseEnv: {},
+    logFn: () => {},
+    fetchFn: async (url) => {
+      const route = new URL(url).pathname.split("/").at(-1);
+      if (route === "heartbeat") return Response.json({ ok: true, lease: { ...lease, expiresAt: Date.now() + 60_000 } });
+      // A receipt that names a different run must not be accepted as this run's completion.
+      return Response.json({ ok: true, action: "complete", lease: { ...lease, runId: "different-run" } });
+    },
+  });
+  const result = await worker.executeLease(lease, { runnerOverride: async () => ({ exitCode: 0, stdout: "ok" }) });
+  assert.equal(result.status, "completion_unresolved");
+  assert.equal(result.closed, false);
+  const drain = await worker.shutdown();
+  assert.equal(drain.status, "drain_unresolved");
+  assert.equal(drain.unresolvedCompletions, 1);
+});
+
 test("runIsolatedChild: spawn failure is exit 1 with a clear note, abort is 143", async () => {
   const missing = await runIsolatedChild({ executable: "/nonexistent/binary", args: [], env: {}, postExitMs: 20 });
   assert.equal(missing.exitCode, 1);

@@ -106,6 +106,50 @@ test("a local ESTOP aborts the running child before the cloud relay can stall", 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a stalled renewal cannot keep the child alive after a local ESTOP", async () => {
+  const dir = tmp();
+  try {
+    const calls = [];
+    const renewalStarted = Promise.withResolvers();
+    const renewalReply = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    let renewals = 0;
+    const w = makeWorker(dir, async (url) => {
+      const request = new URL(url).pathname;
+      calls.push(request);
+      if (request.endsWith("/heartbeat")) {
+        if (++renewals === 1) {
+          return Response.json({ ok: true, lease: { leaseId: "L1", expiresAt: Date.now() + 60_000 } });
+        }
+        // The renewal never answers: the local stop must not wait for it.
+        renewalStarted.resolve();
+        return renewalReply.promise;
+      }
+      return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
+    }, { heartbeatMs: 12 });
+    const execution = w.executeLease(
+      { kind: "remote_run", leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
+      { runnerOverride: async ({ abortSignal }) => {
+        await Promise.race([
+          new Promise((resolve) => abortSignal.addEventListener("abort", () => { aborted.resolve(true); resolve(); }, { once: true })),
+          new Promise((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+        return { exitCode: 1, stdout: "", stderr: "" };
+      } },
+    );
+    await renewalStarted.promise;
+    writeFileSync(path.join(dir, "ESTOP"), "");
+    const abortedBeforeRenewal = await Promise.race([aborted.promise, new Promise((r) => setTimeout(() => r(false), 400))]);
+    renewalReply.resolve(Response.json({ ok: true }));
+    const r = await execution;
+    assert.equal(abortedBeforeRenewal, true, "the child waited for the stalled renewal");
+    assert.equal(r.status, "frozen");
+    assert.equal(r.closed, false);
+    assert.ok(!calls.includes("/worker-leases/L1/complete"), "a stopped job must not complete");
+    assert.ok(!calls.includes("/worker-leases/L1/release"), "a stopped job must not release");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("ESTOP raised just before child exit blocks release and completion between heartbeats", async () => {
   for (const kind of ["todo", "remote_run"]) {
     const dir = tmp();
