@@ -46,7 +46,7 @@ Refresh Local Chats runs every four hours. The checker uses the server timestamp
 
 The pass is held back (no issues, no Automation freshness write) when any listed document is unreadable, when no evidence row parses, or when no evidence row matches a register id or alias. The Edge inbox job is always checked from its own health pulse.
 
-Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` writes nothing), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
+Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` makes no Paperclip writes), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
 
 ## Known gaps (19 Dec 2026)
 
