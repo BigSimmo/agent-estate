@@ -41,6 +41,10 @@ async function fixture(t, options = {}) {
     else if (key === 'agent-wakeup-requests') row = wakeups;
     else if (key === 'force-release' || key === 'release') row = {};
     else row = issues.get(key) || runs.get(key);
+    // A scoped company inventory must prove it is complete, not truncated.
+    if (key === 'issues' && url.pathname.startsWith('/api/companies/')) {
+      res.setHeader('X-Paperclip-Has-More', 'false');
+    }
     res.writeHead(row ? 200 : 404); res.end(JSON.stringify(row || {}));
   }));
   const synthetic = randomUUID(), companyId = randomUUID();
