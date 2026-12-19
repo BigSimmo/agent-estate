@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Weekly cloud run of the registry checks (JOSA-1158). Read-only: writes only under $OUT.
+# Exit code is gate.py's; every other step is recorded in summary.txt and never fails the run.
+set -uo pipefail
+OUT=${1:-registry-weekly-out}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p "$OUT"
+TODAY=$(date -u +%F)
+: > "$OUT/summary.txt"
+echo "registry weekly run as of $TODAY" >> "$OUT/summary.txt"
+
+python3 -B "$HERE/gate.py" > "$OUT/gate.txt" 2>&1
+GATE_RC=$?
+echo "gate: exit $GATE_RC" >> "$OUT/summary.txt"
+
+step() { # name outfile cmd...
+  local name=$1 file=$2; shift 2
+  "$@" > "$OUT/$file" 2> "$OUT/$name.err"
+  local rc=$?
+  [ -s "$OUT/$name.err" ] || rm -f "$OUT/$name.err"
+  echo "$name: exit $rc" >> "$OUT/summary.txt"
+}
+
+LAST_SEEN=$(mktemp)
+echo '{}' > "$LAST_SEEN"
+step sweep sweep.json python3 -B "$HERE/sweep.py" --as-of "$TODAY"
+step nudge nudge.json python3 -B "$HERE/nudge.py" --as-of "$TODAY"
+step retire_proposals retire_proposals.json python3 -B "$HERE/retire_proposals.py" --last-seen "$LAST_SEEN" --as-of "$TODAY"
+step exists_check exists_check.json python3 -B "$HERE/exists_check.py"
+step build_status build_status.json python3 -B "$HERE/build.py" status --as-of "$TODAY"
+rm -f "$LAST_SEEN"
+
+cat "$OUT/summary.txt"
+exit "$GATE_RC"

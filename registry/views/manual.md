@@ -72,7 +72,6 @@ Credentials and renewals are shown as counts only.
 | openclaw-crosswalk-relay | - | not checked |
 | Review Hermes PC link after 24 hours | - | not checked |
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |
-| Track Hostinger’s OpenClaw Desktop reply | - | not checked |
 | Estate follow-up while Josh is away | - | not checked |
 | Reconcile agent instructions with Paperclip | - | not checked |
 | Atlas Tuesday recovery pass | codex | not checked |
@@ -310,7 +309,7 @@ Credentials and renewals are shown as counts only.
 | gh-cli | hermes-cloud | not checked |
 | github-mcp-server | hermes-cloud | not checked |
 | hermes | hermes-cloud | not checked |
-| hermes-cloud | hermes-cloud | not checked |
+| hermes-cloud (connection) | hermes-cloud | not checked |
 | hugging_face | hermes-cloud | not checked |
 | josh-estate-mcp-portal | hermes-cloud | not checked |
 | josh-gateway | hermes-cloud | not checked |
@@ -344,7 +343,7 @@ Credentials and renewals are shown as counts only.
 | Name | Owner | Checked on |
 | --- | --- | --- |
 | Clinical RAG local MCP | - | not checked |
-| Cloudflare Edge Hub | - | not checked |
+| Cloudflare Edge Hub (server) | - | not checked |
 | Codex local MCP hub | - | not checked |
 | Colab Headless MCP | - | not checked |
 | Hermes Cloud host | - | not checked |
