@@ -711,6 +711,160 @@ function runEndedMs(run) {
   return NaN;
 }
 
+// Queued-run holds (19 Dec 2026). A task assigned to an agent that is at its concurrency cap gets a heartbeat
+// run in status `queued` (cause agent_at_capacity) that has never started. While it exists, Paperclip refuses
+// any assignee change with 409 MCP_ACTIVE_EXECUTION, although the issue carries no lock fields, so the
+// stale-lock pass above never sees it. When a board user has said in-thread that the task was taken over
+// (TAKEN IN-THREAD, posted after the run was queued), cancel that never-started run (board-only route) and
+// unassign the issue. Only never-started queued runs are touched. Results: report.queuedHolds.
+export const QUEUED_HOLD_MAX_RELEASES_PER_PASS = 10;
+export const QUEUED_HOLD_MARKER = /TAKEN IN-THREAD/i;
+export const QUEUED_HOLD_BACKLOG_COUNT = 10;
+export const QUEUED_HOLD_BACKLOG_AGE_MIN = 60;
+const QUEUED_HOLD_MAX_ISSUES_SCANNED = 300;
+
+export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
+  const raw = options.queuedHoldRelease ?? env.PAPERCLIP_QUEUED_HOLD_RELEASE ?? 'on';
+  return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+const runListOf = (res) => {
+  const body = res?.json;
+  const list = Array.isArray(body) ? body : Array.isArray(body?.runs) ? body.runs : null;
+  return res?.statusCode === 200 ? list : null;
+};
+const isNeverStartedQueued = (run) => run?.status === 'queued' && !run.startedAt;
+const isAtCapacityRun = (run) => isNeverStartedQueued(run) && run.execution?.cause === 'agent_at_capacity';
+
+// Read-only per-agent summary. Ids and numbers only, never titles.
+export function queuedHoldReport(queuedRuns, nowMs) {
+  const byAgent = new Map();
+  for (const run of queuedRuns) {
+    const agentId = run.agentId ?? run.execution?.agentQueue?.agentId;
+    if (!agentId) continue;
+    const entry = byAgent.get(agentId) ?? { agentId, ids: new Set(), runningCount: null, maxConcurrentRuns: null, reportedQueued: 0, oldestMs: Infinity };
+    entry.ids.add(run.runId ?? run.id);
+    const q = run.execution?.agentQueue ?? {};
+    if (Number.isFinite(q.runningCount)) entry.runningCount = q.runningCount;
+    if (Number.isFinite(q.maxConcurrentRuns)) entry.maxConcurrentRuns = q.maxConcurrentRuns;
+    if (Number.isFinite(q.queuedCount)) entry.reportedQueued = Math.max(entry.reportedQueued, q.queuedCount);
+    const created = Date.parse(run.createdAt);
+    if (Number.isFinite(created)) entry.oldestMs = Math.min(entry.oldestMs, created);
+    byAgent.set(agentId, entry);
+  }
+  return [...byAgent.values()].map((e) => {
+    const queuedCount = Math.max(e.ids.size, e.reportedQueued);
+    const oldestAgeMinutes = Number.isFinite(e.oldestMs) ? Math.max(0, Math.floor((nowMs - e.oldestMs) / 60000)) : null;
+    return { agentId: e.agentId, queuedCount, runningCount: e.runningCount, maxConcurrentRuns: e.maxConcurrentRuns, oldestAgeMinutes,
+      backlog: queuedCount >= QUEUED_HOLD_BACKLOG_COUNT || (oldestAgeMinutes ?? 0) >= QUEUED_HOLD_BACKLOG_AGE_MIN };
+  }).sort((a, b) => a.agentId < b.agentId ? -1 : 1);
+}
+
+// The only run holds are never-started queued runs (finished runs do not hold).
+function onlyQueuedHolds(runs) {
+  const live = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status));
+  return live.length > 0 && live.every(isNeverStartedQueued) ? live : null;
+}
+
+// A board user's (not an agent's) undeleted comment containing the marker, created after `sinceMs`.
+function boardTakeoverMarker(comments, sinceMs) {
+  const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
+  return list.some((c) => !c?.deletedAt && c?.authorUserId && !c?.authorAgentId && typeof c.body === 'string' &&
+    QUEUED_HOLD_MARKER.test(c.body) && Date.parse(c.createdAt) > sinceMs);
+}
+
+export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {} }) {
+  const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
+  try {
+    const cap = Number.isInteger(options.queuedHoldMaxReleases) && options.queuedHoldMaxReleases >= 0
+      ? options.queuedHoldMaxReleases : QUEUED_HOLD_MAX_RELEASES_PER_PASS;
+    const held = (issue, reason) => qh.held.push({ issueId: issue.id, reason });
+    const open = issues.filter((i) => ['todo', 'backlog'].includes(i.status) && i.assigneeAgentId && !executionLocked(i))
+      .slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
+    const candidates = [];
+    const allQueued = [];
+    for (const issue of open) {
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null);
+      const runs = runListOf(res);
+      if (!runs) continue;
+      const atCap = runs.filter(isAtCapacityRun);
+      allQueued.push(...atCap);
+      if (atCap.length) candidates.push({ issue, runs });
+    }
+    qh.report = queuedHoldReport(allQueued, nowMs);
+    if (!qh.enabled) return;
+    let stopped = false;
+    // The cap counts every issue whose runs we try to cancel, not only clean releases, so a pass whose
+    // unassigns keep failing still cancels runs on at most `cap` issues.
+    let attempted = 0;
+    for (const { issue, runs } of candidates) {
+      if (stopped) break;
+      if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
+      const holds = onlyQueuedHolds(runs);
+      if (!holds) { held(issue, 'run_started_or_other_hold'); continue; }
+      const sinceMs = Math.max(...holds.map((r) => Date.parse(r.createdAt)));
+      if (!Number.isFinite(sinceMs)) { held(issue, 'run_age_unknown'); continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const cRes = await call('GET', `${route}/comments`).catch(() => null);
+      if (cRes?.statusCode !== 200) { held(issue, 'comments_unavailable'); continue; }
+      if (!boardTakeoverMarker(cRes.json, sinceMs)) { held(issue, 'no_board_takeover_marker'); continue; }
+      if (dryRun) { held(issue, 'dry_run'); continue; }
+      if (attempted >= cap) { held(issue, 'release_cap_reached'); continue; }
+      const fail = (reason) => qh.failures.push({ issueId: issue.id, reason });
+      if (!writerKey) { fail('writer credential required'); continue; }
+      if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
+      // Re-read the issue and its runs just before writing.
+      const reread = await call('GET', route).catch(() => null);
+      const fresh = reread?.json?.issue ?? reread?.json;
+      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
+      if (!['todo', 'backlog'].includes(fresh.status) || fresh.assigneeAgentId !== issue.assigneeAgentId || executionLocked(fresh)) {
+        held(issue, 'issue_changed'); continue;
+      }
+      const freshRuns = runListOf(await call('GET', `${route}/runs`).catch(() => null));
+      const freshHolds = freshRuns && onlyQueuedHolds(freshRuns);
+      const ids = holds.map((r) => r.runId ?? r.id).sort().join(',');
+      if (!freshHolds || freshHolds.map((r) => r.runId ?? r.id).sort().join(',') !== ids) { held(issue, 'run_state_changed'); continue; }
+      attempted += 1;
+      let cancelled = [];
+      let ok = true;
+      for (const run of freshHolds) {
+        const runId = run.runId ?? run.id;
+        const res = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
+        if (!res || res.statusCode < 200 || res.statusCode >= 300) {
+          fail(res ? `cancel HTTP ${res.statusCode}` : 'cancel request failed');
+          if (res?.statusCode === 401 || res?.statusCode === 403) stopped = true;
+          ok = false; break;
+        }
+        cancelled.push(runId);
+      }
+      if (!ok) {
+        if (cancelled.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'queued_hold_release',
+          runId: cancelled.join(','), reason: 'partial_cancel', nextStep: 'Some queued runs were cancelled but the assignee was not cleared.' });
+        continue;
+      }
+      const patched = await call('PATCH', route, { assigneeAgentId: null }).catch(() => null);
+      if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+        fail(patched ? `unassign HTTP ${patched.statusCode}` : 'unassign request failed');
+        report.pendingReconciliation.push({ issueId: issue.id, action: 'queued_hold_release', runId: cancelled.join(','),
+          reason: 'cancelled_but_not_unassigned', nextStep: 'Runs were cancelled; clear the assignee manually.' });
+        if (patched?.statusCode === 401 || patched?.statusCode === 403) stopped = true;
+        continue;
+      }
+      qh.released.push({ issueId: issue.id, runIds: cancelled });
+      // Worded so it never contains the marker itself: the writer is a board key, so its own comment would
+      // otherwise count as a board takeover note for a run queued just before it was posted.
+      const text = redactForStoreSend(`Released a queued-run hold (sweeper): cancelled never-started queued run ${cancelled.join(', ')} ` +
+        'after a board note that the task was taken over in-thread. The assignee was cleared; status is unchanged.');
+      const posted = await call('POST', `${route}/comments`, { body: text }).catch(() => null);
+      if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
+        fail(posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed');
+      }
+    }
+  } catch (error) {
+    qh.error = String(error?.message || error).slice(0, 200);
+  }
+}
+
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
 
 function issueLabels(issue) {
@@ -1231,6 +1385,8 @@ export async function sweepOnce(options = {}) {
   } catch (error) {
     report.staleLocks.error = String(error?.message || error).slice(0, 200);
   }
+
+  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
