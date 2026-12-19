@@ -17,6 +17,7 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
+import { loadOwnerPublicKeys, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -696,7 +697,19 @@ const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and th
   + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
   + "Where the task asks you to post a comment or mark it done, put that text in your reply.";
 const rawPrompt = brief.prompt || parsed.extraArgs.join(" ").trim();
-const prompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
+const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
+// JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
+// ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
+const prompt = await (async () => {
+  if (!boardPrompt || !brief.issue?.id) return boardPrompt;
+  try {
+    const keys = loadOwnerPublicKeys();
+    if (!keys.size) return boardPrompt;
+    const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
+    const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
+    return withOwnerApprovalLine(boardPrompt, list, { issue: brief.issue, target, publicKeys: keys }).prompt;
+  } catch { return boardPrompt; }
+})();
 if (!prompt) {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "no_assigned_issue" })}\n`);
   process.exit(0);

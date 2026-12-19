@@ -18,6 +18,7 @@
 // Never answers "always" or "session", never an ESTOP release, never a terminal (dangerous-command) prompt: only
 // MCP tool prompts whose server and tool are both named in allow. The vital set is still enforced by Hermes Cloud's
 // own deny list and the PC hardstops; this only carries Josh's yes to the prompt.
+import { createPublicKey, verify as edVerify } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -128,4 +129,187 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
     return { ok: true, pair, approval: r.approval };
   }
   return { ok: false, pair, reason: last };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// v2 signed owner approval record (JOSA-1110; ai-rules PR 648 approval_record.py). One Ed25519-signed record issued
+// from Josh's Claude chat / channel; any agent verifies it with the PUBLIC key only. verifyOwnerApprovalV2 mirrors
+// approval_record.verify() refusal for refusal, in the same order, with the same codes. Public keys come from a
+// config file ({key_id: base64 raw 32-byte Ed25519 public key}), never from this repo.
+//
+// A relayed record is carried in an issue comment as one line:   [OWNER-APPROVAL v2] {"v":1,"id":...,"sig":...}
+// Its authority is the signature alone; who posted the comment does not matter and agent-written text without a
+// valid signature never counts.
+export const MARKER_V2 = "[OWNER-APPROVAL v2]";
+const V2_VERSION = 1;
+const V2_AGENTS = new Set(["hermes-local", "hermes-cloud", "openclaw-local", "openclaw-cloud", "codex", "claude-cli",
+  "dot", "grok-bot", "antigravity"]);
+const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const V2_SKEW_MS = 5 * 60 * 1000;
+// Same patterns as approval_record.py (re.I). The owner-only switches are never relayable.
+const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
+const V2_OWNER_ONLY_RE = new RegExp(
+  String.raw`\be[\s_-]?stop\b|emergency[\s_-]*stop|kill[\s_-]*switch|stop[\s_-]*all[\s_-]*agents|agent[\s_-]*pause`
+  + String.raw`|\bun-?pause\b|\bresume\b.{0,30}\bagent|\bagent\b.{0,30}\bresume\b`, "i");
+const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
+const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const ownerOnly = (...texts) => texts.some(t => V2_OWNER_ONLY_RE.test(String(t ?? "")));
+const truthy = v => !(v === undefined || v === null || v === false || v === 0 || v === "" ||
+  (Array.isArray(v) && !v.length) || (v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length));
+
+class V2Refused extends Error {
+  constructor(code, detail = "") { super(detail ? `${code}: ${detail}` : code); this.code = code; }
+}
+
+const cmpCodePoints = (a, b) => {
+  const x = Array.from(a, c => c.codePointAt(0)), y = Array.from(b, c => c.codePointAt(0));
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
+function sortedJson(v) {
+  if (Array.isArray(v)) return `[${v.map(sortedJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v).sort(cmpCodePoints).map(k => `${JSON.stringify(k)}:${sortedJson(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+// json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), body = rec minus sig.
+export function canonicalV2(rec) {
+  const body = {};
+  for (const k of Object.keys(rec)) if (k !== "sig") body[k] = rec[k];
+  return Buffer.from(sortedJson(body), "utf8");
+}
+
+// Keys: option path, else OWNER_APPROVAL_PUBKEYS_PATH. Missing/unreadable/bad file → empty map (nothing verifies).
+export function loadOwnerPublicKeys({ path: keyPath, env = process.env } = {}) {
+  const keys = new Map();
+  const file = keyPath || env.OWNER_APPROVAL_PUBKEYS_PATH;
+  if (!file) return keys;
+  let obj;
+  try { obj = JSON.parse(readFileSync(file, "utf8")); } catch { return keys; }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return keys;
+  for (const [id, b64] of Object.entries(obj)) {
+    try {
+      const raw = Buffer.from(String(b64), "base64");
+      if (raw.length !== 32) continue;
+      keys.set(id, createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: "der", type: "spki" }));
+    } catch { /* skip bad key */ }
+  }
+  return keys;
+}
+
+function v2Time(value, what) {
+  const s = String(value ?? "").trim().replace(" ", "T");
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+    throw new V2Refused("bad-time", /(Z|[+-]\d{2}:?\d{2})$/.test(s) ? what : `${what} has no timezone`);
+  }
+  const t = Date.parse(s.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  if (!Number.isFinite(t)) throw new V2Refused("bad-time", what);
+  return t;
+}
+
+function v2Shape(rec) {
+  if (!rec || typeof rec !== "object" || Array.isArray(rec) || rec.v !== V2_VERSION) throw new V2Refused("bad-version");
+  if (!(truthy(rec.claude_msg_id) || truthy(rec.msg_ref))) throw new V2Refused("missing-field", "claude_msg_id|msg_ref");
+  for (const f of ["id", "kind", "said_at", "expires_at", "scope", "risk", "key_id", "sig"]) {
+    if (!truthy(rec[f])) throw new V2Refused("missing-field", f);
+  }
+  const sc = rec.scope;
+  if (!(sc && typeof sc === "object" && Array.isArray(sc.targets) && Array.isArray(sc.steps) && sc.targets.length && sc.steps.length)) {
+    throw new V2Refused("bad-scope");
+  }
+  if (rec.kind === "typed") {
+    if (!String(rec.words ?? "").trim()) throw new V2Refused("missing-field", "words");
+  } else if (rec.kind === "card") {
+    const cd = rec.card;
+    if (!(cd && typeof cd === "object" && V2_CARD_ID_RE.test(String(cd.id ?? "")) && truthy(cd.question) && truthy(cd.option))) {
+      throw new V2Refused("bad-card");
+    }
+  } else throw new V2Refused("bad-kind");
+  if (rec.risk !== "low" && rec.risk !== "hard_line") throw new V2Refused("bad-risk");
+}
+
+// Mirror of approval_record.verify(). request = {target, step, hard_line?, question?}; the agent's own classifier
+// supplies hard_line. opts: publicKeys (Map from loadOwnerPublicKeys), agent, now (ms), acted (Set of "id|target|step").
+// Returns { ok: true, record, reason: null, code: null } or { ok: false, reason, record: null }.
+export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, now = Date.now(), acted = null } = {}) {
+  try {
+    if (!V2_AGENTS.has(agent)) throw new V2Refused("unknown-agent", String(agent));
+    v2Shape(rec);
+    const pub = publicKeys instanceof Map ? publicKeys.get(rec.key_id) : undefined;
+    if (!pub) throw new V2Refused("unknown-key");
+    let sigOk = false;
+    try {
+      const b64 = String(rec.sig);
+      if (/^[A-Za-z0-9+/]*={0,2}$/.test(b64) && b64.length % 4 === 0) {
+        sigOk = edVerify(null, canonicalV2(rec), pub, Buffer.from(b64, "base64"));
+      }
+    } catch { sigOk = false; }
+    if (!sigOk) throw new V2Refused("bad-signature");
+    const said = v2Time(rec.said_at, "said_at"), exp = v2Time(rec.expires_at, "expires_at");
+    if (exp <= now) throw new V2Refused("expired");
+    if (said > now + V2_SKEW_MS) throw new V2Refused("bad-time", "said_at in the future");
+    if (exp - said > V2_MAX_TTL_MS) throw new V2Refused("ttl-too-long");
+    const text = truthy(rec.words) ? String(rec.words) : JSON.stringify(rec.card ?? null);
+    if (V2_ESTOP_RE.test(text)
+      || ownerOnly(text, rec.scope.steps.join(" "), rec.scope.targets.join(" "), request.target, request.step, request.question)
+      || request.step === "estop-release") throw new V2Refused("estop-josh-only");
+    const hard = request.hard_line ?? null;
+    if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
+    if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
+    if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
+    if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
+    if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
+    return { ok: true, reason: null, record: rec };
+  } catch (e) {
+    if (e instanceof V2Refused) return { ok: false, reason: e.code, detail: e.message, record: null };
+    throw e;
+  }
+}
+
+function awstOf(rec) {
+  if (typeof rec.said_at_awst === "string" && rec.said_at_awst.trim()) return rec.said_at_awst.trim();
+  const t = new Date(Date.parse(String(rec.said_at).replace(" ", "T")) + 8 * 3600e3);
+  return `${t.toISOString().slice(0, 16).replace("T", " ")} AWST`;
+}
+
+export function parseRecordComment(body) {
+  const text = String(body ?? "");
+  const i = text.indexOf(MARKER_V2);
+  if (i < 0) return null;
+  const rest = text.slice(i + MARKER_V2.length).trim();
+  const line = rest.split(/\r?\n/)[0].trim();
+  try { const r = JSON.parse(line); return r && typeof r === "object" && !Array.isArray(r) ? r : null; } catch { return null; }
+}
+
+// The run's request: target = the issue identifier, step = "openclaw-run" unless the caller (or env
+// PAPERCLIP_APPROVAL_TARGET / PAPERCLIP_APPROVAL_STEP) says otherwise. Newest comment first.
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", step, publicKeys, now = Date.now(), env = process.env, hard_line = null, question } = {}) {
+  const request = {
+    target: env.PAPERCLIP_APPROVAL_TARGET || issue?.identifier || issue?.id,
+    step: step || env.PAPERCLIP_APPROVAL_STEP || "openclaw-run",
+  };
+  if (hard_line) request.hard_line = hard_line;
+  if (question) request.question = question;
+  const agent = `openclaw-${target === "cloud" ? "cloud" : "local"}`;
+  let last = "no v2 approval record on this issue";
+  for (const c of (Array.isArray(comments) ? comments : [])) {
+    const rec = parseRecordComment(c?.body);
+    if (!rec) continue;
+    const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now });
+    if (r.ok) return { ok: true, record: rec, reason: null, request };
+    last = r.reason;
+  }
+  return { ok: false, reason: last, record: null, request };
+}
+
+// Add the one-line notice to the run prompt when a valid record covers the run; otherwise return the prompt as is.
+export function withOwnerApprovalLine(prompt, comments, opts = {}) {
+  const r = findOwnerApprovalForRun(comments, opts);
+  if (!r.ok) return { prompt, line: null, reason: r.reason };
+  const rec = r.record;
+  const line = `owner approval already given: ${rec.id}, ${awstOf(rec)}, scope ${rec.scope.targets.join(",")}/${rec.scope.steps.join(",")}`;
+  return { prompt: `${prompt}\n\n${line}`, line, reason: null, record: rec };
 }
