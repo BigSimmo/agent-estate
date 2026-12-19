@@ -292,51 +292,51 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| agentvault | hermes-cloud | not checked |
-| browser-use | hermes-cloud | not checked |
-| chrome-devtools-mcp | hermes-cloud | not checked |
-| clinical-rag | hermes-cloud | not checked |
-| cloudflare | hermes-cloud | not checked |
-| colab-headless | hermes-cloud | not checked |
+| agentvault | hermes-local | not checked |
+| browser-use | hermes-local | not checked |
+| chrome-devtools-mcp | hermes-local | not checked |
+| clinical-rag | hermes-local | not checked |
+| cloudflare | josh | not checked |
+| colab-headless | hermes-local | not checked |
 | colab-mcp | hermes-cloud | not checked |
-| composio | hermes-cloud | not checked |
-| context7 | hermes-cloud | not checked |
-| deepwiki | hermes-cloud | not checked |
+| composio | josh | not checked |
+| context7 | josh | not checked |
+| deepwiki | josh | not checked |
 | edge-hub | hermes-cloud | not checked |
-| estate-heal | hermes-cloud | not checked |
+| estate-heal | hermes-local | not checked |
 | external-agents | hermes-cloud | not checked |
-| figma | hermes-cloud | not checked |
-| gh-cli | hermes-cloud | not checked |
-| github-mcp-server | hermes-cloud | not checked |
+| figma | josh | not checked |
+| gh-cli | josh | not checked |
+| github-mcp-server | josh | not checked |
 | hermes | hermes-cloud | not checked |
 | hermes-cloud (connection) | hermes-cloud | not checked |
-| hugging_face | hermes-cloud | not checked |
+| hugging_face | josh | not checked |
 | josh-estate-mcp-portal | hermes-cloud | not checked |
 | josh-gateway | hermes-cloud | not checked |
 | josh-mcp-broker | hermes-cloud | not checked |
 | josh-mcp-comms | hermes-cloud | not checked |
 | josh-mcp-control | hermes-cloud | not checked |
-| local-chats | hermes-cloud | not checked |
-| node_repl | hermes-cloud | not checked |
-| notion | hermes-cloud | not checked |
-| onepassword | hermes-cloud | not checked |
-| openclaw-tray | hermes-cloud | not checked |
-| outlook-local | hermes-cloud | not checked |
+| local-chats | hermes-local | not checked |
+| node_repl | hermes-local | not checked |
+| notion | josh | not checked |
+| onepassword | josh | not checked |
+| openclaw-tray | hermes-local | not checked |
+| outlook-local | hermes-local | not checked |
 | paperclip | hermes-cloud | not checked |
-| parallel-search | hermes-cloud | not checked |
-| pc-monitor | hermes-cloud | not checked |
-| playwright | hermes-cloud | not checked |
-| railway | hermes-cloud | not checked |
-| search-everywhere | hermes-cloud | not checked |
-| semgrep | hermes-cloud | not checked |
-| sentry | hermes-cloud | not checked |
-| supabase | hermes-cloud | not checked |
-| supermemory | hermes-cloud | not checked |
-| supermemory-docs | hermes-cloud | not checked |
-| telegram | hermes-cloud | not checked |
-| vercel | hermes-cloud | not checked |
-| wispr-flow | hermes-cloud | not checked |
-| zotero | hermes-cloud | not checked |
+| parallel-search | josh | not checked |
+| pc-monitor | hermes-local | not checked |
+| playwright | hermes-local | not checked |
+| railway | josh | not checked |
+| search-everywhere | hermes-local | not checked |
+| semgrep | josh | not checked |
+| sentry | josh | not checked |
+| supabase | josh | not checked |
+| supermemory | josh | not checked |
+| supermemory-docs | josh | not checked |
+| telegram | josh | not checked |
+| vercel | josh | not checked |
+| wispr-flow | josh | not checked |
+| zotero | hermes-local | not checked |
 
 ## servers
 
@@ -395,7 +395,7 @@ Credentials and renewals are shown as counts only.
 
 ## renewals
 
-0 recorded. Names are not listed here.
+20 recorded. Names are not listed here.
 
 ## incidents
 

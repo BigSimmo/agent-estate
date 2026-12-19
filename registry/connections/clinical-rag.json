@@ -1,7 +1,7 @@
 {
   "name": "clinical-rag",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "hermes-cloud",
+  "owner": "hermes-local",
   "signInMethod": "service credential",
   "expiresOn": null,
   "clients": [
@@ -12,5 +12,6 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-24",
-  "replacementPath": "issuer"
+  "replacementPath": "issuer",
+  "testCall": "list_library_status"
 }

@@ -1,7 +1,7 @@
 {
   "name": "notion",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "hermes-cloud",
+  "owner": "josh",
   "signInMethod": "unknown",
   "expiresOn": null,
   "clients": [
@@ -13,5 +13,6 @@
     "hermes_local"
   ],
   "renewOn": "2027-01-16",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "testCall": "notion-get-self"
 }
