@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  parseArgs, parseEnvFile, checkEnv, checkStateCompat, checkLegacy, checkBoard, runPreflight, proofLine, loadModules,
+  parseArgs, parseEnvFile, checkEnv, checkStateCompat, checkLegacy, checkBoard, checkHold, runPreflight, proofLine, loadModules,
 } from '../sidecar-upgrade-preflight.mjs';
 
 const SERVICES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../services');
@@ -123,42 +123,52 @@ test('legacy status: passes only on HTTP 200 ok with no active leases', async ()
   assert.equal((await checkLegacy('http://s/worker-leases/status', '', fakeFetch({}))).ok, false);
 });
 
-const AGENTS = [{ id: 'a1', name: 'hermes-cloud' }, { id: 'a2', name: 'codex' }];
-function boardRoutes(runsFor) {
-  return (url) => {
-    if (url.endsWith('/agents')) return [200, AGENTS];
-    const id = new URL(url).searchParams.get('agentId');
-    return [200, runsFor(id)];
-  };
-}
-function boardFetch(handler) {
+function boardFetch({ live = [], drain = { draining: true, activeRuns: 0, pendingWakes: 0 }, liveStatus = 200 } = {}) {
   const impl = async (url, init) => {
     impl.calls.push({ url, auth: init?.headers?.authorization });
     if (url.includes('worker-leases/status')) return { status: 200, json: async () => ({ ok: true, activeLeases: [] }) };
-    const [status, body] = handler(url);
-    return { status, json: async () => body };
+    if (url.endsWith('/api/instance/task-drain')) return { status: 200, json: async () => (typeof drain === 'function' ? drain() : drain) };
+    if (url.includes('/live-runs')) return { status: liveStatus, json: async () => (typeof live === 'function' ? live() : live) };
+    return { status: 404, json: async () => ({}) };
   };
   impl.calls = [];
   return impl;
 }
 
-test('board: per-agent, exact terminal list, fails closed on full pages, ignored filters and bad shapes', async () => {
+test('board: live runs only; queued and scheduled_retry are held work, running fails', async () => {
   const key = fakeSecret('board');
-  const done = (id) => [{ status: 'succeeded', agentId: id }, { status: 'interrupted', agentId: id }];
-  const idle = await checkBoard('http://127.0.0.1:3101', 'c', key, 200, boardFetch(boardRoutes(done)));
-  assert.equal(idle.ok, true, idle.reason);
-  assert.equal(idle.agents, 2);
-  const busy = await checkBoard('http://127.0.0.1:3101', 'c', key, 200, boardFetch(boardRoutes((id) =>
-    id === 'a1' ? { runs: [...done(id), { status: 'queued', agentId: id }, { status: 'lost', agentId: id }] } : done(id))));
+  const B = 'http://127.0.0.1:3101';
+  const held = await checkBoard(B, 'c', key, 200, boardFetch({ live: [{ status: 'queued' }, { status: 'scheduled_retry' }] }));
+  assert.equal(held.ok, true, held.reason);
+  assert.equal(held.held, 2);
+  const busy = await checkBoard(B, 'c', key, 200, boardFetch({ live: { runs: [{ status: 'running' }, { status: 'lost' }, { status: 'queued' }] } }));
   assert.equal(busy.ok, false);
-  assert.equal(busy.active, 2, 'unknown statuses such as lost count as not finished');
-  assert.deepEqual(busy.activeByAgent, { 'hermes-cloud': 2 });
-  const full = await checkBoard('http://127.0.0.1:3101', 'c', key, 2, boardFetch(boardRoutes(done)));
-  assert.equal(full.ok, false);
-  assert.match(full.reason, /cannot prove/);
-  const ignored = await checkBoard('http://127.0.0.1:3101', 'c', key, 200, boardFetch(boardRoutes(() => [{ status: 'succeeded', agentId: 'other' }])));
-  assert.equal(ignored.ok, false);
-  assert.equal((await checkBoard('http://127.0.0.1:3101', 'c', key, 200, boardFetch(() => [200, { nope: 1 }]))).ok, false);
+  assert.equal(busy.active, 2, 'unknown live statuses count as running');
+  // An agent with long history no longer matters: only live runs are read.
+  assert.equal((await checkBoard(B, 'c', key, 200, boardFetch({ live: [] }))).ok, true);
+});
+
+test('board: a full page passes only when it has reached held work', async () => {
+  const key = fakeSecret('board');
+  const B = 'http://127.0.0.1:3101';
+  const fifty = (last) => [...Array.from({ length: 49 }, () => ({ status: 'queued' })), { status: last }];
+  const endsHeld = await checkBoard(B, 'c', key, 200, boardFetch({ live: [{ status: 'queued' }, ...fifty('queued').slice(1)] }));
+  assert.equal(endsHeld.ok, true, endsHeld.reason);
+  const allRunning = Array.from({ length: 50 }, () => ({ status: 'running' }));
+  const cut = await checkBoard(B, 'c', key, 200, boardFetch({ live: allRunning }));
+  assert.equal(cut.ok, false);
+  assert.match(cut.reason, /cut off/);
+  assert.equal((await checkBoard(B, 'c', key, 200, boardFetch({ live: { nope: 1 } }))).ok, false);
+});
+
+test('hold: drain must be on with zero active runs', async () => {
+  const key = fakeSecret('board');
+  const B = 'http://127.0.0.1:3101';
+  assert.equal((await checkHold(B, key, boardFetch())).ok, true);
+  assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: false, activeRuns: 0 } }))).ok, false);
+  assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: true, activeRuns: 3 } }))).ok, false);
+  assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: true } }))).ok, false, 'missing count fails closed');
+  assert.equal((await checkHold(B, '', boardFetch())).ok, false);
 });
 
 test('runPreflight passes only when both observations pass, uses env-file keys, never prints them', async () => {
@@ -167,10 +177,7 @@ test('runPreflight passes only when both observations pass, uses env-file keys, 
     const state = path.join(dir, 'state.json');
     writeFileSync(state, JSON.stringify({ activeLeases: {}, revokedLeases: {}, consumedWakeups: {} }));
     let round = 0;
-    const fetchImpl = boardFetch((url) => {
-      if (url.endsWith('/agents')) { round++; return [200, AGENTS]; }
-      return [200, round === 1 ? [] : [{ status: 'running' }]];
-    });
+    const fetchImpl = boardFetch({ live: () => (round++ === 0 ? [{ status: 'queued' }] : [{ status: 'running' }]) });
     const slept = [];
     const deps = { envText: envText(state), fetchImpl, processEnv: {}, sleep: async (ms) => slept.push(ms) };
     const f = parseArgs(['--env-file', '/unused', '--recheck-sec', '60', '--services-dir', SERVICES]);
@@ -182,12 +189,16 @@ test('runPreflight passes only when both observations pass, uses env-file keys, 
     const text = JSON.stringify(r1) + proofLine(r1);
     assert.ok(!text.includes(fakeSecret('worker')) && !text.includes(fakeSecret('auto')));
 
-    const r2 = await runPreflight(f, { ...deps, fetchImpl: boardFetch(boardRoutes(() => [])) });
+    const r2 = await runPreflight(f, { ...deps, fetchImpl: boardFetch({ live: [{ status: 'queued' }] }) });
     assert.equal(r2.ok, true, JSON.stringify(r2));
     assert.match(proofLine(r2), /^\[PROOF\] sidecar-upgrade-preflight PASS/);
+    assert.match(proofLine(r2), /heldRuns=1 drain=on drainActiveRuns=0/);
+
+    const noHold = await runPreflight(f, { ...deps, fetchImpl: boardFetch({ drain: { draining: false, activeRuns: 0 } }) });
+    assert.equal(noHold.ok, false, 'no drain, no pass');
 
     const r3 = await runPreflight(parseArgs(['--env-file', '/unused', '--services-dir', path.join(dir, 'nowhere')]),
-      { ...deps, fetchImpl: boardFetch(boardRoutes(() => [])) });
+      { ...deps, fetchImpl: boardFetch() });
     assert.equal(r3.ok, false, 'a sidecar module that will not import fails the preflight');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
