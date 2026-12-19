@@ -526,12 +526,26 @@ const LIKELY_NAME_RES = [
   /\b[A-Z]{2,20},\s*[A-Z][a-z'’-]{1,20}\b/,
   /[A-Za-z]{2,24}[_-][A-Za-z]{2,24}[_-][a-z]?\d{6,10}\b/i,
 ];
-const CAPITALISED_PAIR_RE = /(?:^|[^A-Za-z0-9])([A-Z][a-z'’-]{1,24})[ _-]+([A-Z][a-z'’-]{1,24})(?=$|[^A-Za-z0-9])/g;
+const NAME_WORD_RE = /[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{0,24}\.?/g;
+const ID_WORDS = new Set(["UMRN", "MRN", "URN", "IHI", "PR", "CI", "API", "JOSA", "MCP", "PC", "VM"]);
+const titleCase = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+const isCapWord = (w) => /^[A-Z\u00c0-\u00de][a-z\u00df-\u024f'’-]{1,24}$/.test(w) || /^[A-Z]{3,20}$/.test(w);
+const isInitial = (w) => /^[A-Z]\.$/.test(w);
+const nameish = (w) => !NON_NAME_WORDS.has(titleCase(w.replace(/\.$/, ""))) && !ID_WORDS.has(w.toUpperCase());
 
+// 19 Dec 2026 review fix: scan every neighbouring word pair (not consuming the previous word), so "Patient John Smith"
+// still finds "John Smith"; also "Smith, John", "JOHN SMITH" and "J. Smith". Lower-case names are not detectable here.
 function hasLikelyName(text) {
   if (LIKELY_NAME_RES.some((re) => re.test(text))) return true;
-  for (const m of text.matchAll(CAPITALISED_PAIR_RE)) {
-    if (!NON_NAME_WORDS.has(m[1]) && !NON_NAME_WORDS.has(m[2])) return true;
+  const words = [];
+  for (const m of text.matchAll(NAME_WORD_RE)) words.push({ w: m[0], start: m.index, end: m.index + m[0].length });
+  for (let i = 0; i + 1 < words.length; i += 1) {
+    const a = words[i], b = words[i + 1];
+    const gap = text.slice(a.end, b.start);
+    if (!/^(?:[ _-]+|,\s*)$/.test(gap)) continue;
+    const aw = a.w.replace(/\.$/, ""), bw = b.w.replace(/\.$/, "");
+    const pair = (isCapWord(aw) || isInitial(a.w)) && isCapWord(bw);
+    if (pair && nameish(a.w) && nameish(b.w) && (isInitial(a.w) || aw.length > 1)) return true;
   }
   return false;
 }
