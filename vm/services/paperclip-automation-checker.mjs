@@ -289,7 +289,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     } else if (open) {
       const why = entry.state === 'fresh' ? `fresh evidence at ${entry.lastEvidenceAt}` : `job is now ${entry.state}`;
       await write('closed', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
-        status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).` })));
+        status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).\n\n` +
+          `[PROOF] command=paperclip-automation-checker job=${entry.id} verified_at=${new Date(nowMs).toISOString()}` })));
     }
   }
   if (directoryProblem) return report;
@@ -298,7 +299,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   for (const [id, open] of existing) {
     if (byId.has(id)) continue;
     await write('closed', id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
-      status: 'done', comment: 'Closed by the automation checker: job is no longer in the register.' })));
+      // Retired, not proven: cancel rather than claim a verified completion (the guard requires [PROOF] for done).
+      status: 'cancelled', comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
   }
 
   const overview = formatOverview(results, nowMs, { hub: register.hubIssue });
