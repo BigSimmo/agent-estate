@@ -46,7 +46,7 @@ test('observes actual Edge inbox completion and ignores manual or future timesta
 test('checks the Edge pulse independently when the directory is unavailable', async () => {
   const id = 'edge-hub-inbox-drain';
   const report = await runAutomationCheck({
-    call: async () => ({ statusCode: 503 }), companyPath: '/api/companies/test', issues: [],
+    call: async () => ({ statusCode: 503 }), companyPath: '/api/companies/test', issues: [], projectId: 'ops',
     agentsById: new Map(), register: { jobs: [job(id), job('directory-only')] },
     hubIssueId: 'hub', nowMs: NOW, dryRun: true, request: async () => new Response(null, { status: 503 }),
   });
@@ -113,6 +113,25 @@ test('Local Chats uses its scheduled receipt independently of the daily director
   const unavailable = await run(null);
   assert.deepEqual(unavailable.failures, [{ id, reason: 'scheduled receipt source unreadable' }]);
   assert.deepEqual(unavailable.results.map((entry) => entry.id), ['fresh']);
+});
+
+test('stale recurrence reuses newest closed record; multiple live matches are held', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const rows = ['done', 'done'].map((status, i) => ({ id: `old${i}`, issueNumber: i, status, title: staleIssueTitle('old'), projectId: 'ops', description: 'Automation `old` has no fresh evidence.' }));
+  const live = ['todo', 'blocked'].map((status, i) => ({ id: `live${i}`, status, title: staleIssueTitle('fresh') }));
+  const report = await runAutomationCheck(args({ call: f.call, issues: [...rows, ...live], dryRun: false }));
+  assert.ok(f.calls.some(x => x.route === '/api/issues/old1' && x.body.status === 'todo'));
+  assert.deepEqual(report.created, ['never']);
+  assert.ok(!f.calls.some(x => x.route.includes('/live')));
+  assert.ok(report.failures.some(x => x.id === 'fresh'));
+});
+
+test('no project, no creation', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const r = await runAutomationCheck(args({ call: f.call, issues: [], projectId: null, dryRun: false }));
+  assert.deepEqual(r.created, []);
+  assert.ok(r.failures.some(x => x.id === 'old'));
+  assert.ok(!f.calls.some(x => x.method === 'POST'));
 });
 
 test('creates one issue per stale job under Agent Ops for the owner, then dedupes', async () => {
@@ -234,7 +253,7 @@ test('sweepOnce wires the check in as a dry run without writes', async () => {
     seen.push(`${req.method} ${req.url}`);
     res.setHeader('content-type', 'application/json');
     if (req.url.includes('/documents/') && !req.url.includes('/documents/overview')) return res.end(JSON.stringify({ body: dirText }));
-    if (req.url.includes('/issues')) return res.end(JSON.stringify([{ id: 'hub', identifier: 'JOSA-770', status: 'todo', title: 'Automation Hub', updatedAt: new Date(NOW).toISOString() }]));
+    if (req.url.includes('/issues')) return res.end(JSON.stringify([{ id: 'hub', identifier: 'JOSA-770', projectId: 'ops', status: 'todo', title: 'Automation Hub', updatedAt: new Date(NOW).toISOString() }]));
     res.end('[]');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
