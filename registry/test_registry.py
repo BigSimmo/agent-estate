@@ -1,4 +1,4 @@
-import json
+from datetime import date
 import subprocess
 import sys
 import tempfile
@@ -18,7 +18,10 @@ class RegistryTests(unittest.TestCase):
         dashboard = build.build("dashboard", registry)
         for kind, items in dashboard.items():
             self.assertEqual(items, [
-                {"id": item["id"], "name": item["name"]}
+                {
+                    "id": item["id"], "name": item["name"],
+                    **({"status": item["status"]} if "status" in item else {}),
+                }
                 for item in registry[kind] if item.get("dashboard", True)
             ])
         self.assertNotIn("wa-health", {item["id"] for item in dashboard["mailboxes"]})
@@ -37,6 +40,21 @@ class RegistryTests(unittest.TestCase):
             self.assertNotEqual(build.fingerprints(root), windows)
             with self.assertRaises(FileNotFoundError):
                 build.fingerprints(root / "missing")
+
+    def test_credential_alerts_include_fourteen_days_and_keep_stable_keys(self):
+        base = {"name": "Example", "owner": "example"}
+        records = [
+            {**base, "id": "unknown", "expiresOn": None},
+            {**base, "id": "later", "expiresOn": "2027-01-03"},
+            {**base, "id": "soon", "expiresOn": "2027-01-02"},
+            {**base, "id": "past", "expiresOn": "2026-12-18"},
+        ]
+        alerts = build.credential_alerts(records, date(2026, 12, 19))
+        self.assertEqual([item["key"] for item in alerts], [
+            "credential-expiry:soon:2027-01-02", "credential-expiry:past:2026-12-18"
+        ])
+        self.assertEqual(build.credential_alerts(records, date(2026, 12, 20))[1:], alerts)
+        self.assertNotIn("credentials", build.build("dashboard", build.load_registry()))
 
     def test_cli_writes_utf8_json(self):
         with tempfile.TemporaryDirectory() as tmp:

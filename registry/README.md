@@ -13,6 +13,25 @@ Run from the repository root with Python 3.10 or later. For fingerprints, point 
 
 Each record needs a `name` and a `source`. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
 
+## Connection, credential and browser inventory
+
+- Connections carry an owner, sign-in method and expiry field. The audited
+  manifest supplies installed client assignments and authentication methods
+  when identifiable. Unknown metadata stays explicit.
+- Credential records contain a pseudonymous vault inventory ID and coarse
+  service label. They exclude vault references, usernames, URLs and secret
+  values. The 1Password metadata route does not report expiry dates.
+  `python registry/build.py credential-expiries --as-of YYYY-MM-DD` emits
+  due and overdue items for the Paperclip sweeper, with one stable key per
+  credential and expiry date. The scheduler has yet to consume this output.
+- The ordered browser ladder is tool door, page fetch, cloud browser, PC
+  agent browser and screen control. Each entry declares daily test
+  cadence. Check-in evidence and scheduling remain with the runtime owner.
+- Gemini CLI and Copilot CLI registry records are archived under
+  `retired-agents/`; neither appears in active views. The installed
+  configurations are outside this move. Grok Bot stays listed as paused
+  with its documented recovery path under JOSA-932. Antigravity stays active.
+
 ## Inventory and existing consumers
 
 - [Adapter manifest](https://github.com/BigSimmo/ai-rules/blob/main/adapter-manifest.json) lists client rule-loading paths and evidence. Use the registry for the estate roster and reference fingerprints. Keep the manifest for adapter installation, reviewed hashes and rollout checks.

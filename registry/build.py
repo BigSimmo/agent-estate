@@ -1,5 +1,6 @@
 """Build the registry views with Python's standard library."""
 import argparse
+from datetime import date
 import hashlib
 import json
 import re
@@ -7,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
-KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects")
+KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials")
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 PAPERCLIP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -41,8 +42,11 @@ def load_registry():
                 raise ValueError(f"{path}: missing name or source")
             allowed = {"name", "source"}
             allowed |= {
-                "agents": {"paperclipId"},
+                "agents": {"paperclipId", "status", "recovery"},
                 "projects": {"paperclipId"},
+                "connections": {"owner", "signInMethod", "expiresOn", "clients"},
+                "credentials": {"owner", "signInMethod", "expiresOn"},
+                "browser-routes": {"order", "testCadence", "lastTest"},
                 "mailboxes": {"dashboard"},
                 "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
             }.get(kind, set())
@@ -63,9 +67,19 @@ def load_registry():
                 if type(order) is not int or order < 0 or order in checker_orders:
                     raise ValueError(f"{path}: invalid or duplicate checker order")
                 checker_orders.add(order)
+            if kind in ("connections", "credentials"):
+                if not item.get("owner") or not item.get("signInMethod") or "expiresOn" not in item:
+                    raise ValueError(f"{path}: missing connection or credential metadata")
+                if item["expiresOn"] is not None:
+                    if date.fromisoformat(item["expiresOn"]).isoformat() != item["expiresOn"]:
+                        raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
             items.append({"id": path.stem, **item})
         if not items:
             raise ValueError(f"Empty registry category: {kind}")
+        if kind == "browser-routes":
+            items.sort(key=lambda item: item["order"])
+            if [item["order"] for item in items] != list(range(1, len(items) + 1)):
+                raise ValueError("Browser route order must be consecutive")
         registry[kind] = items
     return registry
 
@@ -84,7 +98,25 @@ def fingerprints(rules_root):
     return {"agent": config["source"], "kind": "source", "rules": rules}
 
 
-def build(view, registry, rules_root=None):
+def credential_alerts(records, as_of):
+    alerts = []
+    for item in records:
+        if item["expiresOn"] is None:
+            continue
+        remaining = (date.fromisoformat(item["expiresOn"]) - as_of).days
+        if remaining <= 14:
+            alerts.append({
+                "key": f"credential-expiry:{item['id']}:{item['expiresOn']}",
+                "title": f"Credential expiry: {item['name']}",
+                "owner": item["owner"],
+                "expiresOn": item["expiresOn"],
+            })
+    return alerts
+
+
+def build(view, registry, rules_root=None, as_of=None):
+    if view == "credential-expiries":
+        return credential_alerts(registry["credentials"], as_of)
     if view == "fingerprints":
         return fingerprints(rules_root)
     if view == "automation-register":
@@ -96,25 +128,31 @@ def build(view, registry, rules_root=None):
     if view == "dashboard":
         return {
             kind: [
-                {"id": item["id"], "name": item["name"]}
+                {
+                    "id": item["id"], "name": item["name"],
+                    **({"status": item["status"]} if kind == "agents" and "status" in item else {}),
+                }
                 for item in items
                 if item.get("dashboard", True)
             ]
-            for kind, items in registry.items()
+            for kind, items in registry.items() if kind != "credentials"
         }
     return registry
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
+    parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
     args = parser.parse_args()
     if args.view == "fingerprints" and args.rules_root is None:
         parser.error("fingerprints requires --rules-root pointing at ai-rules")
+    if args.view == "credential-expiries" and args.as_of is None:
+        parser.error("credential-expiries requires --as-of")
     try:
-        payload = build(args.view, load_registry(), args.rules_root)
+        payload = build(args.view, load_registry(), args.rules_root, args.as_of)
         content = json.dumps(payload, indent=2) + "\n"
         if args.output:
             args.output.write_bytes(content.encode("utf-8"))

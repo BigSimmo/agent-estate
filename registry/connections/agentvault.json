@@ -1,4 +1,14 @@
 {
   "name": "agentvault",
-  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json"
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "unknown",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [
+    "antigravity",
+    "claude_code",
+    "codex",
+    "grok",
+    "hermes_local"
+  ]
 }
