@@ -13,6 +13,7 @@ Run from the repository root with Python 3.10 or later. For fingerprints, point 
 | `python registry/build.py status [--as-of YYYY-MM-DD]` | Compact status for the Hub dashboard (JOSA-1043): `generatedAt`, `counts` (total, expiring30, expiring14, expired, retired, stale) and `items` with owner, expectedVersion, expiresOn, checkedOn and stale. Credentials are counted only, never listed. The date defaults to today in Perth (+08:00). The committed copy is `registry/views/status.json`; regenerate it with `--as-of <date> --output registry/views/status.json` (a test fails if it is out of date or over 20 KB). |
 | `python registry/build.py incidents` | Incident register (JOSA-1073): one line per incident with `id`, `owner`, `status`, `openedOn`, `closedOn`, sorted by `openedOn`. |
 | `python registry/build.py data-map` | Where each kind of information lives (JOSA-1077): records grouped by `privacyClass`, each with `id`, `name`, `location`, `infoKind`, `owner`. |
+| `python registry/build.py connection-tests` | Connection test coverage (JOSA-1098): one row per connection, sorted by ID, with `id`, `owner`, `version`, `testCall` and `missing` (which of `version` and `testCall` are not recorded). |
 
 Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD, last verification). Without `checkedOn`, or when it is over 30 days before the as-of date, the item counts as stale. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
 
@@ -21,6 +22,7 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 - Connections carry an owner, sign-in method and expiry field. The audited
   manifest supplies installed client assignments and authentication methods
   when identifiable. Unknown metadata stays explicit.
+- Connections may also carry an optional `testCall` (the name of the tool to call as a test) and `version`, both non-empty strings. Never invent values: leave them out until verified. Any other new key on a connection record fails to load.
 - Credential records contain a pseudonymous vault inventory ID and coarse
   service label. They exclude vault references, usernames, URLs and secret
   values. The 1Password metadata route does not report expiry dates.

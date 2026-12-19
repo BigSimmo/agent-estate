@@ -87,7 +87,7 @@ def load_category(kind, category):
         allowed |= {
             "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
             "projects": {"paperclipId"},
-            "connections": {"owner", "signInMethod", "expiresOn", "clients"},
+            "connections": {"owner", "signInMethod", "expiresOn", "clients", "testCall", "version"},
             "credentials": {"owner", "signInMethod", "expiresOn"},
             "renewals": {"kind", "owner", "expiresOn"},
             "incidents": {"owner", "openedOn", "status", "closedOn"},
@@ -98,6 +98,9 @@ def load_category(kind, category):
         }.get(kind, set())
         if item.keys() - allowed:
             raise ValueError(f"{path}: unknown fields")
+        for key in ("testCall", "version"):
+            if key in item and (not isinstance(item[key], str) or not item[key].strip()):
+                raise ValueError(f"{path}: {key} must be a non-empty string")
         if "expectedVersion" in item and (
             not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
         ):
@@ -222,6 +225,16 @@ def data_map_view(registry):
     return groups
 
 
+def connection_tests_view(registry):
+    rows = []
+    for item in sorted(registry["connections"], key=lambda item: item["id"]):
+        row = {"id": item["id"], "owner": item.get("owner"), "version": item.get("version"),
+               "testCall": item.get("testCall")}
+        row["missing"] = [key for key in ("version", "testCall") if not item.get(key)]
+        rows.append(row)
+    return rows
+
+
 def status_view(registry, as_of):
     # Compact status for the Hub dashboard. Credentials are counted, never listed.
     counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
@@ -279,6 +292,8 @@ def build(view, registry, rules_root=None, as_of=None):
         # Paperclip inventory: provenance and Paperclip IDs, never the credential
         # or renewal inventories (those reach Paperclip only via credential-expiries).
         return {kind: items for kind, items in inventory(registry).items() if kind not in ("credentials", "renewals")}
+    if view == "connection-tests":
+        return connection_tests_view(registry)
     if view == "data-map":
         return data_map_view(registry)
     if view == "incidents":
@@ -288,7 +303,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")

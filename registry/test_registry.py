@@ -253,6 +253,36 @@ class RegistryTests(unittest.TestCase):
             (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
             self.assertEqual(len(build.load_category("data-map", Path(tmp))), 1)
 
+    def test_connection_test_fields_are_optional_strings_and_unknown_keys_fail(self):
+        base = {"name": "Example", "source": "test", "owner": "o", "signInMethod": "unknown",
+                "expiresOn": None, "clients": ["x"]}
+        good = [base, {**base, "testCall": "ping", "version": "1.2"}]
+        for index, record in enumerate(good):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                self.assertEqual(len(build.load_category("connections", Path(tmp))), 1, index)
+        bad = [{**base, "other": "x"}, {**base, "testCall": 5}, {**base, "version": ""}, {**base, "tests": "ping"}]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("connections", Path(tmp))
+
+    def test_connection_tests_view_lists_every_connection_sorted_with_missing_fields(self):
+        registry = {"connections": [
+            {"id": "b", "name": "B", "owner": "o", "testCall": "ping", "version": "2"},
+            {"id": "a", "name": "A", "owner": "o", "version": "1"},
+            {"id": "c", "name": "C", "owner": "o"},
+        ]}
+        self.assertEqual(build.build("connection-tests", registry), [
+            {"id": "a", "owner": "o", "version": "1", "testCall": None, "missing": ["testCall"]},
+            {"id": "b", "owner": "o", "version": "2", "testCall": "ping", "missing": []},
+            {"id": "c", "owner": "o", "version": None, "testCall": None, "missing": ["version", "testCall"]},
+        ])
+        real = build.build("connection-tests", build.load_registry())
+        self.assertEqual([row["id"] for row in real], sorted(item["id"] for item in build.load_registry()["connections"]))
+        self.assertTrue(all(row["missing"] == ["version", "testCall"] for row in real))
+
 
 if __name__ == "__main__":
     unittest.main()
