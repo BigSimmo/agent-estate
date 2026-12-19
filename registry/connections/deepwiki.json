@@ -1,0 +1,12 @@
+{
+  "name": "deepwiki",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "josh",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [
+    "hermes_local"
+  ],
+  "renewOn": "2026-12-30",
+  "replacementPath": "identify"
+}

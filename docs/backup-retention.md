@@ -5,6 +5,8 @@ Cloudflare storage (R2), and one cloud job copies a dated, encrypted set to
 Google Drive / System. Deletions under this policy need josh's exact words until
 he approves the policy itself. After that, the hub job applies it.
 
+> Google Drive is exempt: owner rule 19 Dec 2026 (P49) says anything saved in Drive is kept. This policy prunes PC and R2 copies only and never deletes or trashes a Drive file. The PC pruner refuses a Drive path.
+
 ## What to keep
 
 | Backup | Where | Keep |

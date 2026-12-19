@@ -1,0 +1,24 @@
+{
+  "name": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-josh-ai-rules-daily-check",
+    "aliases": [
+      "e48a50b6600e5a04",
+      "Josh AI rules daily check"
+    ],
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "50 8 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Daily PC rules freshness audit (Windows task 'Josh AI rules daily check'); the separate guard tripwire repeats hourly",
+    "maxGapMinutes": 1560,
+    "evidence": "Match the scheduler run to its completed ai-rules-sync/daily-rules-check.log entry; record exit and audit outcome separately. Verify the separate tripwire state lastRun within 180 min; it cannot stand in for the daily log.",
+    "status": "active",
+    "undo": "Disable-ScheduledTask 'Josh AI rules daily check'",
+    "source": "Windows Task Scheduler (daily 08:50 Perth + up to 30 min random delay), j521-daily.py and JOSA-770 pc-rules-check-evidence"
+  },
+  "checkerOrder": 20
+}

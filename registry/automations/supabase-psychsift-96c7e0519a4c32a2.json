@@ -1,0 +1,6 @@
+{
+  "name": "purge-rag-query-misses",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "Supabase \u00b7 PsychSift",
+  "cadence": "45 3 * * * UTC"
+}

@@ -281,3 +281,99 @@ test('guard refuses agent status changes on cancelled/done issues and lets the b
   assert.equal((await send('agent-key', { status: 'blocked' })).status, 200);
   assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
 });
+
+// JOSA-1037 (from PR 54): timing-safe keys, no spoofable agent header, board role bound to the owner id.
+async function authHarness(t, serverOptions = {}) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-auth-'));
+  const estopFile = join(dir, 'stop');
+  const seen = [];
+  const upstream = createServer((req, res) => {
+    if (req.method !== 'GET') {
+      seen.push({ method: req.method, url: req.url, headers: req.headers });
+      return res.end('{}');
+    }
+    if (req.url === '/api/me' && req.headers.cookie) {
+      return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const warnings = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile,
+    automationKey: 'a'.repeat(32), boardKey: 'b'.repeat(32), githubWebhookSecret: '', ...serverOptions,
+  });
+  console.warn = realWarn;
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const call = async (headers = {}, method = 'DELETE', path = '/api/issues/item') => {
+    const r = await fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+      method, headers: { 'content-type': 'application/json', ...headers },
+      body: method === 'GET' ? undefined : '{}',
+    });
+    const text = await r.text();
+    return { status: r.status, text };
+  };
+  return { call, seen, warnings, estopFile };
+}
+
+test('board role is kept for board callers when PAPERCLIP_BOARD_USER_ID is unset (one startup warning)', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  for (const unset of [undefined, '']) {
+    const { call, warnings } = await authHarness(t, { boardUserId: unset });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /PAPERCLIP_BOARD_USER_ID/);
+    assert.equal((await call({ cookie: 'any-user' })).status, 200);
+    assert.equal(warnings.length, 1);
+  }
+});
+
+test('board role needs the owner id when PAPERCLIP_BOARD_USER_ID is set (no warning)', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { call, warnings } = await authHarness(t, { boardUserId: 'owner-1' });
+  assert.equal(warnings.length, 0);
+  assert.equal((await call({ cookie: 'owner-1' })).status, 200);
+  const other = await call({ cookie: 'someone-else' });
+  assert.equal(other.status, 403);
+  assert.match(other.text, /forbidden_non_board_route/);
+});
+
+test('keys compare exactly (timing-safe) and a spoofed agent-id header grants nothing', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { call, seen } = await authHarness(t, { boardUserId: 'owner-1' });
+  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 200);
+  for (const bad of ['b'.repeat(31), 'b'.repeat(33), `${'b'.repeat(31)}c`, '']) {
+    assert.equal((await call({ authorization: `Bearer ${bad}` })).status, 403, bad);
+  }
+  const spoof = await call({ 'x-paperclip-agent-id': 'some-agent' });
+  assert.equal(spoof.status, 403);
+  assert.match(spoof.text, /Caller role 'unknown'/);
+  seen.length = 0;
+  await call({ authorization: `Bearer ${'b'.repeat(32)}`, 'x-paperclip-agent-id': 'some-agent' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].headers['x-paperclip-agent-id'], undefined);
+});
+
+test('ESTOP freezes non-board writes, review-base board access is unchanged, and there is no HTTP clear route', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { writeFileSync } = await import('node:fs');
+  const { call, estopFile } = await authHarness(t, { boardUserId: 'owner-1' });
+  writeFileSync(estopFile, 'synthetic stop');
+  // Clearing the stop is root-only on the VM (see paperclip-ops-common writeEstop); no HTTP path clears it.
+  for (const headers of [{}, { 'x-paperclip-agent-id': 'some-agent' }, { authorization: `Bearer ${'a'.repeat(32)}` }]) {
+    assert.equal((await call(headers, 'POST', '/api/admin/estop/clear')).status, 423);
+  }
+  assert.equal((await call({ cookie: 'someone-else' }, 'POST', '/api/admin/estop/clear')).status, 423);
+  assert.equal((await call({ cookie: 'owner-1' })).status, 200);
+  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 200);
+});

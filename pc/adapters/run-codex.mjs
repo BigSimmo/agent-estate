@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
@@ -179,10 +180,25 @@ if (!isPaperclipMode) {
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
   const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  // Codex API lane (josh 20 Dec 2026): PAPERCLIP_CODEX_HOME + US$200 spend guard, fails closed. Unset to undo.
+  const lane = resolveCodexApiLane({ env: process.env });
+  if (!lane.allowed) {
+    process.stderr.write(`[run-codex] Blocked by codex API spend guard: ${lane.reason}\n`);
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[codex] Dispatch paused by the codex API spend guard (${lane.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+  const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
   const res = await execChecked({
     executable: NODE_EXE,
     args: buildCodexArgs(prompt, forwardedArgs),
-    env: childEnv,
+    env: runEnv,
     cwd: brief.projectCwd,
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });

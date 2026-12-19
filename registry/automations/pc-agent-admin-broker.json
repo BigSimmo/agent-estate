@@ -1,0 +1,20 @@
+{
+  "name": "Runs approved admin requests every minute while logged on (task AgentAdminBroker)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-agent-admin-broker",
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "* * * * *",
+      "tz": "unknown"
+    },
+    "purpose": "Runs approved admin requests every minute while logged on (task AgentAdminBroker)",
+    "maxGapMinutes": "unknown",
+    "evidence": "broker log",
+    "status": "active",
+    "undo": "Unregister-ScheduledTask AgentAdminBroker (install-admin-broker.ps1 -Remove)",
+    "source": "ai-rules scripts/admin-broker/install-admin-broker.ps1"
+  },
+  "checkerOrder": 21
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Dot ESTOP mirror task",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-dot-estop-mirror",
+    "owner": "dot",
+    "host": "pc",
+    "schedule": {
+      "cron": "*/5 * * * * + @startup",
+      "tz": "unknown"
+    },
+    "purpose": "Dot ESTOP mirror task",
+    "maxGapMinutes": 20,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Disable the mirror task or set ESTOP",
+    "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
+  },
+  "checkerOrder": 25
+}

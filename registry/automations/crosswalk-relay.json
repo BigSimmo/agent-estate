@@ -1,0 +1,22 @@
+{
+  "name": "Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "crosswalk-relay",
+    "owner": "unknown",
+    "host": "unknown",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "retired",
+    "undo": "Already removed"
+  },
+  "checkerOrder": 33,
+  "owner": "hermes-cloud",
+  "removeOn": "2026-12-18",
+  "deletion": "already-removed"
+}

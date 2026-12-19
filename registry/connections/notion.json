@@ -1,0 +1,18 @@
+{
+  "name": "notion",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "josh",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [
+    "antigravity",
+    "claude_code",
+    "codex",
+    "grok",
+    "hermes_cloud",
+    "hermes_local"
+  ],
+  "renewOn": "2027-01-16",
+  "replacementPath": "identify",
+  "testCall": "notion-get-self"
+}

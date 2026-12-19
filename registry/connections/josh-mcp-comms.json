@@ -1,0 +1,10 @@
+{
+  "name": "josh-mcp-comms",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "hermes-cloud",
+  "signInMethod": "service credential",
+  "expiresOn": null,
+  "clients": [],
+  "renewOn": "2027-01-12",
+  "replacementPath": "issuer"
+}

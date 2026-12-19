@@ -1,0 +1,6 @@
+{
+  "name": "workflow-keepalive",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "GitHub \u00b7 Ward-Flow",
+  "cadence": "0 23 * * 0 UTC"
+}
