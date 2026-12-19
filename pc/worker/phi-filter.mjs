@@ -182,15 +182,22 @@ export function checkPaperclipPhiTier(payload) {
   } catch {
     canonical = { blocked: true, reasons: ["canonical_filter_error"] }; // fail closed
   }
-  const blocked = localBlocked || canonical.blocked;
+  const canonicalReasons = Array.isArray(canonical?.reasons) ? canonical.reasons : [];
+  const canonicalBlocked = Boolean(canonical?.blocked);
+  const blocked = localBlocked || canonicalBlocked;
+  const reason = localBlocked
+    ? "umrn_and_name_detected"
+    : canonicalBlocked
+      ? (canonicalReasons.filter(Boolean).join(",") || "canonical_filter_blocked")
+      : "ok";
   return {
     allowed: !blocked,
     tier: "paperclip",
-    reason: blocked ? "umrn_and_name_detected" : "ok",
+    reason,
     umrnHits,
     nameHits,
-    canonicalBlocked: canonical.blocked,
-    canonicalReasons: canonical.reasons,
+    canonicalBlocked,
+    canonicalReasons,
   };
 }
 
