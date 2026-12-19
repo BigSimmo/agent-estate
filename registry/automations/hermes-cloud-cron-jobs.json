@@ -16,5 +16,5 @@
     "undo": "unknown",
     "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job"
   },
-  "checkerOrder": 30
+  "checkerOrder": 32
 }

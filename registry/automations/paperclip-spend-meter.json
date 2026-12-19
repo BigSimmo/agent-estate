@@ -15,5 +15,5 @@
     "status": "active",
     "undo": "Remove PAPERCLIP_SPEND_HUB_ISSUE_ID from the sweeper environment"
   },
-  "checkerOrder": 11
+  "checkerOrder": 13
 }

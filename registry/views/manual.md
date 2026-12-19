@@ -1,0 +1,418 @@
+# Start here: the estate registry
+
+This page is generated from `registry/` by `python registry/build.py manual`. Do not edit it by hand.
+Each section lists one category: the item name, its owner where one is recorded, and the date it was last checked.
+Credentials and renewals are shown as counts only.
+
+## agents
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| antigravity | - | not checked |
+| ChatGPT Work | - | not checked |
+| Claude.ai | - | not checked |
+| claude-cli | - | not checked |
+| claude-desktop | - | not checked |
+| codex | - | not checked |
+| Codex Cloud | - | not checked |
+| Command Code CLI | - | not checked |
+| Cursor | - | not checked |
+| Dot | - | not checked |
+| Grok CLI | - | not checked |
+| grokbot | - | not checked |
+| hermes-cloud | - | not checked |
+| hermes-local | - | not checked |
+| Hermes Mail | - | not checked |
+| Unified Notion Agent | - | not checked |
+| OpenChamber | - | not checked |
+| openclaw-cloud | - | not checked |
+| openclaw-local | - | not checked |
+| OpenCode | - | not checked |
+| TraeCode | - | not checked |
+| VS Code | - | not checked |
+
+## automations
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Maintain Notion productivity guides | - | not checked |
+| PR 1868 Babysitter | - | not checked |
+| Verify Dot and PC delivery | - | not checked |
+| Psychiatry communication evidence | - | not checked |
+| Verify Paperclip board receipt | - | not checked |
+| NDIS Support Coordination Reform | - | not checked |
+| WA psychiatry law alerts | - | not checked |
+| Watch PR 1863 | - | not checked |
+| Database Auto-Merge Sweep | - | not checked |
+| 🧠 Track psychiatry conferences | - | not checked |
+| PR 1874 Babysitter | - | not checked |
+| PR 1869 Watch | - | not checked |
+| Continue agent system fixes | - | not checked |
+| AI Model Atlas refresh | - | not checked |
+| Babysit Database PRs | - | not checked |
+| PR 1878 Babysit | - | not checked |
+| PR 1885 Watch | - | not checked |
+| Monitor Dependabot CI | - | not checked |
+| Watch PR 2500 blockers | - | not checked |
+| Babysit PR 1891 | - | not checked |
+| Systems Desk one-way sync | - | not checked |
+| Babysit PR 1864 | - | not checked |
+| Annual subscription reminders | - | not checked |
+| WA psychiatry 2027 vacancies | - | not checked |
+| Ward-Flow roadmap brief | - | not checked |
+| Subscription Tracker weekly email sweep and renewal alerts | - | not checked |
+| Database blocker watch | - | not checked |
+| PR 1872 Merge Watch | - | not checked |
+| estate-settings-notion-refresh | - | not checked |
+| deferred-ledger-review | - | not checked |
+| 90-day rule reference scan and single private ai-rules PR proposal; no automatic publication | - | not checked |
+| 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
+| josh-edge-hub daily | - | not checked |
+| josh-edge-hub interval | - | not checked |
+| openclaw-crosswalk-relay | - | not checked |
+| Review Hermes PC link after 24 hours | - | not checked |
+| Track Hostinger’s OpenClaw Desktop reply | - | not checked |
+| Track Hostinger’s OpenClaw Desktop reply | - | not checked |
+| Estate follow-up while Josh is away | - | not checked |
+| Reconcile agent instructions with Paperclip | - | not checked |
+| Atlas Tuesday recovery pass | codex | not checked |
+| Cloudflare recovery / Paperclip health alerts (4h) | - | not checked |
+| Continue Ward Flow visual rebuild | - | not checked |
+| Fills JOSA-770 Automation Hub documents daily (PC-only) | - | not checked |
+| Hermes PC link verification (24h) | - | not checked |
+| OpenClaw JOSA-197 idle window | - | not checked |
+| Refresh Local Chats every 4 hours | - | not checked |
+| Retry Remember dispatch (30m) | - | not checked |
+| Weekly Atlas review (PC-only; needs local Codex) | codex | not checked |
+| Crosswalk OpenClaw connector (removed 18 Dec 2026) | hermes-cloud | not checked |
+| Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
+| Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
+| Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
+| Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
+| skills-index-freshness | - | not checked |
+| docs-search-monitor | - | not checked |
+| canary-release | - | not checked |
+| skills-index | - | not checked |
+| osv-scanner | - | not checked |
+| pwa-installability | - | not checked |
+| daily-health-summary | - | not checked |
+| answer-feedback-weekly | - | not checked |
+| sentry-alerts | - | not checked |
+| ci | - | not checked |
+| staging-tenancy | - | not checked |
+| dependency-report | - | not checked |
+| bundle-budget-refresh | - | not checked |
+| learning-directory-weekly | - | not checked |
+| live-domain-monitor | - | not checked |
+| ingestion-autopilot | - | not checked |
+| organisation-weekly | - | not checked |
+| ops-digest | - | not checked |
+| eval-canary | - | not checked |
+| source-watch | - | not checked |
+| live-drift | - | not checked |
+| reindex-reaper | - | not checked |
+| docker-image | - | not checked |
+| ward-flow-ci-tidy | - | not checked |
+| ward-flow-nightly-browsers | - | not checked |
+| workflow-keepalive | - | not checked |
+| prune-receipts | - | not checked |
+| docs-freshness | - | not checked |
+| daily-release | - | not checked |
+| ward-flow | - | not checked |
+| dependency-audit | - | not checked |
+| backend-uptime | - | not checked |
+| Cloud error collector | - | not checked |
+| OpenClaw Cloud Phone Relay keep-alive | - | not checked |
+| Cloud health watch | - | not checked |
+| PC tunnel keep-alive | - | not checked |
+| Gateway idle restart queue | - | not checked |
+| PC inbox TTL unwedge [R38b] | - | not checked |
+| PR Autopilot Sweep | - | not checked |
+| Daily Morning Brief | - | not checked |
+| Weekly PC control test | - | not checked |
+| credit and save check | - | not checked |
+| Crosswalk — Hermes Cloud — joshagentshq | - | not checked |
+| Monthly memory hygiene | - | not checked |
+| Josh decisions inbox | - | not checked |
+| Rollback reconciler | - | not checked |
+| Nightly synthetic canary [R37] | - | not checked |
+| disk-guard | - | not checked |
+| pc-snapshot | - | not checked |
+| Ward Flow backup/restore drill | - | not checked |
+| PC inbox (tasks from local agents) | - | not checked |
+| Chat length tip (start new chat nudge) | - | not checked |
+| Daily PC CLI checks (no models) | - | not checked |
+| Weekly cost summary | - | not checked |
+| Weekly project digest | - | not checked |
+| sqlite-compaction | - | not checked |
+| Cloud encrypted backup (monthly) | - | not checked |
+| PC health — changed-issue alerts | - | not checked |
+| Hermes Cloud cron jobs: not enumerable from repos; inventory needed | - | not checked |
+| Backup mirror (PC to Cloud) | - | not checked |
+| PC alert relay | - | not checked |
+| Cloud plugin maintenance | - | not checked |
+| Subscriptions 648 — coverage age | - | not checked |
+| Cloud housekeeping (memory + kanban tidy) | - | not checked |
+| Cloud encrypted backup (daily) | - | not checked |
+| Subscriptions 648 — register and calendar shadow | - | not checked |
+| notion-long | - | not checked |
+| inbox-results-forwarder | - | not checked |
+| chat-export-then-prune | - | not checked |
+| patient-filter-canary-daily | - | not checked |
+| notion-inbox | - | not checked |
+| chat-limit-20 | - | not checked |
+| codex-skills-guard | - | not checked |
+| long-task-resume | - | not checked |
+| openclaw-health-watch | - | not checked |
+| openclaw-log-archive | - | not checked |
+| heartbeat-main | - | not checked |
+| model-drift-guard | - | not checked |
+| main-stuck-watchdog | - | not checked |
+| OpenClaw Gateway Readiness sender | - | not checked |
+| memory-watch | - | not checked |
+| supermemory-privacy-ensure | - | not checked |
+| openclaw-offsite-weekly | - | not checked |
+| OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured | - | not checked |
+| Josh daily config and workspace backup | - | not checked |
+| trigger-prechecks | - | not checked |
+| Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness | - | not checked |
+| Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up) | - | not checked |
+| Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold | - | not checked |
+| Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed) | - | not checked |
+| Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED) | - | not checked |
+| Weekly 10% Done spot-audit notification (sweeper) | - | not checked |
+| Runs approved admin requests every minute while logged on (task AgentAdminBroker) | - | not checked |
+| AI_Setup_Backups_Drive_Sync | - | not checked |
+| Antigravity_Cloud_Handoff_Pickup | - | not checked |
+| Antigravity_Cloud_Handoff_Receiver | - | not checked |
+| Antigravity_Telegram_Bridge | - | not checked |
+| Antigravity_Telegram_Watchdog | - | not checked |
+| Claude_Session_Cap | - | not checked |
+| Clinical_RAG_Monthly_Drive_Check | - | not checked |
+| Codex_Auto_Archive_Threads | - | not checked |
+| Codex_Local_MCP_Hub | - | not checked |
+| ColabHub-WALaw-Weekly | - | not checked |
+| Dot ESTOP mirror task | - | not checked |
+| Dot PC Door service task (restarts on failure) | - | not checked |
+| Estate_Auto_Heal | - | not checked |
+| Estate_Boundary_Firewall_2h | - | not checked |
+| Estate cloud canary | - | not checked |
+| Estate cloud queue runner | - | not checked |
+| Estate_Codex_Store_Compact | - | not checked |
+| Estate daily watch | - | not checked |
+| Estate_Dot_Selfheal | - | not checked |
+| Estate_Edge_Hub_Backup | - | not checked |
+| Estate_Hermes_StateDB_Compact | - | not checked |
+| Estate_Keep_Logins_Warm | - | not checked |
+| Estate_Maintain_Agent_Stores | - | not checked |
+| Estate_MCP_Auth_Watch | - | not checked |
+| Estate monthly restore drill | - | not checked |
+| Estate_Monthly_Stress_Drill | - | not checked |
+| Estate_Nightly_Route_Canary | - | not checked |
+| Estate_Notion_Settings_Sync | - | not checked |
+| Estate_Ollama_Loopback | - | not checked |
+| Estate_PC_Wake_Recover | - | not checked |
+| Estate_Phone_Truth_17895 | - | not checked |
+| Estate tripwire liveness | - | not checked |
+| Estate_Version_Radar | - | not checked |
+| Estate weekly Drive copy | - | not checked |
+| Estate weekly unpushed-work backup | - | not checked |
+| Hermes-Always-On-Watchdog | - | not checked |
+| Hermes_Clinical_RAG_Local_Shared | - | not checked |
+| Hermes_Cloud_File_Sync | - | not checked |
+| Hermes_Cloud_File_Sync_Backups | - | not checked |
+| Hermes_Colab_MCP_HTTP | - | not checked |
+| Hermes_Deadman_Check | - | not checked |
+| Hermes-Error-Collector | - | not checked |
+| Hermes_Gateway | - | not checked |
+| Hermes_Link_Monitor_706 | - | not checked |
+| Hermes-Log-Rotate | - | not checked |
+| Hermes_MCP_Watchdog | - | not checked |
+| Hermes Minute Ticker | - | not checked |
+| Hermes Nightly Backup | - | not checked |
+| Hermes_Nightly_Encrypted_Backup | - | not checked |
+| Hermes-Notion-V4-Origin07 | - | not checked |
+| Hermes_Outlook_MCP_HTTP | - | not checked |
+| Hermes_PC_Bridge_Receiver | - | not checked |
+| Hermes_Pocket_Mail_Web | - | not checked |
+| Hermes secrets refresh | - | not checked |
+| Hermes timed-resume backstop | - | not checked |
+| Hermes_Tray_Supervisor | - | not checked |
+| Hermes Weekly E2E | - | not checked |
+| Hermes_Zotero_MCP_HTTP | - | not checked |
+| Rules freshness check and guard tripwire (task 'Josh AI rules daily check') | - | not checked |
+| Josh AI rules guard tripwire | - | not checked |
+| Josh AI weekly instruction refresh | - | not checked |
+| Leak alarm (task 'Josh leak alarm') | - | not checked |
+| Library cloud sync (task 'Library cloud sync') | - | not checked |
+| Fixed local and hosted OpenClaw checks with deduplicated desktop alerts | - | not checked |
+| OpenClaw BrowserNode Daily Backup | - | not checked |
+| OpenClaw BrowserNode Hold Review 2026-12-19 | - | not checked |
+| OpenClaw Desktop After Gateway | - | not checked |
+| OpenClaw Integration Health Alerts | - | not checked |
+| OpenClaw Settings Export | - | not checked |
+| OpenClaw Windows Browser | - | not checked |
+| OpenClaw WinUI Tray Watchdog | - | not checked |
+| Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown | - | not checked |
+| Paperclip_Board_Review | - | not checked |
+| Paperclip_Cloud_Watch | - | not checked |
+| Paperclip_Cloudflared | - | not checked |
+| Paperclip_PC_Load_Alert | - | not checked |
+| Paperclip_PC_Worker | - | not checked |
+| Paperclip_R2_Backup_Pull | - | not checked |
+| PC_Link_Watchdog | - | not checked |
+| PC_Local_Owner | - | not checked |
+| Watchdog for PC_Local_Owner task | - | not checked |
+| pc-monitor MCP server on 127.0.0.1:8752 (task PC_Monitor) | - | not checked |
+| PhoneLoginLinks | - | not checked |
+| PhoneLoginLinks_CodexTunnel | - | not checked |
+| Psychiatry_Sunday_Brief | - | not checked |
+| Saved alerts (task SearchEverywhere_SavedAlerts) | - | not checked |
+| Ward Flow offsite backup | - | not checked |
+| Postgres daily | - | not checked |
+| Postgres weekly | - | not checked |
+| work-bookings-retention-purge | - | not checked |
+| purge-stale-teaching-epa-magic-links | - | not checked |
+| purge-expired-rag-queries | - | not checked |
+| roster-retention-purge | - | not checked |
+| v3-indexing-worker | - | not checked |
+| query_perf_snapshot_daily_tuned | - | not checked |
+| purge-expired-api-rate-limit-subjects | - | not checked |
+| purge-rag-query-misses | - | not checked |
+| query_perf_snapshot_weekly_deep | - | not checked |
+| v3-visual-eval-runner | - | not checked |
+| purge-rag-response-cache | - | not checked |
+| purge-rag-retrieval-logs | - | not checked |
+| monthly-index-governance-snapshot | - | not checked |
+| v3-quality-repair-worker | - | not checked |
+| purge-teaching-audit-events | - | not checked |
+| worker-auto-toggle-by-backlog | - | not checked |
+| purge-rag-answer-feedback-notes | - | not checked |
+
+## connections
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| agentvault | hermes-cloud | not checked |
+| browser-use | hermes-cloud | not checked |
+| chrome-devtools-mcp | hermes-cloud | not checked |
+| clinical-rag | hermes-cloud | not checked |
+| cloudflare | hermes-cloud | not checked |
+| colab-headless | hermes-cloud | not checked |
+| colab-mcp | hermes-cloud | not checked |
+| composio | hermes-cloud | not checked |
+| context7 | hermes-cloud | not checked |
+| deepwiki | hermes-cloud | not checked |
+| edge-hub | hermes-cloud | not checked |
+| estate-heal | hermes-cloud | not checked |
+| external-agents | hermes-cloud | not checked |
+| figma | hermes-cloud | not checked |
+| gh-cli | hermes-cloud | not checked |
+| github-mcp-server | hermes-cloud | not checked |
+| hermes | hermes-cloud | not checked |
+| hermes-cloud | hermes-cloud | not checked |
+| hugging_face | hermes-cloud | not checked |
+| josh-estate-mcp-portal | hermes-cloud | not checked |
+| josh-gateway | hermes-cloud | not checked |
+| josh-mcp-broker | hermes-cloud | not checked |
+| josh-mcp-comms | hermes-cloud | not checked |
+| josh-mcp-control | hermes-cloud | not checked |
+| local-chats | hermes-cloud | not checked |
+| node_repl | hermes-cloud | not checked |
+| notion | hermes-cloud | not checked |
+| onepassword | hermes-cloud | not checked |
+| openclaw-tray | hermes-cloud | not checked |
+| outlook-local | hermes-cloud | not checked |
+| paperclip | hermes-cloud | not checked |
+| parallel-search | hermes-cloud | not checked |
+| pc-monitor | hermes-cloud | not checked |
+| playwright | hermes-cloud | not checked |
+| railway | hermes-cloud | not checked |
+| search-everywhere | hermes-cloud | not checked |
+| semgrep | hermes-cloud | not checked |
+| sentry | hermes-cloud | not checked |
+| supabase | hermes-cloud | not checked |
+| supermemory | hermes-cloud | not checked |
+| supermemory-docs | hermes-cloud | not checked |
+| telegram | hermes-cloud | not checked |
+| vercel | hermes-cloud | not checked |
+| wispr-flow | hermes-cloud | not checked |
+| zotero | hermes-cloud | not checked |
+
+## servers
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Clinical RAG local MCP | - | not checked |
+| Cloudflare Edge Hub | - | not checked |
+| Codex local MCP hub | - | not checked |
+| Colab Headless MCP | - | not checked |
+| Hermes Cloud host | - | not checked |
+| OpenClaw Cloud host | - | not checked |
+| Outlook local MCP | - | not checked |
+| Paperclip Cloud VM | - | not checked |
+| Windows PC | - | not checked |
+
+## mailboxes
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Examined Learning Outlook | - | not checked |
+| Personal Gmail | - | not checked |
+| Personal Outlook | - | not checked |
+| Psych Explained Outlook | - | not checked |
+| Stoicable mailbox | - | not checked |
+| WA Health work mailbox | - | not checked |
+
+## projects
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Agent Estate | - | not checked |
+| Agent Ops | - | not checked |
+| Shared AI rules | - | not checked |
+| Caring Contacts | - | not checked |
+| Cloudflare Edge Hub | - | not checked |
+| Communication | - | not checked |
+| Deferred | - | not checked |
+| Lessons | - | not checked |
+| Medications | - | not checked |
+| PsychSift | - | not checked |
+| Ward Flow | - | not checked |
+
+## browser-routes
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Cloud browser | - | not checked |
+| Page fetch | - | not checked |
+| PC agent browser | - | not checked |
+| Screen control | - | not checked |
+| Tool door | - | not checked |
+
+## credentials
+
+202 recorded. Names are not listed here.
+
+## renewals
+
+0 recorded. Names are not listed here.
+
+## incidents
+
+No records.
+
+## data-map
+
+| Name | Owner | Checked on |
+| --- | --- | --- |
+| Agent rules | josh | not checked |
+| Agent tasks | josh | not checked |
+| Backups | josh | not checked |
+| Clinical reference library | josh | not checked |
+| Personal files | josh | not checked |
+| Project memory | josh | not checked |
+| Secrets and keys | josh | not checked |
+| Status and check-ins | josh | not checked |
+| WA Health work mail | josh | not checked |
+| Work documents incl. patient documents | josh | not checked |

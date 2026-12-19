@@ -20,5 +20,5 @@
     "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
     "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
   },
-  "checkerOrder": 27
+  "checkerOrder": 29
 }

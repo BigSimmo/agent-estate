@@ -1,0 +1,454 @@
+{
+  "generatedAt": "2026-12-20",
+  "counts": {
+    "total": 553,
+    "expiring30": 0,
+    "expiring14": 0,
+    "expired": 0,
+    "retired": 2,
+    "stale": 553
+  },
+  "items": [
+    {
+      "id": "automations:codex-atlas-tuesday-recovery",
+      "kind": "automations",
+      "owner": "codex",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:codex-weekly-atlas-review",
+      "kind": "automations",
+      "owner": "codex",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:crosswalk-openclaw-connector",
+      "kind": "automations",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:crosswalk-relay",
+      "kind": "automations",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:agentvault",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:browser-use",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:chrome-devtools-mcp",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:clinical-rag",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:cloudflare",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:colab-headless",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:colab-mcp",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:composio",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:context7",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:deepwiki",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:edge-hub",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:estate-heal",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:external-agents",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:figma",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:gh-cli",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:github-mcp-server",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hermes-cloud",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hermes",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:hugging_face",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-estate-mcp-portal",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-gateway",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-broker",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-comms",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:josh-mcp-control",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:local-chats",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:node_repl",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:notion",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:onepassword",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:openclaw-tray",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:outlook-local",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:paperclip",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:parallel-search",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:pc-monitor",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:playwright",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:railway",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:search-everywhere",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:semgrep",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:sentry",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supabase",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supermemory-docs",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:supermemory",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:telegram",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:vercel",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:wispr-flow",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "connections:zotero",
+      "kind": "connections",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    }
+  ]
+}

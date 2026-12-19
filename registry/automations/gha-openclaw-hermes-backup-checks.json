@@ -5,7 +5,7 @@
     "id": "gha-openclaw-hermes-backup-checks",
     "aliases": [
       "077a9f6bb5ff1a55",
-      "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+      "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55"
     ],
     "owner": "github-actions",
     "host": "github-actions",
@@ -20,5 +20,5 @@
     "undo": "Disable the workflow or revert the schedule line",
     "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
   },
-  "checkerOrder": 17
+  "checkerOrder": 19
 }

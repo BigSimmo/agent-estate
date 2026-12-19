@@ -1,0 +1,8 @@
+{
+  "name": "Agent rules",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "GitHub ai-rules repo",
+  "infoKind": "rules and instructions",
+  "privacyClass": "public",
+  "owner": "josh"
+}

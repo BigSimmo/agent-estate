@@ -1,6 +1,6 @@
 """Build the registry views with Python's standard library."""
 import argparse
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -8,9 +8,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
-KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials", "renewals")
+KINDS = ("agents", "automations", "connections", "servers", "mailboxes", "projects", "browser-routes", "credentials", "renewals", "incidents", "data-map")
+OPTIONAL_KINDS = ("renewals", "incidents", "data-map")
+# Registers that are views of their own: never part of status, dashboard or Paperclip inventories.
+SEPARATE_KINDS = ("incidents", "data-map")
+PRIVACY_CLASSES = ("public", "internal", "private", "work-mail", "patient")
+DIGIT_RUN = re.compile(r"\d{6,}")
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 EXPECTED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}")
+INCIDENT_STATUS = ("open", "closed")
 RENEWAL_KIND = {"card", "subscription", "renewal"}
 PAPERCLIP_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -27,81 +33,125 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
+def check_incident(path, item):
+    if not isinstance(item.get("owner"), str) or not item["owner"].strip():
+        raise ValueError(f"{path}: incident needs an owner")
+    if item.get("status") not in INCIDENT_STATUS:
+        raise ValueError(f"{path}: incident status must be open or closed")
+    for key in ("openedOn", "closedOn"):
+        value = item.get(key)
+        if key in item or key == "openedOn":
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                raise ValueError(f"{path}: {key} must be YYYY-MM-DD")
+    if item["status"] == "closed" and "closedOn" not in item:
+        raise ValueError(f"{path}: closed incident needs closedOn")
+    if item["status"] == "open" and "closedOn" in item:
+        raise ValueError(f"{path}: open incident cannot have closedOn")
+
+
+def check_data_map(path, item):
+    # Locations only: no content, no identifiers. Any 6+ digit run or "@" is refused in every string value.
+    for key in ("location", "infoKind", "owner"):
+        if not isinstance(item.get(key), str) or not item[key].strip():
+            raise ValueError(f"{path}: data-map record needs {key}")
+    if item.get("privacyClass") not in PRIVACY_CLASSES:
+        raise ValueError(f"{path}: privacyClass must be one of {', '.join(PRIVACY_CLASSES)}")
+    for key, value in item.items():
+        if isinstance(value, str) and ("@" in value or DIGIT_RUN.search(value)):
+            raise ValueError(f"{path}: {key} must not contain an @ sign or a long number")
+
+
 def load_registry():
     registry = {}
     for kind in KINDS:
-        items = []
-        paperclip_ids = set()
-        checker_orders = set()
-        category = REGISTRY / kind
-        paths = [] if kind == "renewals" and not category.exists() else sorted(category.iterdir())
-        for path in paths:
-            if path.suffix != ".json" or not ITEM_ID.fullmatch(path.stem):
-                raise ValueError(f"{path}: expected a JSON file with a stable ID")
-            item = read_json(path)
-            if not isinstance(item, dict) or not all(
-                isinstance(item.get(key), str) and item[key].strip()
-                for key in ("name", "source")
-            ):
-                raise ValueError(f"{path}: missing name or source")
-            allowed = {"name", "source"}
-            if kind in ('credentials', 'connections'):
-                allowed.update(('renewOn', 'replacementPath'))
-            if 'removeOn' in item:
-                allowed.update(('owner', 'removeOn', 'deletion'))
-            allowed |= {
-                "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
-                "projects": {"paperclipId"},
-                "connections": {"owner", "signInMethod", "expiresOn", "clients"},
-                "credentials": {"owner", "signInMethod", "expiresOn"},
-                "renewals": {"kind", "owner", "expiresOn"},
-                "browser-routes": {"order", "testCadence", "lastTest"},
-                "mailboxes": {"dashboard"},
-                "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
-            }.get(kind, set())
-            if item.keys() - allowed:
-                raise ValueError(f"{path}: unknown fields")
-            if "expectedVersion" in item and (
-                not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
-            ):
-                raise ValueError(f"{path}: invalid expected version")
-            if kind == "renewals":
-                if item.get("kind") not in RENEWAL_KIND or not item.get("owner") or "expiresOn" not in item:
-                    raise ValueError(f"{path}: missing renewal metadata")
-                if item["kind"] == "card" and any(
-                    not re.fullmatch(r"[A-Za-z _-]+", value) for value in (path.stem, item["name"], item["owner"])
-                ):
-                    raise ValueError(f"{path}: card metadata must use labels without digits")
-            if "paperclipId" in item:
-                value = item["paperclipId"]
-                if not isinstance(value, str) or not PAPERCLIP_ID.fullmatch(value) or value in paperclip_ids:
-                    raise ValueError(f"{path}: invalid or duplicate Paperclip ID")
-                paperclip_ids.add(value)
-            if (kind == "mailboxes" or "dashboard" in item) and not isinstance(item.get("dashboard"), bool):
-                raise ValueError(f"{path}: explicitly set dashboard visibility")
-            if "checker" in item:
-                job = item["checker"]
-                if not isinstance(job, dict) or job.get("id") != path.stem:
-                    raise ValueError(f"{path}: automation checker ID differs from filename")
-                order = item.get("checkerOrder")
-                if type(order) is not int or order < 0 or order in checker_orders:
-                    raise ValueError(f"{path}: invalid or duplicate checker order")
-                checker_orders.add(order)
-            if kind in ("connections", "credentials"):
-                if not item.get("owner") or not item.get("signInMethod") or "expiresOn" not in item:
-                    raise ValueError(f"{path}: missing connection or credential metadata")
-            expires = item.get("expiresOn")
-            if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
-                raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
-            items.append({"id": path.stem, **item})
-        if not items and kind != "renewals":
-            raise ValueError(f"Empty registry category: {kind}")
-        if kind == "browser-routes":
-            items.sort(key=lambda item: item["order"])
-            if [item["order"] for item in items] != list(range(1, len(items) + 1)):
-                raise ValueError("Browser route order must be consecutive")
-        registry[kind] = items
+        registry[kind] = load_category(kind, REGISTRY / kind)
     return registry
+
+
+def load_category(kind, category):
+    items = []
+    paperclip_ids = set()
+    checker_orders = set()
+    paths = [] if kind in OPTIONAL_KINDS and not category.exists() else sorted(
+        path for path in category.iterdir() if path.name != ".gitkeep")
+    for path in paths:
+        if path.suffix != ".json" or not ITEM_ID.fullmatch(path.stem):
+            raise ValueError(f"{path}: expected a JSON file with a stable ID")
+        item = read_json(path)
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(key), str) and item[key].strip()
+            for key in ("name", "source")
+        ):
+            raise ValueError(f"{path}: missing name or source")
+        allowed = {"name", "source", "checkedOn"}
+        if kind in ('credentials', 'connections'):
+            allowed.update(('renewOn', 'replacementPath'))
+        if 'removeOn' in item:
+            allowed.update(('owner', 'removeOn', 'deletion'))
+        allowed |= {
+            "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
+            "projects": {"paperclipId"},
+            "connections": {"owner", "signInMethod", "expiresOn", "clients", "testCall", "version"},
+            "credentials": {"owner", "signInMethod", "expiresOn"},
+            "renewals": {"kind", "owner", "expiresOn"},
+            "incidents": {"owner", "openedOn", "status", "closedOn"},
+            "data-map": {"location", "infoKind", "privacyClass", "owner"},
+            "browser-routes": {"order", "testCadence", "lastTest"},
+            "mailboxes": {"dashboard"},
+            "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
+        }.get(kind, set())
+        if item.keys() - allowed:
+            raise ValueError(f"{path}: unknown fields")
+        for key in ("testCall", "version"):
+            if key in item and (not isinstance(item[key], str) or not item[key].strip()):
+                raise ValueError(f"{path}: {key} must be a non-empty string")
+        if "expectedVersion" in item and (
+            not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
+        ):
+            raise ValueError(f"{path}: invalid expected version")
+        if kind == "renewals":
+            if item.get("kind") not in RENEWAL_KIND or not item.get("owner") or "expiresOn" not in item:
+                raise ValueError(f"{path}: missing renewal metadata")
+            if item["kind"] == "card" and any(
+                not re.fullmatch(r"[A-Za-z _-]+", value) for value in (path.stem, item["name"], item["owner"])
+            ):
+                raise ValueError(f"{path}: card metadata must use labels without digits")
+        if "paperclipId" in item:
+            value = item["paperclipId"]
+            if not isinstance(value, str) or not PAPERCLIP_ID.fullmatch(value) or value in paperclip_ids:
+                raise ValueError(f"{path}: invalid or duplicate Paperclip ID")
+            paperclip_ids.add(value)
+        if (kind == "mailboxes" or "dashboard" in item) and not isinstance(item.get("dashboard"), bool):
+            raise ValueError(f"{path}: explicitly set dashboard visibility")
+        if "checker" in item:
+            job = item["checker"]
+            if not isinstance(job, dict) or job.get("id") != path.stem:
+                raise ValueError(f"{path}: automation checker ID differs from filename")
+            order = item.get("checkerOrder")
+            if type(order) is not int or order < 0 or order in checker_orders:
+                raise ValueError(f"{path}: invalid or duplicate checker order")
+            checker_orders.add(order)
+        if kind in ("connections", "credentials"):
+            if not item.get("owner") or not item.get("signInMethod") or "expiresOn" not in item:
+                raise ValueError(f"{path}: missing connection or credential metadata")
+        if kind == "incidents":
+            check_incident(path, item)
+        if kind == "data-map":
+            check_data_map(path, item)
+        expires = item.get("expiresOn")
+        if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
+            raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
+        checked = item.get("checkedOn")
+        if "checkedOn" in item and (not isinstance(checked, str) or date.fromisoformat(checked).isoformat() != checked):
+            raise ValueError(f"{path}: checkedOn must be YYYY-MM-DD")
+        items.append({"id": path.stem, **item})
+    if not items and kind not in OPTIONAL_KINDS:
+        raise ValueError(f"Empty registry category: {kind}")
+    if kind == "browser-routes":
+        items.sort(key=lambda item: item["order"])
+        if [item["order"] for item in items] != list(range(1, len(items) + 1)):
+            raise ValueError("Browser route order must be consecutive")
+    return items
 
 
 OLD = re.compile(r"(?<![a-z0-9])(old|retired|legacy|archived|removed)(?![a-z0-9])", re.I)
@@ -159,7 +209,8 @@ def rehearse(kind, item):
 
 
 def lifecycle(registry):
-    report = dict(keys=0, dryRuns=0, invalidKeys=0, retirements=0, invalidRetirements=0, needsYou=[])
+    report = dict(keys=0, dryRuns=0, invalidKeys=0, retirements=0, invalidRetirements=0)
+    needs_you = []
     archive = REGISTRY / 'retired-agents'
     if not archive.is_dir():
         raise ValueError('Missing retired-agents inventory')
@@ -178,10 +229,12 @@ def lifecycle(registry):
                 tested = rehearse(kind, item)
                 report['dryRuns'] += tested
                 due = item.get('renewOn')
-                if not (tested and owned(item) and dated(due) and
+                if not (tested and owned(item) and isinstance(due, str) and dated(due) and
                         (not item['expiresOn'] or due <= item['expiresOn'])):
                     report['invalidKeys'] += 1
             checker = item.get('checker', {})
+            if not isinstance(checker, dict):
+                raise ValueError('Invalid checker metadata')
             labels = [item.get(k, '') for k in ('id', 'name', 'status')]
             labels.extend(checker.get(k, '') for k in ('status', 'purpose'))
             if kind == 'retired-agents' or 'removeOn' in item or any(OLD.search(s) for s in labels):
@@ -190,8 +243,8 @@ def lifecycle(registry):
                         item.get('deletion') in ('needs-you', 'already-removed')):
                     report['invalidRetirements'] += 1
                 if item.get('deletion') == 'needs-you':
-                    report['needsYou'].append(kind + '/' + item['id'])
-    return report
+                    needs_you.append(kind + '/' + item['id'])
+    return {**report, "needsYou": needs_you}
 
 
 def fingerprints(rules_root):
@@ -251,7 +304,101 @@ def dashboard_item(kind, item):
     return {key: item[key] for key in fields if key in item}
 
 
+def inventory(registry):
+    """Registry without the separate registers (incidents), so status, dashboard and Paperclip views stay unchanged."""
+    return {kind: items for kind, items in registry.items() if kind not in SEPARATE_KINDS}
+
+
+def incidents_view(registry):
+    rows = sorted(registry.get("incidents", []), key=lambda item: (item["openedOn"], item["id"]))
+    return [{"id": item["id"], "owner": item["owner"], "status": item["status"],
+             "openedOn": item["openedOn"], "closedOn": item.get("closedOn")} for item in rows]
+
+
+def data_map_view(registry):
+    groups = {name: [] for name in PRIVACY_CLASSES}
+    for item in sorted(registry.get("data-map", []), key=lambda item: item["id"]):
+        groups[item["privacyClass"]].append({key: item[key] for key in ("id", "name", "location", "infoKind", "owner")})
+    return groups
+
+
+def connection_tests_view(registry):
+    rows = []
+    for item in sorted(registry["connections"], key=lambda item: item["id"]):
+        row = {"id": item["id"], "owner": item.get("owner"), "version": item.get("version"),
+               "testCall": item.get("testCall")}
+        row["missing"] = [key for key in ("version", "testCall") if not item.get(key)]
+        rows.append(row)
+    return rows
+
+
+COUNT_ONLY = ("credentials", "renewals")
+
+
+def manual_view(registry):
+    """Start-here manual in Markdown. Deterministic: no clock, no sources, no URLs. Credentials and renewals by count only."""
+    def cell(text):
+        return str(text).replace("|", "\\|").replace("\n", " ")
+
+    lines = [
+        "# Start here: the estate registry",
+        "",
+        "This page is generated from `registry/` by `python registry/build.py manual`. Do not edit it by hand.",
+        "Each section lists one category: the item name, its owner where one is recorded, and the date it was last checked.",
+        "Credentials and renewals are shown as counts only.",
+    ]
+    for kind in KINDS:
+        records = registry.get(kind, [])
+        lines += ["", f"## {kind}", ""]
+        if kind in COUNT_ONLY:
+            lines.append(f"{len(records)} recorded. Names are not listed here.")
+            continue
+        if not records:
+            lines.append("No records.")
+            continue
+        lines += ["| Name | Owner | Checked on |", "| --- | --- | --- |"]
+        for item in sorted(records, key=lambda item: item["id"]):
+            lines.append(f"| {cell(item['name'])} | {cell(item.get('owner') or '-')} | {item.get('checkedOn') or 'not checked'} |")
+    return "\n".join(lines) + "\n"
+
+
+def status_view(registry, as_of):
+    # Compact status for the Hub dashboard. Credentials are counted, never listed.
+    counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
+              "retired": len(list((REGISTRY / "retired-agents").glob("*.json"))), "stale": 0}
+    items = []
+    for kind, records in inventory(registry).items():
+        for item in records:
+            expires, checked = item.get("expiresOn"), item.get("checkedOn")
+            stale = checked is None or (as_of - date.fromisoformat(checked)).days > 30
+            counts["total"] += 1
+            counts["stale"] += stale
+            if expires is not None:
+                remaining = (date.fromisoformat(expires) - as_of).days
+                counts["expired"] += remaining < 0
+                counts["expiring14"] += 0 <= remaining <= 14
+                counts["expiring30"] += 0 <= remaining <= 30
+            if kind != "credentials" and any(item.get(key) for key in ("owner", "expectedVersion", "expiresOn")):
+                items.append({
+                    "id": f"{kind}:{item['id']}", "kind": kind, "owner": item.get("owner"),
+                    "expectedVersion": item.get("expectedVersion"), "expiresOn": expires,
+                    "checkedOn": checked, "stale": stale,
+                })
+    return {"generatedAt": as_of.isoformat(), "counts": counts, "items": items}
+
+
+def perth_today():
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
 def build(view, registry, rules_root=None, as_of=None):
+    if view in ('check-keys', 'check-retirements'):
+        report = lifecycle(registry)
+        fields = (('keys', 'dryRuns', 'invalidKeys') if view == 'check-keys'
+                  else ('retirements', 'invalidRetirements', 'needsYou'))
+        return {k: report[k] for k in fields}
+    if view == "status":
+        return status_view(registry, as_of or perth_today())
     if view == "hub-checks":
         return hub_checks(registry)
     if view == "credential-expiries":
@@ -271,14 +418,26 @@ def build(view, registry, rules_root=None, as_of=None):
                 for item in items
                 if item.get("dashboard", True)
             ]
-            for kind, items in registry.items() if kind not in ("credentials", "renewals")
+            for kind, items in inventory(registry).items() if kind not in ("credentials", "renewals")
         }
-    return registry
+    if view == "paperclip":
+        # Paperclip inventory: provenance and Paperclip IDs, never the credential
+        # or renewal inventories (those reach Paperclip only via credential-expiries).
+        return {kind: items for kind, items in inventory(registry).items() if kind not in ("credentials", "renewals")}
+    if view == "manual":
+        return manual_view(registry)
+    if view == "connection-tests":
+        return connection_tests_view(registry)
+    if view == "data-map":
+        return data_map_view(registry)
+    if view == "incidents":
+        return incidents_view(registry)
+    raise ValueError(f"unknown view: {view}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("check-keys", "check-retirements", "dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks"))
+    parser.add_argument("view", choices=("check-keys", "check-retirements", "dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
@@ -288,20 +447,13 @@ def main():
     if args.view == "credential-expiries" and args.as_of is None:
         parser.error("credential-expiries requires --as-of")
     try:
-        registry = load_registry()
-        if args.view.startswith('check-'):
-            report = lifecycle(registry)
-            keys = args.view == 'check-keys'
-            fields = ('keys', 'dryRuns', 'invalidKeys') if keys else ('retirements', 'invalidRetirements', 'needsYou')
-            payload = {k: report[k] for k in fields}
-        else:
-            payload = build(args.view, registry, args.rules_root, args.as_of)
-        content = json.dumps(payload, indent=2) + "\n"
+        payload = build(args.view, load_registry(), args.rules_root, args.as_of)
+        content = payload if isinstance(payload, str) else json.dumps(payload, indent=2) + "\n"
         if args.output:
             args.output.write_bytes(content.encode("utf-8"))
         else:
             print(content, end="")
-        if payload.get('invalidKeys') or payload.get('invalidRetirements'):
+        if args.view.startswith('check-') and (payload.get('invalidKeys') or payload.get('invalidRetirements')):
             parser.exit(1)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"registry: {exc}\n")

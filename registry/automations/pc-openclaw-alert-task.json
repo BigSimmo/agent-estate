@@ -16,5 +16,5 @@
     "undo": "Unregister the task created by openclaw/install_alert_task.ps1",
     "source": "ai-rules openclaw/install_alert_task.ps1; task name is a script variable, unverified"
   },
-  "checkerOrder": 25
+  "checkerOrder": 27
 }

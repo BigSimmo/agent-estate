@@ -16,5 +16,5 @@
     "undo": "Stop the paperclip-sweeper service",
     "source": "vm/services/paperclip-sweeper.mjs"
   },
-  "checkerOrder": 13
+  "checkerOrder": 15
 }

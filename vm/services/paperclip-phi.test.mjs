@@ -4,6 +4,35 @@ import { checkPaperclipPhi } from './paperclip-phi.mjs';
 
 const fictionalReference = 'Q7654321';
 const toolList = 'Re: Check connectors (Lumen, Ripple, orbit-agent)';
+const requestId = 'a7654321-1234-4321-8abc-123456789abc';
+const agentConfig = '**Role:** Maintainer\n**Runtime Host:** worker\n**Canonical Hub:** Paperclip';
+
+test('a UUID segment does not supply a record number for an agent instruction update', () => {
+  const content = `${agentConfig}\nBefore continuing, re-check each \`review\` step.`;
+  for (const payload of [
+    { name: 'paperclip_update_agent_instructions', arguments: { file: { content }, requestId } },
+    `${content}\nTask reference: \`${requestId}\``,
+    `${content}\nFilename: instruction_${requestId}_draft.md`,
+    { content: 'Patient name: tavi marnell', requestId },
+    { content: agentConfig, reference: fictionalReference },
+  ]) {
+    assert.equal(checkPaperclipPhi(payload).blocked, false);
+  }
+});
+
+test('a UUID beside a genuine record number does not suppress the patient check', () => {
+  for (const reference of [
+    `${requestId} ${fictionalReference}`,
+    `${fictionalReference}_${requestId}`,
+    `${requestId}_${fictionalReference}`,
+    `MRN: 7654321 ${requestId}`,
+    requestId.slice(0, -1),
+  ]) {
+    assert.deepEqual(checkPaperclipPhi({ content: 'Patient name: tavi marnell', reference }).reasons, [
+      'umrn_and_labelled_name',
+    ]);
+  }
+});
 
 test('Paperclip accepts a bracketed tool list alongside a task ID or standalone reference', () => {
   for (const payload of [
@@ -28,5 +57,44 @@ test('Paperclip still blocks a fictional patient name and reference', () => {
       tier: 'paperclip',
       reasons: ['umrn_and_labelled_name'],
     }, description);
+  }
+});
+
+test('JOSA task ids and random UUIDs are not counted as a patient number (JOSA-953)', () => {
+  for (const text of [
+    'Name: Josh Simpson approved JOSA-953 and JOSA-1234567',
+    'Name: Josh Simpson run a1234567-3612-4f2f-8694-3938c1e048e8 on JOSA-953',
+  ]) {
+    assert.equal(checkPaperclipPhi(text).blocked, false, text);
+  }
+});
+
+test('real UMRN/MRN beside a name is still blocked, even next to a JOSA id or UUID', () => {
+  for (const text of [
+    'Name: Jane Citizen UMRN A1234567',
+    'Name: Jane Citizen A1234567 JOSA-953',
+    'Name: Jane Citizen MRN 1234567 run a1234567-3612-4f2f-8694-3938c1e048e8',
+    'Name: Jane Citizen a1234567-0000-0000-0000-000000000000',
+    'Name: Jane Citizen JOSA-A1234567',
+  ]) {
+    assert.equal(checkPaperclipPhi(text).blocked, true, text);
+  }
+});
+
+test('a short commit id next to a name is never exempted (it may be a real UMRN)', () => {
+  for (const text of [
+    'Name: Jane Citizen commit a1234567',
+    'Patient Jane Citizen sha d5475172',
+    'From: Jane Citizen d5475172',
+    'From: Jane Citizen commit A1234567',
+    'Name: Jane Citizen commit d5475172 UMRN A1234567',
+    'Name: Jane Citizen commit d5475172 UMRN 1234567',
+    'Name: Jane Citizen commit d5475172 d1234567',
+    'Name: Jane Citizen merge b1234567',
+    'Name: Jane Citizen hash a1234567',
+    'Name: Jane Citizen commit\na1234567',
+    'Name: Jane Citizen MRN commit d1234567',
+  ]) {
+    assert.equal(checkPaperclipPhi(text).blocked, true, text);
   }
 });

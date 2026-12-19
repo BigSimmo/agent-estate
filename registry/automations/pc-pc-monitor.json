@@ -20,5 +20,5 @@
     "undo": "pc-monitor/install.ps1 remove switch",
     "source": "ai-rules pc-monitor/install.ps1"
   },
-  "checkerOrder": 20
+  "checkerOrder": 22
 }
