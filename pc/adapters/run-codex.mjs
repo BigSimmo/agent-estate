@@ -4,6 +4,7 @@ import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
+  paperclipFetch,
   hasSensitiveContent,
   isMentionWakeReason,
   ownsActiveIssue,
@@ -15,6 +16,7 @@ import {
   resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { reportRunUsage } from "./run-usage.mjs";
 
 const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
@@ -202,6 +204,9 @@ if (!isPaperclipMode) {
     cwd: brief.projectCwd,
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });
+
+  // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
+  await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active, issueId: brief.issue?.id });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
