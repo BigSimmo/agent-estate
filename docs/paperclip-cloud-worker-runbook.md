@@ -55,6 +55,14 @@ If a run cannot finish, keep the operation on hold and follow incident reconcili
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
 - ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
 
+Gate check: `vm/verification/cloud-cutover-gate.mjs` automates the per-seat test above. It creates one probe issue per cloud seat, waits for each to be done with a GATE-OK comment and the cloud origin marking, and with the optional flags also checks the sidecar's `lastPoll.cloud` and whether the PC was asleep throughout. Exit 0 means every check passed; it never prints the API key.
+
+```
+PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<token> \
+  node vm/verification/cloud-cutover-gate.mjs --company-id <uuid> \
+  --sidecar-status-url http://127.0.0.1:3102/worker-leases/status --pc-checkin-url <edge hub check-in url> --out gate.json
+```
+
 ## Cut over
 
 Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
