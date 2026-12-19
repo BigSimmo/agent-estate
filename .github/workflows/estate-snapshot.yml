@@ -22,3 +22,12 @@ jobs:
         with:
           node-version: 24
       - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs vm/services/paperclip-phi.test.mjs
+
+  prune-drive-refusal:
+    name: prune-drive-refusal (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Backup pruner refuses Google Drive paths (PS 5.1)
+        shell: powershell
+        run: ./pc/scripts/test-prune-refuses-drive.ps1
