@@ -1515,6 +1515,48 @@ function completionReadbackFailure(result, before) {
 // (this branch posts one only after a validation rejection, and only while the run still owns the issue).
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
 // result, and a second comment would only wake the task again (JOSA-306).
+// 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent
+// (Paperclip core moved it to in_progress) and this report then set it to "blocked", overwriting the
+// cancel. A run report never overrides a human: if the human's latest status decision is cancelled or
+// done, or a human changed the status after this run started, the result is posted as a comment only.
+// Mirrors vm/services/paperclip-ops-common.mjs latestHumanStatusChange (the guard proxy refuses the same writes).
+const HUMAN_ACTOR_TYPES = new Set(["user", "board"]);
+const TERMINAL_STATUSES = new Set(["cancelled", "done"]);
+const PROCESS_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
+
+export function latestHumanStatusChange(activity) {
+  let latest = null;
+  for (const event of Array.isArray(activity) ? activity : []) {
+    if (event?.action !== "issue.updated" || !HUMAN_ACTOR_TYPES.has(String(event.actorType || "").toLowerCase())) continue;
+    const d = event.details && typeof event.details === "object" ? event.details : {};
+    const raw = typeof d.status === "string" ? d.status : d.changes?.status?.to;
+    const at = Date.parse(event.createdAt);
+    if (typeof raw !== "string" || !Number.isFinite(at)) continue;
+    if (!latest || at > latest.at) latest = { status: raw.toLowerCase(), at };
+  }
+  return latest;
+}
+
+/** Reason this run must not change the issue status (comment only), or null. `activity` null = unreadable. */
+export function humanStatusHold(activity, runStartedAt = PROCESS_STARTED_AT) {
+  if (activity === null) return "activity_unavailable";
+  const human = latestHumanStatusChange(activity);
+  if (!human) return null;
+  if (TERMINAL_STATUSES.has(human.status)) return `human_set_${human.status}`;
+  const started = typeof runStartedAt === "number" ? runStartedAt : Date.parse(runStartedAt);
+  if (Number.isFinite(started) && human.at >= started) return "human_changed_status_after_run_start";
+  return null;
+}
+
+async function readHumanStatusHold(route, runStartedAt) {
+  const res = await paperclipFetch(`${route}/activity`);
+  // 401/403/404: this key cannot read the activity route; nothing to compare, and the guard proxy (which
+  // reads activity with the board key) still refuses the write. Server or network errors fail closed below.
+  if ([401, 403, 404].includes(res.status)) return null;
+  const events = res.ok ? (Array.isArray(res.body) ? res.body : Array.isArray(res.body?.items) ? res.body.items : null) : null;
+  return humanStatusHold(events, runStartedAt);
+}
+
 export async function reportRunResult(issue, summary, disposition, options = {}) {
   if (!issue?.id || !process.env.PAPERCLIP_RUN_ID?.trim()) return true;
   // The reviewer sends its own decision PATCH. Process/transport results are not a decision.
@@ -1561,6 +1603,14 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   if (!ownsActiveIssue(issue) || (issue.statusVersion != null && issue.statusVersion !== current.body.statusVersion)) return true;
   const isConv = Boolean(current.body?.conversationAgentId && current.body?.conversationUserId);
   if (isConv || !disposition || (diagnosticOnly && disposition === "done")) return post();
+
+  // Never override a human's status decision (JOSA-804). Fail closed for "blocked" only when the
+  // activity cannot be read: a lost completion is worse than a missing block, and the proxy guards both.
+  const humanHold = await readHumanStatusHold(route, options.runStartedAt);
+  if (humanHold && (humanHold !== "activity_unavailable" || disposition === "blocked")) {
+    process.stderr.write(`[paperclip-wrapper] Not changing status to ${disposition}: ${humanHold}. Posting the result as a comment only.\n`);
+    return post();
+  }
 
   // Recheck after the gate reads. The run-linked write is still arbitrated by
   // the server; this read is not a compare-and-swap.
