@@ -6,7 +6,7 @@
 
 import http from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -141,7 +141,7 @@ function requestJson(host, port, method, reqPath, headers, body, signal) {
           } catch {
             // ignore
           }
-          resolve({ statusCode: res.statusCode || 500, json, text });
+          resolve({ statusCode: res.statusCode || 500, headers: res.headers, json, text });
         });
       },
     );
@@ -168,6 +168,33 @@ function mutationConfirmed(response) {
     (!response.text.trim() || isRecord(response.json)) && response.json?.ok !== false;
 }
 
+const stateId = value => typeof value === 'string' && value.trim().length > 0;
+const stateTime = value => Number.isFinite(value) && value >= 0;
+
+function validSavedLeaseState(raw) {
+  const keys = ['activeLeases', 'revokedLeases', 'consumedWakeups'];
+  const allowed = [...keys, 'legacyClaimHolds', 'remoteRunFences', 'remoteRunLedger'];
+  if (!isRecord(raw) || Object.keys(raw).some(key => !allowed.includes(key)) ||
+      !keys.every(key => Object.hasOwn(raw, key) && isRecord(raw[key]))) return false;
+  if (keys.some(key => Object.keys(raw[key]).some(id => !stateId(id) || Object.hasOwn(Object.prototype, id)))) return false;
+  for (const [id, lease] of Object.entries(raw.activeLeases)) {
+    if (!isRecord(lease) || lease.leaseId !== id || Object.hasOwn(raw.revokedLeases, id) ||
+        ![lease.issueId, lease.agentId, lease.agentSlug, lease.status].every(stateId) ||
+        !['reconciled', 'wakeup', 'todo', 'remote_run'].includes(lease.kind) ||
+        ![lease.claimedAt, lease.lastHeartbeatAt, lease.expiresAt].every(stateTime) ||
+        lease.lastHeartbeatAt < lease.claimedAt || lease.expiresAt < lease.lastHeartbeatAt ||
+        !Number.isFinite(lease.heartbeatIntervalMs) || lease.heartbeatIntervalMs <= 0 ||
+        (lease.deadlineAt != null && (!stateTime(lease.deadlineAt) || lease.expiresAt > lease.deadlineAt))) return false;
+    // The bounded remote writer always persists both values; never infer them for older remote attempts.
+    if (lease.kind === 'remote_run' && (!stateId(lease.runId) || !stateTime(lease.deadlineAt) ||
+        !Number.isFinite(lease.timeoutMs) || lease.timeoutMs <= 0 || lease.deadlineAt <= lease.claimedAt ||
+        lease.deadlineAt !== lease.claimedAt + lease.timeoutMs)) return false;
+  }
+  return Object.values(raw.revokedLeases).every(lease => isRecord(lease) && stateId(lease.reason) &&
+    stateTime(lease.revokedAt) && (lease.issueId === null || stateId(lease.issueId))) &&
+    Object.values(raw.consumedWakeups).every(stateTime);
+}
+
 export class LeaseStore {
   constructor(stateFile = null) {
     this.stateFile = stateFile;
@@ -184,7 +211,7 @@ export class LeaseStore {
     if (this.stateFile) {
       try {
         const raw = JSON.parse(readFileSync(this.stateFile, 'utf8'));
-        if (!isRecord(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences)) ||
+        if (!validSavedLeaseState(raw) || (Object.hasOwn(raw, 'remoteRunFences') && !isRecord(raw.remoteRunFences)) ||
           (Object.hasOwn(raw, 'remoteRunLedger') && !isDigest(raw.remoteRunLedger))) {
           throw new Error('invalid lease state');
         }
@@ -200,7 +227,9 @@ export class LeaseStore {
         this.state.activeLeases = raw.activeLeases || {};
         this.state.revokedLeases = raw.revokedLeases || {};
         this.state.consumedWakeups = raw.consumedWakeups || {};
-        if (Object.hasOwn(raw, 'legacyClaimHolds') && !isRecord(raw.legacyClaimHolds)) {
+        if (Object.hasOwn(raw, 'legacyClaimHolds') && (!isRecord(raw.legacyClaimHolds) ||
+          Object.entries(raw.legacyClaimHolds).some(([id, hold]) => !stateId(id) || !isRecord(hold) ||
+            !['checkout', 'release', 'consume', 'settlement'].includes(hold.stage) || !stateId(hold.leaseId)))) {
           throw new Error('invalid legacy claim holds');
         }
         Object.assign(this.state.legacyClaimHolds, raw.legacyClaimHolds);
@@ -212,12 +241,14 @@ export class LeaseStore {
           }
         }
       } catch (err) {
-        if (err.code !== 'ENOENT') throw new Error('lease state unreadable; refusing to discard remote run fences');
+        if (err.code !== 'ENOENT') throw new Error('Invalid or unreadable saved lease state; refusing to start; refusing to discard remote run fences');
       }
     }
     try {
-      if (this.state.remoteRunLedger || legacyFences.size ||
-        (this.runLedgerFile && statSync(this.runLedgerFile, { throwIfNoEntry: false }))) {
+      const ledgerPresent = this.runLedgerFile && ['', '-journal', '-wal', '-shm']
+        .some(suffix => lstatSync(`${this.runLedgerFile}${suffix}`, { throwIfNoEntry: false }));
+      if (ledgerPresent && !this.state.remoteRunLedger) throw new Error('unpaired ledger');
+      if (this.state.remoteRunLedger || legacyFences.size) {
         this.openRunLedger(legacyFences);
       }
     } catch {
@@ -378,6 +409,8 @@ export class LeaseStore {
   touchLease(leaseId, ttlMs, now = Date.now()) {
     const lease = this.state.activeLeases[leaseId];
     if (!lease) return null;
+    // A backward wall-clock adjustment cannot move a persisted heartbeat backward or extend a lease.
+    if (now < lease.lastHeartbeatAt) return lease;
     lease.lastHeartbeatAt = now;
     lease.expiresAt = Math.min(now + ttlMs, lease.deadlineAt ?? Infinity);
     this.persist();
@@ -438,6 +471,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const pendingRegistrations = new Map();
   const shutdown = new AbortController();
   let pollFence = new AbortController();
+  const terminalRunStatuses = new Set(['done', 'failed', 'cancelled']);
+  const unservedTerminal = new Set();
+  let unservedOverflow = false;
+  let inFlightAdmissions = 0;
   const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
   const store = new LeaseStore(opts.stateFile);
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
@@ -455,6 +492,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     if (!store.finishRemoteRun(rec, status, exitCode, outcomeKind)) return false;
     stopRun(rec, status, exitCode, outcomeKind, summary);
     remoteRuns.delete(rec.runId);
+    if (unservedTerminal.size < opts.maxRemoteRuns) unservedTerminal.add(rec.runId);
+    else unservedOverflow = true; // Lost accounting cannot establish local idle.
     if (outcomeKind === 'worker' && summary) {
       terminalSummaries.set(sha(rec.runId), summary);
       if (terminalSummaries.size > opts.maxRemoteRuns) terminalSummaries.delete(terminalSummaries.keys().next().value);
@@ -508,6 +547,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
   }
   let lockChain = Promise.resolve();
   let bootReconciled = false;
+  let nextBootAttemptAt = -Infinity;
+  let bootRetryUsed = false;
+  const bootPending = () => !opts.remoteRunsOnly && !store.hadExistingState && !bootReconciled;
 
   // UUID <-> slug cache populated from /api/companies/:cid/agents (fallback /api/agents)
   const agentCache = {
@@ -593,44 +635,87 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', `/api/issues${qs}`, hdrs, null, signal);
   }
 
+  const nonemptyId = value => typeof value === 'string' && value.trim().length > 0;
+  async function readBootInventory(route, key, requireCompletePage = false, signal = pollFence.signal) {
+    const res = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', route, automationHeaders(), null, signal);
+    const body = res.json;
+    const list = Array.isArray(body) ? body : body?.[key];
+    // Request the full list; never substitute a fallback for an unverified scoped read.
+    if (res.statusCode !== 200 || !Array.isArray(list) ||
+        (requireCompletePage && res.headers['x-paperclip-has-more'] !== 'false') ||
+        (res.headers['x-paperclip-has-more'] !== undefined && res.headers['x-paperclip-has-more'] !== 'false') ||
+        res.headers['x-paperclip-next-offset'] !== undefined || res.headers['x-paperclip-next-after-id'] !== undefined ||
+        res.headers['content-range'] !== undefined || res.headers.link !== undefined ||
+        (body.hasMore !== undefined && body.hasMore !== false) || body.nextCursor != null || body.nextOffset != null ||
+        body.nextAfterId != null || body.pagination != null || (body.total !== undefined && body.total !== list.length)) {
+      throw new Error('unverified legacy boot inventory');
+    }
+    if (list.some(row => !nonemptyId(row?.id)) || new Set(list.map(row => row.id)).size !== list.length) {
+      throw new Error('invalid legacy boot inventory rows');
+    }
+    return list;
+  }
+
+  // Both callers hold withLock. The observer never drives retries.
   async function reconcileOnBootIfEmpty(signal = pollFence.signal) {
-    if (bootReconciled || readEstop(opts.estopFile).active) return;
-    if (opts.remoteRunsOnly) return;
-    if (store.hadExistingState || Object.keys(store.state.activeLeases).length > 0) return;
+    if (signal.aborted || readEstop(opts.estopFile).active || !bootPending() || opts.nowFn() < nextBootAttemptAt) return;
+    try {
+      const scope = opts.companyId && opts.companyId !== 'default' ? `/api/companies/${encodeURIComponent(opts.companyId)}` : '/api';
+      // Native company lists suppress pagination headers for actor-filtered inventories.
+      const issues = await readBootInventory(`${scope}/issues?status=in_progress`, 'issues', scope !== '/api', signal);
+      if (issues.some(issue => issue.status !== 'in_progress' ||
+          (issue.assigneeAgentId !== null && !nonemptyId(issue.assigneeAgentId)))) {
+        throw new Error('invalid legacy boot issue rows');
+      }
+      const assigned = issues.filter(issue => issue.assigneeAgentId && !trackingOnly(issue));
+      const slugs = new Map();
+      if (assigned.length) {
+        for (const agent of await readBootInventory(`${scope}/agents`, 'agents', false, signal)) {
+          const slug = agent.slug || agent.name;
+          if (!nonemptyId(slug)) throw new Error('invalid legacy boot roster rows');
+          slugs.set(agent.id, slug);
+        }
+        if (assigned.some(issue => !slugs.has(issue.assigneeAgentId))) throw new Error('incomplete legacy boot roster');
+      }
 
-    const now = opts.nowFn();
-    const issuesRes = await fetchCompanyIssues(automationHeaders(), 'in_progress', signal);
-    const issues = Array.isArray(issuesRes.json)
-      ? issuesRes.json
-      : Array.isArray(issuesRes.json?.issues)
-        ? issuesRes.json.issues
-        : [];
-
-    await refreshAgentRoster(signal);
-    if (signal.aborted || shutdown.signal.aborted || readEstop(opts.estopFile).active) return;
-    bootReconciled = true;
-    for (const issue of issues) {
-      if (issue?.status !== 'in_progress' || trackingOnly(issue)) continue;
-      const slug = resolveAgentSlug(issue.assigneeAgentId);
-      if (!slug || !opts.pcAgents.has(slug)) continue;
-      const leaseId = issue.checkedOutBy || randomUUID();
-      store.addLease({
-        leaseId,
-        issueId: issue.id,
-        identifier: issue.identifier || issue.id,
-        agentId: issue.assigneeAgentId || slug,
-        agentSlug: slug,
-        runId: null,
-        projectId: issue.projectId || null,
-        repo: issue.repo || issue.projectId || null,
-        status: 'in_progress',
-        kind: 'reconciled',
-        wakeupId: null,
-        claimedAt: now,
-        lastHeartbeatAt: now,
-        expiresAt: now + opts.ttlMs,
-        heartbeatIntervalMs: opts.heartbeatIntervalMs,
-      });
+      if (signal.aborted || shutdown.signal.aborted || readEstop(opts.estopFile).active) return;
+      const now = opts.nowFn();
+      const previous = store.state.activeLeases;
+      const next = new Map(Object.entries(previous));
+      const represented = new Set([...next.values()].map(lease => lease.issueId));
+      for (const issue of assigned) {
+        const slug = slugs.get(issue.assigneeAgentId);
+        if (!opts.pcAgents.has(slug) || represented.has(issue.id)) continue;
+        const leaseId = issue.checkedOutBy || randomUUID();
+        if (!nonemptyId(leaseId) || next.has(leaseId)) throw new Error('conflicting legacy boot lease');
+        next.set(leaseId, {
+          leaseId,
+          issueId: issue.id,
+          identifier: issue.identifier || issue.id,
+          agentId: issue.assigneeAgentId,
+          agentSlug: slug,
+          runId: null,
+          projectId: issue.projectId || null,
+          repo: issue.repo || issue.projectId || null,
+          status: 'in_progress',
+          kind: 'reconciled',
+          wakeupId: null,
+          claimedAt: now,
+          lastHeartbeatAt: now,
+          expiresAt: now + opts.ttlMs,
+          heartbeatIntervalMs: opts.heartbeatIntervalMs,
+        });
+      }
+      if (next.size !== Object.keys(previous).length) {
+        store.state.activeLeases = Object.fromEntries(next);
+        try { store.persist(); } catch (err) { store.state.activeLeases = previous; throw err; }
+      }
+      bootReconciled = true;
+    } catch {
+      // Allow one immediate caller-driven retry (e.g. recovery just after first status).
+      // Sustained failure then admits at most one attempt per cooldown, still under the lock.
+      if (bootRetryUsed) nextBootAttemptAt = opts.nowFn() + 5000;
+      bootRetryUsed = true;
     }
   }
 
@@ -797,6 +882,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       checkPoll();
       await reconcileOnBootIfEmpty(signal);
       checkPoll();
+      if (bootPending()) return { ok: true, lease: null, issue: null };
       const now = opts.nowFn();
       for (const [id, l] of Object.entries(store.state.activeLeases)) {
         if (l.expiresAt <= now) {
@@ -1025,11 +1111,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   const server = http.createServer({ headersTimeout: DEFAULT_REQUEST_TIMEOUT_MS,
     requestTimeout: DEFAULT_REQUEST_TIMEOUT_MS, connectionsCheckingInterval: 1000 }, async (req, res) => {
+    let admitting = false;
     try {
       if (shutdown.signal.aborted) return sendJson(res, 503, { error: "shutting_down" });
       const urlObj = new URL(req.url || '/', `http://${opts.host}:${opts.port}`);
       const pathname = urlObj.pathname;
       const method = (req.method || 'GET').toUpperCase();
+      admitting = (method === 'POST' && pathname === '/remote-runs') ||
+        (method === 'GET' && ['/worker-leases/poll', '/worker-leases/status'].includes(pathname));
+      if (admitting) inFlightAdmissions++;
 
       if (method === 'GET' && pathname === '/healthz') {
         return sendJson(res, 200, { ok: true, service: 'paperclip-lease-sidecar' });
@@ -1155,6 +1245,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
+          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => unservedTerminal.delete(rec.runId));
           return sendJson(res, 200, out);
         }
         return sendJson(res, 405, { error: 'method_not_allowed' });
@@ -1190,6 +1281,27 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return sendJson(res, 200, { ok: true, estop: state, revokedLeases: revoked });
       }
 
+      if (method === 'GET' && pathname === '/worker-leases/drain-readiness') {
+        const counts = { queued: 0, running: 0, terminalUncollected: unservedTerminal.size,
+          activeLeases: Object.keys(store.state.activeLeases).length,
+          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow) };
+        for (const rec of remoteRuns.values()) {
+          if (rec.status === 'queued') counts.queued++;
+          else if (rec.status === 'leased') counts.running++;
+          else counts.unknownRuns++; // Includes terminal runs whose durable write has not completed.
+        }
+        try {
+          const pending = store.runLedger?.db.prepare('SELECT count(*) AS n FROM runs WHERE status IS NULL').get().n ?? 0;
+          counts.unknownRuns += Math.max(0, pending - remoteRuns.size);
+        } catch { counts.unknownRuns++; }
+        const bootReconciliationPending = bootPending();
+        res.setHeader('Cache-Control', 'no-store');
+        return sendJson(res, 200, {
+          ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts,
+          sidecarIdle: inFlightAdmissions === 0 && !bootReconciliationPending && Object.values(counts).every((n) => n === 0),
+        });
+      }
+
       // While ESTOP is active, refuse new claims and heartbeats here.
       // Lease mutations also check ESTOP at the point of use.
       const estop = readEstop(opts.estopFile);
@@ -1204,6 +1316,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
       if (method === 'GET' && pathname === '/worker-leases/status') {
         await withLock(() => reconcileOnBootIfEmpty());
+        if (bootPending()) return sendJson(res, 503, { ok: false, error: 'boot_reconciliation_pending' });
         return sendJson(res, 200, {
           ok: true,
           activeLeases: Object.values(store.state.activeLeases),
@@ -1372,6 +1485,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         error: err.code === 'remote_run_state_unavailable' ? err.code : 'sidecar_error',
         message: err.message,
       });
+    } finally {
+      if (admitting) inFlightAdmissions--;
     }
   });
 

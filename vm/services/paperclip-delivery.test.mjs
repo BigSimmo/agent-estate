@@ -23,6 +23,9 @@ async function fixture(t, options = {}) {
       : key === 'agent-wakeup-requests' ? wakeups
         : key === 'checkout' ? {issue:issues.get(url.pathname.split('/').at(-2))}
           : key === 'force-release' || key === 'release' ? {} : issues.get(key) || runs.get(key);
+    if (key === 'issues' && url.pathname.startsWith('/api/companies/')) {
+      res.setHeader('X-Paperclip-Has-More', 'false');
+    }
     res.writeHead(row ? 200 : 404); res.end(JSON.stringify(row || {}));
   }));
   const synthetic = randomUUID(), companyId = randomUUID();
