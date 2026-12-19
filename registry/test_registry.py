@@ -14,6 +14,15 @@ class RegistryTests(unittest.TestCase):
         generated = build.build("automation-register", build.load_registry())
         self.assertEqual(generated, build.read_json(build.ROOT / "docs/automation-register.json"))
 
+    def test_cloud_mail_has_one_owner_and_no_untested_backup(self):
+        boxes = build.build('paperclip', build.load_registry())['mailboxes']
+        self.assertTrue(boxes)
+        for box in boxes:
+            self.assertEqual(box['owner'], 'hermes-cloud')
+            self.assertEqual(box['backupCandidate'], 'dot')
+            self.assertIsNone(box['backup'])
+            date.fromisoformat(box['checkedOn'])
+
     def test_dashboard_keeps_private_labels_out(self):
         registry = build.load_registry()
         dashboard = build.build("dashboard", registry)
@@ -146,7 +155,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:
-            if kind in build.OPTIONAL_KINDS:
+            if kind in build.OPTIONAL_KINDS or kind == "mailboxes":
                 continue
             item = build.load_registry()[kind][0]
             self.assertNotIn("checkedOn", item)

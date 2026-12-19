@@ -1567,6 +1567,65 @@ test('JOSA-999 I88: unreadable comments or no writer credential never reopen any
   assert.deepEqual(writes(), []);
 });
 
+test('JOSA-999 guards: kill switch, per-sweep cap, once-ever, and person-closed tasks', async (t) => {
+  const mk = (id, extra = {}) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z', ...extra });
+  const ids = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'];
+  const human = mk('human', { completedByUserId: 'user-1' });
+  const lastHuman = mk('lasthuman');
+  const marked = mk('marked');
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [...ids.map((i) => mk(i)), human, lastHuman, marked] : [],
+    '/api/issues/lasthuman/comments': [{ id: 'c', authorUserId: 'josh', createdAt: '2026-12-12T05:09:00Z', body: 'closing' }],
+    '/api/issues/marked/comments': [{ id: 'm', authorAgentId: 'x', createdAt: '2026-12-12T04:00:00Z', body: '[sweeper:no-proof-reopen] Reopened earlier' }],
+  };
+  for (const i of [...ids, 'human']) routes[`/api/issues/${i}/comments`] = routes[`/api/issues/${i}/comments`] || [];
+  for (const i of ids) routes[`/api/issues/${i}`] = mk(i, { status: 'todo' });
+  const { options, writes } = await mockSweep(t, routes);
+  const input = { ...options, writerKey: 'synthetic' };
+  const prev = process.env.PAPERCLIP_PROOF_REOPEN;
+  try {
+    process.env.PAPERCLIP_PROOF_REOPEN = 'off';
+    assert.deepEqual((await sweepOnce(input)).doneWithoutProof, []);
+    assert.deepEqual(writes(), []);
+    process.env.PAPERCLIP_PROOF_REOPEN = 'report';
+    assert.equal((await sweepOnce(input)).doneWithoutProof.length, 5);
+    assert.deepEqual(writes(), []);
+    delete process.env.PAPERCLIP_PROOF_REOPEN;
+    const report = await sweepOnce(input);
+    assert.deepEqual(report.doneWithoutProof, ['a1', 'a2', 'a3', 'a4', 'a5']);
+    assert.equal(writes().length, 5);
+    const reasons = Object.fromEntries(report.doneWithoutProofSkipped.map((x) => [x.id, x.reason]));
+    assert.equal(reasons.human, 'completed_by_person');
+    assert.equal(reasons.lasthuman, 'completed_by_person');
+    assert.equal(reasons.marked, 'already_reopened_once');
+    assert.equal(reasons.a6, 'sweep_cap');
+    // Next sweep: the first five are never reopened again, the rest go through.
+    const next = await sweepOnce(input);
+    assert.deepEqual(next.doneWithoutProof, ['a6', 'a7']);
+    assert.equal(writes().length, 7);
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_PROOF_REOPEN; else process.env.PAPERCLIP_PROOF_REOPEN = prev;
+  }
+});
+
+test('JOSA-871 round 4: unowned backlog goes to the weekly list, trackers and future revisit= are skipped', async () => {
+  const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
+  const now = Date.parse('2026-12-19T04:00:00Z');
+  const old = new Date(now - 48 * 3600_000).toISOString();
+  const base = { id: 'b1', identifier: 'JOSA-B1', status: 'backlog', createdAt: old, updatedAt: old, kvLabels: {} };
+  const prev = process.env.PAPERCLIP_FRESHNESS;
+  try {
+    delete process.env.PAPERCLIP_FRESHNESS;
+    assert.equal(classifyStaleIssue(base, new Map(), now).action, 'backlog_digest');
+    assert.equal(classifyStaleIssue({ ...base, kvLabels: { kind: 'tracker' } }, new Map(), now).action, null);
+    assert.equal(classifyStaleIssue({ ...base, kvLabels: { revisit: '2027-01-15' } }, new Map(), now).action, null);
+    process.env.PAPERCLIP_FRESHNESS = 'off';
+    assert.equal(classifyStaleIssue(base, new Map(), now).action, 'escalate');
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_FRESHNESS; else process.env.PAPERCLIP_FRESHNESS = prev;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // JOSA-1054 (B10): stuck-task reassignment when owner cannot run / stuck-canary
 // ---------------------------------------------------------------------------
