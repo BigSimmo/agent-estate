@@ -1,0 +1,86 @@
+diff --git a/run-ward-shell-hook.mjs b/run-ward-shell-hook.mjs
+index 6e44d087..2a232f8d 100644
+--- a/run-ward-shell-hook.mjs
++++ b/run-ward-shell-hook.mjs
+@@ -182,6 +182,12 @@ async function main() {
+         ? selected.command
+         : (["command", "CommandLine", "commandLine", "script", "cmd", "code", "powershell", "input"].map(k => cmdInput[k]).find(v => typeof v === "string") ?? "");
+     }
++    if (hostName === "claude" && /^(?:Bash|PowerShell)$/.test(toolName) && shellCmd) {
++      const { isSecretPrintCommand } = await import("./hardstops.mjs");
++      if (isSecretPrintCommand(shellCmd)) {
++        return emit("PreToolUse", { deny: "BLOCKED: this shell command would print environment values or secrets. Check the presence of a named variable without printing its value." });
++      }
++    }
+     if (/^mcp__/.test(toolName)) {
+       const { mailDecision } = await import("./mail-guard.mjs");
+       const mail = mailDecision(payload, { refused: hostName !== "claude" || bypass, skipPatientCheck: true });
+diff --git a/test-shell-secret-print-hook.mjs b/test-shell-secret-print-hook.mjs
+new file mode 100644
+index 00000000..1ce93ec7
+--- /dev/null
++++ b/test-shell-secret-print-hook.mjs
+@@ -0,0 +1,38 @@
++import assert from 'node:assert/strict';
++import { spawnSync } from 'node:child_process';
++import test from 'node:test';
++import { fileURLToPath } from 'node:url';
++
++const hook = fileURLToPath(new URL('./run-ward-shell-hook.mjs', import.meta.url));
++
++function decision(toolName, command, mode = 'default') {
++  const result = spawnSync(process.execPath, [hook, 'guard', 'claude'], {
++    input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: toolName,
++      permission_mode: mode, tool_input: { command } }),
++    encoding: 'utf8', timeout: 15_000,
++    env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
++      USERPROFILE: process.env.USERPROFILE, LOCALAPPDATA: process.env.LOCALAPPDATA },
++  });
++  assert.ifError(result.error);
++  assert.equal(result.status, 0, result.stderr);
++  return result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput : undefined;
++}
++
++for (const [label, tool, command, mode] of [
++  ['Bash enumeration', 'Bash', 'env'],
++  ['Bash enumeration with a stdout filter', 'Bash', "env | grep -i '^EXAMPLE'", 'bypassPermissions'],
++  ['PowerShell enumeration', 'PowerShell', 'Get-ChildItem Env:'],
++]) {
++  test(`Claude PreToolUse denies ${label}`, () => {
++    const verdict = decision(tool, command, mode);
++    assert.equal(verdict?.permissionDecision, 'deny');
++    assert.match(verdict.permissionDecisionReason, /would print environment values or secrets/);
++    assert.ok(!verdict.permissionDecisionReason.includes(command) || command === 'env');
++  });
++}
++
++test('Claude PreToolUse does not deny a presence-only shell check or an env launcher', () => {
++  for (const command of ['test -n "$EXAMPLE_API_KEY"', 'env EXAMPLE_MODE=test git status --short']) {
++    assert.equal(decision('Bash', command), undefined);
++  }
++});
+diff --git a/tools/leak-alarm/leak_alarm.py b/tools/leak-alarm/leak_alarm.py
+index e51c30ca..dcdeae84 100644
+--- a/tools/leak-alarm/leak_alarm.py
++++ b/tools/leak-alarm/leak_alarm.py
+@@ -197,15 +197,16 @@ def run(dry_run=False):
+ 
+ def self_test():
+     fake = 'leakalarm-selftest-' + hashlib.sha256(str(time.time()).encode()).hexdigest()[:24]
++    name = 'PAPERCLIP_AGENT_KEY_EXAMPLE'
+     with tempfile.TemporaryDirectory() as d:
+         a = Path(d) / 'transcript.jsonl'
+         b = Path(d) / 'clean.log'
+-        a.write_text('{"out":"FAKE_API_KEY=' + fake + '"}\n', encoding='utf-8')
++        a.write_text('{"out":"' + name + '=' + fake + '"}\n', encoding='utf-8')
+         b.write_text('nothing here\n', encoding='utf-8')
+-        hits = scan(changed_files([Path(d)], 0), {'FAKE_API_KEY': fake})
+-        assert hits == [(str(a), 'FAKE_API_KEY')], hits
++        hits = scan(changed_files([Path(d)], 0), {name: fake})
++        assert hits == [(str(a), name)]
+         text = issue_text(*next(iter(group_by_file(hits).items())))
+-        assert fake not in text and 'FAKE_API_KEY' in text
++        assert fake not in text and name in text
+         assert fingerprint(str(a), 'X') == fingerprint(str(a).upper(), 'X')
+     print('self-test ok')
+     return 0
