@@ -78,12 +78,48 @@ make_scratch() {
     trap 'rm -f -- "$scratch/snapshot" "$scratch/restored" "$scratch/env"; rmdir -- "$scratch"' EXIT
 }
 
+# Reads the sidecar's worker token from the env file (or CUTOVER_WORKER_TOKEN) without printing it.
+worker_token() {
+    token=${CUTOVER_WORKER_TOKEN:-}
+    [[ -n $token ]] && return 0
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:blank:]]*PAPERCLIP_WORKER_TOKEN[[:blank:]]*=[[:blank:]]*(.*)$ ]]; then
+            token=${BASH_REMATCH[1]}
+            token=${token%"${token##*[!$' \t']}"}
+            token=${token#\"}; token=${token%\"}; token=${token#\'}; token=${token%\'}
+        fi
+    done < "$env_file"
+    [[ -n $token ]] || fail 'no worker token for the drain check (set CUTOVER_WORKER_TOKEN)'
+}
+
+# The runbook drain conditions, checked by the script itself rather than only asserted with --drain-ok.
+drain_check() {
+    worker_token
+    local body
+    body=$(printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 5 --noproxy '*' -H @- \
+        "${CUTOVER_DRAIN_URL:-http://127.0.0.1:3102/worker-leases/drain-readiness}" 2>/dev/null) \
+        || fail 'drain-readiness check failed or unreachable'
+    unset token
+    DRAIN_BODY=$body node -e '
+        let j; try { j = JSON.parse(process.env.DRAIN_BODY); } catch { process.exit(1); }
+        const zero = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns"];
+        const ok = j && j.ok === true && j.sidecarIdle === true && j.bootReconciliationPending === false &&
+            zero.every((k) => j[k] === 0);
+        process.exit(ok ? 0 : 1);' || fail 'sidecar is not drained'
+}
+
 undo_command() {
     printf 'sudo bash %q --env-file %q undo\n' "$(realpath -- "${BASH_SOURCE[0]}")" "$env_file"
 }
 
 case "$action" in
     drill)
+        # A drill only copies bytes, so an unparsable env still drills; flip will refuse it later.
+        flipped=$( { read_flag; printf '%s' "$state"; } 2>/dev/null ) || true
+        [[ $flipped != 0 ]] || fail 'already cut over: a drill now would back up the flipped env; undo first'
+        [[ ! -e $env_file.preflip ]] || fail 'a pre-flip backup is pinned: undo first'
         make_scratch
         backup="$env_file.drill.$(date -u +%Y%m%dT%H%M%S%NZ).${scratch##*.}"
         cp -- "$env_file" "$scratch/snapshot"
@@ -101,7 +137,13 @@ case "$action" in
         (( age >= 0 && age < 86400 )) || fail 'run a fresh drill before flip'
         cmp -s -- "$backup" "$env_file" || fail 'sidecar env changed after drill'
         read_flag
+        [[ $state != 0 ]] || fail 'already cut over'
+        [[ ! -e $env_file.preflip ]] || fail 'a pre-flip backup is already pinned: undo first'
+        drain_check
         make_scratch
+        # Pin the pre-flip env so undo always restores it, whatever drills run later.
+        cp -p -- "$backup" "$env_file.preflip"
+        chmod 0600 -- "$env_file.preflip"
         cp -p -- "$env_file" "$scratch/env"
         sed -E "/^[[:blank:]]*$flag[[:blank:]]*=/ {
             /\r$/ s/.*/$flag=0\r/
@@ -122,17 +164,25 @@ case "$action" in
         undo_command
         ;;
     undo)
-        newest_backup
+        if [[ -f $env_file.preflip && ! -L $env_file.preflip ]]; then
+            backup=$env_file.preflip
+        else
+            newest_backup
+        fi
         [[ -n $backup ]] || fail 'no drill backup to restore'
         make_scratch
         cp -p -- "$env_file" "$scratch/env"
         cat -- "$backup" > "$scratch/env"
         mv -T -- "$scratch/env" "$env_file"
+        if [[ $backup == "$env_file.preflip" ]]; then
+            mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)"
+        fi
         systemctl restart paperclip-lease-sidecar >/dev/null 2>&1 || fail 'env restored but sidecar restart failed'
         ;;
     status)
         read_flag
         newest_backup
         printf '%s=%s\nbackup=%s\n' "$flag" "$state" "${backup:-none}"
+        if [[ -e $env_file.preflip ]]; then printf 'preflip=%s\n' "$env_file.preflip"; fi
         ;;
 esac

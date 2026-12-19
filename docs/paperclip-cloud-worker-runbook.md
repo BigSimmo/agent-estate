@@ -67,7 +67,7 @@ The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (H
 
 ## Verify (before cutover)
 
-- `systemctl start paperclip-cloud-worker`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
+- `systemctl enable --now paperclip-cloud-worker` (enable, so it starts again after a VM reboot; `install-worker.sh` only installs the unit), confirm `systemctl is-enabled paperclip-cloud-worker` says `enabled`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
 - `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
 - `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key): `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
@@ -97,7 +97,7 @@ Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to it
 
 2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue IDs.
 3. Drain all seats using the checks above and keep intake held.
-4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. The script updates the flag, restarts the sidecar and prints the undo command.
+4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. `flip` reads the sidecar's authenticated drain-readiness itself and refuses unless every runbook drain condition holds (it uses `PAPERCLIP_WORKER_TOKEN` from the env file, or `CUTOVER_WORKER_TOKEN` when the shared token is disabled). It pins the drill it used as `<env>.preflip`, updates the flag, restarts the sidecar and prints the undo command. After the flip, `drill` and a second `flip` refuse until `undo` has run, so a later drill can never become the undo target.
 
    ```bash
    sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" flip --drain-ok
@@ -105,9 +105,19 @@ Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to it
    ```
 
 5. Confirm the flag is `0` and verify sidecar health before reopening intake. With the PC worker stopped or the PC asleep, check that `/worker-leases/status` shows a recent `lastPoll.cloud` and that one more test issue per seat completes through the cloud worker alone.
+5a. **4-hour PC-asleep gate, run on the VM, with automatic undo.** Nothing in the gate or its undo may depend on the PC. Put the board key in a root-only file (`/root/b6-gate.env`, 0600, `PAPERCLIP_API_URL` and `PAPERCLIP_API_KEY`), then start the gate as a transient VM unit that undoes the cutover by itself if the gate fails:
+
+   ```bash
+   sudo systemd-run --unit=b6-cutover-gate --property=EnvironmentFile=/root/b6-gate.env \
+     /usr/bin/bash -c 'node <checkout>/vm/verification/cloud-cutover-gate.mjs --company-id <uuid> --timeout-min 240 \
+       --sidecar-status-url http://127.0.0.1:3102/worker-leases/status --pc-checkin-url <edge hub check-in url> \
+       --out /root/b6-gate.json || bash <checkout>/vm/worker/cutover.sh --env-file <sidecar env> undo'
+   ```
+
+   Watch with `systemctl status b6-cutover-gate` and `journalctl -u b6-cutover-gate`. Exit 0 = gate passed. On failure the unit has already run `undo`; verify the PC route afterwards. Remove `/root/b6-gate.env` when done.
 6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
 
-Keep the pre-flip drill as the newest backup until the cutover is accepted. When the rollback gates below are met, the following command restores that env file and restarts the sidecar. Verify health and the previous worker route before reopening intake.
+`undo` restores the pinned `<env>.preflip` (falling back to the newest drill only if no pin exists), renames the pin to `<env>.preflip.restored.<time>`, and restarts the sidecar. When the rollback gates below are met, run: Verify health and the previous worker route before reopening intake.
 
 ```bash
 sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" undo

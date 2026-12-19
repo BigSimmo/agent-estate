@@ -21,6 +21,12 @@ ORIGINAL = (
 )
 
 
+DRAINED = (
+    '{"ok":true,"sidecarIdle":true,"bootReconciliationPending":false,"inFlightAdmissions":0,'
+    '"queued":0,"running":0,"terminalUncollected":0,"activeLeases":0,"unknownRuns":0}'
+)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux command-line tools")
 class CutoverTests(unittest.TestCase):
     def setUp(self):
@@ -44,9 +50,21 @@ class CutoverTests(unittest.TestCase):
             'exit "${RESTART_EXIT:-0}"\n'
         )
         stub.chmod(0o700)
+        curl = bin_dir / "curl"
+        curl.write_text(
+            '#!/bin/bash\nheader=$(cat)\n'
+            '[[ $header == "Authorization: Bearer fixture-token" ]] && printf "auth-ok\\n" >> "$CURL_LOG"\n'
+            '[[ ${CURL_EXIT:-0} == 0 ]] || exit "$CURL_EXIT"\n'
+            'printf "%s" "$DRAIN_JSON"\n'
+        )
+        curl.chmod(0o700)
+        self.curl_log = self.opt / "curl.log"
         self.env = {
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
             "RESTART_LOG": str(self.restart_log),
+            "CURL_LOG": str(self.curl_log),
+            "CUTOVER_WORKER_TOKEN": "fixture-token",
+            "DRAIN_JSON": DRAINED,
         }
 
     def run_cutover(self, *args, success=True):
@@ -170,3 +188,41 @@ class CutoverTests(unittest.TestCase):
                 self.assertIn("assignment", self.run_cutover("flip", "--drain-ok", success=False).stderr)
                 self.assertEqual(self.env_file.read_bytes(), data)
                 self.assertFalse(self.restart_log.exists())
+
+    # Drain enforced in flip; pinned pre-flip backup; no drill after flip.
+    def test_flip_checks_drain_with_the_worker_token(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.assertEqual(self.curl_log.read_text(), "auth-ok\n")
+
+    def test_flip_refuses_when_not_drained_or_unreachable(self):
+        self.drill()
+        busy = DRAINED.replace('"running":0', '"running":2')
+        self.env["DRAIN_JSON"] = busy
+        result = self.run_cutover("flip", "--drain-ok", success=False)
+        self.assertIn("not drained", result.stderr)
+        self.env["DRAIN_JSON"] = "not json"
+        self.run_cutover("flip", "--drain-ok", success=False)
+        self.env["DRAIN_JSON"] = DRAINED
+        self.env["CURL_EXIT"] = "7"
+        self.run_cutover("flip", "--drain-ok", success=False)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.restart_log.exists())
+        self.assertFalse(Path(str(self.env_file) + ".preflip").exists())
+
+    def test_drill_after_flip_is_refused_and_undo_uses_pinned_backup(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.assertIn("already cut over", self.run_cutover("drill", success=False).stderr)
+        # Even a newer drill-named file (e.g. made by hand) cannot hijack undo.
+        rogue = Path(str(self.env_file) + ".drill.29991231T000000000000000Z.zzzz")
+        rogue.write_bytes(self.env_file.read_bytes())
+        self.run_cutover("undo")
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(Path(str(self.env_file) + ".preflip").exists())
+        self.assertEqual(len(list(self.env_file.parent.glob("*.preflip.restored.*"))), 1)
+
+    def test_second_flip_refused_while_cut_over(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.run_cutover("flip", "--drain-ok", success=False)
