@@ -243,3 +243,24 @@ test('(P1) an ambiguous post (created, connection reset) is reconciled, not dupl
     assert.equal(posted.length, 1);
   });
 });
+
+test('(P1) an alert that is never confirmed does not block the task forever', async () => {
+  await harness({ maxQueueWaitMs: 120_000 }, async ({ register, poll, status, clock, posted, ctl }) => {
+    ctl.failPosts = 1000; // Paperclip rejects every alert post (a plain 503, not ambiguous)
+    await register('codex', 'n-1', 'task-n');
+    clock.now += 121_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'n-1')).json.reason, 'queue_wait_exceeded');
+    // Retries inside the hold window fail fast and keep retrying the alert.
+    for (let i = 0; i < 3; i++) {
+      clock.now += (i ? 10 : 5) * 60_000; // 5, 15 and 25 min after the allowance ran out
+      assert.equal((await register('codex', `n-r${i}`, 'task-n')).status, 200, `retry ${i}`);
+      await settle();
+    }
+    assert.equal(posted.length, 0);
+    clock.now += 6 * 60_000; // 31 min since the allowance ran out: the hold is over even without a confirmed alert
+    const reg = await register('codex', 'n-fresh', 'task-n');
+    assert.equal(reg.status, 202, 'a fresh wait queues again instead of failing fast indefinitely');
+    assert.equal((await status('codex', 'n-fresh')).json.status, 'queued');
+  });
+});

@@ -494,7 +494,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const remoteRuns = new Map();
   const terminalSummaries = new Map();
   const pendingRegistrations = new Map();
-  // issue (or run) key -> { firstQueuedAt, queuedMs, touchedAt, alertedAt, alertPending, alertAmbiguous }:
+  // issue (or run) key -> { firstQueuedAt, queuedMs, touchedAt, exhaustedAt, alertedAt, alertPending, alertAmbiguous }:
   // queuedMs is the time the task's runs spent *queued* (gaps between attempts do not count); alertedAt is set
   // only once Paperclip confirmed the alert task, alertPending/alertAmbiguous track an unconfirmed post.
   const queueWaits = new Map();
@@ -515,6 +515,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     const end = Math.min(now, rec.queueDeadline ?? now);
     rec.queueWait.queuedMs += Math.max(0, end - rec.queuedAt);
     rec.queueWait.touchedAt = end;
+    // When the allowance ran out: the fail-fast hold runs from here if the alert is never confirmed.
+    if (rec.queueWait.queuedMs >= opts.maxQueueWaitMs) rec.queueWait.exhaustedAt ??= end;
     rec.queuedAt = null;
   }
 
@@ -1303,9 +1305,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
             pruneQueueWaits(queuedAt);
             const waitKey = env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || `run:${runId}`;
             let wait = queueWaits.get(waitKey);
-            // A hold that has run out starts a fresh wait (and, if it is also too long, one new alert).
-            if (!wait || (wait.alertedAt != null && queuedAt - wait.alertedAt >= opts.queueAlertHoldMs)) {
-              wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, alertedAt: null, alertPending: false, alertAmbiguous: false };
+            // A hold that has run out starts a fresh wait (and, if it is also too long, one new alert). The hold runs
+            // from the confirmed alert, or, if Paperclip never confirmed it, from when the allowance ran out, so an
+            // alert that keeps failing cannot block the task forever.
+            const heldSince = wait ? (wait.alertedAt ?? wait.exhaustedAt) : null;
+            if (!wait || (heldSince != null && queuedAt - heldSince >= opts.queueAlertHoldMs)) {
+              wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, exhaustedAt: null, alertedAt: null, alertPending: false, alertAmbiguous: false };
               queueWaits.set(waitKey, wait);
             }
             const rec = {

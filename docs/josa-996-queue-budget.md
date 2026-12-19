@@ -16,7 +16,7 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
 3. **One task after 10 minutes, then stop.** The sidecar adds up the time each task's runs spend *queued* across retries (idle gaps between
    attempts do not count; a retry may queue only for what remains). At 10 minutes the run ends `queue_wait_exceeded`
    (exit 75) and the sidecar raises exactly one Paperclip task. The 30-minute fail-fast hold starts only once Paperclip
-   confirms that task; a failed post is retried on the next attempt, and an ambiguous one (timeout, reset, 5xx) is
+   confirms that task (or, if it never confirms it, 30 minutes after the allowance ran out, so a failing alert cannot block the task forever); a failed post is retried on the next attempt, and an ambiguous one (timeout, reset, 5xx) is
    reconciled against the issue list (marker `queue-alert-key`) first so it is not duplicated. A granted lease clears the wait.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
