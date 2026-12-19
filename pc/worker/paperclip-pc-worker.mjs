@@ -424,7 +424,7 @@ export function defaultWin11HomeSessionRunner({ execFileFn = execFile } = {}) {
             fallback: "win11_home_powershell",
             hasActiveSession,
             stdout: hasActiveSession ? "USERNAME SESSIONNAME ID STATE\ninteractive console 1 Active\n" : "",
-            stderr: String(stderr ?? ""),
+            stderr: String(psStderr ?? ""),
             exitCode: 0,
           });
         },
@@ -943,6 +943,7 @@ export class PaperclipPcWorker {
     const renewController = new AbortController();
     let expiresAt = confirmation.expiresAt;
     let leaseLoss;
+    let freezeRelay;
     let hbTimer;
     const expired = { status: null, reason: "lease_expired" };
     const loseLease = (failure) => {
@@ -954,12 +955,12 @@ export class PaperclipPcWorker {
       hbTimer = setTimeout(async () => {
         const now = Date.now();
         if (now >= expiresAt) return loseLease(expired);
-        // A local ESTOP raised while the job runs must stop the child and reach the cloud sidecar
-        // before any completion. Without this the only ESTOP check runs before the job starts.
+        // Stop the child before contacting the sidecar; the local stop cannot depend on the network.
         const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
         if (localFreeze.frozen) {
-          const relay = await this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
-          return loseLease({ status: null, reason: localFreeze.reason, frozen: true, freeze: localFreeze, cloudEstop: relay });
+          loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+          freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+          return;
         }
         const hb = await this.sendHeartbeat(leaseId, {
           deadline: Math.min(now + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
@@ -1012,7 +1013,7 @@ export class PaperclipPcWorker {
       // A freeze is a local stop, not a lost lease: hand the work back for reconciliation and
       // never send a completion for work that a stop marker interrupted.
       if (leaseLoss.frozen) {
-        return { ...preserve("frozen", leaseLoss.reason, leaseLoss.status), cloudEstop: leaseLoss.cloudEstop ?? null };
+        return { ...preserve("frozen", leaseLoss.reason, leaseLoss.status), cloudEstop: (await freezeRelay) ?? null };
       }
       return preserve("fenced", leaseLoss.reason, leaseLoss.status);
     }
@@ -1095,6 +1096,8 @@ export class PaperclipPcWorker {
     let statusCode = null;
     let receipt;
     if (!bodyTooLarge) {
+      const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
       try {
         const res = await this.fetchFn(completeUrl, {
           method: "POST",

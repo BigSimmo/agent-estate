@@ -61,38 +61,76 @@ test("cloud marker: expiry honoured by readEstop; missing/invalid/past stays saf
 });
 import { readFileSync as readFileSync_ } from "node:fs";
 
-test("a local ESTOP raised during a running job stops the child and sends no completion", async () => {
+test("a local ESTOP aborts the running child before the cloud relay can stall", async () => {
   const dir = tmp();
   try {
     const calls = [];
-    let markerWritten = false;
-    const w = makeWorker(dir, async (url, init) => {
-      calls.push({ url, body: init.body ? JSON.parse(init.body) : null });
-      if (url.endsWith("/heartbeat")) {
-        // The stop marker appears only after the child is already running.
-        if (!markerWritten) {
-          markerWritten = true;
-          writeFileSync(path.join(dir, "ESTOP"), JSON.stringify({ active: true, expires_at: new Date(Date.now() + 3_600_000).toISOString() }));
-        }
+    let childAborted = false;
+    const relayStarted = Promise.withResolvers();
+    const relayReply = Promise.withResolvers();
+    const w = makeWorker(dir, async (url) => {
+      const request = new URL(url).pathname;
+      calls.push(request);
+      if (request.endsWith("/heartbeat")) {
         return Response.json({ ok: true, lease: { leaseId: "L1", expiresAt: Date.now() + 60_000 } });
+      }
+      if (request === "/admin/estop") {
+        relayStarted.resolve(childAborted);
+        return relayReply.promise;
       }
       return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
     }, { heartbeatMs: 5 });
-    const r = await w.executeLease(
-      { leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
+    const execution = w.executeLease(
+      { kind: "remote_run", leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
       { runnerOverride: async ({ abortSignal }) => {
         await new Promise((resolve) => {
-          abortSignal.addEventListener("abort", resolve, { once: true });
-          setTimeout(resolve, 2_000);
+          const watchdog = setTimeout(resolve, 2_000);
+          abortSignal.addEventListener("abort", () => {
+            childAborted = true;
+            clearTimeout(watchdog);
+            resolve();
+          }, { once: true });
+          writeFileSync(path.join(dir, "ESTOP"), "");
         });
         return { exitCode: 1, stdout: "", stderr: "" };
       } },
     );
+    const abortedAtRelayStart = await Promise.race([relayStarted.promise, execution.then(() => false)]);
+    relayReply.resolve(Response.json({ ok: true }));
+    const r = await execution;
+    assert.equal(abortedAtRelayStart, true, "child was still running when the cloud relay started");
     assert.equal(r.status, "frozen");
     assert.equal(r.closed, false);
-    assert.equal(calls.some((c) => c.url.endsWith("/worker-leases/L1/complete")), false);
-    assert.equal(calls.some((c) => c.url.endsWith("/admin/estop")), true);
+    assert.deepEqual(r.cloudEstop, { relayed: true });
+    assert.deepEqual(calls, ["/worker-leases/L1/heartbeat", "/admin/estop"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("ESTOP raised just before child exit blocks release and completion between heartbeats", async () => {
+  for (const kind of ["todo", "remote_run"]) {
+    const dir = tmp();
+    try {
+      const calls = [];
+      const w = makeWorker(dir, async (url) => {
+        const request = new URL(url).pathname;
+        calls.push(request);
+        if (request.endsWith("/heartbeat")) {
+          return Response.json({ ok: true, lease: { leaseId: "L1", expiresAt: Date.now() + 60_000 } });
+        }
+        return Response.json({ ok: true, action: "complete", lease: { leaseId: "L1" } });
+      });
+      const r = await w.executeLease(
+        { kind, leaseId: "L1", identifier: "JOSA-1", runId: "r1", skipGitWorktree: true },
+        { runnerOverride: async () => {
+          writeFileSync(path.join(dir, "ESTOP"), "");
+          return { exitCode: 0, stdout: "done", stderr: "" };
+        } },
+      );
+      assert.deepEqual(calls, ["/worker-leases/L1/heartbeat", "/admin/estop"], kind);
+      assert.equal(r.status, "frozen");
+      assert.equal(r.closed, false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test("PHI validation failure completes the lease as a sanitized failure", async () => {

@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   defaultQueryUserRunner,
+  defaultWin11HomeSessionRunner,
   detectModernStandbyLoginScreen,
   PaperclipPcWorker,
   parseQueryUserActiveSession,
@@ -159,6 +160,22 @@ test("defaultQueryUserRunner falls back on ENOENT (Win11 Home) without breaking 
   assert.equal(nonEnoentRes.ok, false);
   assert.equal(nonEnoentRes.exitCode, 1);
  });
+});
+
+test("successful Win11 Home PowerShell fallback reports its own stderr", async () => {
+  await asWindows(async () => {
+    for (const stderr of ["PowerShell diagnostic", undefined]) {
+      const execFileFn = (file, _args, _opts, cb) => {
+        if (file === "tasklist.exe") return cb(new Error("tasklist timed out"), "", "tasklist diagnostic");
+        assert.equal(file, "powershell.exe");
+        cb(null, "USER=interactive\nEXPLORER=True\nLOGONUI=False\n", stderr);
+      };
+      const result = await defaultWin11HomeSessionRunner({ execFileFn });
+      assert.equal(result.ok, true);
+      assert.equal(result.fallback, "win11_home_powershell");
+      assert.equal(result.stderr, stderr ?? "");
+    }
+  });
 });
 
 test("detectModernStandbyLoginScreen avoids 30-min lockout on ENOENT when unlocked, preserves lock/no-user detection", async () => {
