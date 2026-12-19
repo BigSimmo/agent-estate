@@ -10,7 +10,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
-  stuckReassignMode, sweepOnce,
+  stuckReassignMode, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
@@ -1880,7 +1880,7 @@ const qhRun = (extra = {}) => ({ runId: 'run-q1', status: 'queued', agentId: 'a1
     agentQueue: { agentId: 'a1', agentName: 'x', maxConcurrentRuns: 3, runningCount: 3, position: 1, queuedCount: 2 } }, ...extra });
 const boardNote = { id: 'c1', authorUserId: 'u1', authorAgentId: null, body: 'Taken in-thread, please free it', createdAt: '2026-12-12T04:10:00Z' };
 
-async function queuedSweep(t, { issue = qhIssue, runs = [qhRun()], comments = [boardNote], extraIssues = [], cancel, flipRuns, patch } = {}) {
+async function queuedSweep(t, { issue = qhIssue, runs = [qhRun()], comments = [boardNote], extraIssues = [], cancel, flipRuns, patch, extraRoutes = {} } = {}) {
   const issues = [issue, ...extraIssues];
   let reads = 0;
   const routes = {
@@ -1896,6 +1896,7 @@ async function queuedSweep(t, { issue = qhIssue, runs = [qhRun()], comments = [b
   }
   routes['/api/heartbeat-runs/run-q1/cancel'] = cancel ?? (() => ({ id: 'run-q1', status: 'cancelled' }));
   if (patch) routes['/api/issues/Q1'] = patch;
+  Object.assign(routes, extraRoutes);
   const mock = await mockSweep(t, routes);
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1979,4 +1980,29 @@ test('queued hold: report flags backlog by count or age and carries ids and numb
   assert.equal(calmReport.queuedHolds.report[0].backlog, false);
   assert.equal(calmReport.queuedHolds.report[0].oldestAgeMinutes, 20);
   assert.ok(!JSON.stringify(calmReport.queuedHolds).includes('Synthetic'));
+});
+
+test('queued hold: the cap counts cancel attempts, so failing unassigns cannot cancel runs on more than 10 issues', async (t) => {
+  const many = Array.from({ length: 12 }, (_, n) => ({ ...qhIssue, id: `C${n}`, identifier: `JOSA-C${n}` }));
+  const extraRoutes = {};
+  for (const i of many) {
+    extraRoutes[`/api/heartbeat-runs/run-q1-${i.id}/cancel`] = () => ({ status: 'cancelled' });
+    extraRoutes[`/api/issues/${i.id}`] = (req) => req.method === 'PATCH' ? { statusCode: 409, error: 'MCP_ACTIVE_EXECUTION' } : i;
+  }
+  const { options, writes } = await queuedSweep(t, { issue: many[0], extraIssues: many.slice(1), extraRoutes });
+  const report = await sweepOnce(options);
+  const cancels = writes().filter(([, u]) => u.endsWith('/cancel'));
+  assert.equal(cancels.length, QUEUED_HOLD_MAX_RELEASES_PER_PASS);
+  assert.equal(report.queuedHolds.released.length, 0);
+  assert.equal(report.queuedHolds.failures.length, 10);
+  assert.equal(report.queuedHolds.held.filter((h) => h.reason === 'release_cap_reached').length, 2);
+  assert.equal(report.pendingReconciliation.filter((p) => p.action === 'queued_hold_release').length, 10);
+});
+
+test('queued hold: the sweeper comment never contains the takeover marker', async (t) => {
+  const { options, writes } = await queuedSweep(t);
+  await sweepOnce(options);
+  const comment = writes().find(([m, u]) => m === 'POST' && u.endsWith('/comments'));
+  assert.ok(comment);
+  assert.doesNotMatch(comment[2].body, QUEUED_HOLD_MARKER);
 });

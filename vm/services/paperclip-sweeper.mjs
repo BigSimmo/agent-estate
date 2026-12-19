@@ -794,6 +794,9 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
     qh.report = queuedHoldReport(allQueued, nowMs);
     if (!qh.enabled) return;
     let stopped = false;
+    // The cap counts every issue whose runs we try to cancel, not only clean releases, so a pass whose
+    // unassigns keep failing still cancels runs on at most `cap` issues.
+    let attempted = 0;
     for (const { issue, runs } of candidates) {
       if (stopped) break;
       if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
@@ -806,7 +809,7 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       if (cRes?.statusCode !== 200) { held(issue, 'comments_unavailable'); continue; }
       if (!boardTakeoverMarker(cRes.json, sinceMs)) { held(issue, 'no_board_takeover_marker'); continue; }
       if (dryRun) { held(issue, 'dry_run'); continue; }
-      if (qh.released.length >= cap) { held(issue, 'release_cap_reached'); continue; }
+      if (attempted >= cap) { held(issue, 'release_cap_reached'); continue; }
       const fail = (reason) => qh.failures.push({ issueId: issue.id, reason });
       if (!writerKey) { fail('writer credential required'); continue; }
       if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
@@ -821,6 +824,7 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       const freshHolds = freshRuns && onlyQueuedHolds(freshRuns);
       const ids = holds.map((r) => r.runId ?? r.id).sort().join(',');
       if (!freshHolds || freshHolds.map((r) => r.runId ?? r.id).sort().join(',') !== ids) { held(issue, 'run_state_changed'); continue; }
+      attempted += 1;
       let cancelled = [];
       let ok = true;
       for (const run of freshHolds) {
@@ -847,8 +851,10 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
         continue;
       }
       qh.released.push({ issueId: issue.id, runIds: cancelled });
+      // Worded so it never contains the marker itself: the writer is a board key, so its own comment would
+      // otherwise count as a board takeover note for a run queued just before it was posted.
       const text = redactForStoreSend(`Released a queued-run hold (sweeper): cancelled never-started queued run ${cancelled.join(', ')} ` +
-        'after the TAKEN IN-THREAD note from the board. The assignee was cleared; status is unchanged.');
+        'after a board note that the task was taken over in-thread. The assignee was cleared; status is unchanged.');
       const posted = await call('POST', `${route}/comments`, { body: text }).catch(() => null);
       if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
         fail(posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed');
