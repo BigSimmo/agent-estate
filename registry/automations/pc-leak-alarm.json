@@ -1,0 +1,24 @@
+{
+  "name": "Leak alarm (task 'Josh leak alarm')",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-leak-alarm",
+    "aliases": [
+      "5469e6e920660e81",
+      "Josh leak alarm"
+    ],
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "0 13 * * * + @logon",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "PC key-leak alarm (Windows task 'Josh leak alarm')",
+    "maxGapMinutes": 1560,
+    "evidence": "Publish Last only for Windows Task Scheduler event 201 with result 0 and a matching completion-state update under Tools/leak-alarm/state.json. A trigger or terminated run is not evidence. Publish only the completion time, never scan findings or paths.",
+    "status": "active",
+    "undo": "Disable-ScheduledTask -TaskName 'Josh leak alarm'",
+    "source": "Windows Task Scheduler (daily 13:00 Perth and 15 min after logon), ai-rules tools/leak-alarm/install.ps1 and JOSA-770 pc-leak-alarm-evidence"
+  },
+  "checkerOrder": 23
+}

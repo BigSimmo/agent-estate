@@ -1,0 +1,25 @@
+name: Registry weekly checks
+on:
+  schedule:
+    - cron: '0 0 * * 1' # Monday 08:00 AWST
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run registry checks
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash registry/weekly.sh registry-weekly-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: registry-weekly
+          path: registry-weekly-out
+          retention-days: 30

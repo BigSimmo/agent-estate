@@ -1,0 +1,8 @@
+{
+  "name": "Clinical reference library",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "PC library and cloud AI Search",
+  "infoKind": "reference documents",
+  "privacyClass": "internal",
+  "owner": "josh"
+}

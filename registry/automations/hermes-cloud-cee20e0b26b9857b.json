@@ -1,0 +1,6 @@
+{
+  "name": "PC health \u2014 changed-issue alerts",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "Map estimate \u00b7 every 30 minutes Australia/Perth."
+}

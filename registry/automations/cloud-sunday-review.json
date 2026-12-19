@@ -1,0 +1,23 @@
+{
+  "name": "10-minute review in the private Agent Ops Daily brief for Claude retrieval",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/docs/automation-register.json",
+  "checker": {
+    "id": "cloud-sunday-review",
+    "aliases": [
+      "ae024a63ebf6"
+    ],
+    "owner": "hermes",
+    "host": "hermes-cloud",
+    "schedule": {
+      "cron": "0 10 * * 0",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "10-minute review in the private Agent Ops Daily brief for Claude retrieval",
+    "maxGapMinutes": 11520,
+    "firstEvidenceDueAt": "2026-12-21T10:00:00+08:00",
+    "evidence": "JOSA-770 agents Last after verified document readback; hermes cron runs ae024a63ebf6",
+    "status": "active",
+    "undo": "hermes cron pause ae024a63ebf6"
+  },
+  "checkerOrder": 0
+}

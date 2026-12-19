@@ -23,6 +23,14 @@ const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
 
+// Constant-time key comparison (JOSA-1037, from PR 54). Length is not secret; the content is.
+function matchesKey(token, key) {
+  if (!token || !key) return false;
+  const presented = Buffer.from(token);
+  const expected = Buffer.from(key);
+  return presented.length === expected.length && timingSafeEqual(presented, expected);
+}
+
 // Exact isApprovalReviewComment semantics from @paperclipai/server routes/issues.js:1202-1219
 const APPROVAL_NEGATION_REGEX =
   /\b(?:NOT|REJECT(?:ED|ING|S)?|DENY|DENIED|DENYING|BLOCK(?:ED|ING|S)?|CHANGES?\s+REQUESTED)\b/i;
@@ -155,7 +163,6 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
   const fwdHeaders = {};
   if (reqHeaders.authorization) fwdHeaders.authorization = reqHeaders.authorization;
   if (reqHeaders.cookie) fwdHeaders.cookie = reqHeaders.cookie;
-  if (reqHeaders['x-paperclip-agent-id']) fwdHeaders['x-paperclip-agent-id'] = reqHeaders['x-paperclip-agent-id'];
 
   const [issueRes, commentsRes, childrenRes] = await Promise.all([
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}`, fwdHeaders),
@@ -255,6 +262,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
   delete headers.host;
   // Strip spoofable actor headers before forwarding upstream
   delete headers['x-paperclip-actor-role'];
+  delete headers['x-paperclip-agent-id'];
   delete headers['x-github-webhook-verified'];
 
   if (rawBody.length > 0) {
@@ -299,10 +307,18 @@ export function createGuardProxyServer(userOptions = {}) {
     upstreamPort: userOptions.upstreamPort ?? DEFAULT_UPSTREAM_PORT,
     automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
     estopFile: userOptions.estopFile ?? estopFile(),
+    boardUserId: userOptions.boardUserId ?? process.env.PAPERCLIP_BOARD_USER_ID ?? '',
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
   };
+
+  // The board role is bound to the owner's user id when PAPERCLIP_BOARD_USER_ID is set. When it is unset the
+  // previous behaviour (any signed-in user is board) is kept, so nothing is locked out, and we say so once.
+  if (!opts.boardUserId) {
+    console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is not set: any signed-in user is treated as board. ' +
+      'Set it to the owner user id to restrict the board role.');
+  }
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
   const meCache = new Map();
@@ -317,16 +333,16 @@ export function createGuardProxyServer(userOptions = {}) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 
     // (b) Dedicated automation key
-    if (opts.automationKey && token && token === opts.automationKey) {
+    if (matchesKey(token, opts.automationKey)) {
       return { role: 'paperclip-automation', agentId: null, userId: 'paperclip-automation' };
     }
-    if (opts.boardKey && token && token === opts.boardKey) {
+    if (matchesKey(token, opts.boardKey)) {
       return { role: 'board', agentId: null, userId: 'board' };
     }
 
     // (c) Better Auth cookie / token lookup via :3100 /api/me (never trust X-Paperclip-Actor-Role!)
     const cookie = String(req.headers.cookie || '');
-    const cacheKey = `${auth}|${cookie}`;
+    const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
       const cached = meCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
@@ -361,7 +377,8 @@ export function createGuardProxyServer(userOptions = {}) {
         if (meRes.statusCode === 200 && meRes.json && typeof meRes.json === 'object') {
           const me = meRes.json;
           let caller;
-          if (me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true) {
+          const boardShaped = me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true;
+          if (boardShaped && (!opts.boardUserId || (me.userId || me.id) === opts.boardUserId)) {
             caller = { role: 'board', agentId: null, userId: me.userId || me.id || 'board' };
           } else if (me.actorType === 'agent' || me.agentId) {
             caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
@@ -376,14 +393,8 @@ export function createGuardProxyServer(userOptions = {}) {
       }
     }
 
-    const agentId = req.headers['x-paperclip-agent-id']
-      ? String(req.headers['x-paperclip-agent-id'])
-      : null;
-    return {
-      role: agentId ? 'agent' : 'unknown',
-      agentId,
-      userId: null,
-    };
+    // X-Paperclip-Agent-Id is client-supplied and never establishes identity.
+    return { role: 'unknown', agentId: null, userId: null };
   }
 
   function terminalStatusResponse(issueId, caller, reason, currentStatus, requested) {

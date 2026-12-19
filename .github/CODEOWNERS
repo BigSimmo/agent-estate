@@ -1,0 +1,6 @@
+# Keystone files (W1, josh's card 19 Dec 2026 13:50 AWST): changes need josh's review.
+# Enforced only once the ruleset turns on require_code_owner_review.
+/pc/adapters/owner-approval.mjs @BigSimmo
+/vm/services/paperclip-guard-proxy.mjs @BigSimmo
+/vm/services/paperclip-phi.mjs @BigSimmo
+/.github/CODEOWNERS @BigSimmo

@@ -1,0 +1,8 @@
+{
+  "name": "Backups",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Cloudflare R2 and Google Drive",
+  "infoKind": "backup copies",
+  "privacyClass": "private",
+  "owner": "josh"
+}

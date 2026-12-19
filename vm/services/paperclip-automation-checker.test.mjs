@@ -84,6 +84,46 @@ const args = (extra) => ({ companyPath: '/api/companies/c', register, hubIssueId
   agentsById: new Map([['a1', { id: 'a1', name: 'Codex' }]]), ...extra });
 const dirText = `| id | last |\n|---|---|\n| fresh | ${iso(10)} |\n| old | ${iso(300)} |`;
 
+test('ai-rules freshness uses GitHub scheduled successes and holds on lookup failure', async () => {
+  const id = 'gha-ai-rules-agent-approved-merge';
+  const githubRun = (minutes, fields = {}) => ({
+    event: 'schedule', status: 'completed', conclusion: 'success', created_at: iso(minutes), ...fields,
+  });
+  const run = (response, directoryStatus = 200) => runAutomationCheck(args({
+    register: { jobs: [job(id, { maxGapMinutes: 120 }), job('fresh')] },
+    dryRun: true,
+    issues: [{ id: 'alert', title: staleIssueTitle(id), status: 'in_progress' }],
+    call: async () => ({ statusCode: directoryStatus, json: { body: `${dirText}\n| ${id} | ${iso(1)} |` } }),
+    request: async (url, options) => {
+      assert.equal(url, 'https://api.github.com/repos/BigSimmo/ai-rules/actions/workflows/agent-approved-merge.yml/runs?event=schedule&status=success&per_page=1');
+      assert.equal(options.headers?.Authorization, undefined);
+      return response;
+    },
+  }));
+  const fresh = await run(Response.json({ workflow_runs: [githubRun(15)], total_count: 1 }), 503);
+  assert.equal(fresh.results[0].lastEvidenceAt, iso(15));
+  assert.deepEqual(fresh.closed, [id]);
+  for (const response of [
+    Response.json({ workflow_runs: [githubRun(121)], total_count: 1 }),
+    Response.json({ workflow_runs: [], total_count: 0 }),
+  ]) {
+    const stale = await run(response);
+    assert.deepEqual(stale.stale, [id]);
+    assert.deepEqual(stale.closed, []);
+  }
+  for (const response of [
+    new Response(null, { status: 403 }),
+    Response.json({ workflow_runs: [githubRun(1, { event: 'check_suite' })], total_count: 1 }),
+    Response.json({ workflow_runs: [githubRun(1, { conclusion: 'failure' })], total_count: 1 }),
+    Response.json({ workflow_runs: [githubRun(-6)], total_count: 1 }),
+  ]) {
+    const held = await run(response);
+    assert.deepEqual(held.failures, [{ id, reason: 'GitHub scheduled runs unreadable' }]);
+    assert.deepEqual(held.results.map((result) => result.id), ['fresh']);
+    assert.deepEqual(held.closed, []);
+  }
+});
+
 test('Local Chats uses its scheduled receipt independently of the daily directory', async () => {
   const id = 'codex-refresh-local-chats';
   const issue = { id: 'receipt-issue', identifier: 'JOSA-722', responsibleUserId: 'owner' };
@@ -186,7 +226,16 @@ test('cancels, not completes, the issue of a job removed from the register', asy
 test('Atlas waits for its first evidence deadline and keeps existing alerts open until evidence arrives', async () => {
   const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
   const id = 'codex-weekly-atlas-review';
-  const atlas = reg.jobs.find((j) => j.id === id);
+  for (const retired of [id, 'codex-atlas-tuesday-recovery']) {
+    assert.equal(reg.jobs.find(j => j.id === retired).status, 'retired');
+  }
+  for (const replacement of ['cloud-sunday-review', 'cloud-quarterly-rule-prune']) {
+    const current = reg.jobs.find(j => j.id === replacement);
+    assert.equal(current.status, 'active');
+    assert.ok(current.maxGapMinutes > 0 && Date.parse(current.firstEvidenceDueAt));
+  }
+  // Replay the old active policy to retain deadline regression coverage.
+  const atlas = { ...reg.jobs.find((j) => j.id === id), status: 'active' };
   const due = Date.parse(atlas.firstEvidenceDueAt);
   assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
   const monitored = { jobs: [atlas, job('fresh')] };
