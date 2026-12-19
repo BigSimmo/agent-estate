@@ -21,5 +21,8 @@
     "undo": "Pause the automation in Codex app > Automations",
     "source": "seen on PC 19 Dec 2026"
   },
-  "checkerOrder": 2
+  "checkerOrder": 2,
+  "owner": "codex",
+  "removeOn": "2027-01-18",
+  "deletion": "needs-you"
 }

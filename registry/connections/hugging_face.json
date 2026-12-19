@@ -1,8 +1,10 @@
 {
   "name": "hugging_face",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-cloud",
   "signInMethod": "service credential",
   "expiresOn": null,
-  "clients": []
+  "clients": [],
+  "renewOn": "2027-01-08",
+  "replacementPath": "issuer"
 }

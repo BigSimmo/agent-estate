@@ -1,8 +1,10 @@
 {
   "name": "supermemory-docs",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
-  "owner": "unknown",
+  "owner": "hermes-cloud",
   "signInMethod": "unknown",
   "expiresOn": null,
-  "clients": []
+  "clients": [],
+  "renewOn": "2027-01-01",
+  "replacementPath": "identify"
 }

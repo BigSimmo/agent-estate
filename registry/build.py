@@ -84,6 +84,10 @@ def load_category(kind, category):
         ):
             raise ValueError(f"{path}: missing name or source")
         allowed = {"name", "source", "checkedOn"}
+        if kind in ('credentials', 'connections'):
+            allowed.update(('renewOn', 'replacementPath'))
+        if 'removeOn' in item:
+            allowed.update(('owner', 'removeOn', 'deletion'))
         allowed |= {
             "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
             "projects": {"paperclipId"},
@@ -148,6 +152,99 @@ def load_category(kind, category):
         if [item["order"] for item in items] != list(range(1, len(items) + 1)):
             raise ValueError("Browser route order must be consecutive")
     return items
+
+
+OLD = re.compile(r"(?<![a-z0-9])(old|retired|legacy|archived|removed)(?![a-z0-9])", re.I)
+
+
+def dated(value):
+    try:
+        return isinstance(value, str) and date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def owned(item):
+    owner = item.get('owner')
+    return isinstance(owner, str) and owner.strip().lower() not in ('', 'unknown', 'none', 'tbd', 'n/a')
+
+
+def route(kind, item):
+    if kind == 'credentials':
+        return 'login' if 'login vault item' in item['name'] else 'issuer'
+    return {'OAuth': 'consent', 'service credential': 'issuer'}.get(item['signInMethod'], 'identify')
+
+
+def rehearse(kind, item):
+    # Offline reference switch. Never load a credential or contact an issuer.
+    path = item.get('replacementPath')
+    if path != route(kind, item):
+        return False
+    target = (kind, item['id'])
+    current = (target, 'current')
+    twin = (target, path, 'candidate')
+    other = ((kind, item['id'] + '-other'), path, 'candidate')
+    bindings = {target: current}
+
+    def switch(candidate, probe):
+        previous = bindings[target]
+        if candidate[0] != target or not probe(candidate):
+            return False
+        bindings[target] = candidate
+        if not probe(bindings[target]):
+            bindings[target] = previous
+            return False
+        return True
+
+    for candidate, outcomes, expected in ((other, [True, True], False),
+                                          (twin, [False], False),
+                                          (twin, [True, False], False),
+                                          (twin, [True, True], True)):
+        results = iter(outcomes)
+        if switch(candidate, lambda ref: ref == candidate and next(results, False)) != expected:
+            return False
+        if bindings[target] != (twin if expected else current):
+            return False
+    return True
+
+
+def lifecycle(registry):
+    report = dict(keys=0, dryRuns=0, invalidKeys=0, retirements=0, invalidRetirements=0)
+    needs_you = []
+    archive = REGISTRY / 'retired-agents'
+    if not archive.is_dir():
+        raise ValueError('Missing retired-agents inventory')
+    retired = []
+    for path in sorted(archive.iterdir()):
+        item = read_json(path)
+        if path.suffix != '.json' or not ITEM_ID.fullmatch(path.stem) or item.keys() - {
+            'name', 'source', 'owner', 'removeOn', 'deletion'
+        }:
+            raise ValueError('Invalid archived agent')
+        retired.append(dict(item, id=path.stem))
+    for kind, items in {**registry, 'retired-agents': retired}.items():
+        for item in items:
+            if kind in ('credentials', 'connections'):
+                report['keys'] += 1
+                tested = rehearse(kind, item)
+                report['dryRuns'] += tested
+                due = item.get('renewOn')
+                if not (tested and owned(item) and isinstance(due, str) and dated(due) and
+                        (not item['expiresOn'] or due <= item['expiresOn'])):
+                    report['invalidKeys'] += 1
+            checker = item.get('checker', {})
+            if not isinstance(checker, dict):
+                raise ValueError('Invalid checker metadata')
+            labels = [item.get(k, '') for k in ('id', 'name', 'status')]
+            labels.extend(checker.get(k, '') for k in ('status', 'purpose'))
+            if kind == 'retired-agents' or 'removeOn' in item or any(OLD.search(s) for s in labels):
+                report['retirements'] += 1
+                if not (owned(item) and dated(item.get('removeOn')) and
+                        item.get('deletion') in ('needs-you', 'already-removed')):
+                    report['invalidRetirements'] += 1
+                if item.get('deletion') == 'needs-you':
+                    needs_you.append(kind + '/' + item['id'])
+    return {**report, "needsYou": needs_you}
 
 
 def fingerprints(rules_root):
@@ -295,6 +392,11 @@ def perth_today():
 
 
 def build(view, registry, rules_root=None, as_of=None):
+    if view in ('check-keys', 'check-retirements'):
+        report = lifecycle(registry)
+        fields = (('keys', 'dryRuns', 'invalidKeys') if view == 'check-keys'
+                  else ('retirements', 'invalidRetirements', 'needsYou'))
+        return {k: report[k] for k in fields}
     if view == "status":
         return status_view(registry, as_of or perth_today())
     if view == "hub-checks":
@@ -335,7 +437,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual"))
+    parser.add_argument("view", choices=("check-keys", "check-retirements", "dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
@@ -351,6 +453,8 @@ def main():
             args.output.write_bytes(content.encode("utf-8"))
         else:
             print(content, end="")
+        if args.view.startswith('check-') and (payload.get('invalidKeys') or payload.get('invalidRetirements')):
+            parser.exit(1)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"registry: {exc}\n")
 

@@ -75,7 +75,7 @@ Credentials and renewals are shown as counts only.
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |
 | Estate follow-up while Josh is away | - | not checked |
 | Reconcile agent instructions with Paperclip | - | not checked |
-| Atlas Tuesday recovery pass | - | not checked |
+| Atlas Tuesday recovery pass | codex | not checked |
 | Cloudflare recovery / Paperclip health alerts (4h) | - | not checked |
 | Continue Ward Flow visual rebuild | - | not checked |
 | Fills JOSA-770 Automation Hub documents daily (PC-only) | - | not checked |
@@ -83,9 +83,9 @@ Credentials and renewals are shown as counts only.
 | OpenClaw JOSA-197 idle window | - | not checked |
 | Refresh Local Chats every 4 hours | - | not checked |
 | Retry Remember dispatch (30m) | - | not checked |
-| Weekly Atlas review (PC-only; needs local Codex) | - | not checked |
-| Crosswalk OpenClaw connector (removed 18 Dec 2026) | - | not checked |
-| Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | - | not checked |
+| Weekly Atlas review (PC-only; needs local Codex) | codex | not checked |
+| Crosswalk OpenClaw connector (removed 18 Dec 2026) | hermes-cloud | not checked |
+| Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
@@ -293,51 +293,51 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| agentvault | unknown | not checked |
-| browser-use | unknown | not checked |
-| chrome-devtools-mcp | unknown | not checked |
-| clinical-rag | unknown | not checked |
-| cloudflare | unknown | not checked |
-| colab-headless | unknown | not checked |
-| colab-mcp | unknown | not checked |
-| composio | unknown | not checked |
-| context7 | unknown | not checked |
-| deepwiki | unknown | not checked |
-| edge-hub | unknown | not checked |
-| estate-heal | unknown | not checked |
-| external-agents | unknown | not checked |
-| figma | unknown | not checked |
-| gh-cli | unknown | not checked |
-| github-mcp-server | unknown | not checked |
-| hermes | unknown | not checked |
-| hermes-cloud | unknown | not checked |
-| hugging_face | unknown | not checked |
-| josh-estate-mcp-portal | unknown | not checked |
-| josh-gateway | unknown | not checked |
-| josh-mcp-broker | unknown | not checked |
-| josh-mcp-comms | unknown | not checked |
-| josh-mcp-control | unknown | not checked |
-| local-chats | unknown | not checked |
-| node_repl | unknown | not checked |
-| notion | unknown | not checked |
-| onepassword | unknown | not checked |
-| openclaw-tray | unknown | not checked |
-| outlook-local | unknown | not checked |
-| paperclip | unknown | not checked |
-| parallel-search | unknown | not checked |
-| pc-monitor | unknown | not checked |
-| playwright | unknown | not checked |
-| railway | unknown | not checked |
-| search-everywhere | unknown | not checked |
-| semgrep | unknown | not checked |
-| sentry | unknown | not checked |
-| supabase | unknown | not checked |
-| supermemory | unknown | not checked |
-| supermemory-docs | unknown | not checked |
-| telegram | unknown | not checked |
-| vercel | unknown | not checked |
-| wispr-flow | unknown | not checked |
-| zotero | unknown | not checked |
+| agentvault | hermes-cloud | not checked |
+| browser-use | hermes-cloud | not checked |
+| chrome-devtools-mcp | hermes-cloud | not checked |
+| clinical-rag | hermes-cloud | not checked |
+| cloudflare | hermes-cloud | not checked |
+| colab-headless | hermes-cloud | not checked |
+| colab-mcp | hermes-cloud | not checked |
+| composio | hermes-cloud | not checked |
+| context7 | hermes-cloud | not checked |
+| deepwiki | hermes-cloud | not checked |
+| edge-hub | hermes-cloud | not checked |
+| estate-heal | hermes-cloud | not checked |
+| external-agents | hermes-cloud | not checked |
+| figma | hermes-cloud | not checked |
+| gh-cli | hermes-cloud | not checked |
+| github-mcp-server | hermes-cloud | not checked |
+| hermes | hermes-cloud | not checked |
+| hermes-cloud | hermes-cloud | not checked |
+| hugging_face | hermes-cloud | not checked |
+| josh-estate-mcp-portal | hermes-cloud | not checked |
+| josh-gateway | hermes-cloud | not checked |
+| josh-mcp-broker | hermes-cloud | not checked |
+| josh-mcp-comms | hermes-cloud | not checked |
+| josh-mcp-control | hermes-cloud | not checked |
+| local-chats | hermes-cloud | not checked |
+| node_repl | hermes-cloud | not checked |
+| notion | hermes-cloud | not checked |
+| onepassword | hermes-cloud | not checked |
+| openclaw-tray | hermes-cloud | not checked |
+| outlook-local | hermes-cloud | not checked |
+| paperclip | hermes-cloud | not checked |
+| parallel-search | hermes-cloud | not checked |
+| pc-monitor | hermes-cloud | not checked |
+| playwright | hermes-cloud | not checked |
+| railway | hermes-cloud | not checked |
+| search-everywhere | hermes-cloud | not checked |
+| semgrep | hermes-cloud | not checked |
+| sentry | hermes-cloud | not checked |
+| supabase | hermes-cloud | not checked |
+| supermemory | hermes-cloud | not checked |
+| supermemory-docs | hermes-cloud | not checked |
+| telegram | hermes-cloud | not checked |
+| vercel | hermes-cloud | not checked |
+| wispr-flow | hermes-cloud | not checked |
+| zotero | hermes-cloud | not checked |
 
 ## servers
 
