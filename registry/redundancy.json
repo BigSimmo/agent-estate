@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "updatedOn": "2026-12-20",
+  "task": "JOSA-1134",
+  "sources": [
+    "docs/recovery-runbook.md",
+    "pc/scripts/backup-gate/README.md",
+    "pc/scripts/backup-gate/run.mjs",
+    "pc/scripts/backup-gate/real-drill.mjs",
+    "pc/scripts/backup-freshness.mjs",
+    "pc/scripts/pull-r2-backup-pc.ps1",
+    "docs/backup-retention.md",
+    "docs/tool-servers-inventory.md"
+  ],
+  "entries": [
+    {
+      "id": "paperclip",
+      "kind": "service",
+      "primary": "Paperclip Cloud VM (paperclip.joshsimpson.me via paperclip-mcp.joshsimpson.me)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 1: no live standby service; outage uses an offline incident note, paused intake, and cold rebuild from R2; named human alternate unverified)"
+    },
+    {
+      "id": "hermes-cloud",
+      "kind": "agent",
+      "primary": "Hermes Cloud (primary coordinator host)",
+      "secondary": "Hermes Local (Windows PC coordination backup)",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F200 items 1-2: Hermes Local takes over coordination while Hermes Cloud is rebuilt; channel and scheduled-job takeover on the local seat is unverified)"
+    },
+    {
+      "id": "openclaw-cloud",
+      "kind": "agent",
+      "primary": "OpenClaw Cloud (cloud agent host)",
+      "secondary": "OpenClaw Local (Windows PC compatible-work backup)",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F200 item 2: OpenClaw Local takes over compatible work while OpenClaw Cloud is rebuilt; channel and scheduled-job takeover on the local seat is unverified)"
+    },
+    {
+      "id": "edge-hub",
+      "kind": "service",
+      "primary": "Cloudflare Worker josh-edge-hub (edge.joshsimpson.me and hub.joshsimpson.me)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 3: no second hub; outage falls back to direct provider checks and rebuild from source; verified alternative routing and complete off-Cloudflare copy of settings and state are unverified)"
+    },
+    {
+      "id": "cloudflare-account",
+      "kind": "service",
+      "primary": "Single Cloudflare account (Workers, Access, R2, D1, KV, DNS, and tunnels)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 3, F29 item 3: no second Cloudflare account or alternate edge provider; verified alternative routing and complete off-Cloudflare settings/state export are unverified)"
+    },
+    {
+      "id": "github",
+      "kind": "service",
+      "primary": "GitHub (BigSimmo repositories, pull requests, issues, rules, and releases)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 4: no second hosted Git remote; local clones and Google Drive Git bundles cover source and refs only until an approved remote is ready; complete off-GitHub copy of issues, reviews, rules, and releases is unverified)"
+    },
+    {
+      "id": "onepassword",
+      "kind": "service",
+      "primary": "1Password (Agent API Keys and owner vaults)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 5, F75 item 3: no second password manager or verified independent escrow for all recovery keys; offline emergency card publication and offline access are unverified)"
+    },
+    {
+      "id": "model-route-anthropic",
+      "kind": "route",
+      "primary": "Anthropic model route (Claude seats)",
+      "secondary": "OpenAI model route (Codex and ChatGPT seats) for eligible work",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F200 item 6: route eligible work to the other provider after checking required tools; provider-specific tools, history, and automated failover are unverified)"
+    },
+    {
+      "id": "model-route-openai",
+      "kind": "route",
+      "primary": "OpenAI model route (Codex and ChatGPT seats)",
+      "secondary": "Anthropic model route (Claude seats) for eligible work",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F200 item 6: route eligible work to the other provider after checking required tools; provider-specific tools, history, and automated failover are unverified)"
+    },
+    {
+      "id": "pc-from-cloud",
+      "kind": "route",
+      "primary": "Cloudflare named tunnel on Windows PC (mail-mcp.joshsimpson.me, clinical-rag.joshsimpson.me, zotero-mcp.joshsimpson.me via josh-mcp-gateway and josh-edge-hub)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F200 item 3: verified alternative routing unverified); docs/tool-servers-inventory.md (single cloudflared tunnel exposes PC-local MCP doors to cloud callers)"
+    },
+    {
+      "id": "backup-hermes",
+      "kind": "backup",
+      "primary": "Windows PC mirror (%LOCALAPPDATA% Hermes backups/cloud-mirror hermes-daily-*.enc and checksum; W5 opened 18 Dec archive)",
+      "secondary": "Cloudflare R2 paperclip-backups/hermes/ (freshness checked by pc/scripts/backup-freshness.mjs; Google Drive copy in docs/backup-retention.md is draft)",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F138 items 3 and 9: off-PC copy and isolated app startup are unverified; synthetic ocenc gate uses a different envelope from the W5 cloud archives); pc/scripts/backup-gate/kinds/ocenc.mjs; pc/scripts/backup-freshness.mjs"
+    },
+    {
+      "id": "backup-openclaw",
+      "kind": "backup",
+      "primary": "Google Drive Estate Backups (openclaw-cloud-*.enc; W5 opened 12 Dec archive)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F138 items 4 and 9: only Google Drive Estate Backups copy is documented; a second off-Drive copy, a newer verified backup, and isolated app startup are unverified); pc/scripts/backup-gate/kinds/ocenc.mjs"
+    },
+    {
+      "id": "backup-paperclip",
+      "kind": "backup",
+      "primary": "Cloudflare R2 paperclip-backups/daily/ (paperclip-cloud-*.tar.gz.age, dual-recipient age)",
+      "secondary": "Windows PC mirror D:/PaperclipCloudBackups/daily/ (pulled by pc/scripts/pull-r2-backup-pc.ps1)",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F138 items 5 and 9: JOSA-977 restored and opened the app matching projects and agents, but original key for older single-recipient backups and clean-machine restore for all six services remain unverified); pc/scripts/backup-gate/kinds/paperclip-age.mjs; pc/scripts/backup-gate/real-drill.mjs"
+    },
+    {
+      "id": "backup-browsernode",
+      "kind": "backup",
+      "primary": "Windows PC Backups/claude-work/openclaw-browser-node/ (OpenClaw-BrowserNode-*.ocbackup; W5 matched 95 of 95)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F138 items 6 and 9: PC-only copy; off-PC copy and isolated node startup are unverified); pc/scripts/backup-gate/kinds/browsernode.mjs; pc/scripts/backup-gate/real-drill.mjs"
+    },
+    {
+      "id": "backup-wardflow",
+      "kind": "backup",
+      "primary": "Google Drive Estate Backups (ward-flow-dedicated-*.bundle and checksum; W5 opened 12 Dec repo bundle with 44 repo-tooling test failures)",
+      "secondary": "GitHub BigSimmo/ward-flow-backup releases and repository history (monitored by pc/scripts/backup-freshness.mjs; docs/backup-retention.md)",
+      "secondary_proven": false,
+      "proof_ref": "docs/recovery-runbook.md (F138 items 7 and 9: newer verified bundle and clean synthetic app startup are unverified); pc/scripts/backup-gate/kinds/git-bundle.mjs; pc/scripts/backup-gate/real-drill.mjs"
+    },
+    {
+      "id": "backup-edgehub",
+      "kind": "backup",
+      "primary": "Cloudflare R2 backups/<id>.json (encrypted configuration ZIP via edge-backup.ps1; KV fallback is on the same Cloudflare account)",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F138 items 8 and 9: KV fallback shares Cloudflare; matching Agent API Keys item name, current usable snapshot, off-Cloudflare copy/restore, and complete live-state rebuild are unverified); pc/scripts/backup-gate/kinds/edgehub.mjs"
+    },
+    {
+      "id": "backup-recovery-kit",
+      "kind": "backup",
+      "primary": "Windows PC C:/Users/joshs/Backups/w5-scripts/ and B5 offline emergency card draft",
+      "secondary": "GAP",
+      "secondary_proven": "GAP",
+      "proof_ref": "docs/recovery-runbook.md (F138 item 1, F75 item 3: off-PC access to the full W5 recovery kit and offline emergency card publication/access are unverified)"
+    }
+  ]
+}
