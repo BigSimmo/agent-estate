@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Paperclip Nightly Orphan Reconciler
 // Stable dedup keys for unlinked BigSimmo/* PRs, failed Hermes jobs,
-// Telegram `Task:` messages, and Crosswalk asks.
+// and Telegram `Task:` messages.
 // Node 24 ESM, zero external deps.
 
 import http from 'node:http';
@@ -47,11 +47,6 @@ export function computeDedupKey(item) {
         : `${chatId}:${String(item.text || '').trim().toLowerCase()}`;
       return `orphan:telegram-task:${chatId}:${messageId || sha256Short(basis)}`;
     }
-    case 'crosswalk_ask': {
-      const askId = String(item.askId || '').trim();
-      if (!askId) throw new Error('crosswalk_ask requires askId');
-      return `orphan:crosswalk-ask:${askId}:${sha256Short(`crosswalk-ask:${askId}`)}`;
-    }
     default:
       throw new Error(`Unknown orphan kind: ${item.kind}`);
   }
@@ -71,9 +66,6 @@ function normalizeOrphanToIssuePayload(item) {
     const cleanText = String(item.text || '').replace(/^Task:\s*/i, '').trim();
     title = `[Telegram Task] ${cleanText.slice(0, 80)}`;
     description = `${cleanText}\n[dedup:${dedupKey}]`;
-  } else if (item.kind === 'crosswalk_ask') {
-    title = `[Crosswalk Ask] ${item.title || item.askId}`;
-    description = `${item.summary || ''}\n[dedup:${dedupKey}]`;
   }
   return {
     title,

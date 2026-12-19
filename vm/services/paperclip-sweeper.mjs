@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
 // - Expired lease -> report for ownership reconciliation, never force release
-// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
-// - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
+// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc only; the sweep runs
+//   around the clock and 22:30-07:00 AWST quiet hours only hold Telegram notifications
+// - Deterministic cloud deputy (requeue/reassign/escalate only, max 5 retries / 4 handoffs, another agent before needs-josh)
 // - deferred-until:YYYY-MM-DD unsnooze
 // - 07:00 AWST morning brief and Sunday review saved in Paperclip
 // - >24h canary auto-cancel
@@ -62,7 +63,7 @@ export function isQuietHoursAWST(utcMs) {
 
 /**
  * Compute active (non-paused) escalation milliseconds between startMs and endMs.
- * Excludes Perth quiet hours (22:30-07:00 AWST) and any explicit pauseWindows ([start, end]).
+ * Excludes explicit pauseWindows ([start, end]) only. Quiet hours hold notifications, never the sweep clock.
  * Uses 1-minute resolution for exactness without floating-point drift.
  */
 export function computeActiveEscalationMs(startMs, endMs, { waitingForPc = false, pauseWindows = [] } = {}) {
@@ -73,7 +74,6 @@ export function computeActiveEscalationMs(startMs, endMs, { waitingForPc = false
   for (let t = startMs; t < endMs; t += STEP_MS) {
     const sliceEnd = Math.min(t + STEP_MS, endMs);
     const mid = Math.floor((t + sliceEnd) / 2);
-    if (isQuietHoursAWST(mid)) continue;
     const inWindow = pauseWindows.some(([wStart, wEnd]) => mid >= wStart && mid < wEnd);
     if (inWindow) continue;
     activeMs += sliceEnd - t;
@@ -108,8 +108,9 @@ export function getEscalationLevel(issue, nowMs = Date.now()) {
     }
   }
   return {
-    paused: isQuietHoursAWST(nowMs),
-    reason: isQuietHoursAWST(nowMs) ? 'quiet-hours-awst' : null,
+    paused: false,
+    reason: null,
+    notifyHeld: isQuietHoursAWST(nowMs),
     activeHours,
     tier,
     thresholdHours: tier ? thresholds[tier - 1] : null,
@@ -118,22 +119,23 @@ export function getEscalationLevel(issue, nowMs = Date.now()) {
 
 /**
  * Deterministic cloud deputy: requeue / reassign / escalate only.
- * Enforces max 3 retries / 2 handoffs before escalating to needs-josh.
+ * Hands off to another agent before needs-josh; max 5 retries / 4 handoffs.
  */
+export const DEPUTY_MAX_RETRIES = 5;
+export const DEPUTY_MAX_HANDOFFS = 4;
 export function decideDeputyAction(issue, escalation) {
   const retries = Number(issue.retryCount ?? issue.metadata?.retryCount ?? 0);
   const handoffs = Number(issue.handoffCount ?? issue.metadata?.handoffCount ?? 0);
+  const fallbackAgentId = issue.fallbackAgentId ?? issue.metadata?.fallbackAgentId ?? null;
+  const stale = retries >= DEPUTY_MAX_RETRIES || (escalation.tier !== null && escalation.tier >= 2);
 
-  if (retries >= 3 || handoffs >= 2 || (escalation.tier !== null && escalation.tier >= 2)) {
-    return { action: 'escalate', targetLabel: 'needs-josh', reason: retries >= 3 ? 'max_retries' : handoffs >= 2 ? 'max_handoffs' : 'escalation_tier' };
+  if (fallbackAgentId && fallbackAgentId !== issue.assigneeAgentId && handoffs < DEPUTY_MAX_HANDOFFS) {
+    if (stale) return { action: 'reassign', targetAgentId: fallbackAgentId, reason: 'deputy_handoff' };
   }
-  if (issue.fallbackAgentId && handoffs < 2) {
-    return { action: 'reassign', targetAgentId: issue.fallbackAgentId, reason: 'deputy_handoff' };
+  if (stale || handoffs >= DEPUTY_MAX_HANDOFFS) {
+    return { action: 'escalate', targetLabel: 'needs-josh', reason: retries >= DEPUTY_MAX_RETRIES ? 'max_retries' : handoffs >= DEPUTY_MAX_HANDOFFS ? 'max_handoffs' : 'escalation_tier' };
   }
-  if (retries < 3) {
-    return { action: 'requeue', status: 'todo', reason: 'deputy_retry' };
-  }
-  return { action: 'escalate', targetLabel: 'needs-josh', reason: 'fallback_escalate' };
+  return { action: 'requeue', status: 'todo', reason: 'deputy_retry' };
 }
 
 /**
@@ -223,7 +225,8 @@ export const NO_REWAKE_AGENT_NAMES = new Set(['claude-desktop', 'dot', 'grokbot'
 export const STALE_HOURS = {
   rewakeAfter: 1, // todo/in_progress owned by a runnable agent, untouched this long -> re-wake
   rewakeEvery: 3, // at most one re-wake per issue per 3h
-  maxRewakes: 3, // then escalate
+  maxRewakes: 5, // then hand off to the issue's fallback agent, then escalate
+  maxHandoffs: 4,
   ownerCannotRun: 24, // agent paused/error/interactive and task untouched this long -> escalate
   todoUnowned: 4,
   backlogUnowned: 24,
@@ -309,6 +312,17 @@ export function decideUsageRetry(run, prior, nowMs, agentName) {
   return nowMs >= (Number.isFinite(retryAt) ? retryAt : failedAt + HOUR_MS) ? 'retry' : 'waiting';
 }
 
+// Another runnable agent gets the task before Josh is paged: the issue's fallback agent, at most maxHandoffs times.
+function pickHandoff(issue, agentsById, state) {
+  const target = issue.fallbackAgentId ?? issue.metadata?.fallbackAgentId ?? null;
+  if (!target || target === issue.assigneeAgentId || issue.visibility === 'private') return null;
+  const agent = agentsById.get(target);
+  if (!agent || !['idle', 'running', 'active'].includes(agent.status)) return null;
+  if (NO_REWAKE_AGENT_NAMES.has(String(agent.name || '').toLowerCase())) return null;
+  if ((state.handoffs?.[issue.id]?.count || 0) >= STALE_HOURS.maxHandoffs) return null;
+  return { action: 'handoff', reason: 'stale_handoff_to_fallback_agent', targetAgentId: target };
+}
+
 export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: {} }, lastRunByIssue = new Map()) {
   const age = hoursSince(issue.updatedAt || issue.createdAt, nowMs);
   const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
@@ -343,12 +357,18 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   // Agents are never woken on private tasks (Paperclip skips those wakes), so such a task needs Josh.
   const runnable = agent && issue.visibility !== 'private' && ['idle', 'running', 'active'].includes(agent.status) && !NO_REWAKE_AGENT_NAMES.has(name);
   if (!runnable) {
+    if (age >= STALE_HOURS.ownerCannotRun) {
+      const handoff = pickHandoff(issue, agentsById, state);
+      if (handoff) return handoff;
+    }
     return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: issue.visibility === 'private' ? `private_task_agent_cannot_run(${name})` : `owner_cannot_run(${name || 'unknown'}:${agent?.status || 'missing'})` } : { action: null };
   }
   if (age < STALE_HOURS.rewakeAfter) return { action: null };
   if (agent.status === 'running' && issue.executionLockedAt) return { action: null }; // live run on it now
   const rw = state.rewakes?.[issue.id] || { count: 0, lastAt: 0 };
-  if (rw.count >= STALE_HOURS.maxRewakes) return { action: 'escalate', reason: 'no_progress_after_3_rewakes' };
+  if (rw.count >= STALE_HOURS.maxRewakes) {
+    return pickHandoff(issue, agentsById, state) ?? { action: 'escalate', reason: `no_progress_after_${STALE_HOURS.maxRewakes}_rewakes` };
+  }
   if (nowMs - (rw.lastAt || 0) < STALE_HOURS.rewakeEvery * HOUR_MS) return { action: null };
   return { action: 'rewake', reason: 'stale_agent_work' };
 }
@@ -1026,6 +1046,19 @@ export async function sweepOnce(options = {}) {
           state.timeoutRetries[issue.id] = { runId: decision.timeoutRunId, at: nowMs };
         }
       }
+    } else if (decision.action === 'handoff') {
+      report.handedOff = report.handedOff || [];
+      report.handedOff.push({ issueId: issue.id, identifier: issue.identifier, from: issue.assigneeAgentId, to: decision.targetAgentId });
+      if (!dryRun) {
+        // assigneeAgentId is inside the automation key's allow-list; a fresh owner starts a fresh re-wake count.
+        const r = await httpJson(paperclipHost, paperclipPort, 'PATCH', `/api/issues/${encodeURIComponent(issue.id)}`, authHeaders, { assigneeAgentId: decision.targetAgentId });
+        report.handedOff[report.handedOff.length - 1].httpStatus = r.statusCode;
+        if (r.statusCode < 400) {
+          state.handoffs = state.handoffs || {};
+          state.handoffs[issue.id] = { count: (state.handoffs[issue.id]?.count || 0) + 1, lastAt: nowMs };
+          delete state.rewakes[issue.id];
+        }
+      }
     } else if (decision.action === 'escalate') {
       report.escalated.push({ issueId: issue.id, identifier: issue.identifier, reason: decision.reason });
       if (!state.escalations[issue.id]) {
@@ -1042,7 +1075,7 @@ export async function sweepOnce(options = {}) {
 
   // Forget state for issues that closed or moved (a status change resets the clock).
   if (!dryRun) {
-    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}]) {
+    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.handoffs || {}]) {
       for (const id of Object.keys(map)) if (!openIds.has(id)) delete map[id];
     }
   }

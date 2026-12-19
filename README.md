@@ -19,7 +19,6 @@ The files in the import are unchanged snapshots. Use this repository for review.
 | `pc/adapters/tests/route-guard.test.mjs` | `C:\Users\joshs\.paperclip\adapters\tests\route-guard.test.mjs` |
 | `pc/bridges/board-review-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\board-review-launcher.vbs` |
 | `pc/bridges/bridge_state.py` | `C:\Users\joshs\.paperclip\bridges\bridge_state.py` |
-| `pc/bridges/crosswalk-to-paperclip.py` | `C:\Users\joshs\.paperclip\bridges\crosswalk-to-paperclip.py` |
 | `pc/bridges/enable-remote-access.ps1` | `C:\Users\joshs\.paperclip\bridges\enable-remote-access.ps1` |
 | `pc/bridges/notion-dispatch-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-dispatch-launcher.vbs` |
 | `pc/bridges/notion-sync-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-sync-launcher.vbs` |

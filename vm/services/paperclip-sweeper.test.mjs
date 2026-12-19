@@ -282,14 +282,14 @@ test('default sweep re-wakes and escalates stale work without the old Telegram d
   });
   const messages = [];
   const input = { ...options, nowMs: at('00:30:00'), state: {
-    rewakes: { exhausted: { count: 3 } }, escalations: {}, pendingNotify: [],
+    rewakes: { exhausted: { count: 5 } }, escalations: {}, pendingNotify: [],
   }, notify: (message) => { messages.push(message); return { sent: true }; } };
   const report = await sweepOnce(input);
   assert.deepEqual(writes(), [
     ['PATCH', '/api/issues/stale', { status: 'backlog' }],
     ['PATCH', '/api/issues/stale', { status: 'todo' }],
   ]);
-  assert.equal(report.escalated[0].reason, 'no_progress_after_3_rewakes');
+  assert.equal(report.escalated[0].reason, 'no_progress_after_5_rewakes');
   assert.deepEqual(report.stale48h, ['JOSA-2', 'JOSA-3']);
   assert.deepEqual(report.stale72h, ['JOSA-2', 'JOSA-3']);
   assert.deepEqual(report.stale7d, ['JOSA-2', 'JOSA-3']);
@@ -676,4 +676,23 @@ test('sweepOnce enforces hard per-issue continuation-loop cap and transitions to
   assert.equal(patches[0].unblockDescriptor.owner, 'board');
   assert.match(patches[0].unblockDescriptor.action, /Hard continuation-loop cap hit/);
   assert.equal(comments.length, 0);
+});
+
+test('stale work hands off to the fallback agent before paging Josh, and the deputy allows 5 retries / 4 handoffs', async () => {
+  const { classifyStaleIssue, decideDeputyAction, getEscalationLevel } = await import('./paperclip-sweeper.mjs');
+  const agents = new Map([['a', { id: 'a', name: 'codex', status: 'idle' }], ['b', { id: 'b', name: 'hermes', status: 'idle' }]]);
+  const issue = { id: 'x', status: 'in_progress', assigneeAgentId: 'a', fallbackAgentId: 'b', updatedAt: '2026-12-11T00:00:00Z' };
+  const nowMs = at('12:00:00');
+  assert.deepEqual(classifyStaleIssue(issue, agents, nowMs, { rewakes: { x: { count: 5 } } }),
+    { action: 'handoff', reason: 'stale_handoff_to_fallback_agent', targetAgentId: 'b' });
+  assert.equal(classifyStaleIssue(issue, agents, nowMs, { rewakes: { x: { count: 5 } }, handoffs: { x: { count: 4 } } }).action, 'escalate');
+  assert.equal(classifyStaleIssue({ ...issue, fallbackAgentId: null }, agents, nowMs, { rewakes: { x: { count: 5 } } }).reason, 'no_progress_after_5_rewakes');
+  assert.equal(decideDeputyAction({ retryCount: 4 }, { tier: null }).action, 'requeue');
+  assert.equal(decideDeputyAction({ retryCount: 5, fallbackAgentId: 'b', handoffCount: 3 }, { tier: null }).action, 'reassign');
+  assert.equal(decideDeputyAction({ retryCount: 5, fallbackAgentId: 'b', handoffCount: 4 }, { tier: null }).targetLabel, 'needs-josh');
+  // Quiet hours (23:00 AWST = 15:00 UTC) hold notifications only; the escalation clock keeps running.
+  const level = getEscalationLevel({ updatedAt: '2026-12-12T14:00:00Z' }, at('15:00:00'));
+  assert.equal(level.paused, false);
+  assert.equal(level.notifyHeld, true);
+  assert.equal(level.activeHours, 1);
 });

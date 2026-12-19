@@ -99,10 +99,10 @@ export function buildAdapterTaskEnv({ lease, issue, worktreePath, apiUrl, compan
 // 13 Dec 2026 (Lane 2, docs/hermes-cloud-pc-shell-approval-spec.md "Other routes in", route paperclip): every task an
 // agent made (Hermes Cloud or any other) starts its PC agent marked PC_TASK_ORIGIN=hermes-cloud, so the agent's
 // cloud-origin shell guard sends risky commands to Josh's approval card. Only an issue Josh made himself
-// (createdByUserId, no createdByAgentId: the board's only user is Josh) runs unmarked. A Crosswalk task bridged into
-// Paperclip carries a "pc-task-origin:" line naming who posted it (crosswalk-to-paperclip.py), which can only add a
-// mark, never clear one. Anything unreadable fails closed. OpenClaw seats get Cloud work marked; run-openclaw.mjs refuses only
-// vital-set requests. The rules live in ai-rules/cloud-intake.mjs.
+// (createdByUserId, no createdByAgentId: the board's only user is Josh) runs unmarked. A task bridged into Paperclip
+// may carry a "pc-task-origin:" line naming who posted it (the Crosswalk bridge that wrote these is retired, 19 Dec 2026),
+// which can only add a mark, never clear one. Anything unreadable fails closed. OpenClaw seats get Cloud work marked;
+// run-openclaw.mjs refuses only core hard-line requests. The rules live in ai-rules/cloud-intake.mjs.
 export const ORIGIN_ENV_KEYS = Object.freeze(["PC_TASK_ORIGIN", "PC_TASK_VIA", "PC_TASK_APPROVED_ID", "HERMES_TASK_ORIGIN"]);
 export const DEFAULT_CLOUD_INTAKE = path.join(process.env.AI_RULES_DIR || path.join(os.homedir(), "ai-rules"), "cloud-intake.mjs");
 const FAIL_CLOSED_ORIGIN = Object.freeze({ PC_TASK_ORIGIN: "hermes-cloud", PC_TASK_VIA: "paperclip" });
@@ -129,8 +129,8 @@ export async function originForLease({ lease, issue, intakePath = DEFAULT_CLOUD_
   }
   const cloud = Boolean(env.PC_TASK_ORIGIN);
   // 13 Dec 2026 (Josh's decision card 03:49Z "Yes, all four": agent-sent PC tasks allowed): agent-made work is no
-  // longer refused for OpenClaw seats here. It starts marked, and run-openclaw.mjs refuses only vital-set requests
-  // (delete, secrets, WA Health mail send, money, ESTOP).
+  // longer refused for OpenClaw seats here. It starts marked, and run-openclaw.mjs refuses only core hard-line requests
+  // (irreversible delete, secret printing, WA Health mail send, money, clearing ESTOP; 19 Dec 2026).
   return { env, cloud, refuse: null };
 }
 
