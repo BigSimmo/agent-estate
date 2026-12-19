@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -28,6 +28,10 @@ export const DEFAULT_POLL_WAIT_SEC = 15;
 export const DEFAULT_HEARTBEAT_MS = 60_000;
 export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
+const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
+const COMPLETION_TIMEOUT_MS = 15_000;
+const HEARTBEAT_TIMEOUT_MS = 15_000;
+const RELAY_TIMEOUT_MS = 15_000;
 
 export const PC_AGENT_SLUGS = new Set([
   "claude-cli",
@@ -312,14 +316,140 @@ export function parseQueryUserActiveSession(stdout) {
   return false;
 }
 
-function defaultQueryUserRunner() {
+/**
+ * Parse `tasklist.exe /FO CSV /NH` output for Windows 11 Home (where `query.exe` is absent).
+ * Returns true only when an interactive `explorer.exe` session exists and `LogonUI.exe` is not active.
+ */
+export function parseTasklistInteractiveSession(stdout) {
+  const lines = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  let hasExplorer = false;
+  for (const line of lines) {
+    if (!line.startsWith("\"") || !line.endsWith("\"")) continue;
+    const cols = line.slice(1, -1).split("\",\"");
+    if (cols.length < 4) continue;
+    const image = cols[0].trim().toLowerCase();
+    const sessionName = cols[2].trim().toLowerCase();
+    const sessionId = Number.parseInt(cols[3].trim(), 10);
+    if (image === "logonui.exe") {
+      return false;
+    }
+    if (image === "explorer.exe" && sessionName !== "services" && (!Number.isFinite(sessionId) || sessionId > 0)) {
+      hasExplorer = true;
+    }
+  }
+  return hasExplorer;
+}
+
+/**
+ * Parse PowerShell CIM/process fallback output when both `query.exe` and `tasklist.exe` cannot be used.
+ */
+export function parseWin11HomePowershellProbe(stdout) {
+  const text = String(stdout ?? "");
+  const userMatch = /^USER=(.*)$/im.exec(text);
+  const explorerMatch = /^EXPLORER=(true|false)$/im.exec(text);
+  const logonUiMatch = /^LOGONUI=(true|false)$/im.exec(text);
+  const user = userMatch ? userMatch[1].trim() : "";
+  const explorerUp = explorerMatch ? explorerMatch[1].toLowerCase() === "true" : false;
+  const logonUiUp = logonUiMatch ? logonUiMatch[1].toLowerCase() === "true" : true;
+  return Boolean(user) && explorerUp && !logonUiUp;
+}
+
+function isMissingBinaryError(err) {
+  if (!err) return false;
+  if (String(err.code ?? "").toUpperCase() === "ENOENT") return true;
+  return /\bENOENT\b/i.test(String(err.message ?? ""));
+}
+
+function isMissingBinaryResult(res) {
+  if (!res || res.ok) return false;
+  const code = String(res.errorCode ?? res.exitCode ?? "").toUpperCase();
+  if (code === "ENOENT") return true;
+  return /\bENOENT\b/i.test(String(res.stderr ?? ""));
+}
+
+const WIN11_HOME_PS_PROBE =
+  "$u=(Get-CimInstance Win32_ComputerSystem).UserName;" +
+  "$e=[bool](Get-Process -Name explorer -ErrorAction SilentlyContinue);" +
+  "$l=[bool](Get-Process -Name LogonUI -ErrorAction SilentlyContinue);" +
+  "\"USER=$u`nEXPLORER=$e`nLOGONUI=$l\"";
+
+export function defaultWin11HomeSessionRunner({ execFileFn = execFile } = {}) {
+  return new Promise((resolve) => {
+    if (process.platform !== "win32") {
+      resolve({
+        ok: true,
+        fallback: "non_win32",
+        hasActiveSession: true,
+        stdout: "USERNAME SESSIONNAME ID STATE\nuser console 1 Active\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      return;
+    }
+    execFileFn("tasklist.exe", ["/FO", "CSV", "/NH"], { windowsHide: true, timeout: 12_000 }, (err, stdout, stderr) => {
+      if (!err) {
+        const hasActiveSession = parseTasklistInteractiveSession(stdout);
+        resolve({
+          ok: true,
+          fallback: "win11_home_tasklist",
+          hasActiveSession,
+          stdout: hasActiveSession ? "USERNAME SESSIONNAME ID STATE\ninteractive console 1 Active\n" : "",
+          stderr: String(stderr ?? ""),
+          exitCode: 0,
+        });
+        return;
+      }
+      execFileFn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", WIN11_HOME_PS_PROBE],
+        { windowsHide: true, timeout: 15_000 },
+        (psErr, psStdout, psStderr) => {
+          if (psErr) {
+            resolve({
+              ok: false,
+              fallback: "win11_home_failed",
+              hasActiveSession: false,
+              stdout: "",
+              stderr: String(psStderr || stderr || psErr.message || ""),
+              exitCode: psErr.code ?? err.code ?? 1,
+            });
+            return;
+          }
+          const hasActiveSession = parseWin11HomePowershellProbe(psStdout);
+          resolve({
+            ok: true,
+            fallback: "win11_home_powershell",
+            hasActiveSession,
+            stdout: hasActiveSession ? "USERNAME SESSIONNAME ID STATE\ninteractive console 1 Active\n" : "",
+            stderr: String(psStderr ?? ""),
+            exitCode: 0,
+          });
+        },
+      );
+    });
+  });
+}
+
+export function defaultQueryUserRunner({ execFileFn = execFile, fallbackRunner = null } = {}) {
   return new Promise((resolve) => {
     if (process.platform !== "win32") {
       resolve({ ok: true, stdout: "USERNAME SESSIONNAME ID STATE\nuser console 1 Active\n", exitCode: 0 });
       return;
     }
-    execFile("query.exe", ["user"], { windowsHide: true, timeout: 5000 }, (err, stdout, stderr) => {
+    execFileFn("query.exe", ["user"], { windowsHide: true, timeout: 5000 }, async (err, stdout, stderr) => {
       if (err) {
+        // Windows 11 Home has no `query.exe`; fall back to a session probe rather than
+        // treating a missing binary as "no interactive session".
+        if (isMissingBinaryError(err)) {
+          const fallback = fallbackRunner
+            ? await fallbackRunner()
+            : await defaultWin11HomeSessionRunner({ execFileFn });
+          resolve(fallback);
+          return;
+        }
         // `query user` exits non-zero when no sessions exist on some builds
         resolve({ ok: false, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: err.code ?? 1 });
         return;
@@ -335,11 +465,17 @@ function defaultQueryUserRunner() {
  */
 export async function detectModernStandbyLoginScreen({
   queryUserRunner = defaultQueryUserRunner,
+  fallbackSessionRunner = defaultWin11HomeSessionRunner,
   uptimeSecondsFn = () => os.uptime(),
   bootThresholdSeconds = DEFAULT_BOOT_THRESHOLD_SEC,
 } = {}) {
-  const res = await queryUserRunner();
-  const hasActiveSession = parseQueryUserActiveSession(res.stdout);
+  let res = await queryUserRunner();
+  if (isMissingBinaryResult(res) && typeof fallbackSessionRunner === "function") {
+    res = await fallbackSessionRunner();
+  }
+  const hasActiveSession = typeof res?.hasActiveSession === "boolean"
+    ? res.hasActiveSession
+    : parseQueryUserActiveSession(res?.stdout);
   const uptimeSeconds = Number(uptimeSecondsFn()) || 0;
   const recentBoot = uptimeSeconds <= bootThresholdSeconds;
 
@@ -574,7 +710,8 @@ export class PaperclipPcWorker {
     this.importFn = options.importFn;
     this.execFileFn = options.execFileFn || execFile;
     this.execGitFn = options.execGitFn || defaultExecGit;
-    this.queryUserRunner = options.queryUserRunner || defaultQueryUserRunner;
+    this.queryUserRunner = options.queryUserRunner || (() => defaultQueryUserRunner({ execFileFn: this.execFileFn }));
+    this.fallbackSessionRunner = options.fallbackSessionRunner || (() => defaultWin11HomeSessionRunner({ execFileFn: this.execFileFn }));
     this.uptimeSecondsFn = options.uptimeSecondsFn || (() => os.uptime());
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${formatExternalLog(msg)}\n`));
     this.preservedWorktrees = [];
@@ -601,6 +738,7 @@ export class PaperclipPcWorker {
         method: "POST",
         headers: this._headers(),
         body: JSON.stringify({ reason: `pc_${reason}`.slice(0, 120), ...(expiresAt ? { expires_at: expiresAt } : {}) }),
+        signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
       });
       if (res && res.ok) {
         this._estopRelayed = true;
@@ -619,30 +757,37 @@ export class PaperclipPcWorker {
     return reapResult;
   }
 
-  async pollOnce({ runnerOverride = null, deferClaim = false } = {}) {
+  async frozenResult(freeze) {
+    this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
+    const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
+    return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
+  }
+
+  async pollOnce({ runnerOverride = null, deferClaim = false, running = () => true } = {}) {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
-    if (freeze.frozen) {
-      this.logFn(`[pc-worker] Poll skipped: ${freeze.reason}`);
-      const relay = await this.relayEstopToCloud(freeze.reason, freeze.expiresAt);
-      return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
-    }
+    if (freeze.frozen) return this.frozenResult(freeze);
     this._estopRelayed = false;
 
     if (deferClaim) return { status: "waiting_for_capacity" };
 
     const standby = await detectModernStandbyLoginScreen({
       queryUserRunner: this.queryUserRunner,
+      fallbackSessionRunner: this.fallbackSessionRunner,
       uptimeSecondsFn: this.uptimeSecondsFn,
     });
     if (standby.isLoginScreen) {
       this.logFn(`[pc-worker] Modern Standby login screen detected (${standby.reason}); skipping claim`);
       return { status: "waiting_for_pc", standby };
     }
+    if (!running()) return { status: "stopped" };
 
     const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
+    // A long-poll must still end: the wait plus headroom bounds the request.
+    const pollTimeoutMs = Math.max(15_000, (Number(this.pollWaitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
     const res = await this.fetchFn(pollUrl, {
       method: "GET",
       headers: this._headers(),
+      signal: AbortSignal.timeout(pollTimeoutMs),
     });
 
     if (res.status === 204) {
@@ -659,17 +804,51 @@ export class PaperclipPcWorker {
       return { status: "idle" };
     }
 
-    return await this.executeLease(lease, { issue, runnerOverride });
+    return await this.executeLease(lease, { issue, runnerOverride, running });
   }
 
-  async sendHeartbeat(leaseId) {
+  async sendHeartbeat(leaseId, { deadline = Date.now() + HEARTBEAT_TIMEOUT_MS, stopSignal } = {}) {
     const url = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`;
-    const res = await this.fetchFn(url, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-    });
-    return { status: res.status, fenced: res.status === 409 || res.status === 410 };
+    const timeout = new AbortController();
+    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout.signal]) : timeout.signal;
+    const unavailable = { status: null, reason: "heartbeat_unavailable" };
+    const remaining = deadline - Date.now();
+    if (signal.aborted || remaining <= 0) return unavailable;
+    const timer = setTimeout(() => timeout.abort(), remaining);
+    let onAbort;
+    try {
+      return await Promise.race([
+        new Promise((resolve) => {
+          onAbort = () => resolve(unavailable);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+        (async () => {
+          const res = await this.fetchFn(url, {
+            method: "POST",
+            headers: this._headers(),
+            body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
+            redirect: "error",
+            signal,
+          });
+          if (res.status !== 200) {
+            void res.body?.cancel().catch(() => {});
+            return { status: res.status, reason: "heartbeat_http_error" };
+          }
+          const receipt = await res.json();
+          const expiresAt = receipt?.lease?.expiresAt;
+          const now = Date.now();
+          if (signal.aborted || now >= deadline) return unavailable;
+          return receipt?.ok === true && receipt.lease?.leaseId === leaseId && Number.isFinite(expiresAt) && expiresAt > now
+            ? { status: 200, expiresAt }
+            : { status: 200, reason: "unverified_heartbeat" };
+        })(),
+      ]);
+    } catch {
+      return unavailable;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   async prepareWorktree(lease, issue = null) {
@@ -691,8 +870,11 @@ export class PaperclipPcWorker {
     return worktreePath;
   }
 
-  async executeLease(lease, { issue = null, runnerOverride = null } = {}) {
+  async executeLease(lease, { issue = null, runnerOverride = null, running = () => true } = {}) {
     const leaseId = lease.leaseId;
+    if (!running()) return { status: "stopped", leaseId, pushed: false, closed: false };
+    const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (freeze.frozen) return this.frozenResult(freeze);
     const worktreePath = await this.prepareWorktree(lease, issue);
     const childEnv = buildSanitizedChildEnv({
       baseEnv: process.env,
@@ -739,22 +921,88 @@ export class PaperclipPcWorker {
       args = [adapterScript, ...(AGENT_ADAPTER_ARGS[String(lease.agentSlug).toLowerCase()] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
     }
 
-    const abortController = new AbortController();
-    let fencedStatus = null;
+    const preserve = (status, reason, statusCode = null) => {
+      this.preservedWorktrees.push(worktreePath);
+      this.logFn(`[pc-worker] Lease ${leaseId}: ${reason}${statusCode === null ? "" : ` (HTTP ${statusCode})`}; preserving ${worktreePath}`);
+      return { status, reason, statusCode, ...(status === "fenced" ? { fencedStatus: statusCode } : {}),
+        leaseId, worktreePath, worktreePreserved: true, pushed: false, closed: false };
+    };
 
-    const hbTimer = setInterval(async () => {
-      try {
-        const hb = await this.sendHeartbeat(leaseId);
-        if (hb.fenced) {
-          fencedStatus = hb.status;
-          this.logFn(`[pc-worker] Lease ${leaseId} fenced (${hb.status}); killing child & preserving dirty worktree ${worktreePath}`);
-          abortController.abort();
-        }
-      } catch (err) {
-        this.logFn(`[pc-worker] Heartbeat error for ${leaseId}: ${err.message}`);
+    // A poll response is not proof that the lease is still owned after local preparation.
+    if (!running()) return preserve("stopped", "worker_stopped");
+    const confirmation = await this.sendHeartbeat(leaseId);
+    if (!running()) return preserve("stopped", "worker_stopped");
+    const beforeStart = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (beforeStart.frozen) return { ...preserve("frozen", beforeStart.reason), ...await this.frozenResult(beforeStart) };
+    if (!(confirmation.expiresAt > Date.now())) {
+      const fenced = confirmation.status === 409 || confirmation.status === 410;
+      return preserve(fenced ? "fenced" : "lease_unconfirmed", confirmation.reason || "lease_expired", confirmation.status);
+    }
+
+    const abortController = new AbortController();
+    const renewController = new AbortController();
+    let expiresAt = confirmation.expiresAt;
+    let leaseLoss;
+    let freezeRelay;
+    let hbTimer;
+    const expired = { status: null, reason: "lease_expired" };
+    const loseLease = (failure) => {
+      leaseLoss = failure;
+      abortController.abort();
+    };
+    // A local stop must not wait for the network: a stalled renewal cannot keep the child alive.
+    // Watch the marker directory so the stop lands at once, with a short poll as the backstop for
+    // markers written before the watch started or outside the watched directory.
+    const freezeWatcher = setInterval(() => {
+      if (renewController.signal.aborted) return;
+      const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (!localFreeze.frozen) return;
+      loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+      freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+    }, Math.min(100, Math.max(25, Math.floor(this.heartbeatMs / 4))));
+    freezeWatcher.unref?.();
+    let freezeWatch = null;
+    try {
+      const watchDir = path.resolve(this.freezeDir || DEFAULT_FREEZE_DIR);
+      if (existsSync(watchDir)) {
+        freezeWatch = watch(watchDir, () => {
+          if (renewController.signal.aborted) return;
+          const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+          if (!localFreeze.frozen) return;
+          loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+          freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+        });
+        freezeWatch.unref?.();
       }
-    }, this.heartbeatMs);
-    hbTimer.unref?.();
+    } catch {
+      freezeWatch = null;
+    }
+
+    const scheduleHeartbeat = () => {
+      // One renewal at a time; a stalled request cannot outlive the last confirmed expiry.
+      hbTimer = setTimeout(async () => {
+        const now = Date.now();
+        if (now >= expiresAt) return loseLease(expired);
+        // Stop the child before contacting the sidecar; the local stop cannot depend on the network.
+        const localFreeze = checkFreezeMarker({ freezeDir: this.freezeDir });
+        if (localFreeze.frozen) {
+          loseLease({ status: null, reason: localFreeze.reason, frozen: true });
+          freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
+          return;
+        }
+        const hb = await this.sendHeartbeat(leaseId, {
+          deadline: Math.min(now + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
+        });
+        if (renewController.signal.aborted) return;
+        const receivedAt = Date.now();
+        if (receivedAt >= expiresAt) return loseLease(expired);
+        if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
+        expiresAt = hb.expiresAt;
+        scheduleHeartbeat();
+      }, Math.min(this.heartbeatMs, (expiresAt - Date.now()) / 2));
+      hbTimer.unref?.();
+    };
+    scheduleHeartbeat();
 
     let runResult;
     try {
@@ -785,20 +1033,58 @@ export class PaperclipPcWorker {
         });
       }
     } finally {
-      clearInterval(hbTimer);
+      clearTimeout(hbTimer);
+      clearInterval(freezeWatcher);
+      freezeWatch?.close?.();
+      renewController.abort();
     }
 
-    if (fencedStatus || runResult?.fenced) {
-      this.preservedWorktrees.push(worktreePath);
-      return {
-        status: "fenced",
-        fencedStatus: fencedStatus || 409,
-        leaseId,
-        worktreePath,
-        worktreePreserved: true,
-        pushed: false,
-        closed: false,
-      };
+    if (leaseLoss) {
+      // A freeze is a local stop, not a lost lease: hand the work back for reconciliation and
+      // never send a completion for work that a stop marker interrupted.
+      if (leaseLoss.frozen) {
+        return { ...preserve("frozen", leaseLoss.reason, leaseLoss.status), cloudEstop: (await freezeRelay) ?? null };
+      }
+      return preserve("fenced", leaseLoss.reason, leaseLoss.status);
+    }
+    if (Date.now() >= expiresAt) return preserve("fenced", expired.reason);
+    if (runResult?.fenced) return preserve("fenced", "child_fenced", 409);
+
+    if (["todo", "in_review", "wakeup", "reconciled"].includes(lease.kind)) {
+      // A legacy adapter's exit is not authority to set an issue status. Send only a handback,
+      // never the adapter output, and keep the worktree regardless of the receipt.
+      const outcome = (status, reason, statusCode = null) => ({
+        ...preserve(status, reason, statusCode), exitCode: runResult?.exitCode ?? 1,
+      });
+      if (!running()) return outcome("stopped", "worker_stopped");
+      const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (stopped.frozen) return { ...outcome("frozen", stopped.reason), ...await this.frozenResult(stopped) };
+      let statusCode = null;
+      try {
+        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
+          method: "POST",
+          headers: this._headers(),
+          body: JSON.stringify({ workerId: this.workerId }),
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) {
+          const receipt = await res.json();
+          if (receipt?.ok === true && receipt.action === "release" && receipt.lease?.leaseId === leaseId &&
+              receipt.lease.issueId === lease.issueId && receipt.disposition?.issueId === lease.issueId &&
+              receipt.disposition.unlocked === true &&
+              typeof receipt.disposition.status === "string" && receipt.disposition.status.trim()) {
+            return outcome("handed_back", "legacy_release_verified", statusCode);
+          }
+        } else {
+          await res.body?.cancel();
+        }
+      } catch {
+        // Receipt loss is ambiguous; never repeat the request or fall back to completion.
+      }
+      const reason = statusCode === null ? "no_http_response" : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      return outcome(statusCode === 409 || statusCode === 410 ? "fenced" : "completion_unresolved", reason, statusCode);
     }
 
     // Validate Paperclip deliverable with Option A `paperclip` PHI tier (preserve WA Health prose!)
@@ -821,28 +1107,58 @@ export class PaperclipPcWorker {
     const finalExitCode = outputWithheld ? 1 : runResult?.exitCode ?? 1;
 
     const completeUrl = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
-    const completeRes = await this.fetchFn(completeUrl, {
-      method: "POST",
-      headers: this._headers(),
-      body: JSON.stringify({
-        workerId: this.workerId,
-        exitCode: finalExitCode,
-        worktreePath,
-        summary: summaryPayload.body,
-      }),
-    });
+    const completion = {
+      workerId: this.workerId,
+      exitCode: finalExitCode,
+      worktreePath,
+      summary: summaryPayload.body,
+    };
+    let body = JSON.stringify(completion);
+    const withheldForSize = Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
+    if (withheldForSize && !outputWithheld) {
+      // The sidecar maps zero to done. Preserve the adapter result locally, not as delivery proof.
+      if (completion.exitCode === 0) completion.exitCode = 1;
+      completion.summary = "[pc-worker] Result withheld: the completion exceeded the sidecar size limit.";
+      body = JSON.stringify(completion);
+    }
+    const bodyTooLarge = withheldForSize && Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
 
-    if (completeRes.status === 409 || completeRes.status === 410) {
+    let statusCode = null;
+    let receipt;
+    if (!bodyTooLarge) {
+      const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
+      if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
+      try {
+        const res = await this.fetchFn(completeUrl, {
+          method: "POST",
+          headers: this._headers(),
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
+        });
+        statusCode = res.status;
+        if (statusCode === 200) receipt = await res.json();
+        else await res.body?.cancel();
+      } catch {
+        // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+    }
+    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
       this.preservedWorktrees.push(worktreePath);
-      return {
-        status: "fenced",
-        fencedStatus: completeRes.status,
-        leaseId,
-        worktreePath,
-        worktreePreserved: true,
-        pushed: false,
-        closed: false,
-      };
+      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
+        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      this.logFn(`[pc-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); preserving ${worktreePath}`);
+      const outcome = { statusCode, reason, leaseId, worktreePath, exitCode: finalExitCode,
+        worktreePreserved: true, pushed: false, closed: false };
+      return statusCode === 409 || statusCode === 410
+        ? { ...outcome, status: "fenced", fencedStatus: statusCode }
+        : { ...outcome, status: "completion_unresolved" };
+    }
+
+    if (withheldForSize) {
+      this.preservedWorktrees.push(worktreePath);
+      this.logFn(`[pc-worker] Lease ${leaseId}: result withheld (sidecar size limit); preserving ${worktreePath}`);
+      return { status: "withheld", leaseId, worktreePath, exitCode: finalExitCode, worktreePreserved: true, pushed: false, closed: true };
     }
 
     return {
@@ -851,7 +1167,7 @@ export class PaperclipPcWorker {
       worktreePath,
       exitCode: finalExitCode,
       pushed: false,
-      closed: completeRes.ok,
+      closed: true,
     };
   }
 }
@@ -925,7 +1241,7 @@ export async function runPollSlots(worker, {
     if (slot > 0) await sleep(slot * staggerMs);
     while (running()) {
       try {
-        await worker.pollOnce({ deferClaim: slot > 0 && limited() });
+        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running });
       } catch (err) {
         worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
       }
