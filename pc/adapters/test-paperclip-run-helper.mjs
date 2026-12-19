@@ -618,7 +618,7 @@ test("blocked disposition preserves unblockDescriptor", async () => {
   });
 });
 
-test("hasSensitiveContent allows WA Health text and policy prose while blocking WA Health mail addresses, patient IDs, and secrets", () => {
+test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
   assert.deepEqual(
     hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
     { blocked: false, reason: null },
@@ -627,13 +627,19 @@ test("hasSensitiveContent allows WA Health text and policy prose while blocking 
     hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
     { blocked: false, reason: null },
   );
-  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, true);
-  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, true);
+  // Josh, 19 Dec 2026: health.wa.gov.au mentions and a bare UMRN no longer block dispatch.
+  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
+  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
+  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
+  assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  // A UMRN/MRN next to a likely patient name stays refused.
+  for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+    "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567"]) {
+    assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
+  }
   assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
-  // Josh, 13 Dec 2026 (ai-rules PR 336): the bare "WA Health" label passes; identifiers and health.wa.gov.au addresses still block.
   assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, false);
   assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, true);
   assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
 });
 

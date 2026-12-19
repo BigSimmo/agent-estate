@@ -50,7 +50,7 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
     def test_scans_all_comments_for_vital_patterns(self) -> None:
         issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
         comments = [
-            {"body": "Note: touches production deployment"},
+            {"body": "Note: this will DROP TABLE audit_log"},
             {"body": "follow-up 1"},
             {"body": "follow-up 2"},
             {"body": "follow-up 3"},
@@ -60,7 +60,12 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
         ]
         d = MOD.decide(issue, comments)
         self.assertEqual(d["action"], "escalate")
-        self.assertIn("irreversible production step", d["reasons"])
+        self.assertIn("irreversible delete", d["reasons"])
+
+    def test_merge_deploy_guard_and_token_work_is_not_vital(self) -> None:
+        issue = {"title": "Merge guard PR and deploy to production", "description": "Rotate the hook token, run migration", "kvLabels": {}}
+        self.assertEqual([
+            n for n, p in MOD.VITAL_PATTERNS if p.search(issue["title"] + " " + issue["description"])], [])
 
     def test_rejects_placeholder_or_self_proof(self) -> None:
         issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
