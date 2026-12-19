@@ -22,6 +22,7 @@ import {
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
+import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
 import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
 
@@ -539,6 +540,21 @@ export async function runHermesCloud() {
       await reportRunResult(
         brief.issue,
         `${prefix}[hermes-cloud] Dispatch blocked by route guard (${route.reason}).`,
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+    }
+    process.exit(2);
+  }
+
+  // Hermes Cloud API lane spend guard (josh 20 Dec 2026, US$200 cap). Fails closed; unset PAPERCLIP_HERMES_API_LANE to undo.
+  const apiGuard = checkHermesApiSpendGuard({ env: process.env });
+  if (!apiGuard.allowed) {
+    process.stderr.write(`[run-hermes-cloud] Blocked by OpenAI API spend guard: ${apiGuard.reason}\n`);
+    if (brief.issue?.id) {
+      await reportRunResult(
+        brief.issue,
+        `[hermes-cloud] Dispatch paused by the OpenAI API spend guard (${apiGuard.reason}).`,
         undefined,
         { wakeReason: brief.wakeReason },
       );
