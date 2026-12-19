@@ -12,5 +12,6 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-28",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "version": "1.0.0"
 }

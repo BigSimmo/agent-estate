@@ -84,7 +84,7 @@
     {
       "id": "connections:cloudflare",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -165,7 +165,7 @@
     {
       "id": "connections:figma",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -282,7 +282,7 @@
     {
       "id": "connections:notion",
       "kind": "connections",
-      "owner": "hermes-cloud",
+      "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,

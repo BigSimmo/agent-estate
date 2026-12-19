@@ -296,7 +296,7 @@ Credentials and renewals are shown as counts only.
 | browser-use | hermes-cloud | not checked |
 | chrome-devtools-mcp | hermes-cloud | not checked |
 | clinical-rag | hermes-cloud | not checked |
-| cloudflare | hermes-cloud | not checked |
+| cloudflare | josh | not checked |
 | colab-headless | hermes-cloud | not checked |
 | colab-mcp | hermes-cloud | not checked |
 | composio | hermes-cloud | not checked |
@@ -305,7 +305,7 @@ Credentials and renewals are shown as counts only.
 | edge-hub | hermes-cloud | not checked |
 | estate-heal | hermes-cloud | not checked |
 | external-agents | hermes-cloud | not checked |
-| figma | hermes-cloud | not checked |
+| figma | josh | not checked |
 | gh-cli | hermes-cloud | not checked |
 | github-mcp-server | hermes-cloud | not checked |
 | hermes | hermes-cloud | not checked |
@@ -318,7 +318,7 @@ Credentials and renewals are shown as counts only.
 | josh-mcp-control | hermes-cloud | not checked |
 | local-chats | hermes-cloud | not checked |
 | node_repl | hermes-cloud | not checked |
-| notion | hermes-cloud | not checked |
+| notion | josh | not checked |
 | onepassword | hermes-cloud | not checked |
 | openclaw-tray | hermes-cloud | not checked |
 | outlook-local | hermes-cloud | not checked |

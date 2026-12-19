@@ -12,5 +12,6 @@
     "hermes_local"
   ],
   "renewOn": "2027-01-01",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "testCall": "estate_connector_health"
 }

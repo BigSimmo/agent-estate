@@ -298,7 +298,7 @@ class RegistryTests(unittest.TestCase):
         ])
         real = build.build("connection-tests", build.load_registry())
         self.assertEqual([row["id"] for row in real], sorted(item["id"] for item in build.load_registry()["connections"]))
-        self.assertTrue(all(row["missing"] == ["version", "testCall"] for row in real))
+        self.assertTrue(all(set(row["missing"]) <= {"version", "testCall"} for row in real))
 
     def test_committed_manual_is_current_deterministic_and_clean(self):
         registry = build.load_registry()

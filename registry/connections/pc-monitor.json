@@ -12,5 +12,7 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-25",
-  "replacementPath": "issuer"
+  "replacementPath": "issuer",
+  "version": "1.0.0",
+  "testCall": "pc_health"
 }
