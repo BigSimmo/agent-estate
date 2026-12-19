@@ -19,7 +19,7 @@ import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, runAutomationCheck } from './paperclip-automation-checker.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
-import { applyFreshness, freshnessEnabled, planFreshness, pruneFreshnessState } from './paperclip-freshness.mjs';
+import { applyFreshness, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -232,7 +232,8 @@ export const STALE_HOURS = {
   todoUnowned: 4,
   backlogUnowned: 24,
   inReview: 24,
-  blocked: 24, // JOSA-871: was 48; escalations now repeat every 24 h while still stale
+  blocked: 48,
+  blockedFresh: 24, // JOSA-871, with the freshness pass on: raise blocked tasks at 24 h and repeat every 24 h
   reEscalateEvery: 24,
 };
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-control/sweeper-state.json';
@@ -385,7 +386,10 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (runTimedOut(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'run_timed_out' };
   if (queueUnclaimed(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'queue_unclaimed' };
 
-  if (s === 'blocked') return age >= STALE_HOURS.blocked ? { action: 'escalate', reason: 'blocked_over_24h' } : { action: null };
+  if (s === 'blocked') {
+    const limit = freshnessEnabled(process.env) ? STALE_HOURS.blockedFresh : STALE_HOURS.blocked;
+    return age >= limit ? { action: 'escalate', reason: `blocked_over_${limit}h` } : { action: null };
+  }
   if (s === 'in_review') return age >= STALE_HOURS.inReview ? { action: 'escalate', reason: 'in_review_over_24h' } : { action: null };
   if (s === 'backlog') {
     // Owned backlog is parked by design (mirrors, Josh's list); only ownerless backlog goes stale.
@@ -1374,8 +1378,10 @@ export async function sweepOnce(options = {}) {
     } else if (decision.action === 'escalate') {
       report.escalated.push({ issueId: issue.id, identifier: issue.identifier, reason: decision.reason });
       const prior = state.escalations[issue.id];
-      // JOSA-871: a still-stale issue is raised again every 24 h instead of only once.
-      if (!prior || nowMs - (prior.lastAt || prior.firstAt || 0) >= STALE_HOURS.reEscalateEvery * HOUR_MS) {
+      // JOSA-871: with the freshness pass on, a still-blocked issue is raised again every 24 h.
+      const repeatDue = Boolean(prior) && issue.status === 'blocked' && freshnessEnabled(process.env) &&
+        nowMs - (prior.lastAt || prior.firstAt || 0) >= STALE_HOURS.reEscalateEvery * HOUR_MS;
+      if (!prior || repeatDue) {
         const entry = { identifier: issue.identifier || issue.id, title: issue.title || '', reason: decision.reason,
           firstAt: prior?.firstAt || nowMs, lastAt: nowMs, repeat: Boolean(prior) };
         newEscalations.push(entry);
@@ -1391,12 +1397,16 @@ export async function sweepOnce(options = {}) {
   // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
   if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
     const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
-    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state });
+    const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
+    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth });
     if (!dryRun && !writerKey) {
       report.freshness = { planned: actions.map((a) => `${a.identifier}:${a.kind}`), applied: [], skipped: [],
         failed: actions.length ? [{ id: '*', kind: '*', reason: 'writer credential required' }] : [] };
     } else {
       report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun });
+      for (const e of report.freshness.escalations || []) {
+        newEscalations.push({ identifier: e.identifier, title: 'PC resume did not hold', reason: e.reason, firstAt: nowMs });
+      }
     }
     if (!dryRun) pruneFreshnessState(state, openIds);
   }
