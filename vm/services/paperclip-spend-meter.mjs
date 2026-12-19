@@ -108,12 +108,14 @@ export async function publishSpend({ call, companyPath, issueId, projectId, mete
       if (result.statusCode !== 200 || !Array.isArray(rows)) throw new Error('Could not reconcile spend alerts');
       return rows.find(issue => issue.title === title);
     };
-    if (await find()) continue;
-    await call('POST', `${companyPath}/issues`, {
-      title, description: `${summary}\n\nReview the spend meter for ${meter.period.date}. Alert only.`,
-      status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh' },
-    });
-    const alert = await find();
+    let alert = await find();
+    if (!alert) {
+      await call('POST', `${companyPath}/issues`, {
+        title, description: `${summary}\n\nReview the spend meter for ${meter.period.date}. Alert only.`,
+        status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh' },
+      });
+      alert = await find();
+    }
     if (!alert || alert.assigneeAgentId || alert.assigneeUserId || alert.kvLabels?.needs !== 'josh') {
       throw new Error('Could not verify unassigned spend alert and label');
     }
