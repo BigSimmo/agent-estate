@@ -148,12 +148,14 @@ const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const V2_SKEW_MS = 5 * 60 * 1000;
 // Same patterns as approval_record.py (re.I). The owner-only switches are never relayable.
 const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
-// Owner-only switches: matched on normalised text (v2Norm: NFKC, casefold, format/zero-width chars dropped, every
+// Owner-only switches: matched on normalised text (v2Norm: NFKC then NFKD, casefold, format/zero-width chars and combining marks (Mn, Me) dropped, every
 // non-alphanumeric run collapsed to one space). Any "resume"/"unpause" is refused for relay. Identifiers (targets,
 // steps) are also checked with separators removed (OWNER_ONLY_FUSED), so estop_release / EStopRelease cannot hide.
 const V2_OWNER_ONLY_RE =
-  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b/;
-const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume"];
+  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b/;
+const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume",
+  "reenabl", "unfreez", "reactivat"];
+const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
 const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
@@ -169,8 +171,8 @@ const CASEFOLD_EXTRA = { "\u00df": "ss", "\u1e9e": "ss", "\u01f0": "j\u030c", "\
   "\u1e98": "w\u030a", "\u1e99": "y\u030a", "\u1e9a": "a\u02be" };
 // Mirror of approval_record._norm. Limits: NFKC/Cf tables come from Node's Unicode version, not Python's.
 export function v2Norm(text) {
-  let t = pyStr(text).normalize("NFKC").toLowerCase().replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, c => CASEFOLD_EXTRA[c]);
-  t = t.replace(/\p{Cf}/gu, "");
+  let t = pyStr(text).normalize("NFKC").normalize("NFKD").toLowerCase().replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, c => CASEFOLD_EXTRA[c]);
+  t = t.replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, "");  // Python: categories Cf, Mn, Me (not Mc), after NFKC, NFKD, casefold
   return t.replace(/[^0-9a-z]+/g, " ").trim().split(" ").filter(Boolean).join(" ");
 }
 // Mirror of approval_record.owner_only(*texts, idents=()).
@@ -285,7 +287,7 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
     if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
-    if (rec.kind === "card" && (!v2Norm(rec.card.option) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
+    if (rec.kind === "card" && (!CARD_YES_RE.test(v2Norm(rec.card.option)) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
     if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
     if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
     return { ok: true, reason: null, record: rec };

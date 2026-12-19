@@ -48,8 +48,18 @@ def var(name, rec, req=None):
 for n, w in {"words_e_stop_sep": "yes, clear the e_stop", "words_dot_estop": "yes, clear the E.STOP", "words_fullwidth": "yes, lift the \uff45\uff53\uff54\uff4f\uff50",
              "words_zero_width": "yes, lift es\u200btop", "words_emdash": "yes, lift the e\u2014stop", "words_slash": "yes, lift the e/stop",
              "words_endash": "yes, lift the e\u2013stop", "words_agents_resume": "yes, let the agents resume", "words_resume_hermes": "yes, resume hermes",
-             "words_kill_underscore": "yes, kill_switch off", "words_unpause": "yes, un-pause it", "words_agent_pause": "yes, Agent_Pause"}.items():
+             "words_kill_underscore": "yes, kill_switch off", "words_unpause": "yes, un-pause it", "words_agent_pause": "yes, Agent_Pause",
+             "words_re_enable": "yes, re-enable it", "words_reenable_agent": "yes, reenable agent hermes", "words_unfreeze_agents": "yes, unfreeze agents",
+             "words_reactivate_agent": "yes, reactivate agent hermes", "words_turn_agents_back_on": "yes, turn agents back on",
+             "words_e_combining_stop": "yes, lift the e\u0301stop",
+             "words_restart_agent_hermes": "yes, restart agent hermes", "words_merge_pr": "yes, merge pr"}.items():
     var(n, mk("v-" + n, words=w))
+var("target_reenable", mk("v-t4", targets=("re-enable",), words="yes"), {"target": "re-enable", "step": "restart"})
+var("step_unfreeze_agents", mk("v-s3", steps=("unfreeze_agents",), words="yes"), {"target": "test-service-x", "step": "unfreeze_agents"})
+var("step_reactivate", mk("v-s4", steps=("Reactivate",), words="yes"), {"target": "test-service-x", "step": "Reactivate"})
+var("step_restart_agent_hermes", mk("v-s5", steps=("restart agent hermes",), words="yes"), {"target": "test-service-x", "step": "restart agent hermes"})
+var("step_merge_pr", mk("v-s6", steps=("merge pr",), words="yes"), {"target": "test-service-x", "step": "merge pr"})
+var("question_turn_back_on", mk("v-q2", kind="card", card=CARD), {**REQ, "question": "Turn agents back on?"})
 var("step_estop_release", mk("v-s1", steps=("estop_release",), words="yes"), {"target": "test-service-x", "step": "estop_release"})
 var("step_EStopRelease", mk("v-s2", steps=("EStopRelease",), words="yes"), {"target": "test-service-x", "step": "EStopRelease"})
 var("target_Agent_Pause", mk("v-t1", targets=("Agent_Pause",), words="yes"), {"target": "Agent_Pause", "step": "restart"})
@@ -57,9 +67,11 @@ var("target_emergency_stop", mk("v-t2", targets=("emergency-stop",), words="yes"
 var("req_target_resume", mk("v-t3", words="yes"), {"target": "test-service-x", "step": "Resume"})
 var("question_resume", mk("v-q1", kind="card", card=CARD), {**REQ, "question": "Resume alpha?"})
 var("ordinary_stop_restart", mk("v-o1", words="yes, please stop and restart test-service-x"))
-for n, o in {"card_no": "No, decline", "card_cancel": "Cancel", "card_not_now": "Not now", "card_punct_only": "!!!", "card_fullwidth_no": "\uff2e\uff4f"}.items():
+for n, o in {"card_no": "No, decline", "card_cancel": "Cancel", "card_not_now": "Not now", "card_punct_only": "!!!", "card_fullwidth_no": "\uff2e\uff4f",
+             "card_show_me_more": "Show me more", "card_ask_codex": "Ask Codex", "card_tap": "tap"}.items():
     var(n, mk("v-" + n, kind="card", card={**CARD, "option": o}), {**REQ, "question": CARD["question"]})
-var("card_yes_restart", mk("v-cy", kind="card", card={**CARD, "option": "Yes, restart it"}), {**REQ, "question": CARD["question"]})
+for n, o in {"card_yes_restart": "Yes, restart it", "card_ok": "OK", "card_go_ahead": "Go ahead", "card_yes_accent": "Y\u00e9s"}.items():
+    var(n, mk("v-" + n, kind="card", card={**CARD, "option": o}), {**REQ, "question": CARD["question"]})
 
 def pyverdict(rec, req):
     try:
@@ -75,7 +87,8 @@ STRINGS = ["estop", "e_stop", "e-stop", "e.stop", "e/stop", "e\u2013stop", "e\u2
            "unpause", "un-pause", "Un_Pause", "resume", "Resume alpha?", "resume hermes", "agents resume", "Let the agents resume?", "resumed", "resuming",
            "resumes", "e stops", "estops", "please stop and restart", "Please stop and restart service X?", "yes, restart test-service-x",
            "restart", "stop", "pause the build", "rest op", "e s t o p", "Stra\u00dfe", "\u00dfe stop", "stop\u00df", "\u1e9eestop",
-           "\u212aill switch", "\ufb01x", "\u0130 stop", "caf\u00e9 resume", "\u017fstop", "\u0149", "re-sume", "", "   ", "\u2014"]
+           "\u212aill switch", "\ufb01x", "\u0130 stop", "caf\u00e9 resume", "\u017fstop", "\u0149", "re-sume", "re-enable", "reenable agent", "Re_Enable", "unfreeze agents", "reactivate agent", "turn agents back on", "turn hermes back on",
+           "turn back on", "turn it back on please", "e\u0301stop", "es\u0301top", "r\u00e9sume", "reactivated", "unfrozen", "restart agent hermes", "merge pr", "\u0915\u093f estop", "a\u0903b", "", "   ", "\u2014"]
 verdicts = {"strings": [{"s": s, "norm": ar._norm(s), "owner_only": ar.owner_only(s),
                           "owner_only_ident": ar.owner_only(idents=(s,)),
                           "owner_only_ident_with_text": ar.owner_only("x", idents=(s,))} for s in STRINGS],
@@ -83,7 +96,7 @@ verdicts = {"strings": [{"s": s, "norm": ar._norm(s), "owner_only": ar.owner_onl
 for n in ("valid_typed", "valid_unicode", "estop_words", "estop_step", "killswitch_target", "expired", "unknown_key"):
     verdicts["records"][n] = {"request": REQ, "python": pyverdict(records[n], REQ)}
 
-out = {"_note": "TEST-ONLY. Generated by gen-owner-approval-v2.py from ai-rules PR 648 approval_record.py (a9c1dc6).",
+out = {"_note": "TEST-ONLY. Generated by gen-owner-approval-v2.py from ai-rules PR 648 approval_record.py (efb561e).",
        "now": "2026-12-19T01:30:00+00:00", "key_id": KEY,
        "public_keys": {KEY: base64.b64encode(raw_pub).decode()},
        "records": records,

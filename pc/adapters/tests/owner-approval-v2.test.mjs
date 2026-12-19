@@ -115,6 +115,8 @@ test("JS verify refusal code equals the Python verify result for every signed va
 test("owner-only variants are refused in words, steps, targets, request and question", () => {
   for (const n of ["words_e_stop_sep", "words_dot_estop", "words_fullwidth", "words_zero_width", "words_emdash", "words_slash",
     "words_endash", "words_agents_resume", "words_resume_hermes", "words_kill_underscore", "words_unpause", "words_agent_pause",
+    "words_re_enable", "words_reenable_agent", "words_unfreeze_agents", "words_reactivate_agent", "words_turn_agents_back_on",
+    "words_e_combining_stop", "target_reenable", "step_unfreeze_agents", "step_reactivate", "question_turn_back_on",
     "step_estop_release", "step_EStopRelease", "target_Agent_Pause", "target_emergency_stop", "req_target_resume", "question_resume"]) {
     assert.equal(v(rec(n), PV.records[n].request).reason, "estop-josh-only", n);
   }
@@ -130,10 +132,22 @@ test("an ordinary 'please stop and restart' record still verifies (Python verifi
 });
 
 test("negated or blank card option is refused with card-not-affirmative; an affirmative one verifies", () => {
-  for (const n of ["card_no", "card_cancel", "card_not_now", "card_punct_only", "card_fullwidth_no"]) {
+  for (const n of ["card_no", "card_cancel", "card_not_now", "card_punct_only", "card_fullwidth_no", "card_show_me_more", "card_ask_codex", "card_tap"]) {
     assert.equal(v(rec(n), PV.records[n].request).reason, "card-not-affirmative", n);
   }
-  assert.equal(v(rec("card_yes_restart"), PV.records.card_yes_restart.request).ok, true);
+  for (const n of ["card_yes_restart", "card_ok", "card_go_ahead", "card_yes_accent"]) assert.equal(v(rec(n), PV.records[n].request).ok, true, n);
+});
+
+test("resume synonyms and combining marks: norm and owner-only match Python; restart agent / merge pr stay relayable", () => {
+  assert.equal(v2Norm("e\u0301stop"), "estop");
+  assert.equal(v2Norm("r\u00e9sume"), "resume");
+  for (const s of ["re-enable", "reenable agent", "unfreeze agents", "reactivate agent", "turn agents back on", "e\u0301stop"]) {
+    assert.equal(ownerOnlyV2([s]), true, s);
+  }
+  for (const s of ["restart agent hermes", "merge pr"]) assert.equal(ownerOnlyV2([s]), PV.strings.find(x => x.s === s).owner_only, s);
+  for (const n of ["words_restart_agent_hermes", "words_merge_pr", "step_restart_agent_hermes", "step_merge_pr"]) {
+    assert.equal(v(rec(n), PV.records[n].request).ok ? null : v(rec(n), PV.records[n].request).reason, PV.records[n].python, n);
+  }
 });
 
 // --- run prompt ---
