@@ -74,3 +74,17 @@ test("slow-regex guard: 100 KB whitespace after UMRN: and 100 KB of a-b- finish 
     assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
   }
 });
+
+test("malformed canonical filter result fails closed with canonical_filter_malformed", () => {
+  for (const bad of [null, undefined, {}, { blocked: "yes" }, { blocked: 1 }, "blocked"]) {
+    const r = checkPaperclipPhiTier("harmless text", { canonicalCheck: () => bad });
+    assert.equal(r.allowed, false, `malformed ${JSON.stringify(bad)} must block`);
+    assert.equal(r.canonicalBlocked, true);
+    assert.deepEqual(r.canonicalReasons, ["canonical_filter_malformed"]);
+    assert.equal(r.reason, "canonical_filter_malformed");
+  }
+  // A well-formed non-blocking result still allows the write.
+  const ok = checkPaperclipPhiTier("harmless text", { canonicalCheck: () => ({ blocked: false, reasons: [] }) });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.reason, "ok");
+});
