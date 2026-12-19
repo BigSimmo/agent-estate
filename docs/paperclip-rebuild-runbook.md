@@ -23,3 +23,9 @@ Verify the scratch environment has a private network namespace before exposing i
 ## Archive verification
 
 The R2 listing and download matched by ETag and size. The encrypted file's SHA-256 was `792db3e1ace741477bcdeba280b25fe466f8c52b8b858b81958ce97ecd3e2ed3`. The agent identity authenticated the complete stream (age exit 0). The gzip tar contained an 84,849,685-byte `paperclip.pgdump` with the PostgreSQL custom-format signature and an `instance/` tree. This check streamed the data through memory. It created no decrypted output file.
+
+## Restore checkpoint
+
+The dump was produced by PostgreSQL 16.16. The first database restore into an isolated PostgreSQL 18.3 cluster completed with `pg_restore --exit-on-error --no-owner --no-privileges` (exit 0). The restored database returned 14 projects, 41 agents, and 948 tasks across all database rows. The latest restored task was created at 07:53:35 UTC. These are storage counts. The live API presented a different view, so the comparison needs a common scope before it can pass.
+
+The first app launch raced package extraction and failed to resolve a module. The runtime needs Node 24 and a completed, locked install before boot.
