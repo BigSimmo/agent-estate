@@ -236,6 +236,8 @@ test('task hygiene reports IDs only and makes no task writes', async (t) => {
     openMissingProjectOrOwner: { count: 3, ids: ['no-project', 'no-owner', 'neither'] },
     recentDoneWithoutProof: { count: 2, ids: ['at-cutoff', 'embedded-marker'] },
     commentChecksUnavailable: ['failed-read', 'partial-comments'],
+    agentsOverWipLimit: [],
+    duplicateFamilies: [['human-owned', 'neither', 'no-owner', 'no-project']],
   });
   for (const id of ['older', 'future', 'no-completion']) {
     assert.ok(!requests.some(([, route]) => route === `/api/issues/${id}/comments`));
@@ -247,6 +249,49 @@ test('task hygiene reports IDs only and makes no task writes', async (t) => {
   assert.equal(disabled.taskHygiene, undefined);
   assert.ok(!requests.some(([, route]) => route.endsWith('?status=done')));
   assert.deepEqual(writes(), []);
+});
+
+test('task hygiene reports duplicate families and agents over the WIP limit, ids only', async (t) => {
+  const task = (id, title, fields) => ({ id, status: 'todo', title, projectId: 'p-main', assigneeAgentId: `solo-${id}`,
+    updatedAt: '2026-12-12T05:19:59Z', ...fields });
+  const issues = [
+    task('dup-a', 'Rotate Secret Widget Alpha [JOSA-1] (copy)'), task('dup-b', 'rotate secret widget alpha'),
+    task('single', 'Unique Singleton Title Zed'),
+    task('def-a', 'Deferred twin title here', { projectId: 'p-deferred' }), task('def-b', 'Deferred twin title here', { projectId: 'p-deferred' }),
+    task('closed-a', 'Closed twin title there', { status: 'done' }), task('closed-b', 'Closed twin title there', { status: 'cancelled' }),
+    task('open-c', 'Closed twin title there'),
+    task('w1', 'Wip one', { assigneeAgentId: 'busy' }), task('w2', 'Wip two', { assigneeAgentId: 'busy', status: 'in_progress' }),
+    task('w3', 'Wip three', { assigneeAgentId: 'busy' }),
+    task('v1', 'Ok one', { assigneeAgentId: 'fine' }), task('v2', 'Ok two', { assigneeAgentId: 'fine', status: 'in_progress' }),
+    task('v3', 'Ok three blocked', { assigneeAgentId: 'fine', status: 'blocked' }),
+  ];
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : issues,
+    '/api/companies/company/projects': [{ id: 'p-main', name: 'Main' }, { id: 'p-deferred', name: 'Deferred' }],
+  };
+  const { options, writes } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.deepEqual(report.taskHygiene.duplicateFamilies, [['dup-a', 'dup-b']]);
+  assert.deepEqual(report.taskHygiene.agentsOverWipLimit, [{ agentId: 'busy', count: 3, taskIds: ['w1', 'w2', 'w3'] }]);
+  const text = JSON.stringify(report.taskHygiene);
+  for (const title of ['Rotate', 'Secret', 'Singleton', 'Wip one', 'Wip two', 'twin']) assert.ok(!text.includes(title), `leaked ${title}`);
+  assert.deepEqual(writes(), []);
+
+  const off = await mockSweep(t, routes);
+  const disabled = await sweepOnce({ ...off.options, automationCheck: false, taskHygieneCheck: false });
+  assert.equal(disabled.taskHygiene, undefined);
+  assert.deepEqual(off.writes(), []);
+});
+
+test('task hygiene skips duplicate families when the project list is unavailable', async (t) => {
+  const issues = [1, 2].map(n => ({ id: `d${n}`, status: 'todo', title: 'Same long title', projectId: 'p', assigneeAgentId: `a${n}`, updatedAt: '2026-12-12T05:19:59Z' }));
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : issues,
+    '/api/companies/company/projects': { statusCode: 503 },
+  });
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.equal(report.taskHygiene.duplicateFamilies, undefined);
+  assert.equal(report.taskHygiene.duplicateFamiliesUnavailable, true);
 });
 
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
