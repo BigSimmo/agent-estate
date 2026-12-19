@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spendPeriod, summarizeSpend, parseRbaRate, publishSpend } from './paperclip-spend-meter.mjs';
+import { spendPeriod, summarizeSpend, parseRbaRate, publishSpend, spendCapAud, spendDocument } from './paperclip-spend-meter.mjs';
 import { railwayReading } from './paperclip-spend-readers.mjs';
 import { formatMorningBrief } from './paperclip-sweeper.mjs';
 
@@ -86,4 +86,31 @@ test('the normal weekday morning brief includes the same spend summary', () => {
   const brief = formatMorningBrief({ issues: [], completed: [], failures: [], agents: [],
     nowMs: Date.parse('2026-12-19T07:00:00+08:00'), spendSummary: summary });
   assert.ok(brief.includes(`## Spend meter\n${summary}\n`));
+});
+
+test('the cap comes from one setting: default 60, env override, junk falls back', async () => {
+  assert.equal(spendCapAud({}), 60);
+  assert.equal(spendCapAud({ PAPERCLIP_SPEND_CAP_AUD: '45' }), 45);
+  for (const junk of ['', 'abc', '0', '-5', 'Infinity', 'NaN']) assert.equal(spendCapAud({ PAPERCLIP_SPEND_CAP_AUD: junk }), 60);
+  const def = makeMeter(40);
+  assert.match(def.summary, /\/ AUD 60\.00\*\*/);
+  assert.match(spendDocument(def), /^<!-- spend-cap-aud=60 -->$/m);
+  const meter = summarizeSpend(period, { Railway: { amounts: [{ amount: 40, currency: 'AUD' }] } }, null, spendCapAud({ PAPERCLIP_SPEND_CAP_AUD: '45' }));
+  assert.match(meter.summary, /\/ AUD 45\.00\*\*/);
+  assert.match(spendDocument(meter), /^<!-- spend-cap-aud=45 -->$/m);
+  assert.match(spendDocument(meter), /^<!-- spend-forecast-aud=40 -->$/m);
+  const alerts = [];
+  const docs = new Map();
+  const call = async (method, route, body) => {
+    if (route.includes('/documents/')) {
+      if (method === 'PUT') docs.set(route, { ...body, key: route.split('/').at(-1) });
+      return { statusCode: docs.has(route) ? 200 : 404, json: docs.get(route) };
+    }
+    if (method === 'POST') { alerts.push(body); return { statusCode: 201 }; }
+    const title = new URL(route, 'http://local').searchParams.get('q');
+    return { statusCode: 200, json: alerts.filter(a => a.title === title).map(a => ({ ...a, projectId: 'p' })) };
+  };
+  await publishSpend({ call, companyPath: '/api/companies/c', issueId: 'hub', projectId: 'p', meter });
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].title, /80% of AUD 45\.00$/);
 });
