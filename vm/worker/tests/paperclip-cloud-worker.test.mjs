@@ -87,8 +87,9 @@ test("origin: with no intake module the run is marked as not Josh's (fail closed
   assert.equal(r.cloud, true);
   assert.equal(r.env.PC_TASK_ORIGIN, "hermes-cloud");
   assert.equal(r.env.PC_TASK_VIA, "paperclip");
-  const viaCrosswalk = await originForLease({ issue: { description: "pc-task-origin: grok" }, intakePath: "/nonexistent/intake.mjs" });
-  assert.equal(viaCrosswalk.env.PC_TASK_VIA, "crosswalk");
+  const marked = await originForLease({ issue: { description: "pc-task-origin: grok" }, intakePath: "/nonexistent/intake.mjs" });
+  assert.equal(marked.env.PC_TASK_VIA, "paperclip");
+  assert.equal(marked.env.PC_TASK_ORIGIN, "hermes-cloud");
 });
 
 test("origin: the intake module decides when present (Josh's own task runs unmarked)", async () => {

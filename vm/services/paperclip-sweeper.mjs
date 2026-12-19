@@ -190,6 +190,34 @@ export function selectWeeklyDoneSpotAudit(issues, nowMs = Date.now(), rng = Math
 // ---------------------------------------------------------------------------
 
 export const OPEN_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
+export const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE = 5;
+export const DEFAULT_CONTINUATION_WINDOW_MS = 6 * HOUR_MS;
+
+export function resolveMaxContinuationsPerIssue(options = {}, env = process.env) {
+  const raw = options.maxContinuationsPerIssue ?? env?.PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_MAX_CONTINUATIONS_PER_ISSUE;
+  return Math.floor(n);
+}
+
+export function countRecentIssueRuns(runs, issueId, windowMs = DEFAULT_CONTINUATION_WINDOW_MS, nowMs = Date.now()) {
+  if (!Array.isArray(runs) || !issueId) return 0;
+  const cutoff = nowMs - Math.max(60_000, Number(windowMs) || DEFAULT_CONTINUATION_WINDOW_MS);
+  let count = 0;
+  for (const r of runs) {
+    const iid = r?.issueId || r?.contextSnapshot?.issueId;
+    if (iid !== issueId) continue;
+    const rawTs = r?.createdAt ?? r?.startedAt ?? r?.finishedAt ?? r?.updatedAt;
+    if (!rawTs) {
+      count += 1;
+      continue;
+    }
+    const ts = typeof rawTs === 'number' ? rawTs : Date.parse(rawTs);
+    if (Number.isFinite(ts) && ts >= cutoff) count += 1;
+  }
+  return count;
+}
 // Interactive seats, agents that must be re-paired first, and paused agents are never auto-woken.
 export const NO_REWAKE_AGENT_NAMES = new Set(['claude-desktop', 'dot', 'grokbot']);
 export const STALE_HOURS = {
@@ -478,6 +506,9 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
 }
 
 
+const ALERT_CLEAR_MS = 30 * 60 * 1000;
+const AGENT_ERROR_TITLE = /^\s*Agent in error:\s*(.+?)\s*$/i;
+
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
 
 function issueLabels(issue) {
@@ -682,7 +713,11 @@ export async function sweepOnce(options = {}) {
     morningBrief: null,
     expiredTests: [],
     testExpiryFailures: [],
+    alertAutoClosed: [],
+    alertAutoCloseFailures: [],
     spotAuditIds: [],
+    continuationCapHit: [],
+    continuationCapFailures: [],
   };
 
   // Expiry is evidence for reconciliation, not authority to release a newer run.
@@ -759,11 +794,18 @@ export async function sweepOnce(options = {}) {
     ? await httpJson(paperclipHost, paperclipPort, 'GET', `/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?limit=200`, authHeaders).catch(() => null)
     : null;
   const lastRunByIssue = new Map();
+  const runsByIssue = new Map();
   const runsJson = runsRes?.json;
   for (const r of (Array.isArray(runsJson) ? runsJson : runsJson?.runs || runsJson?.items || [])) {
     const iid = r?.issueId || r?.contextSnapshot?.issueId;
-    if (iid && !lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    if (!iid) continue;
+    if (!lastRunByIssue.has(iid)) lastRunByIssue.set(iid, r);
+    const list = runsByIssue.get(iid);
+    if (list) list.push(r);
+    else runsByIssue.set(iid, [r]);
   }
+  const maxContinuations = resolveMaxContinuationsPerIssue(options, process.env);
+  const continuationWindowMs = Number(options.continuationWindowMs ?? process.env.PAPERCLIP_CONTINUATION_WINDOW_MS) || DEFAULT_CONTINUATION_WINDOW_MS;
   report.runsChecked = runsRes ? runsRes.statusCode : null; // 200 = latest runs visible for the time-limit rule
 
   const stateFile = options.stateFile ?? process.env.PAPERCLIP_SWEEPER_STATE ?? DEFAULT_STATE_FILE;
@@ -775,13 +817,81 @@ export async function sweepOnce(options = {}) {
   report.rewoken = [];
   report.notified = [];
 
+  // Alert-bridge "Agent in error: X" issues close themselves, with a proof comment, once agent X has been seen
+  // non-error for 30+ minutes across sweeps. The first non-error sighting is kept in sweeper state; any error
+  // sighting resets it. Needs the writer credential; never touches tracking-only issues; dry runs write nothing.
+  const alertClosed = new Set();
+  state.alertClear = state.alertClear || {};
+  for (const issue of issues) {
+    const named = AGENT_ERROR_TITLE.exec(issue.title || '');
+    if (!named || trackingOnly(issue)) continue;
+    const agent = [...agentsById.values()].find((a) => String(a.name || '').toLowerCase() === named[1].toLowerCase());
+    if (!agent) continue;
+    if (agent.status === 'error') { delete state.alertClear[issue.id]; continue; }
+    const since = state.alertClear[issue.id] ?? nowMs;
+    if (!dryRun) state.alertClear[issue.id] = since;
+    if (nowMs - since < ALERT_CLEAR_MS) continue;
+    if (dryRun) { report.alertAutoClosed.push(issue.id); alertClosed.add(issue.id); continue; }
+    try {
+      if (!writerKey) throw new Error('writer credential required');
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const current = await call('GET', route);
+      if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
+      if (current.json?.id !== issue.id || !OPEN_STATUSES.includes(current.json.status) || trackingOnly(current.json)) continue;
+      const proof = `Closed by the sweeper: agent ${agent.name} has reported status "${agent.status}" (not error) ` +
+        `since ${new Date(since).toISOString()} (30+ minutes, checked ${new Date(nowMs).toISOString()}). ` +
+        'Reopen this issue if the alert fires again.';
+      const result = await call('PATCH', route, { status: 'done', comment: proof });
+      if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
+      report.alertAutoClosed.push(issue.id);
+      alertClosed.add(issue.id);
+      delete state.alertClear[issue.id];
+    } catch (error) {
+      report.alertAutoCloseFailures.push({ id: issue.id, reason: /^HTTP \d+$/.test(error.message) ?
+        error.message : writerKey ? 'request failed' : 'writer credential required' });
+    }
+  }
+  for (const id of Object.keys(state.alertClear)) if (!issues.some((i) => i.id === id)) delete state.alertClear[id];
+
   const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
-  const openIds = new Set(issues.map((i) => i.id));
+  const openIds = new Set(issues.filter((i) => !alertClosed.has(i.id)).map((i) => i.id));
   const newEscalations = [];
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
+    if (alertClosed.has(issue.id)) continue;
     if (issue.id === briefIssueId) continue;
+
+    if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
+      const recentRuns = countRecentIssueRuns(runsByIssue.get(issue.id), issue.id, continuationWindowMs, nowMs);
+      if (recentRuns >= maxContinuations) {
+        const identifier = issue.identifier || issue.id;
+        const windowHours = Math.max(1, Math.round(continuationWindowMs / HOUR_MS));
+        const action = `Hard continuation-loop cap hit (${recentRuns} runs in ${windowHours}h, cap ${maxContinuations}); inspect recent runs before resuming.`;
+        if (dryRun) {
+          report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations, dryRun: true });
+        } else {
+          try {
+            const res = await httpJson(
+              paperclipHost,
+              paperclipPort,
+              'PATCH',
+              `/api/issues/${encodeURIComponent(issue.id)}`,
+              authHeaders,
+              { status: 'blocked', unblockDescriptor: { owner: 'board', action } },
+            );
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              report.continuationCapHit.push({ id: issue.id, identifier, runs: recentRuns, cap: maxContinuations });
+            } else {
+              report.continuationCapFailures.push({ id: issue.id, identifier, statusCode: res.statusCode });
+            }
+          } catch (err) {
+            report.continuationCapFailures.push({ id: issue.id, identifier, reason: err?.message || 'patch_failed' });
+          }
+        }
+        continue;
+      }
+    }
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
@@ -1097,7 +1207,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;

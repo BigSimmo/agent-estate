@@ -1,3 +1,5 @@
+import { DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -570,6 +572,29 @@ test('expires only still-open test issues at the 24h boundary with one audit lin
   }), [['PATCH', '/api/issues/title'], ['PATCH', '/api/issues/label']]);
 });
 
+test('auto-closes "Agent in error" alerts only after the agent is non-error for 30 minutes, with a proof comment', async (t) => {
+  const alert = (id, name) => ({ id, title: `Agent in error: ${name}`, status: 'todo', createdAt: '2026-12-19T00:00:00Z' });
+  const agents = [{ id: 'a1', name: 'codex', status: 'idle' }, { id: 'a2', name: 'claude-cli', status: 'error' }];
+  const current = { ok: alert('ok', 'codex'), bad: alert('bad', 'claude-cli') };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [current.ok, current.bad],
+    '/api/companies/company/agents': agents,
+    ...Object.fromEntries(Object.keys(current).map((id) => [`/api/issues/${id}`, ({ method }) => {
+      if (method === 'PATCH') current[id] = { ...current[id], status: 'done' };
+      return current[id];
+    }])),
+  });
+  const nowMs = at('05:20:00');
+  const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+  assert.deepEqual((await sweepOnce({ ...input, nowMs })).alertAutoClosed, []);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 29 * 60 * 1000 })).alertAutoClosed, []);
+  assert.deepEqual(writes(), []);
+  assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 31 * 60 * 1000 })).alertAutoClosed, ['ok']);
+  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
+    [['PATCH', '/api/issues/ok', 'done', true]]);
+});
+
 test('test expiry never cancels a tracking-only issue', async (t) => {
   const held = { id: 'held', title: '[test] sample', status: 'blocked', createdAt: '2026-12-11T05:20:00Z',
     kvLabels: { 'tracking-only': 'true' } };
@@ -580,4 +605,98 @@ test('test expiry never cancels a tracking-only issue', async (t) => {
   const result = await sweepOnce({ ...options, nowMs: at('05:20:00'), writerKey: 'synthetic' });
   assert.deepEqual(result.expiredTests, []);
   assert.deepEqual(writes(), []);
+});
+
+
+test('resolveMaxContinuationsPerIssue respects default, env override, and 0 disable', () => {
+  assert.equal(resolveMaxContinuationsPerIssue({}, {}), DEFAULT_MAX_CONTINUATIONS_PER_ISSUE);
+  assert.equal(resolveMaxContinuationsPerIssue({}, { PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE: '8' }), 8);
+  assert.equal(resolveMaxContinuationsPerIssue({ maxContinuationsPerIssue: 3 }, { PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE: '8' }), 3);
+  assert.equal(resolveMaxContinuationsPerIssue({}, { PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE: '0' }), 0);
+  assert.equal(resolveMaxContinuationsPerIssue({}, { PAPERCLIP_MAX_CONTINUATIONS_PER_ISSUE: 'invalid' }), DEFAULT_MAX_CONTINUATIONS_PER_ISSUE);
+});
+
+test('countRecentIssueRuns counts only runs for the issue inside the rolling window', () => {
+  const now = Date.parse('2026-12-18T02:00:00Z');
+  const runs = [
+    { id: 'r1', issueId: 'iss-1', createdAt: '2026-12-18T01:55:00Z' },
+    { id: 'r2', issueId: 'iss-1', createdAt: '2026-12-18T01:30:00Z' },
+    { id: 'r3', issueId: 'iss-2', createdAt: '2026-12-18T01:25:00Z' },
+    { id: 'r4', issueId: 'iss-1', createdAt: '2026-12-17T18:00:00Z' }, // 8h old -> outside 6h window
+  ];
+  assert.equal(countRecentIssueRuns(runs, 'iss-1', 6 * 3600_000, now), 2);
+});
+
+test('sweepOnce enforces hard per-issue continuation-loop cap and transitions to blocked without wake comments', async (t) => {
+  const now = Date.parse('2026-12-18T02:00:00Z');
+  const patches = [];
+  const comments = [];
+  const loopingIssue = {
+    id: 'iss-loop-1',
+    identifier: 'JOSA-999',
+    title: 'Looping task',
+    status: 'in_progress',
+    priority: 'medium',
+    assigneeAgentId: 'agent-1',
+    updatedAt: '2026-12-18T01:55:00Z',
+  };
+  const recentRuns = [0, 1, 2, 3, 4].map((i) => ({
+    id: `run-${i}`,
+    issueId: 'iss-loop-1',
+    createdAt: new Date(now - i * 600_000).toISOString(),
+  }));
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url.startsWith('/worker-leases/status')) return res.end(JSON.stringify({ activeLeases: [] }));
+      if (req.url.includes('/issues?status=')) return res.end(JSON.stringify([loopingIssue]));
+      if (req.url.includes('/agents')) return res.end(JSON.stringify([{ id: 'agent-1', name: 'hermes-cloud' }]));
+      if (req.url.includes('/heartbeat-runs')) return res.end(JSON.stringify(recentRuns));
+      if (req.method === 'PATCH' && req.url === '/api/issues/iss-loop-1') {
+        patches.push(JSON.parse(body));
+        return res.end(JSON.stringify({ ...loopingIssue, status: 'blocked' }));
+      }
+      if (req.method === 'POST' && req.url.includes('/comments')) {
+        comments.push(JSON.parse(body));
+        return res.end(JSON.stringify({ ok: true }));
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  // Dry run reports cap hit without PATCHing
+  const dryReport = await sweepOnce({
+    paperclipHost: '127.0.0.1', paperclipPort: port,
+    sidecarHost: '127.0.0.1', sidecarPort: port,
+    companyId: 'co-1', nowMs: now, dryRun: true,
+    maxContinuationsPerIssue: 5,
+    state: { rewakes: {}, escalations: {}, pendingNotify: [] },
+    notify: async () => {},
+  });
+  assert.equal(dryReport.continuationCapHit.length, 1);
+  assert.equal(patches.length, 0);
+
+  // Live run transitions to blocked with unblockDescriptor and zero wake comments
+  const liveReport = await sweepOnce({
+    paperclipHost: '127.0.0.1', paperclipPort: port,
+    sidecarHost: '127.0.0.1', sidecarPort: port,
+    companyId: 'co-1', nowMs: now, dryRun: false,
+    maxContinuationsPerIssue: 5,
+    state: { rewakes: {}, escalations: {}, pendingNotify: [] },
+    notify: async () => {},
+  });
+  assert.equal(liveReport.continuationCapHit.length, 1);
+  assert.equal(liveReport.continuationCapHit[0].identifier, 'JOSA-999');
+  assert.equal(patches.length, 1);
+  assert.equal(patches[0].status, 'blocked');
+  assert.equal(patches[0].unblockDescriptor.owner, 'board');
+  assert.match(patches[0].unblockDescriptor.action, /Hard continuation-loop cap hit/);
+  assert.equal(comments.length, 0);
 });

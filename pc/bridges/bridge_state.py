@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS dispatch_state (
     route TEXT,
     paperclip_issue_id TEXT,
     paperclip_identifier TEXT,
-    crosswalk_task_id TEXT,
+    crosswalk_task_id TEXT,  -- UNUSED since Crosswalk retired (Dec 2026); kept to avoid a schema migration
     source_reference TEXT,
     task_url TEXT,
     attempt_count INTEGER NOT NULL DEFAULT 0,

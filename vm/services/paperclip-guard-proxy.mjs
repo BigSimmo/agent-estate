@@ -50,7 +50,7 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/connections(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?trust-rules(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?board-api-keys(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|reject)(?:\/|$)/i,
+  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|chat-approve|reject)(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?agents\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?members\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
@@ -102,10 +102,10 @@ function verifyGithubWebhook(req, rawBody, secret) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {}) {
+function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {}, body, signal) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: upstreamHost, port: upstreamPort, method, path, headers },
+      { hostname: upstreamHost, port: upstreamPort, method, path, headers, signal },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -122,7 +122,7 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {})
       },
     );
     req.on('error', reject);
-    req.end();
+    req.end(body);
   });
 }
 
