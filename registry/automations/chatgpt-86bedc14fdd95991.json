@@ -1,0 +1,6 @@
+{
+  "name": "Watch PR 2500 blockers",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "ChatGPT",
+  "cadence": "FREQ=HOURLY Australia/Perth"
+}

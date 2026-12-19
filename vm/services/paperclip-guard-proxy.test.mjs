@@ -6,7 +6,8 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import {
-  findStoredAssigneeProof, isCompletionProof, storedAssigneeProofRefusal, textHasValidProof,
+  findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
+  textHasValidProof,
 } from './paperclip-ops-common.mjs';
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
@@ -185,4 +186,194 @@ test('guard accepts status-only automation closure only with stored assignment-s
     assert.equal((await close()).status, 409);
   }
   assert.deepEqual(writes, [{ status: 'done' }, { status: 'done' }, { status: 'done' }]);
+});
+
+// JOSA-804 (19 Dec 2026): a comment on a cancelled issue woke the agent and its run report re-blocked it.
+const humanCancel = { action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-19T03:34:34Z', details: { status: 'cancelled' } };
+
+test('terminal status refusal: only the human may change a cancelled/done issue or their latest terminal decision', () => {
+  const agentEvent = { action: 'issue.updated', actorType: 'agent', createdAt: '2026-12-19T03:40:10Z', details: { status: 'blocked' } };
+  assert.equal(terminalStatusRefusal({ status: 'cancelled' }, 'blocked'), 'issue_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'done' }, 'todo'), 'issue_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'cancelled' }, 'cancelled'), null);
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, undefined), null);
+  assert.equal(terminalStatusRefusal(null, 'blocked'), 'issue_status_unverified');
+  // Core moved the cancelled issue to in_progress on the comment wake: the human's cancel still stands.
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [humanCancel, agentEvent]), 'human_terminal_status');
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', null), 'issue_status_unverified');
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', undefined), null);
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [agentEvent]), null);
+  // A later human reopen (to todo) lifts the hold.
+  const reopen = { ...humanCancel, createdAt: '2026-12-19T05:00:00Z', details: { changes: { status: { from: 'cancelled', to: 'todo' } } } };
+  assert.equal(terminalStatusRefusal({ status: 'in_progress' }, 'blocked', [humanCancel, reopen]), null);
+  assert.deepEqual(latestHumanStatusChange([humanCancel, reopen, agentEvent])?.status, 'todo');
+  assert.equal(latestHumanStatusChange([agentEvent]), null);
+});
+
+test('guard refuses agent status changes on cancelled/done issues and lets the board through', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  let issue = { id: 'issue', companyId: 'company', status: 'cancelled', assigneeAgentId: 'agent' };
+  let activity = [humanCancel];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = {};
+    if (req.method === 'PATCH' || req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ method: req.method, path: url.pathname, body: JSON.parse(Buffer.concat(chunks) || '{}') });
+      body = issue;
+    } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
+      body = { id: 'agent' };
+    } else if (url.pathname === '/api/issues/issue/activity') {
+      // The proxy reads activity with the board key, never the agent's own key.
+      if (req.headers.authorization !== 'Bearer board-key-fixture') res.statusCode = 403;
+      else if (activity === null) res.statusCode = 503;
+      body = activity ?? {};
+    } else if (url.pathname === '/api/issues/issue/comments' || url.pathname === '/api/issues/issue/children') {
+      body = [];
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else {
+      res.statusCode = 404;
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const warn = t.mock.method(console, 'warn', () => {});
+  const send = (key, body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  // Agent reopening / re-blocking a cancelled issue is refused with a reason, and logged.
+  const reblock = await send('agent-key', { status: 'blocked', comment: 'Run reported blocked' });
+  assert.equal(reblock.status, 409);
+  assert.deepEqual(await reblock.json().then(({ error, reason, currentStatus }) => ({ error, reason, currentStatus })),
+    { error: 'status_change_refused', reason: 'issue_terminal_status', currentStatus: 'cancelled' });
+  assert.match(warn.mock.calls.at(-1).arguments[0], /refused agent status change on issue issue: issue_terminal_status/);
+  assert.equal((await send('agent-key', { status: 'todo' })).status, 409);
+  assert.equal((await send('agent-key', {}, '/api/issues/issue/checkout', 'POST')).status, 409);
+  issue = { ...issue, status: 'done' };
+  assert.equal((await send('agent-key', { status: 'in_progress' })).status, 409);
+  // A comment-only PATCH (no status) on a terminal issue still goes through.
+  assert.equal((await send('agent-key', { comment: 'note' })).status, 200);
+  // The board may reopen.
+  assert.equal((await send('board-key-fixture', { status: 'todo' })).status, 200);
+
+  // Core moved the cancelled issue to in_progress on the comment wake: the human's cancel still stands.
+  issue = { ...issue, status: 'in_progress' };
+  const afterWake = await send('agent-key', { status: 'blocked' });
+  assert.equal(afterWake.status, 409);
+  assert.equal((await afterWake.json()).reason, 'human_terminal_status');
+  // Activity unreadable: the status field fails closed.
+  activity = null;
+  const unverified = await send('agent-key', { status: 'blocked' });
+  assert.equal(unverified.status, 409);
+  assert.equal((await unverified.json()).reason, 'issue_status_unverified');
+  // Ordinary agent status changes are unaffected.
+  activity = [];
+  assert.equal((await send('agent-key', { status: 'blocked' })).status, 200);
+  assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
+});
+
+// JOSA-1037 (from PR 54): timing-safe keys, no spoofable agent header, board role bound to the owner id.
+async function authHarness(t, serverOptions = {}) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-auth-'));
+  const estopFile = join(dir, 'stop');
+  const seen = [];
+  const upstream = createServer((req, res) => {
+    if (req.method !== 'GET') {
+      seen.push({ method: req.method, url: req.url, headers: req.headers });
+      return res.end('{}');
+    }
+    if (req.url === '/api/me' && req.headers.cookie) {
+      return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+    }
+    res.writeHead(404).end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const warnings = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(' ')); };
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile,
+    automationKey: 'a'.repeat(32), boardKey: 'b'.repeat(32), githubWebhookSecret: '', ...serverOptions,
+  });
+  console.warn = realWarn;
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const call = async (headers = {}, method = 'DELETE', path = '/api/issues/item') => {
+    const r = await fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+      method, headers: { 'content-type': 'application/json', ...headers },
+      body: method === 'GET' ? undefined : '{}',
+    });
+    const text = await r.text();
+    return { status: r.status, text };
+  };
+  return { call, seen, warnings, estopFile };
+}
+
+test('board role is kept for board callers when PAPERCLIP_BOARD_USER_ID is unset (one startup warning)', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  for (const unset of [undefined, '']) {
+    const { call, warnings } = await authHarness(t, { boardUserId: unset });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /PAPERCLIP_BOARD_USER_ID/);
+    assert.equal((await call({ cookie: 'any-user' })).status, 200);
+    assert.equal(warnings.length, 1);
+  }
+});
+
+test('board role needs the owner id when PAPERCLIP_BOARD_USER_ID is set (no warning)', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { call, warnings } = await authHarness(t, { boardUserId: 'owner-1' });
+  assert.equal(warnings.length, 0);
+  assert.equal((await call({ cookie: 'owner-1' })).status, 200);
+  const other = await call({ cookie: 'someone-else' });
+  assert.equal(other.status, 403);
+  assert.match(other.text, /forbidden_non_board_route/);
+});
+
+test('keys compare exactly (timing-safe) and a spoofed agent-id header grants nothing', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { call, seen } = await authHarness(t, { boardUserId: 'owner-1' });
+  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 200);
+  for (const bad of ['b'.repeat(31), 'b'.repeat(33), `${'b'.repeat(31)}c`, '']) {
+    assert.equal((await call({ authorization: `Bearer ${bad}` })).status, 403, bad);
+  }
+  const spoof = await call({ 'x-paperclip-agent-id': 'some-agent' });
+  assert.equal(spoof.status, 403);
+  assert.match(spoof.text, /Caller role 'unknown'/);
+  seen.length = 0;
+  await call({ authorization: `Bearer ${'b'.repeat(32)}`, 'x-paperclip-agent-id': 'some-agent' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].headers['x-paperclip-agent-id'], undefined);
+});
+
+test('ESTOP freezes non-board writes, review-base board access is unchanged, and there is no HTTP clear route', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { writeFileSync } = await import('node:fs');
+  const { call, estopFile } = await authHarness(t, { boardUserId: 'owner-1' });
+  writeFileSync(estopFile, 'synthetic stop');
+  // Clearing the stop is root-only on the VM (see paperclip-ops-common writeEstop); no HTTP path clears it.
+  for (const headers of [{}, { 'x-paperclip-agent-id': 'some-agent' }, { authorization: `Bearer ${'a'.repeat(32)}` }]) {
+    assert.equal((await call(headers, 'POST', '/api/admin/estop/clear')).status, 423);
+  }
+  assert.equal((await call({ cookie: 'someone-else' }, 'POST', '/api/admin/estop/clear')).status, 423);
+  assert.equal((await call({ cookie: 'owner-1' })).status, 200);
+  assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 200);
 });

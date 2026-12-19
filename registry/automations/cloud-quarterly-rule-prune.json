@@ -1,0 +1,23 @@
+{
+  "name": "90-day rule reference scan and single private ai-rules PR proposal; no automatic publication",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/docs/automation-register.json",
+  "checker": {
+    "id": "cloud-quarterly-rule-prune",
+    "aliases": [
+      "b85939a4d266"
+    ],
+    "owner": "hermes",
+    "host": "hermes-cloud",
+    "schedule": {
+      "cron": "30 10 1 1,4,7,10 *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "90-day rule reference scan and single private ai-rules PR proposal; no automatic publication",
+    "maxGapMinutes": 135360,
+    "firstEvidenceDueAt": "2027-01-02T10:30:00+08:00",
+    "evidence": "JOSA-770 agents Last after verified document readback; hermes cron runs b85939a4d266",
+    "status": "active",
+    "undo": "hermes cron pause b85939a4d266"
+  },
+  "checkerOrder": 1
+}

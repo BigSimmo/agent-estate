@@ -1,0 +1,6 @@
+{
+  "name": "\ud83e\udde0 Track psychiatry conferences",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "ChatGPT",
+  "cadence": "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1;BYHOUR=20;BYMINUTE=0;BYSECOND=0 Australia/Perth"
+}

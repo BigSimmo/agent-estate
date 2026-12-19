@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { monitorBackups } from './backup-freshness.mjs';
+
+const now = Date.parse('2026-12-20T00:00:00Z');
+const issueRepo = 'BigSimmo/agent-estate';
+const sources = [
+  { name: 'release backup', repo: 'example/releases', check: 'release' },
+  { name: 'Hermes backup', repo: 'example/commits', check: 'commit', path: 'hermes' },
+  { name: 'retired backup', repo: 'example/retired', check: 'commit', retired: true },
+  { name: 'private backup', repo: 'example/private', check: 'release', private: true },
+];
+
+test('reports freshness, retirement and missing credentials and reconciles one issue per source', async () => {
+  const issues = [
+    { number: 1, title: 'Backup stale: release backup', state: 'open' },
+    { number: 2, title: 'Backup stale: retired backup', state: 'open' },
+  ];
+  const writes = [];
+  let commitDate = '2026-12-18T00:00:00Z';
+  const fetch = async (url, { method, headers, body }) => {
+    const { origin, pathname, searchParams } = new URL(url);
+    assert.equal(origin, 'https://api.github.com');
+    if (pathname === '/repos/example/releases/releases/latest') {
+      assert.equal(headers.Authorization, undefined);
+      return Response.json({ published_at: '2026-12-19T12:00:00Z' });
+    }
+    if (pathname === '/repos/example/commits/commits') {
+      assert.equal(headers.Authorization, undefined);
+      assert.equal(searchParams.get('path'), 'hermes');
+      assert.equal(searchParams.get('per_page'), '1');
+      return Response.json([{ commit: { committer: { date: commitDate } } }]);
+    }
+    if (pathname === '/repos/example/private/releases/latest') {
+      assert.equal(headers.Authorization, 'Bearer mock-backup-read-token');
+      return Response.json({ published_at: '2026-12-19T12:00:00Z' });
+    }
+    assert.equal(headers.Authorization, 'Bearer mock-issues-token');
+    const path = '/repos/' + issueRepo + '/issues';
+    if (pathname === path && method === 'GET') {
+      assert.equal(searchParams.get('state'), 'all');
+      return Response.json(issues);
+    }
+    const update = JSON.parse(body);
+    writes.push([method, pathname, update]);
+    if (pathname === path && method === 'POST') {
+      const issue = { ...update, number: 3, state: 'open' };
+      issues.push(issue);
+      return Response.json(issue, { status: 201 });
+    }
+    assert.equal(method, 'PATCH');
+    const issue = issues.find(({ number }) => pathname === path + '/' + number);
+    assert.ok(issue);
+    return Response.json(Object.assign(issue, update));
+  };
+  const run = backupReadToken => monitorBackups({
+    sources, issueRepo, issueToken: 'mock-issues-token', backupReadToken, now, fetch,
+  });
+  const first = await run();
+  assert.deepEqual(first.map(({ status }) => status), [
+    'fresh', 'stale', 'retired', 'skipped: no token',
+  ]);
+  assert.equal(first[0].ageHours, 12);
+  assert.equal(first[1].ageHours, 48);
+  assert.deepEqual(writes.map(([method]) => method), ['PATCH', 'POST', 'PATCH']);
+  assert.equal(issues[0].state, 'closed');
+  assert.equal(issues[1].state, 'closed');
+  assert.equal(issues[1].state_reason, 'not_planned');
+  assert.equal(issues[2].title, 'Backup stale: Hermes backup');
+
+  // A later stale backup updates the same issue, then recovery closes it.
+  commitDate = '2026-12-18T06:00:00Z';
+  await run();
+  assert.equal(writes.at(-1)[0], 'PATCH');
+  assert.match(issues[2].body, /2026-12-18T06:00:00/);
+  commitDate = '2026-12-18T12:00:00Z';
+  assert.equal((await run())[1].status, 'fresh');
+  assert.equal(issues[2].state, 'closed');
+  commitDate = '2026-12-18T11:00:00Z';
+  assert.equal((await run())[1].status, 'stale');
+  assert.equal(issues[2].state, 'open');
+  assert.equal(writes.filter(([method]) => method === 'POST').length, 1);
+  assert.equal((await run('mock-backup-read-token'))[3].status, 'fresh');
+});
+
+const r2Source = {
+  name: 'hermes-r2', check: 'r2', bucket: 'paperclip-backups', prefix: 'hermes/', maxAgeHours: 36,
+};
+const r2Env = {
+  R2_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
+  R2_ACCESS_KEY_ID: 'mock-access-key',
+  R2_SECRET_ACCESS_KEY: 'mock-secret-key',
+};
+const r2Origin = 'https://' + r2Env.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com';
+
+function listing(dates, nextToken) {
+  const objects = dates.map(date => `<Contents><LastModified>${date}</LastModified></Contents>`).join('');
+  const token = nextToken ? `<NextContinuationToken>${nextToken}</NextContinuationToken>` : '';
+  return new Response(`<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+    <IsTruncated>${Boolean(nextToken)}</IsTruncated>${objects}${token}
+  </ListBucketResult>`);
+}
+
+async function runR2(fetch, env = r2Env) {
+  const [result] = await monitorBackups({
+    sources: [r2Source], issueRepo, issueToken: 'mock-issues-token', now, env, fetch,
+  });
+  return result;
+}
+
+test('R2 selects the newest LastModified across pages and signs the first request', async () => {
+  const requests = [];
+  const result = await runR2(async (url, options) => {
+    if (url.startsWith('https://api.github.com/')) return Response.json([]);
+    requests.push({ url, ...options });
+    return requests.length === 1
+      ? listing(['2026-12-18T00:00:00Z'], 'next+/=&amp;')
+      : listing(['2026-12-19T12:00:00Z', '2026-12-18T12:00:00Z']);
+  });
+  assert.equal(result.status, 'fresh');
+  assert.equal(result.newestAt, '2026-12-19T12:00:00.000Z');
+  assert.equal(result.ageHours, 12);
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  assert.equal(first.url, r2Origin + '/paperclip-backups?encoding-type=url&list-type=2&prefix=hermes%2F');
+  assert.equal(second.url, r2Origin + '/paperclip-backups?continuation-token=next%2B%2F%3D%26&encoding-type=url&list-type=2&prefix=hermes%2F');
+  assert.equal(first.method, 'GET');
+  assert.equal(first.redirect, 'error');
+  assert.ok(first.signal instanceof AbortSignal);
+  assert.equal(first.signal, second.signal);
+  assert.equal(first.headers['x-amz-date'], '20261220T000000Z');
+  // Reference signature generated with botocore 1.45.5 S3SigV4Auth and the fixture above.
+  assert.equal(first.headers.Authorization,
+    'AWS4-HMAC-SHA256 Credential=mock-access-key/20261220/auto/s3/aws4_request, ' +
+    'SignedHeaders=host;x-amz-content-sha256;x-amz-date, ' +
+    'Signature=91495fd17bef2e1218d5bee36986ccb46b95ea9921e75dda80fc3b44e9e99da6');
+  assert.notEqual(second.headers.Authorization, first.headers.Authorization);
+});
+
+for (const [scenario, dates, expectedNewest] of [
+  ['old object', ['2026-12-18T00:00:00Z'], '2026-12-18T00:00:00.000Z'],
+  ['empty prefix', [], null],
+]) {
+  test(`R2 reports a stale ${scenario} and opens a GitHub issue`, async () => {
+    const writes = [];
+    const result = await runR2(async (url, { method, headers, body }) => {
+      if (url.startsWith(r2Origin)) return listing(dates);
+      assert.equal(headers.Authorization, 'Bearer mock-issues-token');
+      if (method === 'GET') return Response.json([]);
+      writes.push(JSON.parse(body));
+      return Response.json({ number: 42 });
+    });
+    assert.equal(result.status, 'stale');
+    assert.equal(result.newestAt, expectedNewest);
+    assert.equal(result.issue, 42);
+    assert.deepEqual(writes, [{
+      title: 'Backup stale: hermes-r2',
+      body: 'Backup source: r2://paperclip-backups/hermes/\n' +
+        `Newest backup: ${expectedNewest ?? 'no objects found'}\nFreshness limit: 36 h.`,
+    }]);
+  });
+}
+
+test('R2 skips when any credential is missing and makes no requests', async () => {
+  for (const key of Object.keys(r2Env)) {
+    let requests = 0;
+    const result = await runR2(async () => { requests++; }, { ...r2Env, [key]: undefined });
+    assert.equal(requests, 0);
+    assert.equal(result.status, 'skipped');
+    assert.equal(result.reason, 'no R2 read credentials');
+  }
+});
+
+test('R2 output excludes credentials, signed headers, and raw provider errors', async () => {
+  const results = [];
+  let authorization;
+  results.push(await runR2(async (_url, { headers }) => {
+    authorization = headers.Authorization;
+    throw new Error(`${authorization} ${Object.values(r2Env).join(' ')}`);
+  }));
+  results.push(await runR2(async () => new Response(Object.values(r2Env).join(' '), { status: 403 })));
+  results.push(await runR2(async () => new Response(Object.values(r2Env).join(' '))));
+  assert.deepEqual(results.map(({ status, error }) => [status, error]), [
+    ['error', 'R2 list request failed'],
+    ['error', 'R2 list returned HTTP 403'],
+    ['error', 'Invalid R2 list response'],
+  ]);
+  const output = JSON.stringify(results);
+  assert.ok(authorization);
+  for (const sensitive of [...Object.values(r2Env), authorization]) assert.ok(!output.includes(sensitive));
+});

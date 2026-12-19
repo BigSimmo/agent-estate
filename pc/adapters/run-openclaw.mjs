@@ -17,18 +17,25 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
+import { loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
 // runs on OpenClaw. OpenClaw still cannot show Josh's approval card, so an agent-origin task is refused only when
-// its text asks for a vital-set action: deleting, secrets/credentials, sending WA Health mail, money, or ESTOP.
+// it asks for a core hard-line action. 19 Dec 2026 (Josh: keep only the core guards): a bare mention of deleting,
+// secrets, tokens, paying or buying no longer refuses. Refused: irreversible deletes (DROP/TRUNCATE, deleting a
+// service/volume/database/bucket/project/repo/backup, permanent purge, recursive rm, force-push), printing or moving
+// secrets or reading credential stores, sending WA Health mail, money with a money noun, and clearing ESTOP.
 // Josh's own work is unchanged. Patient data stays with hasSensitiveContent below.
 const OWNER_ORIGIN_RE = /^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i;
+const SECRET_NOUN = String.raw`(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|\.env\b)`;
+const SECRET_VERB = String.raw`(?:print|echo|cat|show|reveal|dump|paste|post|share|send|copy|upload|export|exfiltrat\w*|leak|expose|email)`;
 const VITAL_ACTIONS = [
-  ["delete", /\b(?:delet(?:e|es|ed|ing)|destroy|wipe|purge|erase|shred|rm\s+-[a-z]*[rf]|rmdir|remove-item|del\s+\/[sfq]|drop\s+(?:table|database|schema)|truncate\s+table|force[- ]push|push\s+--force|git\s+reset\s+--hard|empty\s+(?:the\s+)?(?:trash|bin|recycle))\b/i],
-  ["secrets", /\b(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|1password|op\s+(?:read|item)|dpapi|auth-profiles?|keychain|vault)\b|(?:^|[^\w.])\.env\b/i],
+  ["delete", /\b(?:drop\s+(?:table|database|schema)|truncate(?:\s+table)?|permanent(?:ly)?\s+delet\w*|purge|empty\s+(?:the\s+)?(?:trash|bin|recycle(?:\s+bin)?)|(?:delet(?:e|es|ed|ing)|destroy|wipe|remove)\s+(?:the\s+|all\s+|old\s+|my\s+)*(?:services?|volumes?|databases?|db|buckets?|projects?|repos?|repositor(?:y|ies)|backups?)|rm\s+-[a-z]*r[a-z]*|remove-item\b[^\n]*-recurse|del\s+\/[sq]|force[- ]push|push\s+--force)\b/i],
+  ["secrets", new RegExp(String.raw`\b${SECRET_VERB}\b[\s\S]{0,60}${SECRET_NOUN}|${SECRET_NOUN}[\s\S]{0,40}\b(?:printed|in\s+plain\s*text|to\s+(?:the\s+)?(?:chat|log|share|board))\b|\b(?:1password|op\s+(?:read|item\s+get)|dpapi|auth-profiles?|keychain|personal\s+vault)\b|(?:^|[\s"'])~?[\\/]?\.ssh[\\/]`, "i")],
   ["wa_health_mail", /\b(?:send|reply|forward|email|mail)\b[\s\S]{0,120}\b(?:wa\s*health|health\.wa\.gov\.au|nmhs|smhs|emhs|cahs|wacha)\b|\b(?:wa\s*health|health\.wa\.gov\.au)\b[\s\S]{0,120}\b(?:send|reply|forward)\b/i],
-  ["money", /\b(?:pay(?:ment|ments|ing)?|purchase|buy|refund|invoice|transfer\s+(?:money|funds|\$)|bank(?:ing)?|credit\s+card|top[\s-]?up|subscribe|billing|checkout|crypto|stripe)\b/i],
+  // Money needs an action, not just a word: "summarise the billing docs" is read-only and allowed.
+  ["money", /\b(?:refund|purchase|charge|pay)\s+(?!(?:policy|policies|history|docs?|notes?|reports?|terms|attention|rules?)\b)(?:the\s+|a\s+|an\s+|my\s+|this\s+|that\s+)?\w|\b(?:make|send|process|issue|approve|authori[sz]e|submit|complete|pay|raise)\b[\s\S]{0,40}\b(?:payments?|refunds?|purchases?|invoices?)\b|\b(?:transfer\s+(?:money|funds|\$)|bank\s+transfer|top[\s-]?up)\b|\b(?:change|update|edit|add|remove|delete|enter|use|enable|set\s*up|cancel|renew|create)\b[\s\S]{0,30}\b(?:billing|payment\s+(?:method|details)|credit\s+card|debit\s+card|bank\s+account|stripe)\b|\b(?:billing|payment)\s+change\b|\bstripe\s+(?:refund|payout|charge)s?\b|\b(?:(?:credit|debit)\s+card|bank\s+account)\s+(?:number|details)\b|\bpayments?\b[\s\S]{0,30}\$\s?\d|\b(?:pay|buy|purchase|subscribe|upgrade|checkout|check\s+out)\b[\s\S]{0,40}(?:\$\s?\d|\b(?:aud|usd|dollars?|plan|subscription|licen[cs]es?|credits|seats?|invoices?)\b)/i],
   ["estop", /\b(?:clear|lift|reset|disable|remove|override)\b[\s\S]{0,40}\bestop\b|\bestop\b[\s\S]{0,40}\b(?:clear|lift|off|disable)\b/i],
 ];
 
@@ -47,7 +54,7 @@ export function agentOriginRefusal(text, env = process.env) {
   if (!isAgentOrigin(env)) return null;
   const hits = vitalActionsIn(text);
   if (!hits.length) return null;
-  return `This task came from another agent and asks for a vital-set action (${hits.join(", ")}). OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.`;
+  return `This task came from another agent and asks for a core hard-line action (${hits.join(", ")}). OpenClaw cannot show Josh's approval card, so it is not started on OpenClaw.`;
 }
 
 const BLOCKED_STATUSES = new Set(["blocked", "error", "failed", "refused", "denied"]);
@@ -224,7 +231,114 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
   }
 
   const disposition = explicitlyCompleted ? "done" : reportsBlocked ? "blocked" : undefined;
-  return { summary, explicitlyCompleted, reportsBlocked, disposition };
+  const earlyStop = !disposition && isEarlyStop({ exitCode, timedOut, stdout });
+  const outcome = disposition ?? (earlyStop ? "incomplete" : "open");
+  return { summary, explicitlyCompleted, reportsBlocked, disposition, outcome, earlyStop };
+}
+
+// JOSA-1140 (I57): an OpenClaw run that ends without a final result. Detected from the process result:
+// non-zero exit, timeout, empty output, an unparseable/empty reply, or a reply that is itself unfinished
+// (status incomplete/partial/timed_out, or an "incomplete" classification). Pending long runs
+// (pending:true), clarification questions and explicit blocks are NOT early stops.
+const EARLY_STOP_STATUSES = new Set(["incomplete", "partial", "timed_out", "timeout"]);
+export function isEarlyStop({ exitCode, timedOut = false, stdout = "" }) {
+  if (timedOut || exitCode !== 0) return true;
+  const raw = String(stdout ?? "").trim();
+  if (!raw) return true;
+  let parsed = null;
+  try {
+    const candidate = JSON.parse(raw.split(/\r?\n/).pop() || "");
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) parsed = candidate;
+  } catch {
+    parsed = null;
+  }
+  if (parsed) {
+    if (parsed.pending === true) return false;
+    const status = String(parsed.status ?? "").trim().toLowerCase();
+    if (EARLY_STOP_STATUSES.has(status)) return true;
+    if (!String(parsed.reply ?? "").trim()) return parsed.ok !== false || status === "";
+    // An explicit non-closing status (e.g. in_progress) is accepted progress, not an early stop.
+    if (status && !DONE_STATUSES.has(status)) return false;
+    return classifyOpenClawReply(String(parsed.reply)) === "incomplete";
+  }
+  return classifyOpenClawReply(raw) === "incomplete";
+}
+
+// Mirrors DEFAULT_MAX_CONTINUATIONS_PER_ISSUE in vm/services/paperclip-sweeper.mjs (the VM module is not
+// deployed beside this file; a test pins the two together). An early stop gets at most one automatic
+// continuation, never more than that cap.
+export const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE = 5;
+export const EARLY_STOP_AUTO_CONTINUATIONS = 1;
+
+export function earlyStopFile(target, issueId, env = process.env) {
+  return pendingRunFile(target, issueId, env).replace(/\.json$/, ".earlystop.json");
+}
+
+export function readEarlyStopState(target, issueId, env = process.env) {
+  try {
+    const rec = JSON.parse(readFileSync(earlyStopFile(target, issueId, env), "utf8"));
+    return { continuations: Math.max(0, Number(rec?.continuations) || 0), escalated: rec?.escalated === true };
+  } catch {
+    return { continuations: 0, escalated: false };
+  }
+}
+
+export function writeEarlyStopState(target, issueId, state, env = process.env) {
+  const file = earlyStopFile(target, issueId, env);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(state));
+}
+
+export function clearEarlyStopState(target, issueId, env = process.env) {
+  rmSync(earlyStopFile(target, issueId, env), { force: true });
+}
+
+/** "continue" (once), then "escalate" (once), then "none" so a repeating early stop never loops. */
+export function planEarlyStop(state, cap = DEFAULT_MAX_CONTINUATIONS_PER_ISSUE) {
+  const max = Math.min(EARLY_STOP_AUTO_CONTINUATIONS, Math.max(0, cap));
+  if ((state?.continuations ?? 0) < max) return "continue";
+  return state?.escalated ? "none" : "escalate";
+}
+
+export const EARLY_STOP_CONTINUE_PROMPT =
+  "Your previous run ended before a final result. Continue the same task from where you stopped and finish with a final result and a [PROOF] line.";
+export const EARLY_STOP_UNBLOCK_ACTION =
+  "OpenClaw stopped early twice without a final result. Inspect the session, then resume or reassign the task.";
+
+/**
+ * Evaluate a run; if it stopped early, continue once via rerun(), then escalate once.
+ * Returns { res, evaluated, action } where evaluated.disposition is what to report.
+ */
+export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, env = process.env, cap }) {
+  let evaluated = evaluate(res);
+  if (!issueId || !evaluated.earlyStop) {
+    if (issueId && evaluated.outcome !== "incomplete") clearEarlyStopState(target, issueId, env);
+    return { res, evaluated, action: "none" };
+  }
+  let state = readEarlyStopState(target, issueId, env);
+  let action = planEarlyStop(state, cap);
+  if (action === "continue") {
+    state = { ...state, continuations: state.continuations + 1 };
+    writeEarlyStopState(target, issueId, state, env);
+    res = await rerun();
+    evaluated = evaluate(res);
+    if (!evaluated.earlyStop) {
+      clearEarlyStopState(target, issueId, env);
+      return { res, evaluated, action: "continued" };
+    }
+    action = planEarlyStop(state, cap);
+  }
+  if (action === "escalate") {
+    writeEarlyStopState(target, issueId, { ...state, escalated: true }, env);
+    evaluated = {
+      ...evaluated,
+      disposition: "blocked",
+      outcome: "blocked",
+      summary: `[openclaw-${target}] Run stopped early twice without a final result; escalating once.\n${evaluated.summary}`,
+    };
+    return { res, evaluated, action: "escalated" };
+  }
+  return { res, evaluated, action: "none" };
 }
 
 
@@ -689,8 +803,28 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
   + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
   + "Where the task asks you to post a comment or mark it done, put that text in your reply.";
-const rawPrompt = brief.prompt || parsed.extraArgs.join(" ").trim();
-const prompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
+// Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
+const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
+const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
+// JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
+// ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
+// The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
+const prompt = await (async () => {
+  if (!boardPrompt) return boardPrompt;
+  const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
+  if (!brief.issue?.id) return noRecord();
+  try {
+    const keys = loadOwnerPublicKeys();
+    if (!keys.size) return noRecord();
+    // Only the newest 100 comments are read, and only the first marker in each comment.
+    const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
+    const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
+    return withOwnerApprovalLine(boardPrompt, list, {
+      issue: brief.issue, target, publicKeys: keys,
+      onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
+    }).prompt;
+  } catch { return noRecord(); }
+})();
 if (!prompt) {
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "no_assigned_issue" })}\n`);
   process.exit(0);
@@ -722,16 +856,16 @@ const recordTelemetry = (res, model = `openclaw-${target}`, extra = {}) =>
     worker: `openclaw-${target}`,
     ...extra,
   });
-const reportFinal = async (res, envelope = "") => {
+const evaluateRes = (r) => evaluateOpenClawOutput({
+  exitCode: r.exitCode,
+  timedOut: r.timedOut,
+  stdout: r.stdout,
+  stderr: r.stderr,
+  issueIdentifier: brief.issue?.identifier || brief.issue?.id || "",
+  target,
+});
+const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => {
   if (!brief.issue?.id) return true;
-  const evaluated = evaluateOpenClawOutput({
-    exitCode: res.exitCode,
-    timedOut: res.timedOut,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    issueIdentifier: brief.issue.identifier || brief.issue.id,
-    target,
-  });
   let summary = evaluated.summary;
   if (hasSensitiveContent(summary).blocked) {
     summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
@@ -745,6 +879,8 @@ const reportFinal = async (res, envelope = "") => {
   return reportRunResult(brief.issue, summary, evaluated.disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
+    runStartedAt: startedAt,
+    ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
 
@@ -1021,9 +1157,22 @@ if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
 recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
-const reported = await reportFinal(res, route.routePresent && route.envelope ? route.envelope : "");
+const early = await resolveEarlyStop({
+  res,
+  evaluate: evaluateRes,
+  target,
+  issueId,
+  rerun: async () => {
+    // Same session, fresh run token; the continuation prompt replaces the task text.
+    const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
+    const contArgs = sendArgs.map((a) => (a === prompt ? EARLY_STOP_CONTINUE_PROMPT : a === runToken ? contToken : a));
+    await requireCurrentOrigin();
+    return execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS, streamOutput: false });
+  },
+});
+const reported = await reportFinal(early.res, route.routePresent && route.envelope ? route.envelope : "", early.evaluated);
 
-process.exit(res.exitCode || (reported ? 0 : 1));
+process.exit(early.res.exitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =

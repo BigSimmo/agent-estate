@@ -67,6 +67,12 @@ This repository is the reviewable source snapshot. Merging a pull request update
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
 
+## Sweeper outside watch (deploy day)
+
+Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
+
+Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+
 ## Completion evidence deployment
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
@@ -84,6 +90,26 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 - **Install (an agent may do this without asking Josh, 19 Dec 2026 rule: back up the supervisor and any existing guard first, note the one-step undo, verify, and record it in the ledger; pick a quiet moment, outside 21:00-07:00 AWST):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. Undo: restore the backed-up `supervisor.py`, remove `estop-guard.cjs`, and restart the task. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
 - **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
 - **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.
+
+## Human status decisions are final for agents (JOSA-804, 19 Dec 2026)
+
+A board user cancelled JOSA-804 with a comment; the comment woke the assigned agent, Paperclip core moved
+the issue to `in_progress` for that run, and the run report set it back to `blocked`. Three layers now stop this:
+
+- **Guard proxy** (`vm/services/paperclip-guard-proxy.mjs`): a non-board key (agent or automation) cannot change
+  the `status` of a `cancelled`/`done` issue, cannot override a board user's latest `cancelled`/`done` decision
+  (read from the issue activity with the board key), and cannot check out a `cancelled`/`done` issue. Refusals are HTTP 409
+  `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
+  change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
+- **Run reports** (`pc/adapters/paperclip-run-helper.mjs` `reportRunResult`): before writing `blocked`, `done` or
+  `in_review`, the adapter reads the issue activity. If a board user's latest status decision is `cancelled`/`done`,
+  or a board user changed the status after the run started, the result is posted as a comment only. A server or
+  network error on the activity read blocks only the `blocked` write; a 401/403/404 leaves the check to the proxy.
+- **Comment wakes**: waking the assignee on a comment, and moving a cancelled issue to `in_progress` for that run,
+  is Paperclip core behaviour, not code in this repository. The lease sidecar already admits only `todo` issues
+  (legacy claims) or `in_progress` server-created runs, so it never checks out a cancelled/done issue itself; the
+  two layers above keep the human's decision. A core-reopened issue can still be left `in_progress` until a
+  board user or the sweeper tidies it.
 
 ## Import exclusions
 

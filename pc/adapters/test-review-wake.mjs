@@ -59,10 +59,10 @@ test("refused for another run, status, wake reason, company or stage type", () =
   assert.equal(isOwnReviewWake(null, WAKE), false);
 });
 
-test("preamble names the task and both decisions, and keeps hard lines with Josh", () => {
+test("preamble names the task and both decisions, and allows merges and deploys, keeping only core hard lines with Josh", () => {
   const text = reviewerPreamble(reviewIssue());
   assert.match(text, /REVIEWER of JOSA-549/);
   assert.match(text, /"status":"done"/);
   assert.match(text, /"status":"in_progress"/);
-  assert.match(text, /hard lines still need Josh/);
+  assert.match(text, /Merges and deploys are allowed; only core hard lines .* need Josh/);
 });

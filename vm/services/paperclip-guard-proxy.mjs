@@ -8,7 +8,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
-  storedAssigneeProofRefusal, isCompletionProof,
+  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
@@ -22,7 +22,14 @@ const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
-const PROJECT_CACHE_TTL_MS = 30_000;
+
+// Constant-time key comparison (JOSA-1037, from PR 54). Length is not secret; the content is.
+function matchesKey(token, key) {
+  if (!token || !key) return false;
+  const presented = Buffer.from(token);
+  const expected = Buffer.from(key);
+  return presented.length === expected.length && timingSafeEqual(presented, expected);
+}
 
 // Exact isApprovalReviewComment semantics from @paperclipai/server routes/issues.js:1202-1219
 const APPROVAL_NEGATION_REGEX =
@@ -45,14 +52,8 @@ export function isApprovalReviewComment(body) {
 }
 
 const RESTRICTED_NON_BOARD_PATTERNS = [
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/policies(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/profiles(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?tools\/connections(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?trust-rules(?:\/|$)/i,
   /^\/(?:api\/)?(?:companies\/[^/]+\/)?board-api-keys(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?approvals\/[^/]+\/(?:approve|chat-approve|reject)(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?agents\/[^/]+\/permissions(?:\/|$)/i,
-  /^\/(?:api\/)?(?:companies\/[^/]+\/)?members\/[^/]+\/permissions(?:\/|$)/i,
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
@@ -162,7 +163,6 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
   const fwdHeaders = {};
   if (reqHeaders.authorization) fwdHeaders.authorization = reqHeaders.authorization;
   if (reqHeaders.cookie) fwdHeaders.cookie = reqHeaders.cookie;
-  if (reqHeaders['x-paperclip-agent-id']) fwdHeaders['x-paperclip-agent-id'] = reqHeaders['x-paperclip-agent-id'];
 
   const [issueRes, commentsRes, childrenRes] = await Promise.all([
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}`, fwdHeaders),
@@ -188,27 +188,6 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
         : [];
 
   return { issue, comments, children, issueStatus: issueRes.statusCode };
-}
-
-function hasNonSelfPendingReviewPolicy(issue, caller) {
-  if (!issue || issue.status === 'in_review') return false;
-  const policy = issue.executionPolicy;
-  if (!policy || !Array.isArray(policy.stages)) return false;
-
-  const completed = new Set(issue.executionState?.completedStageIds ?? []);
-  const nextStage = policy.stages.find(
-    (s) => s && !completed.has(s.id) && (s.type === 'review' || s.type === 'approval'),
-  );
-  if (!nextStage) return false;
-
-  const participants = Array.isArray(nextStage.participants) ? nextStage.participants : [];
-  if (participants.length === 0) return false;
-
-  return participants.some((p) => {
-    if (caller.agentId && p.agentId) return p.agentId !== caller.agentId;
-    if (caller.userId && p.userId) return p.userId !== caller.userId;
-    return true;
-  });
 }
 
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
@@ -283,6 +262,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
   delete headers.host;
   // Strip spoofable actor headers before forwarding upstream
   delete headers['x-paperclip-actor-role'];
+  delete headers['x-paperclip-agent-id'];
   delete headers['x-github-webhook-verified'];
 
   if (rawBody.length > 0) {
@@ -327,129 +307,21 @@ export function createGuardProxyServer(userOptions = {}) {
     upstreamPort: userOptions.upstreamPort ?? DEFAULT_UPSTREAM_PORT,
     automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
     estopFile: userOptions.estopFile ?? estopFile(),
+    boardUserId: userOptions.boardUserId ?? process.env.PAPERCLIP_BOARD_USER_ID ?? '',
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
   };
 
+  // The board role is bound to the owner's user id when PAPERCLIP_BOARD_USER_ID is set. When it is unset the
+  // previous behaviour (any signed-in user is board) is kept, so nothing is locked out, and we say so once.
+  if (!opts.boardUserId) {
+    console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is not set: any signed-in user is treated as board. ' +
+      'Set it to the owner user id to restrict the board role.');
+  }
+
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
   const meCache = new Map();
-  // Short-lived cache for :3100 project metadata (visibility / privacy check)
-  const projectCache = new Map();
-
-  async function fetchProjectInfo(projectId, companyId, reqHeaders) {
-    if (!projectId) return null;
-    const now = Date.now();
-    const cached = projectCache.get(projectId);
-    if (cached && cached.expiresAt > now) {
-      return cached.project;
-    }
-
-    const fwdHeaders = {};
-    if (opts.automationKey) {
-      fwdHeaders.authorization = `Bearer ${opts.automationKey}`;
-    } else {
-      if (reqHeaders?.authorization) fwdHeaders.authorization = reqHeaders.authorization;
-      if (reqHeaders?.cookie) fwdHeaders.cookie = reqHeaders.cookie;
-    }
-
-    try {
-      const single = await upstreamRequest(
-        opts.upstreamHost,
-        opts.upstreamPort,
-        'GET',
-        `/api/projects/${encodeURIComponent(projectId)}`,
-        fwdHeaders,
-      );
-      if (single.statusCode < 400 && single.json && typeof single.json === 'object' && single.json.id) {
-        const proj = single.json.project || single.json;
-        projectCache.set(proj.id, { project: proj, expiresAt: now + PROJECT_CACHE_TTL_MS });
-        return proj;
-      }
-      if (companyId) {
-        const listRes = await upstreamRequest(
-          opts.upstreamHost,
-          opts.upstreamPort,
-          'GET',
-          `/api/companies/${encodeURIComponent(companyId)}/projects`,
-          fwdHeaders,
-        );
-        const list = Array.isArray(listRes.json)
-          ? listRes.json
-          : Array.isArray(listRes.json?.projects)
-            ? listRes.json.projects
-            : [];
-        for (const p of list) {
-          if (p && p.id) {
-            projectCache.set(p.id, { project: p, expiresAt: now + PROJECT_CACHE_TTL_MS });
-          }
-        }
-        return projectCache.get(projectId)?.project || null;
-      }
-    } catch {
-      // Fail open to upstream Paperclip authorization if project lookup cannot be completed.
-    }
-    return null;
-  }
-
-  async function inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, existingIssue = null) {
-    if (!bodyObj || typeof bodyObj !== 'object') return null;
-
-    const createMatch =
-      method === 'POST' && pathname.match(/^\/(?:api\/)?(?:companies\/([^/]+)\/)?issues$/i);
-    const patchMatch =
-      method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
-    if (!createMatch && !patchMatch) return null;
-
-    const hasProjectField = bodyObj.projectId !== undefined || bodyObj.project_id !== undefined;
-    const hasAssigneeField =
-      bodyObj.assigneeAgentId !== undefined || bodyObj.assignee_agent_id !== undefined;
-    if (patchMatch && !hasProjectField && !hasAssigneeField) return null;
-
-    const effectiveProjectId = hasProjectField
-      ? bodyObj.projectId ?? bodyObj.project_id
-      : existingIssue?.projectId ?? existingIssue?.project_id ?? null;
-    const effectiveAssigneeAgentId = hasAssigneeField
-      ? bodyObj.assigneeAgentId ?? bodyObj.assignee_agent_id
-      : existingIssue?.assigneeAgentId ?? existingIssue?.assignee_agent_id ?? null;
-
-    if (!effectiveProjectId || !effectiveAssigneeAgentId) return null;
-
-    const companyId =
-      (createMatch && createMatch[1] ? decodeURIComponent(createMatch[1]) : null) ??
-      bodyObj.companyId ??
-      bodyObj.company_id ??
-      existingIssue?.companyId ??
-      existingIssue?.company_id ??
-      null;
-
-    const project = await fetchProjectInfo(String(effectiveProjectId), companyId ? String(companyId) : null, reqHeaders);
-    if (!project || project.visibility !== 'private') return null;
-
-    const members = Array.isArray(project.accessMembers)
-      ? project.accessMembers
-      : Array.isArray(project.members)
-        ? project.members
-        : null;
-    const agentIdStr = String(effectiveAssigneeAgentId);
-    const hasAccess = Boolean(
-      members &&
-        members.some((m) => m === agentIdStr || m?.agentId === agentIdStr || m?.id === agentIdStr),
-    );
-    if (hasAccess) return null;
-
-    return {
-      status: 422,
-      payload: {
-        error: 'private_project_agent_blocked',
-        projectId: String(effectiveProjectId),
-        projectName: project.name || null,
-        assigneeAgentId: agentIdStr,
-        suggestedProject: 'Agent Ops',
-        message: `Cannot assign agent to private project "${project.name || effectiveProjectId}" (agent has no access). Use an open project such as "Agent Ops" or leave unassigned.`,
-      },
-    };
-  }
 
   async function resolveCaller(req, rawBody) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
@@ -461,16 +333,16 @@ export function createGuardProxyServer(userOptions = {}) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
 
     // (b) Dedicated automation key
-    if (opts.automationKey && token && token === opts.automationKey) {
+    if (matchesKey(token, opts.automationKey)) {
       return { role: 'paperclip-automation', agentId: null, userId: 'paperclip-automation' };
     }
-    if (opts.boardKey && token && token === opts.boardKey) {
+    if (matchesKey(token, opts.boardKey)) {
       return { role: 'board', agentId: null, userId: 'board' };
     }
 
     // (c) Better Auth cookie / token lookup via :3100 /api/me (never trust X-Paperclip-Actor-Role!)
     const cookie = String(req.headers.cookie || '');
-    const cacheKey = `${auth}|${cookie}`;
+    const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
       const cached = meCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
@@ -505,7 +377,8 @@ export function createGuardProxyServer(userOptions = {}) {
         if (meRes.statusCode === 200 && meRes.json && typeof meRes.json === 'object') {
           const me = meRes.json;
           let caller;
-          if (me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true) {
+          const boardShaped = me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true;
+          if (boardShaped && (!opts.boardUserId || (me.userId || me.id) === opts.boardUserId)) {
             caller = { role: 'board', agentId: null, userId: me.userId || me.id || 'board' };
           } else if (me.actorType === 'agent' || me.agentId) {
             caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
@@ -520,31 +393,47 @@ export function createGuardProxyServer(userOptions = {}) {
       }
     }
 
-    const agentId = req.headers['x-paperclip-agent-id']
-      ? String(req.headers['x-paperclip-agent-id'])
-      : null;
-    return {
-      role: agentId ? 'agent' : 'unknown',
-      agentId,
-      userId: null,
+    // X-Paperclip-Agent-Id is client-supplied and never establishes identity.
+    return { role: 'unknown', agentId: null, userId: null };
+  }
+
+  function terminalStatusResponse(issueId, caller, reason, currentStatus, requested) {
+    const who = caller.agentId || caller.role;
+    console.warn(`[paperclip-guard-proxy] refused ${who} status change on issue ${issueId}: ${reason} ` +
+      `(current=${currentStatus ?? 'unknown'}, requested=${requested})`);
+    const messages = {
+      issue_terminal_status: 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
+      human_terminal_status: 'A board user last set this issue to cancelled or done. Only a board user can change its status now; post a comment instead.',
+      issue_status_unverified: 'The issue status could not be verified, so the status change was not applied. Retry or post a comment instead.',
     };
+    return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
+  }
+
+  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller) {
+    let reason = terminalStatusRefusal(issue, requestedStatus);
+    if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
+      // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
+      const fwd = {};
+      if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
+      else {
+        if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
+        if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
+      }
+      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
+      const events = res?.statusCode === 200
+        ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
+        : null;
+      reason = terminalStatusRefusal(issue, requestedStatus, events);
+    }
+    return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;
   }
 
   async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
-    const createIssueMatch =
-      method === 'POST' && pathname.match(/^\/(?:api\/)?(?:companies\/[^/]+\/)?issues$/i);
-    if (createIssueMatch && bodyObj && typeof bodyObj === 'object') {
-      const privErr = await inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, null);
-      if (privErr) return privErr;
-    }
-
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
-
-      const privErr = await inspectPrivateProjectAssignment(method, pathname, bodyObj, reqHeaders, ctx.issue);
-      if (privErr) return privErr;
 
       const existingChat =
         ctx.issue?.originating_chat ?? ctx.issue?.metadata?.originating_chat ?? null;
@@ -591,9 +480,6 @@ export function createGuardProxyServer(userOptions = {}) {
               },
             };
           }
-          if (hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
-            return { status: 422, payload: { error: 'pending_issue_review' } };
-          }
           // The live API exposes children through the company list, not the legacy children route.
           const { companyId, id } = ctx.issue;
           if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
@@ -615,10 +501,28 @@ export function createGuardProxyServer(userOptions = {}) {
               (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
             return { status: 409, payload: { error: 'issue_changed_during_close' } };
           }
-        } else if (!hasNonSelfPendingReviewPolicy(ctx.issue, caller)) {
+        } else {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
+      }
+
+      // JOSA-804: only a board user may change the status of a cancelled/done issue, or override a
+      // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
+      // Fails closed for the status field only: if the issue or its activity cannot be read, the
+      // status change is refused (409) and the agent can retry or comment instead.
+      if (caller.role !== 'board' && Object.hasOwn(bodyObj, 'status')) {
+        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+        if (refusal) return refusal;
+      }
+    }
+
+    const checkoutMatch = method === 'POST' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/checkout$/i);
+    if (checkoutMatch && caller.role !== 'board') {
+      const issueId = decodeURIComponent(checkoutMatch[1]);
+      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+      if (ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
+        return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
     }
 
@@ -752,13 +656,6 @@ export function createGuardProxyServer(userOptions = {}) {
         if (parsedBody.method === 'tools/call') {
           const toolName = String(parsedBody.params?.name || '');
           const args = parsedBody.params?.arguments || {};
-
-          if (caller.role !== 'board' && toolName === 'paperclipApprovalDecision') {
-            return sendJson(res, 403, {
-              error: 'forbidden_mcp_approval_decision',
-              message: 'Non-board callers cannot invoke paperclipApprovalDecision',
-            });
-          }
 
           // Inspect paperclipApiRequest / API-wrapping MCP tools
           if (toolName === 'paperclipApiRequest' && typeof args.path === 'string') {
