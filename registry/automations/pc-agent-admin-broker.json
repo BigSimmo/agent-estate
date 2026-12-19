@@ -16,5 +16,5 @@
     "undo": "Unregister-ScheduledTask AgentAdminBroker (install-admin-broker.ps1 -Remove)",
     "source": "ai-rules scripts/admin-broker/install-admin-broker.ps1"
   },
-  "checkerOrder": 19
+  "checkerOrder": 21
 }

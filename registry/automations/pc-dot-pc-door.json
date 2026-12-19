@@ -16,5 +16,5 @@
     "undo": "Disable-ScheduledTask 'Dot PC Door' or set ESTOP",
     "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
   },
-  "checkerOrder": 22
+  "checkerOrder": 24
 }

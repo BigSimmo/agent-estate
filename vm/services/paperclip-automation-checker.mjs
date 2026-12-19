@@ -224,7 +224,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
 
 /**
  * One check pass. `call(method, route, body)` is the sweeper's Paperclip caller.
- * `issues` are the sweeper's open issues. Returns a report; never throws for a single failed write.
+ * `issues` includes prior alerts, including closed records. Returns a report; never throws for a single failed write.
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS }) {
@@ -298,12 +298,22 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
   const agents = [...agentsById.values()];
-  const existing = new Map();
+  const existing = new Map(), previous = new Map(), duplicates = new Set();
   for (const issue of issues) {
-    if (String(issue.title || '').startsWith(STALE_TITLE_PREFIX) && OPEN.includes(issue.status)) {
-      const id = issue.title.slice(STALE_TITLE_PREFIX.length);
-      if (!existing.has(id)) existing.set(id, issue);
+    if (!String(issue.title || '').startsWith(STALE_TITLE_PREFIX)) continue;
+    const id = issue.title.slice(STALE_TITLE_PREFIX.length);
+    if (OPEN.includes(issue.status)) {
+      if (existing.has(id) && existing.get(id).id !== issue.id) duplicates.add(id);
+      existing.set(id, issue);
+    } else if (['done', 'cancelled'].includes(issue.status) &&
+               (!previous.has(id) || issue.issueNumber > previous.get(id).issueNumber)) {
+      previous.set(id, issue);
     }
+  }
+  // Do not pick a winner or close either live duplicate without owner confirmation.
+  for (const id of duplicates) {
+    existing.delete(id);
+    report.failures.push({ id, reason: 'duplicate open alerts require confirmation' });
   }
   const write = async (kind, id, fn) => {
     if (dryRun) { report[kind].push(id); return; }
@@ -316,6 +326,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
 
   for (const entry of results) {
     const job = byId.get(entry.id);
+    if (duplicates.has(entry.id)) continue;
     const open = existing.get(entry.id);
     if (entry.state === 'stale') {
       report.stale.push(entry.id);
@@ -327,12 +338,23 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         await write('updated', entry.id, async () =>
           ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, { description: body })));
       } else {
+        const prior = previous.get(entry.id);
+        if (prior) {
+          if (prior.status !== 'done' || !prior.projectId || !prior.description?.startsWith(`Automation \`${entry.id}\` has no fresh evidence.`)) {
+            report.failures.push({ id: entry.id, reason: 'prior alert needs review' });
+            continue;
+          }
+          await write('updated', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(prior.id)}`,
+            { status: 'todo', description: body })));
+          continue;
+        }
+        if (!projectId?.trim()) { report.failures.push({ id: entry.id, reason: 'project required' }); continue; }
         // Cap new issues per pass so a bad evidence feed can't flood the board.
         if (report.created.length >= MAX_CREATES_PER_PASS) { report.failures.push({ id: entry.id, reason: 'create cap reached' }); continue; }
         const owner = agents.find((a) => String(a.name || '').toLowerCase() === String(job.owner || '').toLowerCase());
         await write('created', entry.id, async () => ok(await call('POST', `${companyPath}/issues`, {
           title: staleIssueTitle(entry.id), description: body, status: 'todo', priority: 'medium',
-          ...(projectId ? { projectId } : {}), ...(owner ? { assigneeAgentId: owner.id } : {}),
+          projectId, ...(owner ? { assigneeAgentId: owner.id } : {}),
         })));
       }
     } else if (open && entry.state !== 'awaiting-first-evidence') {

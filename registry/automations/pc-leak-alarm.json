@@ -16,5 +16,5 @@
     "undo": "Unregister-ScheduledTask -TaskName 'Josh leak alarm'",
     "source": "ai-rules tools/leak-alarm/install.ps1"
   },
-  "checkerOrder": 21
+  "checkerOrder": 23
 }

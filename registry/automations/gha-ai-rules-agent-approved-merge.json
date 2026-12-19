@@ -5,7 +5,7 @@
     "id": "gha-ai-rules-agent-approved-merge",
     "aliases": [
       "b9a66de91059aaa6",
-      "GitHub \u00b7 ai-rules b9a66de91059aaa6"
+      "GitHub · ai-rules b9a66de91059aaa6"
     ],
     "owner": "github-actions",
     "host": "github-actions",
@@ -20,5 +20,5 @@
     "undo": "Disable the workflow in the ai-rules Actions tab or revert the schedule line",
     "source": "ai-rules .github/workflows/agent-approved-merge.yml"
   },
-  "checkerOrder": 16
+  "checkerOrder": 18
 }

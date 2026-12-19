@@ -16,5 +16,5 @@
     "undo": "Unregister-ScheduledTask 'Library cloud sync'",
     "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; install is conditional on a first -Apply run, installed state unverified"
   },
-  "checkerOrder": 26
+  "checkerOrder": 28
 }

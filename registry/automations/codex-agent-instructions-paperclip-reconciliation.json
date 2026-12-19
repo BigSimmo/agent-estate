@@ -5,7 +5,7 @@
     "id": "codex-agent-instructions-paperclip-reconciliation",
     "aliases": [
       "ac8bf97f37f3a215",
-      "Agent instructions \u00b7 Paperclip reconciliation"
+      "Agent instructions · Paperclip reconciliation"
     ],
     "owner": "codex",
     "host": "codex-automation",
@@ -20,5 +20,5 @@
     "undo": "Pause the automation in Codex app > Automations",
     "source": "seen on PC 19 Dec 2026"
   },
-  "checkerOrder": 3
+  "checkerOrder": 5
 }

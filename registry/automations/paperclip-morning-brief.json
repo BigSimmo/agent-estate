@@ -16,5 +16,5 @@
     "undo": "Unset PAPERCLIP_DAILY_BRIEF_ISSUE_ID for the sweeper",
     "source": "vm/services/paperclip-sweeper.mjs"
   },
-  "checkerOrder": 12
+  "checkerOrder": 14
 }

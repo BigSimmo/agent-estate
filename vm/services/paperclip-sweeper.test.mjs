@@ -707,7 +707,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
     task('1', { assigneeUserId: 'josh', kvLabels: { recommended: 'Approve this draft' }, description: 'Private raw description' }),
     task('15', { kvLabels: { needs: 'josh' }, description: 'Recommended answer: Leaky free text' }),
     task('16', { kvLabels: { needs: 'josh', recommended: 'x'.repeat(300) } }),
-    task('2', { status: 'blocked', unblockDescriptor: { owner: 'board' }, updatedAt: '2026-12-06T00:00:00Z' }),
+    task('2', { status: 'blocked', labels: [{ name: 'needs-josh' }], kvLabels: { josh_ask: 'Choose a destination.' }, updatedAt: '2026-12-06T00:00:00Z' }),
     ...['3', '4', '5', '6'].map((id) => task(id, { kvLabels: { needs: 'josh' } })),
     task('8', { assigneeUserId: 'other-user', blockedByIssueIds: ['2', '2'] }),
     task('9', { labels: [{ name: 'deferred' }], kvLabels: { revisit: '2026-12-13' }, blockedByIssueIds: ['2'] }),
@@ -739,7 +739,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.equal(first.morningBrief, preview.morningBrief);
   assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
   const body = first.morningBrief;
-  assert.match(body, /Needs you\n1\. JOSA-2/);
+  assert.match(body, /Needs you\n1\. JOSA-2.*Choose a destination/);
   assert.match(body, /Recommended answer: Approve this draft/);
   assert.match(body, /\d+ more/);
   assert.doesNotMatch(body, /Leaky free text/);

@@ -133,10 +133,18 @@ export function collectPayloadText(value, keyPath = [], out = []) {
   return out;
 }
 
+// Admin comments carry random v1-v8 UUIDs (run, issue and company ids) and JOSA-nnn task ids. A UUID segment such as
+// "a1234567" looks like a bare UMRN (letter + 7 digits), so those two shapes are removed before the BARE check only.
+// The labelled check still sees the full text, and a bare UMRN outside a well-formed UUID is still caught.
+const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
+// A short git commit id (letter + 7 digits) is NOT exempted: it cannot be told apart from a real lowercase UMRN next to a
+// name, so it stays blocked (review of PR 112). Write commit ids with more than 8 characters or in a code field.
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
-  return BARE_UMRN_RE.test(text) || LABELLED_UMRN_RE.test(text);
+  const bareText = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
+  return BARE_UMRN_RE.test(bareText) || LABELLED_UMRN_RE.test(text);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case

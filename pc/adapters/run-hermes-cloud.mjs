@@ -283,7 +283,8 @@ export async function reportCloudResult(brief, {
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
-  const evidence = received && correlated && !stale && !isAckOnlyIssue(brief.issue) && completionProof(reply);
+  const evidence = received && correlated && !stale && brief.issue &&
+    !isAckOnlyIssue(brief.issue) && !hasSensitiveContent(reply).blocked && completionProof(reply, brief.issue);
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
   // The plan a result belongs to, so a later HTTP 409 for the same plan key can find this run (JOSA-306).
   const forPlan = runId && /^[A-Za-z0-9-]+$/.test(originalPlan || "") ? ` for plan ${originalPlan}` : "";
@@ -435,7 +436,7 @@ export function waitingNote(event, issueIdentifier, reason) {
   return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${how}`;
 }
 
-async function main() {
+export async function runHermesCloud() {
   const parsed = parseWrapperArgs();
 
   if (parsed.helpOnly) {
@@ -628,8 +629,7 @@ async function main() {
   } = process.env;
   const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
-      "Only include a standalone [PROOF] command=... exit_code=0 or verified_at=... line ending with scope=assignment for verified work that fulfills the entire issue. " +
-      "An acknowledgement, preflight or dispatch receipt is not completion evidence. " +
+      "Use the assignment's [PROOF] format below. An acknowledgement, preflight or dispatch receipt is diagnostic only. " +
       "Do not post comments, wake agents, or change this Paperclip issue through another route.\n\n" + prompt
     : prompt;
 
@@ -887,5 +887,5 @@ const isDirectRun =
   path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
 
 if (isDirectRun) {
-  await main();
+  await runHermesCloud();
 }

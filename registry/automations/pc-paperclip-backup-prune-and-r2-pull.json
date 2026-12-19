@@ -20,5 +20,5 @@
     "undo": "unknown",
     "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1"
   },
-  "checkerOrder": 28
+  "checkerOrder": 30
 }

@@ -16,5 +16,5 @@
     "undo": "Set PAPERCLIP_AUTOMATION_CHECK=off for the sweeper",
     "source": "vm/services/paperclip-automation-checker.mjs"
   },
-  "checkerOrder": 14
+  "checkerOrder": 16
 }
