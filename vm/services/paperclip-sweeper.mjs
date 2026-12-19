@@ -1857,6 +1857,8 @@ export async function sweepOnce(options = {}) {
 // Task-hygiene additions (JOSA-1094). Pure, ids only: never return titles. S2 build rule: at most 2 todo/in_progress per agent.
 export const HYGIENE_WIP_LIMIT = 2;
 export const HYGIENE_DEFERRED_PROJECT = 'Deferred';
+// Same floor as the B10 gate's duplicate families, so very short titles ("Fix bug") are not reported as families.
+export const HYGIENE_MIN_TITLE_KEY = 8;
 
 /** Open tasks grouped by normalised title (titleKey); families of 2+ as id lists. Skips the Deferred project. */
 export function duplicateTaskFamilies(open, projects = []) {
@@ -1866,7 +1868,7 @@ export function duplicateTaskFamilies(open, projects = []) {
   for (const issue of open) {
     if (!OPEN_STATUSES.includes(issue?.status) || deferred.has(issue.projectId)) continue;
     const key = titleKey(issue.title);
-    if (!key) continue;
+    if (key.length < HYGIENE_MIN_TITLE_KEY) continue;
     families.set(key, [...(families.get(key) ?? []), issue.id]);
   }
   return [...families.values()].filter(ids => ids.length >= 2).map(ids => ids.sort());

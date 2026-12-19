@@ -260,6 +260,7 @@ test('task hygiene reports duplicate families and agents over the WIP limit, ids
     task('def-a', 'Deferred twin title here', { projectId: 'p-deferred' }), task('def-b', 'Deferred twin title here', { projectId: 'p-deferred' }),
     task('closed-a', 'Closed twin title there', { status: 'done' }), task('closed-b', 'Closed twin title there', { status: 'cancelled' }),
     task('open-c', 'Closed twin title there'),
+    task('short-a', 'Fix bug'), task('short-b', 'fix bug (copy)'),
     task('w1', 'Wip one', { assigneeAgentId: 'busy' }), task('w2', 'Wip two', { assigneeAgentId: 'busy', status: 'in_progress' }),
     task('w3', 'Wip three', { assigneeAgentId: 'busy' }),
     task('v1', 'Ok one', { assigneeAgentId: 'fine' }), task('v2', 'Ok two', { assigneeAgentId: 'fine', status: 'in_progress' }),
