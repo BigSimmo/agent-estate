@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Paperclip B10 gate
+
+[Timer]
+OnCalendar=*-*-* 06:50:00 Australia/Perth
+Persistent=true
+
+[Install]
+WantedBy=timers.target

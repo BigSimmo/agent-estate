@@ -1,0 +1,7 @@
+{
+  "name": "Synthetic open incident (test only)",
+  "source": "synthetic test fixture",
+  "owner": "test-owner",
+  "openedOn": "2026-01-01",
+  "status": "open"
+}

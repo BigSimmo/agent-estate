@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { HubCheckin } from "./hub-checkin.mjs";
 import { estopFile, readEstop } from "../services/paperclip-ops-common.mjs";
 import { checkPaperclipPhi, redactForStoreSend } from "../services/paperclip-phi.mjs";
 
@@ -270,6 +271,7 @@ export class PaperclipCloudWorker {
     this.importFn = options.importFn;
     this.baseEnv = options.baseEnv || process.env;
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${redactForStoreSend(msg)}\n`));
+    this.checkin = options.checkin || new HubCheckin({ env, fetchFn: this.fetchFn, logFn: (m) => this.logFn(m), version: env.PAPERCLIP_CLOUD_WORKER_VERSION });
     this.stopping = false;
     this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
     this.running = 0; // includes an in-flight poll and any settlement following it
@@ -630,6 +632,7 @@ async function main() {
   }
 
   worker.boot();
+  worker.checkin.start();
   if (!worker.workerToken) {
     process.stderr.write("[cloud-worker] Fatal: no worker key (PAPERCLIP_WORKER_TOKEN or PAPERCLIP_WORKER_TOKEN_FILE); refusing to start\n");
     process.exit(78); // EX_CONFIG
@@ -661,11 +664,13 @@ async function main() {
       let pause = 2000;
       try {
         const r = await worker.pollOnce();
+        worker.checkin.record(r); worker.checkin.tick();
         if (r.status === "frozen") pause = 10_000;
         else if (r.status === "poll_error") pause = r.statusCode === 401 || r.statusCode === 403 ? 30_000 : 5_000;
         if (r.status === "poll_error") worker.logFn(`[cloud-worker] poll error HTTP ${r.statusCode} (slot ${slot})`);
       } catch (err) {
         pause = 5_000;
+        worker.checkin.record(err); worker.checkin.tick();
         worker.logFn(`[cloud-worker] Poll loop error (slot ${slot}): ${err.message}`);
       }
       await new Promise((r) => setTimeout(r, pause));

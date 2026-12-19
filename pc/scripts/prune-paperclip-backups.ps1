@@ -23,6 +23,57 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Owner rule 19 Dec 2026 (P49): anything saved in Google Drive is kept. Never prune there.
+# Defence in depth: (1) resolve through PowerShell (relative paths, PSDrives), (2) resolve the FINAL real path through
+# junctions/symlinks in any parent (GetFinalPathNameByHandle), (3) refuse UNC/URL, (4) refuse a volume labelled Google Drive
+# or a path naming Drive, (5) allowlist: only under the Paperclip data root or the temp folder.
+Add-Type -ErrorAction SilentlyContinue -Namespace PruneGuard -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+public static extern IntPtr CreateFile(string n, uint a, uint s, IntPtr sec, uint d, uint f, IntPtr t);
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+public static extern uint GetFinalPathNameByHandle(IntPtr h, System.Text.StringBuilder o, uint len, uint flags);
+[DllImport("kernel32.dll", SetLastError=true)]
+public static extern bool CloseHandle(IntPtr h);
+'@
+function Get-FinalPath([string]$Path) {
+  $h = [PruneGuard.Native]::CreateFile($Path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+  if ($h -eq [IntPtr](-1)) { return $null }
+  try {
+    $sb = New-Object System.Text.StringBuilder 1024
+    $n = [PruneGuard.Native]::GetFinalPathNameByHandle($h, $sb, 1024, 0)
+    if ($n -eq 0 -or $n -gt 1024) { return $null }
+    return ($sb.ToString() -replace '^\\\\\?\\', '')
+  } finally { [void][PruneGuard.Native]::CloseHandle($h) }
+}
+$DriveNameRe = '(?i)(^G:|^[A-Za-z]:\\My Drive|My ?Drive|Shared drives|\.shortcut-targets-by-id|Google ?Drive|GoogleDriveFS|drive\.google\.com|^https?:)'
+function Test-IsDrivePath([string]$Path) {
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
+  try {
+    $raw = ($Path -replace '/', '\') -replace '^\\\\\?\\(UNC\\)?', ''
+    if ($raw -match '^\\\\' -or $raw -match '^https?:') { return $true }            # UNC / URL: never prune
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $cands = @($raw, $full)
+    $real = Get-FinalPath $full
+    if (-not $real) { $real = Get-FinalPath ([System.IO.Path]::GetDirectoryName($full)) }
+    if (-not $real) { return $true }                                                     # cannot resolve: fail closed
+    $cands += $real
+    foreach ($c in $cands) {
+      if ($c -match '^\\\\' -or $c -match '^UNC\\' -or $c -match $DriveNameRe) { return $true }
+    }
+    $root = [System.IO.Path]::GetPathRoot($real)
+    try { if ((New-Object System.IO.DriveInfo $root).VolumeLabel -match '(?i)google') { return $true } } catch { return $true }
+    $allowed = @((Join-Path $env:USERPROFILE '.paperclip'), $env:TEMP, [System.IO.Path]::GetTempPath()) | Where-Object { $_ }
+    foreach ($a in $allowed) {
+      $ar = Get-FinalPath $a; if (-not $ar) { $ar = $a }
+      if ($real.TrimEnd('\').StartsWith($ar.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true                                                                         # outside the allowlist: refuse
+  } catch { return $true }
+}
+if (Test-IsDrivePath $BackupDir) {
+  throw "prune-paperclip-backups: refusing Google Drive or non-allowlisted path '$BackupDir' (Drive contents are never deleted)"
+}
+
 function Get-IsoWeekKey([datetime]$Dt) {
   # ISO 8601: week belongs to the year of its Thursday (Monday=1..Sunday=7)
   $dow = [int]$Dt.DayOfWeek

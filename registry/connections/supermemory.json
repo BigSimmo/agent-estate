@@ -1,0 +1,15 @@
+{
+  "name": "supermemory",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "josh",
+  "signInMethod": "unknown",
+  "expiresOn": null,
+  "clients": [
+    "antigravity",
+    "codex",
+    "grok"
+  ],
+  "renewOn": "2027-01-02",
+  "replacementPath": "identify",
+  "testCall": "whoAmI"
+}

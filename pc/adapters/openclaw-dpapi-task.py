@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
@@ -388,7 +389,6 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     deadline = time.monotonic() + wait_s
     candidate = None
     stable_since = 0.0
-    seen_window = False
     last_window = []
 
     while time.monotonic() < deadline:
@@ -399,11 +399,11 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         msgs = unwrap_messages(poll)
         new_msgs = select_new(msgs)
         if new_msgs is None:
-            if not seen_window:
-                emit({"ok": False, "lost": True, "sessionKey": session_key, "runToken": token,
-                      "error": "run token not found in session history"}, 1, state["redact"])
+            # Compaction may hide a live run. Keep polling without a stall
+            # signature or a stale candidate that could trigger a resend.
+            last_window = []
+            candidate = None
             continue
-        seen_window = True
         if not new_msgs:
             continue
         last_window = new_msgs
@@ -463,9 +463,8 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
         if isinstance(poll, dict) and poll.get("ok"):
             last = select_new(unwrap_messages(poll))
-            if last:
-                # The final read is the freshest view; report progress from it, not the older poll.
-                last_window = last
+            # Never reuse a stale progress signature after losing the token.
+            last_window = last or []
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         reason = run_looks_dead(state, last, started_at) if last is not None else None
         if reason:
@@ -547,6 +546,46 @@ def archived_fallback_slugs(session_slug, token=None):
     return slugs
 
 
+def task_checkpoint(source, session):
+    """Persist only the last admitted chat slug, never task content or replies."""
+    issue = os.getenv("PAPERCLIP_TASK_ID") or os.getenv("PAPERCLIP_ISSUE_ID")
+    agent = os.getenv("PAPERCLIP_AGENT_ID")
+    if not issue or not agent:
+        return None, None
+    key = hashlib.sha256(json.dumps([source, agent, issue, session]).encode()).hexdigest()
+    root = os.getenv("PAPERCLIP_OPENCLAW_PENDING_DIR")
+    if not root:
+        root = pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
+    path = pathlib.Path(root) / "chats" / key
+    try:
+        with path.open(encoding="ascii") as stream:
+            slug = stream.read(41)
+        # Accept only slugs the fallback chain could have created for this task.
+        suffix = re.search(r"-u([0-9a-f]{1,8})$", slug)
+        if slug in archived_fallback_slugs(session, suffix[1] if suffix else None):
+            return path, slug
+    except (OSError, UnicodeError):
+        pass
+    return path, None
+
+
+def save_checkpoint(path, slug):
+    if not path:
+        return
+    tmp = path.with_name(uuid.uuid4().hex)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="ascii") as stream:
+            stream.write(slug)
+        tmp.replace(path)
+    except OSError:
+        # A cache failure after admission must never fail the send.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def record_session_choice(path, slug):
     """Best effort: tell the wrapper which chat took the run, even if it later kills us."""
     if not path:
@@ -608,12 +647,12 @@ def main():
             def select_after_token(msgs):
                 dict_msgs = [m for m in msgs if isinstance(m, dict)]
                 for idx in range(len(dict_msgs) - 1, -1, -1):
-                    if dict_msgs[idx].get("role") == "user" and marker_text in extract_text(dict_msgs[idx]):
-                        return dict_msgs[idx + 1:]
-                # The session is per task and no other send happens while a run is pending, so a
-                # full window without the token means it scrolled out: everything shown came after it.
-                if len(dict_msgs) >= WAIT_HISTORY_LIMIT:
-                    return dict_msgs
+                    if dict_msgs[idx].get("role") == "user":
+                        # Only the latest user turn can own the tail. Neither
+                        # the size nor age of a window establishes ownership.
+                        if marker_text in extract_text(dict_msgs[idx]):
+                            return dict_msgs[idx + 1:]
+                        return None
                 return None
 
             started_raw = get_opt(args, "--started-at", "")
@@ -631,9 +670,11 @@ def main():
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
-        # OpenClaw archives idle task chats; a send to an archived chat is refused. Move to the
-        # next follow-on chat for the same task (slug-r2, -r3, ...) so later runs land in the same one.
-        for candidate in archived_fallback_slugs(session_slug, token):
+        checkpoint, previous = task_checkpoint(from_slug, session_slug)
+        candidates = archived_fallback_slugs(session_slug, token)
+        if previous:
+            candidates = [previous] + [slug for slug in candidates if slug != previous]
+        for candidate in candidates:
             session_key = f"agent:main:peer-{candidate}"
             hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
@@ -642,18 +683,25 @@ def main():
                 emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
             before_sigs = [message_signature(m) for m in before_msgs]
+            message = body
+            if previous and candidate != previous:
+                message += (f"\nPrevious task chat: peer-{previous}. Check the task's recorded progress "
+                            "before repeating work.")
             send_res = state["g"].call(
                 "chat.send",
                 {
                     "sessionKey": session_key,
-                    "message": body,
+                    "message": message,
                     "deliver": False,
                     "idempotencyKey": str(uuid.uuid4()),
                 },
                 time.monotonic() + 30,
             )
             if isinstance(send_res, dict) and send_res.get("ok"):
+                send_succeeded = True
                 record_session_choice(get_opt(args, "--session-out", ""), candidate)
+                if previous != candidate:
+                    save_checkpoint(checkpoint, candidate)
                 break
             if is_archived_error(send_res):
                 continue
@@ -661,7 +709,6 @@ def main():
         else:
             emit({"ok": False, "sessionKey": session_key, "archived": True,
                   "error": f"every follow-on chat for {session_slug} is archived"}, 1, state["redact"])
-        send_succeeded = True
         state["token"] = token
 
         poll_for_final(state, session_key, lambda msgs: find_new_messages(msgs, before_sigs), wait_s, token)

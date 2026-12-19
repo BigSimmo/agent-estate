@@ -53,18 +53,47 @@ If a run cannot finish, keep the operation on hold and follow incident reconcili
 - `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
 - `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key): `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
+- The Edge Hub shows `paperclip-cloud-worker` fresh (under 10 minutes). Needs `EDGE_HUB_CHECKIN_URL` in the unit env and `edge-hub-checkin.key` in the secrets map; optional `CLOUD_WORKER_CHECKIN_SEC` (default 300).
 - ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
+
+Gate check: `vm/verification/cloud-cutover-gate.mjs` automates the per-seat test above. It creates one probe issue per cloud seat, waits for each to be done with a GATE-OK comment and the cloud origin marking, and with the optional flags also checks the sidecar's `lastPoll.cloud` and whether the PC was asleep throughout. Exit 0 means every check passed; it never prints the API key.
+
+```
+PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<token> \
+  node vm/verification/cloud-cutover-gate.mjs --company-id <uuid> \
+  --sidecar-status-url http://127.0.0.1:3102/worker-leases/status --pc-checkin-url <edge hub check-in url> --out gate.json
+```
 
 ## Cut over
 
 Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
 
-1. Back up the sidecar environment file (copy it with a dated name) and note the undo: restore that copy and restart the sidecar.
-2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue ids.
-3. Drain all seats (section above).
-4. Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart `paperclip-lease-sidecar`. Resume the agents. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
-5. Verify with the PC worker stopped or the PC asleep: `/worker-leases/status` shows `lastPoll.cloud` recent, and one more test issue per seat completes through the cloud worker alone.
-6. Record the cutover (date, test issue ids, backup name) in the ledger and update this status line.
+Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to its absolute path on the VM and run these commands from the reviewed checkout.
+
+1. Take and verify the drill backup. Record the printed backup path and keep the backup private because it contains the full env file.
+
+   ```bash
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" drill
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
+   ```
+
+2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue IDs.
+3. Drain all seats using the checks above and keep intake held.
+4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. The script updates the flag, restarts the sidecar and prints the undo command.
+
+   ```bash
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" flip --drain-ok
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
+   ```
+
+5. Confirm the flag is `0` and verify sidecar health before reopening intake. With the PC worker stopped or the PC asleep, check that `/worker-leases/status` shows a recent `lastPoll.cloud` and that one more test issue per seat completes through the cloud worker alone.
+6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
+
+Keep the pre-flip drill as the newest backup until the cutover is accepted. When the rollback gates below are met, the following command restores that env file and restarts the sidecar. Verify health and the previous worker route before reopening intake.
+
+```bash
+sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" undo
+```
 
 ## Roll back (one setting; undo for the cutover)
 

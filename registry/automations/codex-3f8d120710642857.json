@@ -1,0 +1,6 @@
+{
+  "name": "Review Hermes PC link after 24 hours",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "Codex",
+  "cadence": "Daily 13:15"
+}

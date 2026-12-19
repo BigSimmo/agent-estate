@@ -1,0 +1,8 @@
+{
+  "name": "Personal files",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/registry/README.md",
+  "location": "Google Drive (personal account)",
+  "infoKind": "documents",
+  "privacyClass": "private",
+  "owner": "josh"
+}

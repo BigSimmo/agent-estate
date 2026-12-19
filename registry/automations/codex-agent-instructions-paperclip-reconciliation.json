@@ -1,0 +1,24 @@
+{
+  "name": "Reconcile agent instructions with Paperclip",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-agent-instructions-paperclip-reconciliation",
+    "aliases": [
+      "ac8bf97f37f3a215",
+      "Agent instructions · Paperclip reconciliation"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "40 8 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Reconcile agent instructions with Paperclip",
+    "maxGapMinutes": 1560,
+    "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+    "status": "active",
+    "undo": "Pause the automation in Codex app > Automations",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 5
+}

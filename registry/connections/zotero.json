@@ -1,0 +1,13 @@
+{
+  "name": "zotero",
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/mcp/manifest.json",
+  "owner": "hermes-local",
+  "signInMethod": "service credential",
+  "expiresOn": null,
+  "clients": [
+    "hermes_local"
+  ],
+  "renewOn": "2027-01-06",
+  "replacementPath": "issuer",
+  "testCall": "zotero_stats"
+}

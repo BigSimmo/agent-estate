@@ -41,3 +41,11 @@ No keys or tokens are recorded here.
 ## Guard findings (fixed or noted)
 - The PC host hook's pre-check read the raw JSON payload, where a line break is the two characters `\n`, so a gh command on its own line skipped the boundary check. Fixed by ai-rules PR 619 (escapes read in pairs; raw and converted text both tested).
 - The hook refuses every raw `gh api` write from Claude shells whatever the token, with a message that says "Ward" even for other repos. Typed gh commands pass.
+
+## Hermes Cloud token move (19 Dec 2026, 16:40 AWST; josh: "please can you go ahead and fix and unblock for me")
+- `/opt/data/bin/pr-engine` is now a small launcher: it fetches an app token, then runs the real engine (`/opt/data/libexec/pr-engine.py`, unchanged copy of ai-rules `tools/pr_engine.py`) with the real gh. Verified: `pr-engine sweep --json` ok. If pr-engine is ever redeployed over that path, re-add the launcher.
+- GitHub skill helper `skills/software-development/github/scripts/gh-env.sh` now prefers an app token (API check 200). A skill-hub update may overwrite it.
+- `/opt/data/.env`: GH_TOKEN and GITHUB_TOKEN lines commented out ("retired 2026-12-19"); added GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY_PATH (Hermes skills hub supports app auth natively).
+- Gateway restarted via s6 (`/command/s6-svc -r /run/hermes-service/gateway-default`); new processes carry the app settings and no old token. No other file under /opt/data or /root holds the old token. It is not josh's PC gh login token.
+- Backups: `/opt/data/Backups/github-app-switch-20261219/` (`pr-engine.orig`, `gh-env.sh.orig`, `env.bak2`). Undo: copy each back, then restart the gateway the same way.
+- Old token: safe for josh to revoke; nothing reads it now.
