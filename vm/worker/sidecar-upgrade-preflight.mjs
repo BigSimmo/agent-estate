@@ -167,9 +167,10 @@ export async function checkLegacy(url, token, fetchImpl = fetch) {
 
 const listOf = (json, ...keys) => Array.isArray(json) ? json : keys.map((k) => json?.[k]).find(Array.isArray);
 
-// Live runs only (Paperclip returns running runs first, then queued). Running runs must be zero. Queued and
-// scheduled-retry runs are held work while the task drain is on: they are reported, not failed, because the
-// drain keeps them queued on purpose and the old sidecar has not been handed them.
+// Live runs only (Paperclip returns running runs first, then queued). Running runs must be zero. Queued runs
+// are held work while the task drain is on: reported, not failed, because the drain keeps them queued on
+// purpose. live-runs does not list scheduled retries; one that starts shows as running or in drain activeRuns.
+// The ordering assumption is why checkHold (drain activeRuns === 0) is mandatory alongside this check.
 export async function checkBoard(boardUrl, companyId, apiKey, runLimit, fetchImpl = fetch) {
   if (!apiKey) return { ok: false, reason: 'no board key' };
   if (!companyId) return { ok: false, reason: 'no company id' };

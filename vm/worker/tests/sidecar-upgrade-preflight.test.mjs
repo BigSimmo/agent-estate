@@ -169,6 +169,19 @@ test('hold: drain must be on with zero active runs', async () => {
   assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: true, activeRuns: 3 } }))).ok, false);
   assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: true } }))).ok, false, 'missing count fails closed');
   assert.equal((await checkHold(B, '', boardFetch())).ok, false);
+  assert.equal((await checkHold(B, key, boardFetch({ drain: { draining: true, activeRuns: '0' } }))).ok, false, 'string count fails');
+});
+
+test('runPreflight fails when the board is clean but the drain still has active runs', async () => {
+  const dir = tmp();
+  try {
+    const state = path.join(dir, 'state.json');
+    const f = parseArgs(['--env-file', '/unused', '--services-dir', SERVICES]);
+    const r = await runPreflight(f, { envText: envText(state), processEnv: {}, sleep: async () => {},
+      fetchImpl: boardFetch({ live: [], drain: { draining: true, activeRuns: 2 } }) });
+    assert.equal(r.ok, false);
+    assert.equal(r.observations.length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('runPreflight passes only when both observations pass, uses env-file keys, never prints them', async () => {
