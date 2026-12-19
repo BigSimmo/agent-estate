@@ -14,6 +14,13 @@
  *   Telegram, Crosswalk, Supermemory, or external logs.
  */
 
+import { checkObjectPatientData, PAPERCLIP_WRITE_TIER } from "./vendor/patient-filter.mjs";
+
+// JOSA-1095: the name+identifier verdict is ALSO taken from the canonical ai-rules filter
+// (vendored at pc/worker/vendor, source sha in its header). The local heuristics below stay
+// in force, so a payload is blocked if EITHER the canonical filter OR the local check blocks it
+// (tighten only; nothing here is looser than before).
+
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
 
 // Labelled or bare UMRN/MRN: e.g. "UMRN A1234567", "MRN: 1234567", "A1234567", "Citizen_Jane_A1234567.pdf"
@@ -168,13 +175,22 @@ export function checkPaperclipPhiTier(payload) {
     }
   }
 
-  const blocked = umrnHits.length > 0 && nameHits.length > 0;
+  const localBlocked = umrnHits.length > 0 && nameHits.length > 0;
+  let canonical;
+  try {
+    canonical = checkObjectPatientData(payload ?? "", { tier: PAPERCLIP_WRITE_TIER });
+  } catch {
+    canonical = { blocked: true, reasons: ["canonical_filter_error"] }; // fail closed
+  }
+  const blocked = localBlocked || canonical.blocked;
   return {
     allowed: !blocked,
     tier: "paperclip",
     reason: blocked ? "umrn_and_name_detected" : "ok",
     umrnHits,
     nameHits,
+    canonicalBlocked: canonical.blocked,
+    canonicalReasons: canonical.reasons,
   };
 }
 
