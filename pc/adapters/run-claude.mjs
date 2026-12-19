@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
@@ -264,17 +265,23 @@ if (!isPaperclipMode) {
   }
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const selectsSession = hasCliFlag(forwardedArgs, [
+    "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
+  ]);
+  const sessionId = selectsSession ? undefined : randomUUID();
+  const cliArgs = sessionId ? ["--session-id", sessionId, ...forwardedArgs] : forwardedArgs;
   const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
   const res = await execChecked({
     executable: claudeExe,
-    args: buildClaudeArgs(prompt, forwardedArgs),
+    args: buildClaudeArgs(prompt, cliArgs),
     env: childEnv,
     cwd: brief.projectCwd,
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });
 
-  // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
-  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id, cwd: brief.projectCwd });
+  // B12: report the launched session's token use, with a 5 s timeout on posting.
+  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
+    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd(), sessionId });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());

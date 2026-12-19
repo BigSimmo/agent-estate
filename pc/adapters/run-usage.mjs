@@ -1,17 +1,19 @@
 // B12 (JOSA-1188, plan F11/F82): report each run's token use to Paperclip's own cost ledger.
-// After the CLI exits we read ONLY usage and model fields from the CLI's local session files written since the run
+// After the CLI exits we read usage and model fields from that run's local session files written since the run
 // started, then POST one cost event per model. Real money is measured separately by the spend meter, so
 // costCents is "0" and costStatus "unpriced". Fails open: nothing here may change an adapter's exit code or output.
-// Never reads, keeps, logs or sends prompt or response text.
+// Prompt and response text are not included in cost events or usage logs.
 import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 export const MAX_FILES = 20;
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const POST_TIMEOUT_MS = 5000;
 
 const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+const validSessionId = (id) => typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
 
 function listJsonl(root, { match = () => true, maxDepth = 4 } = {}) {
   const found = [];
@@ -76,6 +78,18 @@ function parse(line) {
   }
 }
 
+export function codexSessionId({ stdout = "", stderr = "" }, { json = false } = {}) {
+  // Keep the CLI's existing output mode. Read only startup metadata, before the prompt and transcript.
+  if (json) {
+    const started = parse(stdout.slice(0, 8192).split("\n", 1)[0]);
+    return started?.type === "thread.started" && validSessionId(started.thread_id) ? started.thread_id : undefined;
+  }
+  const startup = stripVTControlCharacters(stderr.slice(0, 8192));
+  const header = /^OpenAI Codex v[^\r\n]+\r?\n--------\r?\n([\s\S]*?)\r?\n--------(?:\r?\n|$)/m.exec(startup);
+  const id = /^session id: ([^\r\n]+)$/m.exec(header?.[1] ?? "")?.[1];
+  return validSessionId(id) ? id : undefined;
+}
+
 // Claude Code names a project folder after the working directory with every non-alphanumeric character as "-".
 export const claudeProjectSlug = (cwd) => String(cwd).replace(/[^A-Za-z0-9]/g, "-");
 
@@ -86,13 +100,26 @@ const tsMs = (row) => {
 
 // Claude Code: assistant lines carry message.id, message.model, message.usage. A message id can repeat (streamed
 // partial lines): count it once, keeping the per-field maximum. Lines stamped before the run start are skipped, and
-// when the run's working directory is known only that project's folder is read. Subagent transcripts
-// (projects/<p>/<id>/subagents/*.jsonl) are included.
-export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), cwd } = {}) {
+// only the selected session and its subagent transcripts (projects/<p>/<id>/subagents/*.jsonl) are read.
+export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), cwd, sessionId, platform = process.platform } = {}) {
+  if (!cwd?.trim() || !validSessionId(sessionId)) return [];
   const projects = path.join(env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude"), "projects");
-  const root = cwd ? path.join(projects, claudeProjectSlug(cwd)) : projects;
+  let slug = claudeProjectSlug(cwd);
+  if (platform === "win32") {
+    try {
+      const matches = readdirSync(projects, { withFileTypes: true }).filter(
+        (entry) => entry.isDirectory() && entry.name.toLowerCase() === slug.toLowerCase(),
+      );
+      if (matches.length !== 1) return [];
+      slug = matches[0].name;
+    } catch {
+      return [];
+    }
+  }
+  const root = path.join(projects, slug);
+  const files = [path.join(root, `${sessionId}.jsonl`), ...listJsonl(path.join(root, sessionId, "subagents"))];
   const byId = new Map();
-  for (const file of recentFiles(listJsonl(root, { maxDepth: 3 }), sinceMs)) {
+  for (const file of recentFiles(files, sinceMs)) {
     for (const line of readLines(file)) {
       const row = parse(line);
       const msg = row?.message;
@@ -122,41 +149,42 @@ export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), 
 // Codex: total_token_usage is cumulative for the whole session file, and a resumed session keeps earlier totals.
 // Baseline = the last total on a line stamped before the run start; report last total minus baseline (floor 0).
 // reasoning_output_tokens is a subset of output_tokens, so it is not added again.
-export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), cwd, platform = process.platform } = {}) {
+export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), cwd, sessionId, platform = process.platform } = {}) {
+  if (!cwd?.trim() || !validSessionId(sessionId)) return [];
   const root = path.join(env.CODEX_HOME?.trim() || path.join(home, ".codex"), "sessions");
   // Windows paths are case-insensitive: compare resolved paths lower-cased there.
   const norm = (p) => (platform === "win32" ? path.win32.resolve(p).toLowerCase() : path.resolve(p));
-  const wantCwd = cwd ? norm(String(cwd)) : null;
-  const byModel = new Map();
-  for (const file of recentFiles(listJsonl(root, { match: (n) => n.startsWith("rollout-"), maxDepth: 4 }), sinceMs)) {
-    let model = "unknown";
-    let last = null;
-    let base = null;
-    let cwdMatch = wantCwd === null;
-    for (const line of readLines(file)) {
-      const row = parse(line);
-      if (row?.type === "turn_context") {
-        if (typeof row.payload?.model === "string") model = row.payload.model;
-        if (wantCwd && typeof row.payload?.cwd === "string" && norm(row.payload.cwd) === wantCwd) cwdMatch = true;
-      } else if (row?.type === "event_msg" && row.payload?.type === "token_count") {
-        const total = row.payload.info?.total_token_usage;
-        if (total && typeof total === "object") {
-          last = total;
-          const ts = tsMs(row);
-          if (ts !== null && ts < sinceMs) base = total;
-        }
+  const wantCwd = norm(cwd);
+  const sessionSuffix = `-${sessionId.toLowerCase()}.jsonl`;
+  const files = recentFiles(listJsonl(root, {
+    match: (name) => name.startsWith("rollout-") && name.toLowerCase().endsWith(sessionSuffix),
+  }), sinceMs);
+  if (files.length !== 1) return [];
+  let model = "unknown";
+  let last = null;
+  let base = null;
+  let cwdMatch = false;
+  for (const line of readLines(files[0])) {
+    const row = parse(line);
+    if (row?.type === "turn_context") {
+      if (typeof row.payload?.model === "string") model = row.payload.model;
+      if (typeof row.payload?.cwd === "string") cwdMatch = norm(row.payload.cwd) === wantCwd;
+    } else if (row?.type === "event_msg" && row.payload?.type === "token_count") {
+      const total = row.payload.info?.total_token_usage;
+      if (total && typeof total === "object") {
+        last = total;
+        const ts = tsMs(row);
+        if (ts !== null && ts < sinceMs) base = total;
       }
     }
-    if (!last || !cwdMatch) continue;
-    const d = (k) => Math.max(0, num(last[k]) - (base ? num(base[k]) : 0));
-    const cached = d("cached_input_tokens");
-    const t = byModel.get(model) || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-    t.inputTokens += Math.max(0, d("input_tokens") - cached); // Codex input_tokens includes the cached part
-    t.cachedInputTokens += cached;
-    t.outputTokens += d("output_tokens");
-    byModel.set(model, t);
   }
-  return [...byModel].map(([model, t]) => ({ provider: "openai", model, ...t }));
+  if (!last || !cwdMatch) return [];
+  const delta = (key) => Math.max(0, num(last[key]) - num(base?.[key]));
+  const cachedInputTokens = delta("cached_input_tokens");
+  return [{ provider: "openai", model,
+    inputTokens: Math.max(0, delta("input_tokens") - cachedInputTokens),
+    cachedInputTokens, outputTokens: delta("output_tokens"),
+  }];
 }
 
 /**
@@ -166,11 +194,12 @@ export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), c
  * @param {(route:string, opts:object)=>Promise<{ok:boolean,status:number}>} o.post paperclipFetch-compatible
  * @param {boolean} [o.apiLane] codex ran on the API lane (metered)
  * @param {string} [o.issueId]
- * @param {string} [o.cwd] the run's working directory, when known (restricts which session files are read)
+ * @param {string} [o.cwd] the run's working directory, required for attribution
+ * @param {string} [o.sessionId] the launched CLI session ID, required for attribution
  */
 export async function reportRunUsage({
   kind, startedAtMs, post, env = process.env, home = homedir(), apiLane = false, issueId, cwd, nowMs = Date.now(),
-  timeoutMs = POST_TIMEOUT_MS,
+  sessionId, timeoutMs = POST_TIMEOUT_MS,
 }) {
   try {
     if (String(env.PAPERCLIP_USAGE_REPORT ?? "").trim() === "0") return { sent: 0, skipped: "disabled" };
@@ -186,7 +215,9 @@ export async function reportRunUsage({
     }
     const reader = kind === "claude" ? readClaudeUsage : kind === "codex" ? readCodexUsage : null;
     if (!reader) return { sent: 0, skipped: "unknown_kind" };
-    const rows = reader({ sinceMs: startedAtMs, env, home, cwd });
+    if (!cwd?.trim()) return { sent: 0, skipped: "missing_cwd" };
+    if (!validSessionId(sessionId)) return { sent: 0, skipped: "missing_session" };
+    const rows = reader({ sinceMs: startedAtMs, env, home, cwd, sessionId });
     const billingType = kind === "codex" && apiLane ? "metered_api" : "subscription_included";
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
