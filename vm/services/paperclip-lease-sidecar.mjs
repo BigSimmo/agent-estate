@@ -359,12 +359,20 @@ export class LeaseStore {
     if (existing?.kind === 'remote_run') {
       // Removal of the active lease is the durable fence: after eviction/restart an
       // old lease returns 410 instead of 409, and cannot be renewed or completed.
+      try {
+        this.persist();
+      } catch (err) {
+        this.state.activeLeases[leaseId] = existing;
+        throw err;
+      }
       this.recentRemoteRevocations.set(leaseId, revocation);
       if (this.recentRemoteRevocations.size > MAX_REMOTE_RUNS) {
         this.recentRemoteRevocations.delete(this.recentRemoteRevocations.keys().next().value);
       }
-    } else this.state.revokedLeases[leaseId] = revocation;
-    this.persist();
+    } else {
+      this.state.revokedLeases[leaseId] = revocation;
+      this.persist();
+    }
     return existing || null;
   }
 
@@ -495,7 +503,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     if (live || !runId) return live;
     const key = sha(runId);
     const saved = store.findRemoteRun(key);
-    if (saved?.status) return {
+    // An admin disposition without a recoverable token is a fence, not a replayable result.
+    if (saved?.status && saved.tokenHash) return {
       runId, ...saved, summary: terminalSummaries.get(key) ?? FIXED_RUN_SUMMARIES[saved.outcomeKind] ?? '',
       reason: saved.outcomeKind === QUEUE_UNCLAIMED.reason ? saved.outcomeKind : undefined,
     };
@@ -1344,14 +1353,23 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (lease.kind !== 'remote_run' || (issueId && issueId !== lease.issueId) || (runId && runId !== lease.runId)) {
             return sendJson(res, 409, { error: 'reconciliation_required' });
           }
-          const rec = getRemoteRun(lease.runId);
-          if (!rec) throw runStateUnavailable();
-          if (remoteRuns.get(lease.runId) === rec) {
+          if (!lease.runId) throw runStateUnavailable();
+          const rec = remoteRuns.get(lease.runId);
+          if (rec) {
             if (rec.leaseId !== leaseId) throw runStateUnavailable();
             if (!rec.outcomeKind) stopRun(rec, 'failed', 1, 'lease_lost');
             if (!archiveRun(rec)) throw runStateUnavailable();
+          } else {
+            const saved = store.findRemoteRun(sha(lease.runId));
+            if (!saved?.status && !store.finishRemoteRun({ runId: lease.runId, tokenHash: null }, 'failed', 1, 'lease_lost')) {
+              throw runStateUnavailable();
+            }
           }
-          store.revokeLease(leaseId, reason || 'admin_force_release');
+          try {
+            store.revokeLease(leaseId, reason || 'admin_force_release');
+          } catch {
+            throw runStateUnavailable();
+          }
           return sendJson(res, 200, { ok: true, revokedLeaseId: leaseId, issueId: lease.issueId });
         });
       }

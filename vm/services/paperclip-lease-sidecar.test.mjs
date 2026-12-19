@@ -624,6 +624,57 @@ test('force-release is not acknowledged until the archive is durable', async () 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('force-release after restart durably settles the persisted lease', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const opts = { stateFile: join(dir, 'leases.json') };
+  const runId = 'forced-after-restart';
+  let leaseId;
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await runStatus(call, runId)).status, 404);
+      const forceRelease = () => call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId } });
+      const blocker = new DatabaseSync(`${opts.stateFile}.runs.sqlite`);
+      try {
+        blocker.exec('BEGIN IMMEDIATE');
+        const result = await forceRelease();
+        assert.equal(result.status, 503);
+        assert.equal(result.json.error, 'remote_run_state_unavailable');
+        assert.deepEqual((await listLeases(call)).json.activeLeases.map((lease) => lease.leaseId), [leaseId]);
+      } finally { blocker.close(); }
+      const backup = `${opts.stateFile}.saved`;
+      renameSync(opts.stateFile, backup);
+      try {
+        mkdirSync(opts.stateFile); // Block the atomic state-file replacement.
+        const result = await forceRelease();
+        assert.equal(result.status, 503);
+        assert.equal(result.json.error, 'remote_run_state_unavailable');
+        assert.deepEqual((await listLeases(call)).json.activeLeases.map((lease) => lease.leaseId), [leaseId]);
+      } finally {
+        rmSync(opts.stateFile, { recursive: true, force: true });
+        renameSync(backup, opts.stateFile);
+      }
+      assert.deepEqual(await forceRelease(), { status: 200,
+        json: { ok: true, revokedLeaseId: leaseId, issueId: `issue-${runId}` } });
+      assert.deepEqual((await listLeases(call)).json.activeLeases, []);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.deepEqual((await listLeases(call)).json.activeLeases, []);
+      assert.deepEqual(await register(call, 'codex', runId), { status: 409,
+        json: { error: 'remote_run_reconciliation_required' } });
+      const ledger = new DatabaseSync(`${opts.stateFile}.runs.sqlite`, { readOnly: true });
+      try {
+        const row = ledger.prepare('SELECT tokenHash, status, exitCode, outcomeKind FROM runs WHERE id = ?')
+          .get(createHash('sha256').update(runId).digest('hex'));
+        assert.deepEqual({ ...row }, { tokenHash: null, status: 'failed', exitCode: 1, outcomeKind: 'lease_lost' });
+      } finally { ledger.close(); }
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('unreadable fence state fails closed on restart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
   try {
