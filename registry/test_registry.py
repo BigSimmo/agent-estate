@@ -58,7 +58,8 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("credentials", build.build("dashboard", build.load_registry()))
 
     def test_hub_checks_use_qualified_ids_and_only_export_required_metadata(self):
-        item = {"id": "example", "name": "Example", "owner": "example", "expiresOn": "2027-01-02"}
+        owner_id = "a53bcbbb-cc3a-4adf-90ff-c0f055fb53e1"
+        item = {"id": "example", "name": "Example", "owner": "example", "expiresOn": "2027-01-02", "ownerAgentId": owner_id}
         actual = build.hub_checks({
             "agents": [{"id": "missing"}, {"id": "expected", "expectedVersion": "v1", "name": "Shown elsewhere"}],
             "credentials": [item, {**item, "id": "unknown", "expiresOn": None}],
@@ -69,11 +70,23 @@ class RegistryTests(unittest.TestCase):
             "agents": [{"id": "expected", "expectedVersion": "v1"}],
             "connections": ["example"],
             "expiries": [
-                {"id": "credentials:example", "expiresOn": "2027-01-02"},
-                {"id": "connections:example", "expiresOn": "2027-01-02"},
-                {"id": "renewals:example", "expiresOn": "2027-01-02"},
+                {"id": "credentials:example", "expiresOn": "2027-01-02", "ownerAgentId": owner_id},
+                {"id": "connections:example", "expiresOn": "2027-01-02", "ownerAgentId": owner_id},
+                {"id": "renewals:example", "expiresOn": "2027-01-02", "ownerAgentId": owner_id},
             ],
         })
+
+    def test_metadata_gate_rejects_unknown_owners_and_counts_retired_items(self):
+        complete = {"id": "complete", "owner": "team", "expectedVersion": "v1", "expiresOn": "2027-01-02"}
+        registry = {
+            "servers": [complete, {**complete, "id": "unknown", "owner": "unknown"}],
+            "retired-agents": [{"id": "archived"}],
+        }
+        self.assertEqual(build.metadata_gaps(registry), {
+            "servers:unknown": ["owner"],
+            "retired-agents:archived": ["owner", "expectedVersion", "expiresOn"],
+        })
+        self.assertEqual(build.metadata_gaps({"servers": [complete]}), {})
 
     def test_cli_writes_utf8_json(self):
         with tempfile.TemporaryDirectory() as tmp:

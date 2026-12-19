@@ -47,3 +47,11 @@ Each record needs a `name` and a `source`. Agent and project records can link to
 - [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
 
 Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.
+
+## Daily registry gate
+
+Run `python registry/check.py` against the reviewed registry. It returns 1 when a record has missing or unverified metadata. Add `--details` only in the private checkout to list the item IDs. Retired records count toward metadata coverage and have their own generated view, `python registry/build.py retired`. They do not create expiry reminders.
+
+Use a verified owner and expected version for each item. Existing checker-owned jobs retain their existing owner from the same file. Use `expiresOn` for a verified expiry or an explicitly agreed review date when the item has no provider expiry. Add the responsible agent's Paperclip UUID as `ownerAgentId` to a dated record. The Hub receives the UUID for task assignment and shows only the item ID and age. Missing source dates are still unknown and fail the gate.
+
+The Hub's daily runner uses the same expiry and drift code as its synthetic gate. Continue to generate the VM sweeper input with `automation-register` and compare the jobs with the current artifact before changing any deployment input.

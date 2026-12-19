@@ -27,14 +27,15 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
-def load_registry():
+def load_registry(*, include_retired=False):
     registry = {}
-    for kind in KINDS:
+    kinds = (*KINDS, "retired-agents") if include_retired else KINDS
+    for kind in kinds:
         items = []
         paperclip_ids = set()
         checker_orders = set()
         category = REGISTRY / kind
-        paths = [] if kind == "renewals" and not category.exists() else sorted(category.iterdir())
+        paths = [] if kind in {"renewals", "retired-agents"} and not category.exists() else sorted(category.iterdir())
         for path in paths:
             if path.suffix != ".json" or not ITEM_ID.fullmatch(path.stem):
                 raise ValueError(f"{path}: expected a JSON file with a stable ID")
@@ -44,19 +45,25 @@ def load_registry():
                 for key in ("name", "source")
             ):
                 raise ValueError(f"{path}: missing name or source")
-            allowed = {"name", "source"}
+            allowed = {"name", "source", "owner", "expectedVersion", "expiresOn", "ownerAgentId"}
             allowed |= {
-                "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
+                "agents": {"paperclipId", "status", "recovery"},
                 "projects": {"paperclipId"},
-                "connections": {"owner", "signInMethod", "expiresOn", "clients"},
-                "credentials": {"owner", "signInMethod", "expiresOn"},
-                "renewals": {"kind", "owner", "expiresOn"},
+                "connections": {"signInMethod", "clients"},
+                "credentials": {"signInMethod"},
+                "renewals": {"kind"},
                 "browser-routes": {"order", "testCadence", "lastTest"},
                 "mailboxes": {"dashboard"},
                 "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
             }.get(kind, set())
             if item.keys() - allowed:
                 raise ValueError(f"{path}: unknown fields")
+            if "owner" in item and (not isinstance(item["owner"], str) or not item["owner"].strip()):
+                raise ValueError(f"{path}: invalid owner")
+            if "ownerAgentId" in item and (
+                not isinstance(item["ownerAgentId"], str) or not PAPERCLIP_ID.fullmatch(item["ownerAgentId"])
+            ):
+                raise ValueError(f"{path}: invalid Paperclip owner ID")
             if "expectedVersion" in item and (
                 not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
             ):
@@ -89,8 +96,10 @@ def load_registry():
             expires = item.get("expiresOn")
             if expires is not None and (not isinstance(expires, str) or date.fromisoformat(expires).isoformat() != expires):
                 raise ValueError(f"{path}: expiry must be YYYY-MM-DD")
+            if item.get("expiresOn") and "ownerAgentId" not in item:
+                raise ValueError(f"{path}: expiry requires a Paperclip owner ID")
             items.append({"id": path.stem, **item})
-        if not items and kind != "renewals":
+        if not items and kind not in {"renewals", "retired-agents"}:
             raise ValueError(f"Empty registry category: {kind}")
         if kind == "browser-routes":
             items.sort(key=lambda item: item["order"])
@@ -98,6 +107,24 @@ def load_registry():
                 raise ValueError("Browser route order must be consecutive")
         registry[kind] = items
     return registry
+
+
+def metadata_gaps(registry):
+    gaps = {}
+    for category, items in registry.items():
+        for item in items:
+            values = {
+                "owner": item.get("owner") or item.get("checker", {}).get("owner"),
+                "expectedVersion": item.get("expectedVersion"),
+                "expiresOn": item.get("expiresOn"),
+            }
+            missing = [
+                field for field, value in values.items()
+                if not isinstance(value, str) or value.strip().lower() in {"", "unknown", "unverified", "pending", "tbd", "n/a"}
+            ]
+            if missing:
+                gaps[f"{category}:{item['id']}"] = missing
+    return gaps
 
 
 def fingerprints(rules_root):
@@ -131,6 +158,9 @@ def credential_alerts(records, as_of):
 
 
 def hub_checks(registry):
+    # Keep the original category order for existing consumer artifacts.
+    first = ("credentials", "connections", "renewals")
+    expiry_categories = (*first, *(kind for kind in KINDS if kind not in first))
     # Only metadata needed by the Hub scheduler crosses the repository boundary.
     return {
         "agents": [
@@ -139,9 +169,13 @@ def hub_checks(registry):
         ],
         "connections": [connection["id"] for connection in registry["connections"]],
         "expiries": [
-            {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
-            for category in ("credentials", "connections", "renewals")
-            for item in registry[category] if item["expiresOn"] is not None
+            {
+                "id": f"{category}:{item['id']}",
+                "expiresOn": item["expiresOn"],
+                **({"ownerAgentId": item["ownerAgentId"]} if "ownerAgentId" in item else {}),
+            }
+            for category in expiry_categories
+            for item in registry.get(category, []) if item.get("expiresOn") is not None
         ],
     }
 
@@ -158,6 +192,8 @@ def dashboard_item(kind, item):
 
 
 def build(view, registry, rules_root=None, as_of=None):
+    if view == "retired":
+        return registry["retired-agents"]
     if view == "hub-checks":
         return hub_checks(registry)
     if view == "credential-expiries":
@@ -184,7 +220,7 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks"))
+    parser.add_argument("view", choices=("dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "retired"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
@@ -194,7 +230,7 @@ def main():
     if args.view == "credential-expiries" and args.as_of is None:
         parser.error("credential-expiries requires --as-of")
     try:
-        payload = build(args.view, load_registry(), args.rules_root, args.as_of)
+        payload = build(args.view, load_registry(include_retired=args.view == "retired"), args.rules_root, args.as_of)
         content = json.dumps(payload, indent=2) + "\n"
         if args.output:
             args.output.write_bytes(content.encode("utf-8"))

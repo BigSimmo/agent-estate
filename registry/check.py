@@ -6,7 +6,7 @@ from build import load_registry, metadata_gaps
 
 
 def main():
-    registry = load_registry()
+    registry = load_registry(include_retired=True)
     gaps = metadata_gaps(registry)
     if not registry or not any(registry.values()):
         print("B7 registry metadata FAIL: no items")
