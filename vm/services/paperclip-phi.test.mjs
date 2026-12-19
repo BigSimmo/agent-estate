@@ -147,3 +147,30 @@ test('checkSecrets allows placeholders, secret-store references, non-secret toke
     assert.deepEqual(checkSecrets(payload), { blocked: false, reasons: [] }, JSON.stringify(payload));
   }
 });
+
+test('checkSecrets secret_assignment is linear-time and ignores plain-word values (JOSA-1053)', () => {
+  const pwLabel = 'pass' + 'word';
+  const tokLabel = 'tok' + 'en';
+  const secLabel = 'sec' + 'ret';
+  const big = 'word-'.repeat(20000);
+  for (const payload of [big, `${big}${tokLabel}`, `${big}${pwLabel}: x`]) {
+    const t0 = performance.now();
+    checkSecrets(payload);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 50, `took ${ms.toFixed(1)} ms for ${payload.length} chars`);
+  }
+  for (const payload of [
+    `Tok` + `en: refreshed`,
+    `${secLabel}: none-configured`,
+    `${pwLabel}: unchanged-since-install`,
+    `${tokLabel}: expired_session_value`,
+  ]) {
+    assert.deepEqual(checkSecrets(payload), { blocked: false, reasons: [] }, payload);
+  }
+  // digit, symbol, or mixed case still blocks
+  for (const v of ['abcdefgh1', 'abcdefgh!', 'abcdefghIJ']) {
+    assert.equal(checkSecrets(`${pwLabel}: ${v}`).blocked, true, v);
+  }
+  // prefix is bounded: 4 segments of up to 32 chars still match
+  assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
+});

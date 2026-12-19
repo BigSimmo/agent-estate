@@ -83,6 +83,11 @@ function unquoteSecretValue(raw) {
     : raw;
 }
 
+// Plain words joined by _ or - ("refreshed", "none-configured") are prose, not credentials.
+function hasSecretEntropyShape(val) {
+  return /\d/.test(val) || /[^A-Za-z0-9_\s-]/.test(val) || (/[a-z]/.test(val) && /[A-Z]/.test(val));
+}
+
 function isSecretAssignmentMatch(m, text) {
   if (NON_SECRET_ASSIGN_NAME_RE.test(m[1])) return false;
   const raw = m[2];
@@ -95,6 +100,7 @@ function isSecretAssignmentMatch(m, text) {
   const val = unquoteSecretValue(raw);
   return (
     val.length >= 8 &&
+    hasSecretEntropyShape(val) &&
     !SECRET_PLACEHOLDER_RE.test(val) &&
     !SECRET_REFERENCE_VALUE_RE.test(val) &&
     !SECRET_STORE_REF_RE.test(val)
@@ -122,7 +128,7 @@ const SECRET_PATTERNS = [
   { id: 'cli_secret_flag', re: /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)[^\s,;'"`<>]{6,}/gi },
   {
     id: 'secret_assignment',
-    re: /\b((?:[A-Za-z][A-Za-z0-9]{0,}[_-]){0,}(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?[ \t]*[:=][ \t]*("(?:[^"\\\n]|\\.){0,}"|'(?:[^'\\\n]|\\.){0,}'|[^\s,;"'`<>]+)/gi,
+    re: /\b((?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){0,4}(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?[ \t]*[:=][ \t]*("(?:[^"\\\n]|\\.){0,}"|'(?:[^'\\\n]|\\.){0,}'|[^\s,;"'`<>]+)/gi,
     keep: isSecretAssignmentMatch,
   },
 ];
