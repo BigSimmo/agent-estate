@@ -1,3 +1,4 @@
+import { freshnessRunnable, planFreshness } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -143,7 +144,7 @@ async function mockSweep(t, routes = {}) {
   const port = server.address().port;
   const stateFile = join(dir, 'state.json');
   const options = { paperclipHost: '127.0.0.1', paperclipPort: port, sidecarHost: '127.0.0.1', sidecarPort: port,
-    companyId: 'company', stateFile,
+    companyId: 'company', stateFile, freshness: false,
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
@@ -1192,4 +1193,72 @@ test('continuation cap is report-only at the real automation guard', async (t) =
   await accepted.json();
   assert.deepEqual(writes(), [['PATCH', loopRoute, { status: 'blocked' }]]);
   assert.equal((await (await readOrPatch()).json()).status, 'blocked');
+});
+
+test('freshness respects PC health, dependencies, cooldowns, and protected work', () => {
+  const nowMs = Date.parse('2026-12-14T00:00:00Z');
+  const stamp = new Date(nowMs - 5 * 60_000).toISOString();
+  const agentsById = new Map(['hermes-local', 'codex', 'claude-cli'].map(name => [name, {
+    id: name, name, status: 'idle', lastHeartbeatAt: stamp,
+  }]));
+  const issue = { id: 'issue', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'codex',
+    blockedTransitionAt: '2026-12-13T22:00:00Z' };
+  const context = { nowMs, agentsById, issuesById: new Map([['dependency', { status: 'done' }]]), pcHealthy: true };
+  const act = (fields, extra) => planFreshness({ ...issue, ...fields }, { ...context, ...extra })?.action;
+  const pc = { unblockDescriptor: { action: 'resume when PC route is healthy' } };
+  assert.equal(act(pc), 'resume_pc');
+  assert.equal(act(pc, { pcHealthy: false }), 'pc_health_unconfirmed');
+  assert.equal(act(pc, { lastPcResumeAt: nowMs - 60000 }), 'pc_failed_again');
+  assert.equal(act({ ...pc, blockedByIssueIds: ['missing'] }), undefined);
+  assert.equal(act({ blockedByIssueIds: ['dependency'] }), 'resume_dependencies');
+  assert.equal(act({ kvLabels: { owner_only: 'true' }, ...pc }), undefined);
+  assert.equal(act({ unblockDescriptor: { owner: 'board', action: 'Josh must decide' } }), 'label_needs_josh');
+  assert.equal(act({}), 'fix_silent_block');
+  assert.equal(act({ assigneeAgentId: null }), 'unassigned_silent_block');
+  assert.equal(act({ unblockDescriptor: { action: 'Needs a reviewer' } }), 'route_review');
+  assert.equal(act({ status: 'in_review' }, { reviewParents: new Set(['issue']) }), undefined);
+  assert.equal(freshnessRunnable({ ...agentsById.get('codex'), lastHeartbeatAt: '2026-12-13T17:00:00Z' }, nowMs), false);
+});
+
+test('freshness handoff clocks require recipient ACK and a runnable independent fallback', () => {
+  const nowMs = Date.parse('2026-12-14T00:00:00Z');
+  const agentsById = new Map(['codex', 'hermes-cloud'].map(name => [name, {
+    id: name, name, status: 'idle', lastHeartbeatAt: new Date(nowMs).toISOString(),
+  }]));
+  const issue = { id: 'handoff', identifier: 'JOSA-2', parentId: 'parent', status: 'todo',
+    assigneeAgentId: 'codex', kvLabels: { handoff_from: 'antigravity' } };
+  const act = (hours, comments, extra = {}) => planFreshness({
+    ...issue, createdAt: new Date(nowMs - hours * 3_600_000).toISOString(), ...extra,
+  }, { nowMs, agentsById, issuesById: new Map(), comments })?.action;
+  assert.equal(act(1, []), undefined);
+  assert.equal(act(2, []), 'handoff_rewake');
+  assert.equal(act(6, [{ authorAgentId: 'other', body: 'ACK JOSA-2' }]), 'handoff_fallback');
+  assert.equal(act(6, [{ authorAgentId: 'codex', body: 'ACK JOSA-2' }]), undefined);
+  assert.equal(act(24, []), 'handoff_needs_josh');
+  assert.equal(act(24, null), 'handoff_evidence_unavailable');
+  assert.equal(act(24, [], { startedAt: '2026-12-13T23:00:00Z' }), undefined);
+});
+
+test('freshness reports candidates without unsafe issue writes and repeats blocked escalation daily', async t => {
+  const nowMs = Date.parse('2026-12-14T01:00:00Z');
+  const issue = { ...blockedIssue, assigneeAgentId: null, blockedTransitionAt: '2026-12-13T01:00:00Z' };
+  const backlog = (id, kvLabels) => ({ id, identifier: id, status: 'backlog', kvLabels });
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': [issue, backlog('JOSA-2'), backlog('JOSA-3', { kind: 'tracker' }),
+      backlog('JOSA-4', { revisit: '2026-12-15' })],
+    '/api/issues/task-1/runs': [],
+  });
+  const enabled = { ...options, freshness: true, nowMs, notify: async () => ({ sent: true }) };
+  const preview = await sweepOnce({ ...enabled, dryRun: true });
+  assert.deepEqual(preview.freshness.mondayBacklog, ['JOSA-2']);
+  assert.equal(preview.freshness.candidates[0].action, 'unassigned_silent_block');
+  assert.equal(existsSync(options.stateFile), false);
+  await sweepOnce(enabled);
+  const first = JSON.parse(readFileSync(options.stateFile)).escalations[issue.id];
+  await sweepOnce({ ...enabled, nowMs: nowMs + 3_600_000 });
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).escalations[issue.id].lastAt, first.lastAt);
+  await sweepOnce({ ...enabled, nowMs: nowMs + 86_400_000 });
+  assert.equal(JSON.parse(readFileSync(options.stateFile)).escalations[issue.id].lastAt, nowMs + 86_400_000);
+  assert.deepEqual(writes(), []);
+  assert.equal((await sweepOnce({ ...enabled, freshness: false, dryRun: true })).freshness, undefined);
 });

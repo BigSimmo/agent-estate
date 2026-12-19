@@ -374,7 +374,7 @@ export function decideUsageRetry(run, prior, nowMs, agentName) {
   return nowMs >= (Number.isFinite(retryAt) ? retryAt : failedAt + HOUR_MS) ? 'retry' : 'waiting';
 }
 
-export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: {} }, lastRunByIssue = new Map()) {
+export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: {} }, lastRunByIssue = new Map(), freshness = false) {
   const age = hoursSince(issue.updatedAt || issue.createdAt, nowMs);
   const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
   const owned = Boolean(issue.assigneeAgentId || issue.assigneeUserId);
@@ -383,9 +383,14 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (runTimedOut(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'run_timed_out' };
   if (queueUnclaimed(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'queue_unclaimed' };
 
-  if (s === 'blocked') return age >= STALE_HOURS.blocked ? { action: 'escalate', reason: 'blocked_over_48h' } : { action: null };
+  if (s === 'blocked') {
+    const threshold = freshness ? 24 : STALE_HOURS.blocked;
+    const blockedAge = freshness ? hoursSince(issue.blockedTransitionAt || issue.updatedAt || issue.createdAt, nowMs) : age;
+    return blockedAge >= threshold ? { action: 'escalate', reason: 'blocked_over_' + threshold + 'h' } : { action: null };
+  }
   if (s === 'in_review') return age >= STALE_HOURS.inReview ? { action: 'escalate', reason: 'in_review_over_24h' } : { action: null };
   if (s === 'backlog') {
+    if (freshness) return { action: null };
     // Owned backlog is parked by design (mirrors, Josh's list); only ownerless backlog goes stale.
     return !owned && age >= STALE_HOURS.backlogUnowned ? { action: 'escalate', reason: 'unowned_backlog_over_24h' } : { action: null };
   }
@@ -395,7 +400,8 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 
   const name = String(agent?.name || '').toLowerCase();
   // Agents are never woken on private tasks (Paperclip skips those wakes), so such a task needs Josh.
-  const runnable = agent && issue.visibility !== 'private' && ['idle', 'running', 'active'].includes(agent.status) && !NO_REWAKE_AGENT_NAMES.has(name);
+  const runnable = agent && issue.visibility !== 'private' && ['idle', 'running', 'active'].includes(agent.status) && !NO_REWAKE_AGENT_NAMES.has(name) &&
+    (!freshness || freshnessRunnable(agent, nowMs));
   if (!runnable) {
     return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: issue.visibility === 'private' ? `private_task_agent_cannot_run(${name})` : `owner_cannot_run(${name || 'unknown'}:${agent?.status || 'missing'})` } : { action: null };
   }
@@ -405,6 +411,116 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (rw.count >= STALE_HOURS.maxRewakes) return { action: 'escalate', reason: 'no_progress_after_3_rewakes' };
   if (nowMs - (rw.lastAt || 0) < STALE_HOURS.rewakeEvery * HOUR_MS) return { action: null };
   return { action: 'rewake', reason: 'stale_agent_work' };
+}
+
+
+export function freshnessRunnable(agent, nowMs) {
+  return ['idle', 'running', 'active'].includes(agent?.status) &&
+    !NO_REWAKE_AGENT_NAMES.has(String(agent.name).toLowerCase()) &&
+    !agent.lifecycleHolds?.length &&
+    hoursSince(agent.lastHeartbeatAt, nowMs) <= 6 && Date.parse(agent.lastHeartbeatAt) <= nowMs;
+}
+
+// JOSA board rules, rule 15. The same table supplies the handoff fallback.
+const REVIEW_ROUTES = {
+  codex: ['claude-cli', 'hermes-cloud'],
+  'claude-cli': ['codex', 'claude-cli'],
+  antigravity: ['codex', 'claude-cli'],
+  'hermes-local': ['codex', 'claude-cli'],
+  'hermes-cloud': ['codex', 'claude-cli'],
+  'claude-desktop': ['codex', 'claude-cli'],
+  'openclaw-local': ['hermes-cloud', 'codex'],
+  'openclaw-cloud': ['hermes-cloud', 'codex'],
+  dot: ['hermes-cloud', 'codex'],
+};
+
+function protectedFreshnessIssue(issue) {
+  const labels = issue.kvLabels ?? {};
+  return trackingOnly(issue) || labels.kind === 'tracker' || labels.owner_only === 'true' ||
+    labels.owner_only === true || labels.needs === 'josh' || Boolean(issue.assigneeUserId) ||
+    issue.visibility === 'private';
+}
+
+function pcWait(issue) {
+  const action = issue.unblockDescriptor?.action ?? '';
+  if (/\b(?:deferred until|pc (?:is )?online and)\b/i.test(action)) return false;
+  return /\bpc (?:(?:to )?comes? (?:back )?online|online|is online|route)\b/i.test(action) ||
+    issue.kvLabels?.requires === 'pc' && !issue.unblockDescriptor;
+}
+
+export function planFreshness(issue, {
+  nowMs, agentsById, issuesById, reviewParents = new Set(), pcHealthy = false, comments, lastPcResumeAt,
+}) {
+  const identifier = issue.identifier || issue.id;
+  const result = (action, fields) => ({ identifier, issueId: issue.id, action, ...fields });
+  const owner = issue.unblockDescriptor?.owner;
+  const labels = issue.kvLabels ?? {};
+  if (labels.revisit > toAwstParts(nowMs).dateStr) return null;
+  const waitsForPc = issue.status === 'blocked' && pcWait(issue);
+  if (issue.status === 'blocked' && (owner === 'board' || owner?.type === 'board') &&
+      (!waitsForPc || labels.owner_only === true || labels.owner_only === 'true') &&
+      labels.needs !== 'josh' && !trackingOnly(issue) && labels.kind !== 'tracker' &&
+      issue.visibility !== 'private') {
+    return result('label_needs_josh');
+  }
+  if (protectedFreshnessIssue(issue) || owner?.userId) return null;
+  const agent = agentsById.get(issue.assigneeAgentId);
+  const age = hoursSince(issue.blockedTransitionAt || issue.updatedAt || issue.createdAt, nowMs);
+  const reviewerWait = issue.status === 'blocked' && /\bneeds a reviewer\b/i.test(issue.unblockDescriptor?.action ?? '');
+  if (reviewerWait || issue.status === 'in_review' && age >= 1) {
+    if (labels.reviewer || reviewParents.has(issue.id)) return null;
+    const worker = String(agent?.name ?? '').toLowerCase();
+    const route = REVIEW_ROUTES[worker] ?? [];
+    const reviewer = route.map(name => [...agentsById.values()].find(a => a.name?.toLowerCase() === name))
+      .find(candidate => candidate?.id !== agent?.id && freshnessRunnable(candidate, nowMs));
+    return reviewer ? result('route_review', { reviewer: reviewer.name }) : result('reviewer_unavailable');
+  }
+  if (issue.parentId && labels.handoff_from && issue.status === 'todo') {
+    const handoffAge = hoursSince(issue.createdAt, nowMs);
+    if (handoffAge < 2 || issue.startedAt || !Number.isFinite(handoffAge)) return null;
+    if (!comments) return result('handoff_evidence_unavailable');
+    if (comments.some(c => (c.authorAgentId ?? c.createdByAgentId) === issue.assigneeAgentId &&
+      String(c.body ?? '').split(/\r?\n/).some(line => line.trim() === 'ACK ' + identifier))) return null;
+    if (handoffAge >= 24) return result('handoff_needs_josh');
+    if (handoffAge >= 6) {
+      const name = REVIEW_ROUTES[String(agent?.name ?? '').toLowerCase()]?.[1];
+      const fallback = [...agentsById.values()].find(a => a.name?.toLowerCase() === name &&
+        a.id !== agent?.id && a.name.toLowerCase() !== String(labels.handoff_from).toLowerCase() &&
+        freshnessRunnable(a, nowMs));
+      return fallback ? result('handoff_fallback', { assignee: fallback.name }) : result('handoff_fallback_unavailable');
+    }
+    return result(freshnessRunnable(agent, nowMs) ? 'handoff_rewake' : 'handoff_assignee_unavailable');
+  }
+  if (issue.status !== 'blocked') return null;
+  const blockers = issue.blockedByIssueIds ?? issue.blockedBy?.map(link => link.issue?.id ?? link.id) ?? [];
+  const dependenciesClear = blockers.length > 0 &&
+    blockers.every(id => ['done', 'cancelled'].includes(issuesById.get(id)?.status));
+  if (blockers.length && !dependenciesClear ||
+      issue.blockerAttention?.unresolvedBlockerCount > 0 && !dependenciesClear) return null;
+  if (waitsForPc) {
+    if (Number.isFinite(lastPcResumeAt) && lastPcResumeAt <= nowMs && nowMs - lastPcResumeAt < 6 * HOUR_MS) {
+      return result('pc_failed_again');
+    }
+    const local = [...agentsById.values()].find(a => a.name === 'hermes-local');
+    if (!pcHealthy || !freshnessRunnable(local, nowMs) || hoursSince(local.lastHeartbeatAt, nowMs) >= 0.25) {
+      return result('pc_health_unconfirmed');
+    }
+    return result(freshnessRunnable(agent, nowMs) ? 'resume_pc' : 'pc_assignee_unavailable');
+  }
+  if (dependenciesClear) return result('resume_dependencies');
+  if (!issue.unblockDescriptor && age > 1) {
+    return issue.assigneeAgentId
+      ? result('fix_silent_block', { owner: issue.assigneeAgentId, unblockAction: 'state the blocker or resume' })
+      : result('unassigned_silent_block');
+  }
+  return null;
+}
+
+export function weeklyBacklog(issues, nowMs) {
+  const { dateStr } = toAwstParts(nowMs);
+  return issues.filter(issue => issue.status === 'backlog' && !trackingOnly(issue) &&
+    issue.kvLabels?.kind !== 'tracker' && issue.visibility !== 'private' &&
+    !(issue.kvLabels?.revisit > dateStr)).map(issue => issue.identifier || issue.id);
 }
 
 export function hasAssigneeProofSinceCheckout(issue, activity, comments) {
@@ -775,6 +891,7 @@ export async function sweepOnce(options = {}) {
   const paperclip = (method, route, headers, body = null) =>
     httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
+  const freshness = !options.closeOnly && (options.freshness ?? !/^(0|false|off)$/i.test(process.env.PAPERCLIP_FRESHNESS ?? ''));
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
 
   const authHeaders = {
@@ -1066,6 +1183,24 @@ export async function sweepOnce(options = {}) {
   const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
   const openIds = new Set(issues.filter((i) => !alertClosed.has(i.id)).map((i) => i.id));
   const newEscalations = [];
+  const freshnessEscalations = new Set();
+  const reviewParents = new Set(open.filter(i => i.parentId && /^\[review\](?:\s|$)/i.test(i.title ?? '')).map(i => i.parentId));
+  const issuesById = new Map(issues.map(i => [i.id, i]));
+  let pcHealthy = false;
+  if (freshness) {
+    report.freshness = { candidates: [], mondayBacklog: null };
+    // A PC monitor URL must explicitly identify the PC route, and its response must affirm health.
+    // Never substitute the sweeper VM's health endpoint or infer health from a stale heartbeat.
+    const pcHealthUrl = options.pcHealthUrl ?? process.env.PAPERCLIP_PC_HEALTH_URL;
+    if (pcHealthUrl && issues.some(i => i.status === 'blocked' && pcWait(i))) {
+      try {
+        const response = await fetch(pcHealthUrl, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+        pcHealthy = response.ok && (await response.json()).ok === true;
+      } catch {
+        // Missing or unreachable health proof leaves PC work blocked.
+      }
+    }
+  }
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
@@ -1166,6 +1301,39 @@ export async function sweepOnce(options = {}) {
 
     if (options.closeOnly) continue;
 
+    let freshnessDecision;
+    if (freshness && !issueReplayHold(issue) && !issue.activeRecoveryAction) {
+      let detail = issue;
+      if (issue.status === 'blocked' && (issue.blockerAttention?.directBlockerIssueId ||
+          issue.blockerAttention?.unresolvedBlockerCount > 0) && !issue.blockedByIssueIds?.length) {
+        const response = await readIssueEvidence(issuePath(issue.id));
+        if (response?.statusCode === 200 && response.json?.id === issue.id &&
+            response.json.status === issue.status && sameRevision(issue, response.json)) detail = response.json;
+      }
+      for (const id of detail.blockedByIssueIds ?? detail.blockedBy?.map(link => link.issue?.id ?? link.id) ?? []) {
+        if (!id || issuesById.has(id)) continue;
+        const response = await readIssueEvidence(issuePath(id));
+        if (response?.statusCode === 200 && response.json?.id === id) issuesById.set(id, response.json);
+      }
+      let comments;
+      if (issue.status === 'todo' && issue.parentId && issue.kvLabels?.handoff_from &&
+          hoursSince(issue.createdAt, nowMs) >= 2) {
+        comments = completeProofList(await readIssueEvidence(issuePath(issue.id) + '/comments'), 'comments');
+      }
+      freshnessDecision = planFreshness(detail, { nowMs, agentsById, issuesById, reviewParents, pcHealthy, comments,
+        lastPcResumeAt: state.pcResumes?.[issue.id] });
+      if (freshnessDecision) {
+        report.freshness.candidates.push(freshnessDecision);
+        if (['pc_failed_again', 'unassigned_silent_block'].includes(freshnessDecision.action)) {
+          freshnessEscalations.add(issue.id);
+        } else if (!freshnessDecision.action.endsWith('_unavailable') && freshnessDecision.action !== 'pc_health_unconfirmed') {
+          // There is no guarded, revision-bound write for these multi-step actions.
+          // Keep the proposal visible without waking an agent or mutating a stale issue.
+          reconcileWake(issue, freshnessDecision.action, null, 'atomic_freshness_write_unavailable');
+        }
+      }
+    }
+
     const priorRetry = state.usageRetries?.[issue.id];
     // Old versions persisted this marker before sending the PATCH. Neither the marker
     // nor a later todo proves a dispatch; keep the marker intact for reconciliation.
@@ -1229,14 +1397,22 @@ export async function sweepOnce(options = {}) {
     }
 
     // 2b. Report stale wake candidates / escalate everything else that is going stale.
-    const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue);
+    const decision = freshnessEscalations.has(issue.id)
+      ? { action: 'escalate', reason: freshnessDecision.action }
+      : classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue, freshness);
     if (decision.action === 'rewake') {
       const checked = await checkWake(issue);
       if (checked) reconcileWake(checked.current, 'rewake', checked.run?.id);
     } else if (decision.action === 'escalate') {
       report.escalated.push({ issueId: issue.id, identifier: issue.identifier, reason: decision.reason });
-      if (!state.escalations[issue.id]) {
-        const entry = { identifier: issue.identifier || issue.id, title: issue.title || '', reason: decision.reason, firstAt: nowMs };
+      const previous = state.escalations[issue.id];
+      const firstAt = previous?.firstAt ?? nowMs;
+      const sameBlock = (previous?.blockedAt ?? null) === (issue.blockedTransitionAt ?? null);
+      const repeat = freshness && issue.status === 'blocked' &&
+        (!sameBlock || nowMs - (previous?.lastAt ?? firstAt) >= DAY_MS);
+      if (!previous || repeat) {
+        const entry = { identifier: issue.identifier || issue.id, title: issue.title || '', reason: decision.reason,
+          firstAt, lastAt: nowMs, blockedAt: issue.blockedTransitionAt ?? null };
         newEscalations.push(entry);
         if (!dryRun) {
           state.escalations[issue.id] = entry;
@@ -1272,6 +1448,16 @@ export async function sweepOnce(options = {}) {
       const r = await notify(text);
       report.notified[report.notified.length - 1].result = r;
       if (r.sent) state.pendingNotify = [];
+    }
+  }
+
+  // Monday catch-up after 07:00 Perth. Only identifiers leave the board in this notification.
+  if (freshness && toAwstParts(nowMs).dayOfWeek === 1 && hour >= 7 && state.lastBacklogDate !== todayAwst) {
+    report.freshness.mondayBacklog = weeklyBacklog(open, nowMs);
+    if (!dryRun && !isQuietHoursAWST(nowMs)) {
+      const ids = report.freshness.mondayBacklog;
+      const result = ids.length ? await notify('Paperclip Monday backlog (' + ids.length + '): ' + ids.join(', ')) : { sent: true };
+      if (result.sent) state.lastBacklogDate = todayAwst;
     }
   }
 
@@ -1399,7 +1585,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, freshness: r.freshness })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
