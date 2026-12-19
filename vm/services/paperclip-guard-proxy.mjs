@@ -8,7 +8,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
-  storedAssigneeProofRefusal, isCompletionProof,
+  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
@@ -530,6 +530,38 @@ export function createGuardProxyServer(userOptions = {}) {
     };
   }
 
+  function terminalStatusResponse(issueId, caller, reason, currentStatus, requested) {
+    const who = caller.agentId || caller.role;
+    console.warn(`[paperclip-guard-proxy] refused ${who} status change on issue ${issueId}: ${reason} ` +
+      `(current=${currentStatus ?? 'unknown'}, requested=${requested})`);
+    const messages = {
+      issue_terminal_status: 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
+      human_terminal_status: 'A board user last set this issue to cancelled or done. Only a board user can change its status now; post a comment instead.',
+      issue_status_unverified: 'The issue status could not be verified, so the status change was not applied. Retry or post a comment instead.',
+    };
+    return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
+  }
+
+  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller) {
+    let reason = terminalStatusRefusal(issue, requestedStatus);
+    if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
+      // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
+      const fwd = {};
+      if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
+      else {
+        if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
+        if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
+      }
+      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
+      const events = res?.statusCode === 200
+        ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
+        : null;
+      reason = terminalStatusRefusal(issue, requestedStatus, events);
+    }
+    return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;
+  }
+
   async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
     const createIssueMatch =
       method === 'POST' && pathname.match(/^\/(?:api\/)?(?:companies\/[^/]+\/)?issues$/i);
@@ -619,6 +651,24 @@ export function createGuardProxyServer(userOptions = {}) {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
+      }
+
+      // JOSA-804: only a board user may change the status of a cancelled/done issue, or override a
+      // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
+      // Fails closed for the status field only: if the issue or its activity cannot be read, the
+      // status change is refused (409) and the agent can retry or comment instead.
+      if (caller.role !== 'board' && Object.hasOwn(bodyObj, 'status')) {
+        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+        if (refusal) return refusal;
+      }
+    }
+
+    const checkoutMatch = method === 'POST' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/checkout$/i);
+    if (checkoutMatch && caller.role !== 'board') {
+      const issueId = decodeURIComponent(checkoutMatch[1]);
+      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+      if (ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
+        return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
     }
 

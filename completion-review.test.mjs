@@ -59,7 +59,7 @@ function fakeBoard(t, issue, seedComments = []) {
       calls.push({ method, path, payload, runHeader });
       let result;
       if (method === 'GET' && path === route) result = board;
-      else if (method === 'GET' && ['/children', '/approvals', '/interactions'].some(s => path === route + s)) result = [];
+      else if (method === 'GET' && ['/children', '/approvals', '/interactions', '/activity'].some(s => path === route + s)) result = [];
       else if (method === 'GET' && path === route + '/comments') result = commentRows;
       else if (method === 'POST' && path === route + '/comments') {
         assert.equal(runHeader, run);

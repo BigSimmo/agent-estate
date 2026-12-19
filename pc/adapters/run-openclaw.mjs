@@ -745,6 +745,7 @@ const reportFinal = async (res, envelope = "") => {
   return reportRunResult(brief.issue, summary, evaluated.disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
+    runStartedAt: startedAt,
   });
 };
 

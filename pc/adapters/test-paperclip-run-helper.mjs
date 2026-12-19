@@ -618,6 +618,59 @@ test("blocked disposition preserves unblockDescriptor", async () => {
   });
 });
 
+// JOSA-804 (19 Dec 2026): a board cancel + comment woke the agent; core moved the issue to in_progress
+// and the run report re-blocked it. Run reports never override the human's status decision.
+for (const [name, activity, runStartedAt, expectBlock] of [
+  ["does not re-block an issue the human cancelled (core reopened it on the comment wake)",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:34:34Z", details: { status: "cancelled" } },
+     { action: "issue.updated", actorType: "agent", createdAt: "2026-12-19T03:30:00Z", details: { status: "blocked" } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["does not re-block an issue the human marked done",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-18T01:00:00Z", details: { changes: { status: { from: "blocked", to: "done" } } } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["does not override a human status change made after the run started",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:45:00Z", details: { status: "todo" } }],
+    Date.parse("2026-12-19T03:39:00Z"), false],
+  ["fails closed for blocked when the activity cannot be read", { status: 503 }, Date.parse("2026-12-19T03:39:00Z"), false],
+  ["still blocks when the human's last change predates the run and was not terminal",
+    [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:00:00Z", details: { status: "todo" } }],
+    Date.parse("2026-12-19T03:39:00Z"), true],
+]) {
+  test(`run report ${name}`, async () => {
+    const issue = makeBaseIssue();
+    await withMockPaperclip((method, url) => {
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+      if (method === "GET" && url === `/api/issues/${ISSUE_ID}/activity`) return Array.isArray(activity) ? { body: activity } : activity;
+      if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "blocked" } };
+      if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { status: 201, body: { id: "c1" } };
+      return { status: 404, body: { error: "unexpected" } };
+    }, async (requests) => {
+      const ok = await reportRunResult(issue, "[openclaw-local] Run reported blocked (model):\nSTATUS: blocked", "blocked",
+        { agentName: "openclaw-local", runStartedAt });
+      assert.equal(ok, true);
+      assert.deepEqual(statuses(requests), expectBlock ? ["blocked"] : []);
+      const comments = writes(requests).filter((r) => r.method === "POST" && r.url.endsWith("/comments"));
+      assert.equal(comments.length, expectBlock ? 0 : 1);
+      if (!expectBlock) assert.match(comments[0].body.body, /Run reported blocked/);
+    });
+  });
+}
+
+test("run report does not mark done over a human cancel", async () => {
+  const issue = makeBaseIssue();
+  await withMockPaperclip((method, url) => {
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
+    if (method === "GET" && url === `/api/issues/${ISSUE_ID}/activity`) {
+      return { body: [{ action: "issue.updated", actorType: "user", createdAt: "2026-12-19T03:34:34Z", details: { status: "cancelled" } }] };
+    }
+    if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { status: 201, body: { id: "c1" } };
+    return { status: 404, body: { error: "unexpected" } };
+  }, async (requests) => {
+    assert.equal(await reportRunResult(issue, `[codex] Finished\n${PROOF}`, "done"), true);
+    assert.deepEqual(statuses(requests), []);
+  });
+});
+
 test("hasSensitiveContent allows WA Health text and policy prose while blocking WA Health mail addresses, patient IDs, and secrets", () => {
   assert.deepEqual(
     hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
