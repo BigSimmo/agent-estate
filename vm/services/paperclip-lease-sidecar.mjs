@@ -44,7 +44,7 @@ const DEFAULT_MAX_QUEUE_WAIT_MS = 10 * 60_000;
 const DEFAULT_QUEUE_ALERT_HOLD_MS = 30 * 60_000;
 const QUEUE_WAIT_EXCEEDED = {
   status: 'failed', exitCode: 75, reason: 'queue_wait_exceeded',
-  summary: 'queue_wait_exceeded: no worker within the queue limit; one task raised, not retrying',
+  summary: 'queue_wait_exceeded: no worker within the queue limit; not retrying (an alert task is raised once it is confirmed)',
 };
 const FIXED_RUN_SUMMARIES = {
   queue_unclaimed: QUEUE_UNCLAIMED.summary,
@@ -494,7 +494,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const remoteRuns = new Map();
   const terminalSummaries = new Map();
   const pendingRegistrations = new Map();
-  // issue (or run) key -> { firstQueuedAt, alertedAt }: total time a task's runs have waited for a worker.
+  // issue (or run) key -> { firstQueuedAt, queuedMs, touchedAt, alertedAt, alertPending, alertAmbiguous }:
+  // queuedMs is the time the task's runs spent *queued* (gaps between attempts do not count); alertedAt is set
+  // only once Paperclip confirmed the alert task, alertPending/alertAmbiguous track an unconfirmed post.
   const queueWaits = new Map();
   const shutdown = new AbortController();
   let pollFence = new AbortController();
@@ -507,7 +509,17 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
 
+  // Add a leaving queued run's time in the queue to its task's total (never past its own deadline).
+  function settleQueued(rec, now = opts.nowFn()) {
+    if (rec.status !== 'queued' || rec.queuedAt == null || !rec.queueWait) return;
+    const end = Math.min(now, rec.queueDeadline ?? now);
+    rec.queueWait.queuedMs += Math.max(0, end - rec.queuedAt);
+    rec.queueWait.touchedAt = end;
+    rec.queuedAt = null;
+  }
+
   function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
+    settleQueued(rec);
     clearTimeout(rec.queueTimer);
     rec.queueFence.abort();
     delete rec.env;
@@ -519,32 +531,55 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   function pruneQueueWaits(now) {
     for (const [key, w] of queueWaits) {
-      const last = w.alertedAt ?? w.firstQueuedAt;
+      const last = Math.max(w.alertedAt ?? 0, w.touchedAt ?? w.firstQueuedAt);
       if (now - last > opts.queueAlertHoldMs + opts.maxQueueWaitMs) queueWaits.delete(key);
     }
   }
 
-  // Raise exactly one task per held queue wait. Best effort: a failed post is logged, never retried here.
+  // Raise exactly one task per held queue wait. The hold (alertedAt) starts only when Paperclip confirms the
+  // task; a failed post leaves it unset so the next attempt retries, and an ambiguous outcome (timeout, reset,
+  // 5xx) is reconciled against the issue list first so a created-but-unacknowledged task is not duplicated.
   function raiseQueueAlert(rec, waitedMs, now) {
     const w = queueWaits.get(queueKey(rec));
-    if (!w || w.alertedAt != null) return;
-    w.alertedAt = now;
+    if (!w || w.alertedAt != null || w.alertPending) return;
+    w.alertPending = true;
     const minutes = Math.round(waitedMs / 60_000);
+    const marker = `queue-alert-key: ${queueKey(rec)}@${w.firstQueuedAt}`;
     const body = {
       title: `Run queue wait over ${Math.round(opts.maxQueueWaitMs / 60_000)} min: ${rec.agentSlug} on ${rec.issueId || 'an unknown task'}`,
       description: [
         `A ${rec.agentSlug} run for task ${rec.issueId || '(unknown)'} waited ${minutes} min for a worker and was not started.`,
         `Retries for this task now fail fast for ${Math.round(opts.queueAlertHoldMs / 60_000)} min instead of queueing again (JOSA-996).`,
         'Check /worker-leases/status for busy slots, the PC worker and the cloud lane, then retry the task.',
+        marker,
       ].join('\n\n'),
       status: 'todo',
       priority: 'high',
     };
-    httpJson(opts.paperclipHost, opts.paperclipPort, 'POST',
-      `/api/companies/${encodeURIComponent(opts.companyId)}/issues`,
-      { ...automationHeaders(), 'content-type': 'application/json' }, body)
-      .then((r) => { if (!r || r.statusCode >= 300) process.stderr.write(`[lease-sidecar] queue alert not created (HTTP ${r?.statusCode})\n`); })
-      .catch(() => process.stderr.write('[lease-sidecar] queue alert not created (request failed)\n'));
+    const base = `/api/companies/${encodeURIComponent(opts.companyId)}/issues`;
+    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; };
+    (async () => {
+      if (w.alertAmbiguous) {
+        const found = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
+          `${base}?q=${encodeURIComponent(marker)}`, automationHeaders());
+        if (!found || found.statusCode >= 300) throw new Error('reconcile failed');
+        const list = Array.isArray(found.json) ? found.json : (found.json?.issues ?? found.json?.items ?? []);
+        if (list.some((i) => typeof i?.description === 'string' && i.description.includes(marker))) return confirm();
+      }
+      let r;
+      try {
+        r = await httpJson(opts.paperclipHost, opts.paperclipPort, 'POST', base,
+          { ...automationHeaders(), 'content-type': 'application/json' }, body);
+      } catch (e) {
+        w.alertAmbiguous = true; // the request may have been processed before the connection failed
+        throw e;
+      }
+      if (r && r.statusCode < 300) return confirm();
+      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) w.alertAmbiguous = true;
+      throw new Error(`HTTP ${r?.statusCode}`);
+    })()
+      .catch((e) => process.stderr.write(`[lease-sidecar] queue alert not confirmed, will retry on the next attempt (${e?.message || 'request failed'})\n`))
+      .finally(() => { w.alertPending = false; });
   }
 
   function archiveRun(rec, status = rec.status, exitCode = rec.exitCode, outcomeKind = rec.outcomeKind, summary = rec.summary) {
@@ -564,7 +599,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     if (shutdown.signal.aborted || remoteRuns.get(rec.runId) !== rec) return;
     if (rec.status === 'queued' && rec.queueDeadline <= now) {
       const w = queueWaits.get(queueKey(rec));
-      const waited = w ? now - w.firstQueuedAt : 0;
+      const waited = w ? w.queuedMs + Math.max(0, Math.min(now, rec.queueDeadline) - (rec.queuedAt ?? now)) : 0;
       if (w && waited >= opts.maxQueueWaitMs) {
         stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
         raiseQueueAlert(rec, waited, now);
@@ -1270,7 +1305,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             let wait = queueWaits.get(waitKey);
             // A hold that has run out starts a fresh wait (and, if it is also too long, one new alert).
             if (!wait || (wait.alertedAt != null && queuedAt - wait.alertedAt >= opts.queueAlertHoldMs)) {
-              wait = { firstQueuedAt: queuedAt, alertedAt: null };
+              wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, alertedAt: null, alertPending: false, alertAmbiguous: false };
               queueWaits.set(waitKey, wait);
             }
             const rec = {
@@ -1278,13 +1313,21 @@ export function createLeaseSidecarServer(userOptions = {}) {
               issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
               env, tokenHash, status: 'queued', leaseId: null, exitCode: null, summary: '',
               timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
-              queueDeadline: Math.min(queuedAt + opts.queueTtlMs, wait.firstQueuedAt + opts.maxQueueWaitMs),
+              queuedAt, queueWait: wait,
+              queueDeadline: queuedAt + Math.max(0, Math.min(opts.queueTtlMs, opts.maxQueueWaitMs - wait.queuedMs)),
               queueFence: new AbortController(),
             };
             remoteRuns.set(runId, rec);
             // After the one alert, retries fail fast for the hold window instead of queueing again.
             if (wait.alertedAt != null && queuedAt - wait.alertedAt < opts.queueAlertHoldMs) {
               stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+              if (!archiveRun(rec)) throw runStateUnavailable();
+              return sendJson(res, 200, { ok: true, status: rec.status });
+            }
+            // The queue allowance is spent (e.g. the alert was not confirmed last time): fail now, retry the alert.
+            if (wait.queuedMs >= opts.maxQueueWaitMs) {
+              stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+              raiseQueueAlert(rec, wait.queuedMs, queuedAt);
               if (!archiveRun(rec)) throw runStateUnavailable();
               return sendJson(res, 200, { ok: true, status: rec.status });
             }

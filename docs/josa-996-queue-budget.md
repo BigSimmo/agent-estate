@@ -13,9 +13,11 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    on the PC profile no longer count toward `maxPcGlobalWip`; they have their own cap (`maxCloudLaneWip`, default 2,
    env `PAPERCLIP_CLOUD_LANE_WIP`). The PC worker runs one extra poll loop (`lane=cloud`) that takes only those seats,
    so they start even when all PC slots are busy. When `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` the lane is empty.
-3. **One task after 10 minutes, then stop.** The sidecar tracks each task's total queue wait across retries. At
-   10 minutes the run ends `queue_wait_exceeded` (exit 75), the sidecar raises exactly one Paperclip task, and new runs
-   for that task fail at once for 30 minutes instead of queueing again. A granted lease clears the wait.
+3. **One task after 10 minutes, then stop.** The sidecar adds up the time each task's runs spend *queued* across retries (idle gaps between
+   attempts do not count; a retry may queue only for what remains). At 10 minutes the run ends `queue_wait_exceeded`
+   (exit 75) and the sidecar raises exactly one Paperclip task. The 30-minute fail-fast hold starts only once Paperclip
+   confirms that task; a failed post is retried on the next attempt, and an ambiguous one (timeout, reset, 5xx) is
+   reconciled against the issue list (marker `queue-alert-key`) first so it is not duplicated. A granted lease clears the wait.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`

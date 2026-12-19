@@ -16,11 +16,19 @@ const workerKeys = { hasKeys: () => true, match: (t) => keys[t] || { ok: false, 
 async function harness(options, fn) {
   const runs = new Map(); // runId -> { slug, taskId }
   const posted = [];
+  const ctl = { failPosts: 0, dropAfterCreate: 0 }; // 503 the next N alert posts / create then reset the connection
   const paperclip = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = null;
+    if (req.method === 'GET' && url.pathname.endsWith('/issues')) {
+      const q = url.searchParams.get('q') || '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(posted.filter((p) => p.description.includes(q))));
+    }
     if (req.method === 'POST' && url.pathname.endsWith('/issues')) {
       let raw = ''; for await (const c of req) raw += c;
+      if (ctl.failPosts > 0) { ctl.failPosts--; res.writeHead(503); return res.end('{}'); }
+      if (ctl.dropAfterCreate > 0) { ctl.dropAfterCreate--; posted.push(JSON.parse(raw)); return req.socket.destroy(); }
       posted.push(JSON.parse(raw));
       body = { id: `alert-${posted.length}` };
       res.writeHead(201, { 'content-type': 'application/json' });
@@ -62,7 +70,7 @@ async function harness(options, fn) {
   const poll = (token, lane = '') => call('GET', `/worker-leases/poll?wait=0&workerId=t${lane ? `&lane=${lane}` : ''}`, token);
   const status = (slug, runId) => call('GET', `/remote-runs/${runId}`, slug);
   try {
-    await fn({ register, poll, status, clock, posted });
+    await fn({ register, poll, status, clock, posted, ctl });
   } finally {
     await new Promise((r) => sidecar.close(r));
     await new Promise((r) => paperclip.close(r));
@@ -159,5 +167,79 @@ test('a granted lease clears the wait, so a later short wait raises nothing', as
     assert.equal((await status('codex', 'w-2')).json.reason, 'queue_unclaimed');
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(posted.length, 0);
+  });
+});
+
+const settle = () => new Promise((r) => setTimeout(r, 80)); // the alert post is fire-and-forget
+
+test('(P2) idle time between attempts does not count toward the queue cap', async () => {
+  await harness({}, async ({ register, poll, status, clock, posted }) => {
+    // Five 2-minute queued attempts, each separated by a 9-minute gap with nothing queued.
+    for (let i = 1; i <= 4; i++) {
+      assert.equal((await register('codex', `gap-${i}`, 'task-gap')).status, 202);
+      clock.now += 121_000;
+      await poll('cloud-key');
+      assert.equal((await status('codex', `gap-${i}`)).json.reason, 'queue_unclaimed', `attempt ${i}`);
+      clock.now += 9 * 60_000; // 11 min since the first registration by attempt 2: old code failed here
+    }
+    await settle();
+    assert.equal(posted.length, 0, 'about 8 queued minutes so far, under the cap');
+    // The fifth attempt may only queue for the remaining ~2 min, then the cap is reached.
+    assert.equal((await register('codex', 'gap-5', 'task-gap')).status, 202);
+    clock.now += 121_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'gap-5')).json.reason, 'queue_wait_exceeded');
+    await settle();
+    assert.equal(posted.length, 1);
+  });
+});
+
+test('(P2) a retry after a long gap is queued with only its remaining allowance', async () => {
+  await harness({}, async ({ register, status, poll, clock }) => {
+    await register('codex', 'a-1', 'task-rem');
+    clock.now += 121_000;
+    await poll('cloud-key');
+    clock.now += 60 * 60_000; // an hour of silence; far past the 10 min since first registration
+    const reg = await register('codex', 'a-2', 'task-rem');
+    assert.equal(reg.status, 202, 'must queue, not fail immediately with queue_wait_exceeded');
+    assert.equal((await status('codex', 'a-2')).json.status, 'queued');
+  });
+});
+
+test('(P1) a failed alert post is retried and ends with exactly one task', async () => {
+  await harness({ maxQueueWaitMs: 120_000 }, async ({ register, poll, status, clock, posted, ctl }) => {
+    ctl.failPosts = 1;
+    await register('codex', 'f-1', 'task-f');
+    clock.now += 121_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'f-1')).json.reason, 'queue_wait_exceeded');
+    await settle();
+    assert.equal(posted.length, 0, 'the 503 created nothing');
+    // No confirmed alert, so the retry is not held off silently: it fails now and re-raises the alert.
+    const retry = await register('codex', 'f-2', 'task-f');
+    assert.equal(retry.status, 200);
+    assert.equal((await status('codex', 'f-2')).json.reason, 'queue_wait_exceeded');
+    await settle();
+    assert.equal(posted.length, 1);
+    // Confirmed now: further retries fail fast and raise nothing more.
+    await register('codex', 'f-3', 'task-f');
+    await settle();
+    assert.equal(posted.length, 1);
+  });
+});
+
+test('(P1) an ambiguous post (created, connection reset) is reconciled, not duplicated', async () => {
+  await harness({ maxQueueWaitMs: 120_000 }, async ({ register, poll, clock, posted, ctl }) => {
+    ctl.dropAfterCreate = 1;
+    await register('codex', 'd-1', 'task-d');
+    clock.now += 121_000;
+    await poll('cloud-key');
+    await settle();
+    assert.equal(posted.length, 1, 'the first post did reach Paperclip');
+    await register('codex', 'd-2', 'task-d'); // retry: finds the existing task instead of posting again
+    await settle();
+    await register('codex', 'd-3', 'task-d');
+    await settle();
+    assert.equal(posted.length, 1);
   });
 });
