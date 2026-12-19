@@ -154,7 +154,13 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     if (!Number.isFinite(gap) || gap <= 0) { results.push({ ...base, state: 'unmonitored' }); continue; }
     const fromDirectory = ignoreDirectory.has(job.id) ? undefined : directoryEvidence(job, directory, nowMs);
     const seen = [fromDirectory, selfEvidence[job.id]].filter(Number.isFinite);
-    if (!seen.length) { results.push({ ...base, state: 'stale', maxGapMinutes: gap, lastEvidenceAt: null, ageMinutes: null }); continue; }
+    if (!seen.length) {
+      const due = Date.parse(job.firstEvidenceDueAt);
+      const state = nowMs < due ? 'awaiting-first-evidence' : 'stale';
+      results.push({ ...base, state, maxGapMinutes: gap, lastEvidenceAt: null, ageMinutes: null,
+        ...(state === 'awaiting-first-evidence' ? { firstEvidenceDueAt: new Date(due).toISOString() } : {}) });
+      continue;
+    }
     const last = Math.max(...seen);
     const age = Math.max(0, Math.round((nowMs - last) / 60000));
     results.push({ ...base, state: age > gap ? 'stale' : 'fresh', maxGapMinutes: gap,
@@ -192,13 +198,16 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
     '',
     `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: docs/automation-register.json in agent-estate, evidence: ${hub} Schedule directory documents).`,
     '',
-    `Active ${results.filter((r) => ['fresh', 'stale', 'unmonitored'].includes(r.state)).length} · fresh ${count('fresh')} · stale ${count('stale')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
+    `Active ${results.filter((r) => r.status === 'active').length} · fresh ${count('fresh')} · stale ${count('stale')} · awaiting first evidence ${count('awaiting-first-evidence')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
     '',
   ];
   const stale = results.filter((r) => r.state === 'stale');
   lines.push('## Stale', '');
   if (!stale.length) lines.push('None.');
   for (const r of stale) lines.push(`- \`${r.id}\` (${r.owner}, ${r.host}): last ${r.lastEvidenceAt ?? 'never recorded'}, allowed ${r.maxGapMinutes} min`);
+  const awaiting = results.filter((r) => r.state === 'awaiting-first-evidence');
+  if (awaiting.length) lines.push('', '## Awaiting first evidence', '',
+    ...awaiting.map((r) => `- \`${r.id}\`: first evidence due ${r.firstEvidenceDueAt}`));
   const un = results.filter((r) => r.state === 'unmonitored');
   lines.push('', '## Unmonitored (needs a max gap or evidence source)', '');
   if (!un.length) lines.push('None.');
@@ -286,7 +295,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
           ...(projectId ? { projectId } : {}), ...(owner ? { assigneeAgentId: owner.id } : {}),
         })));
       }
-    } else if (open) {
+    } else if (open && entry.state !== 'awaiting-first-evidence') {
       const why = entry.state === 'fresh' ? `fresh evidence at ${entry.lastEvidenceAt}` : `job is now ${entry.state}`;
       await write('closed', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
         status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).` })));

@@ -17,6 +17,7 @@ Any new cron, systemd timer, Windows scheduled task, GitHub Actions `schedule:`,
 | `schedule` | `cron` (5-field, or `@logon`/`@startup`) and `tz` (`Australia/Perth`, `UTC`, `local`). |
 | `purpose` | One line. No patient details, secrets or WA Health content. |
 | `maxGapMinutes` | Longest acceptable time between runs, including slack. `unknown` means unmonitored. |
+| `firstEvidenceDueAt` | Optional ISO timestamp with offset. For a new job with no evidence, the first alert is due at this fixed time. Once evidence exists, the normal max gap applies. |
 | `evidence` | How to tell it ran (log, document, run list, state field). |
 | `status` | `active`, `paused` or `retired`. |
 | `undo` | The one step that disables or removes it. |
@@ -37,7 +38,7 @@ The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at
 - **Fresh again, paused, retired or removed:** the issue is closed with a comment.
 - Rewrites the JOSA-770 **Overview** document (only when its content changed).
 
-Evidence comes from two places: rows in the Schedule directory documents, and sweeper state for the jobs the VM observes itself. A row is matched to a job by the register `id` or any of its `aliases`. In the live table shape (`| Source and ID | Job | Schedule | State and evidence | Last | Next |`) only the `Last` column counts, read as Perth time when it has no offset, plus `Last trigger <ISO>` text; `Next` and `ok as of` times never count. Tables without a `Last` column use the original `| id | ... ISO time ... |` shape, and a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}` is also read. A job with no recorded evidence counts as stale.
+Evidence comes from two places: rows in the Schedule directory documents, and sweeper state for the jobs the VM observes itself. A row is matched to a job by the register `id` or any of its `aliases`. In the live table shape (`| Source and ID | Job | Schedule | State and evidence | Last | Next |`) only the `Last` column counts, read as Perth time when it has no offset, plus `Last trigger <ISO>` text; `Next` and `ok as of` times never count. Tables without a `Last` column use the original `| id | ... ISO time ... |` shape, and a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}` is also read. A job with no recorded evidence counts as stale unless its fixed `firstEvidenceDueAt` is still in the future. While awaiting first evidence, the checker leaves any existing alert open and lists the deadline in the Overview.
 
 The pass is held back (no issues, no Overview write) when any listed document is unreadable, when no evidence row parses, or when no evidence row matches a register id or alias. The Edge inbox job is always checked from its own health pulse.
 
