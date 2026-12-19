@@ -1,0 +1,47 @@
+# Automation register
+
+One machine-readable list of every scheduled or automated job across all agents: `docs/automation-register.json`. It answers "what runs, who owns it, how often, how do I tell it ran, how do I turn it off". Paperclip JOSA-770 "Automation Hub" is the live view; this file is the reviewed source.
+
+## Rule: every new scheduled job must be registered
+
+Any new cron, systemd timer, Windows scheduled task, GitHub Actions `schedule:`, Codex automation, Claude routine, Hermes or OpenClaw cron, Cloudflare or Railway cron must be added to the register **in the same PR that creates it** (or, for a job created in an app UI, in a PR within the same day). A job that is not in the register is untracked and will go stale unseen.
+
+## Fields
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable kebab-case id. Never reuse an id. |
+| `owner` | Agent name as it appears in Paperclip (the stale issue is assigned to it). |
+| `host` | `pc`, `hermes-cloud`, `openclaw-cloud`, `paperclip-vm`, `cloudflare`, `railway`, `github-actions`, `claude-routine`, `codex-automation` (or `unknown`). |
+| `schedule` | `cron` (5-field, or `@logon`/`@startup`) and `tz` (`Australia/Perth`, `UTC`, `local`). |
+| `purpose` | One line. No patient details, secrets or WA Health content. |
+| `maxGapMinutes` | Longest acceptable time between runs, including slack. `unknown` means unmonitored. |
+| `evidence` | How to tell it ran (log, document, run list, state field). |
+| `status` | `active`, `paused` or `retired`. |
+| `undo` | The one step that disables or removes it. |
+
+Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are listed as "unmonitored" in the Overview until someone fills them in.
+
+## How agents add, change or retire a job
+
+1. Open a PR against `review-base` editing `docs/automation-register.json` (add the entry, change `status` to `paused`, or set `retired`; do not delete retired entries).
+2. Update JOSA-770: add or update the job's row in the **Schedule directory** document (`| id | last evidence ISO time |`), and say what changed in a comment.
+3. After merge, deploy the file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
+
+## How staleness is detected (cloud, no PC needed)
+
+The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** document (read-only), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
+
+- **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job.
+- **Fresh again, paused, retired or removed:** the issue is closed with a comment.
+- Rewrites the JOSA-770 **Overview** document (only when its content changed).
+
+Evidence comes from two places: rows in the Schedule directory (jobs report by updating their row, or a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}`), and sweeper state for the jobs the VM observes itself. A job with no recorded evidence counts as stale.
+
+Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` writes nothing), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
+
+## Known gaps (19 Dec 2026)
+
+- Hermes Cloud and OpenClaw Cloud job lists are not visible from the repositories; `hermes-cloud-cron-jobs` and `openclaw-cloud-cron-jobs` are placeholders to replace with real entries.
+- Most PC tasks have no `maxGapMinutes` evidence wiring yet; the PC-only Codex automation (JOSA-770 fill at 09:35) is the single point that writes their rows.
+- `owner` for VM jobs is `paperclip-ops`; change it if the Paperclip agent has another name.
