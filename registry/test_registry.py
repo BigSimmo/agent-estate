@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+import json
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,90 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(output, expected)
             self.assertNotIn("credentials", output)
             self.assertNotIn("renewals", output)
+
+    def test_status_view_counts_and_items(self):
+        base = {"name": "Example", "source": "test"}
+        registry = {
+            "agents": [
+                {"id": "a1", **base, "expectedVersion": "v1", "checkedOn": "2026-12-10"},
+                {"id": "a2", **base},
+            ],
+            "connections": [
+                {"id": "c1", **base, "owner": "own", "expiresOn": "2026-12-25", "checkedOn": "2026-10-01"},
+                {"id": "c2", **base, "owner": "own", "expiresOn": "2027-01-10", "checkedOn": "2026-11-20"},
+            ],
+            "credentials": [
+                {"id": "secret-name", **base, "owner": "own", "expiresOn": "2026-12-01"},
+                {"id": "cred-two", **base, "owner": "own", "expiresOn": None, "checkedOn": "2026-12-19"},
+            ],
+            "renewals": [{"id": "r1", **base, "kind": "card", "owner": "own", "expiresOn": "2026-12-19"}],
+        }
+        status = build.build("status", registry, as_of=date(2026, 12, 20))
+        self.assertEqual(status["generatedAt"], "2026-12-20")
+        self.assertEqual(status["counts"]["total"], 7)
+        self.assertEqual(status["counts"]["expired"], 2)
+        self.assertEqual(status["counts"]["expiring14"], 1)
+        self.assertEqual(status["counts"]["expiring30"], 2)
+        self.assertEqual(status["counts"]["stale"], 4)
+        self.assertIn("retired", status["counts"])
+        ids = [item["id"] for item in status["items"]]
+        self.assertEqual(ids, ["agents:a1", "connections:c1", "connections:c2", "renewals:r1"])
+        self.assertEqual(status["items"][0], {
+            "id": "agents:a1", "kind": "agents", "owner": None, "expectedVersion": "v1",
+            "expiresOn": None, "checkedOn": "2026-12-10", "stale": False,
+        })
+        self.assertTrue(status["items"][1]["stale"])
+        self.assertFalse(status["items"][2]["stale"])
+        self.assertNotIn("secret-name", json.dumps(status))
+        self.assertNotIn("credentials", json.dumps(status["items"]))
+        self.assertEqual(build.build("status", registry, as_of=date(2026, 12, 20)), status)
+
+    def test_checked_on_is_allowed_in_every_category(self):
+        for kind in build.KINDS:
+            if kind == "renewals":
+                continue
+            item = build.load_registry()[kind][0]
+            self.assertNotIn("checkedOn", item)
+        source = (build.REGISTRY / "build.py").read_text(encoding="utf-8")
+        self.assertIn('"checkedOn"', source)
+
+    def test_checked_on_must_be_a_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = build.REGISTRY
+            try:
+                import shutil
+                shutil.copytree(old, root / "registry")
+                build.REGISTRY = root / "registry"
+                path = sorted((build.REGISTRY / "servers").iterdir())[0]
+                item = build.read_json(path)
+                item["checkedOn"] = "2026-12-01"
+                path.write_text(json.dumps(item), encoding="utf-8")
+                self.assertEqual(build.load_registry()["servers"][0].get("checkedOn"), "2026-12-01")
+                item["checkedOn"] = "yesterday"
+                path.write_text(json.dumps(item), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_registry()
+            finally:
+                build.REGISTRY = old
+
+    def test_committed_status_view_is_current_small_and_deterministic(self):
+        path = build.REGISTRY / "views" / "status.json"
+        stored = build.read_json(path)
+        as_of = date.fromisoformat(stored["generatedAt"])
+        expected = build.build("status", build.load_registry(), as_of=as_of)
+        self.assertEqual(stored, expected, "registry/views/status.json is out of date")
+        content = (json.dumps(expected, indent=2) + "\n").encode("utf-8")
+        self.assertEqual(path.read_bytes(), content)
+        self.assertLess(len(content), 20 * 1024)
+        again = build.build("status", build.load_registry(), as_of=as_of)
+        self.assertEqual(json.dumps(again, indent=2).encode(), json.dumps(expected, indent=2).encode())
+
+    def test_status_cli_defaults_to_perth_today(self):
+        out = subprocess.run([sys.executable, str(build.REGISTRY / "build.py"), "status"],
+                             check=True, capture_output=True, text=True).stdout
+        today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        self.assertEqual(json.loads(out)["generatedAt"], today)
 
 
 if __name__ == "__main__":
