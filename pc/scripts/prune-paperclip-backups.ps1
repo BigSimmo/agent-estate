@@ -23,6 +23,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Owner rule 19 Dec 2026 (P49): anything saved in Google Drive is kept. Never prune there.
+if ($BackupDir -match '(?i)(^[A-Za-z]:\\My Drive|^G:\\|Google ?Drive|\\My Drive\\|GoogleDriveFS)') {
+  throw "prune-paperclip-backups: refusing Google Drive path '$BackupDir' (Drive contents are never deleted)"
+}
+
 function Get-IsoWeekKey([datetime]$Dt) {
   # ISO 8601: week belongs to the year of its Thursday (Monday=1..Sunday=7)
   $dow = [int]$Dt.DayOfWeek
