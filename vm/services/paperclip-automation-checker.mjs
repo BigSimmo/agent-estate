@@ -13,6 +13,8 @@ export const DEFAULT_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 export const OVERVIEW_KEY = 'automation-freshness';
 const HUB_OVERVIEW_KEY = 'overview';
 const FLEET_REGISTER_JOB = 'codex-fleet-automation-register';
+const LOCAL_CHATS_JOB = 'codex-refresh-local-chats';
+const LOCAL_CHATS_RECEIPT_ISSUE = 'JOSA-722';
 // Live JOSA-770 holds the Schedule directory as split documents (19 Dec 2026). Override with
 // PAPERCLIP_AUTOMATION_DOC_KEYS (comma separated). Every listed document must be readable.
 export const DEFAULT_DOC_KEYS = Object.freeze(['agents', 'projects', 'windows-a-l', 'windows-m-z']);
@@ -244,17 +246,38 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
   // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
-  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB]);
+  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB, LOCAL_CHATS_JOB]);
   const matched = register.jobs.filter((job) => !ignoreDirectory.has(job.id) &&
     Number.isFinite(directoryEvidence(job, directory, nowMs))).map((job) => job.id);
   report.evidenceMatched = matched;
   if (!directoryProblem && directory.size === 0) directoryProblem = 'Schedule directory has no parseable evidence rows';
   // Rows that match no register id or alias mean the directory format drifted: hold back, don't mark all stale.
   if (!directoryProblem && matched.length === 0) directoryProblem = 'Schedule directory evidence matches no register id or alias';
-  if (directoryProblem && !edgeJob) { report.skipped = directoryProblem; return report; }
+  const localChatsJob = register.jobs.find((job) => job.id === LOCAL_CHATS_JOB && job.status === 'active');
+  if (directoryProblem && !edgeJob && !localChatsJob) { report.skipped = directoryProblem; return report; }
   if (directoryProblem) report.directoryProblem = directoryProblem;
-  const observed = directoryProblem ? { ...register, jobs: [edgeJob] } : register;
+  const observed = { ...register, jobs: directoryProblem ? [edgeJob, localChatsJob].filter(Boolean) : register.jobs };
   const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
+  let localChatsEvidence;
+  if (localChatsJob) {
+    const receiptPath = `/api/issues/${LOCAL_CHATS_RECEIPT_ISSUE}`;
+    const issue = await call('GET', receiptPath).catch(() => ({ statusCode: 0 }));
+    const { id, identifier, responsibleUserId } = issue.json ?? {};
+    const comments = issue.statusCode === 200 && identifier === LOCAL_CHATS_RECEIPT_ISSUE && id && responsibleUserId
+      ? await call('GET', `/api/issues/${encodeURIComponent(id)}/comments?order=desc&limit=20`).catch(() => ({ statusCode: 0 }))
+      : null;
+    if (comments?.statusCode === 200 && Array.isArray(comments.json)) {
+      for (const comment of comments.json) {
+        if (comment.issueId !== id || comment.deletedAt || comment.origin !== 'comment' || comment.authorType !== 'user' ||
+            comment.authorUserId !== responsibleUserId || !/(?:^|\r?\n)💻 Codex scheduled refresh\s*$/u.test(comment.body ?? '')) continue;
+        const timestamp = Date.parse(comment.createdAt);
+        if (Number.isFinite(timestamp) && timestamp <= nowMs && timestamp > (localChatsEvidence ?? 0)) localChatsEvidence = timestamp;
+      }
+    } else {
+      report.failures.push({ id: LOCAL_CHATS_JOB, reason: 'scheduled receipt source unreadable' });
+      observed.jobs = observed.jobs.filter((job) => job.id !== LOCAL_CHATS_JOB);
+    }
+  }
   let fleetEvidence;
   if (observed.jobs.some((job) => job.id === FLEET_REGISTER_JOB && job.status === 'active')) {
     const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${HUB_OVERVIEW_KEY}`)
@@ -269,6 +292,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   }
   const results = evaluateJobs(observed, directory, nowMs, {
     ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
+    [LOCAL_CHATS_JOB]: localChatsEvidence,
   }, { ignoreDirectory });
   report.checked = results.length;
   report.results = results;

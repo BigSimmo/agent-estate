@@ -97,7 +97,7 @@
       },
       "purpose": "Refresh Local Chats every 4 hours",
       "maxGapMinutes": 360,
-      "evidence": "JOSA-770 Schedule directory row; Codex automation run history",
+        "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history for diagnosis",
       "status": "active",
       "undo": "Pause the automation in Codex app > Automations",
       "source": "seen on PC 19 Dec 2026"

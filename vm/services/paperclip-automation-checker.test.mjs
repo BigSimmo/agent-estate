@@ -84,6 +84,37 @@ const args = (extra) => ({ companyPath: '/api/companies/c', register, hubIssueId
   agentsById: new Map([['a1', { id: 'a1', name: 'Codex' }]]), ...extra });
 const dirText = `| id | last |\n|---|---|\n| fresh | ${iso(10)} |\n| old | ${iso(300)} |`;
 
+test('Local Chats uses its scheduled receipt independently of the daily directory', async () => {
+  const id = 'codex-refresh-local-chats';
+  const issue = { id: 'receipt-issue', identifier: 'JOSA-722', responsibleUserId: 'owner' };
+  const receipt = (minutes, fields = {}) => ({ issueId: issue.id, origin: 'comment', authorType: 'user',
+    authorUserId: issue.responsibleUserId, createdAt: iso(minutes),
+    body: 'Desktop completed. Dot reported takeover.\n\n💻 Codex scheduled refresh', ...fields });
+  const falseReceipts = [receipt(2, { authorUserId: 'someone-else' }), receipt(3, { deletedAt: iso(0) }),
+    receipt(4, { body: 'Manual check' }), receipt(5, { issueId: 'another-issue' }), receipt(-1)];
+  const register = { jobs: [job(id, { maxGapMinutes: 360 }), job('fresh')] };
+  const run = (comments, directoryStatus = 200) => runAutomationCheck(args({
+    register, dryRun: true, issues: [{ id: 'alert', title: staleIssueTitle(id), status: 'in_progress' }],
+    call: async (_method, route) => {
+      if (route === '/api/issues/JOSA-722') return { statusCode: 200, json: issue };
+      if (route === '/api/issues/receipt-issue/comments?order=desc&limit=20') {
+        return comments ? { statusCode: 200, json: comments } : { statusCode: 503 };
+      }
+      return { statusCode: directoryStatus, json: { body: `${dirText}\n| ${id} | ${iso(1)} |` } };
+    },
+  }));
+  const fresh = await run([...falseReceipts, receipt(30)], 503);
+  assert.equal(fresh.results[0].lastEvidenceAt, iso(30));
+  assert.deepEqual(fresh.closed, [id]);
+  const stale = await run([...falseReceipts, receipt(361)]);
+  assert.equal(stale.results.find((entry) => entry.id === id).lastEvidenceAt, iso(361));
+  assert.deepEqual(stale.stale, [id]);
+  assert.deepEqual(stale.closed, []);
+  const unavailable = await run(null);
+  assert.deepEqual(unavailable.failures, [{ id, reason: 'scheduled receipt source unreadable' }]);
+  assert.deepEqual(unavailable.results.map((entry) => entry.id), ['fresh']);
+});
+
 test('creates one issue per stale job under Agent Ops for the owner, then dedupes', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: false });
