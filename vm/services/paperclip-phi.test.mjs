@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkPaperclipPhi } from './paperclip-phi.mjs';
+import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 
 const fictionalReference = 'Q7654321';
 const toolList = 'Re: Check connectors (Lumen, Ripple, orbit-agent)';
@@ -96,5 +96,54 @@ test('a short commit id next to a name is never exempted (it may be a real UMRN)
     'Name: Jane Citizen MRN commit d1234567',
   ]) {
     assert.equal(checkPaperclipPhi(text).blocked, true, text);
+  }
+});
+
+test('checkSecrets catches labelled credential lines assembled at run time (JOSA-1053)', () => {
+  const pwLabel = 'pass' + 'word';
+  const pwValue = ['Hunter2', 'Example!'].join('-');
+  const apiLabel = 'api' + '_key';
+  const apiValue = ['K9mN2pQ8', 'rS4tV6wX'].join('');
+  const clientSecretLabel = 'client' + '_secret';
+  const clientSecretValue = ['Z1xC2vB3', 'nM4kL5jH'].join('');
+  const ghToken = ['gh' + 'p', 'A'.repeat(24)].join('_');
+
+  for (const payload of [
+    `${pwLabel}: ${pwValue}`,
+    `${pwLabel}=${pwValue}`,
+    `"${pwLabel}": "${pwValue}"`,
+    `db_${pwLabel}: "${pwValue}"`,
+    `pass\u200Bword: ${pwValue}`,
+    `${pwLabel}: [REDACTED]\n${pwLabel}: ${pwValue}`,
+    { title: 'Account note', body: `${pwLabel}: ${pwValue}` },
+    `${apiLabel}: ${apiValue}`,
+    `${clientSecretLabel}=${clientSecretValue}`,
+  ]) {
+    const res = checkSecrets(payload);
+    assert.equal(res.blocked, true, JSON.stringify(payload));
+    assert.ok(res.reasons.includes('secret_assignment'), JSON.stringify(res));
+  }
+
+  const ghRes = checkSecrets(`token ${ghToken}`);
+  assert.equal(ghRes.blocked, true);
+  assert.ok(ghRes.reasons.includes('github_token'));
+});
+
+test('checkSecrets allows placeholders, secret-store references, non-secret tokens, and quoted label prose', () => {
+  const pwLabel = 'pass' + 'word';
+  const tokLabel = 'tok' + 'en';
+  const pageTokLabel = 'page' + '_token';
+  for (const payload of [
+    `${pwLabel}: [REDACTED]`,
+    `${pwLabel}: op://Agent API Keys/example/credential`,
+    `${pwLabel}: process.env.SERVICE_PASS`,
+    `${pwLabel}: placeholder-value`,
+    `${pageTokLabel}: ${'abcdefgh' + '12345678'}`,
+    `checkSecrets catches "${pwLabel}:" lines (test first)`,
+    `checkSecrets catches "${pwLabel}:" lines and "${tokLabel}:" lines`,
+    `### Agent ${tokLabel}:\nVerified on 2026-12-19`,
+    { title: 'Status update', body: 'All checks passed cleanly.' },
+  ]) {
+    assert.deepEqual(checkSecrets(payload), { blocked: false, reasons: [] }, JSON.stringify(payload));
   }
 });
