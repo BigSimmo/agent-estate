@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { reportRunUsage, readClaudeUsage, readCodexUsage } from "./run-usage.mjs";
+import { reportRunUsage, readClaudeUsage, readCodexUsage, readLines } from "./run-usage.mjs";
 
 const START = Date.parse("2026-12-19T10:00:00Z");
 const ids = { PAPERCLIP_API_URL: "http://paperclip.test", PAPERCLIP_API_KEY: "synthetic-key", PAPERCLIP_COMPANY_ID: "co1",
@@ -178,5 +178,28 @@ test("Claude: subagent transcripts under projects/<p>/<id>/subagents are counted
   f.put(".claude/projects/p/sess-id/subagents/agent-1.jsonl", [asst("m2", "model-a", { input_tokens: 5, output_tokens: 6 })], after);
   const r = readClaudeUsage({ sinceMs: START, env: {}, home: f.home });
   assert.deepEqual(r, [{ provider: "anthropic", model: "model-a", inputTokens: 6, cachedInputTokens: 0, outputTokens: 7 }]);
+  f.done();
+});
+
+test("Codex: on win32 the cwd match is case-insensitive, elsewhere it is exact", () => {
+  const f = fixture();
+  f.put(".codex/sessions/2026/12/19/rollout-w.jsonl", [{ type: "turn_context", payload: { model: "c", cwd: "C:\\Work\\Demo" } }, tcount(5, 0, 5)], after);
+  const win = readCodexUsage({ sinceMs: START, env: {}, home: f.home, cwd: "c:\\work\\DEMO", platform: "win32" });
+  assert.equal(win.length, 1);
+  assert.equal(win[0].outputTokens, 5);
+  assert.equal(readCodexUsage({ sinceMs: START, env: {}, home: f.home, cwd: "c:\\work\\DEMO", platform: "linux" }).length, 0);
+  f.done();
+});
+
+test("readLines: a file over the cap is read from its tail and the partial first line is dropped", () => {
+  const f = fixture();
+  const lines = Array.from({ length: 50 }, (_, i) => `{"n":${i}}`);
+  const file = f.put("big.jsonl", lines.map((l) => JSON.parse(l)), after);
+  const all = readLines(file, 1_000_000);
+  assert.equal(all.filter(Boolean).length, 50);
+  const tail = readLines(file, 100).filter(Boolean);
+  assert.ok(tail.length > 0 && tail.length < 50);
+  assert.deepEqual(tail.at(-1), '{"n":49}');
+  for (const l of tail) assert.doesNotThrow(() => JSON.parse(l));
   f.done();
 });

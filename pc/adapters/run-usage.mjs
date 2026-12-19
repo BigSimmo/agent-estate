@@ -40,7 +40,7 @@ function recentFiles(files, sinceMs) {
   for (const file of files) {
     try {
       const st = statSync(file);
-      if (st.isFile() && st.mtimeMs >= sinceMs && st.size <= MAX_FILE_BYTES) rows.push({ file, mtimeMs: st.mtimeMs });
+      if (st.isFile() && st.mtimeMs >= sinceMs) rows.push({ file, mtimeMs: st.mtimeMs });
     } catch {
       /* skip */
     }
@@ -48,15 +48,18 @@ function recentFiles(files, sinceMs) {
   return rows.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_FILES).map((r) => r.file);
 }
 
-function readLines(file) {
+// Files over maxBytes are read from the tail only (the newest usage is last); the first line is then partial and dropped.
+export function readLines(file, maxBytes = MAX_FILE_BYTES) {
   let fd;
   try {
     fd = openSync(file, "r");
     const size = fstatSync(fd).size;
-    if (size > MAX_FILE_BYTES) return [];
-    const buf = Buffer.alloc(size);
-    readSync(fd, buf, 0, size, 0);
-    return buf.toString("utf8").split("\n");
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString("utf8").split("\n");
+    if (size > maxBytes) lines.shift();
+    return lines;
   } catch {
     return [];
   } finally {
@@ -119,9 +122,11 @@ export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), 
 // Codex: total_token_usage is cumulative for the whole session file, and a resumed session keeps earlier totals.
 // Baseline = the last total on a line stamped before the run start; report last total minus baseline (floor 0).
 // reasoning_output_tokens is a subset of output_tokens, so it is not added again.
-export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), cwd } = {}) {
+export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), cwd, platform = process.platform } = {}) {
   const root = path.join(env.CODEX_HOME?.trim() || path.join(home, ".codex"), "sessions");
-  const wantCwd = cwd ? path.resolve(String(cwd)) : null;
+  // Windows paths are case-insensitive: compare resolved paths lower-cased there.
+  const norm = (p) => (platform === "win32" ? path.win32.resolve(p).toLowerCase() : path.resolve(p));
+  const wantCwd = cwd ? norm(String(cwd)) : null;
   const byModel = new Map();
   for (const file of recentFiles(listJsonl(root, { match: (n) => n.startsWith("rollout-"), maxDepth: 4 }), sinceMs)) {
     let model = "unknown";
@@ -132,7 +137,7 @@ export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), c
       const row = parse(line);
       if (row?.type === "turn_context") {
         if (typeof row.payload?.model === "string") model = row.payload.model;
-        if (wantCwd && typeof row.payload?.cwd === "string" && path.resolve(row.payload.cwd) === wantCwd) cwdMatch = true;
+        if (wantCwd && typeof row.payload?.cwd === "string" && norm(row.payload.cwd) === wantCwd) cwdMatch = true;
       } else if (row?.type === "event_msg" && row.payload?.type === "token_count") {
         const total = row.payload.info?.total_token_usage;
         if (total && typeof total === "object") {
