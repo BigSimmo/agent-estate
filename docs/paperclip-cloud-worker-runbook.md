@@ -59,12 +59,32 @@ If a run cannot finish, keep the operation on hold and follow incident reconcili
 
 Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
 
-1. Back up the sidecar environment file (copy it with a dated name) and note the undo: restore that copy and restart the sidecar.
-2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue ids.
-3. Drain all seats (section above).
-4. Set `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` in the sidecar environment and restart `paperclip-lease-sidecar`. Resume the agents. The PC worker stops claiming `hermes-cloud` and `openclaw-cloud`; the cloud worker does.
-5. Verify with the PC worker stopped or the PC asleep: `/worker-leases/status` shows `lastPoll.cloud` recent, and one more test issue per seat completes through the cloud worker alone.
-6. Record the cutover (date, test issue ids, backup name) in the ledger and update this status line.
+Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to its absolute path on the VM and run these commands from the reviewed checkout.
+
+1. Take and verify the drill backup. Record the printed backup path and keep the backup private because it contains the full env file.
+
+   ```bash
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" drill
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
+   ```
+
+2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue IDs.
+3. Drain all seats using the checks above and keep intake held.
+4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. The script updates the flag, restarts the sidecar and prints the undo command.
+
+   ```bash
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" flip --drain-ok
+   sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
+   ```
+
+5. Confirm the flag is `0` and verify sidecar health before reopening intake. With the PC worker stopped or the PC asleep, check that `/worker-leases/status` shows a recent `lastPoll.cloud` and that one more test issue per seat completes through the cloud worker alone.
+6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
+
+Keep the pre-flip drill as the newest backup until the cutover is accepted. When the rollback gates below are met, the following command restores that env file and restarts the sidecar. Verify health and the previous worker route before reopening intake.
+
+```bash
+sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" undo
+```
 
 ## Roll back (one setting; undo for the cutover)
 
