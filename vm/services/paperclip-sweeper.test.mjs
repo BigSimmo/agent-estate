@@ -148,6 +148,49 @@ async function mockSweep(t, routes = {}) {
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
 
+test('task hygiene reports IDs only and makes no task writes', async (t) => {
+  const open = (id, fields) => ({ id, status: 'todo', title: 'Synthetic title', projectId: 'project',
+    assigneeAgentId: 'agent', updatedAt: '2026-12-12T05:19:59Z', ...fields });
+  const done = (id, completedAt = '2026-12-12T05:00:00Z') =>
+    open(id, { status: 'done', completedAt });
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [
+      done('at-cutoff', '2026-12-05T05:20:00Z'),
+      done('older', '2026-12-05T05:19:59Z'),
+      done('future', '2026-12-12T05:20:01Z'),
+      done('no-completion', null),
+      done('with-proof'), done('embedded-marker'), done('failed-read'), done('partial-comments'),
+    ] : [
+      open('no-project', { projectId: null }),
+      open('no-owner', { assigneeAgentId: null }),
+      open('neither', { projectId: null, assigneeAgentId: null }),
+      open('human-owned', { assigneeAgentId: null, assigneeUserId: 'user' }),
+      open('cancelled', { status: 'cancelled', projectId: null }),
+    ],
+    '/api/issues/with-proof/comments': [{ body: '[PROOF] synthetic' }],
+    '/api/issues/embedded-marker/comments': [{ body: 'Text before [PROOF]' }],
+    '/api/issues/failed-read/comments': { statusCode: 503 },
+    '/api/issues/partial-comments/comments': { comments: [], hasMore: true },
+  });
+  const input = { ...options, automationCheck: false };
+  const report = await sweepOnce(input);
+  assert.deepEqual(report.taskHygiene, {
+    openMissingProjectOrOwner: { count: 3, ids: ['no-project', 'no-owner', 'neither'] },
+    recentDoneWithoutProof: { count: 2, ids: ['at-cutoff', 'embedded-marker'] },
+    commentChecksUnavailable: ['failed-read', 'partial-comments'],
+  });
+  for (const id of ['older', 'future', 'no-completion']) {
+    assert.ok(!requests.some(([, route]) => route === `/api/issues/${id}/comments`));
+  }
+  assert.deepEqual(writes(), []);
+
+  requests.length = 0;
+  const disabled = await sweepOnce({ ...input, taskHygieneCheck: false });
+  assert.equal(disabled.taskHygiene, undefined);
+  assert.ok(!requests.some(([, route]) => route.endsWith('?status=done')));
+  assert.deepEqual(writes(), []);
+});
+
 const blockedIssue = { id: 'task-1', identifier: 'JOSA-1', status: 'blocked', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z' };
 
 test('old quota failures and overdue labels cannot reopen unrelated or changed holds', async t => {

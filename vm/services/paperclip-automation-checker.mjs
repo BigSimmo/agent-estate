@@ -1,5 +1,5 @@
 // Automation register checker (cloud side, read-only against the register and the JOSA-770 documents).
-// Reads docs/automation-register.json plus the JOSA-770 Schedule directory documents (split by source:
+// Reads the generated automation register plus the JOSA-770 Schedule directory documents (split by source:
 // agents, projects, windows-a-l, windows-m-z by default), raises ONE
 // "Automation stale: <id>" issue per active job whose last evidence is older than its expected max gap,
 // auto-closes it when fresh again, and refreshes the separate JOSA-770 "Automation freshness" document.
@@ -210,7 +210,7 @@ export function staleIssueBody(job, entry, register, nowMs) {
     // No check time or age here: the body must stay stable between passes so an open issue
     // is only PATCHed when something real changes (new evidence, new schedule, new owner).
     `Checked against the ${register.hubIssue || 'JOSA-770'} Schedule directory documents. ` +
-      'Fix the job or retire it in docs/automation-register.json (PR) and update JOSA-770. ' +
+      'Fix the job or retire it in agent-estate/registry/automations/ (PR) and update JOSA-770. ' +
       'This issue closes itself when fresh evidence appears.',
   ].join('\n');
 }
@@ -220,7 +220,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
   const lines = [
     `# Automation Overview`,
     '',
-    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: docs/automation-register.json in agent-estate, evidence: ${hub} Schedule directory and direct checks).`,
+    `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: registry/automations/ in agent-estate, evidence: ${hub} Schedule directory and direct checks).`,
     '',
     `Active ${results.filter((r) => r.status === 'active').length} · fresh ${count('fresh')} · stale ${count('stale')} · awaiting first evidence ${count('awaiting-first-evidence')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
     '',

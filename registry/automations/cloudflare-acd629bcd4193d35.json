@@ -1,0 +1,6 @@
+{
+  "name": "josh-edge-hub interval",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "Cloudflare",
+  "cadence": "*/5 * * * * UTC"
+}

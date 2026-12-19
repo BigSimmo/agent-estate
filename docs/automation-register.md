@@ -1,10 +1,16 @@
 # Automation register
 
-One machine-readable list of every scheduled or automated job across all agents: `docs/automation-register.json`. It answers "what runs, who owns it, how often, how do I tell it ran, how do I turn it off". Paperclip JOSA-770 "Automation Hub" is the live view; this file is the reviewed source.
+The [estate registry](../registry/README.md) is the reviewed source. Update one item in
+`registry/automations/` and regenerate this checker's input with
+`python registry/build.py automation-register`. The checked-in
+`docs/automation-register.json` is a generated copy for the VM deployment.
+Paperclip JOSA-770 supplies observed run evidence.
 
-## Rule: every new scheduled job must be registered
+## Register new scheduled jobs
 
-Any new cron, systemd timer, Windows scheduled task, GitHub Actions `schedule:`, Codex automation, Claude routine, Hermes or OpenClaw cron, Cloudflare or Railway cron must be added to the register **in the same PR that creates it** (or, for a job created in an app UI, in a PR within the same day). A job that is not in the register is untracked and will go stale unseen.
+In the PR creating a scheduled job, add its record under `registry/automations/`.
+For a job created in an app UI, add the record the same day. Include a
+`checker` object when the job is ready for freshness monitoring.
 
 ## Fields
 
@@ -26,9 +32,9 @@ Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are l
 
 ## How agents add, change or retire a job
 
-1. Open a PR against `review-base` editing `docs/automation-register.json` (add the entry, change `status` to `paused`, or set `retired`; do not delete retired entries).
+1. Open a PR against `review-base` editing the item under `registry/automations/`. Set `status` to `paused` or `retired` when appropriate. Retain retired entries.
 2. Update JOSA-770: make sure the job has a row in one of the **Schedule directory** documents with a `Last` time, and add its source id or job name to `aliases`. Say what changed in a comment.
-3. After merge, deploy the file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
+3. Regenerate the checked-in projection with `python registry/build.py automation-register --output docs/automation-register.json`. After merge, deploy the same generated file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
 
 ## How staleness is detected (cloud, no PC needed)
 

@@ -5,6 +5,9 @@ on:
       - README.md
       - import-exclusions.test.mjs
       - pc/**
+      - registry/**
+      - docs/automation-register.json
+      - vm/services/paperclip-automation-checker*
       - vm/services/paperclip-phi.mjs
       - vm/services/paperclip-phi.test.mjs
       - vm/verification/mcp-portal-proof.mjs
@@ -26,6 +29,8 @@ jobs:
         with:
           node-version: 24
       - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs vm/services/paperclip-phi.test.mjs vm/verification/mcp-portal-proof.test.mjs vm/verification/cloud-cutover-gate.test.mjs
+      - run: python3 -B registry/test_registry.py
+      - run: node --test vm/services/paperclip-automation-checker.test.mjs pc/scripts/test-deployed-vs-repo-check.mjs
 
   prune-drive-refusal:
     name: prune-drive-refusal (windows)

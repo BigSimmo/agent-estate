@@ -1,0 +1,25 @@
+{
+  "name": "Weekly Atlas review (PC-only; needs local Codex)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-weekly-atlas-review",
+    "aliases": [
+      "f03cd94b7614f305",
+      "Weekly AI Productivity Atlas review"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "0 8 * * 1",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Weekly Atlas review (PC-only; needs local Codex)",
+    "maxGapMinutes": 11520,
+    "firstEvidenceDueAt": "2026-12-22T08:00:00+08:00",
+    "evidence": "JOSA-770 Schedule directory row and native Codex run history. Verify a fresh Atlas edition and its publication receipt separately from the scheduler trigger.",
+    "status": "retired",
+    "undo": "Pause the automation in Codex app > Automations",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 2
+}
