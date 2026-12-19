@@ -1,0 +1,20 @@
+{
+  "name": "Fixed local and hosted OpenClaw checks with deduplicated desktop alerts",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-openclaw-alert-task",
+    "owner": "openclaw",
+    "host": "pc",
+    "schedule": {
+      "cron": "0 9 * * *",
+      "tz": "local"
+    },
+    "purpose": "Fixed local and hosted OpenClaw checks with deduplicated desktop alerts",
+    "maxGapMinutes": 1560,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Unregister the task created by openclaw/install_alert_task.ps1",
+    "source": "ai-rules openclaw/install_alert_task.ps1; task name is a script variable, unverified"
+  },
+  "checkerOrder": 25
+}

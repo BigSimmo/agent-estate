@@ -1,0 +1,20 @@
+{
+  "name": "Library cloud sync (task 'Library cloud sync')",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-library-cloud-sync",
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "30 3 * * *",
+      "tz": "local"
+    },
+    "purpose": "Library cloud sync (task 'Library cloud sync')",
+    "maxGapMinutes": 1560,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Unregister-ScheduledTask 'Library cloud sync'",
+    "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; install is conditional on a first -Apply run, installed state unverified"
+  },
+  "checkerOrder": 26
+}

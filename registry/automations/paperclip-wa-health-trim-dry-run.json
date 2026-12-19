@@ -1,0 +1,21 @@
+{
+  "name": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "paperclip-wa-health-trim-dry-run",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "10 20 * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unit journal",
+    "status": "paused",
+    "undo": "Timer not installed; nothing to undo",
+    "source": "vm/services/paperclip-wa-health-trim.timer"
+  },
+  "dashboard": false,
+  "checkerOrder": 15
+}

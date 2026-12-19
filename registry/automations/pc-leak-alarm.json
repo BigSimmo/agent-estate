@@ -1,0 +1,20 @@
+{
+  "name": "Leak alarm (task 'Josh leak alarm')",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-leak-alarm",
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "0 13 * * * + @logon",
+      "tz": "unknown"
+    },
+    "purpose": "Leak alarm (task 'Josh leak alarm')",
+    "maxGapMinutes": 1560,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Unregister-ScheduledTask -TaskName 'Josh leak alarm'",
+    "source": "ai-rules tools/leak-alarm/install.ps1"
+  },
+  "checkerOrder": 21
+}

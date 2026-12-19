@@ -1,0 +1,25 @@
+{
+  "name": "Atlas Tuesday recovery pass",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-atlas-tuesday-recovery",
+    "aliases": [
+      "dd3916574d959961",
+      "Atlas \u00b7 Tuesday recovery check"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "0 8 * * 2",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Atlas Tuesday recovery pass",
+    "maxGapMinutes": 11520,
+    "firstEvidenceDueAt": "2026-12-22T10:30:00+08:00",
+    "evidence": "JOSA-770 Schedule directory row and native Codex run history. Verify the recovery result in the standalone run report.",
+    "status": "active",
+    "undo": "Pause the automation in Codex app > Automations",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 1
+}

@@ -1,0 +1,24 @@
+{
+  "name": "Cloudflare recovery / Paperclip health alerts (4h)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-cloudflare-paperclip-health-alerts",
+    "aliases": [
+      "11b8b21e17b57a48",
+      "Cloudflare recovery and Paperclip health alerts"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "0 */4 * * *",
+      "tz": "unknown"
+    },
+    "purpose": "Cloudflare recovery / Paperclip health alerts (4h)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "paused",
+    "undo": "Already paused; resume in Codex app > Automations only if still wanted",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 5
+}

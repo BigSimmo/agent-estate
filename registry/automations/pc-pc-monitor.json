@@ -1,0 +1,24 @@
+{
+  "name": "pc-monitor MCP server on 127.0.0.1:8752 (task PC_Monitor)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-pc-monitor",
+    "aliases": [
+      "1ec45bdc96952b55",
+      "PC_Monitor"
+    ],
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "@logon",
+      "tz": "unknown"
+    },
+    "purpose": "pc-monitor MCP server on 127.0.0.1:8752 (task PC_Monitor)",
+    "maxGapMinutes": "unknown",
+    "evidence": "HTTP answer on 127.0.0.1:8752",
+    "status": "active",
+    "undo": "pc-monitor/install.ps1 remove switch",
+    "source": "ai-rules pc-monitor/install.ps1"
+  },
+  "checkerOrder": 20
+}

@@ -1,0 +1,20 @@
+{
+  "name": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "paperclip-automation-checker",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "*/30 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness",
+    "maxGapMinutes": 90,
+    "evidence": "sweeper state lastAutomationCheckAt",
+    "status": "active",
+    "undo": "Set PAPERCLIP_AUTOMATION_CHECK=off for the sweeper",
+    "source": "vm/services/paperclip-automation-checker.mjs"
+  },
+  "checkerOrder": 14
+}

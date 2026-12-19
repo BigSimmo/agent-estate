@@ -1,0 +1,19 @@
+{
+  "name": "Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "paperclip-spend-meter",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "0 7 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold",
+    "maxGapMinutes": 1560,
+    "evidence": "Sweeper lastSpendAt after Paperclip document readback and alert reconciliation",
+    "status": "active",
+    "undo": "Remove PAPERCLIP_SPEND_HUB_ISSUE_ID from the sweeper environment"
+  },
+  "checkerOrder": 11
+}

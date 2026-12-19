@@ -1,0 +1,20 @@
+{
+  "name": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "openclaw-cloud-cron-jobs",
+    "owner": "openclaw",
+    "host": "openclaw-cloud",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
+    "maxGapMinutes": "unknown",
+    "evidence": "OpenClaw failureAlert",
+    "status": "active",
+    "undo": "unknown",
+    "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots"
+  },
+  "checkerOrder": 29
+}

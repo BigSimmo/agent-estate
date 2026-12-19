@@ -1,0 +1,24 @@
+{
+  "name": "Refresh Local Chats every 4 hours",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-refresh-local-chats",
+    "aliases": [
+      "5effff4f68ebd663",
+      "Refresh Local Chats"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "0 */4 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Refresh Local Chats every 4 hours",
+    "maxGapMinutes": 360,
+    "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history for diagnosis",
+    "status": "active",
+    "undo": "Pause the automation in Codex app > Automations",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 4
+}

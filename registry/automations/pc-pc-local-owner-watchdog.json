@@ -1,0 +1,24 @@
+{
+  "name": "Watchdog for PC_Local_Owner task",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-pc-local-owner-watchdog",
+    "aliases": [
+      "542dba4391fdcb36",
+      "PC_Local_Owner_Watchdog"
+    ],
+    "owner": "dot",
+    "host": "pc",
+    "schedule": {
+      "cron": "*/5 * * * *",
+      "tz": "unknown"
+    },
+    "purpose": "Watchdog for PC_Local_Owner task",
+    "maxGapMinutes": 20,
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Disable-ScheduledTask PC_Local_Owner or ESTOP",
+    "source": "ai-rules dot-pc-door/setup-pc-local.ps1"
+  },
+  "checkerOrder": 24
+}

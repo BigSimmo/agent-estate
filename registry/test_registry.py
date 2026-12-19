@@ -1,0 +1,52 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import build
+
+
+class RegistryTests(unittest.TestCase):
+    def test_automation_projection_matches_checked_in_artifact(self):
+        generated = build.build("automation-register", build.load_registry())
+        self.assertEqual(generated, build.read_json(build.ROOT / "docs/automation-register.json"))
+
+    def test_dashboard_keeps_private_labels_out(self):
+        registry = build.load_registry()
+        dashboard = build.build("dashboard", registry)
+        for kind, items in dashboard.items():
+            self.assertEqual(items, [
+                {"id": item["id"], "name": item["name"]}
+                for item in registry[kind] if item.get("dashboard", True)
+            ])
+        self.assertNotIn("wa-health", {item["id"] for item in dashboard["mailboxes"]})
+
+    def test_fingerprints_are_independent_of_checkout_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = build.read_json(build.REGISTRY / "rules.json")["files"]
+            for name in files:
+                (root / name).write_bytes(b"Example\r\nText\r\n")
+            windows = build.fingerprints(root)
+            for name in files:
+                (root / name).write_bytes(b"Example\nText\n")
+            self.assertEqual(build.fingerprints(root), windows)
+            (root / files[0]).write_bytes(b"Changed\n")
+            self.assertNotEqual(build.fingerprints(root), windows)
+            with self.assertRaises(FileNotFoundError):
+                build.fingerprints(root / "missing")
+
+    def test_cli_writes_utf8_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "output.json"
+            subprocess.run([
+                sys.executable, str(build.REGISTRY / "build.py"),
+                "paperclip", "--output", str(path)
+            ], check=True)
+            self.assertEqual(build.read_json(path), build.load_registry())
+
+
+if __name__ == "__main__":
+    unittest.main()

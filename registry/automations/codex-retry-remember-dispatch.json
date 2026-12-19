@@ -1,0 +1,24 @@
+{
+  "name": "Retry Remember dispatch (30m)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-retry-remember-dispatch",
+    "aliases": [
+      "7b20717a75cb2650",
+      "Retry the 1,000-chat Remember dispatch every 30 minutes"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "*/30 * * * *",
+      "tz": "unknown"
+    },
+    "purpose": "Retry Remember dispatch (30m)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "paused",
+    "undo": "Already paused",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 8
+}

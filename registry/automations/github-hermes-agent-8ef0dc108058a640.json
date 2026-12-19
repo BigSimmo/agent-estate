@@ -1,0 +1,6 @@
+{
+  "name": "skills-index",
+  "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
+  "host": "GitHub \u00b7 hermes-agent",
+  "cadence": "0 6,18 * * * UTC"
+}

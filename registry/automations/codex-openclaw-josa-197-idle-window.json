@@ -1,0 +1,24 @@
+{
+  "name": "OpenClaw JOSA-197 idle window",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "codex-openclaw-josa-197-idle-window",
+    "aliases": [
+      "8932e19db6900b07",
+      "OpenClaw JOSA-197 next idle window"
+    ],
+    "owner": "codex",
+    "host": "codex-automation",
+    "schedule": {
+      "cron": "unknown",
+      "tz": "unknown"
+    },
+    "purpose": "OpenClaw JOSA-197 idle window",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "paused",
+    "undo": "Already paused",
+    "source": "seen on PC 19 Dec 2026"
+  },
+  "checkerOrder": 7
+}

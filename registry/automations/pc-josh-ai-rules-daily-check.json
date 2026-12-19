@@ -1,0 +1,24 @@
+{
+  "name": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-josh-ai-rules-daily-check",
+    "aliases": [
+      "e48a50b6600e5a04",
+      "Josh AI rules daily check"
+    ],
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "daily + guard tripwire every 15 min",
+      "tz": "unknown"
+    },
+    "purpose": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
+    "maxGapMinutes": 1560,
+    "evidence": "daily-rules-check.log; tripwire last-run within 180 min",
+    "status": "active",
+    "undo": "Disable-ScheduledTask 'Josh AI rules daily check'",
+    "source": "ai-rules daily-rules-check.ps1, MAINTENANCE.md; exact trigger unverified"
+  },
+  "checkerOrder": 18
+}

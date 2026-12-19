@@ -1,0 +1,24 @@
+# Estate registry
+
+This is the GitHub inventory for the central hub (JOSA-930). Each JSON file in a category describes one item. The relative path is its stable identity. Add or update the item through a pull request. Keep runtime health, run history, account addresses, credentials and any mail or patient content out of these records.
+
+Run from the repository root with Python 3.10 or later. For fingerprints, point at a clean checkout of the exact published ai-rules revision.
+
+| Command | Output |
+| --- | --- |
+| `python registry/build.py dashboard` | Inventory for the authenticated Hub. Each category has item IDs and names. Mailbox visibility is enforced here. |
+| `python registry/build.py paperclip` | Paperclip inventory with provenance and existing Paperclip IDs where available. |
+| `python registry/build.py fingerprints --rules-root ../ai-rules` | Canonical rule check-in payload for the Hub: `agent=ai-rules`, `kind=source`, and SHA-256 hashes of the files listed in `rules.json`. Hash UTF-8 file bytes with CRLF converted to LF on all hosts. |
+| `python registry/build.py automation-register` | Existing Paperclip checker format. Only records with a `checker` object enter this view. The checker still reads run evidence from JOSA-770. |
+
+Each record needs a `name` and a `source`. Agent and project records can link to a Paperclip object via `paperclipId`. Mailboxes need an explicit `dashboard` boolean. Automation records may carry a host and the cadence reported by their source. The nested `checker` payload preserves the existing automation register job, including its ID, aliases, status, evidence and maximum gap. Adding an inventory record alone never enables a stale alert.
+
+## Inventory and existing consumers
+
+- [Adapter manifest](https://github.com/BigSimmo/ai-rules/blob/main/adapter-manifest.json) lists client rule-loading paths and evidence. Use the registry for the estate roster and reference fingerprints. Keep the manifest for adapter installation, reviewed hashes and rollout checks.
+- [MCP manifest](https://github.com/BigSimmo/ai-rules/blob/main/mcp/manifest.json) describes per-client routing and boundaries. Use the registry for connection inventory. Keep the manifest for routing, permissions, and validation.
+- [Automation register](https://github.com/BigSimmo/agent-estate/blob/review-base/docs/automation-register.md) supplies the current checker runtime format. Generate the production input from this registry before changing the VM checker path. Verify all existing jobs by ID and preserve their schedules, aliases and freshness conditions during the cutover. Keep the preceding operational artifact for one-step recovery.
+- [JOSA-770](https://paperclip.joshsimpson.me/JOSA/issues/JOSA-770) contains the Schedule directory evidence. The registry incorporates its dated agent and project inventory and the observed Windows estate tasks. Schedule estimates, missing Windows rows, legacy relay rows and unidentified runtimes still need reconciliation. A recorded item is an inventory claim, with its source, and does not imply a fresh check-in.
+- [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
+
+Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.

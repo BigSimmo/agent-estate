@@ -1,0 +1,20 @@
+{
+  "name": "Dot PC Door service task (restarts on failure)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "pc-dot-pc-door",
+    "owner": "dot",
+    "host": "pc",
+    "schedule": {
+      "cron": "@startup",
+      "tz": "unknown"
+    },
+    "purpose": "Dot PC Door service task (restarts on failure)",
+    "maxGapMinutes": "unknown",
+    "evidence": "unknown",
+    "status": "active",
+    "undo": "Disable-ScheduledTask 'Dot PC Door' or set ESTOP",
+    "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
+  },
+  "checkerOrder": 22
+}
