@@ -19,3 +19,7 @@ Verify the scratch environment has a private network namespace before exposing i
 - The read-only R2 monitor identified `daily/paperclip-cloud-20261219-155821.tar.gz.age` at 80,107,852 bytes, uploaded at 07:59:42 UTC.
 - Docker Desktop returned an unavailable daemon. WSL accepted a test namespace with no default route.
 - Restore, app boot, count comparison and cleanup are pending in this checkpoint.
+
+## Archive verification
+
+The R2 listing and download matched by ETag and size. The encrypted file's SHA-256 was `792db3e1ace741477bcdeba280b25fe466f8c52b8b858b81958ce97ecd3e2ed3`. The agent identity authenticated the complete stream (age exit 0). The gzip tar contained an 84,849,685-byte `paperclip.pgdump` with the PostgreSQL custom-format signature and an `instance/` tree. This check streamed the data through memory. It created no decrypted output file.
