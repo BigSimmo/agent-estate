@@ -2,7 +2,7 @@
 // Reads docs/automation-register.json plus the JOSA-770 Schedule directory documents (split by source:
 // agents, projects, windows-a-l, windows-m-z by default), raises ONE
 // "Automation stale: <id>" issue per active job whose last evidence is older than its expected max gap,
-// auto-closes it when fresh again, and refreshes the JOSA-770 "Overview" document.
+// auto-closes it when fresh again, and refreshes the separate JOSA-770 "Automation freshness" document.
 // Called by paperclip-sweeper.mjs on its normal schedule. Dry run writes nothing. Node 24 ESM, zero deps.
 import fs from 'node:fs';
 import { checkStoreSendEgress } from './paperclip-phi.mjs';
@@ -10,7 +10,9 @@ import { checkStoreSendEgress } from './paperclip-phi.mjs';
 export const STALE_TITLE_PREFIX = 'Automation stale: ';
 export const DEFAULT_REGISTER_PATH = '/opt/paperclip/automation-register.json';
 export const DEFAULT_CHECK_INTERVAL_MS = 30 * 60 * 1000;
-export const OVERVIEW_KEY = 'overview';
+export const OVERVIEW_KEY = 'automation-freshness';
+const HUB_OVERVIEW_KEY = 'overview';
+const FLEET_REGISTER_JOB = 'codex-fleet-automation-register';
 // Live JOSA-770 holds the Schedule directory as split documents (19 Dec 2026). Override with
 // PAPERCLIP_AUTOMATION_DOC_KEYS (comma separated). Every listed document must be readable.
 export const DEFAULT_DOC_KEYS = Object.freeze(['agents', 'projects', 'windows-a-l', 'windows-m-z']);
@@ -242,7 +244,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
   // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
-  const ignoreDirectory = new Set([EDGE_INBOX_JOB]);
+  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB]);
   const matched = register.jobs.filter((job) => !ignoreDirectory.has(job.id) &&
     Number.isFinite(directoryEvidence(job, directory, nowMs))).map((job) => job.id);
   report.evidenceMatched = matched;
@@ -253,7 +255,21 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   if (directoryProblem) report.directoryProblem = directoryProblem;
   const observed = directoryProblem ? { ...register, jobs: [edgeJob] } : register;
   const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
-  const results = evaluateJobs(observed, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence }, { ignoreDirectory });
+  let fleetEvidence;
+  if (observed.jobs.some((job) => job.id === FLEET_REGISTER_JOB && job.status === 'active')) {
+    const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${HUB_OVERVIEW_KEY}`)
+      .catch(() => ({ statusCode: 0 }));
+    const body = doc.json?.body ?? doc.json?.latestBody ?? '';
+    // The publisher writes this stamped overview last. A launch or a later edit time is not publication proof.
+    if (doc.statusCode === 200 && !body.includes('Partial directory refresh')) {
+      const edition = /^# Automation Hub\r?\n(?:\r?\n)?\*\*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) Perth\*\* · [1-9]\d* tracked records · JOSA-770\r?$/m.exec(body);
+      const timestamp = cellTimes(edition?.[1])[0];
+      if (Number.isFinite(timestamp) && timestamp <= nowMs + MAX_FUTURE_SKEW_MS) fleetEvidence = timestamp;
+    }
+  }
+  const results = evaluateJobs(observed, directory, nowMs, {
+    ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
+  }, { ignoreDirectory });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
@@ -320,7 +336,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     const base = cur.statusCode === 200 ? (cur.json?.latestRevisionId ?? cur.json?.revisionId ?? null) : null;
     const strip = (t) => String(t ?? '').replace(/^Generated .*$/m, '');
     if (cur.statusCode === 200 && strip(cur.json?.body ?? cur.json?.latestBody) === strip(overview)) return report;
-    ok(await call('PUT', path, { title: 'Overview', format: 'markdown', body: overview, baseRevisionId: base }));
+    ok(await call('PUT', path, { title: 'Automation freshness', format: 'markdown', body: overview, baseRevisionId: base }));
     report.overviewWritten = true;
   } catch (e) {
     report.failures.push({ id: OVERVIEW_KEY, reason: /^HTTP \d+$/.test(e.message) ? e.message : 'request failed' });
