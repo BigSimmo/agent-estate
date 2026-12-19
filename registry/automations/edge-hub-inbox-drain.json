@@ -1,0 +1,20 @@
+{
+  "name": "Drain the Edge Hub inbox and report entries stalled without delivery attempts",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "edge-hub-inbox-drain",
+    "owner": "paperclip-ops",
+    "host": "cloudflare",
+    "schedule": {
+      "cron": "*/5 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Drain the Edge Hub inbox and report entries stalled without delivery attempts",
+    "maxGapMinutes": 30,
+    "evidence": "Worker /health inboxDrainCompletedAt, observed by the sweeper",
+    "status": "active",
+    "undo": "Roll back josh-edge-hub to the previous Worker version",
+    "source": "BigSimmo/cloudflare-edge-hub src/index.ts scheduled handler"
+  },
+  "checkerOrder": 11
+}

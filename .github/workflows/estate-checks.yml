@@ -1,0 +1,61 @@
+name: Estate checks
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  guardrails:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Check vendor patch fingerprints on synthetic files
+        run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: Run guard proxy, ESTOP and PHI tests
+        shell: bash
+        run: |
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/d2a2d8fff44efa825da28f113e354ba9dc4a28c5
+          vendor_dir=vm/services/vendor
+          mkdir -p "$vendor_dir"
+          curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
+          curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
+          node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs
+      - name: Verify staged release receipts in an isolated Git repository
+        if: runner.os == 'Linux'
+        run: python -B -W error tools/deployment-receipt/test_verify.py
+      - name: Run the synthetic backup gate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $producer = Join-Path $env:RUNNER_TEMP 'openclaw-backup.mjs'
+          $uri = 'https://api.github.com/repos/BigSimmo/openclaw-backups-enc/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw+json' }
+          $response = Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $producer -PassThru -SkipHttpErrorCheck
+          Remove-Item Env:GH_TOKEN
+          if ($response.StatusCode -eq 200) {
+            $env:OCENC_PRODUCER = $producer
+          } elseif ($response.StatusCode -in 401, 403, 404) {
+            Write-Host 'The workflow token cannot read the pinned OpenClaw backup producer. ocenc will skip.'
+          } else {
+            throw "OpenClaw backup producer download failed (HTTP $($response.StatusCode))."
+          }
+
+          node --test pc/scripts/backup-gate/test-run.mjs pc/scripts/backup-gate/lib/test-ocenc-decrypt.mjs 'pc/scripts/backup-gate/kinds/test-*.mjs'
+          $report = node pc/scripts/backup-gate/run.mjs
+          Write-Output $report
+          $edgehub = ($report | ConvertFrom-Json).kinds | Where-Object kind -eq 'edgehub'
+          if (!$edgehub.ok -or $edgehub.skipped) { throw 'Edge Hub must pass on the Windows runner.' }

@@ -1,0 +1,24 @@
+{
+  "name": "Bounded retry for the agent-approved merge workflow (ai-rules)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
+  "checker": {
+    "id": "gha-ai-rules-agent-approved-merge",
+    "aliases": [
+      "b9a66de91059aaa6",
+      "GitHub · ai-rules b9a66de91059aaa6"
+    ],
+    "owner": "github-actions",
+    "host": "github-actions",
+    "schedule": {
+      "cron": "*/15 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Bounded retry for the agent-approved merge workflow (ai-rules)",
+    "maxGapMinutes": 120,
+    "evidence": "Latest successful scheduled run for BigSimmo/ai-rules agent-approved-merge.yml, read directly from the public GitHub Actions API",
+    "status": "active",
+    "undo": "Disable the workflow in the ai-rules Actions tab or revert the schedule line",
+    "source": "ai-rules .github/workflows/agent-approved-merge.yml"
+  },
+  "checkerOrder": 18
+}

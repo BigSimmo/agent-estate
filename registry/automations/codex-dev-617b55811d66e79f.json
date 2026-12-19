@@ -1,0 +1,6 @@
+{
+  "name": "Continue Ward Flow visual rebuild",
+  "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
+  "host": "Codex dev",
+  "cadence": "FREQ=MINUTELY;INTERVAL=30"
+}

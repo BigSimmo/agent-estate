@@ -1,0 +1,11 @@
+# hermes config
+mcp_servers:
+  files:
+    command: npx
+    args: ["-y", "fake-server"]
+    env:
+      FAKE_KEY: fake-value
+  remote:
+    url: "https://mcp.joshsimpson.me/mcp"
+    headers:
+      X-Fake: fake
