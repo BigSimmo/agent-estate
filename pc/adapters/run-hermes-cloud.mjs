@@ -57,6 +57,10 @@ export function cloudWaitBudget(remainingMs) {
     processTimeoutMs: Math.max(1000, remainingMs - DISPATCH_KILL_RESERVE_MS),
   };
 }
+export function inboxFallbackBudget(remainingMs) {
+  const available = remainingMs - REPORT_RESERVE_MS;
+  return available >= 90_000 ? Math.min(445_000, available) : 0;
+}
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
 
@@ -654,6 +658,11 @@ export async function runHermesCloud() {
     useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
     if (useApi) break;
   }
+  // When the inbox fallback is unavailable (e.g. on Linux), keep attempting API
+  // dispatch if the dispatch script exists so a preflight blip does not block it.
+  if (!pendingDispatch && dispatchAvailable && !useApi && !fallbackAvailable) {
+    useApi = true;
+  }
   const inboxStale = useApi ? "" : staleInboxReason();
 
 
@@ -714,9 +723,8 @@ export async function runHermesCloud() {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
-    const remainingMs = startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now();
-    const fallbackMs = Math.min(445_000, remainingMs - 30_000);
-    if (fallbackMs >= 90_000) {
+    const fallbackMs = inboxFallbackBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
+    if (fallbackMs) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
       await reserve("inbox", planId);
       res = await execChecked({

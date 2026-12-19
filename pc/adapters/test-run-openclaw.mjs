@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -112,43 +112,38 @@ test("a parked long run starts one detached re-waker with the configured delay",
   assert.equal(pendingRunFile("cloud", "abc", { PAPERCLIP_OPENCLAW_PENDING_DIR: dir }), path.join(dir, "cloud-abc.json"));
 });
 
-test("re-waker bounces only a task parked by this flow, and resumes a stranded backlog bounce", async () => {
+test("re-waker retries only its own unchanged backlog revision", async (t) => {
   assert.deepEqual(parseRewakeArgs(["--issue", "i1", "--after", "30", "--pending-file", "f"]), { issue: "i1", after: 30, pendingFile: "f" });
-  const parked = { status: "blocked", unblockDescriptor: { action: PENDING_UNBLOCK_ACTION } };
-  assert.equal(shouldRewake(parked).wake, true);
-  assert.equal(shouldRewake({ status: "blocked", unblockDescriptor: { action: "Needs Josh's approval" } }).wake, false);
-  assert.equal(shouldRewake({ status: "blocked" }).wake, false);
-  assert.equal(shouldRewake({ status: "backlog" }).fromBacklog, true);
-  assert.equal(shouldRewake({ status: "done" }).wake, false);
-  assert.equal(shouldRewake({ status: "in_progress" }).wake, false);
-  assert.equal(shouldRewake(parked, { pendingFileExists: false }).wake, false);
-  assert.equal(shouldRewake(null).wake, false);
-
-  const run = async (issue, failures = {}) => {
-    const seen = [];
-    const left = { ...failures };
-    const fetchImpl = async (route, opts = {}) => {
-      seen.push(opts.method ? `${opts.method} ${opts.body.status}` : "GET");
-      if (!opts.method) return { ok: true, status: 200, body: issue };
-      const f = left[opts.body.status];
-      if (f && f.times > 0) { f.times -= 1; return { ok: false, status: f.status, body: null }; }
-      return { ok: true, status: 200, body: {} };
+  const agentId = "agent";
+  const parked = { id: "i1", assigneeAgentId: agentId, status: "blocked",
+    unblockDescriptor: { owner: { agentId }, action: PENDING_UNBLOCK_ACTION } };
+  const backlog = { ...parked, status: "backlog", updatedAt: "2026-01-01T00:00:00Z", unblockDescriptor: null };
+  for (const changed of [backlog, { ...parked, assigneeAgentId: "other" }, { ...parked, status: "done" },
+      { ...parked, unblockDescriptor: { owner: "board", action: PENDING_UNBLOCK_ACTION } }, { ...parked, blockedByIssueIds: ["x"] }])
+    assert.equal(shouldRewake(changed, { agentId }).wake, false);
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rewake-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { PAPERCLIP_OPENCLAW_PENDING_DIR: dir };
+  const pendingFile = pendingRunFile("cloud", "i1", env);
+  writePendingRun("cloud", "i1", { token: "fixture", sessionSlug: "test" }, env);
+  async function run(reads, failure, token = "fixture") {
+    const writes = [];
+    const fetchImpl = async (route, opts) => {
+      if (!opts) return { ok: true, body: reads.shift() };
+      writes.push(opts.body.status);
+      if (writes.length === 2 && failure) return { ok: false, status: failure };
+      return { ok: true, body: backlog };
     };
-    return { result: await rewakeOnce({ issue: "i1", fetchImpl, delayMs: 0 }), seen };
-  };
-  let r = await run(parked);
-  assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
-  r = await run({ status: "done" });
-  assert.deepEqual(r.seen, ["GET"]);
-  r = await run(parked, { todo: { times: 1, status: 502 } });
-  assert.deepEqual(r.seen, ["GET", "PATCH backlog", "PATCH todo", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
-  r = await run(parked, { todo: { times: 9, status: 403 } });
-  assert.equal(r.result.reason, "todo_http_403");
-  r = await run({ status: "backlog" });
-  assert.deepEqual(r.seen, ["GET", "PATCH todo"]);
-  assert.equal(r.result.woke, true);
+    await rewakeOnce({ issue: "i1", pendingFile, token, agentId, fetchImpl, delayMs: 0 });
+    return writes;
+  }
+  assert.deepEqual(await run([backlog]), []);
+  assert.deepEqual(await run([parked], undefined, "superseded"), []);
+  assert.deepEqual(await run([parked, backlog]), ["backlog", "todo"]);
+  assert.deepEqual(await run([parked, backlog, backlog], 502), ["backlog", "todo", "todo"]);
+  assert.deepEqual(await run([parked, backlog], 403), ["backlog", "todo"]);
+  assert.deepEqual(await run([parked, { ...backlog, updatedAt: "2026-01-01T00:01:00Z" }]), ["backlog"]);
+  assert.deepEqual(await run([parked, backlog, { ...backlog, status: "done" }], 502), ["backlog", "todo"]);
 });
 
 test("pending runs remember the follow-on chat used when the task chat was archived", () => {
