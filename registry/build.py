@@ -137,6 +137,7 @@ def hub_checks(registry):
             {"id": agent["id"], "expectedVersion": agent["expectedVersion"]}
             for agent in registry["agents"] if "expectedVersion" in agent
         ],
+        "connections": [connection["id"] for connection in registry["connections"]],
         "expiries": [
             {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
             for category in ("credentials", "connections", "renewals")

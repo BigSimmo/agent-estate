@@ -67,6 +67,7 @@ class RegistryTests(unittest.TestCase):
         })
         self.assertEqual(actual, {
             "agents": [{"id": "expected", "expectedVersion": "v1"}],
+            "connections": ["example"],
             "expiries": [
                 {"id": "credentials:example", "expiresOn": "2027-01-02"},
                 {"id": "connections:example", "expiresOn": "2027-01-02"},
