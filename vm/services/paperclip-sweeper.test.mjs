@@ -6,7 +6,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideUsageRetry, formatMorningBrief, hasAssigneeProofSinceCheckout, parseSweeperArgs, pingSweeperHealthcheck, staleDigestLists, sweepOnce } from './paperclip-sweeper.mjs';
+import {
+  classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
+  formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
+  parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
+  stuckReassignMode, sweepOnce,
+} from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
 
@@ -1473,4 +1478,396 @@ test('"Agent in error" alert auto-close re-checks lock and lease just before wri
   assert.deepEqual(report.alertAutoClosed, []);
   assert.deepEqual(report.alertAutoCloseFailures, [{ id: 'alert', reason: 'execution_locked' }]);
   assert.deepEqual(writes(), []);
+});
+
+// ---------------------------------------------------------------------------
+// JOSA-1054 (B10): stuck-task reassignment when owner cannot run / stuck-canary
+// ---------------------------------------------------------------------------
+
+const LIVE_AGENTS = [
+  { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
+  { id: 'ag-antigravity', name: 'antigravity', role: 'engineer', status: 'running' },
+  { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
+  { id: 'ag-hlocal', name: 'hermes-local', role: 'devops', status: 'idle' },
+  { id: 'ag-hcloud', name: 'hermes-cloud', role: 'ceo', status: 'running' },
+  { id: 'ag-dot', name: 'Dot', role: 'general', status: 'running' },
+  { id: 'ag-desktop', name: 'claude-desktop', role: 'general', status: 'idle' },
+  { id: 'ag-grok', name: 'grokbot', role: 'researcher', status: 'paused' },
+  { id: 'ag-oclocal', name: 'openclaw-local', role: 'general', status: 'idle' },
+  { id: 'ag-occloud', name: 'openclaw-cloud', role: 'general', status: 'idle' },
+];
+const agentsMap = (list = LIVE_AGENTS) => new Map(list.map((a) => [a.id, a]));
+
+test('stuckReassignMode defaults to dry-run and requires the second setting to enable writes', () => {
+  assert.deepEqual(stuckReassignMode({}, {}), { enabled: true, write: false });
+  assert.deepEqual(stuckReassignMode({}, { PAPERCLIP_STUCK_REASSIGN: 'dry-run' }), { enabled: true, write: false });
+  assert.deepEqual(stuckReassignMode({}, { PAPERCLIP_STUCK_REASSIGN_APPLY: 'on' }), { enabled: true, write: true });
+  assert.deepEqual(stuckReassignMode({ stuckReassignApply: true }, {}), { enabled: true, write: true });
+  assert.deepEqual(stuckReassignMode({ dryRun: true, stuckReassignApply: true }, {}), { enabled: true, write: false });
+  assert.deepEqual(stuckReassignMode({ closeOnly: true, stuckReassignApply: true }, {}), { enabled: true, write: false });
+  assert.deepEqual(stuckReassignMode({ stuckReassign: 'off', stuckReassignApply: true }, {}), { enabled: false, write: false });
+  assert.deepEqual(stuckReassignMode({}, { PAPERCLIP_STUCK_REASSIGN: 'off', PAPERCLIP_STUCK_REASSIGN_APPLY: 'on' }), { enabled: false, write: false });
+});
+
+test('selectFallbackAgent picks by role among the 5 live roles only, idle/running only, never a person or non-runnable agent', () => {
+  assert.deepEqual(FALLBACK_LIVE_ROLES, ['codex', 'antigravity', 'claude-cli', 'hermes-local', 'hermes-cloud']);
+  const issue = { id: 'i1', assigneeAgentId: 'ag-claude', projectId: 'proj-1' };
+  // Same role (engineer) + idle beats running engineer and idle devops.
+  assert.equal(selectFallbackAgent(issue, agentsMap())?.id, 'ag-codex');
+  // If codex is error and antigravity is running, same-role running engineer beats cross-role idle devops.
+  const noIdleEng = LIVE_AGENTS.map((a) => (a.id === 'ag-codex' ? { ...a, status: 'error' } : a));
+  assert.equal(selectFallbackAgent(issue, agentsMap(noIdleEng))?.id, 'ag-antigravity');
+  // If all other engineers are paused/error, fall back cross-role to idle hermes-local before running hermes-cloud.
+  const noEng = LIVE_AGENTS.map((a) => (a.role === 'engineer' ? { ...a, status: 'paused' } : a));
+  assert.equal(selectFallbackAgent(issue, agentsMap(noEng))?.id, 'ag-hlocal');
+  // Dot (NO_REWAKE_AGENT_NAMES) falls back to live role (hermes-local idle or hermes-cloud idle), never Dot/openclaw/claude-desktop.
+  const dotIssue = { id: 'i2', assigneeAgentId: 'ag-dot', projectId: 'proj-1' };
+  assert.equal(selectFallbackAgent(dotIssue, agentsMap())?.id, 'ag-hlocal');
+  const hcloudIdle = LIVE_AGENTS.map((a) => (a.id === 'ag-hcloud' ? { ...a, status: 'idle' } : a));
+  assert.equal(selectFallbackAgent(dotIssue, agentsMap(hcloudIdle))?.id, 'ag-hcloud');
+  // Never picks openclaw, claude-desktop, grokbot, paused, error, or a person entry when all 5 live roles are down.
+  const allLiveDown = [
+    ...LIVE_AGENTS.map((a) => (FALLBACK_LIVE_ROLES.includes(a.name.toLowerCase()) ? { ...a, status: a.id === 'ag-codex' ? 'error' : 'paused' } : a)),
+    { id: 'person-1', name: 'codex', role: 'engineer', status: 'idle', type: 'user' },
+    { id: 'person-2', name: 'hermes-local', role: 'devops', status: 'idle', isHuman: true },
+  ];
+  assert.equal(selectFallbackAgent(issue, agentsMap(allLiveDown)), null);
+  // Deprioritizes prior owners when a fresh same-role candidate is available.
+  const bothIdle = LIVE_AGENTS.map((a) => (a.id === 'ag-antigravity' ? { ...a, status: 'idle' } : a));
+  assert.equal(selectFallbackAgent(issue, agentsMap(bothIdle), ['ag-codex'])?.id, 'ag-antigravity');
+});
+
+test('classifyStaleIssue triggers reassignment at 2h for non-runnable owner, immediately for stuck-canary, and escalates after 3 hops', () => {
+  const now = at('06:00:00');
+  const agents = agentsMap();
+  const base = { id: 's1', identifier: 'JOSA-900', status: 'todo', projectId: 'proj-1', assigneeAgentId: 'ag-claude' };
+  // Under 2h -> no action.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: new Date(now - 119 * 60_000).toISOString() }, agents, now), { action: null });
+  // Exactly 2h -> reassign for paused, error, and NO_REWAKE_AGENT_NAMES.
+  const twoH = new Date(now - 2 * 3600_000).toISOString();
+  assert.equal(classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now).action, 'reassign');
+  const errAgents = agentsMap(LIVE_AGENTS.map((a) => (a.id === 'ag-codex' ? { ...a, status: 'error' } : a)));
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-codex', status: 'in_progress', updatedAt: twoH }, errAgents, now).action, 'reassign');
+  assert.equal(NO_REWAKE_AGENT_NAMES.has('dot'), true);
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-dot', updatedAt: twoH }, agents, now).action, 'reassign');
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-desktop', updatedAt: twoH }, agents, now).action, 'reassign');
+  // Never reassign private, backlog, blocked, in_review, or human-owned tasks.
+  assert.deepEqual(classifyStaleIssue({ ...base, visibility: 'private', updatedAt: twoH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'backlog', updatedAt: twoH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'blocked', updatedAt: twoH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'in_review', updatedAt: twoH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, assigneeAgentId: null, assigneeUserId: 'josh', updatedAt: twoH }, agents, now), { action: null });
+  // b10_gate=stuck-canary rescues immediately (< 2h), both for non-runnable owner and once for runnable owner.
+  const freshAt = new Date(now - 10 * 60_000).toISOString();
+  const canaryIssue = { ...base, status: 'in_progress', updatedAt: freshAt, kvLabels: { b10_gate: 'stuck-canary', b10_stalled_at: freshAt } };
+  assert.equal(classifyStaleIssue(canaryIssue, agents, now).action, 'reassign');
+  const runnableCanary = { ...canaryIssue, assigneeAgentId: 'ag-codex' };
+  assert.equal(classifyStaleIssue(runnableCanary, agents, now).action, 'reassign');
+  // Once rescued to a runnable owner (count >= 1), do not reassign again.
+  assert.deepEqual(classifyStaleIssue(runnableCanary, agents, now, { rewakes: {}, reassignments: { s1: { count: 1 } } }), { action: null });
+  // At 3 reassignments, escalate instead of reassigning a 4th time.
+  const capped = classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now, { rewakes: {}, reassignments: { s1: { count: 3 } } });
+  assert.equal(capped.action, 'escalate');
+  assert.match(capped.reason, /3_reassignments/);
+  // When feature disabled, keeps 24h escalation only.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now, { rewakes: {} }, new Map(), { stuckReassignEnabled: false }), { action: null });
+  assert.equal(classifyStaleIssue({ ...base, updatedAt: new Date(now - 24 * 3600_000).toISOString() }, agents, now, { rewakes: {} }, new Map(), { stuckReassignEnabled: false }).action, 'escalate');
+});
+
+test('formatReassignHandoffComment includes old owner, new owner, and reason without titles, mail, or patient content', () => {
+  const comment = formatReassignHandoffComment({
+    oldOwnerName: 'claude-cli',
+    newOwnerName: 'codex',
+    reason: 'owner_cannot_run(claude-cli:paused)',
+    attempt: 1,
+    maxAttempts: 3,
+  });
+  assert.match(comment, /claude-cli/);
+  assert.match(comment, /codex/);
+  assert.match(comment, /owner_cannot_run\(claude-cli:paused\)/);
+  assert.match(comment, /1\/3/);
+  assert.doesNotMatch(comment, /\r|\n/);
+});
+
+async function reassignSweep(t, { issues, agents = LIVE_AGENTS, leases = { activeLeases: [] }, runs = [], reread, patchFn } = {}) {
+  const current = Object.fromEntries(issues.map((i) => [i.id, { ...i }]));
+  const commentsPosted = [];
+  const routes = {
+    '/api/companies/company/issues': () => Object.values(current),
+    '/api/companies/company/agents': () => agents,
+    '/api/companies/company/heartbeat-runs': () => runs,
+    '/worker-leases/status': () => leases,
+  };
+  for (const issue of issues) {
+    routes[`/api/issues/${issue.id}`] = ({ method }, body) => {
+      if (method === 'PATCH') {
+        if (patchFn) return patchFn(issue.id, body, current);
+        current[issue.id] = { ...current[issue.id], ...body };
+        return current[issue.id];
+      }
+      return reread ? reread(current[issue.id]) : current[issue.id];
+    };
+    routes[`/api/issues/${issue.id}/comments`] = ({ method }, body) => {
+      if (method === 'POST') {
+        commentsPosted.push({ issueId: issue.id, body: body?.body });
+        return { id: `c-${commentsPosted.length}`, body: body?.body };
+      }
+      return [];
+    };
+  }
+  const mock = await mockSweep(t, routes);
+  const estopDir = mkdtempSync(join(tmpdir(), 'paperclip-reassign-estop-'));
+  t.after(() => rmSync(estopDir, { recursive: true, force: true }));
+  const notifications = [];
+  mock.options = {
+    ...mock.options,
+    writerKey: 'synthetic',
+    staleLockRelease: 'off',
+    automationCheck: false,
+    taskHygieneCheck: false,
+    estopFile: join(estopDir, 'estop'),
+    notify: async (text) => { notifications.push(text); return { sent: true }; },
+  };
+  mock.current = current;
+  mock.commentsPosted = commentsPosted;
+  mock.notifications = notifications;
+  mock.estopDir = estopDir;
+  return mock;
+}
+
+test('stuck reassignment defaults to dry-run (reports candidate, writes nothing) and writes only when second setting is on', async (t) => {
+  const now = at('06:00:00');
+  const sensitiveTitle = 'Patient Jane Citizen A1234567 email jane@example.test follow-up';
+  const stuck = {
+    id: 'stuck-1', identifier: 'JOSA-10540', title: sensitiveTitle, status: 'in_progress',
+    projectId: 'proj-ops', assigneeAgentId: 'ag-claude', assigneeUserId: null,
+    createdAt: new Date(now - 5 * 3600_000).toISOString(),
+    updatedAt: new Date(now - 3 * 3600_000).toISOString(),
+  };
+  const mock = await reassignSweep(t, { issues: [stuck] });
+  // 1. Default dry-run: reports what it would do, writes nothing, does not increment state.
+  const dryReport = await sweepOnce({ ...mock.options, nowMs: now });
+  assert.equal(dryReport.stuckReassign.enabled, true);
+  assert.equal(dryReport.stuckReassign.write, false);
+  assert.deepEqual(dryReport.stuckReassign.candidates, [{
+    issueId: 'stuck-1', identifier: 'JOSA-10540', fromAgentId: 'ag-claude', fromAgentName: 'claude-cli',
+    toAgentId: 'ag-codex', toAgentName: 'codex', reason: 'owner_cannot_run(claude-cli:paused)', attempt: 1, dryRun: true,
+  }]);
+  assert.deepEqual(dryReport.stuckReassign.reassigned, []);
+  assert.deepEqual(mock.writes(), []);
+  assert.deepEqual(JSON.parse(readFileSync(mock.options.stateFile, 'utf8')).reassignments, {});
+
+  // 2. Second setting on: PATCHes assigneeAgentId, confirms readback, posts sanitized hand-off comment, increments state.
+  const writeReport = await sweepOnce({ ...mock.options, nowMs: now, stuckReassignApply: true });
+  assert.equal(writeReport.stuckReassign.write, true);
+  assert.equal(writeReport.stuckReassign.reassigned.length, 1);
+  assert.equal(writeReport.stuckReassign.reassigned[0].toAgentId, 'ag-codex');
+  assert.equal(mock.current['stuck-1'].assigneeAgentId, 'ag-codex');
+  assert.equal(mock.current['stuck-1'].assigneeUserId, null);
+  assert.deepEqual(mock.writes().map(([m, u]) => [m, u]), [
+    ['PATCH', '/api/issues/stuck-1'],
+    ['POST', '/api/issues/stuck-1/comments'],
+  ]);
+  assert.equal(mock.commentsPosted.length, 1);
+  const note = mock.commentsPosted[0].body;
+  assert.match(note, /claude-cli/);
+  assert.match(note, /codex/);
+  assert.match(note, /owner_cannot_run\(claude-cli:paused\)/);
+  assert.doesNotMatch(note, /Jane Citizen|A1234567|jane@example\.test|follow-up/i);
+  assert.equal(JSON.parse(readFileSync(mock.options.stateFile, 'utf8')).reassignments['stuck-1'].count, 1);
+});
+
+test('stuck reassignment enforces at most 3 reassignments per task in sweeper state, then escalates', async (t) => {
+  const t0 = at('06:00:00');
+  const agents = [
+    { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
+    { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
+    { id: 'ag-antigravity', name: 'antigravity', role: 'engineer', status: 'idle' },
+    { id: 'ag-hlocal', name: 'hermes-local', role: 'devops', status: 'idle' },
+    { id: 'ag-hcloud', name: 'hermes-cloud', role: 'ceo', status: 'idle' },
+  ];
+  const issue = {
+    id: 'hop-1', identifier: 'JOSA-10541', title: 'Synthetic hop task', status: 'todo',
+    projectId: 'proj-ops', assigneeAgentId: 'ag-claude', assigneeUserId: null,
+    createdAt: new Date(t0 - 4 * 3600_000).toISOString(),
+    updatedAt: new Date(t0 - 3 * 3600_000).toISOString(),
+  };
+  const mock = await reassignSweep(t, { issues: [issue], agents });
+
+  // Hop 1: claude-cli (paused) -> codex
+  const r1 = await sweepOnce({ ...mock.options, nowMs: t0, stuckReassignApply: true });
+  assert.equal(r1.stuckReassign.reassigned[0].toAgentName, 'codex');
+  assert.equal(r1.escalated.length, 0);
+
+  // Hop 2: codex goes paused, untouched 2h -> antigravity
+  agents[1].status = 'paused';
+  mock.current['hop-1'].updatedAt = new Date(t0).toISOString();
+  const r2 = await sweepOnce({ ...mock.options, nowMs: t0 + 2.5 * 3600_000, stuckReassignApply: true });
+  assert.equal(r2.stuckReassign.reassigned[0].toAgentName, 'antigravity');
+
+  // Hop 3: antigravity goes error, untouched 2h -> hermes-local
+  agents[2].status = 'error';
+  mock.current['hop-1'].updatedAt = new Date(t0 + 2.5 * 3600_000).toISOString();
+  const r3 = await sweepOnce({ ...mock.options, nowMs: t0 + 5 * 3600_000, stuckReassignApply: true });
+  assert.equal(r3.stuckReassign.reassigned[0].toAgentName, 'hermes-local');
+  assert.equal(JSON.parse(readFileSync(mock.options.stateFile, 'utf8')).reassignments['hop-1'].count, 3);
+  assert.equal(mock.commentsPosted.length, 3);
+
+  // Hop 4: hermes-local goes paused, untouched 2h -> MUST NOT reassign (cap=3); escalates instead!
+  agents[3].status = 'paused';
+  mock.current['hop-1'].updatedAt = new Date(t0 + 5 * 3600_000).toISOString();
+  const writesBefore = mock.writes().length;
+  const r4 = await sweepOnce({ ...mock.options, nowMs: t0 + 7.5 * 3600_000, stuckReassignApply: true });
+  assert.deepEqual(r4.stuckReassign.reassigned, []);
+  assert.equal(mock.writes().length, writesBefore);
+  assert.equal(mock.current['hop-1'].assigneeAgentId, 'ag-hlocal');
+  assert.equal(r4.escalated.length, 1);
+  assert.match(r4.escalated[0].reason, /3_reassignments/);
+  assert.equal(r4.notified.length, 1);
+  assert.ok(mock.notifications.some((text) => text.includes('JOSA-10541') && text.includes('3_reassignments')));
+});
+
+test('stuck reassignment refuses tasks with no project (both regular and stuck-canary)', async (t) => {
+  const now = at('06:00:00');
+  const noProj = {
+    id: 'noproj-1', identifier: 'JOSA-10542', title: 'No project task', status: 'todo',
+    projectId: null, assigneeAgentId: 'ag-claude',
+    createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString(),
+  };
+  const noProjCanary = {
+    id: 'noproj-2', identifier: 'JOSA-10543', title: 'No project canary', status: 'in_progress',
+    projectId: '', assigneeAgentId: 'ag-claude', kvLabels: { b10_gate: 'stuck-canary' },
+    createdAt: new Date(now - 30 * 60_000).toISOString(), updatedAt: new Date(now - 10 * 60_000).toISOString(),
+  };
+  const mock = await reassignSweep(t, { issues: [noProj, noProjCanary] });
+  const report = await sweepOnce({ ...mock.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(report.stuckReassign.candidates, []);
+  assert.deepEqual(report.stuckReassign.reassigned, []);
+  assert.deepEqual(report.stuckReassign.refused, [
+    { issueId: 'noproj-1', identifier: 'JOSA-10542', reason: 'missing_project' },
+    { issueId: 'noproj-2', identifier: 'JOSA-10543', reason: 'missing_project' },
+  ]);
+  assert.deepEqual(mock.writes(), []);
+});
+
+test('b10_gate=stuck-canary is rescued within the 2h window and does not ping-pong after rescue', async (t) => {
+  const now = at('06:00:00');
+  const stalledAt = new Date(now - 15 * 60_000).toISOString();
+  const canary = {
+    id: 'canary-1', identifier: 'JOSA-10544', title: 'B10 stuck canary', status: 'in_progress',
+    projectId: 'proj-ops', assigneeAgentId: 'ag-dot', assigneeUserId: null,
+    kvLabels: { b10_gate: 'stuck-canary', b10_stalled_at: stalledAt },
+    createdAt: stalledAt, updatedAt: stalledAt,
+  };
+  const mock = await reassignSweep(t, { issues: [canary] });
+  const r1 = await sweepOnce({ ...mock.options, nowMs: now, stuckReassignApply: true });
+  assert.equal(r1.stuckReassign.reassigned.length, 1);
+  assert.equal(r1.stuckReassign.reassigned[0].toAgentName, 'hermes-local');
+  assert.equal(mock.current['canary-1'].assigneeAgentId, 'ag-hlocal');
+  assert.equal(mock.commentsPosted.length, 1);
+  assert.match(mock.commentsPosted[0].body, /Dot/);
+  assert.match(mock.commentsPosted[0].body, /hermes-local/);
+  assert.match(mock.commentsPosted[0].body, /b10_gate_stuck_canary/);
+
+  // Next sweep 5 minutes later: new owner hermes-local is idle (runnable) -> must NOT reassign again.
+  const writesBefore = mock.writes().length;
+  const r2 = await sweepOnce({ ...mock.options, nowMs: now + 5 * 60_000, stuckReassignApply: true });
+  assert.deepEqual(r2.stuckReassign.candidates, []);
+  assert.deepEqual(r2.stuckReassign.reassigned, []);
+  assert.equal(mock.writes().length, writesBefore);
+});
+
+test('stuck reassignment respects locks, leases, ESTOP, issue changes, missing writer key, unconfirmed PATCH, and preserves 24h escalation when not reassigned', async (t) => {
+  const now = at('06:00:00');
+  const old = {
+    id: 'safe-1', identifier: 'JOSA-10545', title: 'Stuck 25h task', status: 'todo',
+    projectId: 'proj-ops', assigneeAgentId: 'ag-claude', assigneeUserId: null,
+    createdAt: new Date(now - 26 * 3600_000).toISOString(),
+    updatedAt: new Date(now - 25 * 3600_000).toISOString(),
+  };
+
+  // Dry-run at 25h still preserves existing 24h escalation.
+  const dry25 = await reassignSweep(t, { issues: [old] });
+  const rDry25 = await sweepOnce({ ...dry25.options, nowMs: now });
+  assert.equal(rDry25.stuckReassign.candidates.length, 1);
+  assert.equal(rDry25.escalated.length, 1);
+  assert.deepEqual(dry25.writes(), []);
+
+  // Execution-locked issue is held and never reassigned.
+  const locked = await reassignSweep(t, { issues: [{ ...old, executionRunId: 'run-1', executionLockedAt: old.updatedAt }] });
+  const rLocked = await sweepOnce({ ...locked.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rLocked.stuckReassign.reassigned, []);
+  assert.deepEqual(rLocked.stuckReassign.held, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'execution_locked' }]);
+  assert.deepEqual(locked.writes(), []);
+
+  // Active lease holds reassignment.
+  const leased = await reassignSweep(t, { issues: [old], leases: { activeLeases: [{ leaseId: 'l1', issueId: 'safe-1', expiresAt: now + 60_000 }] } });
+  const rLeased = await sweepOnce({ ...leased.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rLeased.stuckReassign.reassigned, []);
+  assert.deepEqual(rLeased.stuckReassign.held, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'lease_present' }]);
+  assert.deepEqual(leased.writes(), []);
+
+  // ESTOP stops writes.
+  const estop = await reassignSweep(t, { issues: [old] });
+  writeFileSync(join(estop.estopDir, 'estop'), JSON.stringify({ reason: 'test-estop' }));
+  const rEstop = await sweepOnce({ ...estop.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rEstop.stuckReassign.reassigned, []);
+  assert.deepEqual(rEstop.stuckReassign.failures, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'estop_active' }]);
+  assert.deepEqual(estop.writes(), []);
+
+  // Missing writerKey fails closed without writing.
+  const keyless = await reassignSweep(t, { issues: [old] });
+  const rKeyless = await sweepOnce({ ...keyless.options, writerKey: undefined, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rKeyless.stuckReassign.reassigned, []);
+  assert.deepEqual(rKeyless.stuckReassign.failures, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'writer credential required' }]);
+  assert.deepEqual(keyless.writes(), []);
+
+  // Re-read shows owner already changed -> held, no PATCH.
+  const raced = await reassignSweep(t, { issues: [old], reread: (i) => ({ ...i, assigneeAgentId: 'ag-hlocal' }) });
+  const rRaced = await sweepOnce({ ...raced.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rRaced.stuckReassign.reassigned, []);
+  assert.deepEqual(rRaced.stuckReassign.held, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'issue_changed' }]);
+  assert.deepEqual(raced.writes(), []);
+
+  // Unconfirmed PATCH readback -> failure, no comment posted, state not incremented.
+  const unconfirmed = await reassignSweep(t, { issues: [old], patchFn: () => ({ status: 'todo' }) });
+  const rUnconfirmed = await sweepOnce({ ...unconfirmed.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rUnconfirmed.stuckReassign.reassigned, []);
+  assert.deepEqual(rUnconfirmed.stuckReassign.failures, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'reassignment_unconfirmed' }]);
+  assert.deepEqual(unconfirmed.commentsPosted, []);
+  assert.deepEqual(JSON.parse(readFileSync(unconfirmed.options.stateFile, 'utf8')).reassignments, {});
+
+  // No eligible fallback among the 5 live roles -> refused, no write, 24h escalation still fires.
+  const noFallbackAgents = LIVE_AGENTS.map((a) => (FALLBACK_LIVE_ROLES.includes(a.name.toLowerCase()) ? { ...a, status: 'paused' } : a));
+  const noFallback = await reassignSweep(t, { issues: [old], agents: noFallbackAgents });
+  const rNoFallback = await sweepOnce({ ...noFallback.options, nowMs: now, stuckReassignApply: true });
+  assert.deepEqual(rNoFallback.stuckReassign.reassigned, []);
+  assert.deepEqual(rNoFallback.stuckReassign.refused, [{ issueId: 'safe-1', identifier: 'JOSA-10545', reason: 'no_eligible_fallback_agent' }]);
+  assert.equal(rNoFallback.escalated.length, 1);
+  assert.deepEqual(noFallback.writes(), []);
+
+  // Env vars drive the two settings end-to-end: off disables even if apply=on; apply=on enables writes.
+  const prevGate = process.env.PAPERCLIP_STUCK_REASSIGN;
+  const prevApply = process.env.PAPERCLIP_STUCK_REASSIGN_APPLY;
+  t.after(() => {
+    if (prevGate === undefined) delete process.env.PAPERCLIP_STUCK_REASSIGN; else process.env.PAPERCLIP_STUCK_REASSIGN = prevGate;
+    if (prevApply === undefined) delete process.env.PAPERCLIP_STUCK_REASSIGN_APPLY; else process.env.PAPERCLIP_STUCK_REASSIGN_APPLY = prevApply;
+  });
+  process.env.PAPERCLIP_STUCK_REASSIGN = 'off';
+  process.env.PAPERCLIP_STUCK_REASSIGN_APPLY = 'on';
+  const envOff = await reassignSweep(t, { issues: [old] });
+  const rEnvOff = await sweepOnce({ ...envOff.options, nowMs: now });
+  assert.equal(rEnvOff.stuckReassign.enabled, false);
+  assert.equal(rEnvOff.stuckReassign.write, false);
+  assert.deepEqual(rEnvOff.stuckReassign.candidates, []);
+  assert.deepEqual(envOff.writes(), []);
+
+  delete process.env.PAPERCLIP_STUCK_REASSIGN;
+  process.env.PAPERCLIP_STUCK_REASSIGN_APPLY = 'on';
+  const envOn = await reassignSweep(t, { issues: [old] });
+  const rEnvOn = await sweepOnce({ ...envOn.options, nowMs: now });
+  assert.equal(rEnvOn.stuckReassign.enabled, true);
+  assert.equal(rEnvOn.stuckReassign.write, true);
+  assert.equal(rEnvOn.stuckReassign.reassigned.length, 1);
+  assert.equal(envOn.current['safe-1'].assigneeAgentId, 'ag-codex');
 });
