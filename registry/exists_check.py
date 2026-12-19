@@ -75,6 +75,9 @@ def run(registry=None, fetch=default_fetch, sleep=time.sleep, clock=time.monoton
             return results[key]
         if method == "GET" and status == 200 or method == "HEAD" and 200 <= status < 300:
             results[key] = ("ok", status)
+        elif status == 404 and method == "GET" and not token:
+            # GitHub answers 404 for private repos without a token: not proof it is gone
+            results[key] = ("unknown", "HTTP 404 without token (private repo?)")
         elif status in (404, 410) and (method == "HEAD" or status == 404):
             results[key] = ("gone", status)
         else:

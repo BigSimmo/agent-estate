@@ -75,7 +75,10 @@ export function parseArgs(argv) {
     const r = val('--repos');
     if (r !== undefined) args.repos = r.split(',').map((s) => s.trim()).filter(Boolean);
     const t = val('--tasks-path');
-    if (t !== undefined) args.tasksPath = t;
+    if (t !== undefined) {
+      if (!t.startsWith('/') || t.startsWith('//')) throw new Error('--tasks-path must be a path starting with /');
+      args.tasksPath = t;
+    }
   }
   return args;
 }

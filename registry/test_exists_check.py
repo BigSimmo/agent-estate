@@ -59,7 +59,7 @@ class ExistsCheckTests(unittest.TestCase):
             "https://down.example/": ConnectionError("boom"),
             "https://example.com/mcp": 503,
         })
-        out = h.run()
+        out = h.run(env={"GITHUB_TOKEN": "t0k"})
         self.assertEqual(set(out), {"checkedAt", "ok", "gone", "unknown"})
         self.assertEqual(out["ok"], ["agents:a1", "agents:a2"])
         self.assertEqual(out["gone"], [{"id": "agents:a3", "target": "https://api.github.com/repos/BigSimmo/gone-repo", "status": 404}])
@@ -67,6 +67,12 @@ class ExistsCheckTests(unittest.TestCase):
         self.assertEqual(set(unknown), {"connections:c1", "servers:s1"})
         self.assertIn("503", unknown["connections:c1"])
         self.assertIn("boom", unknown["servers:s1"])
+
+    def test_repo_404_without_token_is_unknown(self):
+        h = Harness({"https://api.github.com/repos/BigSimmo/private-repo": 404})
+        out = h.run({"agents": [{"id": "a1", "source": "https://github.com/BigSimmo/private-repo/x"}]})
+        self.assertEqual(out["gone"], [])
+        self.assertEqual([u["id"] for u in out["unknown"]], ["agents:a1"])
 
     def test_network_error_and_odd_status_are_never_gone(self):
         for result in (TimeoutError("t"), 500, 403, 429):

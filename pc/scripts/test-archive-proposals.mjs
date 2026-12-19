@@ -85,3 +85,9 @@ test('parseArgs reads --repos list', () => {
   assert.deepEqual(parseArgs(['--repos=a/b']).repos, ['a/b']);
   assert.deepEqual(parseArgs([]).repos, []);
 });
+
+test('parseArgs rejects a --tasks-path that could point at another host', () => {
+  assert.equal(parseArgs(['--tasks-path', '/api/companies/x/issues']).tasksPath, '/api/companies/x/issues');
+  assert.throws(() => parseArgs(['--tasks-path', 'https://evil.example/x']));
+  assert.throws(() => parseArgs(['--tasks-path', '//evil.example/x']));
+});
