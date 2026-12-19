@@ -89,12 +89,12 @@ export function paperclipOriginTask(issue) {
   if (issue.createdByAgentId) creators.push(`agent ${issue.createdByAgentId}`);
   else if (issue.createdByUserId) creators.push("josh");
   const markers = [...String(issue.description || "").matchAll(/^\s*pc-task-origin:\s*(.+?)\s*$/gim)].map((m) => m[1]);
-  return { createdBy: [...creators, ...markers], crosswalk: markers.length > 0 };
+  return { createdBy: [...creators, ...markers] };
 }
 
 export async function originForLease({ issue, intakePath = DEFAULT_CLOUD_INTAKE, importFn = (u) => import(u) } = {}) {
   const task = paperclipOriginTask(issue);
-  const via = task?.crosswalk ? "crosswalk" : "paperclip";
+  const via = "paperclip";
   let env;
   try {
     const intake = await importFn(pathToFileURL(intakePath).href);

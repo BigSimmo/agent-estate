@@ -506,6 +506,9 @@ function httpJson(host, port, method, reqPath, headers = {}, body = null) {
 }
 
 
+const ALERT_CLEAR_MS = 30 * 60 * 1000;
+const AGENT_ERROR_TITLE = /^\s*Agent in error:\s*(.+?)\s*$/i;
+
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
 
 function issueLabels(issue) {
@@ -710,6 +713,8 @@ export async function sweepOnce(options = {}) {
     morningBrief: null,
     expiredTests: [],
     testExpiryFailures: [],
+    alertAutoClosed: [],
+    alertAutoCloseFailures: [],
     spotAuditIds: [],
     continuationCapHit: [],
     continuationCapFailures: [],
@@ -812,12 +817,49 @@ export async function sweepOnce(options = {}) {
   report.rewoken = [];
   report.notified = [];
 
+  // Alert-bridge "Agent in error: X" issues close themselves, with a proof comment, once agent X has been seen
+  // non-error for 30+ minutes across sweeps. The first non-error sighting is kept in sweeper state; any error
+  // sighting resets it. Needs the writer credential; never touches tracking-only issues; dry runs write nothing.
+  const alertClosed = new Set();
+  state.alertClear = state.alertClear || {};
+  for (const issue of issues) {
+    const named = AGENT_ERROR_TITLE.exec(issue.title || '');
+    if (!named || trackingOnly(issue)) continue;
+    const agent = [...agentsById.values()].find((a) => String(a.name || '').toLowerCase() === named[1].toLowerCase());
+    if (!agent) continue;
+    if (agent.status === 'error') { delete state.alertClear[issue.id]; continue; }
+    const since = state.alertClear[issue.id] ?? nowMs;
+    if (!dryRun) state.alertClear[issue.id] = since;
+    if (nowMs - since < ALERT_CLEAR_MS) continue;
+    if (dryRun) { report.alertAutoClosed.push(issue.id); alertClosed.add(issue.id); continue; }
+    try {
+      if (!writerKey) throw new Error('writer credential required');
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const current = await call('GET', route);
+      if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
+      if (current.json?.id !== issue.id || !OPEN_STATUSES.includes(current.json.status) || trackingOnly(current.json)) continue;
+      const proof = `Closed by the sweeper: agent ${agent.name} has reported status "${agent.status}" (not error) ` +
+        `since ${new Date(since).toISOString()} (30+ minutes, checked ${new Date(nowMs).toISOString()}). ` +
+        'Reopen this issue if the alert fires again.';
+      const result = await call('PATCH', route, { status: 'done', comment: proof });
+      if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
+      report.alertAutoClosed.push(issue.id);
+      alertClosed.add(issue.id);
+      delete state.alertClear[issue.id];
+    } catch (error) {
+      report.alertAutoCloseFailures.push({ id: issue.id, reason: /^HTTP \d+$/.test(error.message) ?
+        error.message : writerKey ? 'request failed' : 'writer credential required' });
+    }
+  }
+  for (const id of Object.keys(state.alertClear)) if (!issues.some((i) => i.id === id)) delete state.alertClear[id];
+
   const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
-  const openIds = new Set(issues.map((i) => i.id));
+  const openIds = new Set(issues.filter((i) => !alertClosed.has(i.id)).map((i) => i.id));
   const newEscalations = [];
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
+    if (alertClosed.has(issue.id)) continue;
     if (issue.id === briefIssueId) continue;
 
     if (maxContinuations > 0 && (issue.status === 'todo' || issue.status === 'in_progress')) {
@@ -1165,7 +1207,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures })}`))
       .catch((err) => {
       console.error('[paperclip-sweeper] error:', err.message);
       if (!daemon) process.exitCode = 1;
