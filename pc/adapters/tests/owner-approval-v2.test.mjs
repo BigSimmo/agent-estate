@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  JOSH_USER_ID, MARKER, MARKER_V2, canonicalV2, loadOwnerPublicKeys, verifyOwnerApprovalV2,
+  JOSH_USER_ID, MARKER, MARKER_V2, canonicalV2, loadOwnerPublicKeys, v2Norm, ownerOnlyV2, verifyOwnerApprovalV2,
   findOwnerApprovalForRun, withOwnerApprovalLine,
 } from "../owner-approval.mjs";
 
@@ -87,6 +87,53 @@ test("no key file or empty keys: nothing verifies", () => {
   assert.equal(loadOwnerPublicKeys({ path: path.join(tmp, "missing.json") }).size, 0);
   assert.equal(verifyOwnerApprovalV2(rec("valid_typed"), REQ, { publicKeys: new Map(), agent: "openclaw-cloud", now: NOW }).reason, "unknown-key");
   assert.equal(loadOwnerPublicKeys({ env: { OWNER_APPROVAL_PUBKEYS_PATH: keyFile } }).size, 1);
+});
+
+// --- PR 648 owner-only normalisation and card-option check (JOSA-1110) ---
+const PV = FX.python_verdicts;
+
+test("JS normalisation and owner-only results equal the Python results for every variant string", () => {
+  assert.ok(PV.strings.length > 40);
+  for (const x of PV.strings) {
+    const label = JSON.stringify(x.s);
+    assert.equal(v2Norm(x.s), x.norm, `norm ${label}`);
+    assert.equal(ownerOnlyV2([x.s]), x.owner_only, `owner_only ${label}`);
+    assert.equal(ownerOnlyV2([], [x.s]), x.owner_only_ident, `idents ${label}`);
+    assert.equal(ownerOnlyV2(["x"], [x.s]), x.owner_only_ident_with_text, `idents+text ${label}`);
+  }
+});
+
+test("JS verify refusal code equals the Python verify result for every signed variant record", () => {
+  const names = Object.keys(PV.records);
+  assert.ok(names.length > 30);
+  for (const n of names) {
+    const r = v(rec(n), PV.records[n].request);
+    assert.equal(r.ok ? null : r.reason, PV.records[n].python, n);
+  }
+});
+
+test("owner-only variants are refused in words, steps, targets, request and question", () => {
+  for (const n of ["words_e_stop_sep", "words_dot_estop", "words_fullwidth", "words_zero_width", "words_emdash", "words_slash",
+    "words_endash", "words_agents_resume", "words_resume_hermes", "words_kill_underscore", "words_unpause", "words_agent_pause",
+    "step_estop_release", "step_EStopRelease", "target_Agent_Pause", "target_emergency_stop", "req_target_resume", "question_resume"]) {
+    assert.equal(v(rec(n), PV.records[n].request).reason, "estop-josh-only", n);
+  }
+  // an unsigned-variant request against an otherwise valid record is also refused
+  assert.equal(v(rec("valid_typed"), { ...REQ, step: "EStopRelease" }).reason, "estop-josh-only");
+  assert.equal(v(rec("valid_typed"), { ...REQ, target: "emergency-stop" }).reason, "estop-josh-only");
+});
+
+test("an ordinary 'please stop and restart' record still verifies (Python verifies it too)", () => {
+  assert.equal(PV.records.ordinary_stop_restart.python, null);
+  assert.equal(v(rec("ordinary_stop_restart")).ok, true);
+  assert.equal(ownerOnlyV2(["Please stop and restart service X?"]), false);
+});
+
+test("negated or blank card option is refused with card-not-affirmative; an affirmative one verifies", () => {
+  for (const n of ["card_no", "card_cancel", "card_not_now", "card_punct_only", "card_fullwidth_no"]) {
+    assert.equal(v(rec(n), PV.records[n].request).reason, "card-not-affirmative", n);
+  }
+  assert.equal(v(rec("card_yes_restart"), PV.records.card_yes_restart.request).ok, true);
 });
 
 // --- run prompt ---

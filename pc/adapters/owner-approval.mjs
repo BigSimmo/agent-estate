@@ -148,16 +148,42 @@ const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const V2_SKEW_MS = 5 * 60 * 1000;
 // Same patterns as approval_record.py (re.I). The owner-only switches are never relayable.
 const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
-const V2_OWNER_ONLY_RE = new RegExp(
-  String.raw`\be[\s_-]?stop\b|emergency[\s_-]*stop|kill[\s_-]*switch|stop[\s_-]*all[\s_-]*agents|agent[\s_-]*pause`
-  + String.raw`|\bun-?pause\b|\bresume\b.{0,30}\bagent|\bagent\b.{0,30}\bresume\b`, "i");
+// Owner-only switches: matched on normalised text (v2Norm: NFKC, casefold, format/zero-width chars dropped, every
+// non-alphanumeric run collapsed to one space). Any "resume"/"unpause" is refused for relay. Identifiers (targets,
+// steps) are also checked with separators removed (OWNER_ONLY_FUSED), so estop_release / EStopRelease cannot hide.
+const V2_OWNER_ONLY_RE =
+  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b/;
+const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume"];
+const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-const ownerOnly = (...texts) => texts.some(t => V2_OWNER_ONLY_RE.test(String(t ?? "")));
 const truthy = v => !(v === undefined || v === null || v === false || v === 0 || v === "" ||
   (Array.isArray(v) && !v.length) || (v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length));
+
+// Python str(x or ""): falsy values (None, 0, "", [], {}) become "".
+const pyStr = x => (truthy(x) ? String(x) : "");
+// Python str.casefold() beyond toLowerCase() for characters that fold to something with ASCII letters.
+const CASEFOLD_EXTRA = { "\u00df": "ss", "\u1e9e": "ss", "\u01f0": "j\u030c", "\u1e96": "h\u0331", "\u1e97": "t\u0308",
+  "\u1e98": "w\u030a", "\u1e99": "y\u030a", "\u1e9a": "a\u02be" };
+// Mirror of approval_record._norm. Limits: NFKC/Cf tables come from Node's Unicode version, not Python's.
+export function v2Norm(text) {
+  let t = pyStr(text).normalize("NFKC").toLowerCase().replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, c => CASEFOLD_EXTRA[c]);
+  t = t.replace(/\p{Cf}/gu, "");
+  return t.replace(/[^0-9a-z]+/g, " ").trim().split(" ").filter(Boolean).join(" ");
+}
+// Mirror of approval_record.owner_only(*texts, idents=()).
+export function ownerOnlyV2(texts = [], idents = []) {
+  if ([...texts, ...idents].some(t => V2_OWNER_ONLY_RE.test(v2Norm(t)))) return true;
+  return idents.some(i => { const n = v2Norm(i).replace(/ /g, ""); return OWNER_ONLY_FUSED.some(f => n.includes(f)); });
+}
+// json.dumps(x, ensure_ascii=False) (default separators ", " and ": ").
+function pyDumps(v) {
+  if (Array.isArray(v)) return `[${v.map(pyDumps).join(", ")}]`;
+  if (v && typeof v === "object") return `{${Object.keys(v).map(k => `${JSON.stringify(k)}: ${pyDumps(v[k])}`).join(", ")}}`;
+  return v === undefined ? "null" : JSON.stringify(v);
+}
 
 class V2Refused extends Error {
   constructor(code, detail = "") { super(detail ? `${code}: ${detail}` : code); this.code = code; }
@@ -252,14 +278,14 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     if (exp <= now) throw new V2Refused("expired");
     if (said > now + V2_SKEW_MS) throw new V2Refused("bad-time", "said_at in the future");
     if (exp - said > V2_MAX_TTL_MS) throw new V2Refused("ttl-too-long");
-    const text = truthy(rec.words) ? String(rec.words) : JSON.stringify(rec.card ?? null);
-    if (V2_ESTOP_RE.test(text)
-      || ownerOnly(text, rec.scope.steps.join(" "), rec.scope.targets.join(" "), request.target, request.step, request.question)
-      || request.step === "estop-release") throw new V2Refused("estop-josh-only");
+    const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);
+    if (V2_ESTOP_RE.test(text) || request.step === "estop-release"
+      || ownerOnlyV2([text, request.question], [...rec.scope.steps, ...rec.scope.targets, request.target, request.step])) throw new V2Refused("estop-josh-only");
     const hard = request.hard_line ?? null;
     if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
     if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
+    if (rec.kind === "card" && (!v2Norm(rec.card.option) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
     if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
     if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
     return { ok: true, reason: null, record: rec };
