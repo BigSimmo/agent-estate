@@ -1526,6 +1526,24 @@ test('"Agent in error" alert auto-close re-checks lock and lease just before wri
   assert.deepEqual(writes(), []);
 });
 
+test('JOSA-871 round 4: unowned backlog goes to the weekly list, trackers and future revisit= are skipped', async () => {
+  const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
+  const now = Date.parse('2026-12-19T04:00:00Z');
+  const old = new Date(now - 48 * 3600_000).toISOString();
+  const base = { id: 'b1', identifier: 'JOSA-B1', status: 'backlog', createdAt: old, updatedAt: old, kvLabels: {} };
+  const prev = process.env.PAPERCLIP_FRESHNESS;
+  try {
+    delete process.env.PAPERCLIP_FRESHNESS;
+    assert.equal(classifyStaleIssue(base, new Map(), now).action, 'backlog_digest');
+    assert.equal(classifyStaleIssue({ ...base, kvLabels: { kind: 'tracker' } }, new Map(), now).action, null);
+    assert.equal(classifyStaleIssue({ ...base, kvLabels: { revisit: '2027-01-15' } }, new Map(), now).action, null);
+    process.env.PAPERCLIP_FRESHNESS = 'off';
+    assert.equal(classifyStaleIssue(base, new Map(), now).action, 'escalate');
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_FRESHNESS; else process.env.PAPERCLIP_FRESHNESS = prev;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // JOSA-1054 (B10): stuck-task reassignment when owner cannot run / stuck-canary
 // ---------------------------------------------------------------------------

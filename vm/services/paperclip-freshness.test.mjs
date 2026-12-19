@@ -1,0 +1,351 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, pickReviewer, planFreshness,
+  pruneFreshnessState, reviewPolicyFor,
+} from './paperclip-freshness.mjs';
+
+const NOW = Date.parse('2026-12-19T04:00:00Z');
+const ago = (h) => new Date(NOW - h * 3600_000).toISOString();
+const agent = (id, name, beatHoursAgo = 0.05, status = 'idle') => ({ id, name, status, lastHeartbeatAt: ago(beatHoursAgo) });
+const AGENTS = [
+  agent('a-codex', 'codex'),
+  agent('a-cli', 'claude-cli'),
+  agent('a-local', 'hermes-local'),
+  agent('a-cloud', 'hermes-cloud'),
+  agent('a-ocl', 'openclaw-local', 23, 'running'),
+  agent('a-occ', 'openclaw-cloud'),
+];
+const PC_OK = { ok: true, checkedAt: ago(0.05) };
+const REVIEWED = { stages: [{ type: 'review', participants: [{ type: 'agent', agentId: 'a-cli' }] }] };
+const issue = (over) => ({ id: 'i1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'a-codex',
+  createdAt: ago(30), updatedAt: ago(3), kvLabels: {}, executionPolicy: REVIEWED, ...over });
+const plan = (issues, { agents = AGENTS, state = {}, pcHealth = PC_OK } = {}) =>
+  planFreshness({ issues, agents, nowMs: NOW, state, pcHealth });
+const pcBlock = (over = {}) => issue({ status: 'blocked',
+  unblockDescriptor: { owner: 'board', action: "Waiting on Josh's PC online for codex to finish." }, ...over });
+
+test('off switch', () => {
+  assert.equal(freshnessEnabled({ PAPERCLIP_FRESHNESS: 'off' }), false);
+  assert.equal(freshnessEnabled({}), true);
+});
+
+test('a "running" agent with a 23 h old heartbeat is not runnable', () => {
+  assert.equal(agentRunnable(AGENTS[4], NOW), false);
+  assert.equal(agentRunnable(AGENTS[0], NOW), true);
+});
+
+test('PC route needs both a fresh ok health check and a fresh hermes-local heartbeat', () => {
+  assert.equal(pcRouteState(AGENTS, PC_OK, NOW), 'healthy');
+  assert.equal(pcRouteState(AGENTS, null, NOW), 'unknown');
+  assert.equal(pcRouteState(AGENTS, { ok: false, checkedAt: ago(0.05) }, NOW), 'down');
+  assert.equal(pcRouteState(AGENTS, { ok: true, checkedAt: ago(1) }, NOW), 'down');
+  assert.equal(pcRouteState([agent('a-local', 'hermes-local', 1)], PC_OK, NOW), 'down');
+});
+
+test('reviewer routing never picks the author and skips silent reviewers', () => {
+  const byName = new Map(AGENTS.map((a) => [a.name, a]));
+  assert.equal(pickReviewer('codex', byName, NOW).name, 'claude-cli');
+  assert.equal(pickReviewer('claude-cli', byName, NOW).name, 'codex');
+  assert.equal(pickReviewer('openclaw-local', byName, NOW).name, 'hermes-cloud');
+  byName.set('claude-cli', agent('a-cli', 'claude-cli', 30));
+  assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-cloud');
+});
+
+test('review policy keeps every existing field and stage', () => {
+  const p = reviewPolicyFor({ executionPolicy: { mode: 'auto', authorizationPolicy: { x: 1 }, maxReviewRounds: 2,
+    stages: [{ type: 'approval', participants: [{ type: 'user', userId: 'josh' }] }] } }, { id: 'r' });
+  assert.equal(p.mode, 'auto');
+  assert.deepEqual(p.authorizationPolicy, { x: 1 });
+  assert.equal(p.maxReviewRounds, 2);
+  assert.equal(p.stages[0].participants[0].userId, 'josh');
+  assert.deepEqual(p.stages[1], { type: 'review', participants: [{ type: 'agent', agentId: 'r' }] });
+});
+
+test('routine tasks without a review stage are left alone', () => {
+  assert.deepEqual(plan([issue({ executionPolicy: null }), issue({ id: 'i2', status: 'in_progress', executionPolicy: null })]), []);
+});
+
+test('"Needs a reviewer" block older than 1 h gets a review stage and goes to in_review (JOSA-859 shape)', () => {
+  const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  const [a] = plan([blocked]);
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.patch.status, 'in_review');
+  assert.equal(a.patch.unblockDescriptor, null);
+  assert.equal(a.patch.executionPolicy.stages[0].participants[0].agentId, 'a-codex');
+  assert.deepEqual(plan([{ ...blocked, updatedAt: ago(0.5) }]), []);
+});
+
+test('in_review with no review stage gets one without a status change', () => {
+  const [a] = plan([issue({ status: 'in_review', executionPolicy: null })]);
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.patch.status, undefined);
+});
+
+test('PC-waiting block resumes only with a healthy PC route, at most 3 per sweep', () => {
+  const actions = plan([1, 2, 3, 4].map((n) => pcBlock({ id: `p${n}`, identifier: `JOSA-P${n}` })));
+  assert.deepEqual(actions.map((a) => a.kind), ['pc_resume', 'pc_resume', 'pc_resume', 'pc_owner']);
+  assert.equal(actions[0].reportOnly, undefined);
+  assert.equal(actions[3].patch.unblockDescriptor.owner.agentId, 'a-local');
+});
+
+test('without an independent PC health check the resume is report-only', () => {
+  const [a] = plan([pcBlock()], { pcHealth: null });
+  assert.equal(a.kind, 'pc_resume');
+  assert.equal(a.reportOnly, 'no_pc_health_check');
+});
+
+test('PC down: no resume, owner moves off board', () => {
+  const [a] = plan([pcBlock()], { pcHealth: { ok: false, checkedAt: ago(0.05) } });
+  assert.equal(a.kind, 'pc_owner');
+});
+
+test('blocked again within 6 h of a PC resume escalates once instead of resuming', () => {
+  const state = { freshness: { i1: { pc_resume: NOW - 3600_000 } } };
+  const [a] = plan([pcBlock()], { state });
+  assert.equal(a.kind, 'pc_repeat');
+  assert.equal(a.escalate, 'pc_resume_did_not_hold');
+  state.freshness.i1.pc_repeat = NOW - 3600_000;
+  assert.deepEqual(plan([pcBlock()], { state }), []);
+});
+
+test('dependency resume is planned only when blockers are out of the open view, and is verified', () => {
+  const blocked = issue({ status: 'blocked', blockedByIssueIds: ['d1'], unblockDescriptor: { owner: { agentId: 'a-codex' }, action: 'finish JOSA-2' } });
+  const [a] = plan([blocked]);
+  assert.equal(a.kind, 'deps_resume');
+  assert.deepEqual(a.verify, { depsClosed: ['d1'] });
+  assert.equal(plan([blocked, issue({ id: 'd1', status: 'in_progress' })]).length, 0);
+});
+
+test('silent block gets owner and action; board ask gets needs=josh', () => {
+  const [silent] = plan([issue({ status: 'blocked', unblockDescriptor: null })]);
+  assert.equal(silent.kind, 'silent_block');
+  assert.equal(silent.patch.unblockDescriptor.owner.agentId, 'a-codex');
+  const [ask] = plan([issue({ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'Josh to confirm the DMARC policy.' } })]);
+  assert.equal(ask.kind, 'needs_josh');
+  assert.equal(ask.patch.kvLabels.needs, 'josh');
+});
+
+test('handoff watch measures from creation, not the last edit', () => {
+  const h = (createdH, assignee = 'a-codex') => issue({ assigneeAgentId: assignee, createdAt: ago(createdH), updatedAt: ago(0.1),
+    kvLabels: { handoff_from: 'hermes-cloud' } });
+  const rewake = plan([h(3)])[0];
+  assert.equal(rewake.kind, 'handoff_rewake');
+  assert.deepEqual(rewake.verify, { noAckFrom: 'a-codex' });
+  const re = plan([h(7, 'a-ocl')])[0];
+  assert.equal(re.kind, 'handoff_reassign');
+  assert.equal(re.patch.assigneeAgentId, 'a-occ');
+  assert.equal(plan([h(25)])[0].kind, 'handoff_escalate');
+  assert.deepEqual(plan([h(1)]), []);
+});
+
+test('held, tracker, owner-only and deferred-until-later tasks are never touched', () => {
+  assert.deepEqual(plan([pcBlock({ kvLabels: { owner_only: 'true' } }), pcBlock({ id: 'i2', kvLabels: { kind: 'tracker' } }),
+    pcBlock({ id: 'i3', kvLabels: { revisit: '2026-12-20' } })]), []);
+  assert.equal(plan([pcBlock({ kvLabels: { revisit: '2026-12-19' } })])[0].kind, 'pc_resume');
+});
+
+function fakeApi(issues, comments = {}) {
+  const calls = [];
+  const call = async (method, route, body) => {
+    calls.push([method, route]);
+    const m = route.match(/^\/api\/issues\/([^/]+)(\/comments)?$/);
+    const id = decodeURIComponent(m[1]);
+    if (m[2]) return { statusCode: 200, json: comments[id] || [] };
+    if (method === 'PATCH') { Object.assign(issues[id], body); return { statusCode: 200, json: issues[id] }; }
+    return issues[id] ? { statusCode: 200, json: { ...issues[id] } } : { statusCode: 404, json: null };
+  };
+  return { calls, call };
+}
+
+test('apply skips a task that changed since planning, and writes nothing on a dry run', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const { calls, call } = fakeApi({ i1: { ...i, status: 'in_progress' } });
+  const dry = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: true });
+  assert.equal(calls.length, 0);
+  assert.equal(dry.planned.length, 1);
+  const r = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:changed']);
+  assert.ok(!calls.some(([m]) => m === 'PATCH'));
+});
+
+test('apply resumes a dependency block only when each blocker reads done or cancelled', async () => {
+  const blocked = issue({ status: 'blocked', blockedByIssueIds: ['d1'], unblockDescriptor: { owner: { agentId: 'a-codex' }, action: 'finish JOSA-2' } });
+  const [action] = plan([blocked]);
+  const missing = fakeApi({ i1: { ...blocked } });
+  const r1 = await applyFreshness({ actions: [action], call: missing.call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r1.skipped, ['JOSA-1:deps_resume:dependency_not_closed']);
+  const closed = fakeApi({ i1: { ...blocked }, d1: { id: 'd1', status: 'done' } });
+  const state = {};
+  const r2 = await applyFreshness({ actions: [action], call: closed.call, nowMs: NOW, state, dryRun: false });
+  assert.deepEqual(r2.applied, ['JOSA-1:deps_resume']);
+  assert.equal(state.freshness.i1.deps_resume, NOW);
+  pruneFreshnessState(state, new Set());
+  assert.deepEqual(state.freshness, {});
+});
+
+test('apply skips a handoff the receiver already ACKed', async () => {
+  const h = issue({ createdAt: ago(3), kvLabels: { handoff_from: 'hermes-cloud' } });
+  const [action] = plan([h]);
+  const api = fakeApi({ i1: { ...h } }, { i1: [{ authorAgentId: 'a-codex', body: 'ACK' }] });
+  const r = await applyFreshness({ actions: [action], call: api.call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r.skipped, ['JOSA-1:handoff_rewake:acked']);
+});
+
+test('apply reports a write that does not read back, and report-only actions never write', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const api = fakeApi({ i1: { ...i } });
+  const stuck = async (method, route, body) => (method === 'PATCH' ? { statusCode: 200, json: {} } : api.call(method, route, body));
+  const r = await applyFreshness({ actions: [action], call: stuck, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r.failed, [{ id: 'JOSA-1', kind: 'pc_resume', reason: 'read-back mismatch' }]);
+  const [reportOnly] = plan([i], { pcHealth: null });
+  const before = api.calls.length;
+  const r2 = await applyFreshness({ actions: [reportOnly], call: api.call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r2.skipped, ['JOSA-1:pc_resume:no_pc_health_check']);
+  assert.equal(api.calls.length, before);
+});
+
+// Review round 2 on #78.
+const replanWith = (issues, opts = {}) => (fresh) => planFreshness({ issues: issues.map((i) => (i.id === fresh.id ? fresh : i)),
+  agents: opts.agents || AGENTS, nowMs: NOW, state: opts.state || {}, pcHealth: opts.pcHealth ?? PC_OK }).find((a) => a.issueId === fresh.id) || null;
+
+test('no runnable reviewer: the review case is reported, never assigned to a stale agent', () => {
+  const agents = AGENTS.map((a) => (a.name === 'codex' || a.name === 'claude-cli' ? { ...a, status: 'paused' } : a));
+  const [a] = plan([issue({ status: 'in_review', assigneeAgentId: 'a-local', executionPolicy: null })], { agents });
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.reportOnly, 'no_reviewer_available');
+});
+
+test('existing review stage without a reviewer label gets the label only', () => {
+  const [a] = plan([issue({ status: 'in_review', kvLabels: {} })]);
+  assert.equal(a.kind, 'reviewer_label');
+  assert.deepEqual(a.patch, { kvLabels: { reviewer: 'claude-cli' } });
+});
+
+test('a known open dependency stops every resume, including the PC path', () => {
+  const blocked = pcBlock({ blockedByIssueIds: ['d1'] });
+  assert.deepEqual(plan([blocked, issue({ id: 'd1', identifier: 'JOSA-2', status: 'in_progress' })]), []);
+  const [a] = plan([pcBlock({ blockedByIssueIds: [] })]);
+  assert.deepEqual(a.verify, { depsClosed: [] });
+});
+
+test('a 7 h unacknowledged handoff to a fresh idle receiver is reassigned to the fallback', () => {
+  const h = issue({ createdAt: ago(7), kvLabels: { handoff_from: 'hermes-cloud' } });
+  const [a] = plan([h]);
+  assert.equal(a.kind, 'handoff_reassign');
+  assert.equal(a.patch.assigneeAgentId, 'a-cli');
+});
+
+test('re-plan on the fresh read keeps a newer policy and honours a new deferral', async () => {
+  const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer before resuming.' } });
+  const [action] = plan([blocked]);
+  // Someone set an approval gate meanwhile: the write is rebuilt around it, not over it.
+  const gated = { ...blocked, executionPolicy: { stages: [] , authorizationPolicy: { owner: 'josh' } } };
+  const api = fakeApi({ i1: { ...gated } });
+  const r = await applyFreshness({ actions: [action], call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([blocked]) });
+  assert.deepEqual(r.applied, ['JOSA-1:review_path']);
+  const patch = api.calls.find(([m]) => m === 'PATCH');
+  assert.ok(patch);
+  // Now deferred to a later date: nothing is written.
+  const deferred = fakeApi({ i1: { ...blocked, kvLabels: { revisit: '2026-12-30' } } });
+  const r2 = await applyFreshness({ actions: [action], call: deferred.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([blocked]) });
+  assert.deepEqual(r2.skipped, ['JOSA-1:review_path:changed']);
+});
+
+test('a task under a live run lock is never written', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const api = fakeApi({ i1: { ...i, executionLockedAt: ago(0.01) } });
+  const r = await applyFreshness({ actions: [action], call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: replanWith([i]) });
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:changed']);
+  assert.ok(!api.calls.some(([m]) => m === 'PATCH'));
+});
+
+test('a write with an unknown outcome holds the issue for an hour', async () => {
+  const i = pcBlock();
+  const [action] = plan([i]);
+  const api = fakeApi({ i1: { ...i } });
+  const flaky = async (method, route, body) => { if (method === 'PATCH') throw new Error('socket hang up'); return api.call(method, route, body); };
+  const state = {};
+  const r = await applyFreshness({ actions: [action], call: flaky, nowMs: NOW, state, dryRun: false, replan: replanWith([i]) });
+  assert.deepEqual(r.failed, [{ id: 'JOSA-1', kind: 'pc_resume', reason: 'write outcome unknown' }]);
+  assert.equal(state.freshness.i1.uncertainAt, NOW);
+  assert.deepEqual(plan([i], { state }), []);
+});
+
+// Review round 3 on #78.
+test('a PC-waiting task with closed dependencies still needs a healthy PC route', async () => {
+  const blocked = pcBlock({ blockedByIssueIds: ['d1'] });
+  const down = { ok: false, checkedAt: ago(0.05) };
+  const planned = plan([blocked], { pcHealth: down });
+  assert.ok(!planned.some((a) => a.patch?.status === 'todo'));
+  const [ok] = plan([blocked]);
+  assert.equal(ok.kind, 'pc_resume');
+  assert.deepEqual(ok.verify, { depsClosed: ['d1'] });
+  // Applying under a down route re-plans and writes nothing that resumes.
+  const api = fakeApi({ i1: { ...blocked }, d1: { id: 'd1', status: 'done' } });
+  const r = await applyFreshness({ actions: [ok], call: api.call, nowMs: NOW, state: {}, dryRun: false,
+    replan: replanWith([blocked], { pcHealth: down }) });
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:changed']);
+});
+
+test('a checkout held only by checkoutRunId (or executionAgentId) is locked', () => {
+  assert.deepEqual(plan([pcBlock({ checkoutRunId: 'run-1' })]), []);
+  assert.deepEqual(plan([pcBlock({ executionAgentId: 'a-codex' })]), []);
+});
+
+test('human-only reviews and existing reviewer labels are respected', () => {
+  const base = { status: 'in_review', executionPolicy: null };
+  assert.deepEqual(plan([issue({ ...base, kvLabels: { reviewPolicy: 'human_only' } })]), []);
+  assert.deepEqual(plan([issue({ ...base, kvLabels: { reviewer: 'human' } })]), []);
+  const [kept] = plan([issue({ ...base, kvLabels: { reviewer: 'hermes-cloud' } })]);
+  assert.equal(kept.patch.executionPolicy.stages[0].participants[0].agentId, 'a-cloud');
+  assert.equal(kept.patch.kvLabels.reviewer, 'hermes-cloud');
+  const agents = AGENTS.map((a) => (a.name === 'hermes-cloud' ? { ...a, status: 'paused' } : a));
+  const [held] = plan([issue({ ...base, kvLabels: { reviewer: 'hermes-cloud' } })], { agents });
+  assert.equal(held.reportOnly, 'labelled_reviewer_unavailable');
+});
+
+test('a handoff is reassigned at most once and never back to its sender', () => {
+  const h = (over) => issue({ createdAt: ago(8), kvLabels: { handoff_from: 'hermes-cloud', ...over.kv }, ...over.issue });
+  const first = plan([h({ kv: {} })])[0];
+  assert.equal(first.kind, 'handoff_reassign');
+  assert.equal(first.patch.kvLabels.handoff_reassigned, 'true');
+  // Codex -> claude-cli happened; claude-cli is now silent too: no bounce back, a nudge instead.
+  const bounced = plan([h({ kv: { handoff_reassigned: 'true' }, issue: { assigneeAgentId: 'a-cli' } })])[0];
+  assert.equal(bounced.kind, 'handoff_rewake');
+  // Fallback would be the sender itself: nudge, not reassign.
+  const toSender = plan([h({ kv: { handoff_from: 'codex' }, issue: { assigneeAgentId: 'a-cli' } })])[0];
+  assert.equal(toSender.kind, 'handoff_rewake');
+});
+
+test('round 4: requires=pc alone gates every resume on PC health, even with a dependency-only blocker text', () => {
+  const blocked = issue({ status: 'blocked', blockedByIssueIds: ['d1'], kvLabels: { requires: 'pc' },
+    unblockDescriptor: { owner: { agentId: 'a-codex' }, action: 'finish JOSA-2' } });
+  const down = plan([blocked], { pcHealth: { ok: false, checkedAt: ago(0.05) } });
+  assert.ok(!down.some((a) => a.patch?.status === 'todo'), 'no resume while the PC route is down');
+  const none = plan([blocked], { pcHealth: null });
+  assert.ok(none.every((a) => a.patch?.status !== 'todo' || a.reportOnly));
+  const [ok] = plan([blocked]);
+  assert.equal(ok.kind, 'pc_resume');
+  assert.deepEqual(ok.verify.depsClosed, ['d1']);
+});
+
+test('round 4: a dry run lists the reason for each report-only action', async () => {
+  const [action] = plan([pcBlock()], { pcHealth: null });
+  const { calls, call } = fakeApi({});
+  const r = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: true });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(r.skipped, ['JOSA-1:pc_resume:no_pc_health_check']);
+});
+
+test('round 4: trackers and future revisit= backlog are exempt from backlog escalation', () => {
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { kind: 'tracker' } }), NOW), true);
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2027-01-15' } }), NOW), true);
+  assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2026-12-01' } }), NOW), false);
+  assert.equal(backlogExempt(issue({ status: 'backlog' }), NOW), false);
+});

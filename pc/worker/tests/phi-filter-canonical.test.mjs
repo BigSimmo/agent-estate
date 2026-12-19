@@ -63,3 +63,14 @@ test("redactForStoreSend still redacts existing cases", () => {
   assert.match(redactForStoreSend("key sk-abcdefghijklmnopqrstuvwxyz123456 here"), /\[SECRET_REDACTED\]/);
   assert.equal(redactForStoreSend("hello world"), "hello world");
 });
+
+// ai-rules #666: pathological inputs must not trigger slow regex backtracking. Synthetic data only.
+test("slow-regex guard: 100 KB whitespace after UMRN: and 100 KB of a-b- finish under 500 ms", () => {
+  for (const text of [`UMRN:${" ".repeat(100 * 1024)}`, "a-b-".repeat(25 * 1024)]) {
+    const t0 = performance.now();
+    redactForStoreSend(text);
+    checkPaperclipPhiTier(text);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
+  }
+});

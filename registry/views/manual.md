@@ -356,12 +356,12 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Examined Learning Outlook | - | not checked |
-| Personal Gmail | - | not checked |
-| Personal Outlook | - | not checked |
-| Psych Explained Outlook | - | not checked |
-| Stoicable mailbox | - | not checked |
-| WA Health work mailbox | - | not checked |
+| Examined Learning Outlook | hermes-cloud | 2026-12-19 |
+| Personal Gmail | hermes-cloud | 2026-12-19 |
+| Personal Outlook | hermes-cloud | 2026-12-19 |
+| Psych Explained Outlook | hermes-cloud | 2026-12-19 |
+| Stoicable mailbox | hermes-cloud | 2026-12-19 |
+| WA Health work mailbox | hermes-cloud | 2026-12-19 |
 
 ## projects
 
