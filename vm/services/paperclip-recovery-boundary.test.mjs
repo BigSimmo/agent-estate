@@ -6,7 +6,34 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { reviewRecoveryBoundary } from './paperclip-recovery-boundary.mjs';
-import { preflightWorkerRollback } from './paperclip-worker-rollback.mjs';
+import { preflightWorkerRollback, readLocalDrain } from './paperclip-worker-rollback.mjs';
+import { createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+
+test('rollback checks the real authenticated loopback observer and refuses redirects', async t => {
+  const token = 'synthetic-only';
+  const app = createLeaseSidecarServer({ host: '127.0.0.1', remoteRunsOnly: true, workerToken: token,
+    stateFile: null, estopFile: join(tmpdir(), 'absent-fixture-stop'), workerKeys: { match: () => ({ ok: false, reason: 'unknown_key' }) } });
+  let redirects = 0;
+  const redirect = createServer((req, res) => {
+    redirects++;
+    res.writeHead(302, { Location: `http://127.0.0.1:${app.address().port}/worker-leases/drain-readiness` });
+    res.end();
+  });
+  for (const server of [app, redirect]) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+  }
+  await fixture(async ({ input }) => {
+    const check = (port, auth) => preflightWorkerRollback({ ...input, readDrain: () => readLocalDrain(auth, port) });
+    assert.equal((await check(app.address().port, 'wrong')).decision, 'hold');
+    assert.equal((await check(redirect.address().port, token)).decision, 'hold');
+    assert.equal(redirects, 1);
+    assert.equal((await check(app.address().port, token)).decision, 'eligible_for_isolated_review');
+  });
+});
 
 const idle = { status: 200, json: { ok: true, sidecarIdle: true, bootReconciliationPending: false,
   inFlightAdmissions: 0, queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0 } };
