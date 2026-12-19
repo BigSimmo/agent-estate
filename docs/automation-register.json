@@ -57,7 +57,7 @@
       },
       "purpose": "Fills JOSA-770 Automation Hub documents daily (PC-only)",
       "maxGapMinutes": 1560,
-      "evidence": "JOSA-770 'Overview' document revision time",
+      "evidence": "Perth edition timestamp in the fully published JOSA-770 Overview",
       "status": "active",
       "undo": "Pause the automation in Codex app > Automations",
       "source": "seen on PC 19 Dec 2026"
@@ -258,7 +258,7 @@
         "cron": "*/30 * * * *",
         "tz": "UTC"
       },
-      "purpose": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes the Overview",
+      "purpose": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness",
       "maxGapMinutes": 90,
       "evidence": "sweeper state lastAutomationCheckAt",
       "status": "active",
