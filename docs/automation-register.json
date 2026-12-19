@@ -365,15 +365,15 @@
       "owner": "hermes",
       "host": "pc",
       "schedule": {
-        "cron": "daily + guard tripwire every 15 min",
-        "tz": "unknown"
+        "cron": "50 8 * * *",
+        "tz": "Australia/Perth"
       },
-      "purpose": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')",
+      "purpose": "Daily PC rules freshness audit (Windows task 'Josh AI rules daily check'); the separate guard tripwire repeats hourly",
       "maxGapMinutes": 1560,
-      "evidence": "daily-rules-check.log; tripwire last-run within 180 min",
+      "evidence": "Match the scheduler run to its completed ai-rules-sync/daily-rules-check.log entry; record exit and audit outcome separately. Verify the separate tripwire state lastRun within 180 min; it cannot stand in for the daily log.",
       "status": "active",
       "undo": "Disable-ScheduledTask 'Josh AI rules daily check'",
-      "source": "ai-rules daily-rules-check.ps1, MAINTENANCE.md; exact trigger unverified"
+      "source": "Windows Task Scheduler (daily 08:50 Perth + up to 30 min random delay), j521-daily.py and JOSA-770 pc-rules-check-evidence"
     },
     {
       "id": "pc-agent-admin-broker",
