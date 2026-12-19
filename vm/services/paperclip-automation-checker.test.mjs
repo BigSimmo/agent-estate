@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
@@ -108,6 +109,28 @@ test('auto-closes the issue when the job is fresh again', async () => {
   const patch = f.calls.find((c) => c.method === 'PATCH');
   assert.equal(patch.body.status, 'done');
   assert.match(patch.body.comment, /fresh evidence/);
+  // The VM guard refuses a done close without structured [PROOF] (HTTP 422 missing_issue_wide_proof).
+  assert.equal(textHasValidProof(patch.body.comment).valid, true);
+});
+
+test('cancels, not completes, the issue of a paused job', async () => {
+  const paused = { ...register, jobs: register.jobs.map((j) => (j.id === 'old' ? { ...j, status: 'paused' } : j)) };
+  const f = fakePaperclip({ directory: dirText });
+  const open = [{ id: 'i-old', title: staleIssueTitle('old'), status: 'todo' }];
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: open }), register: paused, dryRun: false });
+  assert.deepEqual(r.closed, ['old']);
+  const patch = f.calls.find((c) => c.method === 'PATCH' && c.route.includes('i-old'));
+  assert.equal(patch.body.status, 'cancelled');
+  assert.doesNotMatch(patch.body.comment, /\[PROOF\]/);
+});
+
+test('cancels, not completes, the issue of a job removed from the register', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const open = [{ id: 'i-gone', title: staleIssueTitle('gone'), status: 'todo' }];
+  const r = await runAutomationCheck({ ...args({ call: f.call, issues: open }), dryRun: false });
+  assert.deepEqual(r.closed, ['gone']);
+  const patch = f.calls.find((c) => c.method === 'PATCH' && c.route.includes('i-gone'));
+  assert.equal(patch.body.status, 'cancelled');
 });
 
 test('Atlas waits for its first evidence deadline and keeps existing alerts open until evidence arrives', async () => {
