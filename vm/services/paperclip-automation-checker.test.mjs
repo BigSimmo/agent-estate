@@ -133,6 +133,36 @@ test('cancels, not completes, the issue of a job removed from the register', asy
   assert.equal(patch.body.status, 'cancelled');
 });
 
+test('Atlas waits for its first evidence deadline and keeps existing alerts open until evidence arrives', async () => {
+  const reg = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const id = 'codex-weekly-atlas-review';
+  const atlas = reg.jobs.find((j) => j.id === id);
+  const due = Date.parse(atlas.firstEvidenceDueAt);
+  assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
+  const monitored = { jobs: [atlas, job('fresh')] };
+  const directory = (last) => [
+    '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
+    '|---|---|---|---|---|---|',
+    `| fresh | Other job | Daily | Active | ${iso(5)} | — |`,
+    `| Codex f03cd94b7614f305 | Weekly AI Productivity Atlas review | Weekly MO 08:00 | Active | ${last} | 2026-12-21 08:01 |`,
+  ].join('\n');
+  const open = [{ id: 'atlas-alert', title: staleIssueTitle(id), status: 'in_progress', description: 'original alert' }];
+  const check = (nowMs, last, issues) => runAutomationCheck({
+    ...args({ call: fakePaperclip({ directory: directory(last) }).call, issues }),
+    nowMs, register: monitored, dryRun: true,
+  });
+  const pending = await check(NOW, '—', open);
+  assert.equal(pending.results[0].state, 'awaiting-first-evidence');
+  assert.match(pending.overview, /codex-weekly-atlas-review.*first evidence due/);
+  assert.deepEqual([...pending.created, ...pending.updated, ...pending.closed], []);
+  const overdue = await check(due, '—', []);
+  assert.ok(overdue.created.includes(id));
+  const fresh = await check(due, '2026-12-21 08:01', open);
+  assert.ok(fresh.closed.includes(id));
+  const later = await check(due + 8 * 24 * 60 * 60 * 1000, '2026-12-21 08:01', []);
+  assert.ok(later.created.includes(id));
+});
+
 test('dry run and missing writer credential write nothing', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: true });
