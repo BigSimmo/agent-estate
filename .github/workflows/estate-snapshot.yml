@@ -5,6 +5,8 @@ on:
       - README.md
       - import-exclusions.test.mjs
       - pc/**
+      - vm/services/paperclip-phi.mjs
+      - vm/services/paperclip-phi.test.mjs
       - .github/workflows/estate-snapshot.yml
 permissions:
   contents: read
@@ -19,4 +21,4 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
-      - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs
+      - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs vm/services/paperclip-phi.test.mjs
