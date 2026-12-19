@@ -1,5 +1,9 @@
 {
   "name": "WA Health work mailbox",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/working-rules.md#6a-mail-calendar-and-agent-accounts",
+  "owner": "hermes-cloud",
+  "backupCandidate": "dot",
+  "backup": null,
+  "checkedOn": "2026-12-19",
   "dashboard": false
 }
