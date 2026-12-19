@@ -521,3 +521,15 @@ test('ESTOP freezes every write including board, reads stay open, and there is n
   assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 423);
   assert.equal((await call({ cookie: 'owner-1' }, 'GET', '/api/me')).status, 200);
 });
+
+test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async () => {
+  const { redactObjectPatientData } = await import('./vendor/patient-filter.mjs');
+  for (const text of [`UMRN:${' '.repeat(100 * 1024)}`, 'a-b-'.repeat(25 * 1024)]) {
+    const t0 = performance.now();
+    redactObjectPatientData({ text });
+    const ms = performance.now() - t0;
+    assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
+  }
+});

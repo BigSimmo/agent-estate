@@ -1,0 +1,478 @@
+// Paperclip freshness pass (JOSA-871, josh 19 Dec 2026: "ensure paperclip is setup so it will never be
+// stale ... and they all communicate with each other seamlessly via paperclip").
+//
+// Runs inside the sweeper after the stale-issue pass. It plans small board edits and applies them only
+// after re-reading each issue and confirming that nothing it depends on has changed:
+// 1. "Needs a reviewer" blocks older than 1 h, and in_review tasks with no review stage: the existing
+//    executionPolicy is kept whole and one review stage with the routed reviewer is appended
+//    (josa-board-rules rule 15). A blocked case moves straight to in_review, which wakes the reviewer.
+// 2. PC-waiting blocks: resumed only when an independent PC health check (PAPERCLIP_PC_HEALTH_FILE,
+//    written by the route checks of JOSA-872) is fresh and ok AND hermes-local is heartbeating; at most
+//    3 per sweep. A task blocked again within 6 h of a resume is escalated, not resumed again.
+//    With no health file the resume is report-only.
+// 3. Dependency blocks: resumed only when every blocker reads back explicitly done or cancelled.
+// 4. Silent blocks (no unblockDescriptor): given owner = assignee and a concrete action.
+// 5. Board-owned blocks without needs=josh: labelled needs=josh so they reach the morning Needs-you list.
+// 6. Handoffs (handoff_from=...): measured from the handoff's creation; nudged at 2 h, reassigned to the
+//    fallback at 6 h if the receiver is not running, labelled needs=josh at 24 h; skipped once the
+//    receiver has posted an ACK or moved the task on.
+// Deferred tasks with a future revisit=YYYY-MM-DD, owner_only, tracking-only and kind=tracker are skipped.
+// Off switch: PAPERCLIP_FRESHNESS=off (also restores the sweeper's original 48 h, one-time escalation).
+
+import fs from 'node:fs';
+
+const HOUR_MS = 60 * 60 * 1000;
+
+export const FRESHNESS_LIMITS = {
+  pcHeartbeatFreshMs: 15 * 60 * 1000,
+  pcHealthFreshMs: 15 * 60 * 1000,
+  agentSilentMs: 6 * HOUR_MS,
+  resumeEveryMs: 6 * HOUR_MS,
+  maxPcResumesPerSweep: 3, // do not flood a PC that has just come back
+  reviewCaseAfterMs: HOUR_MS,
+  silentBlockAfterMs: HOUR_MS,
+  handoffRewakeMs: 2 * HOUR_MS,
+  handoffReassignMs: 6 * HOUR_MS,
+  handoffEscalateMs: 24 * HOUR_MS,
+  maxWritesPerSweep: 25,
+  uncertainHoldMs: HOUR_MS,
+};
+
+export const DEFAULT_PC_HEALTH_FILE = '/var/lib/paperclip-control/pc-health.json';
+
+// josa-board-rules rule 15: author -> [reviewer, fallback]. Agent names in lower case.
+export const REVIEW_ROUTES = {
+  codex: ['claude-cli', 'hermes-cloud'],
+  'claude-cli': ['codex'],
+  antigravity: ['codex', 'claude-cli'],
+  'hermes-local': ['codex', 'claude-cli'],
+  'hermes-cloud': ['codex', 'claude-cli'],
+  'claude-desktop': ['codex', 'claude-cli'],
+  'openclaw-local': ['hermes-cloud', 'codex'],
+  'openclaw-cloud': ['hermes-cloud', 'codex'],
+  dot: ['hermes-cloud', 'codex'],
+};
+
+// Who takes over a handoff the receiver never picked up (receiver -> fallback).
+export const HANDOFF_FALLBACK = {
+  codex: 'claude-cli',
+  'claude-cli': 'codex',
+  antigravity: 'codex',
+  'hermes-local': 'claude-cli',
+  'hermes-cloud': 'codex',
+  'openclaw-local': 'openclaw-cloud',
+  'openclaw-cloud': 'openclaw-local',
+  dot: 'hermes-cloud',
+  'claude-desktop': 'codex',
+};
+
+const NEEDS_REVIEWER = /needs a reviewer|review path/i;
+const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC worker/i;
+const CLOSED = new Set(['done', 'cancelled']);
+const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
+
+export function freshnessEnabled(env = process.env) {
+  return !/^(off|0|false|no)$/i.test(String(env?.PAPERCLIP_FRESHNESS ?? '').trim());
+}
+
+function ms(iso) {
+  const t = typeof iso === 'number' ? iso : Date.parse(iso ?? '');
+  return Number.isFinite(t) ? t : NaN;
+}
+
+function labels(issue) {
+  return issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+}
+
+function isHeld(issue) {
+  const kv = labels(issue);
+  return String(kv.owner_only) === 'true' || String(kv['tracking-only']) === 'true' || kv.kind === 'tracker' ||
+    /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
+}
+
+/** An agent can take work: not paused/error and its last heartbeat is recent. */
+export function agentRunnable(agent, nowMs, limits = FRESHNESS_LIMITS) {
+  if (!agent || ['paused', 'error', 'terminated', 'pending_approval'].includes(agent.status)) return false;
+  const beat = ms(agent.lastHeartbeatAt);
+  return Number.isFinite(beat) && nowMs - beat <= limits.agentSilentMs;
+}
+
+/** Read the independent PC health record: { ok: boolean, checkedAt: ISO }. Missing or unreadable -> null. */
+export function readPcHealth(file = process.env.PAPERCLIP_PC_HEALTH_FILE || DEFAULT_PC_HEALTH_FILE) {
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
+ * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
+ */
+export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS) {
+  const local = agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local');
+  const beat = ms(local?.lastHeartbeatAt);
+  const localOk = Boolean(local) && !['error', 'paused'].includes(local.status) && Number.isFinite(beat) &&
+    nowMs - beat <= limits.pcHeartbeatFreshMs;
+  if (!pcHealth) return 'unknown';
+  const checked = ms(pcHealth.checkedAt);
+  const healthOk = pcHealth.ok === true && Number.isFinite(checked) && nowMs - checked <= limits.pcHealthFreshMs;
+  return healthOk && localOk ? 'healthy' : 'down';
+}
+
+/** Pick the reviewer for work done by `authorName`; never the author, and skip agents that cannot run. */
+export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS_LIMITS) {
+  const author = String(authorName || '').toLowerCase();
+  const route = (REVIEW_ROUTES[author] || ['codex', 'claude-cli']).filter((name) => name !== author);
+  for (const name of route) {
+    const agent = agentsByName.get(name);
+    if (agent && agentRunnable(agent, nowMs, limits)) return agent;
+  }
+  return null; // nobody on the route can run: reported, not assigned
+}
+
+/** Human review: reviewPolicy=human_only, or a reviewer label that is not an agent's name. */
+function humanReview(kv, agentsByName) {
+  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return true;
+  return Boolean(kv.reviewer) && !agentsByName.has(String(kv.reviewer).toLowerCase());
+}
+
+function stageReviewerName(issue, agentsById) {
+  for (const stage of issue?.executionPolicy?.stages || []) {
+    for (const p of stage?.participants || []) {
+      const a = p?.agentId ? agentsById.get(p.agentId) : null;
+      if (a) return String(a.name || '').toLowerCase();
+    }
+  }
+  return null;
+}
+
+function hasReviewStage(issue) {
+  const stages = issue?.executionPolicy?.stages;
+  return Array.isArray(stages) && stages.some((s) => s && (s.type === 'review' || s.type === 'approval') &&
+    Array.isArray(s.participants) && s.participants.length > 0);
+}
+
+/** Keep every existing policy field and stage (approval gates, authorization rules); append one review stage. */
+export function reviewPolicyFor(issue, reviewer) {
+  const current = issue?.executionPolicy && typeof issue.executionPolicy === 'object' ? issue.executionPolicy : {};
+  const stages = Array.isArray(current.stages) ? current.stages : [];
+  return {
+    mode: 'normal',
+    commentRequired: true,
+    ...current,
+    stages: [...stages, { type: 'review', participants: [{ type: 'agent', agentId: reviewer.id }] }],
+  };
+}
+
+/** A live run holds the task: never write under it. */
+function isLocked(issue) {
+  // Same fields as the sweeper's executionLocked(): any live checkout or run holds the task.
+  return ['checkoutRunId', 'executionRunId', 'executionLockedAt', 'executionAgentId', 'checkedOutBy']
+    .some((field) => issue?.[field] != null);
+}
+
+/** Backlog the per-item stale escalation must skip: trackers, held work, and future revisit= dates. */
+export function backlogExempt(issue, nowMs) {
+  return isHeld(issue) || parkedUntilLater(issue, nowMs);
+}
+
+/** Deferred with revisit=YYYY-MM-DD still in the future (Perth date): leave it parked. */
+function parkedUntilLater(issue, nowMs) {
+  const revisit = String(labels(issue).revisit || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(revisit)) return false;
+  const todayPerth = new Date(nowMs + 8 * HOUR_MS).toISOString().slice(0, 10);
+  return revisit > todayPerth;
+}
+
+function descriptorText(issue) {
+  return issue?.unblockDescriptor ? String(issue.unblockDescriptor.action || '') : '';
+}
+function ownerIsBoard(issue) {
+  return issue?.unblockDescriptor?.owner === 'board';
+}
+function ownerIsUser(issue) {
+  const owner = issue?.unblockDescriptor?.owner;
+  return Boolean(owner && typeof owner === 'object' && owner.userId);
+}
+
+/** Fingerprint of the fields a planned write depends on; the write is skipped if any of them moved. */
+export function snapshotOf(issue) {
+  return JSON.stringify({
+    status: issue?.status ?? null,
+    assigneeAgentId: issue?.assigneeAgentId ?? null,
+    assigneeUserId: issue?.assigneeUserId ?? null,
+    unblockDescriptor: issue?.unblockDescriptor ?? null,
+    blockedByIssueIds: issue?.blockedByIssueIds ?? null,
+    executionPolicy: issue?.executionPolicy ?? null,
+    kvLabels: issue?.kvLabels ?? null,
+    executionRunId: issue?.executionRunId ?? null,
+    executionLockedAt: issue?.executionLockedAt ?? null,
+    checkoutRunId: issue?.checkoutRunId ?? null,
+    statusVersion: issue?.statusVersion ?? null,
+    updatedAt: issue?.updatedAt ?? null,
+  });
+}
+
+/**
+ * Plan freshness writes. Pure: returns [{ issueId, identifier, kind, patch, snapshot, verify?, reportOnly?,
+ * escalate? }] in issue order. `state.freshness[issueId][kind]` holds the last time a kind was applied.
+ */
+export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS }) {
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const agentsByName = new Map(agents.map((a) => [String(a.name || '').toLowerCase(), a]));
+  const openIds = new Set(issues.map((i) => i.id));
+  const memory = state.freshness || {};
+  const lastAt = (id, kind) => memory[id]?.[kind] || 0;
+  const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
+  const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
+  const actions = [];
+  let pcResumes = 0;
+
+  for (const issue of issues) {
+    if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs) || isLocked(issue)) continue;
+    if (nowMs - (memory[issue.id]?.uncertainAt || 0) < limits.uncertainHoldMs) continue; // reconcile first
+    const kv = labels(issue);
+    const owner = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
+    const ownerName = String(owner?.name || '').toLowerCase();
+    const idle = nowMs - ms(issue.updatedAt || issue.createdAt);
+    const text = descriptorText(issue);
+    const id = issue.id;
+    const push = (kind, patch, extra = {}) => actions.push({ issueId: id, identifier: issue.identifier || id, kind,
+      patch, snapshot: snapshotOf(issue), ...extra });
+
+    // 1. Review path, only for the aged review cases.
+    const reviewerBlock = issue.status === 'blocked' && NEEDS_REVIEWER.test(text);
+    const reviewCase = owner && (reviewerBlock || issue.status === 'in_review');
+    if (reviewCase && humanReview(kv, agentsByName)) continue; // a person reviews this one: never route an agent
+    if (reviewCase && hasReviewStage(issue) && !kv.reviewer) {
+      const named = stageReviewerName(issue, agentsById);
+      if (named && !recently(id, 'reviewer_label', 24 * HOUR_MS)) push('reviewer_label', { kvLabels: { ...kv, reviewer: named } });
+      continue;
+    }
+    if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
+      if (idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
+        // An existing reviewer label is respected; routing only fills a gap.
+        const labelled = kv.reviewer ? agentsByName.get(String(kv.reviewer).toLowerCase()) : null;
+        const reviewer = labelled && agentRunnable(labelled, nowMs, limits) && labelled.id !== owner.id
+          ? labelled : kv.reviewer ? null : pickReviewer(ownerName, agentsByName, nowMs, limits);
+        if (!reviewer) {
+          push('review_path', {}, { reportOnly: kv.reviewer ? 'labelled_reviewer_unavailable' : 'no_reviewer_available' });
+        } else if (reviewer.id !== owner.id) {
+          push('review_path', {
+            executionPolicy: reviewPolicyFor(issue, reviewer),
+            kvLabels: { ...kv, reviewer: String(reviewer.name || '').toLowerCase() },
+            ...(reviewerBlock ? { status: 'in_review', unblockDescriptor: null } : {}),
+            comment: `Sweeper: review stage added for ${reviewer.name} (josa-board-rules rule 15).` +
+              (reviewerBlock ? ' The "needs a reviewer" block is cleared and the task is sent for review.' : ''),
+          });
+        }
+      }
+      continue;
+    }
+
+    if (issue.status === 'blocked') {
+      // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled. A PC-waiting task
+      // also needs the PC route healthy, so it is left to the PC branch below.
+      const deps = Array.isArray(issue.blockedByIssueIds) ? issue.blockedByIssueIds : [];
+      // The requires=pc label alone gates every automatic resume on PC health, whatever the blocker text says.
+      const pcWait = String(kv.requires) === 'pc' || PC_WAIT.test(text);
+      if (deps.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
+      if (deps.length && !pcWait) {
+        if (!recently(id, 'deps_resume', limits.resumeEveryMs)) {
+          push('deps_resume', { status: 'todo', unblockDescriptor: null,
+            comment: 'Sweeper: every blocking task reads done or cancelled, so this task is resumed.' },
+          { verify: { depsClosed: deps } });
+        }
+        continue;
+      }
+
+      // 2. PC-waiting blocks.
+      if (pcWait && owner && !ownerIsUser(issue)) {
+        const resumedAt = lastAt(id, 'pc_resume');
+        if (resumedAt && nowMs - resumedAt < limits.resumeEveryMs) {
+          // Blocked again soon after a resume: raise it once instead of looping.
+          if (!recently(id, 'pc_repeat', 24 * HOUR_MS)) {
+            push('pc_repeat', { kvLabels: { ...kv, needs: 'josh' } }, { escalate: 'pc_resume_did_not_hold' });
+          }
+          continue;
+        }
+        if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
+          pcResumes += 1;
+          push('pc_resume', { status: 'todo', unblockDescriptor: null,
+            comment: `Sweeper: PC health check ok and hermes-local heartbeating at ${new Date(nowMs).toISOString()}; resumed.` },
+          { verify: { depsClosed: deps }, ...(pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' }) });
+          continue;
+        }
+        if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
+          const local = agentsByName.get('hermes-local');
+          if (local) {
+            push('pc_owner', { kvLabels: { ...kv, requires: 'pc' },
+              unblockDescriptor: { owner: { agentId: local.id }, action: 'Resume when the PC route is healthy.' } });
+            continue;
+          }
+        }
+      }
+
+      // 4. Silent block.
+      if (!issue.unblockDescriptor && owner && idle >= limits.silentBlockAfterMs && !recently(id, 'silent_block', 24 * HOUR_MS)) {
+        push('silent_block', {
+          unblockDescriptor: { owner: { agentId: owner.id }, action: 'State the blocker and who owns it, or resume this task.' },
+          comment: `Sweeper: ${owner.name}, this task was blocked without a reason. Name the blocker and its owner, or resume it.`,
+        });
+        continue;
+      }
+
+      // 5. Board-owned asks become visible asks of Josh.
+      if (ownerIsBoard(issue) && kv.needs !== 'josh' && !pcWait && !recently(id, 'needs_josh', 24 * HOUR_MS)) {
+        push('needs_josh', { kvLabels: { ...kv, needs: 'josh' } });
+        continue;
+      }
+    }
+
+    // 6. Handoff watch, measured from the handoff's creation. The applier skips it once the receiver ACKed.
+    if (kv.handoff_from && issue.status === 'todo' && owner) {
+      const age = nowMs - ms(issue.createdAt);
+      if (!Number.isFinite(age)) continue;
+      const verify = { noAckFrom: owner.id };
+      if (age >= limits.handoffEscalateMs) {
+        if (kv.needs !== 'josh' && !recently(id, 'handoff_escalate', 24 * HOUR_MS)) {
+          push('handoff_escalate', { kvLabels: { ...kv, needs: 'josh' },
+            comment: 'Sweeper: this handoff has not been picked up for 24 h. Listed for Josh.' }, { verify });
+        }
+      } else if (age >= limits.handoffReassignMs) {
+        // One fallback attempt per handoff, recorded on the task so it survives lost sweeper state.
+        const alreadyMoved = kv.handoff_reassigned === 'true' || lastAt(id, 'handoff_reassign') > 0;
+        const fallback = alreadyMoved ? null : agentsByName.get(HANDOFF_FALLBACK[ownerName] || '');
+        const source = String(kv.handoff_from).toLowerCase();
+        if (fallback && fallback.id !== owner.id && String(fallback.name).toLowerCase() !== source &&
+            agentRunnable(fallback, nowMs, limits)) {
+          push('handoff_reassign', { assigneeAgentId: fallback.id, kvLabels: { ...kv, handoff_reassigned: 'true' },
+            comment: `Sweeper: ${owner.name} has not acknowledged this handoff in 6 h; reassigned to ${fallback.name}.` },
+          { verify });
+        } else if (!recently(id, 'handoff_rewake', limits.handoffRewakeMs)) {
+          push('handoff_rewake', { comment: `Sweeper: ${owner.name}, please ACK this handoff (josa-board-rules rule 13). No fallback agent is available.` }, { verify });
+        }
+      } else if (age >= limits.handoffRewakeMs && !recently(id, 'handoff_rewake', limits.handoffRewakeMs)) {
+        push('handoff_rewake', { comment: `Sweeper: ${owner.name}, please ACK this handoff (josa-board-rules rule 13).` }, { verify });
+      }
+    }
+  }
+  return actions.slice(0, limits.maxWritesPerSweep);
+}
+
+function commentsOf(res) {
+  const j = res?.json;
+  return Array.isArray(j) ? j : Array.isArray(j?.comments) ? j.comments : [];
+}
+
+/** Check that every field we wrote reads back as written (status, assignee, descriptor, review stage, labels). */
+function readBackMatches(after, patch) {
+  if (!after) return false;
+  if ('status' in patch && after.status !== patch.status) return false;
+  if ('assigneeAgentId' in patch && after.assigneeAgentId !== patch.assigneeAgentId) return false;
+  if ('unblockDescriptor' in patch &&
+      JSON.stringify(after.unblockDescriptor ?? null) !== JSON.stringify(patch.unblockDescriptor ?? null)) return false;
+  if (patch.executionPolicy) {
+    const wanted = patch.executionPolicy.stages.at(-1)?.participants?.[0]?.agentId;
+    const stages = after.executionPolicy?.stages || [];
+    if (stages.length !== patch.executionPolicy.stages.length) return false;
+    if (!stages.some((st) => (st?.participants || []).some((p) => p?.agentId === wanted))) return false;
+  }
+  if (patch.kvLabels) {
+    for (const [k, v] of Object.entries(patch.kvLabels)) if (String(after.kvLabels?.[k]) !== String(v)) return false;
+  }
+  return true;
+}
+
+/**
+ * Apply planned writes with the writer credential. `call(method, route, body)` is the sweeper's HTTP helper.
+ * Paperclip has no conditional PATCH, so each write is guarded by a fresh re-read and re-plan (skipped unless
+ * the same write is still due, with its body rebuilt from the fresh issue), positive evidence checks
+ * (dependencies, ACKs), and a read-back receipt. A write whose outcome is unknown holds that issue for an hour.
+ * The remaining GET-to-PATCH window is milliseconds; tasks under a live run lock are never written.
+ */
+export async function applyFreshness({ actions, call, nowMs, state, dryRun, replan = null }) {
+  const report = { planned: actions.map((a) => `${a.identifier}:${a.kind}${a.reportOnly ? ' (report only)' : ''}`),
+    applied: [], skipped: [], failed: [], escalations: [] };
+  if (dryRun) {
+    // A no-write preview still says why each report-only action would not be written.
+    for (const a of actions) if (a.reportOnly) report.skipped.push(`${a.identifier}:${a.kind}:${a.reportOnly}`);
+    return report;
+  }
+  state.freshness = state.freshness || {};
+  for (const action of actions) {
+    if (action.reportOnly) { report.skipped.push(`${action.identifier}:${action.kind}:${action.reportOnly}`); continue; }
+    const route = `/api/issues/${encodeURIComponent(action.issueId)}`;
+    try {
+      const current = await call('GET', route);
+      if (current.statusCode !== 200 || current.json?.id !== action.issueId) throw new Error(`HTTP ${current.statusCode}`);
+      // Re-plan on the fresh read: the write goes ahead only if the same kind of write is still due, and its
+      // body is rebuilt from the fresh issue (so a newer policy, label or deferral is kept, not overwritten).
+      let todo = action;
+      if (isHeld(current.json) || isLocked(current.json)) {
+        todo = null;
+      } else if (replan) {
+        const again = replan(current.json);
+        todo = again && again.kind === action.kind && !again.reportOnly ? again : null;
+      } else if (snapshotOf(current.json) !== action.snapshot) {
+        todo = null;
+      }
+      if (!todo) {
+        report.skipped.push(`${action.identifier}:${action.kind}:changed`);
+        continue;
+      }
+      if (todo.verify?.depsClosed) {
+        let allClosed = true;
+        for (const dep of todo.verify.depsClosed) {
+          const d = await call('GET', `/api/issues/${encodeURIComponent(dep)}`);
+          if (d.statusCode !== 200 || !CLOSED.has(d.json?.status)) { allClosed = false; break; }
+        }
+        if (!allClosed) { report.skipped.push(`${action.identifier}:${action.kind}:dependency_not_closed`); continue; }
+      }
+      if (todo.verify?.noAckFrom) {
+        const c = await call('GET', `${route}/comments`);
+        if (c.statusCode !== 200) throw new Error(`HTTP ${c.statusCode}`);
+        const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
+        if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
+      }
+      let result;
+      try {
+        result = await call('PATCH', route, todo.patch);
+      } catch {
+        result = null; // outcome unknown
+      }
+      if (!result || result.statusCode >= 500) {
+        // The write may or may not have landed: hold this issue for an hour and let the next plan re-read it.
+        markUncertain(state, todo, nowMs);
+        throw new Error('write outcome unknown');
+      }
+      if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
+      const after = await call('GET', route);
+      if (after.statusCode !== 200 || !readBackMatches(after.json, todo.patch)) {
+        markUncertain(state, todo, nowMs);
+        throw new Error('read-back mismatch');
+      }
+      state.freshness[action.issueId] = { ...(state.freshness[action.issueId] || {}), [action.kind]: nowMs };
+      report.applied.push(`${action.identifier}:${action.kind}`);
+      if (todo.escalate) report.escalations.push({ identifier: action.identifier, reason: todo.escalate });
+    } catch (error) {
+      report.failed.push({ id: action.identifier, kind: action.kind,
+        reason: /^HTTP \d+$/.test(error.message) || ['read-back mismatch', 'write outcome unknown'].includes(error.message) ?
+          error.message : 'request failed' });
+    }
+  }
+  return report;
+}
+
+function markUncertain(state, action, nowMs) {
+  state.freshness[action.issueId] = { ...(state.freshness[action.issueId] || {}), uncertainAt: nowMs, uncertainKind: action.kind };
+}
+
+/** Drop memory for issues that are no longer open. */
+export function pruneFreshnessState(state, openIds) {
+  if (!state?.freshness) return;
+  for (const id of Object.keys(state.freshness)) if (!openIds.has(id)) delete state.freshness[id];
+}

@@ -48,3 +48,15 @@ jobs:
       - name: Backup pruner refuses Google Drive paths (PS 5.1)
         shell: powershell
         run: ./pc/scripts/test-prune-refuses-drive.ps1
+
+  w5-restore-drill:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -B -m unittest discover -s pc/scripts -p test_w5_restore_drill.py
