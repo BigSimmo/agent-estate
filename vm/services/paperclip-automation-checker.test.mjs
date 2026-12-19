@@ -41,6 +41,18 @@ test('observes actual Edge inbox completion and ignores manual or future timesta
   }
 });
 
+test('checks the Edge pulse independently when the directory is unavailable', async () => {
+  const id = 'edge-hub-inbox-drain';
+  const report = await runAutomationCheck({
+    call: async () => ({ statusCode: 503 }), companyPath: '/api/companies/test', issues: [],
+    agentsById: new Map(), register: { jobs: [job(id), job('directory-only')] },
+    hubIssueId: 'hub', nowMs: NOW, dryRun: true, request: async () => new Response(null, { status: 503 }),
+  });
+  assert.deepEqual(report.created, [id]);
+  assert.match(report.directoryProblem, /HTTP 503/);
+  assert.equal(report.overviewWritten, false);
+});
+
 test('parseDirectory reads table rows and JSON blocks, keeping the newest', () => {
   const m = parseDirectory(['| id | last |', '|---|---|', `| fresh | ${iso(10)} |`, `| fresh | ${iso(500)} |`, '| bad | not a date |',
     '```json', JSON.stringify({ jobs: { old: { lastEvidenceAt: iso(300) } } }), '```'].join('\n'));

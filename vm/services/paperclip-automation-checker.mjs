@@ -145,16 +145,20 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch }) {
   const report = { checked: 0, stale: [], created: [], updated: [], closed: [], overviewWritten: false, failures: [], skipped: null };
   if (!hubIssueId) { report.skipped = 'hub issue not found'; return report; }
-  const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`);
-  if (doc.statusCode !== 200) { report.skipped = `Schedule directory unreadable (HTTP ${doc.statusCode})`; return report; }
-  const directory = parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '');
-  // An empty or unparseable directory would make every active job look stale at once: skip instead.
-  if (directory.size === 0) { report.skipped = 'Schedule directory has no parseable evidence rows'; return report; }
-  const edgeEvidence = register.jobs.some((job) => job.id === EDGE_INBOX_JOB && job.status === 'active')
-    ? await readEdgeInboxEvidence(nowMs, request) : undefined;
+  const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${DIRECTORY_KEY}`)
+    .catch(() => ({ statusCode: 0 }));
+  const directory = doc.statusCode === 200
+    ? parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '') : new Map();
+  const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
   // This job is observed directly. A manual Schedule directory edit cannot mask a missing Worker pulse.
   directory.delete(EDGE_INBOX_JOB);
-  const results = evaluateJobs(register, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence });
+  const directoryProblem = doc.statusCode !== 200 ? `Schedule directory unreadable (HTTP ${doc.statusCode})`
+    : directory.size === 0 ? 'Schedule directory has no parseable evidence rows' : null;
+  if (directoryProblem && !edgeJob) { report.skipped = directoryProblem; return report; }
+  if (directoryProblem) report.directoryProblem = directoryProblem;
+  const observed = directoryProblem ? { ...register, jobs: [edgeJob] } : register;
+  const edgeEvidence = edgeJob ? await readEdgeInboxEvidence(nowMs, request) : undefined;
+  const results = evaluateJobs(observed, directory, nowMs, { ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
@@ -202,6 +206,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         status: 'done', comment: `Closed by the automation checker: ${why} (checked ${new Date(nowMs).toISOString()}).` })));
     }
   }
+  if (directoryProblem) return report;
+
   // Issues for ids no longer in the register are closed too.
   for (const [id, open] of existing) {
     if (byId.has(id)) continue;
