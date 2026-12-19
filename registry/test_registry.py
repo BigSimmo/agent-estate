@@ -84,7 +84,7 @@ class RegistryTests(unittest.TestCase):
                 "paperclip", "--output", str(path)
             ], check=True)
             expected = {kind: items for kind, items in build.load_registry().items()
-                        if kind not in ("credentials", "renewals")}
+                        if kind not in ("credentials", "renewals") + build.SEPARATE_KINDS}
             output = build.read_json(path)
             self.assertEqual(output, expected)
             self.assertNotIn("credentials", output)
@@ -129,7 +129,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:
-            if kind == "renewals":
+            if kind in build.OPTIONAL_KINDS:
                 continue
             item = build.load_registry()[kind][0]
             self.assertNotIn("checkedOn", item)
@@ -173,6 +173,142 @@ class RegistryTests(unittest.TestCase):
                              check=True, capture_output=True, text=True).stdout
         today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         self.assertEqual(json.loads(out)["generatedAt"], today)
+
+    def test_incidents_fixtures_load_and_view_is_sorted(self):
+        items = build.load_category("incidents", build.REGISTRY / "fixtures" / "incidents")
+        self.assertEqual([item["id"] for item in items], ["sample-closed", "sample-open"])
+        view = build.build("incidents", {"incidents": items})
+        self.assertEqual(view, [
+            {"id": "sample-open", "owner": "test-owner", "status": "open", "openedOn": "2026-01-01", "closedOn": None},
+            {"id": "sample-closed", "owner": "test-owner", "status": "closed", "openedOn": "2026-01-02", "closedOn": "2026-01-03"},
+        ])
+
+    def test_incident_validation_failures(self):
+        base = {"name": "Synthetic", "source": "test", "owner": "o", "openedOn": "2026-01-01", "status": "open"}
+        bad = [
+            {k: v for k, v in base.items() if k != "owner"},
+            {**base, "owner": " "},
+            {**base, "status": "pending"},
+            {**base, "status": "closed"},
+            {**base, "closedOn": "2026-01-02"},
+            {**base, "openedOn": "soon"},
+            {**base, "extra": "x"},
+        ]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("incidents", Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "one.json").write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(len(build.load_category("incidents", Path(tmp))), 1)
+
+    def test_empty_or_missing_incidents_folder_loads_and_leaves_views_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(build.load_category("incidents", Path(tmp)), [])
+            self.assertEqual(build.load_category("incidents", Path(tmp) / "missing"), [])
+        registry = build.load_registry()
+        self.assertEqual(registry["incidents"], [])
+        self.assertEqual(build.build("incidents", registry), [])
+        as_of = date(2026, 12, 19)
+        with_incidents = {**registry, "incidents": build.load_category("incidents", build.REGISTRY / "fixtures" / "incidents")}
+        for view in ("status", "dashboard", "paperclip"):
+            self.assertEqual(build.build(view, with_incidents, as_of=as_of), build.build(view, registry, as_of=as_of))
+            self.assertNotIn("incidents", json.dumps(build.build(view, registry, as_of=as_of)))
+
+    def test_data_map_seed_records_load_and_group_by_privacy_class(self):
+        registry = build.load_registry()
+        records = registry["data-map"]
+        self.assertGreaterEqual(len(records), 10)
+        view = build.build("data-map", registry)
+        self.assertEqual(list(view), list(build.PRIVACY_CLASSES))
+        self.assertEqual(sum(len(rows) for rows in view.values()), len(records))
+        self.assertEqual({row["id"] for row in view["patient"]}, {"work-documents"})
+        self.assertEqual({row["id"] for row in view["work-mail"]}, {"wa-health-work-mail"})
+        for rows in view.values():
+            self.assertEqual([row["id"] for row in rows], sorted(row["id"] for row in rows))
+        for kind in build.SEPARATE_KINDS:
+            for name in ("status", "dashboard", "paperclip"):
+                self.assertNotIn(kind, json.dumps(build.build(name, registry, as_of=date(2026, 12, 19))))
+
+    def test_data_map_validation_failures(self):
+        base = {"name": "Example", "source": "test", "location": "A place", "infoKind": "docs",
+                "privacyClass": "private", "owner": "josh"}
+        bad = [
+            {**base, "privacyClass": "secret"},
+            {key: value for key, value in base.items() if key != "privacyClass"},
+            {key: value for key, value in base.items() if key != "owner"},
+            {**base, "location": "Folder 1234567"},
+            {**base, "name": "someone@example.test"},
+            {**base, "infoKind": "ref 12345678901"},
+            {**base, "extra": "x"},
+        ]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("data-map", Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            record = {**base, "location": "Version 12345 of a store"}
+            (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(len(build.load_category("data-map", Path(tmp))), 1)
+
+    def test_connection_test_fields_are_optional_strings_and_unknown_keys_fail(self):
+        base = {"name": "Example", "source": "test", "owner": "o", "signInMethod": "unknown",
+                "expiresOn": None, "clients": ["x"]}
+        good = [base, {**base, "testCall": "ping", "version": "1.2"}]
+        for index, record in enumerate(good):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                self.assertEqual(len(build.load_category("connections", Path(tmp))), 1, index)
+        bad = [{**base, "other": "x"}, {**base, "testCall": 5}, {**base, "version": ""}, {**base, "tests": "ping"}]
+        for index, record in enumerate(bad):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "one.json").write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(index)):
+                    build.load_category("connections", Path(tmp))
+
+    def test_connection_tests_view_lists_every_connection_sorted_with_missing_fields(self):
+        registry = {"connections": [
+            {"id": "b", "name": "B", "owner": "o", "testCall": "ping", "version": "2"},
+            {"id": "a", "name": "A", "owner": "o", "version": "1"},
+            {"id": "c", "name": "C", "owner": "o"},
+        ]}
+        self.assertEqual(build.build("connection-tests", registry), [
+            {"id": "a", "owner": "o", "version": "1", "testCall": None, "missing": ["testCall"]},
+            {"id": "b", "owner": "o", "version": "2", "testCall": "ping", "missing": []},
+            {"id": "c", "owner": "o", "version": None, "testCall": None, "missing": ["version", "testCall"]},
+        ])
+        real = build.build("connection-tests", build.load_registry())
+        self.assertEqual([row["id"] for row in real], sorted(item["id"] for item in build.load_registry()["connections"]))
+        self.assertTrue(all(row["missing"] == ["version", "testCall"] for row in real))
+
+    def test_committed_manual_is_current_deterministic_and_clean(self):
+        registry = build.load_registry()
+        manual = build.build("manual", registry)
+        path = build.REGISTRY / "views" / "manual.md"
+        self.assertEqual(path.read_bytes(), manual.encode("utf-8"), "registry/views/manual.md is out of date")
+        self.assertEqual(build.build("manual", build.load_registry()), manual)
+        self.assertNotIn("://", manual)
+        self.assertNotIn("@", manual)
+        for item in registry["credentials"] + registry["renewals"]:
+            self.assertNotIn(item["name"], manual)
+            self.assertNotIn(item["id"], manual)
+        self.assertIn(f"{len(registry['credentials'])} recorded.", manual)
+        for kind in build.KINDS:
+            self.assertIn(f"## {kind}\n", manual)
+
+    def test_manual_table_and_count_only_sections(self):
+        registry = {kind: [] for kind in build.KINDS}
+        registry["servers"] = [{"id": "s", "name": "A|B", "source": "x"}, {"id": "a", "name": "Alpha", "source": "x",
+                               "checkedOn": "2026-12-01"}]
+        registry["credentials"] = [{"id": "secret-id", "name": "Secret name", "owner": "o", "expiresOn": None}]
+        manual = build.build("manual", registry)
+        self.assertIn("| Alpha | - | 2026-12-01 |\n| A\\|B | - | not checked |", manual)
+        self.assertIn("## credentials\n\n1 recorded.", manual)
+        self.assertNotIn("Secret name", manual)
+        self.assertNotIn("secret-id", manual)
+        self.assertIn("## incidents\n\nNo records.", manual)
 
 
 if __name__ == "__main__":
