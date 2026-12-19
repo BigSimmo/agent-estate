@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -425,6 +425,9 @@ for (const [name, options, status, statusCode] of [
   ["malformed JSON", { receipt: () => { throw new SyntaxError("raw-response-marker"); } }, "completion_unresolved", 200],
   ["missing lease", { receipt: () => ({ ok: true, action: "complete" }) }, "completion_unresolved", 200],
   ["wrong lease", { receipt: () => defaultReceipt("complete", "other-lease") }, "completion_unresolved", 200],
+  ["wrong run", { receipt: (action, leaseId) => ({ ok: true, action, lease: { leaseId, runId: "other-run", issueId: "task-9" } }) }, "completion_unresolved", 200],
+  ["wrong issue", { receipt: (action, leaseId) => ({ ok: true, action, lease: { leaseId, runId: "run-1", issueId: "other-issue" } }) }, "completion_unresolved", 200],
+  ["wrong issue in disposition", { receipt: (action, id) => ({ ...defaultReceipt(action, id), disposition: { issueId: "other-issue" } }) }, "completion_unresolved", 200],
   ["wrong action", { receipt: () => defaultReceipt("release", "lease-1") }, "completion_unresolved", 200],
   ["negative receipt", { receipt: () => ({ ...defaultReceipt("complete", "lease-1"), ok: false }) }, "completion_unresolved", 200],
   ["transport error", { complete: () => { throw new Error("raw-response-marker"); } }, "completion_unresolved", null],
@@ -442,10 +445,12 @@ for (const [name, options, status, statusCode] of [
       });
       assert.equal(r.status, status);
       assert.equal(r.statusCode, statusCode);
+      if (statusCode === 200) assert.equal(r.reason, "unverified_receipt");
       assert.equal(r.exitCode, 0);
       assert.equal(r.closed, false);
       assert.equal(r.runDirPreserved, true);
       assert.equal(existsSync(join(r.runDir, "evidence")), true);
+      assert.equal(existsSync(join(r.runDir, ".completion-unresolved")), true);
       assert.deepEqual(worker.preservedRunDirs, [r.runDir]);
       assert.equal(side.of("complete").length, 1);
       assert.equal(side.of("complete")[0].redirect, "error");
@@ -614,7 +619,8 @@ async function withLoopbackRun(verify) {
     : {id:'fixture-issue', projectId:'fixture', assigneeAgentId:'hermes-cloud',status:'in_progress',executionRunId:'fixture-run'})));
   board.listen(0,'127.0.0.1');
   await once(board,'listening');
-  const stateDir = mkdtempSync(join(tmpdir(), "cloud-worker-sidecar-"));
+  const stateDir = join(sb.root, "sidecar");
+  mkdirSync(stateDir);
   const server = createLeaseSidecarServer({
     stateFile: join(stateDir, "state.json"),
     paperclipHost: "127.0.0.1", paperclipPort: board.address().port, remoteRunsOnly: true,
@@ -691,6 +697,7 @@ for (const [name, options, http] of [
   ["wrong run", { receipt: (action, id) => ({ ok: true, action, lease: { leaseId: id, runId: "other-run", issueId: "task-9" } }) }, 200],
   ["wrong issue", { receipt: (action, id) => ({ ok: true, action, lease: { leaseId: id, runId: "run-1", issueId: "other-issue" } }) }, 200],
   ["wrong issue in disposition", { receipt: (action, id) => ({ ...defaultReceipt(action, id), disposition: { issueId: "other-issue" } }) }, 200],
+  ["unlocked false", { receipt: (action, id) => ({ ...defaultReceipt(action, id), disposition: { issueId: "task-9", unlocked: false } }) }, 200],
   ["negative receipt", { receipt: (action, id) => ({ ...defaultReceipt(action, id), ok: false }) }, 200],
   ["malformed receipt", { receipt: () => { throw new Error("private-response-marker"); } }, 200],
 ]) {
@@ -713,6 +720,8 @@ for (const [name, options, http] of [
       assert.equal(r.status, "release_unresolved");
       assert.equal(r.statusCode, http);
       assert.equal(r.closed, false);
+      assert.equal(r.runDirPreserved, true);
+      assert.equal(existsSync(join(r.runDir, ".release-unresolved")), true);
       assert.deepEqual(drained, { status: "drain_unresolved", pending: 0, unresolvedReleases: 1, unresolvedCompletions: 0 });
       assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/release"]);
       assert.equal(side.of("release")[0].redirect, "error");
@@ -843,6 +852,71 @@ writeFileSync("evidence", "synthetic evidence");`);
     assert.match(stderr, /\[cloud-worker\] Shutdown drain unresolved \(pending=0; unverified releases=0; unverified completions=1\)/);
   } finally { sb.done(); }
 });
+
+for (const [name, settlement, receiptField, override] of [
+  ["wrong run", "complete", "lease", { runId: "other-run" }],
+  ["wrong issue", "complete", "lease", { issueId: "other-issue" }],
+  ["wrong issue in disposition", "complete", "disposition", { issueId: "other-issue" }],
+  ["unlocked false", "release", "disposition", { unlocked: false }],
+]) {
+  test(`SIGTERM exits 1 on a ${settlement} receipt with ${name}`, async () => {
+    await withLoopbackRun(async ({ sb, sidecarUrl }) => {
+      const releasing = settlement === "release";
+      writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `import { writeFileSync } from "node:fs";
+writeFileSync("evidence", "synthetic evidence");`);
+      // Stop during pre-spawn confirmation for release, or while the completion reply is in flight.
+      const preload = `const fetchSidecar = globalThis.fetch;
+      const settlement = ${JSON.stringify(settlement)};
+      const expected = ['poll', 'heartbeat', settlement];
+      globalThis.fetch = async (url, init) => {
+        const action = new URL(url).pathname.split('/').at(-1);
+        if (action !== expected.shift()) {
+          process.stderr.write('unexpected request: ' + action);
+          process.exit(99);
+        }
+        const response = await fetchSidecar(url, init);
+        if (action === 'poll') return response;
+        if (response.status !== 200) process.exit(97);
+        const receipt = await response.json();
+        if (action === settlement) {
+          const field = ${JSON.stringify(receiptField)};
+          receipt[field] = { ...receipt[field], ...${JSON.stringify(override)} };
+        }
+        const reply = Response.json(receipt);
+        if (action !== ${JSON.stringify(releasing ? "heartbeat" : "complete")}) return reply;
+        return new Promise((resolve) => {
+          const transport = setTimeout(() => process.exit(98), 2000);
+          process.once('SIGTERM', () => setImmediate(() => {
+            clearTimeout(transport);
+            resolve(reply);
+          }));
+          process.kill(process.pid, 'SIGTERM');
+        });
+      };`;
+      const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
+      const { err, stdout, stderr } = await new Promise((resolve) => {
+        execFile(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, workerPath, "--once"], {
+          env: {
+            PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+            PAPERCLIP_LEASE_SIDECAR_URL: sidecarUrl,
+            PAPERCLIP_CLOUD_WORKER_RUNS_DIR: sb.runs,
+            PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR: sb.adapters,
+            PAPERCLIP_CLOUD_INTAKE: join(sb.root, "no-such-intake.mjs"),
+            PAPERCLIP_ESTOP_FILE: join(sb.root, "ESTOP"),
+          },
+          timeout: 3000,
+        }, (err, stdout, stderr) => resolve({ err, stdout, stderr }));
+      });
+      assert.equal(err ? err.code : 0, 1, stderr || stdout || "unverified settlement must not exit 0");
+      assert.equal(stderr, `[cloud-worker] Shutdown drain unresolved (pending=0; unverified releases=${releasing ? 1 : 0}; unverified completions=${releasing ? 0 : 1})\n`);
+      assert.match(stdout, releasing ? /release unresolved \(HTTP 200\)/ : /completion unresolved \(unverified_receipt; HTTP 200\)/);
+      const [dir] = readdirSync(sb.runs);
+      assert.ok(dir, "unverified settlement keeps the run directory");
+      assert.equal(existsSync(join(sb.runs, dir, "evidence")), !releasing);
+      assert.equal(existsSync(join(sb.runs, dir, releasing ? ".release-unresolved" : ".completion-unresolved")), true);
+    });
+  });
+}
 
 test("runIsolatedChild: spawn failure is exit 1 with a clear note, abort is 143", async () => {
   const missing = await runIsolatedChild({ executable: "/nonexistent/binary", args: [], env: {}, postExitMs: 20 });

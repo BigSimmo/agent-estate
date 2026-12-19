@@ -377,7 +377,8 @@ export class PaperclipCloudWorker {
         receipt.lease?.leaseId === leaseId &&
         (receipt.lease.runId === undefined || receipt.lease.runId === runId) &&
         (receipt.lease.issueId === undefined || receipt.lease.issueId === issueId) &&
-        (receipt.disposition?.issueId === undefined || receipt.disposition.issueId === issueId)) {
+        (receipt.disposition?.issueId === undefined || receipt.disposition.issueId === issueId) &&
+        (receipt.disposition?.unlocked === undefined || receipt.disposition.unlocked === true)) {
       return { ...outcome, status: "released", closed: true };
     }
     if (this.stopping) this.unresolvedReleases += 1;
@@ -567,7 +568,10 @@ export class PaperclipCloudWorker {
         // The sidecar may have committed before the response was lost. Do not replay or release.
       }
     }
-    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
+    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId ||
+        (receipt.lease?.runId !== undefined && receipt.lease.runId !== lease.runId) ||
+        (receipt.lease?.issueId !== undefined && receipt.lease.issueId !== lease.issueId) ||
+        (receipt.disposition?.issueId !== undefined && receipt.disposition.issueId !== lease.issueId)) {
       this.preservedRunDirs.push(runDir);
       try {
         writeFileSync(path.join(runDir, UNRESOLVED_COMPLETION_MARKER), "", { flag: "wx" });
