@@ -330,7 +330,7 @@
       },
       "purpose": "Bounded retry for the agent-approved merge workflow (ai-rules)",
       "maxGapMinutes": 120,
-      "evidence": "GitHub Actions run list for agent-approved-merge.yml",
+      "evidence": "Latest successful scheduled run for BigSimmo/ai-rules agent-approved-merge.yml, read directly from the public GitHub Actions API",
       "status": "active",
       "undo": "Disable the workflow in the ai-rules Actions tab or revert the schedule line",
       "source": "ai-rules .github/workflows/agent-approved-merge.yml"
