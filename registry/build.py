@@ -171,7 +171,7 @@ def owned(item):
 
 def route(kind, item):
     if kind == 'credentials':
-        return 'login' if 'login vault item' in item['name'] else 'issuer'
+        return 'login' if item['id'].startswith('login-vault-item-') else 'issuer'
     return {'OAuth': 'consent', 'service credential': 'issuer'}.get(item['signInMethod'], 'identify')
 
 
