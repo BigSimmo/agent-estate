@@ -135,3 +135,4 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 ## Retired components
 
 Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+
