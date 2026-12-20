@@ -6,15 +6,15 @@
     "owner": "hermes",
     "host": "pc",
     "schedule": {
-      "cron": "30 3 * * *",
+      "cron": "30 3 * * 0",
       "tz": "local"
     },
     "purpose": "Library cloud sync (task 'Library cloud sync')",
-    "maxGapMinutes": 1560,
+    "maxGapMinutes": 10200,
     "evidence": "unknown",
     "status": "active",
     "undo": "Unregister-ScheduledTask 'Library cloud sync'",
-    "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; install is conditional on a first -Apply run, installed state unverified"
+    "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; installed, weekly Sunday 03:30 (seen 20 Dec 2026)"
   },
   "checkerOrder": 28
 }
