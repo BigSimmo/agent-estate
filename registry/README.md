@@ -121,3 +121,5 @@ How it stays current:
 4. **Installed rule copies** on each agent are checked by the rules canary (ai-rules B9), not here: this register covers the source documents.
 
 Note: editing an area record in a pull request silences that area's PR warning on purpose (it is the explicit "I checked this" signal); reviewers should see `checkedOn` move in the diff.
+
+Notion pages can be listed with `"repo": "notion"`, the 32-character page id as `path` and an optional `title`. They are outside Git, so their freshness rests on the area's `checkedOn` alone (doc status `external`). The Notion guides are copies: where they differ from the GitHub docs, GitHub wins, and the weekly Atlas review (Codex, Monday 08:00 AWST) refreshes them from `registry/views/docs-map.md` and the docs it lists, then sets `checkedOn`.

@@ -65,6 +65,8 @@ class RegisterTests(unittest.TestCase):
             "empty without gap": area(docs=[]),
             "bad date": area(checkedOn="20 Dec"),
             "bad age": area(maxAgeDays=0),
+            "notion with watches": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "watches": ["x"]}]),
+            "notion bad id": area(docs=[{"repo": "notion", "path": "Atlas home", "kind": "guide"}]),
             "duplicate doc": area(docs=[{"repo": "agent-estate", "path": "a.md", "kind": "guide"}] * 2),
         }
         for label, rec in bad.items():
@@ -165,6 +167,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(note["areas"], 1)
         self.assertEqual(note["review-due"], 1)
         self.assertNotIn("HUB.md", json.dumps(body))
+
+
+    def test_notion_pages_are_external_and_rest_on_checked_on(self):
+        commit(self.repo, {"HUB.md": "# hub\n"}, "2026-12-01")
+        notion = [{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide"}]
+        r = self.run_report([area(docs=notion), area(docs=notion, checkedOn="2026-12-18")])
+        self.assertEqual([a["status"] for a in r["areas"]], ["review-due", "ok"])
+        self.assertEqual(r["areas"][0]["docs"][0]["status"], "external")
 
 
 class PrTests(unittest.TestCase):
