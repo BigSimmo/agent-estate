@@ -1972,6 +1972,25 @@ export async function sweepOnce(options = {}) {
         maybeEscalateAt24h();
         continue;
       }
+      // F193: a hand-off note written by a human/agent (issue.metadata.handoffNote) counts as provided; the
+      // sweeper's generated note does not. `require` refuses the move without a valid provided note.
+      const noteMode = handoffNoteMode(options);
+      const providedNote = typeof fresh.metadata?.handoffNote === 'string' ? fresh.metadata.handoffNote : '';
+      const havePlain = noteMode !== 'off' && providedNote.trim() !== '';
+      const extraNote = noteMode === 'off' ? ''
+        : havePlain ? providedNote.trim()
+          : autoHandoffNote({ identifier, reason: decision.reason, oldOwnerName, newOwnerName });
+      const noteGate = checkHandoff(noteMode, extraNote, { provided: havePlain });
+      if (!noteGate.allow) {
+        sr.held.push({ issueId: issue.id, identifier, reason: 'handoff_note_required' });
+        state.handoffRefusals = state.handoffRefusals || {};
+        if (!state.handoffRefusals[issue.id]) {
+          state.handoffRefusals[issue.id] = nowMs;
+          await call('POST', `${route}/comments`, { body: `Hand-off held: PAPERCLIP_HANDOFF_NOTE=require and no valid hand-off note (${noteGate.reasons.join(', ')}). Add a Done / Left / Evidence note in metadata.handoffNote to allow the move.` }).catch(() => null);
+        }
+        maybeEscalateAt24h();
+        continue;
+      }
       const patched = await call('PATCH', route, { assigneeAgentId: target.id, assigneeUserId: null }).catch(() => null);
       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
         const failReason = patched ? `HTTP ${patched.statusCode}` : 'request failed';
@@ -2003,9 +2022,6 @@ export async function sweepOnce(options = {}) {
         attempt,
         maxAttempts: STALE_HOURS.maxReassigns,
       });
-      const noteMode = handoffNoteMode(options);
-      const extraNote = noteMode === 'off' ? '' : autoHandoffNote({ identifier, reason: decision.reason, oldOwnerName, newOwnerName });
-      const noteGate = checkHandoff(noteMode, extraNote);
       const commentBody = [handoffNote,
         skillPick ? `Hand-off reason: ${skillReasonLine(skillPick.reason)}` : '',
         extraNote,
@@ -2046,10 +2062,17 @@ export async function sweepOnce(options = {}) {
 
   // F16: weekly agent lounge task (PAPERCLIP_AGENT_LOUNGE=on; off by default). Idempotent: creates this
   // week's task if absent and closes other open lounge tasks. Needs the writer credential; dry runs write nothing.
-  report.lounge = { enabled: loungeEnabled(options), created: null, closed: [], failures: [] };
-  if (report.lounge.enabled && projectId) {
+  const loungeOn = loungeEnabled(options);
+  if (loungeOn) report.lounge = { enabled: true, created: null, closed: [], failures: [] };
+  if (loungeOn && projectId) {
     try {
       const plan = planLounge({ issues, projectId, nowMs });
+      // A truncated/paginated open-issue listing could hide this week's lounge: never create on an incomplete list.
+      if (plan.create && completeProofList(issuesRes, 'issues') === null) {
+        report.lounge.skipped = 'issue_list_incomplete';
+        console.error('[lounge] open-issue listing may be truncated; skipping lounge create');
+        plan.create = null;
+      }
       report.lounge.planned = { create: plan.create, close: plan.close.map((i) => i.identifier || i.id) };
       if (!dryRun && writerKey) {
         if (plan.create && !readEstop(options.estopFile).active) {
@@ -2072,7 +2095,7 @@ export async function sweepOnce(options = {}) {
 
   // Forget state for issues that closed or moved (a status change resets the clock).
   if (!dryRun) {
-    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}]) {
+    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}, state.handoffRefusals || {}]) {
       for (const id of Object.keys(map)) if (!openIds.has(id)) delete map[id];
     }
   }

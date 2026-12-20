@@ -51,8 +51,11 @@ export function autoHandoffNote({ identifier, reason, oldOwnerName, newOwnerName
 }
 
 // Decide whether a hand-off may proceed. note = text of the supplied/auto note.
-export function checkHandoff(mode, note) {
+// opts.provided=false means the note was auto-generated, not written by a human/agent: that is flagged (flag)
+// or refused (require) even though the generated text is well formed.
+export function checkHandoff(mode, note, { provided = true } = {}) {
   if (mode === 'off') return { allow: true, flag: false, reasons: [] };
+  if (!provided) return { allow: mode !== 'require', flag: true, reasons: ['auto_generated'] };
   const v = validateHandoffNote(note);
   if (v.ok) return { allow: true, flag: false, reasons: [] };
   return { allow: mode !== 'require', flag: true, reasons: v.reasons };
@@ -118,7 +121,12 @@ export const PLAN_TEMPLATE = [
   'Next milestone: <YYYY-MM-DD>',
   'Report at milestones only; link the plan from the task and finish with completion evidence.',
 ].join('\n');
-export function nextMilestoneMs(issue) {
+export const PLAN_MAX_HORIZON_MS = 14 * 86400_000; // a plan can hold a task at most this long
+export function nextMilestoneMs(issue, nowMs = Date.now()) {
+  const raw = rawNextMilestoneMs(issue);
+  return Number.isFinite(raw) ? Math.min(raw, nowMs + PLAN_MAX_HORIZON_MS) : NaN;
+}
+function rawNextMilestoneMs(issue) {
   const meta = issue?.metadata?.plan?.nextMilestoneAt;
   const fromMeta = meta ? Date.parse(meta) : NaN;
   if (Number.isFinite(fromMeta)) return fromMeta;
@@ -128,8 +136,10 @@ export function nextMilestoneMs(issue) {
   return Number.isFinite(ms) ? ms : NaN;
 }
 export function onPlan(issue, nowMs) {
-  const t = nextMilestoneMs(issue);
+  const t = nextMilestoneMs(issue, nowMs);
   if (!Number.isFinite(t) || t <= nowMs) return false;
+  const updated = Date.parse(issue?.updatedAt);
+  if (Number.isFinite(updated) && nowMs - updated > PLAN_MAX_HORIZON_MS) return false; // plan not touched in 14 days: expired
   return Boolean(issue?.metadata?.plan) || /^\s*Milestones?\s*:/im.test(String(issue?.description ?? ''));
 }
 
@@ -148,11 +158,13 @@ export function isoWeekLabel(utcMs) {
 }
 export const LOUNGE_PREFIX = 'Agent lounge ';
 export function loungeTitle(utcMs) { return `${LOUNGE_PREFIX}${isoWeekLabel(utcMs)}`; }
-export const LOUNGE_DESCRIPTION = 'Small talk and FYIs go here, not on work tasks. No work requests, no patient details. Closed automatically when the week ends.';
+export const LOUNGE_MARKER = '<!-- agent-lounge -->';
+export const LOUNGE_DESCRIPTION = `${LOUNGE_MARKER}\nSmall talk and FYIs go here, not on work tasks. No work requests, no patient details. Closed automatically when the week ends.`;
 // Returns { create: title|null, close: [issue] } given the open issues in the project. Idempotent.
 export function planLounge({ issues, projectId, nowMs }) {
   const title = loungeTitle(nowMs);
-  const lounges = (issues || []).filter((i) => i?.projectId === projectId && typeof i.title === 'string' && i.title.startsWith(LOUNGE_PREFIX));
+  const lounges = (issues || []).filter((i) => i?.projectId === projectId && typeof i.title === 'string' && i.title.startsWith(LOUNGE_PREFIX)
+    && typeof i.description === 'string' && i.description.includes(LOUNGE_MARKER));
   return {
     create: lounges.some((i) => i.title === title) ? null : title,
     close: lounges.filter((i) => i.title !== title && ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'].includes(i.status)),

@@ -4,10 +4,10 @@ All switches default OFF, so merging changes nothing live. Code: `vm/services/pa
 
 | Feature | Switch (default off) | Effect |
 | --- | --- | --- |
-| F193 hand-off notes | `PAPERCLIP_HANDOFF_NOTE=flag` or `require` | Sweeper reassignment comments carry a Done / Left / Evidence note (600 characters max). `flag` or `require` also records a flag if a note is invalid; `checkHandoff` lets other hand-off code refuse a hand-off with no valid note (`require`). |
+| F193 hand-off notes | `PAPERCLIP_HANDOFF_NOTE=flag` or `require` | Sweeper reassignment comments carry a Done / Left / Evidence note (600 characters max). A note written on the task (`metadata.handoffNote`) counts as provided; otherwise the sweeper generates one. `flag`: the hand-off proceeds and the comment records a flag when the note is invalid or auto-generated. `require`: the sweeper skips the reassignment (reported as `handoff_note_required`, one explanatory comment per task) unless a valid provided note exists. `checkHandoff(mode, note, {provided})` is the shared decision. |
 | F105 hand-off by skill | `PAPERCLIP_HANDOFF_BY_SKILL=on` | Target agent is picked by declared skill (task label `skill:<name>` or `metadata.skills`) against the agent's `capabilities`, else a default map. The reason is logged in the hand-off comment, e.g. "chose codex: has repo-write + node-tests". No match falls back to the existing fallback order. |
-| F104 multi-day plans | `PAPERCLIP_PLAN_HOLD=on` | A task whose description has a `Milestones:` list and a future `Next milestone: YYYY-MM-DD` (AWST) is not re-woken or escalated as stale. Blocked and in-review rules are unchanged. |
-| F16 agent lounge | `PAPERCLIP_AGENT_LOUNGE=on` | Needs `PAPERCLIP_AGENT_OPS_PROJECT_ID` and the writer key. Creates "Agent lounge <ISO week>" if absent and cancels older open lounge tasks. Safe to run every sweep. |
+| F104 multi-day plans | `PAPERCLIP_PLAN_HOLD=on` | A task whose description has a `Milestones:` list and a future `Next milestone: YYYY-MM-DD` (AWST) is not re-woken or escalated as stale. Dates more than 14 days out count as 14 days, and a plan not updated in 14 days expires. Blocked and in-review rules are unchanged. |
+| F16 agent lounge | `PAPERCLIP_AGENT_LOUNGE=on` | Needs `PAPERCLIP_AGENT_OPS_PROJECT_ID` and the writer key. Creates "Agent lounge <ISO week>" if absent and cancels older open lounge tasks, only those titled "Agent lounge …" whose description carries `<!-- agent-lounge -->`. Skips creating when the open-issue listing may be truncated. Report key `lounge` appears only when on. Safe to run every sweep. |
 
 ## Hand-off note template
 

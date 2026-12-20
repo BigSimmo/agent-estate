@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   HANDOFF_NOTE_MAX, autoHandoffNote, buildHandoffNote, checkHandoff, handoffBySkillEnabled, handoffNoteMode,
   isoWeekLabel, loungeEnabled, loungeTitle, nextMilestoneMs, onPlan, pickAgentBySkill, planHoldEnabled,
-  planLounge, requiredSkills, validateHandoffNote,
+  planLounge, requiredSkills, LOUNGE_DESCRIPTION, validateHandoffNote,
 } from './paperclip-discipline.mjs';
 import { classifyStaleIssue } from './paperclip-sweeper.mjs';
 
@@ -88,12 +88,40 @@ test('ISO week label and lounge title', () => {
 test('planLounge creates once and closes older weeks (idempotent)', () => {
   const nowMs = Date.parse('2026-12-21T01:00:00Z'); // Monday W52
   const issues = [
-    { id: '1', projectId: 'p', title: 'Agent lounge 2026-W51', status: 'todo' },
-    { id: '2', projectId: 'other', title: 'Agent lounge 2026-W49', status: 'todo' },
+    { id: '1', projectId: 'p', title: 'Agent lounge 2026-W51', status: 'todo', description: LOUNGE_DESCRIPTION },
+    { id: '2', projectId: 'other', title: 'Agent lounge 2026-W49', status: 'todo', description: LOUNGE_DESCRIPTION },
   ];
   const first = planLounge({ issues, projectId: 'p', nowMs });
   assert.equal(first.create, 'Agent lounge 2026-W52');
   assert.deepEqual(first.close.map((i) => i.id), ['1']);
-  const after = [{ id: '3', projectId: 'p', title: 'Agent lounge 2026-W52', status: 'todo' }];
+  const after = [{ id: '3', projectId: 'p', title: 'Agent lounge 2026-W52', status: 'todo', description: LOUNGE_DESCRIPTION }];
   assert.deepEqual(planLounge({ issues: after, projectId: 'p', nowMs }), { create: null, close: [] });
+});
+
+test('onPlan caps far-future milestones at 14 days and expires stale plans', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const plan = (date, updatedAt) => ({ updatedAt, description: `Milestones:\n- M1\nNext milestone: ${date}` });
+  assert.ok(nextMilestoneMs(plan('2099-01-01'), now) <= now + 14 * 86400_000);
+  assert.equal(onPlan(plan('2026-12-10', '2026-11-30T00:00:00Z'), now), true);
+  assert.equal(onPlan(plan('2099-01-01', '2026-11-30T00:00:00Z'), now), true);
+  assert.equal(onPlan(plan('2099-01-01', '2026-11-10T00:00:00Z'), now), false); // not updated in 14 days
+  assert.equal(onPlan(plan('2026-12-10', '2026-11-10T00:00:00Z'), now), false);
+});
+
+test('planLounge only cancels real lounge tasks (prefix + marker)', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const base = { projectId: 'p', status: 'todo' };
+  const real = { ...base, id: 'a', title: 'Agent lounge 2026-W01', description: LOUNGE_DESCRIPTION };
+  const lookalike = { ...base, id: 'b', title: 'Agent lounge planning doc', description: 'real work' };
+  const plan = planLounge({ issues: [real, lookalike], projectId: 'p', nowMs: now });
+  assert.deepEqual(plan.close.map((i) => i.id), ['a']);
+  assert.ok(LOUNGE_DESCRIPTION.includes('<!-- agent-lounge -->'));
+});
+
+test('checkHandoff: auto-generated notes are flagged (flag) and refused (require)', () => {
+  const auto = autoHandoffNote({ identifier: 'J-1', reason: 'stuck', oldOwnerName: 'a', newOwnerName: 'b' });
+  assert.deepEqual(checkHandoff('flag', auto, { provided: false }), { allow: true, flag: true, reasons: ['auto_generated'] });
+  assert.equal(checkHandoff('require', auto, { provided: false }).allow, false);
+  assert.equal(checkHandoff('require', auto, { provided: true }).allow, true);
+  assert.equal(checkHandoff('off', '', { provided: false }).flag, false);
 });
