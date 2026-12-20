@@ -204,17 +204,29 @@ export function collectPayloadText(value, keyPath = [], out = []) {
 
 // Admin comments carry UUID-shaped ids (run, issue, company, request) and JOSA-nnn task ids. A UUID segment such as
 // "a1234567" looks like a bare UMRN (letter + 7 digits), so those two shapes are removed before the BARE check only.
-// Any 8-4-4-4-12 hex token is treated as a UUID, including nil/non-RFC ids: the owner rule is that a UUID is not a UMRN.
-// The labelled check still sees the full text, and a bare UMRN outside a UUID-shaped token is still caught.
+// Any 8-4-4-4-12 hex token is treated as a UUID, including nil/non-RFC ids, EXCEPT one whose first group is itself
+// UMRN-shaped (letter A-F + 7 digits) and which is not a real RFC 4122/9562 UUID (version 1-8, variant 8-b): that is how
+// a bare UMRN could be hidden ("A1234567-0000-0000-0000-000000000000"), so it stays visible to the bare check.
+// Paperclip's own ids are RFC v4/v7, so they are still exempt. The labelled check still sees the full text.
 const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UMRN_SHAPED_GROUP_RE = /^[a-f]\d{7}-/i;
+export function stripUuidIds(text) {
+  return text.replace(UUID_RE, (id) => (UMRN_SHAPED_GROUP_RE.test(id) && !RFC_UUID_RE.test(id) ? id : ' '));
+}
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 // A short git commit id (letter + 7 digits) is NOT exempted: it cannot be told apart from a real lowercase UMRN next to a
 // name, so it stays blocked (review of PR 112). Write commit ids with more than 8 characters or in a code field.
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
-  const bareText = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
-  return BARE_UMRN_RE.test(bareText) || LABELLED_UMRN_RE.test(text);
+  // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
+  // UMRN-headed non-RFC token. Either one finding a bare UMRN is a signal (review of PR 301).
+  const allStripped = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
+  const strict = stripUuidIds(text).replace(JOSA_ID_RE, ' ');
+  if (BARE_UMRN_RE.test(allStripped)) return true;
+  BARE_UMRN_RE.lastIndex = 0;
+  return BARE_UMRN_RE.test(strict) || LABELLED_UMRN_RE.test(text);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case
