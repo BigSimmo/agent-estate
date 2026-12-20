@@ -38,7 +38,7 @@ test('pulls the hub document and writes the file', async () => {
     fetcher: async (url, init) => { requested = { url, init }; return reply(200, { body: JSON.stringify(sample) })(); } });
   assert.deepEqual(result, { pulled: true, month: '2026-12', asOf: sample.asOf });
   assert.equal(written.file, env.PAPERCLIP_SPEND_RAILWAY_FILE);
-  assert.match(requested.url, new RegExp(`/api/issues/hub/documents/${DOC_KEY}$`));
+  assert.equal(requested.url, `http://127.0.0.1:3101/api/issues/hub/documents/${DOC_KEY}`);
   assert.equal(requested.init.headers.authorization, 'Bearer synthetic');
 });
 
@@ -62,4 +62,31 @@ test('units use the sweeper environment and run before the 07:00 AWST meter', ()
   assert.match(service, /^ExecStart=\/usr\/bin\/node \/opt\/paperclip\/services\/paperclip-railway-snapshot-pull\.mjs$/m);
   assert.match(service, /^StateDirectory=paperclip-spend$/m);
   assert.match(timer, /^OnCalendar=\*-\*-\* 06:45:00 Australia\/Perth$/m);
+});
+
+test('the written file feeds the spend reader and counts the Railway bill', async () => {
+  const { mkdtempSync, readFileSync: read, readdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { writeAtomic } = await import('./paperclip-railway-snapshot-pull.mjs');
+  const { spendReaders } = await import('./paperclip-spend-readers.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'railway-snap-'));
+  try {
+    const file = join(dir, 'sub', 'railway.json');
+    writeAtomic(file, parseSnapshot(JSON.stringify(sample)));
+    assert.deepEqual(readdirSync(join(dir, 'sub')), ['railway.json']);
+    assert.equal(JSON.parse(read(file, 'utf8')).bill.currentBill, 20);
+    const period = { month: '2026-12', start: Date.parse('2026-11-30T16:00:00.000Z'), nowMs: Date.parse('2026-12-20T23:00:00.000Z') };
+    const reading = await spendReaders({ PAPERCLIP_SPEND_RAILWAY_FILE: file }).Railway(period);
+    assert.equal(reading.amounts?.[0]?.amount, 20);
+    const stale = await spendReaders({ PAPERCLIP_SPEND_RAILWAY_FILE: file }).Railway({ ...period, nowMs: period.nowMs + 2 * 86_400_000 });
+    assert.equal(stale.amounts, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('errors never include the writer key', async () => {
+  const fetcher = async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:3101'); };
+  await assert.rejects(pullSnapshot({ env, fetcher, write: () => {} }), error => !error.message.includes('synthetic'));
 });

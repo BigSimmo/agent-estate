@@ -3,7 +3,7 @@
 // `railway-spend-snapshot` into PAPERCLIP_SPEND_RAILWAY_FILE for the spend meter.
 // A scheduled Claude task with Railway connector access writes that document each morning;
 // this VM timer pulls it so the sweeper's Railway reader has a fresh local file. Billing totals only.
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,8 +41,13 @@ export function parseSnapshot(body) {
 export function writeAtomic(file, value) {
   mkdirSync(dirname(file), { recursive: true });
   const temp = `${file}.tmp-${process.pid}`;
-  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 });
-  renameSync(temp, file);
+  try {
+    writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 });
+    renameSync(temp, file);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* already gone */ }
+    throw error;
+  }
 }
 
 export async function pullSnapshot({ env = process.env, fetcher = fetch, write = writeAtomic } = {}) {
@@ -53,8 +58,8 @@ export async function pullSnapshot({ env = process.env, fetcher = fetch, write =
     return { pulled: false, reason: 'missing setting', missing: ['PAPERCLIP_SPEND_RAILWAY_FILE',
       'PAPERCLIP_SPEND_HUB_ISSUE_ID', 'PAPERCLIP_SWEEPER_WRITER_KEY'].filter(name => !env[name]) };
   }
-  const base = env.PAPERCLIP_RAILWAY_SNAPSHOT_BASE_URL ?? 'http://127.0.0.1:3101';
-  const url = `${base}/api/issues/${encodeURIComponent(issueId)}/documents/${DOC_KEY}`;
+  // Loopback only: the writer key never leaves the VM.
+  const url = `http://127.0.0.1:3101/api/issues/${encodeURIComponent(issueId)}/documents/${DOC_KEY}`;
   const response = await fetcher(url, { headers: { authorization: `Bearer ${key}` },
     redirect: 'error', signal: AbortSignal.timeout(10_000) });
   if (response.status === 404) return { pulled: false, reason: 'no snapshot document yet' };
