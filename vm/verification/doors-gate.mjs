@@ -84,7 +84,7 @@ const envName = (agent) => agent.toUpperCase().replace(/-/g, "_");
 const SAFE_NAME = /^[A-Za-z0-9_.-]{1,40}$/;
 
 // Open an MCP session and call one tool. Returns { ok, stage, error, result } (result stays in memory only).
-async function mcpSession({ url, headers, tool, toolArgs, timeoutMs, redact, wantList = true }) {
+export async function mcpSession({ url, headers, tool, toolArgs, timeoutMs, redact, wantList = true }) {
   const base = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers };
   const common = { url, timeoutMs, redact };
   const init = await mcpRpcCall({
@@ -105,7 +105,7 @@ async function mcpSession({ url, headers, tool, toolArgs, timeoutMs, redact, wan
 }
 
 // Parse a tool result into JSON data (structuredContent, else JSON text content). In-memory only.
-function resultData(result) {
+export function resultData(result) {
   if (isObj(result?.structuredContent)) return result.structuredContent;
   for (const item of Array.isArray(result?.content) ? result.content : []) {
     if (isObj(item) && typeof item.text === "string") {
