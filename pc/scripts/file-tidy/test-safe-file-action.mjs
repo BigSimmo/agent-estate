@@ -1,6 +1,7 @@
 // Tests for F173 safe-file-action. Temp dirs and made-up names only.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -215,4 +216,22 @@ test('symlink/junction pointing out of the allow-root cannot be used to move fil
   assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'junction', 'new', 'a.txt') }] }, cfg, { apply: true, journal: join(root, 'jk.jsonl') }), /action-0:outside-allow-list/);
   assert.ok(existsSync(join(outside, 'secret.txt')) && existsSync(join(root, 'in', 'a.txt')));
   assert.ok(!existsSync(join(outside, 'new')));
+});
+
+test('a step journaled with a post-move hash mismatch is still undoable, with earlier steps', () => {
+  const { root, cfg, journal } = setup();
+  runPlan({ actions: [
+    { op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') },
+    { op: 'move', from: join(root, 'in', 'b.txt'), to: join(root, 'out', 'b.txt') },
+  ] }, cfg, { apply: true, journal });
+  // Simulate a mismatch on step 1: content changed during the move, journaled with the hash it had afterwards.
+  writeFileSync(join(root, 'out', 'b.txt'), 'BBX');
+  const lines = readFileSync(journal, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const real = createHash('sha256').update(readFileSync(join(root, 'out', 'b.txt'))).digest('hex');
+  lines[3] = { ...lines[3], verify: 'mismatch', afterHash: real };
+  writeFileSync(journal, lines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  const u = undoJournal(journal, { apply: true, cfg });
+  assert.deepEqual(u.map(r => [r.seq, r.status]), [[1, 'undone'], [0, 'undone']]);
+  assert.equal(readFileSync(join(root, 'in', 'b.txt'), 'utf8'), 'BBX');
+  assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'AAA');
 });

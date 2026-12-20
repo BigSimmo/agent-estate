@@ -145,9 +145,10 @@ export function runPlan(plan, cfg, { apply = false, journal = null, configPath =
         journalWrite(fd, { seq, status: 'intent', op: act.op, from: act.from, to: act.to, hash: r.hash, at: now() });
         mkdirSync(flavour(act.to).dirname(act.to), { recursive: true });
         renameSync(act.from, act.to); // same-volume rename only: never copy-then-delete
-        if (sha256(act.to) !== r.hash) {
-          // The file has moved: journal it as done (with the mismatch) so undo still reverses it, then stop.
-          journalWrite(fd, { seq, status: 'done', verify: 'mismatch', at: now() });
+        const afterHash = sha256(act.to);
+        if (afterHash !== r.hash) {
+          // The file has moved: journal it as done (with the mismatch and the hash it now has) so undo still reverses it, then stop.
+          journalWrite(fd, { seq, status: 'done', verify: 'mismatch', afterHash, at: now() });
           r.status = 'done'; r.verify = 'mismatch'; r.reason = 'hash-mismatch-after';
           results.push(r);
           break;
@@ -215,15 +216,18 @@ export function undoJournal(file, { apply = false, cfg = null, configPath = null
       if (!existsSync(e.to)) {
         if (e.status === 'intent' && existsSync(e.from)) { r.status = 'skipped'; r.reason = 'never-moved'; out.push(r); continue; }
         // Resumable: an earlier (partial) undo already restored this step if the original path holds the same content.
-        if (e.status === 'done' && existsSync(e.from) && sha256(e.from) === e.hash) { r.status = 'skipped'; r.reason = 'already-restored'; out.push(r); continue; }
+        if (e.status === 'done' && existsSync(e.from) && sha256(e.from) === (e.verify === 'mismatch' && typeof e.afterHash === 'string' ? e.afterHash : e.hash)) { r.status = 'skipped'; r.reason = 'already-restored'; out.push(r); continue; }
         throw new Error('moved-file-missing');
       }
       if (existsSync(e.from)) throw new Error('original-path-occupied');
-      if (sha256(e.to) !== e.hash) throw new Error('hash-changed-since-move');
+      // A step journaled with a post-move mismatch is checked against the hash it had right after the move,
+      // so it can still be undone; a file that changed again since then is still refused.
+      const expected = e.verify === 'mismatch' && typeof e.afterHash === 'string' ? e.afterHash : e.hash;
+      if (sha256(e.to) !== expected) throw new Error('hash-changed-since-move');
       if (apply) {
         mkdirSync(flavour(e.from).dirname(e.from), { recursive: true });
         renameSync(e.to, e.from);
-        if (sha256(e.from) !== e.hash) throw new Error('hash-mismatch-after');
+        if (sha256(e.from) !== expected) throw new Error('hash-mismatch-after');
         r.status = 'undone';
       }
     } catch (err) { r.status = 'refused'; r.reason = err.message; out.push(r); break; }
