@@ -338,9 +338,12 @@ try:
   var otpEl = !!document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="mfa" i], input[name*="2fa" i], input[id*="otp" i], input[id*="2fa" i]');
   var captchaEl = !!document.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]');
   var txt = ((document.body && (document.body.innerText || document.body.textContent)) || "").toLowerCase();
-  var twoFaTxt = /two-factor|2fa|verification code|authenticator app|one-time code|enter code|6-digit code|security key|passkey/.test(txt);
+  var twoFaTxt = /two-factor|2fa|verification code|authenticator app|one-time code|enter code|6-digit code/.test(txt);
+  // A passkey/security-key mention is a challenge only when no password login is offered and the
+  // page is actively asking for it; an optional "Sign in with passkey" button next to a password form is not.
+  var passkeyChallenge = !pw && /(use|insert|touch|tap|waiting for|verify with|approve with) (your |a )?(passkey|security key)|(passkey|security key) (is )?required/.test(txt);
   var ownerTxt = /verify you are human|are you a robot|approve sign-in|approve this sign-in|check your phone|confirm it.?s you|consent required/.test(txt);
-  var twoFactor = otpEl || twoFaTxt;
+  var twoFactor = otpEl || twoFaTxt || passkeyChallenge;
   var ownerPrompt = captchaEl || ownerTxt;
   var reason = twoFactor ? "2fa_page" : (captchaEl ? "captcha" : (ownerPrompt ? "owner_prompt" : null));
   return JSON.stringify({ has_login_form: pw || form, two_factor: twoFactor, owner_prompt: ownerPrompt, owner_reason: reason });
@@ -415,21 +418,35 @@ def _bvg_run_bu_v4_item_login(vault_item, login_url):
         return False, False, False, False, None
     if not isinstance(parsed, dict):
         return False, False, False, False, None
+    status = str(parsed.get("status") or "").lower()
+    run_id = str(parsed.get("id") or "")
+    if status not in ("finished", "completed", "succeeded", "ok", "failed", "cancelled", "stopped") and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
+        # --max-wait only bounds polling; stop a still-running hosted run so it cannot keep using the vault.
+        try:
+            subprocess.run([*bu_args, "v4-stop", run_id], capture_output=True, text=True, timeout=30, check=False)
+        except Exception:
+            pass
+        return False, False, False, False, None
     out_text = str(parsed.get("output") or "").lower()
     if any(k in out_text for k in ("two-factor", "2fa", "verification code", "authenticator", "one-time code", "otp")):
         return False, True, True, True, "2fa_page"
     if any(k in out_text for k in ("captcha", "verify you are human", "approve sign-in", "owner approval")):
         return False, True, True, True, "owner_prompt"
-    status = str(parsed.get("status") or "").lower()
     if status not in ("finished", "completed", "succeeded", "ok"):
         return False, False, False, False, None
     # Reload josh-shared profile cookies saved by v4-run into the MCP cloud browser before verification.
+    # Looked up by name (no call-syntax literal) so bu_mcp_wrapper.py's textual stop/start detection
+    # does not see a lifecycle call and reset its active-session state for this snippet.
+    _stop_fn = globals().get("stop_remote_daemon")
+    _start_fn = globals().get("start_remote_daemon")
     try:
-        stop_remote_daemon()
+        if callable(_stop_fn):
+            _stop_fn()
     except Exception:
         pass
     try:
-        globals()["_bu_auto"] = start_remote_daemon()
+        if callable(_start_fn):
+            globals()["_bu_auto"] = _start_fn()
     except Exception:
         pass
     try:

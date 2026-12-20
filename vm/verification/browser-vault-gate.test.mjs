@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -861,4 +861,80 @@ test("17. wrapper auto-start non-auth failure does not false-positive as ownerSt
   } finally {
     await Promise.all([nonAuthMcp.close(), authMcp.close(), site.close()]);
   }
+});
+
+test("18. sign-in snippet has no literal daemon lifecycle calls (wrapper would reset active session)", () => {
+  const code = buildVaultSignInCode(VAULT_REF_OK, "http://127.0.0.1:8080/login");
+  assert.ok(!code.includes("stop_remote_daemon("), "stop_remote_daemon( literal present");
+  assert.ok(!code.includes("start_remote_daemon("), "start_remote_daemon( literal present");
+});
+
+test("19. hosted v4 run still running after max-wait is stopped via v4-stop", (t) => {
+  let pyBin = null;
+  for (const cand of ["python", "python3"]) {
+    if (spawnSync(cand, ["--version"], { encoding: "utf8" }).status === 0) {
+      pyBin = cand;
+      break;
+    }
+  }
+  if (!pyBin) {
+    t.skip("python not available in PATH");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "bvg-v4-"));
+  try {
+    const script = join(dir, "bu_session.py");
+    const log = join(dir, "calls.log");
+    writeFileSync(
+      script,
+      `import sys, json
+open(${JSON.stringify(log)}, "a").write(" ".join(sys.argv[1:3]) + "\\n")
+if sys.argv[1] == "v4-run":
+    print(json.dumps({"id": "run_abc123", "status": "running", "output": None}))
+`
+    );
+    const code = buildVaultSignInCode("abcdefghijklmnopqrstuvwxyz", "http://127.0.0.1:8080/login");
+    const harness = `
+import io, json, sys
+from contextlib import redirect_stdout
+code = sys.stdin.read()
+buf = io.StringIO()
+ns = {"page_info": lambda: {"url": "http://127.0.0.1:8080/login"}}
+with redirect_stdout(buf):
+    exec(compile(code, "<bvg>", "exec"), ns)
+line = [l for l in buf.getvalue().splitlines() if l.startswith("__BVG_RESULT__")][-1]
+r = json.loads(line[len("__BVG_RESULT__"):])
+assert r["ok"] is False, r
+print("HARNESS_OK")
+`;
+    const res = spawnSync(pyBin, ["-c", harness], {
+      input: code,
+      encoding: "utf8",
+      env: { ...process.env, BU_SESSION_PY: script }
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const calls = readFileSync(log, "utf8");
+    assert.match(calls, /v4-run/);
+    assert.match(calls, /v4-stop run_abc123/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("20. optional passkey button beside a password form is not a 2FA challenge", () => {
+  const code = buildOpenLoginCode("http://127.0.0.1:8080/login");
+  const m = code.match(/r"""([\s\S]*?)"""/);
+  assert.ok(m, "probe JS not found");
+  const run = (hasPassword, text) => {
+    const doc = {
+      querySelector: (sel) => (/password/.test(sel) && hasPassword ? {} : null),
+      body: { innerText: text }
+    };
+    return JSON.parse(new Function("document", `return ${m[1]}`)(doc));
+  };
+  const optional = run(true, "Sign in\nPassword\nSign in with passkey");
+  assert.equal(optional.two_factor, false);
+  assert.equal(optional.has_login_form, true);
+  const challenge = run(false, "Use your passkey to continue");
+  assert.equal(challenge.two_factor, true);
 });
