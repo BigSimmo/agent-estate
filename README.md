@@ -10,6 +10,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
+| `pc/adapters/run-usage.mjs` | `C:\Users\joshs\.paperclip\adapters\run-usage.mjs` (imported by `run-claude.mjs`, `run-codex.mjs` and `run-agy.mjs`; install it with them) |
 | `pc/adapters/run-grok.mjs` | `C:\Users\joshs\.paperclip\adapters\run-grok.mjs` |
 | `pc/adapters/run-hermes-cloud.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-cloud.mjs` |
 | `pc/adapters/run-hermes-local.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-local.mjs` |
@@ -52,6 +53,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
 | `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
@@ -68,6 +71,13 @@ This repository is the reviewable source snapshot. Merging a pull request update
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
 
 The Hermes upstream memory patient mask (JOSA-985) has a [separate staging and rollback runbook](hermes/README.md). It is not part of the Paperclip worker installer.
+
+## Money and token reporting (B12)
+
+Two parts, both alert only. Nothing here stops or blocks an agent.
+
+- **Per-run token use** (`pc/adapters/run-usage.mjs`): after a Claude or Codex run, the adapter reads that run's own session file and posts one Paperclip cost event per model (tokens only, `costStatus` `unpriced`, `costCents` `"0"`; idempotency key `<run id>:<model>`). No prompt or reply text is sent. It fails open: a failed report never changes the adapter's exit code or output. Antigravity (`run-agy.mjs`) reports nothing until its local usage format is known. Set `PAPERCLIP_USAGE_REPORT=0` in the adapter environment to turn reporting off; leave it unset to keep it on. Reports also need `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_AGENT_ID`, `PAPERCLIP_RUN_ID`, `PAPERCLIP_API_KEY` and `PAPERCLIP_API_URL`, which Paperclip sets for each run. Session files are read from `CLAUDE_CONFIG_DIR` (default `~/.claude`) and `CODEX_HOME` (default `~/.codex`).
+- **Monthly spend meter** (`vm/services/paperclip-spend-meter.mjs`): the sweeper writes the daily `spend-meter-YYYY-MM-DD` document on JOSA-770 after 07:00 AWST, with forecast alerts at 80% and 100% of the cap. The cap is read in one place, `PAPERCLIP_SPEND_CAP_AUD` in the sweeper's environment (default 60, the A$60/month cap). The document carries `<!-- spend-cap-aud=N -->` so the hub reads the same cap. Paperclip agent `budgetMonthlyCents` stays 0, because Paperclip's own budget is a hard stop. Changing the cap is Josh's decision.
 
 ## Sweeper outside watch (deploy day)
 
