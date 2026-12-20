@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the cloud hub emergency stop every 60 seconds
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target
