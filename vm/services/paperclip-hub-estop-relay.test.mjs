@@ -3,12 +3,13 @@ import test from 'node:test';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, decideRelay, readMarker, relayOnce, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
+import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, checkServerTime, decideRelay, readMarker, readRelayState, relayOnce, relaySettings, relayStateFile, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
 import { readEstop } from './paperclip-ops-common.mjs';
 
 const NOW = Date.parse('2026-12-20T00:00:00Z');
-const stoppedHub = { stopped: true, corrupt: false, effective_expiry: null, server_time: '2026-12-20T00:00:00Z' };
-const clearHub = { ok: true, stopped: false, corrupt: false };
+const SERVER_TIME = '2026-12-20T00:00:00Z';
+const stoppedHub = { stopped: true, corrupt: false, effective_expiry: null, server_time: SERVER_TIME };
+const clearHub = { ok: true, stopped: false, corrupt: false, server_time: SERVER_TIME };
 const none = { exists: false, by: null, active: false };
 const relayMarker = { exists: true, by: 'hub-relay', active: true };
 
@@ -27,7 +28,7 @@ test('decide: a hub stop is mirrored', () => {
 });
 
 test('decide: corrupt hub state is treated as a stop', () => {
-  const d = decideRelay({ hub: { stopped: false, corrupt: true }, marker: none, nowMs: NOW });
+  const d = decideRelay({ hub: { stopped: false, corrupt: true, server_time: SERVER_TIME }, marker: none, nowMs: NOW });
   assert.equal(d.action, 'stop');
   assert.equal(d.reason, 'hub-estop');
 });
@@ -124,7 +125,7 @@ test('run: a past expiry gives a permanent stop', async (t) => {
 test('run: hub clear moves a hub-relay marker aside and keeps the evidence', async (t) => {
   const { dir, file } = tmp(t);
   await run(file, jsonResponse(stoppedHub));
-  const r = await run(file, jsonResponse(clearHub), { nowMs: NOW + 60_000 });
+  const r = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 60_000).toISOString() }), { nowMs: NOW + 60_000 });
   assert.deepEqual([r.action, r.applied], ['clear', true]);
   assert.equal(existsSync(file), false);
   const kept = readdirSync(dir).filter((n) => n.startsWith('ESTOP.cleared-'));
@@ -226,7 +227,8 @@ test('relay script exits 1 with a distinct ERROR line when the stop cannot be wr
   const { dir } = tmp(t);
   writeFileSync(join(dir, 'blocker'), 'a file, so the marker directory cannot exist');
   const loader = join(dir, 'fake-fetch.mjs');
-  writeFileSync(loader, `globalThis.fetch = async () => ({ status: 200, headers: new Map(), text: async () => ${JSON.stringify(JSON.stringify(stoppedHub))} });\n`);
+  const liveStopped = { ...stoppedHub, server_time: new Date().toISOString() };
+  writeFileSync(loader, `globalThis.fetch = async () => ({ status: 200, headers: new Map(), text: async () => ${JSON.stringify(JSON.stringify(liveStopped))} });\n`);
   const res = spawnSync(process.execPath, ['--import', loader, new URL('./paperclip-hub-estop-relay.mjs', import.meta.url).pathname],
     { env: { ...process.env, PAPERCLIP_ESTOP_FILE: join(dir, 'blocker', 'ESTOP') }, encoding: 'utf8' });
   assert.equal(res.status, 1, res.stdout + res.stderr);
@@ -248,4 +250,117 @@ test('run: a body over 64 KB is rejected by Content-Length or by size, without p
   assert.equal((await run(file, async () => ({ status: 200, headers: { get: () => null }, text: async () => big }))).reason, 'body_too_large');
   const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } });
   assert.equal((await run(file, async () => ({ status: 200, headers: { get: () => null }, body: stream }))).reason, 'body_too_large');
+});
+
+test('server_time: missing, invalid, stale and future answers are unavailable', () => {
+  assert.equal(checkServerTime(undefined, NOW).reason, 'server_time_missing');
+  assert.equal(checkServerTime('not-a-time', NOW).reason, 'server_time_invalid');
+  assert.equal(checkServerTime(new Date(NOW - 121_000).toISOString(), NOW).reason, 'server_time_stale');
+  assert.equal(checkServerTime(new Date(NOW + 121_000).toISOString(), NOW).reason, 'server_time_stale');
+  assert.equal(checkServerTime(SERVER_TIME, NOW).ok, true);
+  assert.equal(checkServerTime(new Date(NOW - 120_000).toISOString(), NOW).ok, true);
+  assert.equal(decideRelay({ hub: { ...stoppedHub, server_time: undefined }, marker: none, nowMs: NOW }).reason, 'server_time_missing');
+  assert.equal(decideRelay({ hub: { ...clearHub, server_time: new Date(NOW - 180_000).toISOString() }, marker: relayMarker, nowMs: NOW }).action, 'none');
+  assert.equal(decideRelay({ hub: { ...stoppedHub, server_time: new Date(NOW - 180_000).toISOString() }, marker: none, nowMs: NOW }).action, 'none');
+});
+
+test('run: a stale server_time does not write or clear the marker', async (t) => {
+  const { file } = tmp(t);
+  const staleStop = await run(file, jsonResponse({ ...stoppedHub, server_time: '2026-12-19T00:00:00Z' }));
+  assert.deepEqual([staleStop.action, staleStop.reason, staleStop.applied], ['none', 'server_time_stale', false]);
+  assert.equal(existsSync(file), false);
+  await run(file, jsonResponse(stoppedHub));
+  const before = readFileSync(file, 'utf8');
+  const staleClear = await run(file, jsonResponse({ ...clearHub, server_time: '2026-12-19T00:00:00Z' }));
+  assert.deepEqual([staleClear.action, staleClear.reason, staleClear.applied], ['none', 'server_time_stale', false]);
+  assert.equal(readFileSync(file, 'utf8'), before);
+});
+
+test('run: five consecutive failed polls alert once, then stay quiet until a good answer', async (t) => {
+  const { file } = tmp(t);
+  const down = async () => { throw new Error('down'); };
+  const alerts = [];
+  for (let i = 0; i < 6; i++) {
+    const r = await run(file, down, { nowMs: NOW + i * 60_000 });
+    alerts.push(Boolean(r.alert));
+    assert.equal(r.action, 'none');
+    assert.equal(existsSync(file), false);
+  }
+  assert.deepEqual(alerts, [false, false, false, false, true, false]);
+  const recovered = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 6 * 60_000).toISOString() }), { nowMs: NOW + 6 * 60_000 });
+  assert.equal(Boolean(recovered.alert), false);
+  assert.equal(readRelayState(relayStateFile(file, {})).consecutiveFailures, 0);
+  const again = [];
+  for (let i = 0; i < 5; i++) again.push(Boolean((await run(file, down, { nowMs: NOW + (7 + i) * 60_000 })).alert));
+  assert.deepEqual(again, [false, false, false, false, true]);
+});
+
+test('run: the failure alert threshold is configurable', async (t) => {
+  const { file } = tmp(t);
+  const down = async () => { throw new Error('down'); };
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_ALERT_AFTER: '3' };
+  assert.equal(relaySettings(env).failAlertAfter, 3);
+  assert.equal((await relayOnce({ env, file, nowMs: NOW, fetchImpl: down })).alert, false);
+  assert.equal((await relayOnce({ env, file, nowMs: NOW + 60_000, fetchImpl: down })).alert, false);
+  assert.equal((await relayOnce({ env, file, nowMs: NOW + 120_000, fetchImpl: down })).alert, true);
+  assert.equal((await relayOnce({ env, file, nowMs: NOW + 180_000, fetchImpl: down })).alert, false);
+});
+
+test('run: fail-closed after unreachability is off by default', async (t) => {
+  const { file } = tmp(t);
+  assert.equal(relaySettings({}).failClosedAfterMin, 0);
+  const down = async () => { throw new Error('down'); };
+  for (let i = 0; i < 10; i++) {
+    const r = await run(file, down, { nowMs: NOW + i * 60_000 });
+    assert.deepEqual([r.action, r.applied], ['none', false]);
+  }
+  assert.equal(existsSync(file), false);
+});
+
+test('run: optional fail-closed writes ESTOP after N minutes and a later hub clear removes it', async (t) => {
+  const { dir, file } = tmp(t);
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '5' };
+  const down = async () => { throw new Error('down'); };
+  const first = await relayOnce({ env, file, nowMs: NOW, fetchImpl: down });
+  assert.deepEqual([first.action, first.applied], ['none', false]);
+  assert.equal(existsSync(file), false);
+  const later = await relayOnce({ env, file, nowMs: NOW + 5 * 60_000, fetchImpl: down });
+  assert.deepEqual([later.action, later.reason, later.applied], ['stop', 'hub-unreachable', true]);
+  const marker = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(marker.by, 'hub-relay');
+  assert.equal(marker.reason, 'hub-unreachable');
+  const cleared = await relayOnce({ env, file, nowMs: NOW + 6 * 60_000, fetchImpl: jsonResponse({ ...clearHub, server_time: new Date(NOW + 6 * 60_000).toISOString() }) });
+  assert.deepEqual([cleared.action, cleared.applied], ['clear', true]);
+  assert.equal(existsSync(file), false);
+  assert.equal(readdirSync(dir).some((n) => n.startsWith('ESTOP.cleared-')), true);
+});
+
+test('run: fail-closed never overwrites a local stop', async (t) => {
+  const { file } = tmp(t);
+  const local = JSON.stringify({ reason: 'local', by: 'josh', since: '2026-12-19T00:00:00Z' }) + '\n';
+  writeFileSync(file, local);
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '1' };
+  const down = async () => { throw new Error('down'); };
+  await relayOnce({ env, file, nowMs: NOW, fetchImpl: down });
+  const r = await relayOnce({ env, file, nowMs: NOW + 60_000, fetchImpl: down });
+  assert.deepEqual([r.action, r.reason, r.applied], ['none', 'local_stop_present', false]);
+  assert.equal(readFileSync(file, 'utf8'), local);
+});
+
+test('relay script logs HUB_UNREACHABLE once after the default five failed polls', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { dir, file } = tmp(t);
+  const loader = join(dir, 'fake-fetch-down.mjs');
+  writeFileSync(loader, 'globalThis.fetch = async () => { throw new Error("down"); };\n');
+  const script = new URL('./paperclip-hub-estop-relay.mjs', import.meta.url).pathname;
+  const env = { ...process.env, PAPERCLIP_ESTOP_FILE: file };
+  const outputs = [];
+  for (let i = 0; i < 6; i++) {
+    const res = spawnSync(process.execPath, ['--import', loader, script], { env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    outputs.push(res.stderr);
+  }
+  assert.equal(outputs.filter((s) => /WARNING HUB_UNREACHABLE/.test(s)).length, 1);
+  assert.match(outputs[4], /WARNING HUB_UNREACHABLE/);
+  assert.equal(existsSync(file), false);
 });

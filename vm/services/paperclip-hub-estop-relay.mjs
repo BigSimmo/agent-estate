@@ -3,9 +3,12 @@
 // Run by paperclip-hub-estop-relay.timer every 60 s. The hub endpoint (GET /api/estop/state) is public and read-only; no credentials are sent. Body: {stopped, corrupt, effective_expiry, server_time}; the stop reason is never read.
 //  - Hub stopped (or its state is corrupt): write the local marker with by="hub-relay" (writeEstop never weakens a stop).
 //  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept).
-//  - Anything unclear (network error, non-200, bad JSON, missing fields, unreadable marker): change nothing, exit 0.
+//  - Anything unclear (network error, non-200, bad JSON, missing fields, stale server_time, unreadable marker): change nothing, exit 0.
 //  - A hub stop that could not be written (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+//  - After N consecutive failed polls (default 5) log one WARNING HUB_UNREACHABLE line; later failed polls stay quiet until a good answer.
+//  - Optional, off by default: after M minutes of consecutive hub unreachability, write ESTOP (fail closed). A hub outage never freezes agents unless that setting is on.
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { estopFile, readEstop, writeEstop } from './paperclip-ops-common.mjs';
 
@@ -13,6 +16,10 @@ export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop/stat
 export const RELAY_BY = 'hub-relay';
 // The public state endpoint carries no reason (only stopped, corrupt, effective_expiry, server_time), and any extra field is ignored.
 export const HUB_STOP_REASON = 'hub-estop';
+export const HUB_UNREACHABLE_REASON = 'hub-unreachable';
+export const DEFAULT_MAX_SKEW_MS = 120_000;
+export const DEFAULT_FAIL_ALERT_AFTER = 5;
+export const DEFAULT_FAIL_CLOSED_AFTER_MIN = 0;
 const ALLOWED_HOSTS = new Set(['edge.joshsimpson.me', 'hub.joshsimpson.me']);
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -32,6 +39,40 @@ export function sanitiseReason(value, max = 150) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+function parsePositiveInt(raw, fallback, { min = 1, max = 1_000_000 } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < min || n > max) return fallback;
+  return n;
+}
+
+/** Relay settings from env. Fail-closed stays off unless PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN is a positive integer. */
+export function relaySettings(env = process.env) {
+  return {
+    maxSkewMs: parsePositiveInt(env?.PAPERCLIP_HUB_ESTOP_MAX_SKEW_SEC, DEFAULT_MAX_SKEW_MS / 1000, { min: 1, max: 86_400 }) * 1000,
+    failAlertAfter: parsePositiveInt(env?.PAPERCLIP_HUB_ESTOP_FAIL_ALERT_AFTER, DEFAULT_FAIL_ALERT_AFTER, { min: 1, max: 10_000 }),
+    failClosedAfterMin: parsePositiveInt(env?.PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN, DEFAULT_FAIL_CLOSED_AFTER_MIN, { min: 0, max: 10_080 }),
+  };
+}
+
+export function relayStateFile(file = estopFile(), env = process.env) {
+  const override = String(env?.PAPERCLIP_HUB_ESTOP_STATE_FILE || '').trim();
+  if (override) return override;
+  return path.join(path.dirname(file), 'hub-estop-relay.state');
+}
+
+/**
+ * Accepts hub.server_time only when it is a parseable timestamp within maxSkewMs of the VM clock.
+ * Missing, invalid, or stale/future values are treated as unavailable so a replayed answer cannot clear or apply a stop.
+ */
+export function checkServerTime(serverTime, nowMs = Date.now(), maxSkewMs = DEFAULT_MAX_SKEW_MS) {
+  if (serverTime === undefined || serverTime === null || serverTime === '') return { ok: false, reason: 'server_time_missing' };
+  const parsed = Date.parse(String(serverTime));
+  if (!Number.isFinite(parsed)) return { ok: false, reason: 'server_time_invalid' };
+  if (Math.abs(nowMs - parsed) > maxSkewMs) return { ok: false, reason: 'server_time_stale' };
+  return { ok: true, reason: null, serverTimeMs: parsed };
+}
+
 /**
  * Reads the local marker. { exists, by, active, expiresMs } where by is null when absent, unreadable or unparsable,
  * and expiresMs is null for a permanent stop. An expired marker has active=false but still exists on disk.
@@ -49,12 +90,48 @@ export function readMarker(file = estopFile()) {
   return { exists: true, by, active: readEstop(file).active, expiresMs };
 }
 
+const EMPTY_STATE = { consecutiveFailures: 0, unreachableSinceMs: null, alerted: false };
+
+export function readRelayState(stateFile) {
+  try {
+    if (!stateFile || !existsSync(stateFile)) return { ...EMPTY_STATE };
+    const j = JSON.parse(readFileSync(stateFile, 'utf8'));
+    const consecutiveFailures = Number.isInteger(j?.consecutive_failures) && j.consecutive_failures >= 0 ? j.consecutive_failures : 0;
+    const since = j?.unreachable_since ? Date.parse(String(j.unreachable_since)) : NaN;
+    return {
+      consecutiveFailures,
+      unreachableSinceMs: Number.isFinite(since) ? since : null,
+      alerted: j?.alerted === true,
+    };
+  } catch {
+    return { ...EMPTY_STATE };
+  }
+}
+
+export function writeRelayState(stateFile, state) {
+  mkdirSync(path.dirname(stateFile), { recursive: true });
+  const tmp = `${stateFile}.tmp-${process.pid}`;
+  const payload = {
+    consecutive_failures: state.consecutiveFailures,
+    unreachable_since: state.unreachableSinceMs ? new Date(state.unreachableSinceMs).toISOString() : null,
+    alerted: state.alerted === true,
+  };
+  writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
+  renameSync(tmp, stateFile);
+}
+
+export function clearRelayState(stateFile) {
+  try { if (stateFile && existsSync(stateFile)) unlinkSync(stateFile); } catch { /* best-effort; a leftover counter is safer than crashing the relay */ }
+}
+
 /**
  * Pure decision. hub = parsed JSON body (or null when the fetch failed); marker = readMarker() result.
  * Returns { action: 'stop'|'clear'|'none', reason, ... }.
  */
-export function decideRelay({ hub, marker, nowMs = Date.now() }) {
+export function decideRelay({ hub, marker, nowMs = Date.now(), maxSkewMs = DEFAULT_MAX_SKEW_MS }) {
   if (!hub || typeof hub !== 'object') return { action: 'none', reason: 'hub_state_unavailable' };
+  const time = checkServerTime(hub.server_time, nowMs, maxSkewMs);
+  if (!time.ok) return { action: 'none', reason: time.reason };
   const stopped = hub.stopped === true || hub.corrupt === true;
   const clear = hub.stopped === false && hub.corrupt === false;
   if (!stopped && !clear) return { action: 'none', reason: 'hub_fields_missing' };
@@ -107,38 +184,96 @@ export async function fetchHub(url, fetchImpl = globalThis.fetch) {
   }
 }
 
+function applyStop(file, reason, expiresAt) {
+  const again = readMarker(file);
+  if (again.exists && again.active && again.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present', applied: false };
+  writeEstop(reason, RELAY_BY, file, expiresAt);
+  return { action: 'stop', reason, expiresAt, applied: true };
+}
+
+function failClosedDecision(marker) {
+  if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
+  if (marker?.exists && marker.active && marker.by === RELAY_BY) return { action: 'none', reason: 'already_mirrored' };
+  return { action: 'stop', reason: HUB_UNREACHABLE_REASON, expiresAt: null };
+}
+
+function persistFailure(stateFile, prev, nowMs, failAlertAfter) {
+  const consecutiveFailures = prev.consecutiveFailures + 1;
+  const unreachableSinceMs = prev.unreachableSinceMs ?? nowMs;
+  const shouldAlert = consecutiveFailures >= failAlertAfter && !prev.alerted;
+  const next = { consecutiveFailures, unreachableSinceMs, alerted: prev.alerted || shouldAlert };
+  try { writeRelayState(stateFile, next); } catch { /* counter is best-effort */ }
+  return { ...next, alert: shouldAlert };
+}
+
 /** One relay run. Never throws for network or marker problems. */
-export async function relayOnce({ env = process.env, file = estopFile(), dryRun = false, nowMs = Date.now(), fetchImpl } = {}) {
+export async function relayOnce({ env = process.env, file = estopFile(), dryRun = false, nowMs = Date.now(), fetchImpl, stateFile } = {}) {
+  const settings = relaySettings(env);
+  const statePath = stateFile || relayStateFile(file, env);
   const url = checkHubUrl(env.PAPERCLIP_HUB_ESTOP_URL || DEFAULT_HUB_ESTOP_URL, env);
   if (!url) return { action: 'none', reason: 'hub_url_not_allowed', applied: false };
+
   const { hub, error } = await fetchHub(url, fetchImpl);
-  if (!hub) return { action: 'none', reason: error, applied: false };
-  const decision = decideRelay({ hub, marker: readMarker(file), nowMs });
-  if (dryRun || decision.action === 'none') return { ...decision, applied: false };
-  try {
-    if (decision.action === 'stop') {
-      // Re-read just before writing: if someone else set an active stop meanwhile, leave it alone.
-      const again = readMarker(file);
-      if (again.exists && again.active && again.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present', applied: false };
-      writeEstop(decision.reason, RELAY_BY, file, decision.expiresAt);
-    } else {
+  const decision = hub
+    ? decideRelay({ hub, marker: readMarker(file), nowMs, maxSkewMs: settings.maxSkewMs })
+    : { action: 'none', reason: error };
+
+  const usable = Boolean(hub) && decision.reason !== 'server_time_missing' && decision.reason !== 'server_time_invalid'
+    && decision.reason !== 'server_time_stale' && decision.reason !== 'hub_fields_missing' && decision.reason !== 'hub_state_unavailable';
+
+  if (usable) {
+    if (!dryRun) clearRelayState(statePath);
+    if (dryRun || decision.action === 'none') return { ...decision, applied: false };
+    try {
+      if (decision.action === 'stop') {
+        const written = applyStop(file, decision.reason, decision.expiresAt);
+        if (written.action === 'none') return written;
+        return { ...decision, applied: true };
+      }
       // Re-check just before the rename: only ever move aside a marker that is still ours.
       if (readMarker(file).by !== RELAY_BY) return { action: 'none', reason: 'marker_changed', applied: false };
       renameSync(file, `${file}.cleared-${new Date(nowMs).toISOString().replace(/[:.]/g, '-')}`);
+      return { ...decision, applied: true };
+    } catch {
+      // A failed stop write means the VM is NOT stopped although the hub says it should be: flag it so the run exits non-zero.
+      return decision.action === 'stop'
+        ? { action: 'stop', reason: 'write_failed', applied: false, failed: true }
+        : { action: 'none', reason: 'write_failed', applied: false };
     }
-    return { ...decision, applied: true };
-  } catch {
-    // A failed stop write means the VM is NOT stopped although the hub says it should be: flag it so the run exits non-zero.
-    return decision.action === 'stop'
-      ? { action: 'stop', reason: 'write_failed', applied: false, failed: true }
-      : { action: 'none', reason: 'write_failed', applied: false };
   }
+
+  const prev = readRelayState(statePath);
+  const tracked = dryRun
+    ? { consecutiveFailures: prev.consecutiveFailures + 1, unreachableSinceMs: prev.unreachableSinceMs ?? nowMs, alerted: prev.alerted, alert: false }
+    : persistFailure(statePath, prev, nowMs, settings.failAlertAfter);
+
+  const unreachableForMs = nowMs - (tracked.unreachableSinceMs ?? nowMs);
+  const failClosedDue = settings.failClosedAfterMin > 0 && unreachableForMs >= settings.failClosedAfterMin * 60_000;
+  if (failClosedDue) {
+    const closed = failClosedDecision(readMarker(file));
+    if (closed.action === 'stop') {
+      if (dryRun) return { ...closed, applied: false, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures, pollReason: decision.reason };
+      try {
+        const written = applyStop(file, HUB_UNREACHABLE_REASON, null);
+        if (written.action === 'none') return { ...written, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures, pollReason: decision.reason };
+        return { action: 'stop', reason: HUB_UNREACHABLE_REASON, applied: true, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures, pollReason: decision.reason };
+      } catch {
+        return { action: 'stop', reason: 'write_failed', applied: false, failed: true, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures, pollReason: decision.reason };
+      }
+    }
+    return { ...closed, applied: false, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures, pollReason: decision.reason };
+  }
+
+  return { action: 'none', reason: decision.reason, applied: false, alert: tracked.alert, consecutiveFailures: tracked.consecutiveFailures };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const dryRun = process.argv.includes('--dry-run');
   const r = await relayOnce({ dryRun }).catch(() => ({ action: 'none', reason: 'unexpected_error', applied: false }));
   console.log(`hub-estop-relay ${dryRun ? 'dry-run ' : ''}action=${r.action} applied=${r.applied} reason=${sanitiseReason(r.reason, 200)}`);
+  if (r.alert) {
+    console.error(`hub-estop-relay WARNING HUB_UNREACHABLE consecutive=${r.consecutiveFailures ?? '?'} reason=${sanitiseReason(r.pollReason || r.reason, 200)}`);
+  }
   if (r.failed) {
     console.error(`hub-estop-relay ERROR hub says stopped but the local ESTOP marker could not be written reason=${sanitiseReason(r.reason, 200)}`);
     process.exit(1);
