@@ -155,7 +155,7 @@ def actor_agent(actor: str) -> str:
 
 def gh_get(path: str, via: str) -> object:
     if via == "gh":
-        out = subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout
+        out = subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True, encoding="utf-8").stdout
         return json.loads(out)
     token = os.environ.get("LEDGER_READ_TOKEN") or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     req = urllib.request.Request(f"https://api.github.com/{path}", headers={
