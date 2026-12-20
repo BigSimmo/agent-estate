@@ -20,6 +20,11 @@ const MUST_BLOCK = [
   ["pin=4821", "4821"],
   ["PIN: 4821", "4821"],
   ["passcode=482193", "482193"],
+  // A closing brace ends a value only after a JSON number; a plain-text value keeps it (Codex P1 on PR 308).
+  ["pass" + "code=ab}Cd" + "1234", "ab}Cd" + "1234"],
+  ["pass" + "code: hun" + "ter2}tail", "hun" + "ter2}tail"],
+  ['{"pin": 4821 }', "4821"],
+  ['{"pin":4821,"x":1}', "4821"],
 ];
 
 for (const [text, value] of MUST_BLOCK) {
