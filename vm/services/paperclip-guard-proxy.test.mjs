@@ -545,3 +545,77 @@ test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 10
     assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
   }
 });
+
+test('operator door: only listed agents may cancel a run or pause/resume an agent, sent with the board key', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createGuardProxyServer, matchOperatorRoute, parseOperatorAgentIds } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-operator-'));
+  const estopFile = join(dir, 'stop');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const auth = req.headers.authorization || '';
+    if (req.method === 'GET' && req.url === '/api/agents/me') {
+      const id = { 'Bearer allowed-key': 'agent-allowed-1', 'Bearer other-key': 'agent-other-22' }[auth];
+      if (!id) return res.writeHead(401).end('{}');
+      return res.end(JSON.stringify({ id }));
+    }
+    if (req.method === 'GET') return res.writeHead(404).end('{}');
+    seen.push({ url: req.url, auth, body: Buffer.concat(chunks).toString('utf8'), extra: req.headers['x-evil'] });
+    if (auth !== `Bearer ${'b'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
+    res.end(JSON.stringify({ ok: true, url: req.url }));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const log = t.mock.method(console, 'log', () => {});
+  const start = async (options) => {
+    const proxy = createGuardProxyServer({
+      upstreamPort: upstream.address().port, estopFile, automationKey: 'a'.repeat(32), githubWebhookSecret: '',
+      boardUserId: 'owner', ...options,
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    return proxy;
+  };
+  const proxy = await start({ boardKey: 'b'.repeat(32), operatorAgentIds: 'agent-allowed-1, bad id, ' });
+  const proxyNoBoard = await start({ boardKey: '', operatorAgentIds: 'agent-allowed-1' });
+  t.after(() => { proxy.close(); proxyNoBoard.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const send = (p, key, path, method = 'POST', body = '{"status":"done"}') => fetch(`http://127.0.0.1:${p.address().port}${path}`, {
+    method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-evil': '1' }, body,
+  });
+
+  assert.deepEqual(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel'), { action: 'cancel_run', targetId: 'run-1' });
+  assert.deepEqual(matchOperatorRoute('POST', '/api/agents/a-1/pause'), { action: 'pause_agent', targetId: 'a-1' });
+  assert.equal(matchOperatorRoute('GET', '/api/heartbeat-runs/run-1/cancel'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/agents/a-1/terminate'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel/../x'), null);
+  assert.deepEqual([...parseOperatorAgentIds(' agent-allowed-1,,bad id,x')], ['agent-allowed-1']);
+
+  // Listed agent: cancel, pause and resume reach core with the board key, an empty body and no client headers.
+  for (const path of ['/api/heartbeat-runs/run-1/cancel', '/api/agents/agent-x-123/pause', '/api/agents/agent-x-123/resume']) {
+    const r = await send(proxy, 'allowed-key', path);
+    assert.equal(r.status, 200, path);
+    assert.equal(r.headers.get('x-paperclip-operator-door'), '1');
+  }
+  assert.deepEqual(seen.map(({ url, body, extra }) => ({ url, body, extra })), [
+    { url: '/api/heartbeat-runs/run-1/cancel', body: '{}', extra: undefined },
+    { url: '/api/agents/agent-x-123/pause', body: '{}', extra: undefined },
+    { url: '/api/agents/agent-x-123/resume', body: '{}', extra: undefined },
+  ]);
+  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+
+  // Unlisted agent, unknown caller, other routes, or no board key: passes through unchanged (core refuses).
+  seen.length = 0;
+  assert.equal((await send(proxy, 'other-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.equal((await send(proxy, 'nobody', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.equal((await send(proxy, 'allowed-key', '/api/agents/agent-x-123/terminate')).status, 403);
+  assert.equal((await send(proxyNoBoard, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.ok(seen.every((s) => s.auth !== `Bearer ${'b'.repeat(32)}`), 'board key never used outside the door');
+
+  // ESTOP freezes the door too.
+  writeFileSync(estopFile, JSON.stringify({ active: true, reason: 'test' }));
+  assert.equal((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 423);
+});
