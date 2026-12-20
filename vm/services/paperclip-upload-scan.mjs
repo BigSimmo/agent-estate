@@ -232,9 +232,11 @@ export function scanUploadBody({
       if (t === null) reasons.push('text_not_utf8'); else texts.push(t);
     }
     else if (kind === 'pdf') {
+      // PDFs stay closed (Codex review of PR 293): the string extractor cannot prove it read every page
+      // (font encodings, object streams, form XObjects), so every PDF is refused as unscannable. The
+      // extractor only picks the most specific reason; it never lets a PDF through.
       const pdf = extractPdfText(file.body);
-      texts.push(...pdf.texts);
-      if (pdf.opaque) reasons.push(pdf.reason);
+      reasons.push(pdf.opaque ? pdf.reason : 'pdf_coverage_unverified');
     } else reasons.push('content_not_readable');
   }
   // Unreadable content is always refused: only scanned content is let through (G32).

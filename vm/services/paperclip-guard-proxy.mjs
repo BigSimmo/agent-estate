@@ -417,7 +417,7 @@ function passwordChangeBody(rawBody) {
   return ok ? Buffer.from(JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }), 'utf8') : null;
 }
 
-function forwardToUpstream(req, rawBody, res, opts) {
+function forwardToUpstream(req, rawBody, res, opts, onWritten) {
   const isSse =
     String(req.headers.accept || '').includes('text/event-stream') ||
     /\/(?:events|stream)(?:$|\?)/i.test(req.url || '');
@@ -450,6 +450,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
         res.setTimeout(SSE_TIMEOUT_MS);
       }
       res.writeHead(upRes.statusCode || 502, upRes.headers);
+      if (onWritten) upRes.on('end', () => { onWritten(upRes.statusCode || 502); });
       upRes.pipe(res);
     },
   );
@@ -584,6 +585,7 @@ export function createGuardProxyServer(userOptions = {}) {
         : 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
       human_terminal_status: 'A board user last set this issue to cancelled or done. Only a board user can change its status now; post a comment instead.',
       issue_status_unverified: 'The issue status could not be verified, so the status change was not applied. Retry or post a comment instead.',
+      issue_changed_during_reopen: 'The issue changed while the reopen was being checked, so it was not applied. Retry or post a comment instead.',
     };
     return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
   }
@@ -604,6 +606,35 @@ export function createGuardProxyServer(userOptions = {}) {
       : null;
   }
 
+  // G31 reopens waiting for their after-write check, keyed by the request's headers object.
+  const pendingReopens = new WeakMap();
+
+  // After an agent reopen is written: if a human cancelled/done decision landed between the check and the
+  // write, put the issue back to the human's status with the board key. Never throws.
+  async function verifyReopenAfterWrite({ issueId, seenHumanAt }) {
+    try {
+      const events = await readIssueActivity(issueId, {});
+      if (events === null) {
+        console.warn(`[paperclip-guard-proxy] could not re-check owner decision after reopen of issue ${issueId}`);
+        return;
+      }
+      const human = latestHumanStatusChange(events);
+      if (!human || !TERMINAL_ISSUE_STATUSES.has(human.status) || human.createdAt === seenHumanAt) return;
+      const auth = { authorization: `Bearer ${opts.boardKey}` };
+      const now = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}`, auth);
+      if (now.statusCode === 200 && String(now.json?.status || '').toLowerCase() === human.status) return;
+      const body = JSON.stringify({ status: human.status });
+      const put = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'PATCH',
+        `/api/issues/${encodeURIComponent(issueId)}`,
+        { ...auth, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) }, body);
+      console.warn(`[paperclip-guard-proxy] restored owner's ${human.status} on issue ${issueId} after a racing agent reopen ` +
+        `(PATCH ${put.statusCode})`);
+    } catch (err) {
+      console.warn(`[paperclip-guard-proxy] after-reopen check failed for issue ${issueId}: ${err.message}`);
+    }
+  }
+
   async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller, body) {
     let reason = terminalStatusRefusal(issue, requestedStatus);
     // G31: an agent (never automation) may move a cancelled/done issue back to an open status, with a reason.
@@ -619,6 +650,22 @@ export function createGuardProxyServer(userOptions = {}) {
       if (human && TERMINAL_ISSUE_STATUSES.has(human.status)) {
         return terminalStatusResponse(issueId, caller, 'human_terminal_status', issue?.status, requestedStatus);
       }
+      // Paperclip has no conditional write for this transition, so the owner-decision check cannot be atomic
+      // with the reopen (Codex review of PR 293). Two guards close the gap: the issue is re-read as the last
+      // step before forwarding and must be unchanged, and after the write the activity log is read again; a
+      // human cancelled/done decision that landed in between is restored with the board key. Without a board
+      // key that repair is impossible, so the reopen is refused (fail closed).
+      if (!opts.boardKey) {
+        return terminalStatusResponse(issueId, caller, 'issue_status_unverified', issue?.status, requestedStatus);
+      }
+      const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}`, { authorization: `Bearer ${opts.boardKey}` }).catch(() => null);
+      const fresh = recheck?.statusCode === 200 ? recheck.json : null;
+      if (!fresh || !['status', 'statusVersion', 'updatedAt']
+        .every((key) => (fresh[key] ?? null) === (issue?.[key] ?? null))) {
+        return terminalStatusResponse(issueId, caller, 'issue_changed_during_reopen', issue?.status, requestedStatus);
+      }
+      pendingReopens.set(reqHeaders, { issueId, seenHumanAt: human?.createdAt ?? null });
       console.log(`[paperclip-guard-proxy] agent ${caller.agentId} reopened issue ${issueId} ` +
         `(${issue?.status} -> ${requestedStatus}) with a reason`);
       return null;
@@ -1055,7 +1102,11 @@ export function createGuardProxyServer(userOptions = {}) {
         if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
       }
 
-      return forwardToUpstream(req, forwardBody, res, opts);
+      const reopen = pendingReopens.get(req.headers);
+      pendingReopens.delete(req.headers);
+      return forwardToUpstream(req, forwardBody, res, opts, reopen
+        ? (code) => { if (code >= 200 && code < 300) return verifyReopenAfterWrite(reopen); return undefined; }
+        : undefined);
     } catch (err) {
       if (!res.headersSent) {
         sendJson(res, err.statusCode || 500, {

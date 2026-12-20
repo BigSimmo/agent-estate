@@ -1105,7 +1105,11 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const issue = { id: 'issue', companyId: 'company', status: 'done', assigneeAgentId: 'agent' };
   const writes = [];
+  const writeAuth = [];
   let activity = [];
+  let activityAfterWrite = null; // when set, the activity log returns this once a write has landed
+  let changeOnRecheck = false;
+  let issueReads = 0;
   const upstream = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = {};
@@ -1113,13 +1117,18 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       writes.push(JSON.parse(Buffer.concat(chunks) || '{}'));
+      writeAuth.push(req.headers.authorization);
       body = issue;
     } else if (url.pathname === '/api/agents/me') body = { id: 'agent' };
     else if (url.pathname === '/api/issues/issue/activity') {
-      if (activity === null) res.statusCode = 500;
-      body = activity ?? {};
+      const list = activityAfterWrite && writes.length ? activityAfterWrite : activity;
+      if (list === null) res.statusCode = 500;
+      body = list ?? {};
     }
-    else if (url.pathname === '/api/issues/issue') body = issue;
+    else if (url.pathname === '/api/issues/issue') {
+      issueReads += 1;
+      body = changeOnRecheck && issueReads % 2 === 0 ? { ...issue, updatedAt: 'changed' } : issue;
+    }
     else if (url.pathname.endsWith('/comments') || url.pathname.endsWith('/children')) body = [];
     else res.statusCode = 404;
     res.end(JSON.stringify(body));
@@ -1159,6 +1168,32 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   { const r = await send({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 409);
     assert.equal((await r.json()).reason, 'issue_status_unverified'); }
   assert.equal(writes.length, 2);
+  // Codex review of PR 293: the owner-decision check races the write. The issue is re-read last and must be
+  // unchanged; a change in between refuses the reopen.
+  activity = [];
+  changeOnRecheck = true; issueReads = 0;
+  { const r = await send({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 409);
+    assert.equal((await r.json()).reason, 'issue_changed_during_reopen'); }
+  changeOnRecheck = false;
+  assert.equal(writes.length, 2);
+  // Without a board key the after-write repair is impossible, so the reopen is refused.
+  const noBoard = await make({ boardKey: '' });
+  { const r = await noBoard({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 409); }
+  assert.equal(writes.length, 2);
+  // A human done decision that lands between the check and the write is restored with the board key.
+  writes.length = 0; writeAuth.length = 0;
+  activityAfterWrite = [{ action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-21T00:00:00Z',
+    details: { changes: { status: { from: 'done', to: 'cancelled' } } } }];
+  issue.status = 'done';
+  const realStatus = issue.status;
+  { const r = await send({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 200); }
+  issue.status = 'in_progress'; // what the agent's write left behind
+  for (let i = 0; i < 50 && writes.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(writes.length, 2, 'agent reopen, then the owner repair');
+  assert.deepEqual(writes[1], { status: 'cancelled' });
+  assert.equal(writeAuth[1], 'Bearer board-key-fixture');
+  issue.status = realStatus;
+  activityAfterWrite = null;
 });
 
 test('G32: uploads are scanned; patient details, secrets and unreadable content are refused; off-switch restores the block', {
@@ -1196,32 +1231,35 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
     const b = 'XBOUNDARYX';
     return [Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`), body, Buffer.from(`\r\n--${b}--\r\n`)]), `multipart/form-data; boundary=${b}`];
   };
+  // PDFs stay closed (Codex review of PR 293): even a clean PDF is refused, because the scanner cannot prove it
+  // read every page.
   const clean = pdf('BT (Weekly ward roster summary) Tj ET', true);
-  assert.equal((await send(clean, 'application/pdf')).status, 200);
-  assert.deepEqual(received.at(-1), clean, 'bytes forwarded untouched');
-  const [mp, mpType] = multipart('notes.pdf', 'application/pdf', clean);
+  { const r = await send(clean, 'application/pdf'); assert.equal(r.status, 422);
+    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_coverage_unverified')); }
+  const cleanText = Buffer.from('Weekly ward roster summary');
+  assert.equal((await send(cleanText, 'text/plain')).status, 200);
+  assert.deepEqual(received.at(-1), cleanText, 'bytes forwarded untouched');
+  const [mp, mpType] = multipart('notes.txt', 'text/plain', cleanText);
   { const r = await send(mp, mpType); assert.equal(r.status, 200, await r.clone().text()); }
   assert.equal((await send(Buffer.from('plain meeting notes'), 'text/plain')).status, 200);
   const before = received.length;
   // Patient name beside a hospital number, inside a compressed PDF: refused (cannot be masked in a binary).
   const bad = await send(pdf('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET', true), 'application/pdf');
   assert.equal(bad.status, 422);
-  assert.equal((await bad.json()).error, 'phi_blocked');
   assert.equal((await send(Buffer.from('Patient: Jane Citizen UMRN: A1234567'), 'text/plain')).status, 422);
   // The same text written as PDF hex strings is decoded and refused too.
   const hexBad = await send(pdf('BT <50617469656E743A204A616E6520436974697A656E> Tj [<554D524E3A20> -20 <4131323334353637>] TJ ET', true), 'application/pdf');
   assert.equal(hexBad.status, 422);
-  assert.equal((await hexBad.json()).error, 'phi_blocked');
   // A UTF-16BE text string (FE FF mark) in a PDF dictionary is decoded and refused (Codex review of PR 293).
   const u16 = (str) => { const b = Buffer.from(str, 'utf16le'); b.swap16(); return Buffer.concat([Buffer.from([0xfe, 0xff]), b]).toString('hex'); };
   const titleBad = Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Title <${u16('Patient: Jane Citizen UMRN: A1234567')}> >>\nendobj\n%%EOF`);
-  { const r = await send(titleBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  { const r = await send(titleBad, 'application/pdf'); assert.equal(r.status, 422); }
   const litBad = Buffer.concat([Buffer.from('%PDF-1.4\n1 0 obj\n<< /Title ('), Buffer.from(u16('Patient: Jane Citizen UMRN: A1234567'), 'hex'), Buffer.from(') >>\nendobj\n%%EOF')]);
-  { const r = await send(litBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  { const r = await send(litBad, 'application/pdf'); assert.equal(r.status, 422); }
   // A filter name written with a #xx escape is still recognised, so the compressed patient text is read and refused.
   const escData = deflateSync(Buffer.from('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET'));
   const escBad = Buffer.concat([Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Length ${escData.length} /Filter /FlateDecod#65 >>\nstream\n`), escData, Buffer.from('\nendstream\nendobj\n%%EOF')]);
-  { const r = await send(escBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  { const r = await send(escBad, 'application/pdf'); assert.equal(r.status, 422); }
   // An unknown or indirect filter fails closed.
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /MadeUpDecode >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
@@ -1251,4 +1289,18 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await (await off(clean, 'application/pdf')).json()).error, 'attachment_upload_blocked');
   const meta = await make({ uploadMetadataOnly: true });
   assert.equal((await meta(img, imgType)).status, 422);
+});
+
+test('G32: PDF text extractor decodes UTF-16BE strings and #xx filter names (kept for a later coverage check)', async () => {
+  const { extractPdfText } = await import('./paperclip-upload-scan.mjs');
+  const { deflateSync } = await import('node:zlib');
+  const b = Buffer.from('Synthetic Title 42', 'utf16le'); b.swap16();
+  const title = Buffer.from(`%PDF-1.4\n<< /Title <feff${b.toString('hex')}> >>\n%%EOF`);
+  assert.ok(extractPdfText(title).texts.some((t) => t.includes('Synthetic Title 42')));
+  const data = deflateSync(Buffer.from('BT (Synthetic body text) Tj ET'));
+  const esc = Buffer.concat([Buffer.from(`%PDF-1.4\n<< /Length ${data.length} /Filter /FlateDecod#65 >>\nstream\n`), data, Buffer.from('\nendstream\n')]);
+  const got = extractPdfText(esc);
+  assert.equal(got.opaque, false);
+  assert.ok(got.texts.some((t) => t.includes('Synthetic body text')));
+  assert.equal(extractPdfText(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nx\nendstream')).reason, 'pdf_unsupported_stream_filter');
 });
