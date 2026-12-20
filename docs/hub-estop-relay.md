@@ -1,10 +1,10 @@
 # Hub emergency stop relay
 
-The cloud hub (`https://edge.joshsimpson.me`) has a global emergency stop. This small service makes the Paperclip VM obey it. Every 60 seconds it reads `GET /api/estop` (public, read-only, no credentials sent) and mirrors the answer onto the VM's own stop marker, `/var/lib/paperclip-control/ESTOP`.
+The cloud hub (`https://edge.joshsimpson.me`) has a global emergency stop. This small service makes the Paperclip VM obey it. Every 60 seconds it reads `GET https://edge.joshsimpson.me/api/estop/state` (public, read-only, no credentials sent; the older `/api/estop` needs auth, so the relay would always be refused there) and mirrors the answer onto the VM's own stop marker, `/var/lib/paperclip-control/ESTOP`.
 
 ## What it does
 
-- Hub says `stopped: true` or `corrupt: true`: writes the marker with `by: "hub-relay"` and reason `hub-estop: <hub reason>` (cleaned, at most 150 characters). The hub's `effective_expiry` is passed on only if it is in the future; otherwise the stop is permanent until cleared.
+- Hub says `stopped: true` or `corrupt: true`: writes the marker with `by: "hub-relay"` and the fixed reason `hub-estop`. The public endpoint returns exactly `{stopped, corrupt, effective_expiry, server_time}` and no reason; the relay reads only those fields (strict booleans for `stopped` and `corrupt`) and ignores anything else. The hub's `effective_expiry` is passed on only if it is in the future; otherwise the stop is permanent until cleared.
 - Hub says `stopped: false` and `corrupt: false`: moves the marker aside to `ESTOP.cleared-<timestamp>` (evidence kept, nothing deleted), and only if its `by` is exactly `hub-relay`. A stop set locally or by anyone else is never cleared, and an unreadable marker is never cleared.
 - A stop already active from someone else is never overwritten or relabelled (re-checked just before the write). An expired local marker is inert and does not block a hub stop.
 - A stop the relay already mirrored is rewritten only to strengthen it (the hub extended the expiry or made it permanent).
@@ -24,7 +24,7 @@ Code: `vm/services/paperclip-hub-estop-relay.mjs` (`decideRelay` is the pure dec
 
 ## Install on the VM
 
-Do this only when Josh approves. Back up first. This restarts nothing else: it adds one timer and one short-lived job. The guard proxy, sidecar, sweeper and Paperclip itself are untouched.
+**Install only after the hub endpoint is live.** Check first: `curl -s https://edge.joshsimpson.me/api/estop/state` must print JSON with `stopped`, `corrupt`, `effective_expiry` and `server_time` (and no `reason`). Until then the relay would only log `http_401`/`http_404` and change nothing. Do this only when Josh approves. Back up first. This restarts nothing else: it adds one timer and one short-lived job. The guard proxy, sidecar, sweeper and Paperclip itself are untouched.
 
 1. Back up: `sudo cp -a /opt/paperclip/services /opt/paperclip/services.bak-$(date +%F)`.
 2. Copy `paperclip-hub-estop-relay.mjs` to `/opt/paperclip/services/` (it imports `paperclip-ops-common.mjs`, already there), and `paperclip-hub-estop-relay.service` and `.timer` to `/etc/systemd/system/`.

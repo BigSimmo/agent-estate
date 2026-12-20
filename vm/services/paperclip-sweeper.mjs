@@ -842,7 +842,7 @@ export async function mapLimit(items, limit, fn) {
 // Most recent done issues checked for [PROOF] comments per pass; the rest are counted, not read.
 export const HYGIENE_MAX_DONE_COMMENT_CHECKS = 150;
 
-export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {} }) {
+export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
   const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
   try {
     const cap = Number.isInteger(options.queuedHoldMaxReleases) && options.queuedHoldMaxReleases >= 0
@@ -876,6 +876,7 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       if (!Number.isFinite(sinceMs)) { held(issue, 'run_age_unknown'); continue; }
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const cRes = await call('GET', `${route}/comments`).catch(() => null);
+      if (cRes && commentCache) commentCache.set(issue.id, cRes);
       if (cRes?.statusCode !== 200) { held(issue, 'comments_unavailable'); continue; }
       if (!boardTakeoverMarker(cRes.json, sinceMs)) { held(issue, 'no_board_takeover_marker'); continue; }
       if (dryRun) { held(issue, 'dry_run'); continue; }
@@ -936,12 +937,37 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
 }
 
 // Plan issue I87: Paperclip core can post "disposition repair exhausted" system comments over and over
-// (7 in 2 hours on one task). After 3 in 24 hours, block the issue once and tell the assigned agent. Never asks anyone
-// to press Retry and never reassigns. Results: report.retryCapped (identifiers), report.retryCap (details).
+// (7 in 2 hours on one task). After 3 in 24 hours the issue can be blocked once with a note to the assigned agent.
+// Never asks anyone to press Retry and never reassigns.
+// Modes (env PAPERCLIP_RETRY_CAP or options.retryCap): report (default: writes nothing, lists candidates), apply
+// (blocks at most PAPERCLIP_RETRY_CAP_MAX_PER_RUN, default 3, per run), off (no reads, no writes).
+// Cost bound: only issues updated in the last 24 h, at most RETRY_CAP_MAX_COMMENT_READS comment reads per run
+// (comments the sweeper already fetched this sweep are reused and not counted), and a time budget of ~45 s.
+// Results: report.retryCapped (identifiers actually blocked), report.retryCap (mode, candidates, count, details).
+// Undo: `paperclip-sweeper.mjs --retry-cap-undo [--apply]` (see runRetryCapUndo).
 export const RETRY_CAP_MARKER = '[retry-cap I87]';
+export const RETRY_CAP_UNDO_MARKER = '[retry-cap I87 undo]';
 export const RETRY_CAP_COUNT = 3;
 export const RETRY_CAP_WINDOW_MS = DAY_MS;
-export const RETRY_CAP_MAX_ISSUES_SCANNED = 300;
+export const RETRY_CAP_MAX_COMMENT_READS = 40;
+export const RETRY_CAP_DEFAULT_MAX_PER_RUN = 3;
+export const RETRY_CAP_DEFAULT_BUDGET_MS = 45_000;
+export const RETRY_CAP_UNDO_MAX_READS = 300;
+
+export function retryCapConfig(options = {}, env = process.env) {
+  const raw = String(options.retryCap ?? env.PAPERCLIP_RETRY_CAP ?? 'report').trim().toLowerCase();
+  const mode = raw === 'apply' || raw === 'off' ? raw : 'report';
+  const intOr = (value, fallback, min) => {
+    const n = Number(value);
+    return value !== undefined && value !== null && value !== '' && Number.isInteger(n) && n >= min ? n : fallback;
+  };
+  return {
+    mode,
+    maxPerRun: intOr(options.retryCapMaxPerRun ?? env.PAPERCLIP_RETRY_CAP_MAX_PER_RUN, RETRY_CAP_DEFAULT_MAX_PER_RUN, 0),
+    maxReads: intOr(options.retryCapMaxReads, RETRY_CAP_MAX_COMMENT_READS, 0),
+    budgetMs: intOr(options.retryCapBudgetMs ?? env.PAPERCLIP_RETRY_CAP_BUDGET_MS, RETRY_CAP_DEFAULT_BUDGET_MS, 0),
+  };
+}
 
 export function retryCapEvents(issue, comments, nowMs) {
   return (Array.isArray(comments) ? comments : []).filter((comment) => {
@@ -954,9 +980,10 @@ export function retryCapEvents(issue, comments, nowMs) {
   });
 }
 
-export function retryCapComment(count, latestReason) {
+export function retryCapComment(count, latestReason, priorStatus = 'unknown') {
   const reason = briefText(latestReason, 120) || 'not given';
-  return redactForStoreSend(`${RETRY_CAP_MARKER} The automatic disposition-repair retry cap was reached: ${count} ` +
+  const prior = /^[a-z_]+$/.test(String(priorStatus)) ? priorStatus : 'unknown';
+  return redactForStoreSend(`${RETRY_CAP_MARKER} prior_status=${prior} The automatic disposition-repair retry cap was reached: ${count} ` +
     `"disposition repair exhausted" notices in the last 24 hours. Latest recovery reason: ${reason}. ` +
     'The sweeper has set this task to blocked so Paperclip stops repeating the notice. ' +
     'Assigned agent: check what the task actually needs (the last real result, any missing proof, a stuck status or lock), ' +
@@ -964,17 +991,35 @@ export function retryCapComment(count, latestReason) {
     'This needs no manual action from Josh.');
 }
 
-export async function runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs }) {
-  const rc = report.retryCap = { capped: [], held: [], failures: [] };
+const retryCapHasMarker = (comments) => comments.some((c) => !c?.deletedAt && typeof c?.body === 'string' && c.body.includes(RETRY_CAP_MARKER));
+
+export async function runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = new Map() }) {
+  const cfg = retryCapConfig(options);
+  const rc = report.retryCap = { mode: cfg.mode, applied: cfg.mode === 'apply' && !dryRun, candidates: [], count: 0, capped: [], held: [], failures: [],
+    scanned: 0, commentReads: 0, cacheHits: 0, readLimitHit: false, timeBudgetHit: false };
   report.retryCapped = [];
+  if (cfg.mode === 'off') return;
+  const write = cfg.mode === 'apply' && !dryRun;
   try {
-    // Most recently updated first, capped like the queued-hold pass, so API load does not grow with the backlog.
+    // Only issues touched in the last 24 h (the listing already has updatedAt), newest first. No extra listing calls.
     const updatedMs = (i) => Date.parse(i.updatedAt || i.createdAt) || 0;
-    const open = issues.filter((i) => OPEN_STATUSES.includes(i.status) && !trackingOnly(i))
-      .sort((a, b) => updatedMs(b) - updatedMs(a)).slice(0, RETRY_CAP_MAX_ISSUES_SCANNED);
+    const open = issues.filter((i) => OPEN_STATUSES.includes(i.status) && !trackingOnly(i) &&
+      updatedMs(i) >= nowMs - RETRY_CAP_WINDOW_MS).sort((a, b) => updatedMs(b) - updatedMs(a));
+    rc.scanned = open.length;
+    const startedAt = Date.now();
+    let reads = 0;
+    const results = await mapLimit(open, READ_CONCURRENCY, async (issue) => {
+      const cached = commentCache.get(issue.id);
+      if (cached) { rc.cacheHits++; return cached; }
+      if (Date.now() - startedAt >= cfg.budgetMs) { rc.timeBudgetHit = true; return null; }
+      if (reads >= cfg.maxReads) { rc.readLimitHit = true; return null; }
+      reads++;
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
+      if (res) commentCache.set(issue.id, res);
+      return res;
+    });
+    rc.commentReads = reads;
     let keyReported = false;
-    const results = await mapLimit(open, READ_CONCURRENCY,
-      (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
     let stopped = false;
     for (const [index, issue] of open.entries()) {
       if (stopped) break;
@@ -983,11 +1028,14 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const events = retryCapEvents(issue, res.json, nowMs);
       if (events.length < RETRY_CAP_COUNT) continue;
       const label = issue.identifier || issue.id;
-      if (res.json.some((c) => !c?.deletedAt && typeof c?.body === 'string' && c.body.includes(RETRY_CAP_MARKER))) continue;
+      if (retryCapHasMarker(res.json)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
-      if (dryRun) { rc.held.push({ issueId: issue.id, reason: 'dry_run', count: events.length }); report.retryCapped.push(label); continue; }
+      rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
+      rc.count = rc.candidates.length;
+      if (!write) continue;
+      if (rc.capped.length >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
       if (!writerKey) {
         if (!keyReported) { fail('writer credential required'); keyReported = true; }
@@ -1003,17 +1051,72 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       const patched = await call('PATCH', route, { status: 'blocked',
-        comment: retryCapComment(events.length, latest.metadata?.recovery?.reason) }).catch(() => null);
+        comment: retryCapComment(events.length, latest.metadata?.recovery?.reason, current.status) }).catch(() => null);
       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
         fail(patched ? `HTTP ${patched.statusCode}` : 'request failed');
         if (patched?.statusCode === 401 || patched?.statusCode === 403) stopped = true;
         continue;
       }
-      rc.capped.push({ issueId: issue.id, count: events.length });
+      rc.capped.push({ issueId: issue.id, count: events.length, priorStatus: current.status });
       report.retryCapped.push(label);
     }
   } catch (error) {
     rc.error = String(error?.message || error).slice(0, 200);
+  }
+}
+
+// Undo for the retry cap: finds blocked issues carrying the marker comment and restores the status recorded in it
+// (prior_status=...). Dry run unless apply is true. Never touches an issue that is no longer blocked, whose marker has no
+// valid prior status, or that is execution-locked. Posts one "[retry-cap I87 undo]" comment, which does not re-arm the cap.
+export async function runRetryCapUndo({ report, issues, call, apply, writerKey, estopFile }) {
+  const un = report.retryCapUndo = { apply: Boolean(apply), candidates: [], restored: [], held: [], failures: [], commentReads: 0, readLimitHit: false };
+  try {
+    const blocked = issues.filter((i) => i.status === 'blocked');
+    const list = blocked.slice(0, RETRY_CAP_UNDO_MAX_READS);
+    un.readLimitHit = blocked.length > list.length;
+    un.commentReads = list.length;
+    const results = await mapLimit(list, READ_CONCURRENCY,
+      (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
+    let keyReported = false;
+    let stopped = false;
+    for (const [index, issue] of list.entries()) {
+      if (stopped) break;
+      const res = results[index];
+      if (res?.statusCode !== 200 || !Array.isArray(res.json)) continue;
+      const marker = res.json.filter((c) => !c?.deletedAt && typeof c?.body === 'string' && c.body.includes(RETRY_CAP_MARKER));
+      if (!marker.length) continue;
+      const label = issue.identifier || issue.id;
+      const latest = marker.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
+      const prior = /\[retry-cap I87\]\s+prior_status=([a-z_]+)/.exec(latest.body)?.[1];
+      if (!prior || prior === 'blocked' || !OPEN_STATUSES.includes(prior)) { un.held.push({ issueId: issue.id, reason: 'no_valid_prior_status' }); continue; }
+      const undone = res.json.some((c) => !c?.deletedAt && typeof c?.body === 'string' && c.body.includes(RETRY_CAP_UNDO_MARKER) &&
+        Date.parse(c.createdAt) >= Date.parse(latest.createdAt));
+      if (undone) { un.held.push({ issueId: issue.id, reason: 'already_undone' }); continue; }
+      un.candidates.push({ issueId: issue.id, identifier: label, restoreTo: prior });
+      if (!apply) continue;
+      const fail = (reason) => un.failures.push({ issueId: issue.id, reason });
+      if (!writerKey) {
+        if (!keyReported) { fail('writer credential required'); keyReported = true; }
+        continue;
+      }
+      if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const fresh = await call('GET', route).catch(() => null);
+      const current = fresh?.json?.issue ?? fresh?.json;
+      if (fresh?.statusCode !== 200 || current?.id !== issue.id) { fail('issue_state_unavailable'); continue; }
+      if (current.status !== 'blocked') { un.held.push({ issueId: issue.id, reason: 'no_longer_blocked' }); continue; }
+      if (current.executionLockedAt || current.checkoutRunId || current.executionRunId) { un.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
+      const patched = await call('PATCH', route, { status: prior,
+        comment: `${RETRY_CAP_UNDO_MARKER} The retry-cap block was undone by the board; status restored to ${prior}.` }).catch(() => null);
+      if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+        fail(patched ? `HTTP ${patched.statusCode}` : 'request failed');
+        if (patched?.statusCode === 401 || patched?.statusCode === 403) stopped = true;
+        continue;
+      }
+      un.restored.push({ issueId: issue.id, identifier: label, restoredTo: prior });
+    }
+  } catch (error) {
+    un.error = String(error?.message || error).slice(0, 200);
   }
 }
 
@@ -1397,6 +1500,11 @@ export async function sweepOnce(options = {}) {
   };
   const reopenedThisSweep = new Set();
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
+  // --retry-cap-undo: a separate one-shot. Nothing else in the sweep runs, so no other write can happen.
+  if (options.retryCapUndo) {
+    await runRetryCapUndo({ report, issues: open, call, apply: options.retryCapUndoApply === true, writerKey, estopFile: options.estopFile });
+    return report;
+  }
   report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
     .map(({ id }) => id);
   const staleCanaryIds = new Set(report.staleCanaryCandidates);
@@ -1590,8 +1698,10 @@ export async function sweepOnce(options = {}) {
     report.staleLocks.error = String(error?.message || error).slice(0, 200);
   }
 
-  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options });
-  await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs });
+  // Comments read earlier in this sweep, reused by the retry-cap pass so the same issue is not read twice.
+  const commentCache = new Map();
+  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
@@ -2648,6 +2758,11 @@ export function parseSweeperArgs(argv) {
   const explicitDry = argv.includes('--dry-run');
   const defaultedToPreview = !explicitDry && !daemon && !apply && !applyUsageRetry;
   const dryRun = explicitDry || defaultedToPreview;
+  if (argv.includes('--retry-cap-undo')) {
+    // Undo is its own one-shot: dry run unless --apply, and --apply never enables the normal proven-close writes.
+    return { dryRun: true, defaultedToPreview: false, forceDigest: false, applyUsageRetry: false, applyProvenClose: false,
+      closeOnly: false, retryCapUndo: true, retryCapUndoApply: apply };
+  }
   return {
     dryRun,
     defaultedToPreview,
@@ -2673,9 +2788,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       // A one-shot run with no action flag only previews. Say so, so a timer that drops its flag is noticed.
       console.warn(`[paperclip-sweeper] no action flag given; running a preview (dry run). ${ACTION_FLAG_HINT}`);
     }
+    if (sweepOptions.retryCapUndo) {
+      // One-shot undo: print its own result and skip the healthcheck ping (this is a manual run).
+      return sweepOnce(sweepOptions)
+        .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ retryCapUndo: r.retryCapUndo })}`))
+        .catch((err) => { console.error('[paperclip-sweeper] error:', err.message); process.exitCode = 1; });
+    }
     let failed = false;
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);

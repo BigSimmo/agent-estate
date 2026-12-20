@@ -3,11 +3,11 @@ import test from 'node:test';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkHubUrl, decideRelay, readMarker, relayOnce, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
+import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, decideRelay, readMarker, relayOnce, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
 import { readEstop } from './paperclip-ops-common.mjs';
 
 const NOW = Date.parse('2026-12-20T00:00:00Z');
-const stoppedHub = { ok: true, stopped: true, corrupt: false, reason: 'synthetic stop' };
+const stoppedHub = { stopped: true, corrupt: false, effective_expiry: null, server_time: '2026-12-20T00:00:00Z' };
 const clearHub = { ok: true, stopped: false, corrupt: false };
 const none = { exists: false, by: null, active: false };
 const relayMarker = { exists: true, by: 'hub-relay', active: true };
@@ -23,13 +23,13 @@ const run = (file, fetchImpl, extra = {}) => relayOnce({ env: {}, file, nowMs: N
 test('decide: a hub stop is mirrored', () => {
   const d = decideRelay({ hub: stoppedHub, marker: none, nowMs: NOW });
   assert.equal(d.action, 'stop');
-  assert.equal(d.reason, 'hub-estop: synthetic stop');
+  assert.equal(d.reason, 'hub-estop');
 });
 
 test('decide: corrupt hub state is treated as a stop', () => {
   const d = decideRelay({ hub: { stopped: false, corrupt: true }, marker: none, nowMs: NOW });
   assert.equal(d.action, 'stop');
-  assert.match(d.reason, /corrupt/);
+  assert.equal(d.reason, 'hub-estop');
 });
 
 test('decide: hub clear removes only a hub-relay marker', () => {
@@ -60,10 +60,20 @@ test('decide: expiry is passed through only when in the future', () => {
   assert.equal(decideRelay({ hub: stoppedHub, marker: none, nowMs: NOW }).expiresAt, null);
 });
 
-test('reason is sanitised and capped at 150 characters', () => {
+test('the reason is fixed: any hub-supplied reason text is ignored, and the default URL is the public state path', () => {
   assert.equal(sanitiseReason('a\u0000b\n\nc   d'), 'a b c d');
   const d = decideRelay({ hub: { ...stoppedHub, reason: 'x'.repeat(500) }, marker: none, nowMs: NOW });
-  assert.equal(d.reason, `hub-estop: ${'x'.repeat(150)}`);
+  assert.equal(d.reason, 'hub-estop');
+  assert.equal(DEFAULT_HUB_ESTOP_URL, 'https://edge.joshsimpson.me/api/estop/state');
+});
+
+test('run: the default request goes to /api/estop/state and the exact public shape is accepted', async (t) => {
+  const { file } = tmp(t);
+  let asked;
+  const r = await run(file, async (url) => { asked = String(url); return jsonResponse({ stopped: true, corrupt: false, effective_expiry: null, server_time: '2026-12-20T00:00:00Z' })(); });
+  assert.equal(asked, 'https://edge.joshsimpson.me/api/estop/state');
+  assert.deepEqual([r.action, r.applied], ['stop', true]);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).reason, 'hub-estop');
 });
 
 test('url: only https on the hub hosts, plus one env override', () => {
@@ -100,7 +110,7 @@ test('run: a hub stop writes the marker with by hub-relay and a future expiry', 
   assert.deepEqual([r.action, r.applied], ['stop', true]);
   const j = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(j.by, 'hub-relay');
-  assert.equal(j.reason, 'hub-estop: synthetic stop');
+  assert.equal(j.reason, 'hub-estop');
   assert.equal(j.expires_at, future);
 });
 
