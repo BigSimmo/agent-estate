@@ -89,6 +89,7 @@ const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
 let agentsMeDelayMs = 0;
+const agentStatus = new Map();
 const boardHits = { agents: 0, runs: 0 };
 
 async function withFakePaperclip(fn, beforeIssueReply) {
@@ -101,7 +102,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
       body = SEATS.includes(slug) ? { id: slug } : null;
     } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
       boardHits.agents++;
-      body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
+      body = SEATS.map((slug) => ({ id: slug, name: slug, status: agentStatus.get(slug) || 'idle' }));
     } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
       const pid = decodeURIComponent(url.pathname.split('/').pop());
       for (const [runId] of registeredRuns) {
@@ -1622,4 +1623,21 @@ test('PAPERCLIP_PC_GLOBAL_WIP raises the PC job limit; bad values keep the defau
   } finally {
     if (prev === undefined) delete process.env.PAPERCLIP_PC_GLOBAL_WIP; else process.env.PAPERCLIP_PC_GLOBAL_WIP = prev;
   }
+});
+
+test('an agent marked error after a failed run is still claimed; a paused agent is not', async () => {
+  try {
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'error');
+      runProjects.set('err-1', { projectId: 'proj-err-1' });
+      assert.equal((await register(call, 'codex', 'err-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'err-1');
+    });
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'paused');
+      runProjects.set('pause-1', { projectId: 'proj-pause-1' });
+      assert.equal((await register(call, 'codex', 'pause-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    });
+  } finally { agentStatus.clear(); }
 });
