@@ -141,22 +141,50 @@ async function paged(path, token) {
   return out;
 }
 
-export async function main(env = process.env) {
-  const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
-  if (!token || !repo || !number) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER; refusing'); return 1; }
-  const config = loadConfig();
-  const pr = await call('GET', `/repos/${repo}/pulls/${number}`, token);
-  const files = [];
-  for (const f of await paged(`/repos/${repo}/pulls/${number}/files`, token)) {
-    files.push(f.filename);
-    if (f.previous_filename) files.push(f.previous_filename);
+// Evaluates one PR and posts the status. Posts `pending` first (as soon as the head sha is known) so a stale
+// success cannot survive a failed re-evaluation; on any later API error it tries to post `failure` and rethrows.
+export async function processPr({ repo, number, token, config, api }) {
+  const post = (sha, state, description) =>
+    api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
+  const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
+  const head = pr.head?.sha;
+  if (!head) throw new Error(`PR #${number} has no head sha`);
+  try {
+    await post(head, 'pending', 'evaluating');
+    const files = [];
+    for (const f of await api.paged(`/repos/${repo}/pulls/${number}/files`, token)) {
+      files.push(f.filename);
+      if (f.previous_filename) files.push(f.previous_filename);
+    }
+    const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
+    const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
+    const result = evaluate({ pr, files, comments, reviews, config });
+    console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
+    await post(head, result.state, result.description);
+    return result;
+  } catch (e) {
+    try { await post(head, 'failure', 'guard-review evaluation error; re-run or re-comment'); } catch { /* already failing */ }
+    throw e;
   }
-  const comments = await paged(`/repos/${repo}/issues/${number}/comments`, token);
-  const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`, token);
-  const result = evaluate({ pr, files, comments, reviews, config });
-  console.log(`PR #${number} head ${pr.head.sha}: ${result.state} (${result.description})`);
-  await call('POST', `/repos/${repo}/statuses/${pr.head.sha}`, token, { state: result.state, context: CONTEXT, description: result.description });
-  return 0;
+}
+
+export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }) {
+  const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
+  const scan = argv.includes('--scan');
+  if (!token || !repo || !(number || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan; refusing'); return 1; }
+  const config = loadConfig();
+  if (!scan) {
+    await processPr({ repo, number, token, config, api });
+    return 0;
+  }
+  // Scheduled scan: re-evaluate every open PR; one failing PR does not stop the others, but the run fails.
+  const open = await api.paged(`/repos/${repo}/pulls?state=open`, token);
+  let failed = 0;
+  for (const p of open) {
+    try { await processPr({ repo, number: p.number, token, config, api }); }
+    catch (e) { failed++; console.error(`PR #${p.number}: fail closed: ${e.message}`); }
+  }
+  return failed ? 1 : 0;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

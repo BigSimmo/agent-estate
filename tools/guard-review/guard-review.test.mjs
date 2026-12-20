@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -76,3 +76,68 @@ test('guard list catches the real guard files', () => {
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
 });
+
+// ---- I/O paths with a fake GitHub API (synthetic) ----
+const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null } = {}) => {
+  const posts = [];
+  const api = {
+    async call(method, path, _t, body) {
+      if (method === 'POST') { posts.push({ path, ...body }); return {}; }
+      const m = /\/pulls\/(\d+)$/.exec(path);
+      if (m) return prs[m[1]];
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    async paged(path) {
+      if (failOn && path.includes(failOn)) throw new Error(`GET ${path} -> 500`);
+      if (path.endsWith('/files')) return files.map((filename) => ({ filename }));
+      if (path.endsWith('/comments')) return comments;
+      if (path.endsWith('/reviews')) return reviews;
+      if (path.includes('/pulls?state=open')) return Object.keys(prs).map((n) => ({ number: Number(n) }));
+      throw new Error(`unexpected paged ${path}`);
+    },
+  };
+  return { api, posts };
+};
+const quiet = (fn) => async (...a) => { const l = console.log, e = console.error; console.log = console.error = () => {}; try { return await fn(...a); } finally { console.log = l; console.error = e; } };
+const env = { GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r' };
+
+test('pending is posted first, then the final state', quiet(async () => {
+  const { api, posts } = fakeApi();
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api });
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
+  assert.ok(posts.every((p) => p.path === `/repos/o/r/statuses/${HEAD}` && p.context === 'guard-review'));
+}));
+test('fetch error after head known posts failure then rethrows', quiet(async () => {
+  const { api, posts } = fakeApi({ failOn: '/comments' });
+  await assert.rejects(processPr({ repo: 'o/r', number: 7, token: 't', config, api }), /500/);
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
+  assert.match(posts[1].description, /evaluation error/);
+}));
+test('deleted approval comment: re-evaluation without it fails (was success)', quiet(async () => {
+  const approval = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const before = fakeApi({ comments: [approval] });
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: before.api });
+  assert.equal(before.posts.at(-1).state, 'success');
+  const after = fakeApi({ comments: [] });
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: after.api });
+  assert.deepEqual(after.posts.map((p) => p.state), ['pending', 'failure']);
+}));
+test('workflow triggers: no pull_request_review, has deleted + schedule', async () => {
+  const { readFileSync } = await import('node:fs');
+  const y = readFileSync(new URL('../../.github/workflows/guard-review.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(y, /^\s*pull_request_review:/m);
+  assert.match(y, /types: \[created, edited, deleted\]/);
+  assert.match(y, /schedule:/);
+});
+test('scan mode evaluates every open PR and fails the run if one errors', quiet(async () => {
+  const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
+  const ok = fakeApi({ prs });
+  assert.equal(await main(env, ['--scan'], ok.api), 0);
+  assert.equal(ok.posts.filter((p) => p.state === 'pending').length, 2);
+  const bad = fakeApi({ prs, failOn: '/reviews' });
+  assert.equal(await main(env, ['--scan'], bad.api), 1);
+  assert.equal(bad.posts.filter((p) => p.state === 'failure').length, 2);
+}));
+test('main refuses without PR_NUMBER and without --scan', quiet(async () => {
+  assert.equal(await main(env, [], fakeApi().api), 1);
+}));

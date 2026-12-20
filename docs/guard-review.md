@@ -7,6 +7,10 @@
 
 How to approve: the PR body declares `AUTHOR-AGENT: <name>`. A different agent comments `REVIEW: APPROVE <head sha>` and, on its own line, `REVIEWER: <name>` (must differ from the author agent). The comment author must be OWNER, MEMBER or COLLABORATOR. A formal GitHub review in state APPROVED on the exact head sha from a different login also counts. A comment from a different GitHub login than the PR author needs no declarations.
 
+Triggers: `pull_request_target` (push/open/edit), `issue_comment` (created, edited, deleted, so removing an approval re-evaluates) and a 15-minute `schedule` that re-scans every open PR. There is deliberately no `pull_request_review` trigger: that event runs the workflow file from the PR head, so a PR could rewrite the workflow and post its own success. Formal APPROVED reviews still count; they are picked up at the next comment, push or scheduled scan. Each evaluation first posts `pending`, then success/failure; if the evaluation errors it posts `failure` so a stale success cannot survive.
+
+Limit: any workflow in a same-repo PR can post a status with the same name, so this is an accident guard (like ai-rules' honour names), not a forgery guard; the schedule re-posts the real result.
+
 The guard-file list lives in `tools/guard-review/guard-review.config.json`. The workflow runs the script from the default branch only and never runs PR code.
 
 Tests: `node --test tools/guard-review/guard-review.test.mjs`.
