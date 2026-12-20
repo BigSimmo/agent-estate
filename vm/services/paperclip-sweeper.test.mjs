@@ -2258,3 +2258,39 @@ test('spend meter refuses a fetched issue that is not the verified hub', async (
     spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
   assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
 });
+
+test('spend meter writes the document on a closed hub returned in a wrapped shape', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const hub = { id: 'hub', identifier: 'JOSA-770', title: 'Automation Hub', status: 'done', projectId: 'ops' };
+  const docRoute = '/api/issues/hub/documents/spend-meter-2026-12-20';
+  let saved = null;
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { issue: hub },
+    [docRoute]: ({ method }, body) => {
+      if (method === 'PUT') { saved = body; return { statusCode: 200 }; }
+      return saved ? { key: 'spend-meter-2026-12-20', body: saved.body } : { statusCode: 404 };
+    },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { statusCode: 404 },
+  });
+  const report = await sweepOnce({ ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }), notify: () => ({ sent: true }) });
+  assert.equal(report.spendError, undefined);
+  assert.ok(writes().some(([method, url]) => method === 'PUT' && url === docRoute));
+  assert.match(saved.body, /<!-- spend-cap-aud=60 -->/);
+});
+
+test('spend meter fails closed when the hub lookup returns 404', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { statusCode: 404 },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved', latestRevisionId: 'r1' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
+  assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
+});

@@ -2022,7 +2022,8 @@ export async function sweepOnce(options = {}) {
       let hub = issues.find(isHub);
       if (!hub) {
         const fetched = await call('GET', `/api/issues/${encodeURIComponent(spendIssueId)}`).catch(() => null);
-        if (fetched?.statusCode === 200 && isHub(fetched.json)) hub = fetched.json;
+        const body = fetched?.statusCode === 200 ? fetched.json?.issue ?? fetched.json : null;
+        if (isHub(body)) hub = body;
       }
       if (!hub) throw new Error('Spend meter requires the verified Automation Hub issue');
       const meter = await collectSpend(nowMs, options.spendReaders ?? spendReaders(), options.spendFetch);
