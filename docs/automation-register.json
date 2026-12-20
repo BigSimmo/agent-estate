@@ -225,7 +225,7 @@
       "evidence": "Worker /health inboxDrainCompletedAt, observed by the sweeper",
       "status": "active",
       "undo": "Roll back josh-edge-hub to the previous Worker version",
-      "source": "BigSimmo/cloudflare-edge-hub src/index.ts scheduled handler"
+      "source": "BigSimmo/edge-platform src/index.ts scheduled handler"
     },
     {
       "id": "paperclip-sweeper",

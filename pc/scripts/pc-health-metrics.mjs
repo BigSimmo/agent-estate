@@ -3,7 +3,7 @@
 // Gathers: disk free (system drive and D: when present; the tighter drive is reported), CPU % (two os.cpus() samples
 // about a second apart), uptime, sleep state (from `powercfg /requests`) and helper versions (node, git, claude, codex,
 // gh via `--version`, 5 s each; missing = omitted). Builds the `metrics` object accepted by the hub's POST /api/checkin
-// (cloudflare-edge-hub src/pcMetrics.ts) and, only with --send, posts it as a normal host check-in.
+// (edge-platform src/pcMetrics.ts) and, only with --send, posts it as a normal host check-in.
 //
 // Default is --dry-run: prints the JSON body and sends nothing.
 // The body holds numbers, one enum and short version strings. No usernames, no file paths, no powercfg process names.

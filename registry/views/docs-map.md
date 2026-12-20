@@ -37,15 +37,15 @@ the weekly registry run reports areas that are overdue, missing or behind the co
 Each system repository's AGENTS.md, which every coding agent reads first.
 
 - [agent-estate/AGENTS.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/AGENTS.md) - agent-instructions
-- [cloudflare-edge-hub/AGENTS.md](https://github.com/BigSimmo/cloudflare-edge-hub/blob/HEAD/AGENTS.md) - agent-instructions
+- [edge-platform/AGENTS.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/AGENTS.md) - agent-instructions
 - [josh-mcp-gateway/AGENTS.md](https://github.com/BigSimmo/josh-mcp-gateway/blob/HEAD/AGENTS.md) - agent-instructions
 - [clinical-rag-mcp/AGENTS.md](https://github.com/BigSimmo/clinical-rag-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [outlook-local-mcp/AGENTS.md](https://github.com/BigSimmo/outlook-local-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [zotero-local-mcp/AGENTS.md](https://github.com/BigSimmo/zotero-local-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [cloud-docling-mcp/AGENTS.md](https://github.com/BigSimmo/cloud-docling-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [openclaw-pc-integrations/AGENTS.md](https://github.com/BigSimmo/openclaw-pc-integrations/blob/HEAD/AGENTS.md) - agent-instructions
-- [openclaw-backups-enc/AGENTS.md](https://github.com/BigSimmo/openclaw-backups-enc/blob/HEAD/AGENTS.md) - agent-instructions
-- [openclaw-hermes-config-backups/AGENTS.md](https://github.com/BigSimmo/openclaw-hermes-config-backups/blob/HEAD/AGENTS.md) - agent-instructions
+- [agent-backups/AGENTS.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/AGENTS.md) - agent-instructions
+- [agent-backups/hermes-config/AGENTS.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/AGENTS.md) - agent-instructions
 - [hermes-agent/AGENTS.md](https://github.com/BigSimmo/hermes-agent/blob/HEAD/AGENTS.md) - agent-instructions
 
 ## Agents: who does what
@@ -116,10 +116,10 @@ Hermes's own instructions, profile and the estate's Hermes pieces.
 
 The central hub: check-ins, health lights, Needs-you, inbox and the dashboard.
 
-- [cloudflare-edge-hub/HUB.md](https://github.com/BigSimmo/cloudflare-edge-hub/blob/HEAD/HUB.md) - guide (describes: `src`, `schema.sql`, `migrations`)
-- [cloudflare-edge-hub/CLOUD_MCP_SETUP.md](https://github.com/BigSimmo/cloudflare-edge-hub/blob/HEAD/CLOUD_MCP_SETUP.md) - runbook (describes: `cloudflare.config.ts`)
-- [cloudflare-edge-hub/AI_GATEWAY_ROUTING.md](https://github.com/BigSimmo/cloudflare-edge-hub/blob/HEAD/AI_GATEWAY_ROUTING.md) - guide
-- [cloudflare-edge-hub/IPHONE_SHORTCUT.md](https://github.com/BigSimmo/cloudflare-edge-hub/blob/HEAD/IPHONE_SHORTCUT.md) - guide
+- [edge-platform/HUB.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/HUB.md) - guide (describes: `src`, `schema.sql`, `migrations`)
+- [edge-platform/CLOUD_MCP_SETUP.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/CLOUD_MCP_SETUP.md) - runbook (describes: `cloudflare.config.ts`)
+- [edge-platform/AI_GATEWAY_ROUTING.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/AI_GATEWAY_ROUTING.md) - guide
+- [edge-platform/IPHONE_SHORTCUT.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/IPHONE_SHORTCUT.md) - guide
 
 ## Clinical library and search
 <a id="library-search"></a>
@@ -179,7 +179,7 @@ OpenClaw's managed rules, health checks and PC integrations.
 
 - [ai-rules/openclaw/README.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/openclaw/README.md) - guide (describes: `openclaw`)
 - [openclaw-pc-integrations/README.md](https://github.com/BigSimmo/openclaw-pc-integrations/blob/HEAD/README.md) - guide (describes: `pc_workflow.py`)
-- [openclaw-hermes-config-backups/README.md](https://github.com/BigSimmo/openclaw-hermes-config-backups/blob/HEAD/README.md) - guide
+- [agent-backups/hermes-config/README.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/README.md) - guide
 
 ## Paperclip task tracker
 <a id="paperclip"></a>
