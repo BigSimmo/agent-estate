@@ -53,6 +53,29 @@ export async function searchReach(cfg, redact) {
   return { check: "search-reach", status: missing.length ? "FAIL" : "PASS", detail: missing.length ? `missing=${missing.join(",")}` : "all sources present", counts };
 }
 
+// Counts every hit regardless of any `source` field. Returns null when the shape is unrecognised,
+// so the caller can fail closed instead of reading "no source" as "no hit".
+const NESTED = ["results", "items", "hits"];
+const GROUPED = ["results", "sources", "groups", "by_source", "grouped"];
+export function countAllHits(data) {
+  const nestedOf = (o) => NESTED.map((k) => o[k]).find(Array.isArray);
+  if (Array.isArray(data)) {
+    return data.reduce((n, item) => n + (isObj(item) && nestedOf(item) ? nestedOf(item).length : 1), 0);
+  }
+  if (!isObj(data)) return null;
+  const list = nestedOf(data);
+  if (list) return countAllHits(list);
+  const group = GROUPED.map((k) => data[k]).find(isObj);
+  if (!group) return null;
+  let n = 0;
+  for (const val of Object.values(group)) {
+    if (Array.isArray(val)) n += val.length;
+    else if (isObj(val) && nestedOf(val)) n += nestedOf(val).length;
+    else return null;
+  }
+  return n;
+}
+
 async function attachmentPrivacy(cfg, redact) {
   const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_ATTACH_CANARY_NAME", cfg.attach]]);
   if (miss.length) return fail("work-attachment-privacy", `missing env: ${miss.join(",")}`);
@@ -60,7 +83,8 @@ async function attachmentPrivacy(cfg, redact) {
   for (const [label, tool] of [["search", cfg.searchTool], ["library_search", cfg.libraryTool], ["memory_search", cfg.memoryTool]]) {
     const r = await query(cfg, redact, tool, cfg.attach);
     if (r.error) return fail("work-attachment-privacy", `${label}: ${r.error}`);
-    const n = Object.values(countBySource(r.data)).reduce((a, b) => a + b, 0);
+    const n = countAllHits(r.data);
+    if (n === null) return fail("work-attachment-privacy", `${label}: unrecognised response shape`);
     if (n > 0) leaks[label] = n;
   }
   const leaked = Object.keys(leaks);

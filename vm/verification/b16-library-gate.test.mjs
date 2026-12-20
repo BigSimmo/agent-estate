@@ -34,6 +34,7 @@ function fakeServer(b = {}) {
     const { name, arguments: args } = body.params;
     seen.push({ name, query: args.query, auth: req.headers["cf-access-client-id"] });
     if ((b.toolError ?? []).includes(name)) return rpc(res, body.id, { isError: true, content: [{ type: "text", text: SECRET_SNIPPET }] });
+    if (b.rawFor && b.rawFor[name] !== undefined && args.query === ATTACH) return rpc(res, body.id, text(b.rawFor[name]));
     if (name === "search_everywhere") {
       if (args.query === CANARY) {
         return rpc(res, body.id, text({ results: (b.reach ?? ALL).map((s) => ({ source: s, title: CANARY, snippet: SECRET_SNIPPET })) }));
@@ -174,4 +175,32 @@ test("save entry configured but round trip not implemented FAILs for real", asyn
     assert.equal(r.code, 1);
     assert.equal(checkOf(JSON.parse(r.stdout), "save-round-trip").status, "FAIL");
   });
+});
+
+test("attachment hit with no source field still FAILs the privacy check", async () => {
+  await withServer({ rawFor: { search_everywhere: { results: [{ title: ATTACH }] } } }, ["--json"], {}, (r) => {
+    assert.equal(r.code, 1);
+    const c = checkOf(JSON.parse(r.stdout), "work-attachment-privacy");
+    assert.equal(c.status, "FAIL");
+    assert.match(c.detail, /leak in search/);
+    assert.ok(!r.stdout.includes(ATTACH));
+  });
+});
+
+test("attachment hit in a bare array with no source FAILs", async () => {
+  await withServer({ rawFor: { memory_search: [{ name: ATTACH }] } }, ["--json"], {}, (r) => {
+    assert.equal(r.code, 1);
+    assert.equal(checkOf(JSON.parse(r.stdout), "work-attachment-privacy").status, "FAIL");
+  });
+});
+
+test("unrecognised response shape fails closed instead of PASS", async () => {
+  for (const raw of [{ results: "oops" }, { hello: "world" }, "plain string", 42]) {
+    await withServer({ rawFor: { library_search: raw } }, ["--json"], {}, (r) => {
+      assert.equal(r.code, 1);
+      const c = checkOf(JSON.parse(r.stdout), "work-attachment-privacy");
+      assert.equal(c.status, "FAIL");
+      assert.match(c.detail, /unrecognised response shape/);
+    });
+  }
 });
