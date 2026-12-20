@@ -25,7 +25,7 @@ for (const [name, flat] of [['spaces', flatSpaces], ['no spaces', flatNone], ['s
 test('already-good PEM, CRLF PEM, non-PEM and non-strings are handled', () => {
   assert.equal(normalizePem(pem), pem);
   assert.equal(normalizePem(pem.replace(/\n/g, '\r\n')), pem);
-  assert.equal(normalizePem('AGE-SECRET-KEY-1ABC'), 'AGE-SECRET-KEY-1ABC');
+  assert.equal(normalizePem('plain-non-pem-value'), 'plain-non-pem-value');
   assert.equal(normalizePem(undefined), undefined);
   const enc = '-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: X,Y\n\nQUJD\n-----END RSA PRIVATE KEY-----\n';
   assert.equal(normalizePem(enc), enc);
