@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inventory } from './attachment-inventory.mjs';
 import { compare, localListing } from './copy-verify.mjs';
-import { candidates } from './retention-list.mjs';
+import { candidates, cutoffMs } from './retention-list.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const md5 = s => createHash('md5').update(s).digest('hex');
@@ -95,4 +95,52 @@ test('file-tidy tools contain no delete path', () => {
   for (const f of ['listing.mjs', 'attachment-inventory.mjs', 'copy-verify.mjs', 'retention-list.mjs']) {
     assert.doesNotMatch(readFileSync(join(here, f), 'utf8'), /unlink|rmSync|rmdir|\brm\(|\.rm\b|Remove-Item|trash/i, f);
   }
+});
+
+test('copy-verify: duplicate keys are ambiguous gaps, never verified', () => {
+  const h = md5('q');
+  const r = compare([{ path: 'W/a.pdf', size: 1, md5: h }, { path: 'W/b.pdf', size: 1, md5: h }],
+    [{ path: 'w/A.pdf', size: 1, md5: h }, { path: 'W/a.pdf', size: 1, md5: h }, { path: 'W/b.pdf', size: 1, md5: h }]);
+  assert.deepEqual(r.rows.map(x => x.status), ['ambiguous-path', 'verified']);
+  const r2 = compare([{ path: 'x.pdf', size: 1, md5: h }, { path: 'X.pdf', size: 1, md5: h }], [{ path: 'x.pdf', size: 1, md5: h }]);
+  assert.equal(r2.counts['ambiguous-path'], 2);
+});
+
+test('copy-verify: null or empty remote size never matches a 0-byte file', () => {
+  const e = md5('');
+  for (const size of [null, '', undefined, -1, '1.5']) {
+    assert.equal(compare([{ path: 'z', size: 0, md5: e }], [{ path: 'z', size, md5: e }]).rows[0].status, 'mismatch-size');
+  }
+});
+
+test('copy-verify CLI: empty local folder is not success', () => {
+  const empty = mkdtempSync(join(tmpdir(), 'filetidy-empty-'));
+  const remoteFile = join(empty, '..', `remote-empty-${Date.now()}.json`);
+  writeFileSync(remoteFile, JSON.stringify([{ path: 'a', size: 1, md5: md5('a') }]));
+  const p = spawnSync(process.execPath, [join(here, 'copy-verify.mjs'), '--local-dir', empty, '--remote-json', remoteFile], { encoding: 'utf8' });
+  assert.equal(p.status, 2);
+});
+
+test('copy-verify CLI: an unreadable file never leaks its name to stdout or stderr', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const root = tree();
+  writeFileSync(join(root, 'Work', 'Secret-Name-Fake.pdf'), 'x');
+  chmodSync(join(root, 'Work', 'Secret-Name-Fake.pdf'), 0o000);
+  const remoteFile = join(root, '..', `remote-leak-${Date.now()}.json`);
+  writeFileSync(remoteFile, JSON.stringify([{ path: 'a', size: 1, md5: md5('a') }]));
+  const p = spawnSync(process.execPath, [join(here, 'copy-verify.mjs'), '--local-dir', root, '--remote-json', remoteFile], { encoding: 'utf8' });
+  assert.equal(p.status, 3);
+  assert.doesNotMatch(p.stdout + p.stderr, /Secret-Name-Fake|Work/);
+});
+
+test('retention cutoff clamps month ends and rejects bad months', () => {
+  assert.equal(new Date(cutoffMs(Date.UTC(2026, 2, 31), 1)).toISOString().slice(0, 10), '2026-02-28');
+  assert.equal(new Date(cutoffMs(Date.UTC(2028, 1, 29), 12)).toISOString().slice(0, 10), '2027-02-28');
+  for (const months of [-1, NaN, 1.5]) assert.throws(() => candidates([], { months }), /bad months/);
+});
+
+test('retention drops files that changed or vanished since verification', () => {
+  const now = Date.UTC(2026, 11, 20); const old = Date.UTC(2025, 0, 1);
+  const rows = ['same', 'edited', 'gone'].map(p => ({ path: p, size: 5, mtimeMs: old, status: 'verified' }));
+  const stats = { same: { size: 5, mtimeMs: old }, edited: { size: 5, mtimeMs: old + 1 } };
+  assert.deepEqual(candidates(rows, { now, statOf: p => stats[p] ?? null }).map(r => r.path), ['same']);
 });

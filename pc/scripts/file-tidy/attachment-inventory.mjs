@@ -2,7 +2,7 @@
 // Never opens or reads a file. Prints lane names, counts and sizes; never file names.
 // Usage: node attachment-inventory.mjs <root>
 import { pathToFileURL } from 'node:url';
-import { walk } from './listing.mjs';
+import { runCli, walk } from './listing.mjs';
 
 export function inventory(root, files = walk(root)) {
   const lanes = new Map();
@@ -18,7 +18,10 @@ export function inventory(root, files = walk(root)) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const root = process.argv[2];
-  if (!root) { console.error('usage: node attachment-inventory.mjs <root>'); process.exit(2); }
-  console.log(JSON.stringify(inventory(root), null, 2));
+  runCli(() => {
+    const root = process.argv[2];
+    if (!root) { console.error('usage: node attachment-inventory.mjs <root>'); return 2; }
+    console.log(JSON.stringify(inventory(root), null, 2));
+    return 0;
+  });
 }

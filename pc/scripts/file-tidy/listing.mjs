@@ -39,3 +39,17 @@ export function arg(argv, name, fallback) {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
 }
+
+// Sizes: only a non-negative integer or a digit-only string; anything else (null, '', -1) is null.
+export function strictSize(v) {
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 ? v : null;
+  if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+  return null;
+}
+
+// Run a CLI body; on any error print only the error code (paths in messages may be private).
+export async function runCli(body) {
+  let code;
+  try { code = await body(); } catch (e) { console.error(`error: ${e?.code ?? e?.name ?? 'unknown'} (details withheld: may contain private file names)`); code = 3; }
+  process.exit(code ?? 0);
+}
