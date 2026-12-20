@@ -255,6 +255,14 @@ test("flow: -Status and -Health use the right payloads", async () => {
   } finally { h.done(); }
 });
 
+test("ssh: with no key file (Tailscale SSH) offers no key, agent or default identity", () => {
+  const args = sshArgs({ HERMES_CLOUD_SSH_HOST: "hermes-cloud-pc-persistent.example.ts.net", HERMES_CLOUD_SSH_USER: "hermes", HERMES_CLOUD_SSH_KNOWN_HOSTS: "/etc/paperclip/hermes-cloud.known_hosts" });
+  assert.deepEqual(args.slice(-2), ["hermes@hermes-cloud-pc-persistent.example.ts.net", "/opt/data/bin/api-run"]);
+  assert.ok(!args.includes("-i"));
+  assert.ok(args.includes("PubkeyAuthentication=no") && args.includes("IdentityAgent=none"));
+  assert.ok(args.includes("StrictHostKeyChecking=yes") && args.includes("BatchMode=yes"));
+});
+
 test("args: PowerShell-style flags parse case-insensitively; unknown flags are rejected", () => {
   assert.deepEqual(parseArgs(["-From", "x y", "-Wait", "-Json", "-TimeoutSec", "450", "-NoFallback"]),
     { from: "x y", wait: true, json: true, timeoutsec: "450", nofallback: true });

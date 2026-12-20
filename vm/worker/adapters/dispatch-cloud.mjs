@@ -9,7 +9,9 @@
 //   dispatch-cloud.mjs -Health -Json                 tailnet /health check, then an SSH ping
 //
 // Differences from the PC copy, all deliberate:
-//   * its own SSH key (HERMES_CLOUD_SSH_KEY_FILE) and its own caller-identity key (HERMES_CALLER_KEY_FILE): never the PC's;
+//   * its own caller-identity key (HERMES_CALLER_KEY_FILE), never the PC's. SSH identity: Hermes Cloud runs Tailscale SSH,
+//     which authorises by the VM's tailnet identity, so normally no key is set and no key, agent or default identity is
+//     offered. HERMES_CLOUD_SSH_KEY_FILE is kept only for a plain-sshd target;
 //   * the inbox fallback (ask-cloud) is not ported: -AllowInboxFallback is ignored, a pre-admission failure is reported;
 //   * the ESTOP check reads the cloud ESTOP marker (PAPERCLIP_ESTOP_FILE / HERMES_FREEZE_DIR) and fails closed.
 // No secret is read into a log line or a receipt. The prompt, the reply and the keys are never echoed on stderr.
@@ -231,8 +233,10 @@ export function sshArgs(env = process.env) {
     "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "Compression=no", "-o", "GSSAPIAuthentication=no",
     "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
   ];
-  // The VM's own key only: never an agent, never a default identity from the service user's home.
+  // Never an agent and never a default identity from the service user's home. With no key file (Tailscale SSH, which
+  // authorises by tailnet identity) public-key auth is switched off; with one, only that key is offered.
   if (keyFile) args.push("-i", keyFile, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none");
+  else args.push("-o", "PubkeyAuthentication=no", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes");
   if (known) args.push("-o", `UserKnownHostsFile=${known}`, "-o", "StrictHostKeyChecking=yes");
   args.push(user ? `${user}@${host}` : host, REMOTE_COMMAND);
   return args;
