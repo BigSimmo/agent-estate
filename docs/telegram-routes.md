@@ -42,11 +42,11 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 
 **10. Hermes gateway.** Agents set the Bot API base URL for Hermes at `platforms.telegram.extra.base_url` (`HUB.md`). Hermes has a Telegram platform and tool preset (`hermes-agent/cli-config.yaml.example`). The adapter code was not read for this doc.
 
-**11. Comms MCP.** `servers/workers/josh-mcp-comms/src/index.ts` lists two channel ids and reports `sendingEnabled: false`.
+**11. Comms MCP.** `cloudflare-edge-hub/a13-c115/workers/mcp-comms/src/index.ts` lists two channel ids and reports `sendingEnabled: false`.
 
 ## Approval over Telegram
 
-The agent contract lets any chat Josh uses, Telegram included, carry his approval. Hard lines need his typed words naming the exact step. It never covers clearing ESTOP or resuming an agent (`ai-rules/AGENT-CONTRACT.md`). Older plans that removed or moved Telegram approval (`ai-rules/cloud/PLAN-HERMES-NO-TELEGRAM.md`, `PLAN-HERMES-OWNER-RELAY.md`) are history.
+The agent contract lets any chat Josh uses, Telegram included, carry his approval. Hard lines need his typed words naming the exact step. It never covers clearing ESTOP or resuming an agent (`ai-rules/AGENT-CONTRACT.md`). Older plans that removed or moved Telegram approval (`ai-rules/cloud/PLAN-HERMES-NO-TELEGRAM.md`, `PLAN-HERMES-OWNER-RELAY.md`) are history. Conflict to settle: `ai-rules/docs/AGENT-HANDBOOK.md` still calls Telegram a one-way emergency pager, while core-facts and the contract keep the approval routes; the handbook needs rewording.
 
 ## Not recorded
 

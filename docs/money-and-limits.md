@@ -15,12 +15,12 @@ What may be spent, how many jobs may run at once, how agents save tokens, and wh
 | Included subscriptions | Need no approval (including Supermemory Pro). | `ai-rules/global-rules.md` section 8 |
 | Other new paid spend | Needs Josh's yes, once per task, in his typed words, with the service, an estimate and a maximum. | `ai-rules/global-rules.md` section 8; `ai-rules/AGENT-CONTRACT.md` |
 | Paid model fallback | MiniMax only. No Anthropic pay-per-use unless Josh sets a cap first. Subagents get no paid fallback. | `ai-rules/global-rules.md` section 8 |
-| Billing guard (G17) | The shared MCP guard asks before billing, top-up or payment actions. | the B12 plan items (final plan of 19 Dec 2026) (plan item G17) |
+| Billing guard (G17) | The shared MCP guard asks before billing, top-up or payment actions. | master plan item G17 (plan page, not in this repo) |
 | Phase estimates | Every phase gets a token and money estimate. Stop for a check at 50% over either. An estimate grants no spending authority. | `ai-rules/AGENT-CONTRACT.md` (Work) |
 
 Billing or new spend beyond caps is a hard line: it waits for Josh's own typed words (`STANDING-DECISIONS.md`).
 
-Not recorded: any exact current balance, and a hard stop on Paperclip spend. The B12 plan lists a "runaway stop" and a per-task token budget (item F128, approved 19 Dec). The plan gives no acceptance test for it, and this repo holds no code for it.
+Not recorded: any exact current balance, and a hard stop on Paperclip spend. The master plan (B12 build; plan page, not in this repo) lists a "runaway stop" and a per-task token budget (item F128, approved 19 Dec). The plan gives no acceptance test for it, and this repo holds no code for it.
 
 ## Job and concurrency limits
 
@@ -39,7 +39,7 @@ Not recorded: any exact current balance, and a hard stop on Paperclip spend. The
 | Run budget clock | Starts at the lease grant, not when queued | `PAPERCLIP_LEASE_STARTED_AT` | `pc/adapters/run-budget.mjs` |
 | Per-agent `maxConcurrentRuns` | Set inside Paperclip per agent. The values are not recorded here. At the cap, new runs sit `queued` with cause `agent_at_capacity`. | Paperclip | `vm/services/paperclip-sweeper.mjs` reports only; see `docs/stale-lock-release.md` |
 
-Standing decision: PC limits stay where the PC can cope, 4 jobs at once as of 20 Dec. When the PC is full, jobs that do not need it go to a cloud agent first (`STANDING-DECISIONS.md`). Note the sidecar default of 2 differs from the 4 in that decision. Which value is live is not recorded; check the sidecar environment.
+Standing decision: PC limits stay where the PC can cope, 4 jobs at once as of 20 Dec. When the PC is full, jobs that do not need it go to a cloud agent first (`STANDING-DECISIONS.md`). The sidecar's code default is 2; the live VM was set to a PC cap of 4 and a per-project cap of 4 on 20 Dec (sidecar restart 16:49 AWST, recorded in the B6 build notes, not in this repo). Do not confuse this with the PC worker's poll slots, a separate setting whose default is also 4.
 
 The sidecar logs why runs were left unclaimed (for example `wip_pc_global_limit`, `wip_project_limit`). The latest counts are in `/worker-leases/drain-readiness` as `lastSkipReasons` (`docs/josa-996-queue-budget.md`).
 
@@ -60,4 +60,4 @@ Run usage: for PC-adapter runs the run record shows usage 0. Cost events, linked
 
 ## Planned, not built
 
-Items in the B12 plan (the B12 plan items (final plan of 19 Dec 2026)), none with an acceptance test recorded: per-agent token and cost tile (F11, F82), spend tile against caps (F19), subscriptions calendar (F59), budget-aware autonomy (F93), model ladder (F127), model switchboard (F201). Marked Drop: shared result cache (F126), provider fallback (F137).
+Master plan B12 items (plan page, not in this repo), none with an acceptance test recorded: per-agent token and cost tile (F11, F82), spend tile against caps (F19), subscriptions calendar (F59), budget-aware autonomy (F93), model ladder (F127), model switchboard (F201). Marked Drop: shared result cache (F126), provider fallback (F137).
