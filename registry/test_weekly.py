@@ -45,7 +45,7 @@ class WeeklyNudgeStateTests(unittest.TestCase):
 
     def test_least_access_runs_report_only(self):
         self.run_weekly()
-        calls = [line for line in self.calls.read_text(encoding="utf-8").splitlines() if "least-access" in line]
+        calls = [line for line in self.calls.read_text(encoding="utf-8").splitlines() if "build.py least-access" in line]
         self.assertEqual(len(calls), 1, calls)
         self.assertNotIn("--strict", calls[0])
         self.assertIn("least_access: exit 0", (self.out / "summary.txt").read_text(encoding="utf-8"))
