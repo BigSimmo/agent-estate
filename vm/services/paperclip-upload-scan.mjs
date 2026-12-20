@@ -10,10 +10,20 @@ const MAX_INFLATE_BYTES = 8 * 1024 * 1024;
 const TEXT_TYPE_RE = /^(?:text\/|application\/(?:json|xml|x-ndjson|csv|markdown|yaml|x-yaml)|[a-z]+\/[a-z.+-]*(?:json|xml|csv|markdown|yaml)$)/i;
 const TEXT_EXT_RE = /\.(?:txt|md|markdown|csv|tsv|json|ndjson|xml|yaml|yml|log|html?)$/i;
 
+// The whole body must be valid UTF-8 with no NUL byte, or it is not treated as text (Codex review of PR 293): a lossy
+// decode or a prefix-only check could forward bytes the filter never actually read.
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+function strictText(buf) {
+  if (buf.includes(0)) return null;
+  try { return STRICT_UTF8.decode(buf); } catch { return null; }
+}
 function looksLikeText(buf) {
-  const sample = buf.subarray(0, 8192);
-  for (const byte of sample) if (byte === 0) return false;
-  return true;
+  return strictText(buf) !== null;
+}
+// A declared charset other than UTF-8 / ASCII cannot be read faithfully here, so it is refused.
+function charsetSupported(contentType) {
+  const cs = /charset\s*=\s*"?([^";\s]+)/i.exec(String(contentType || ''))?.[1]?.toLowerCase();
+  return !cs || ['utf-8', 'utf8', 'us-ascii', 'ascii'].includes(cs);
 }
 
 function parseDisposition(value) {
@@ -172,16 +182,21 @@ export function scanUploadBody({
       if (p.filename || p.contentType.startsWith('application/') || (p.contentType && !p.contentType.startsWith('text/'))) {
         files.push({ filename: p.filename, contentType: p.contentType, body: p.body });
       } else {
-        texts.push(p.body.toString('utf8')); // an ordinary form field
+        const field = charsetSupported(p.contentType) ? strictText(p.body) : null; // an ordinary form field
+        if (field === null) reasons.push('text_not_utf8'); else texts.push(field);
       }
     }
   } else {
+    if (!charsetSupported(ct)) return refuse('attachment_unscannable', 'The upload declares a text encoding the filter cannot read', ['text_not_utf8']);
     files.push({ filename: meta[2] || meta[1], contentType: ct.split(';')[0].trim(), body: rawBody });
   }
 
   for (const file of files) {
     const kind = classifyFile(file);
-    if (kind === 'text') texts.push(file.body.toString('utf8'));
+    if (kind === 'text') {
+      const t = charsetSupported(file.contentType) ? strictText(file.body) : null;
+      if (t === null) reasons.push('text_not_utf8'); else texts.push(t);
+    }
     else if (kind === 'pdf') {
       const pdf = extractPdfText(file.body);
       texts.push(...pdf.texts);

@@ -998,7 +998,17 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await unreadable.json()).error, 'attachment_unscannable');
   assert.equal((await send(Buffer.from('%PDF-1.4\n/Encrypt 1 0 R\n'), 'application/pdf')).status, 422);
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /FlateDecode >>\nstream\nnot zlib\nendstream'), 'application/pdf')).status, 422);
+  // The whole text body must be valid UTF-8 (Codex review of PR 293): a NUL past the first 8 KB, invalid bytes, or a
+  // declared charset the filter cannot read are refused, not decoded lossily.
+  const lateNul = Buffer.concat([Buffer.from('a'.repeat(9000)), Buffer.from([0]), Buffer.from('Patient: Jane Citizen')]);
+  assert.equal((await send(lateNul, 'text/plain')).status, 422);
+  const badUtf8 = Buffer.concat([Buffer.from('notes '), Buffer.from([0xff, 0xfe, 0xc3])]);
+  assert.equal((await send(badUtf8, 'text/plain')).status, 422);
+  assert.equal((await send(Buffer.from('plain notes'), 'text/plain; charset=utf-16le')).status, 422);
+  const [mpBad, mpBadType] = multipart('notes.txt', 'text/plain', badUtf8);
+  assert.equal((await send(mpBad, mpBadType)).status, 422);
   assert.equal(received.length, before, 'refused uploads never reach upstream');
+  assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
   // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
   const off = await make({ uploads: false });
   assert.equal((await off(clean, 'application/pdf')).status, 422);
