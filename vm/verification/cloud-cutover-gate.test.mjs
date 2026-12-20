@@ -37,6 +37,7 @@ before(async () => {
     if (url.pathname === "/sidecar/status") {
       if (auth !== `Bearer ${WORKER_TOKEN}`) return json(res, 401, {});
       return json(res, 200, { ok: true, pcClaimsCloudAgents: cfg.pcClaims,
+        activeLeases: cfg.leaseProfile ? [...issues.keys()].map((issueId) => ({ issueId, agentSlug: "hermes-cloud", workerProfile: cfg.leaseProfile, lastHeartbeatAt: Date.now() })) : [],
         lastPoll: cfg.sidecarAt == null ? { pc: { at: Date.now() } } : { pc: { at: Date.now() }, "cloud:cloud": { at: cfg.sidecarAt ?? Date.now() } } });
     }
     if (url.pathname === "/pc/checkin") {
@@ -54,6 +55,13 @@ before(async () => {
       return json(res, 201, issues.get(id));
     }
     let m;
+    if ((m = url.pathname.match(/^\/api\/issues\/([^/]+)$/)) && req.method === "PATCH") {
+      const b = await readBody(req);
+      const i = issues.get(m[1]);
+      if (!i) return json(res, 404, {});
+      i.patched = b.status;
+      return json(res, 200, { ...i, status: b.status });
+    }
     if ((m = url.pathname.match(/^\/api\/issues\/([^/]+)$/)) && req.method === "GET") {
       const i = issues.get(m[1]);
       if (!i) return json(res, 404, {});
@@ -103,6 +111,8 @@ test("timeout", async () => {
   const r = await run(["--timeout-min", "0.01"]);
   assert.equal(r.code, 1);
   assert.match(r.stdout, /seat=hermes-cloud status=FAIL.*timeout/);
+  // Unfinished probes are cancelled on the board (Duet JOSA-1252 #12).
+  assert.ok([...issues.values()].length > 0 && [...issues.values()].every((i) => i.patched === "cancelled"));
 });
 
 test("missing GATE-OK", async () => {
@@ -353,4 +363,16 @@ test("cloudLeaseHeartbeat counts only cloud seats' leases", async () => {
   const st = { activeLeases: [{ agentSlug: "codex", lastHeartbeatAt: t + 9000 }, { agentSlug: "hermes-cloud", lastHeartbeatAt: t }] };
   assert.equal(cloudLeaseHeartbeat(st, ["hermes-cloud", "openclaw-cloud"]), t);
   assert.equal(cloudLeaseHeartbeat({ activeLeases: [{ agentSlug: "codex", lastHeartbeatAt: t }] }, ["hermes-cloud"]), null);
+});
+
+test("a probe leased to the PC worker profile fails even with a cloud origin marking (JOSA-1258)", async () => {
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  resetFixture({ leaseProfile: "pc", doneAfterMs: 1500 });
+  let r = await run([...args, "--poll-sec", "1"], env);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /leased to the PC worker profile/);
+  resetFixture({ leaseProfile: "cloud", doneAfterMs: 1500 });
+  r = await run([...args, "--poll-sec", "1"], env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
 });

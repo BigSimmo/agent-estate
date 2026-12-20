@@ -422,3 +422,22 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("retrying", self.run_cutover("undo").stderr)
         self.assertEqual(self.restart_log.read_text().count("restart paperclip-lease-sidecar"), before + 1)
         self.assertFalse(self.preflip().exists())
+
+    # Duet JOSA-1252 follow-ups.
+    def test_drill_reports_state_backup_and_warns_without_state_file(self):
+        result = self.run_cutover("drill")
+        self.assertIn("PAPERCLIP_SIDECAR_STATE_FILE is not set", result.stderr)
+        self.assertRegex(result.stderr, r"state backup: .*\.drillstate\..*\.tar sha256=[0-9a-f]{64}")
+
+    def test_undo_records_drain_state_first(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        err = self.run_cutover("undo").stderr
+        self.assertIn("drain before undo: inFlightAdmissions=0", err)
+
+    def test_undo_still_runs_when_drain_is_unreadable(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.env["CURL_EXIT"] = "7"
+        self.assertIn("drain before undo: unreadable", self.run_cutover("undo").stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
