@@ -4,7 +4,8 @@
 // --apply only CREATES: copies the file, or writes a .md note, under the lane root from config. If the target exists a
 // " (2)", " (3)" ... suffix is added. Nothing is ever deleted, moved or overwritten.
 // Exit codes: 0 ok / dry run, 1 refused (work lane rule or patient marker), 2 usage or config error.
-import { copyFileSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -36,16 +37,22 @@ export const sidecarContent = ({ tags, lane, noIndex }) => JSON.stringify({ tags
 // be checked; every other type (pdf, docx, images, UTF-16 text with NUL bytes...) is opaque. Never log the content.
 export const TEXT_EXTS = new Set(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.html', '.htm', '.xml', '.yaml', '.yml', '.log', '.rtf']);
 export const MAX_CHECK_BYTES = 5 * 1024 * 1024;
+// Decoding is strict: malformed UTF-8 or UTF-16 is 'unreadable-text', never checked with replacement characters.
+// A text result carries the exact screened bytes and their sha256, so callers publish those bytes, not a re-read.
+const strict = (enc, bytes) => { try { return new TextDecoder(enc, { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; } };
 export function inspectFile(file) {
   if (!TEXT_EXTS.has(path.extname(file).toLowerCase())) return { kind: 'opaque' };
   if (statSync(file).size > MAX_CHECK_BYTES) return { kind: 'too-large' };
   const buf = readFileSync(file);
-  const decoded = text => (text.includes('\0') ? { kind: 'unreadable-text' } : { kind: 'text', text }); // e.g. UTF-32 with a BOM
+  if (buf.length > MAX_CHECK_BYTES) return { kind: 'too-large' };
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  const decoded = text => (text === null || text.includes('\0') ? { kind: 'unreadable-text' } : { kind: 'text', text, bytes: buf, sha256 });
   // UTF-16 with a byte-order mark (common from Notepad and PowerShell) is decoded so markers are still seen.
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.length % 2 ? { kind: 'unreadable-text' } : decoded(buf.subarray(2).toString('utf16le'));
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) { if (buf.length % 2) return { kind: 'unreadable-text' }; const le = Buffer.from(buf.subarray(2)); le.swap16(); return decoded(le.toString('utf16le')); }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return decoded(strict('utf-16le', buf.subarray(2)));
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return decoded(strict('utf-16be', buf.subarray(2)));
   if (buf.includes(0)) return { kind: 'unreadable-text' };
-  return { kind: 'text', text: buf.toString('utf8') };
+  const start = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
+  return decoded(strict('utf-8', buf.subarray(start)));
 }
 
 export function frontMatter(plan, title, date) {
@@ -55,7 +62,8 @@ export function frontMatter(plan, title, date) {
 }
 
 // Create-only write. Returns the final path. Uses exclusive-create flags so an existing file can never be overwritten.
-export function applySave(plan, { title, file, text }) {
+// A file save writes the exact bytes that were screened (`bytes`), never a fresh copy of the source path.
+export function applySave(plan, { title, file, text, bytes }) {
   const dir = path.dirname(plan.targetPath);
   mkdirSync(dir, { recursive: true });
   for (let n = 1; n < 1000; n++) {
@@ -63,7 +71,8 @@ export function applySave(plan, { title, file, text }) {
     if (existsSync(target) || existsSync(sidecarOf(target))) continue;
     try {
       if (file) {
-        copyFileSync(file, target, constants.COPYFILE_EXCL);
+        if (!Buffer.isBuffer(bytes)) throw new Error('screened-bytes-required');
+        writeFileSync(target, bytes, { flag: 'wx' });
         writeFileSync(sidecarOf(target), sidecarContent(plan), { flag: 'wx' });
       } else {
         writeFileSync(target, `${frontMatter(plan, title, plan.name.slice(0, 10))}\n${text}\n`, { flag: 'wx' });
@@ -92,11 +101,11 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     try { config = loadLanesConfig(cfgPath); } catch (e) { if (v.apply || v.config) { err(`error: ${e.message}. Copy lanes.example.json to ${cfgPath} and edit it.`); return 2; } }
   }
   let fileText;
-  let fileKind = null;
+  let fileKind = null; let fileBytes = null;
   if (v.file) {
     let insp;
     try { insp = inspectFile(v.file); } catch { err('error: --file is not a readable file'); return 2; }
-    fileKind = insp.kind; fileText = insp.text;
+    fileKind = insp.kind; fileText = insp.text; fileBytes = insp.bytes;
     if (fileKind === 'opaque' || fileKind === 'unreadable-text') {
       const reason = 'contents cannot be checked for patient detail; save it by hand';
       err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1;
@@ -116,7 +125,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   const result = { mode: v.apply ? 'apply' : 'dry-run', ...plan };
   if (v.apply) {
     if (!plan.targetPath) { err(`error: no folder for lane "${plan.lane}" in ${cfgPath}`); return 2; }
-    try { result.created = applySave(plan, { title: v.title, file: v.file, text: v.text }); } catch (e) { err(`error: ${e.code ?? e.message}`); return 2; }
+    try { result.created = applySave(plan, { title: v.title, file: v.file, text: v.text, bytes: fileBytes }); } catch (e) { err(`error: ${e.code ?? e.message}`); return 2; }
   }
   out(v.json ? JSON.stringify(result) : [
     `${result.mode}: lane=${plan.lane} folder=${plan.folder} reason=${plan.reason}`, `name: ${plan.name}`, `tags: ${plan.tags.join(', ')}`,

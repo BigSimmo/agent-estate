@@ -16,6 +16,7 @@ import { SaveRefusal, planSave } from './save-lib.mjs';
 import { defaultConfigPath, inspectFile, loadLanesConfig, sidecarContent, sidecarOf } from './save-this.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
+const hashFile = file => { try { return sha(readFileSync(file)); } catch { return null; } };
 const sidecarsFile = journal => `${journal}.sidecars.json`;
 
 // Same item for plan and apply. Only files whose contents can be read and checked (source and patient markers) are
@@ -26,7 +27,7 @@ function itemFor(from, f) {
   const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f };
   let check = 'ok';
   const insp = inspectFile(from);
-  if (insp.kind === 'text') item.text = insp.text; else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text' || insp.kind === 'opaque') check = insp.kind;
+  if (insp.kind === 'text') { item.text = insp.text; item.sha256 = insp.sha256; } else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text' || insp.kind === 'opaque') check = insp.kind;
   return { item, check };
 }
 
@@ -53,7 +54,7 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
     let to = p.targetPath; let n = 1; const e = path.extname(to);
     while (existsSync(to) || existsSync(sidecarOf(to)) || taken.has(to)) to = `${p.targetPath.slice(0, p.targetPath.length - e.length)} (${++n})${e}`;
     taken.add(to);
-    entries.push({ ...base, action: 'move', to, lane: p.lane, name: path.basename(to), tags: p.tags, noIndex: p.noIndex, reason: p.reason });
+    entries.push({ ...base, action: 'move', to, lane: p.lane, name: path.basename(to), tags: p.tags, noIndex: p.noIndex, reason: p.reason, sha256: item.sha256 });
   }
   return { version: 1, createdAt: now().toISOString(), inbox, entries };
 }
@@ -92,6 +93,8 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     if (sc.check === 'too-large') throw bad('too-large-to-check');
     if (sc.check === 'unreadable-text') throw bad('unreadable-text');
     if (sc.check === 'opaque') throw bad('contents-not-checkable');
+    // The bytes must be the ones screened at plan time (size and mtime alone can be kept by a same-size rewrite).
+    if (typeof e.sha256 !== 'string' || sc.item.sha256 !== e.sha256) throw bad('source-content-changed');
     let p;
     try { p = planSave(sc.item, lanesConfig, now ?? (() => new Date(plan.createdAt))); } catch { throw bad('refused-on-recheck'); }
     if (p.refused) throw bad('patient-detail-on-recheck');
@@ -116,6 +119,14 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
   const record = s => ({ path: s.sidecar, sha256: s.sha256 });
   writeFileSync(companion, JSON.stringify({ version: 1, sidecars: [...prior, ...sidecars.map(record)] }, null, 2) + '\n', { mode: 0o600 });
   const results = runPlan({ actions: moves.map(e => ({ op: 'move', from: e.from, to: e.to })) }, safeCfg, { apply: true, journal, configPath: cfgFile, ...(now ? { now } : {}) });
+  // Bind what was published to what was screened: a source changed between the check and the move is caught here,
+  // and the whole batch is undone before any sidecar is written.
+  const changed = results.some((r, i) => r.status === 'done' && hashFile(moves[i].to) !== moves[i].sha256);
+  if (changed) {
+    const undo = undoJournal(journal, { apply: true, cfg: safeCfg, configPath: cfgFile });
+    const err = new Error(undo.some(u => u.status === 'refused') ? 'source-changed-during-move:undo-incomplete' : 'source-changed-during-move:undone');
+    err.results = results; throw err;
+  }
   results.forEach((r, i) => {
     if (r.status !== 'done') return;
     try { writeFileSync(sidecars[i].sidecar, sidecars[i].content, { flag: 'wx' }); } catch (err) { r.status = 'refused'; r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; }
@@ -172,7 +183,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   let lanes;
   try { lanes = loadLanesConfig(cfgPath); } catch (e) { err(`error: ${e.message}`); return 2; }
   if (v.undo) {
-    if (!v.inbox) { err('error: --undo takes --inbox <folder> (the same inbox the plan was made from) and --config <lanes.json>'); return 2; }
+    if (!v.inbox || !v.config) { err('error: --undo takes --inbox <folder> (the same inbox the plan was made from) and --config <lanes.json>'); return 2; }
     try {
       const res = undoApply(v.undo, lanes, { apply: !!v.apply, inbox: v.inbox });
       out(JSON.stringify({ mode: v.apply ? 'undo' : 'undo-dry-run', sidecars: res.sidecars, moves: res.moves.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));

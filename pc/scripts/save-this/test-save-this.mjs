@@ -1,11 +1,13 @@
 // Tests for "save this" and auto-file. Temp dirs and made-up names only.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { applySave } from './save-this.mjs';
 import { SaveRefusal, decideLane, makeName, makeTags, perthDate, planSave } from './save-lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -378,7 +380,9 @@ test('auto-file: a text file whose content has a patient marker is skipped at pl
   // hand-edit the plan to move it anyway: the apply-time content check refuses everything
   const ban = plan.entries.find(x => x.from.endsWith('banana bread recipe.txt'));
   const st = statSync(e.from);
-  plan.entries = [{ ...ban, from: e.from, size: st.size, mtimeMs: st.mtimeMs, to: join(dirname(ban.to), '2026-03-05 lunch ideas recipe.txt') }];
+  // with the real hash, so the hash check passes and the content re-check is what refuses
+  const realSha = createHash('sha256').update(readFileSync(e.from)).digest('hex');
+  plan.entries = [{ ...ban, from: e.from, size: st.size, mtimeMs: st.mtimeMs, sha256: realSha, to: join(dirname(ban.to), '2026-03-05 lunch ideas recipe.txt') }];
   writeFileSync(s.plan, JSON.stringify(plan));
   refusedWith(cli(AUTO, applyArgs(s), s.env), /patient-detail-on-recheck/);
   assert.ok(existsSync(e.from));
@@ -504,4 +508,51 @@ test('save-this --file: an opaque file with --lane work is refused and nothing i
     assert.equal(r.status, 1); assert.match(r.stderr, /contents cannot be checked for patient detail; save it by hand/);
   }
   for (const l of Object.values(lanes)) assert.equal(files(l).length, 0);
+});
+
+test('strict decoding: malformed UTF-8 (no NUL) is refused by save-this and skipped by auto-file', () => {
+  const { root, lanes, env } = setup();
+  const bad = join(root, 'notes.txt'); writeFileSync(bad, Buffer.from([0x62, 0x61, 0x6e, 0xc3, 0x28, 0x61, 0xff, 0x6e]));
+  const r = cli(SAVE, ['--title', 'Banana bread recipe', '--file', bad, '--apply'], env);
+  assert.equal(r.status, 1); assert.match(r.stderr, /cannot be checked/);
+  const bad16 = join(root, 'notes16.txt'); writeFileSync(bad16, Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x61, 0x00])); // lone surrogate
+  assert.equal(cli(SAVE, ['--title', 'Banana bread recipe', '--file', bad16, '--apply'], env).status, 1);
+  for (const l of Object.values(lanes)) assert.equal(readdirSync(l).length, 0);
+  const s = inboxSetup();
+  writeFileSync(join(s.inbox, 'banana muffin recipe.txt'), Buffer.from([0x61, 0xc3, 0x28]));
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const e = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana muffin recipe.txt'));
+  assert.equal(e.action, 'skip');
+});
+
+test('auto-file apply: a same-size, same-mtime content change after planning is refused (hash bound)', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.match(ban.sha256, /^[0-9a-f]{64}$/);
+  writeFileSync(ban.from, 'ZZZ');
+  // simulate a rewrite that keeps size and mtime: put the new mtime into the plan so only the hash differs
+  const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
+  for (const x of plan.entries) if (x.from === ban.from) x.mtimeMs = statSync(ban.from).mtimeMs;
+  writeFileSync(s.plan, JSON.stringify(plan));
+  refusedWith(cli(AUTO, applyArgs(s), s.env), /source-content-changed/);
+  assert.ok(existsSync(ban.from)); assert.ok(!existsSync(ban.to));
+});
+
+test('save-this applySave writes only screened bytes: a file save without them is refused', () => {
+  const { root, lanes } = setup();
+  const src = join(root, 'a.txt'); writeFileSync(src, 'banana');
+  const plan = planSave({ title: 'Banana bread recipe', ext: '.txt', file: 'a.txt' }, { lanes }, () => new Date('2026-03-05T01:00:00Z'));
+  assert.throws(() => applySave(plan, { title: 'x', file: src }), /screened-bytes-required/);
+  const out = applySave(plan, { title: 'x', file: src, bytes: Buffer.from('screened') });
+  assert.equal(readFileSync(out, 'utf8'), 'screened');
+});
+
+test('auto-file undo requires an explicit --config', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const journal = `${s.plan}.undo.jsonl`;
+  const r = cli(AUTO, ['--undo', journal, '--inbox', s.inbox, '--apply'], s.env); // SAVE_THIS_CONFIG is set, but not enough
+  assert.equal(r.status, 2); assert.match(r.stderr, /--config/);
 });
