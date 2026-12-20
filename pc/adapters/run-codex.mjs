@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { switchboardModel } from "./model-switchboard.mjs";
 import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import {
   checkAndAdvanceRoute,
@@ -22,9 +23,9 @@ import { codexSessionId, reportRunUsage } from "./run-usage.mjs";
 const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
   "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
-const DEFAULT_CODEX_MODEL = "gpt-6.2-sol";
+const DEFAULT_CODEX_MODEL = switchboardModel("codex", "default");
 // Preserve JOSA-636 installed routing for review and read-only tasks.
-const LIGHT_CODEX_MODEL = "gpt-6-luna";
+const LIGHT_CODEX_MODEL = switchboardModel("codex", "light");
 const DEFAULT_CODEX_REASONING_EFFORT = "medium";
 const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 

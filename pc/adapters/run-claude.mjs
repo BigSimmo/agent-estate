@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { switchboardModel } from "./model-switchboard.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
@@ -74,9 +75,10 @@ function resolveClaudeExe() {
   return "claude.exe";
 }
 
-const DEFAULT_CLAUDE_MODEL = "sonnet";
+const DEFAULT_CLAUDE_MODEL = switchboardModel("claude", "default");
 // Preserve JOSA-636 installed routing for review and read-only tasks.
-const LIGHT_CLAUDE_MODEL = "haiku";
+const LIGHT_CLAUDE_MODEL = switchboardModel("claude", "light");
+const SUBAGENT_CLAUDE_MODEL = switchboardModel("claude", "subagent");
 const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
@@ -272,7 +274,7 @@ if (!isPaperclipMode) {
   ]);
   const sessionId = selectsSession ? undefined : randomUUID();
   const cliArgs = sessionId ? ["--session-id", sessionId, ...forwardedArgs] : forwardedArgs;
-  const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
+  const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || SUBAGENT_CLAUDE_MODEL };
   const timeoutBudget = computeRemainingRunTimeoutMs({
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
