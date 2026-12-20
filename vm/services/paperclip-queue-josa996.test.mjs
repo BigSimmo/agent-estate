@@ -279,3 +279,12 @@ test('default limits: a registration waits 5 min for a slot and the task allowan
     assert.equal(s.reason, 'queue_unclaimed'); // not yet over the 30-min task allowance
   });
 });
+
+test('an env queue TTL above 5 min is still capped at 5 min', async () => {
+  await harness({ queueTtlMs: 600_000, maxQueueMs: undefined, maxQueueWaitMs: undefined }, async ({ register, poll, status, clock }) => {
+    assert.equal((await register('codex', 'cap', 'task-cap')).status, 202);
+    clock.now += 5 * 60_000 + 1_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'cap')).json.reason, 'queue_unclaimed');
+  });
+});
