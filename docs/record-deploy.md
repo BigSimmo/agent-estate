@@ -9,13 +9,15 @@ Add this as the **last step of every install** to the VM (`/opt/paperclip`) or t
 ```sh
 REPO=agent-estate          # repository the installed files came from
 SHA=<full commit sha>      # the exact commit you installed
-ID=$(gh api "repos/BigSimmo/$REPO/deployments" \
-  -f ref="$SHA" -f environment=production -F auto_merge=false -F 'required_contexts[]' \
-  -f description="installed on <vm|pc>: <short what>" --jq .id)
+WHAT="installed on <vm|pc>: <short what>"
+ID=$(jq -n --arg ref "$SHA" --arg d "$WHAT" \
+  '{ref:$ref, environment:"production", auto_merge:false, required_contexts:[], description:$d}' \
+  | gh api "repos/BigSimmo/$REPO/deployments" --input - --jq .id)
+[ -n "$ID" ] || { echo "deployment create failed; no status sent" >&2; exit 1; }
 gh api "repos/BigSimmo/$REPO/deployments/$ID/statuses" -f state=success -f environment=production
 ```
 
-On Windows PowerShell, set `$REPO`/`$SHA` the same way and run the same two `gh api` calls.
+On Windows PowerShell, write the same JSON body to a temp file and pass it with `--input <file>`; check the returned id is not empty before the status call. The body must send `required_contexts` as an empty JSON array, which `-f`/`-F` flags cannot do reliably.
 
 ## Rules
 
