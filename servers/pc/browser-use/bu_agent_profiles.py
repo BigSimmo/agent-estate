@@ -103,13 +103,17 @@ def local_profile_dir(agent_id, root=None, env=None, create=False):
     """Absolute per-agent directory under the root. Never shared, never the user's own browser profile."""
     aid = validate_agent_id(agent_id)
     base = _check_root(root if root is not None else default_root(env))
-    target = (base / aid).resolve()
-    if target.parent != base:  # symlink or traversal escape
+    raw_root = pathlib.Path(root if root is not None else default_root(env))
+    unresolved = base / aid
+    if os.path.islink(raw_root) or os.path.islink(unresolved):  # alias such as agent-a -> agent-b
+        raise AgentProfileError("profile directory must not be a symlink")
+    target = unresolved.resolve()
+    if target != base / aid:  # symlink or traversal escape
         raise AgentProfileError("profile directory escapes the configured root")
     if create:
         base.mkdir(parents=True, exist_ok=True)
         target.mkdir(mode=0o700, exist_ok=True)
-        if target.is_symlink() or target.resolve().parent != base:
+        if os.path.islink(target) or target.resolve() != base / aid:
             raise AgentProfileError("profile directory escapes the configured root")
     return target
 

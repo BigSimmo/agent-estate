@@ -64,6 +64,16 @@ class LocalDirTests(unittest.TestCase):
             with self.assertRaises(bap.AgentProfileError):
                 bap.local_profile_dir("agent-a", root)
 
+    def test_sibling_alias_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "agent-b"))
+            os.symlink(os.path.join(root, "agent-b"), os.path.join(root, "agent-a"))
+            with self.assertRaises(bap.AgentProfileError):
+                bap.local_profile_dir("agent-a", root)
+            with self.assertRaises(bap.AgentProfileError):
+                bap.local_profile_dir("agent-a", root, create=True)
+            self.assertEqual(bap.local_profile_dir("agent-b", root).name, "agent-b")
+
     def test_users_own_browser_profile_root_refused(self):
         with tempfile.TemporaryDirectory() as base:
             bad = os.path.join(base, "Google", "Chrome", "User Data")

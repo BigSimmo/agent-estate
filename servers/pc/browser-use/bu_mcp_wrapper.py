@@ -64,6 +64,7 @@ try:  # F168: BU_AGENT_ID selects this agent's own profile; no id keeps the shar
         PROFILE = os.environ.get("BU_PROFILE_NAME", "josh-shared")
 except _bap.AgentProfileError as _e:
     sys.exit(f"Refusing to start browser MCP: {_e}")
+AGENT_ID = _bap.resolve_agent_id(None)  # None keeps the unchanged shared-profile behaviour
 DEFAULT_TIMEOUT = int(os.environ.get("BU_DEFAULT_TIMEOUT", "15"))
 CALL_TIMEOUT = float(os.environ.get("BU_WRAP_CALL_TIMEOUT", "150"))
 START_TIMEOUT = float(os.environ.get("BU_WRAP_START_TIMEOUT", "120"))
@@ -97,6 +98,9 @@ if "_bu_wrap_orig_srd" not in globals():
         except Exception:
             pass
     def start_remote_daemon(name="remote", profileName=None, **kw):
+        if {AGENT_ID!r} is not None:
+            if kw.get("profileId") or (profileName is not None and profileName != "{PROFILE}"):
+                raise RuntimeError("Refusing: this agent may only use its own profile {PROFILE}; explicit profileName/profileId is not allowed when an agent id is set.")
         if profileName is None and not kw.get("profileId"):
             profileName = "{PROFILE}"
         kw.setdefault("timeout", {DEFAULT_TIMEOUT})
