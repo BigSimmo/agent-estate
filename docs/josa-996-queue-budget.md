@@ -62,6 +62,15 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
 10. **No board reads when no PC slot is free (20 Dec 2026).** Per-run issue/project reads were already skipped when
     the PC global limit is full; the PC scan now also skips the todo/wakeup candidate fetch in that case. Project
     reads are cached per scan by project id.
+11. **Skip-reason summary (20 Dec 2026).** When a scan leaves queued remote runs unclaimed, the sidecar counts why
+    (`wip_pc_global_limit`, `wip_project_limit`, `wip_repo_limit`, `wip_cloud_lane_limit`, `wip_openclaw_local_limit`,
+    `agent_not_ready`, `board_not_ready`, `issue_lease_held`) and logs one line at most every 60 s:
+    `[sidecar] unclaimed queued=N reasons={...} activePc=X/Y`. Counts only, no ids. The latest scan's counts are also
+    in `/worker-leases/drain-readiness` as `lastSkipReasons`.
+12. **Queue budgets survive a restart (20 Dec 2026).** The per-task wait map is saved beside the state file as
+    `<state>.queue-waits.json` (atomic temp+rename, at most every 5 s on change, flushed at shutdown), loaded at boot
+    and pruned like the in-memory map. A missing file starts empty; a corrupt one starts empty and logs once. A
+    restart therefore no longer gives a retrying job a fresh 30-min budget or a duplicate alert.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`
