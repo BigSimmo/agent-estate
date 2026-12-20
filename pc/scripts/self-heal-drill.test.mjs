@@ -186,3 +186,18 @@ test('result file shape and exit code with all-safe', async () => {
   assert.equal(r.lines.filter(l => /^PASS /.test(l)).length, 4);
   assert.ok(!Object.values(r.files).join('').includes(TOKEN));
 });
+
+test('a lost response to the failing check-in still triggers cleanup (the hub may have applied it)', async () => {
+  const hub = fakeHub();
+  let dropped = false;
+  const lossy = { ...hub, fetch: async (url, init = {}) => {
+    const res = await hub.fetch(url, init);
+    if (!dropped && init.body && JSON.parse(init.body).status === 'fail') { dropped = true; throw new Error('network'); }
+    return res;
+  } };
+  const r = await run(['--run', 'connection'], lossy);
+  assert.equal(r.results[0].result, 'blocked');
+  assert.equal(hub.calls.filter(c => c.body?.status === 'ok').length, 1);
+  assert.equal(hub.calls.filter(c => c.body?.status === 'retired').length, 1);
+  assert.equal(hub.row.observed, 'ok');
+});

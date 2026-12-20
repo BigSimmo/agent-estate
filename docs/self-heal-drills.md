@@ -27,6 +27,7 @@ First Monday of each month, 10:00 AWST. Example timer: `vm/services/paperclip-se
 
 ```
 export EDGE_HUB_TOKEN_FILE=/path/to/token-file      # mode 0600; or set EDGE_HUB_TOKEN
+# This must be the full hub token: the hub refuses to retire the drill row with a per-agent check-in key.
 # EDGE_HUB_URL defaults to https://edge.joshsimpson.me
 node pc/scripts/self-heal-drill.mjs                  # dry run (default): prints the plan, changes nothing
 node pc/scripts/self-heal-drill.mjs --run all-safe   # run all four drills
@@ -62,3 +63,7 @@ Backup restore drills are separate (`docs/w5-monthly-restore-drill.md`).
 Install: copy the `.service` and `.timer` from `vm/services/` to `/etc/systemd/system/`, copy the script to `/opt/paperclip/scripts/`, put the token in a 0600 file, then `systemctl daemon-reload && systemctl enable --now paperclip-self-heal-drill.timer`. Run the dry run first.
 
 Undo, one step: `systemctl disable --now paperclip-self-heal-drill.timer`. (Optionally remove the two unit files afterwards.)
+
+## If a drill is killed part-way
+
+Ctrl+C or a systemd stop runs the same cleanup (ok check-in, then retire) before the script exits. If the process is killed hard (kill -9, power loss) after the failing check-in, the `b8-gate-test` row stays failing and the hub alerts once. Clean up by hand: post an ok check-in for `b8-gate-test`, then retire it with the `last_seen_at` the hub returns (same two calls the script's cleanup makes), and close the alert.

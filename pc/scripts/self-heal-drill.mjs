@@ -206,12 +206,14 @@ const IMPL = {
 
   async quota(ctx) {
     const state = { posted: false, lastSeen: null };
+    ctx.state = state;
     const key = `checkin:${DRILL_AGENT_ID}`;
     try {
       const pre = await ctx.hub('GET', '/hub-api/summary');
       if (pre.status !== 200 || !pre.json) return { result: 'blocked', summary: `could not read the hub summary (HTTP ${pre.status})`, evidence: { http: pre.status } };
       if (openIncidents(pre.json, key).length) return { result: 'blocked', summary: 'a drill incident is already open; wait for it to clear', evidence: {} };
       const post = await checkin(ctx, 'warn', 'drill: quota');
+      if (post.status === 0) state.posted = true; // the hub may have applied it; clean up anyway
       if (refused(post.status)) return { result: 'blocked', summary: `the hub refused the token (HTTP ${post.status})`, evidence: { post_http: post.status } };
       if (post.status !== 200) return { result: 'blocked', summary: `the hub did not accept the drill check-in (HTTP ${post.status})`, evidence: { post_http: post.status } };
       state.posted = true; state.lastSeen = post.json?.last_seen_at ?? null;
@@ -222,18 +224,20 @@ const IMPL = {
       if (incident) return { result: 'fail', summary: 'a warning opened an incident (it should not)', evidence };
       return { result: 'pass', summary: 'the hub showed the simulated quota warning as amber with its reason, and opened no incident', evidence };
     } finally {
-      ctx.cleanup = await clearAndRetire(ctx, state);
+      if (!state.cleaned) { state.cleaned = true; ctx.cleanup = await clearAndRetire(ctx, state); }
     }
   },
 
   async connection(ctx) {
     const state = { posted: false, lastSeen: null };
+    ctx.state = state;
     const key = `checkin:${DRILL_AGENT_ID}`;
     try {
       const pre = await ctx.hub('GET', '/hub-api/summary');
       if (pre.status !== 200 || !pre.json) return { result: 'blocked', summary: `could not read the hub summary (HTTP ${pre.status})`, evidence: { http: pre.status } };
       if (openIncidents(pre.json, key).length) return { result: 'blocked', summary: 'a drill incident is already open; wait for it to clear', evidence: {} };
       const fail = await checkin(ctx, 'fail', 'drill: synthetic failure, self-heal drill');
+      if (fail.status === 0) state.posted = true; // the hub may have applied it; clean up anyway
       if (refused(fail.status)) return { result: 'blocked', summary: `the hub refused the token (HTTP ${fail.status})`, evidence: { post_http: fail.status } };
       if (fail.status !== 200) return { result: 'blocked', summary: `blocked: hub did not accept the drill id ${DRILL_AGENT_ID} (HTTP ${fail.status})`, evidence: { post_http: fail.status } };
       state.posted = true; state.lastSeen = fail.json?.last_seen_at ?? null;
@@ -263,7 +267,7 @@ const IMPL = {
       if (!cleared.ok) return { result: 'fail', summary: `one alert was raised, but the incident did not clear within ${ctx.timeoutMs / 60000} min`, evidence };
       return { result: 'pass', summary: 'one repair attempt, exactly one alert, then cleared after the ok check-in', evidence };
     } finally {
-      ctx.cleanup = await clearAndRetire(ctx, state);
+      if (!state.cleaned) { state.cleaned = true; ctx.cleanup = await clearAndRetire(ctx, state); }
     }
   },
 };
@@ -334,8 +338,19 @@ export async function main(argv, deps = {}) {
   const results = [];
   let failed = 0;
   mkdir(opts.resultsDir);
+  // A kill (Ctrl+C, systemd stop) between the failing check-in and cleanup must not leave a failing row.
+  const onSignal = (sig) => {
+    const st = ctx.state;
+    const done = () => process.exit(sig === 'SIGINT' ? 130 : 143);
+    if (!st || !st.posted || st.cleaned) return done();
+    st.cleaned = true;
+    out(`${sig}: cleaning up the drill check-in before exit`);
+    clearAndRetire(ctx, st).then(done, done);
+  };
+  if (opts.handleSignals !== false) { process.once('SIGINT', onSignal); process.once('SIGTERM', onSignal); }
   for (const id of ids) {
     ctx.cleanup = null;
+    ctx.state = null;
     const startedAt = new Date(now());
     let r;
     try {
@@ -354,7 +369,7 @@ export async function main(argv, deps = {}) {
       result: r.result,
       pass: r.result === 'pass',
       summary: scrub(r.summary, secrets),
-      evidence: JSON.parse(scrub(r.evidence ?? {}, secrets)),
+      evidence: (() => { try { return JSON.parse(scrub(r.evidence ?? {}, secrets)); } catch { return { note: 'evidence withheld (could not redact safely)' }; } })(),
       cleanup: cleanup ?? null,
       hub_host: (() => { try { return new URL(hubUrl).host; } catch { return null; } })(),
     };
@@ -363,6 +378,7 @@ export async function main(argv, deps = {}) {
     try { writeFile(join(opts.resultsDir, `${stamp(startedAt)}-${id}.json`), JSON.stringify(record, null, 2) + '\n'); } catch { out(`warning: could not write the result file for ${id}`); }
     out(`${r.result === 'pass' ? 'PASS' : r.result === 'fail' ? 'FAIL' : r.result.toUpperCase()}  ${id}: ${record.summary}`);
   }
+  if (opts.handleSignals !== false) { process.removeListener('SIGINT', onSignal); process.removeListener('SIGTERM', onSignal); }
   out(failed ? `${failed} drill(s) failed.` : 'No drill failed.');
   return { exitCode: failed ? 1 : 0, results };
 }
