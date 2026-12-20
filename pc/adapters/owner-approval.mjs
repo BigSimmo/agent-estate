@@ -323,25 +323,68 @@ export function parseRecordComment(body) {
 // Fixed step of the OpenClaw run path. No environment or caller override: a record must name this exact step.
 export const RUN_STEP = "openclaw-run";
 
+// Single-use ledger for the run path. One JSON line per used record: {"key":"id|target|step"}. A missing file is an empty
+// ledger; a file that cannot be read or has any unparseable line is an error, and the caller refuses (fail closed).
+export function defaultRunLedgerPath(env = process.env) {
+  if (env.PAPERCLIP_OWNER_APPROVAL_RUN_LEDGER) return env.PAPERCLIP_OWNER_APPROVAL_RUN_LEDGER;
+  return path.join(env.LOCALAPPDATA || env.HOME || ".", "paperclip", "owner-approvals-v2-used.jsonl");
+}
+
+export function loadRunLedger(ledgerPath) {
+  const acted = new Set();
+  if (!existsSync(ledgerPath)) return acted;
+  for (const line of readFileSync(ledgerPath, "utf8").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const key = JSON.parse(line)?.key;
+    if (typeof key !== "string" || !key) throw new Error("bad ledger line");
+    acted.add(key);
+  }
+  return acted;
+}
+
 // The run's request: target = the run's own issue identifier (no override), step = RUN_STEP. Newest comment first;
 // the caller fetches at most the newest 100 comments, so older records are never seen. Refusal codes are passed to
 // opts.onRefusal(code, recordId) (code and id only, never the record's words).
-export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, question, onRefusal } = {}) {
+// Single use: this is a LOOKUP only and writes nothing, so a wake that never forwards the approval does not spend it. A
+// record already in the ledger is refused "already-used"; an unreadable ledger refuses everything. The caller must call
+// claimOwnerApproval(match) immediately before it actually sends the task, and must not send the approval if that fails.
+// TODO(hard_line): the caller (run-openclaw.mjs) passes no hard_line. Its vitalActionsIn() uses different names from
+// V2_HARD_LINES and only runs for agent-origin tasks, so no safe mapping exists yet; until one is agreed a hard-line
+// run is not distinguished here.
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, question, onRefusal, ledgerPath = defaultRunLedgerPath() } = {}) {
   const request = { target: issue?.identifier, step: RUN_STEP };
   if (hard_line) request.hard_line = hard_line;
   if (question) request.question = question;
   const agent = `openclaw-${target === "cloud" ? "cloud" : "local"}`;
   let last = "no v2 approval record on this issue";
   if (!request.target) return { ok: false, reason: "no issue identifier", record: null, request };
+  let acted;
+  try { acted = loadRunLedger(ledgerPath); } catch { return { ok: false, reason: "ledger-unreadable", record: null, request }; }
   for (const c of (Array.isArray(comments) ? comments : [])) {
     const rec = parseRecordComment(c?.body);
     if (!rec) continue;
-    const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now });
-    if (r.ok) return { ok: true, record: rec, reason: null, request };
+    const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now, acted });
+    if (r.ok) return { ok: true, record: rec, reason: null, request, claimKey: `${rec.id}|${request.target}|${request.step}`, ledgerPath };
     last = r.reason;
     if (typeof onRefusal === "function") { try { onRefusal(r.reason, String(rec.id ?? "").slice(0, 64)); } catch { /* logging only */ } }
   }
   return { ok: false, reason: last, record: null, request };
+}
+
+// Consume a looked-up approval: re-read the ledger (narrows the race with a concurrent claim), refuse if the key is
+// already present, then append it. Fails closed: any read or write error returns ok:false and nothing is claimed.
+export function claimOwnerApproval(match, { ledgerPath, now = Date.now() } = {}) {
+  const key = typeof match === "string" ? match : match?.claimKey;
+  const file = ledgerPath || (typeof match === "object" && match?.ledgerPath) || defaultRunLedgerPath();
+  if (typeof key !== "string" || !key) return { ok: false, reason: "no-claim-key" };
+  try {
+    if (loadRunLedger(file).has(key)) return { ok: false, reason: "already-used" };
+  } catch { return { ok: false, reason: "ledger-unreadable" }; }
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify({ key, at: new Date(now).toISOString() })}\n`, "utf8");
+  } catch { return { ok: false, reason: "ledger-unwritable" }; }
+  return { ok: true, reason: null, key };
 }
 
 // ---- forged approval claims -------------------------------------------------------------------------------------
@@ -421,5 +464,5 @@ export function withOwnerApprovalLine(prompt, comments, opts = {}) {
     line ?? NO_APPROVAL_TEXT,
     sectionTail(nonce),
   ].join("\n");
-  return { prompt: `${prompt}\n\n${section}`, line, reason: rec ? null : r.reason, record: rec, nonce };
+  return { prompt: `${prompt}\n\n${section}`, line, reason: rec ? null : r.reason, record: rec, nonce, match: rec ? r : null };
 }

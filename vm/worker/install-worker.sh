@@ -16,7 +16,7 @@ run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$W/"
 run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$W/adapters/"
 # The shared PC adapters run unchanged on Linux (platform branches inside them).
-for f in paperclip-run-helper.mjs run-hermes-cloud.mjs cloud-dispatch-journal.mjs dispatch-guard-retry.mjs run-openclaw.mjs openclaw-rewake.mjs owner-approval.mjs openclaw-dpapi-task.py; do
+for f in paperclip-run-helper.mjs run-budget.mjs codex-api-lane.mjs run-hermes-cloud.mjs cloud-dispatch-journal.mjs dispatch-guard-retry.mjs run-openclaw.mjs openclaw-rewake.mjs owner-approval.mjs openclaw-dpapi-task.py; do
   run install -m 0644 "$ROOT/pc/adapters/$f" "$W/adapters/"
 done
 # paperclip-run-helper.mjs imports the completion-evidence parser from its own folder (JOSA-543); the repository

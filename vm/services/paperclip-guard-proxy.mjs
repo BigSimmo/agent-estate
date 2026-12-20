@@ -282,6 +282,59 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
   return { ok: true };
 }
 
+// Sign-in requests carry a credential by design, so the JSON and secret checks would refuse every sign-in and renewal.
+// These are the only bodies forwarded uninspected, so they may hold nothing but known sign-in fields, and no free text.
+// Both match the raw URL, not the normalised path, so no other route can be reached through this door.
+// After any change here, run vm/scripts/check-signin-passes.mjs (docs/guard-proxy-install.md).
+const SIGN_IN_MAX_BYTES = 16 * 1024;
+// Token and revoke requests are form-encoded (RFC 6749, RFC 7009).
+const OAUTH_FORM_URL_RE = /^\/mcp\/(?:runner\/)?oauth\/(?:token|revoke)$/;
+const OAUTH_FORM_FIELDS = new Set([
+  'grant_type', 'code', 'code_verifier', 'refresh_token', 'device_code', 'client_id', 'client_secret', 'redirect_uri',
+  'resource', 'scope', 'token', 'token_type_hint',
+]);
+const BOARD_LOGIN_URL = '/api/auth/sign-in/email';
+
+/** The body to forward for a genuine sign-in request, or null to send the request through the normal checks. */
+function signInBody(method, req, rawBody) {
+  if (method !== 'POST' || req.headers['content-encoding'] || rawBody.length > SIGN_IN_MAX_BYTES) return null;
+  const contentType = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
+  if (contentType === 'application/x-www-form-urlencoded' && OAUTH_FORM_URL_RE.test(req.url || '')) {
+    return isOAuthForm(rawBody) ? rawBody : null;
+  }
+  return contentType === 'application/json' && req.url === BOARD_LOGIN_URL ? loginBody(rawBody) : null;
+}
+
+// Each field once, printable and without spaces. Scope is a space-separated list of scope names.
+function isOAuthForm(rawBody) {
+  const seen = new Set();
+  for (const [name, value] of new URLSearchParams(rawBody.toString('utf8'))) {
+    if (!OAUTH_FORM_FIELDS.has(name) || seen.has(name)) return false;
+    seen.add(name);
+    const ok = name === 'scope' ? /^(?:(?:paperclip:[a-z]+|offline_access)(?: |$))*$/.test(value) : /^[\x21-\x7e]{0,4096}$/.test(value);
+    if (!ok) return false;
+  }
+  return seen.size > 0;
+}
+
+// Only the login form's own fields. Rebuilt from the parsed values, so a duplicate key cannot carry hidden text.
+function loginBody(rawBody) {
+  let body;
+  try {
+    body = JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const { email, password, rememberMe, callbackURL, ...rest } = body;
+  const ok = Object.keys(rest).length === 0 &&
+    typeof email === 'string' && /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(email) &&
+    typeof password === 'string' && password.length <= 256 &&
+    ['undefined', 'boolean'].includes(typeof rememberMe) &&
+    (callbackURL === undefined || (typeof callbackURL === 'string' && /^\/[\w\-./]{0,200}$/.test(callbackURL)));
+  return ok ? Buffer.from(JSON.stringify({ email, password, rememberMe, callbackURL }), 'utf8') : null;
+}
+
 function forwardToUpstream(req, rawBody, res, opts) {
   const isSse =
     String(req.headers.accept || '').includes('text/event-stream') ||
@@ -677,6 +730,9 @@ export function createGuardProxyServer(userOptions = {}) {
         res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
         return res.end(up.text);
       }
+
+      const signIn = signInBody(method, req, rawBody);
+      if (signIn) return forwardToUpstream(req, signIn, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;

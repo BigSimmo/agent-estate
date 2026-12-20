@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { switchboardModel } from "./model-switchboard.mjs";
 import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -21,10 +23,11 @@ import { codexSessionId, reportRunUsage } from "./run-usage.mjs";
 const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
   "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
-const DEFAULT_CODEX_MODEL = "gpt-6.2-sol";
+const DEFAULT_CODEX_MODEL = switchboardModel("codex", "default");
 // Preserve JOSA-636 installed routing for review and read-only tasks.
-const LIGHT_CODEX_MODEL = "gpt-6-luna";
+const LIGHT_CODEX_MODEL = switchboardModel("codex", "light");
 const DEFAULT_CODEX_REASONING_EFFORT = "medium";
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -88,7 +91,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: NODE_EXE,
       args: buildCodexArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-codex",
@@ -197,13 +200,25 @@ if (!isPaperclipMode) {
     process.exit(2);
   }
   const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
-  const res = await execChecked({
-    executable: NODE_EXE,
-    args: buildCodexArgs(prompt, forwardedArgs),
-    env: runEnv,
-    cwd: brief.projectCwd,
-    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
+    runStartedAtMs: brief.runStartedAtMs,
   });
+  const res = timeoutBudget.preExpired
+    ? {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-codex] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      }
+    : await execChecked({
+        executable: NODE_EXE,
+        args: buildCodexArgs(prompt, forwardedArgs),
+        env: runEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: timeoutBudget.timeoutMs,
+        allowEnvTimeoutOverride: false,
+      });
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active,

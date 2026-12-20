@@ -30,5 +30,7 @@ step exists_check exists_check.json python3 -B "$HERE/exists_check.py"
 step build_status build_status.json python3 -B "$HERE/build.py" status --as-of "$TODAY"
 rm -f "$LAST_SEEN"
 
+step docs_run docs_run.txt bash "$HERE/docs_run.sh" "$OUT"
+
 cat "$OUT/summary.txt"
 exit "$GATE_RC"

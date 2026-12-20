@@ -1,5 +1,7 @@
 import { spawnSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 function resolveTimeoutMs(defaultTimeoutMs) {
   const raw = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
@@ -9,6 +11,16 @@ function resolveTimeoutMs(defaultTimeoutMs) {
 }
 
 const windows = process.platform === "win32";
+
+// GitHub App: agents' gh runs as bigsimmo-agents[bot] through the shim folder
+// (docs/github-app-switch-20261219.md). Undo: return process.env unchanged.
+function agentEnv() {
+  if (!windows) return process.env;
+  const shim = join(homedir(), ".agent-bin");
+  if (!existsSync(shim)) return process.env;
+  const { Path, ...rest } = process.env;
+  return { ...rest, PATH: `${shim};${process.env.PATH ?? Path ?? ""}` };
+}
 
 // On Windows child.kill terminates the leader immediately. taskkill must
 // get the still-live PID first so it can discover descendants.
@@ -49,7 +61,7 @@ export function runCliWrapper({
     detached: !windows, // own process group, including descendants
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
-    env: process.env,
+    env: agentEnv(),
   };
 
   if (process.env.PAPERCLIP_WRAPPER_DRY_RUN === "1") {
