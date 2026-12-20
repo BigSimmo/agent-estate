@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: read # archive candidates list closed PRs (read-only, F114)
   actions: read # read last week's artifact for the nudge state (B7 F80)
 jobs:
   weekly:
@@ -32,6 +33,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
         run: bash registry/weekly.sh registry-weekly-out
+      - name: Archive candidates report (read-only, F114)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Lists only. No deletion, no extra secrets: the default token reads branches and PRs of this repo.
+          set -u
+          mkdir -p registry-weekly-out
+          gh api --paginate "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
+            --jq '[.[] | {name: .name, protected: .protected}]' | jq -s 'add // []' > "$RUNNER_TEMP/branches.json" || echo '[]' > "$RUNNER_TEMP/branches.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" \
+            --jq '[.[] | {number, state, merged_at, closed_at, head: {ref: .head.ref}, labels: [.labels[] | {name}]}]' \
+            | jq -s 'add // []' > "$RUNNER_TEMP/prs.json" || echo '[]' > "$RUNNER_TEMP/prs.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq '[.[] | {number, state, merged_at, closed_at, head: {ref: .head.ref}, labels: [.labels[] | {name}]}]' \
+            | jq -s 'add // []' > "$RUNNER_TEMP/open-prs.json" || echo '[]' > "$RUNNER_TEMP/open-prs.json"
+          jq -s 'add' "$RUNNER_TEMP/prs.json" "$RUNNER_TEMP/open-prs.json" > "$RUNNER_TEMP/all-prs.json"
+          python3 -B registry/archive_candidates.py --branches "$RUNNER_TEMP/branches.json" --prs "$RUNNER_TEMP/all-prs.json" \
+            --default-branch review-base --format json > registry-weekly-out/archive_candidates.json || true
+          python3 -B registry/archive_candidates.py --branches "$RUNNER_TEMP/branches.json" --prs "$RUNNER_TEMP/all-prs.json" \
+            --default-branch review-base --format markdown >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
