@@ -434,6 +434,10 @@ test('UTF-16 text (with byte-order mark) is decoded and checked; unreadable text
   assert.match(cli(SAVE, ['--title', 'Notes', '--file', be], env).stderr, /possible patient detail/);
   const clean = join(root, 'clean16.txt'); writeFileSync(clean, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('banana bread\n', 'utf16le')]));
   assert.equal(cli(SAVE, ['--title', 'Banana bread recipe', '--file', clean], env).status, 0);
+  const u32 = join(root, 'thirty two.txt'); const b32 = Buffer.alloc(4 * 'Patient: made up'.length);
+  [...'Patient: made up'].forEach((c, i) => b32.writeUInt32LE(c.charCodeAt(0), i * 4));
+  writeFileSync(u32, Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), b32]));
+  assert.equal(cli(SAVE, ['--title', 'Holiday', '--file', u32], env).status, 1);
   for (const l of Object.values(lanes)) assert.equal(files(l).length, 0);
   // auto-file: UTF-16 patient text skipped; NUL text without a mark skipped as unreadable, never moved by name
   const s = inboxSetup();

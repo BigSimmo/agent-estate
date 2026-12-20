@@ -40,9 +40,10 @@ export function inspectFile(file) {
   if (!TEXT_EXTS.has(path.extname(file).toLowerCase())) return { kind: 'opaque' };
   if (statSync(file).size > MAX_CHECK_BYTES) return { kind: 'too-large' };
   const buf = readFileSync(file);
+  const decoded = text => (text.includes('\0') ? { kind: 'unreadable-text' } : { kind: 'text', text }); // e.g. UTF-32 with a BOM
   // UTF-16 with a byte-order mark (common from Notepad and PowerShell) is decoded so markers are still seen.
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.length % 2 ? { kind: 'unreadable-text' } : { kind: 'text', text: buf.subarray(2).toString('utf16le') };
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) { if (buf.length % 2) return { kind: 'unreadable-text' }; const le = Buffer.from(buf.subarray(2)); le.swap16(); return { kind: 'text', text: le.toString('utf16le') }; }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.length % 2 ? { kind: 'unreadable-text' } : decoded(buf.subarray(2).toString('utf16le'));
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) { if (buf.length % 2) return { kind: 'unreadable-text' }; const le = Buffer.from(buf.subarray(2)); le.swap16(); return decoded(le.toString('utf16le')); }
   if (buf.includes(0)) return { kind: 'unreadable-text' };
   return { kind: 'text', text: buf.toString('utf8') };
 }
