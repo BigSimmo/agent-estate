@@ -1701,10 +1701,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const status = err.statusCode || (shutdown.signal.aborted ? 503 : 500);
       if (status >= 500) {
         // Log why a request failed (no query string, tokens or bodies) so a 500 can be diagnosed from the journal.
-        const route = String(req.url || '').split('?')[0].split('/').map((seg, i) => (i > 1 ? ':id' : seg)).join('/');
-        const why = String(err?.message || err)
+        const parts = String(req.url || '').split('?')[0].split('/');
+        const route = parts.map((seg, i) => (i > 1 && (i < parts.length - 1 || /[^a-z-]/.test(seg)) ? ':id' : seg)).join('/');
+        const why = String(err?.message || err).slice(0, 1000)
           .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-          .replace(/([A-Z_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)\S+/gi, '$1[redacted]')
+          .replace(/([A-Z_]{0,32}(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z_]{0,32}\s{0,4}[=:]\s{0,4})\S+/gi, '$1[redacted]')
           .replace(/[A-Za-z0-9_\-.]{32,}/g, '[redacted]')
           .slice(0, 160);
         console.error(`[paperclip-lease-sidecar] ${req.method} ${route} -> ${status} ` +
