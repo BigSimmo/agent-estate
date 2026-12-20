@@ -127,7 +127,7 @@ export function runPlan(plan, cfg, { apply = false, journal = null, configPath =
     if (existsSync(journal)) { const prior = readJournal(journal); if (prior.length) seqBase = prior[prior.length - 1].seq + 1; }
     fd = openSync(journal, 'a', 0o600);
     // Record which config governed this run so undo can re-apply the same allow-list and protected roots.
-    if (configPath) journalWrite(fd, { header: true, config: path.resolve(configPath), at: now() });
+    if (configPath) journalWrite(fd, { header: true, config: path.resolve(configPath), configHash: sha256(configPath), at: now() });
   }
   try {
   for (const [i, act] of resolved.entries()) {
@@ -173,7 +173,7 @@ export function readJournal(file) {
 }
 
 // Reverses in reverse order. Handles a step whose "done" line was lost (intent only) if the move really happened.
-// Journal header lines carry the config path used when the journal was written (latest one wins).
+// The journal header records the config path and hash for information only; undo never trusts it to choose the config.
 export function journalConfigPath(file) {
   let found = null;
   for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
@@ -182,13 +182,23 @@ export function journalConfigPath(file) {
   }
   return found;
 }
+function journalConfigHash(file) {
+  let found = null;
+  for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
+    const o = JSON.parse(line);
+    if (o.header && typeof o.configHash === 'string') found = o.configHash;
+  }
+  return found;
+}
 
-// The allow-list and protected-root checks always run on undo: pass cfg, or the journal must name its config.
-export function undoJournal(file, { apply = false, cfg = null } = {}) {
-  if (!cfg) {
-    const recorded = journalConfigPath(file);
-    if (!recorded) throw new Error('config-required-for-undo');
-    cfg = loadConfig(recorded);
+// The allow-list and protected-root checks always run on undo, and the caller must supply the config explicitly (--config).
+// A journal is editable text, so it is never allowed to name the config that polices it. When configPath is given and the
+// journal recorded a config hash, a config that changed since the journal was written is refused.
+export function undoJournal(file, { apply = false, cfg = null, configPath = null } = {}) {
+  if (!cfg) throw new Error('config-required-for-undo');
+  if (configPath) {
+    const recorded = journalConfigHash(file);
+    if (recorded && recorded !== sha256(configPath)) throw new Error('config-changed-since-journal');
   }
   const out = [];
   for (const e of readJournal(file).reverse()) {
@@ -223,8 +233,8 @@ function main(argv) {
   const pos = args.filter((a, i) => !a.startsWith('--') && !['--config', '--journal'].includes(args[i - 1]));
   try {
     if (pos[0] === 'undo') {
-      const cfg = flag('--config') ? loadConfig(flag('--config')) : null; // else the journal header's config is used
-      const res = undoJournal(pos[1], { apply, cfg });
+      if (!flag('--config')) throw new Error('config-required-for-undo');
+      const res = undoJournal(pos[1], { apply, cfg: loadConfig(flag('--config')), configPath: flag('--config') });
       console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
       return res.some(r => r.status === 'refused') ? 1 : 0;
     }
@@ -233,7 +243,7 @@ function main(argv) {
     const journal = flag('--journal') ?? (apply ? `safe-file-action-${Date.now()}.jsonl` : null);
     const res = runPlan(plan, cfg, { apply, journal, configPath: flag('--config') });
     console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', journal: apply ? journal : undefined, results: res.map(r => ({ seq: r.seq, op: r.op, status: r.status, reason: r.reason })) }));
-    if (apply) console.log(`Undo: node safe-file-action.mjs undo ${journal} --apply`);
+    if (apply) console.log(`Undo: node safe-file-action.mjs undo ${journal} --config <same config> --apply`);
     return res.some(r => r.status === 'refused') ? 1 : 0;
   } catch (e) { console.error(`error: ${e.message}`); return 2; }
 }
