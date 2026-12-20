@@ -170,3 +170,159 @@ export function planLounge({ issues, projectId, nowMs }) {
     close: lounges.filter((i) => i.title !== title && ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'].includes(i.status)),
   };
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// B10 sweeper autonomy: F106 night shift, F91 self-assigning work, F111 self-check after repair.
+// Pure functions. Every behaviour is off unless its env switch is set; with the switches unset the sweeper
+// adds no report keys and makes no extra API calls.
+// ---------------------------------------------------------------------------------------------------------
+const labelNamesOf = (issue) => (Array.isArray(issue?.labels) ? issue.labels : [])
+  .map((l) => String(typeof l === 'string' ? l : l?.name ?? '').trim().toLowerCase()).filter(Boolean);
+const kvOf = (issue) => (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {});
+
+// F106 night shift. Perth is UTC+8 all year (no daylight saving), so a fixed offset is exact.
+export const PERTH_OFFSET_MS = 8 * 3600_000;
+export const DEFAULT_NIGHT_WINDOW = { startMin: 22 * 60, endMin: 6 * 60 };
+export function nightShiftEnabled(options = {}, env = process.env) {
+  return isOn(options.nightShift ?? env?.PAPERCLIP_NIGHT_SHIFT);
+}
+function parseClock(v) {
+  const m = /^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$/.exec(String(v ?? ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+// PAPERCLIP_NIGHT_START / PAPERCLIP_NIGHT_END as HH:MM Perth time. An unparsable or empty window falls back to 22:00-06:00.
+export function nightWindow(options = {}, env = process.env) {
+  const start = parseClock(options.nightStart ?? env?.PAPERCLIP_NIGHT_START);
+  const end = parseClock(options.nightEnd ?? env?.PAPERCLIP_NIGHT_END);
+  if (start === null || end === null || start === end) return { ...DEFAULT_NIGHT_WINDOW };
+  return { startMin: start, endMin: end };
+}
+export function inNightWindow(utcMs, window = DEFAULT_NIGHT_WINDOW) {
+  if (!Number.isFinite(utcMs)) return false;
+  const d = new Date(utcMs + PERTH_OFFSET_MS);
+  const m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const { startMin, endMin } = window;
+  return startMin < endMin ? m >= startMin && m < endMin : m >= startMin || m < endMin; // start > end wraps midnight
+}
+const NIGHT_LABELS = new Set(['heavy', 'non-urgent', 'nonurgent', 'night']);
+export function isNightTask(issue) {
+  if (String(issue?.priority ?? '').toLowerCase() === 'urgent') return false; // urgent work is never made to wait
+  return labelNamesOf(issue).some((l) => NIGHT_LABELS.has(l));
+}
+// hold: queue it (do not start) because it is night work and the window is closed. priority: night work inside the window.
+export function nightShiftGate(issue, utcMs, window = DEFAULT_NIGHT_WINDOW) {
+  if (!isNightTask(issue)) return { night: false, hold: false, priority: false };
+  const open = inNightWindow(utcMs, window);
+  return { night: true, hold: !open, priority: open };
+}
+
+// F91 self-assigning work.
+export const SELF_ASSIGN_DEFAULT_MAX = 3;
+export const PC_AGENT_NAMES = new Set(['hermes-local', 'openclaw-local']);
+export const PC_JOB_CAP = 4;
+export function selfAssignEnabled(options = {}, env = process.env) {
+  return isOn(options.selfAssign ?? env?.PAPERCLIP_SELF_ASSIGN);
+}
+export function selfAssignMax(options = {}, env = process.env) {
+  const n = Number(options.selfAssignMax ?? env?.PAPERCLIP_SELF_ASSIGN_MAX);
+  return Number.isInteger(n) && n >= 0 && n <= 20 ? n : SELF_ASSIGN_DEFAULT_MAX;
+}
+// Why a task may NOT be self-assigned, or null. Order is the report order.
+export function selfAssignExclusion(issue) {
+  if (typeof issue?.projectId !== 'string' || !issue.projectId.trim()) return 'no_project';
+  const labels = labelNamesOf(issue);
+  const kv = kvOf(issue);
+  if (labels.some((l) => ['hold', 'held', 'on-hold'].includes(l)) || issue?.hold === true || String(kv.hold) === 'true') return 'held';
+  if (labels.some((l) => ['waiting-on-owner', 'waiting-for-owner', 'waiting_on_owner', 'needs-josh', 'needs-owner'].includes(l)) ||
+      kv.needs === 'josh' || kv.needs === 'owner' || issue?.needsJosh === true) return 'waiting_on_owner';
+  if (labels.some((l) => l === 'clinical' || l === 'lane:clinical' || l === 'clinical-lane') ||
+      String(kv.lane ?? issue?.metadata?.lane ?? '').toLowerCase() === 'clinical') return 'clinical_lane';
+  if (['hold', 'waiting-for-owner'].includes(String(issue?.status ?? '').toLowerCase())) return 'held';
+  return null;
+}
+export function agentMaxConcurrent(agent) {
+  const n = Number(agent?.maxConcurrentRuns ?? agent?.runtimeConfig?.heartbeat?.maxConcurrentRuns);
+  return Number.isInteger(n) && n >= 1 ? n : 1;
+}
+// agents: already vetted by the caller (live role, not NO_REWAKE). activeByAgent: Map agentId -> active run/lease count.
+// pcUnavailable: true when the PC route is down (the caller's own pcRouteState). PC agents are skipped when the
+// PC is at its job cap or unavailable, so work goes to cloud agents. Returns { picks, skipped }.
+export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max = SELF_ASSIGN_DEFAULT_MAX, pcUnavailable = false,
+  pcCap = PC_JOB_CAP, nowMs = Date.now(), nightShift = null } = {}) {
+  const picks = [];
+  const skipped = [];
+  const used = new Set();
+  const pcActive = [...(agents || [])].filter((a) => PC_AGENT_NAMES.has(String(a?.name ?? '').toLowerCase()))
+    .reduce((n, a) => n + (activeByAgent.get(a.id) || 0), 0);
+  const pcOverloaded = pcUnavailable || pcActive >= pcCap;
+  const candidates = [];
+  for (const issue of issues || []) {
+    if (!issue?.id || issue.assigneeAgentId || issue.assigneeUserId) continue;
+    if (!['todo', 'backlog'].includes(String(issue.status ?? '').toLowerCase())) continue;
+    const ident = issue.identifier || issue.id;
+    const why = selfAssignExclusion(issue);
+    if (why) { skipped.push({ identifier: ident, reason: why }); continue; }
+    if (!requiredSkills(issue).length) continue; // nothing to match on: not self-assignable, not worth reporting
+    const gate = nightShift ? nightShiftGate(issue, nowMs, nightShift.window) : { night: false, hold: false, priority: false };
+    if (gate.hold) { skipped.push({ identifier: ident, reason: 'night_shift_hold' }); continue; }
+    candidates.push({ issue, gate });
+  }
+  const urgent = (i) => (String(i.priority ?? '').toLowerCase() === 'urgent' ? 0 : 1);
+  candidates.sort((a, b) => Number(b.gate.priority) - Number(a.gate.priority) || urgent(a.issue) - urgent(b.issue)
+    || (Date.parse(a.issue.createdAt) || 0) - (Date.parse(b.issue.createdAt) || 0) || String(a.issue.id).localeCompare(String(b.issue.id)));
+  for (const { issue } of candidates) {
+    if (picks.length >= max) { skipped.push({ identifier: issue.identifier || issue.id, reason: 'sweep_cap_reached' }); continue; }
+    const pool = (agents || []).filter((a) => a?.id && !used.has(a.id) && String(a.status ?? '').toLowerCase() === 'idle'
+      && (activeByAgent.get(a.id) || 0) === 0 && (activeByAgent.get(a.id) || 0) < agentMaxConcurrent(a)
+      && !(pcOverloaded && PC_AGENT_NAMES.has(String(a.name ?? '').toLowerCase())));
+    const pick = pickAgentBySkill(issue, pool);
+    if (!pick) { skipped.push({ identifier: issue.identifier || issue.id, reason: 'no_idle_agent_with_skills' }); continue; }
+    used.add(pick.agent.id);
+    picks.push({ issue, agent: pick.agent, reason: skillReasonLine(`self-assign ${pick.reason}`) });
+  }
+  return { picks, skipped, pcOverloaded };
+}
+
+// F111 self-check after repair. A repair is recorded when made; on a later sweep it is proven or marked unproven.
+export const REPAIR_GRACE_MS = 30 * 60_000;
+export function repairSelfcheckEnabled(options = {}, env = process.env) {
+  return isOn(options.repairSelfcheck ?? env?.PAPERCLIP_REPAIR_SELFCHECK);
+}
+export function repairGraceMs(options = {}, env = process.env) {
+  const n = Number(options.repairGraceMs ?? (env?.PAPERCLIP_REPAIR_SELFCHECK_GRACE_MIN ? Number(env.PAPERCLIP_REPAIR_SELFCHECK_GRACE_MIN) * 60_000 : NaN));
+  return Number.isFinite(n) && n >= 0 ? n : REPAIR_GRACE_MS;
+}
+// kind: reassign | lock_release | queued_hold_release | requeue. status/lockRunId describe the issue at repair time.
+export function recordRepair(state, { kind, issueId, identifier, status = null, assigneeAgentId = null, lockRunId = null, nowMs }) {
+  if (!state || !kind || !issueId) return null;
+  state.repairChecks = state.repairChecks || {};
+  const key = `${issueId}:${kind}`;
+  state.repairChecks[key] = { kind, issueId, identifier: identifier || issueId, at: nowMs, status, assigneeAgentId, lockRunId };
+  return key;
+}
+// ctx: { issue (open issue or null), nowMs, leasedIds:Set, liveRunsByIssue:Map issueId -> [run], graceMs }
+// Returns { outcome: 'proven'|'pending'|'unproven', evidence }.
+export function evaluateRepair(entry, ctx) {
+  const { issue, nowMs, leasedIds = new Set(), liveRunsByIssue = new Map(), graceMs = REPAIR_GRACE_MS } = ctx;
+  if (!issue) return { outcome: 'proven', evidence: 'no_longer_open' };
+  const lockNow = issue.executionRunId ?? issue.checkoutRunId ?? null;
+  if (entry.lockRunId && lockNow && lockNow === entry.lockRunId) {
+    return nowMs - entry.at >= graceMs ? { outcome: 'unproven', evidence: 'same_lock_back' } : { outcome: 'pending', evidence: 'same_lock_back' };
+  }
+  const startedAfter = (liveRunsByIssue.get(issue.id) || []).some((r) => {
+    const t = Date.parse(r?.startedAt ?? r?.createdAt);
+    return Number.isFinite(t) && t > entry.at;
+  });
+  if (startedAfter) return { outcome: 'proven', evidence: 'run_started' };
+  if (leasedIds.has(issue.id)) return { outcome: 'proven', evidence: 'lease_held' };
+  if (entry.status && issue.status && issue.status !== entry.status) return { outcome: 'proven', evidence: 'status_progressed' };
+  if (entry.kind === 'reassign' && entry.assigneeAgentId && issue.assigneeAgentId && issue.assigneeAgentId !== entry.assigneeAgentId) {
+    return { outcome: 'proven', evidence: 'owner_changed_again' }; // someone else took it on: the stuck state is gone
+  }
+  return nowMs - entry.at >= graceMs ? { outcome: 'unproven', evidence: 'no_progress' } : { outcome: 'pending', evidence: 'waiting' };
+}
+export function unprovenRepairComment(entry, evidence) {
+  return redactForStoreSend(`Self-check (sweeper): the ${String(entry.kind).replace(/_/g, ' ')} repair on this task is unproven. ` +
+    `Checked ${evidence.replace(/_/g, ' ')}: no run started, no lease held and no progress since the repair. ` +
+    'It will not be retried silently. Flagged for the owner; one comment only.').slice(0, 400);
+}

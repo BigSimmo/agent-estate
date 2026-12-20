@@ -20,7 +20,8 @@ import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
-import { autoHandoffNote, checkHandoff, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, skillReasonLine } from './paperclip-discipline.mjs';
+import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
+import { pcRouteState } from './paperclip-freshness.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -1651,6 +1652,9 @@ export async function sweepOnce(options = {}) {
   const state = options.state ?? loadSweeperState(stateFile);
   state.reassignments = state.reassignments || {};
   let reassignStopped = false;
+  const nightOn = nightShiftEnabled(options);
+  const nightWin = nightWindow(options);
+  if (nightOn) report.nightShift = { enabled: true, window: nightWin, held: [], selfAssignHeld: [] };
   const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
   const briefIssueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID ??
     issues.find((issue) => issue.projectId === projectId && issue.title === 'Daily brief')?.id;
@@ -2114,6 +2118,11 @@ export async function sweepOnce(options = {}) {
         sr.failures.push({ issueId: issue.id, identifier, reason: posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed' });
       }
     } else if (decision.action === 'rewake') {
+      // F106 (PAPERCLIP_NIGHT_SHIFT=on): heavy / non-urgent / night work is not started outside the night window. It stays queued.
+      if (nightOn && nightShiftGate(issue, nowMs, nightWin).hold) {
+        report.nightShift.held.push(issue.identifier || issue.id);
+        continue;
+      }
       const checked = await checkWake(issue);
       if (checked) reconcileWake(checked.current, 'rewake', checked.run?.id);
     } else if (decision.action === 'backlog_digest') {
@@ -2141,6 +2150,113 @@ export async function sweepOnce(options = {}) {
       }
     }
     if (!dryRun) pruneFreshnessState(state, openIds);
+  }
+
+  // F111 (PAPERCLIP_REPAIR_SELFCHECK=on; off by default): prove each earlier repair on a later sweep. A repair is proven
+  // by a run started since, a held lease, or progress. Otherwise it is marked unproven and escalated once (one comment
+  // plus the needs=josh flag), never repeated silently. Then this sweep's repairs are recorded for the next sweep.
+  if (repairSelfcheckEnabled(options)) {
+    const rs = report.repairSelfcheck = { enabled: true, recorded: [], checked: [], escalated: [], failures: [] };
+    state.repairChecks = state.repairChecks || {};
+    const graceMs = repairGraceMs(options);
+    const issueById = new Map(issues.map((i) => [i.id, i]));
+    const liveRunsByIssue = new Map();
+    for (const [iid, history] of runHistoryByIssue) {
+      const live = history.filter((r) => !TERMINAL_RUN_STATUSES.has(r.status));
+      if (live.length) liveRunsByIssue.set(iid, live);
+    }
+    for (const [key, entry] of Object.entries(state.repairChecks)) {
+      if (entry.at >= nowMs) continue; // recorded this sweep or in the future: check on the next one
+      const open = openIds.has(entry.issueId) ? issueById.get(entry.issueId) : null;
+      const verdict = evaluateRepair(entry, { issue: open, nowMs, leasedIds, liveRunsByIssue, graceMs });
+      if (verdict.outcome === 'pending') continue;
+      rs.checked.push({ issue: entry.identifier, kind: entry.kind, outcome: verdict.outcome, evidence: verdict.evidence });
+      if (dryRun) continue;
+      if (verdict.outcome === 'unproven') {
+        if (!writerKey) { rs.failures.push({ issue: entry.identifier, reason: 'writer credential required' }); continue; }
+        if (readEstop(options.estopFile).active) { rs.failures.push({ issue: entry.identifier, reason: 'estop_active' }); continue; }
+        const route = `/api/issues/${encodeURIComponent(entry.issueId)}`;
+        const posted = await call('POST', `${route}/comments`, { body: unprovenRepairComment(entry, verdict.evidence) }).catch(() => null);
+        if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
+          rs.failures.push({ issue: entry.identifier, reason: posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed' });
+          continue; // keep the entry: retry the escalation next sweep rather than lose it
+        }
+        const kv = open?.kvLabels && typeof open.kvLabels === 'object' ? open.kvLabels : {};
+        const flagged = await call('PATCH', route, { kvLabels: { ...kv, needs: 'josh' } }).catch(() => null);
+        if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
+          rs.failures.push({ issue: entry.identifier, reason: flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed' });
+        }
+        rs.escalated.push(entry.identifier);
+      }
+      delete state.repairChecks[key]; // proven, or unproven and escalated once: do not check again
+    }
+    if (!dryRun) {
+      const repaired = [
+        ...(report.staleLocks?.released ?? []).map((c) => ({ kind: 'lock_release', issueId: c.issueId, identifier: c.identifier,
+          status: issueById.get(c.issueId)?.status ?? null, lockRunId: (c.runs?.[0]?.runId) ?? null })),
+        ...(report.stuckReassign?.reassigned ?? []).map((c) => ({ kind: 'reassign', issueId: c.issueId, identifier: c.identifier,
+          status: issueById.get(c.issueId)?.status ?? null, assigneeAgentId: c.toAgentId })),
+        ...(report.queuedHolds?.released ?? []).map((c) => ({ kind: 'queued_hold_release', issueId: c.issueId,
+          identifier: issueById.get(c.issueId)?.identifier ?? c.issueId, status: issueById.get(c.issueId)?.status ?? null })),
+      ];
+      for (const r of repaired) {
+        if (recordRepair(state, { ...r, nowMs })) rs.recorded.push(`${r.identifier}:${r.kind}`);
+      }
+    }
+    if (!dryRun) for (const [key, entry] of Object.entries(state.repairChecks)) if (nowMs - entry.at > 7 * DAY_MS) delete state.repairChecks[key];
+  }
+
+  // F91 (PAPERCLIP_SELF_ASSIGN=on; off by default): idle agents pick up unowned, skill-matched tasks, at most N a sweep.
+  // Held, waiting-on-owner, clinical-lane and project-less tasks are skipped. PC agents are skipped when the PC is at its
+  // job cap or down, so cloud agents take the work. F106 holds night work outside the window and puts it first inside it.
+  if (selfAssignEnabled(options)) {
+    const sa = report.selfAssign = { enabled: true, planned: [], assigned: [], skipped: [], failures: [] };
+    try {
+      const eligible = [...agentsById.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
+        FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
+        !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
+        !SELF_POLLING_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()));
+      const activeByAgent = new Map();
+      const bump = (id) => { if (id) activeByAgent.set(id, (activeByAgent.get(id) || 0) + 1); };
+      for (const history of runHistoryByIssue.values()) for (const r of history) if (!TERMINAL_RUN_STATUSES.has(r.status)) bump(r.agentId);
+      for (const issue of issues) if (leasedIds.has(issue.id) || executionLocked(issue)) bump(issue.executionAgentId ?? issue.assigneeAgentId);
+      const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
+      const pcUnavailable = pcRouteState([...agentsById.values()], pcHealth, nowMs) === 'down';
+      const candidates = issues.filter((i) => openIds.has(i.id) && !held.has(i.id) && !issueReplayHold(i) && !leasedIds.has(i.id));
+      const plan = planSelfAssign({ issues: candidates, agents: eligible, activeByAgent, max: selfAssignMax(options), pcUnavailable,
+        nowMs, nightShift: nightOn ? { window: nightWin } : null });
+      sa.skipped = plan.skipped;
+      if (nightOn) report.nightShift.selfAssignHeld = plan.skipped.filter((x) => x.reason === 'night_shift_hold').map((x) => x.identifier);
+      for (const pick of plan.picks) {
+        const identifier = pick.issue.identifier || pick.issue.id;
+        sa.planned.push({ identifier, agent: sanitizeAgentLabel(pick.agent.name, pick.agent.id), reason: pick.reason });
+        if (dryRun) continue;
+        const fail = (reason) => sa.failures.push({ issueId: pick.issue.id, identifier, reason });
+        if (!writerKey) { fail('writer credential required'); continue; }
+        if (!leases) { fail('lease_state_unavailable'); continue; }
+        if (readEstop(options.estopFile).active) { fail('estop_active'); break; }
+        const route = `/api/issues/${encodeURIComponent(pick.issue.id)}`;
+        const reread = await call('GET', route).catch(() => null);
+        const fresh = reread?.json?.issue ?? reread?.json;
+        if (reread?.statusCode !== 200 || fresh?.id !== pick.issue.id) { fail('issue_state_unavailable'); continue; }
+        if (fresh.assigneeAgentId || fresh.assigneeUserId || fresh.status !== pick.issue.status || executionLocked(fresh) ||
+            issueReplayHold(fresh) || trackingOnly(fresh) || selfAssignExclusion(fresh)) { fail('issue_changed'); continue; }
+        const patched = await call('PATCH', route, { assigneeAgentId: pick.agent.id, assigneeUserId: null }).catch(() => null);
+        if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+          fail(patched ? `HTTP ${patched.statusCode}` : 'request failed');
+          if (patched?.statusCode === 401 || patched?.statusCode === 403) break;
+          continue;
+        }
+        const confirm = await call('GET', route).catch(() => null);
+        const saved = confirm?.json?.issue ?? confirm?.json;
+        if (confirm?.statusCode !== 200 || saved?.id !== pick.issue.id || saved.assigneeAgentId !== pick.agent.id) { fail('assignment_unconfirmed'); continue; }
+        sa.assigned.push({ identifier, agent: sanitizeAgentLabel(pick.agent.name, pick.agent.id) });
+        const posted = await call('POST', `${route}/comments`, { body: `Self-assigned (sweeper): ${pick.reason}` }).catch(() => null);
+        if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) fail(posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed');
+      }
+    } catch (error) {
+      sa.failures.push({ reason: String(error?.message || error).slice(0, 120) });
+    }
   }
 
   // F16: weekly agent lounge task (PAPERCLIP_AGENT_LOUNGE=on; off by default). Idempotent: creates this
@@ -2556,7 +2672,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     let failed = false;
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);

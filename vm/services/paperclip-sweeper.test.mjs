@@ -2718,3 +2718,100 @@ test('hand-off note: require refuses an auto-note reassignment; flag proceeds an
   assert.equal(done.stuckReassign.reassigned.length, 1);
   assert.match(flag.commentsPosted[0].body, /Hand-off note flagged: auto_generated/);
 });
+
+// ---- Sweeper autonomy (F91 self-assign, F111 self-check after repair, F106 night shift): all off by default ----
+const SA_AGENTS_LIVE = [
+  { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
+  { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
+  { id: 'ag-hlocal', name: 'hermes-local', role: 'devops', status: 'idle' },
+];
+const saTask = (n, extra = {}) => ({ id: `sa-${n}`, identifier: `JOSA-9${n}`, title: `Task ${n}`, status: 'todo', projectId: 'proj-ops',
+  labels: ['skill:node-tests'], assigneeAgentId: null, assigneeUserId: null, createdAt: '2026-12-12T05:00:00Z', updatedAt: '2026-12-12T05:30:00Z', ...extra });
+
+test('autonomy switches unset: no new report keys, no extra writes or reads', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1)], agents: SA_AGENTS_LIVE });
+  const report = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null });
+  for (const key of ['selfAssign', 'repairSelfcheck', 'nightShift']) assert.equal(Object.hasOwn(report, key), false, key);
+  assert.deepEqual(mock.writes(), []);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+});
+
+test('F91: PAPERCLIP_SELF_ASSIGN=on assigns a skill-matched task to an idle agent, with the F105 reason line, and skips excluded tasks', async (t) => {
+  const tasks = [saTask(1), saTask(2, { labels: ['skill:node-tests', 'hold'] }), saTask(3, { projectId: null }), saTask(4, { labels: ['skill:node-tests', 'clinical'] })];
+  const mock = await reassignSweep(t, { issues: tasks, agents: SA_AGENTS_LIVE });
+  const report = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on' });
+  assert.equal(report.selfAssign.assigned.length, 1);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, 'ag-codex');
+  for (const id of ['sa-2', 'sa-3', 'sa-4']) assert.equal(mock.current[id].assigneeAgentId, null, id);
+  assert.deepEqual(report.selfAssign.skipped.map((s) => s.reason).sort(), ['clinical_lane', 'held', 'no_project']);
+  assert.match(mock.commentsPosted[0].body, /^Self-assigned \(sweeper\): self-assign chose codex: has node-tests$/);
+  assert.deepEqual(mock.writes().map(([m, u]) => `${m} ${u}`), ['PATCH /api/issues/sa-1', 'POST /api/issues/sa-1/comments']);
+});
+
+test('F91: dry run plans but writes nothing; busy agent and max-per-sweep are respected', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE,
+    runs: [{ id: 'r1', issueId: 'other', agentId: 'ag-codex', status: 'running' }] });
+  const dry = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', dryRun: true });
+  assert.equal(dry.selfAssign.planned.length, 0); // codex has an active run, claude-cli is paused: nobody idle
+  assert.deepEqual(mock.writes(), []);
+  const free = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE });
+  const dry2 = await sweepOnce({ ...free.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', dryRun: true });
+  assert.equal(dry2.selfAssign.planned.length, 1);
+  assert.deepEqual(free.writes(), []);
+});
+
+test('F106: PAPERCLIP_NIGHT_SHIFT=on keeps heavy tasks queued by day and starts them in the Perth night window', async (t) => {
+  const heavy = saTask(1, { labels: ['skill:node-tests', 'heavy'] });
+  const mock = await reassignSweep(t, { issues: [heavy], agents: SA_AGENTS_LIVE });
+  const day = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', nightShift: 'on' });
+  assert.equal(day.nightShift.enabled, true);
+  assert.deepEqual(day.nightShift.selfAssignHeld, ['JOSA-91']);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+  assert.equal(mock.current['sa-1'].status, 'todo'); // queued, not failed
+  const night = await sweepOnce({ ...mock.options, nowMs: at('15:00:00'), pcHealth: null, selfAssign: 'on', nightShift: 'on' }); // 23:00 Perth
+  assert.equal(night.selfAssign.assigned.length, 1);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, 'ag-codex');
+});
+
+test('F111: a repair with no follow-through is marked unproven and escalated once; a proven repair is not', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const agents = [...LIVE_AGENTS];
+  const mock = await reassignSweep(t, { issues: [stuck], agents });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  const first = await sweepOnce({ ...opts, nowMs: now });
+  assert.equal(first.stuckReassign.reassigned.length, 1);
+  assert.deepEqual(first.repairSelfcheck.recorded, ['JOSA-10540:reassign']);
+  assert.deepEqual(first.repairSelfcheck.checked, []);
+  const writesAfterRepair = mock.writes().length;
+  // Next sweep inside the grace: pending, no writes.
+  const early = await sweepOnce({ ...opts, nowMs: now + 5 * 60_000 });
+  assert.deepEqual(early.repairSelfcheck.checked, []);
+  assert.equal(mock.writes().length, writesAfterRepair);
+  // After the grace with no run, no lease and no progress: unproven, comment + needs=josh flag, once.
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.kind, c.outcome]), [['reassign', 'unproven']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, ['JOSA-10540']);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, 'josh');
+  assert.match(mock.commentsPosted.at(-1).body, /unproven/);
+  const commentsAfter = mock.commentsPosted.length;
+  const again = await sweepOnce({ ...opts, nowMs: now + 90 * 60_000 });
+  assert.deepEqual(again.repairSelfcheck.checked, []);
+  assert.equal(mock.commentsPosted.length, commentsAfter);
+});
+
+test('F111: a repair followed by a started run is proven and not escalated', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const runs = [];
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS], runs });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  runs.push({ id: 'run-new', issueId: 'stuck-1', agentId: 'ag-codex', status: 'running', startedAt: new Date(now + 2 * 60_000).toISOString(), createdAt: new Date(now + 2 * 60_000).toISOString() });
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, []);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, undefined);
+});
