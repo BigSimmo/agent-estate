@@ -4,7 +4,7 @@
 // Moves go through ../file-tidy/safe-file-action.mjs (journal, hash check, never overwrites). Undo:
 //   node ../file-tidy/safe-file-action.mjs undo <journal.jsonl> --apply
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -43,9 +43,13 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
 export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = {}) {
   if (!plan || plan.version !== 1 || !Array.isArray(plan.entries) || typeof plan.inbox !== 'string') throw new Error('plan-invalid');
   if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
-  const resolvedInbox = path.resolve(inbox);
-  if (path.resolve(plan.inbox) !== resolvedInbox) throw new Error('inbox-mismatch');
-  const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => path.resolve(r));
+  // Compare real paths (symlinks resolved) so a linked inbox or lane root cannot bypass the checks.
+  const real = p => { const abs = path.resolve(p); try { return realpathSync(abs); } catch { return abs; } };
+  // Real path of the nearest existing ancestor, with the missing tail re-attached (for targets not yet created).
+  const realTarget = p => { let cur = path.resolve(p); const tail = []; while (!existsSync(cur)) { const up = path.dirname(cur); if (up === cur) break; tail.unshift(path.basename(cur)); cur = up; } return path.join(real(cur), ...tail); };
+  if (path.resolve(plan.inbox) !== path.resolve(inbox)) throw new Error('inbox-mismatch');
+  const resolvedInbox = real(inbox);
+  const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => real(r));
   const inside = (root, p) => { const rel = path.relative(root, p); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
   if (roots.some(r => inside(r, resolvedInbox))) throw new Error('inbox-inside-lane-root');
   const moves = plan.entries.filter(e => e.action === 'move');
@@ -53,7 +57,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
   for (const [i, e] of moves.entries()) {
     const bad = r => new Error(`entry-${i}:${r}`);
     if (typeof e.from !== 'string' || typeof e.to !== 'string') throw bad('bad-entry');
-    if (path.resolve(path.dirname(e.from)) !== resolvedInbox) throw bad('source-not-in-inbox');
+    if (real(path.dirname(e.from)) !== resolvedInbox) throw bad('source-not-in-inbox');
     let st;
     try { st = lstatSync(e.from); } catch { throw bad('source-missing'); }
     if (!st.isFile()) throw bad('source-not-regular-file');
@@ -70,7 +74,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     const ex = path.extname(want); const stem = want.slice(0, want.length - ex.length);
     const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (got !== want && !new RegExp(`^${escaped} \\(\\d+\\)${ex.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`).test(got)) throw bad('target-mismatch');
-    if (!inside(path.resolve(lanesConfig.lanes[e.lane]), got)) throw bad('target-outside-lane-root');
+    if (!inside(path.resolve(lanesConfig.lanes[e.lane]), got) || !inside(real(lanesConfig.lanes[e.lane]), realTarget(got))) throw bad('target-outside-lane-root');
   }
   const allowRoots = [plan.inbox, ...Object.values(lanesConfig.lanes)];
   writeFileSync(cfgFile, JSON.stringify({ allowRoots, maxActions: 50 }, null, 2) + '\n');

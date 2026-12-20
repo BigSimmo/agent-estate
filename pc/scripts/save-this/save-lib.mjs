@@ -20,7 +20,8 @@ const WORK_MARKER = /wa[\s._-]*health|health\.wa\.gov\.au|\bdohwa\b/i;
 const WORK_KINDS = new Set(['work-mail', 'work-attachment']);
 // `\b` treats "_" as a word character, so the id markers use explicit non-alphanumeric edges.
 const PATIENT = [
-  /(^|[^a-z0-9])(umrn|mrn|dob)([^a-z0-9]|$)/i, /date\s+of\s+birth/i,
+  /(?<![a-z])(umrn|mrn|dob)(?![a-z])/i, /(?<![a-z])(u\.?m\.r\.n|m\.r\.n|d\.o\.b)\.?(?![a-z])/i,
+  /date[\s._-]*of[\s._-]*birth/i,
   /patient\s*:/i, /patient[\s_-]*(name|notes?|record|id|details?)s?/i,
 ];
 const SYSTEM_KINDS = new Set(['agent', 'rule', 'tooling', 'runbook']);

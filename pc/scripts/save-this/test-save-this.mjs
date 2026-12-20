@@ -300,10 +300,10 @@ test('auto-file: a file named WA-Health roster travel.pdf goes to the work lane,
 });
 
 test('patient markers: underscore forms refuse, look-alikes do not', () => {
-  for (const item of [{ title: 'DOB_list travel' }, { title: 'mrn_123 travel' }, { title: 'x', file: 'patient_notes.pdf' }, { title: 'x', tags: ['UMRN'] }, { title: 'x', source: 'patient: made up' }, { title: 'x', text: 'patient record' }]) {
+  for (const item of [{ title: 'DOB_list travel' }, { title: 'mrn_123 travel' }, { title: 'x', file: 'patient_notes.pdf' }, { title: 'x', tags: ['UMRN'] }, { title: 'x', source: 'patient: made up' }, { title: 'x', text: 'patient record' }, { title: 'date_of_birth list' }, { title: 'date-of-birth list' }, { title: 'MRN123456 scan' }, { title: 'UMRN123' }, { title: 'DOB19900101' }, { title: 'D.O.B list' }, { title: 'x', file: 'M.R.N.pdf' }]) {
     assert.equal(planSave(item, null, clock).refused, true, JSON.stringify(item));
   }
-  for (const t of ['dobson recipe', 'admiration', 'Banana bread recipe']) assert.equal(planSave({ title: t }, null, clock).refused, false, t);
+  for (const t of ['dobson recipe', 'admiration', 'Banana bread recipe', 'wardrobe dobby', 'random notes']) assert.equal(planSave({ title: t }, null, clock).refused, false, t);
 });
 
 test('laneHint is trimmed before lowercasing (lib and CLI)', () => {
@@ -313,4 +313,23 @@ test('laneHint is trimmed before lowercasing (lib and CLI)', () => {
   const s = setup();
   const r = cli(SAVE, ['--title', 'Roster', '--text', 't', '--lane', ' Work ', '--json'], s.env);
   assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).lane, 'work');
+});
+
+test('auto-file apply: a symlinked inbox pointing into a lane root is refused', () => {
+  const s = inboxSetup();
+  const realBox = join(s.lanes.work, 'Inbox'); mkdirSync(realBox, { recursive: true }); writeFileSync(join(realBox, 'banana bread recipe.pdf'), 'AAA');
+  const linked = join(s.root, 'linked-inbox'); symlinkSync(realBox, linked);
+  cli(AUTO, ['--inbox', linked, '--out', s.plan], s.env);
+  refusedWith(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', linked], s.env), /inbox-inside-lane-root/);
+  assert.ok(existsSync(join(realBox, 'banana bread recipe.pdf')));
+});
+
+test('auto-file apply: a target folder that links outside the lane root is refused', () => {
+  const s = inboxSetup(); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
+  const e = plan.entries.find(x => x.action === 'move' && x.lane === 'personal');
+  const outside = join(s.root, 'outside'); mkdirSync(outside);
+  const folder = dirname(e.to); mkdirSync(dirname(folder), { recursive: true }); symlinkSync(outside, folder);
+  refusedWith(cli(AUTO, applyArgs(s), s.env), /target-outside-lane-root/);
+  assert.equal(readdirSync(outside).length, 0);
 });
