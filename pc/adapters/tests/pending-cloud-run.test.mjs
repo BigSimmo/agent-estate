@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { CLOUD_MONITOR_NOTES, pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult, finalCloudExit } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, CLOUD_MONITOR_NOTES, pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult, finalCloudExit } from "../run-hermes-cloud.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const ME = "agent-me";
@@ -224,11 +224,15 @@ test("re-parking keeps the first park time and stops as blocked after the limit"
     const [parkedSince, young] = run(47);
     assert.equal((await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, young)).parked, true);
     assert.equal(pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME).parkedSince, parkedSince);
+    assert.equal(admittedCloudRunFromComments([c(writes[0].body.comment)], PLAN, ME), RUN);
+    const mentioned = await reportCloudResult({ issue: ISSUE, wakeReason: "issue_comment_mentioned" }, young);
+    assert.equal(mentioned.parked, false);
+    assert.equal(pendingCloudDispatchFromComments([c(mentioned.note)], ME).parkedSince, parkedSince);
     const expired = await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, run(49)[1]);
     assert.equal(expired.parked, false);
-    assert.equal(writes[1].body.status, "blocked");
-    assert.equal(writes[1].body.executionPolicy, undefined);
-    assert.match(writes[1].body.comment, /automatic checks have stopped/);
+    assert.equal(writes.at(-1).body.status, "blocked");
+    assert.equal(writes.at(-1).body.executionPolicy, undefined);
+    assert.match(writes.at(-1).body.comment, /automatic checks have stopped/);
   });
 });
 

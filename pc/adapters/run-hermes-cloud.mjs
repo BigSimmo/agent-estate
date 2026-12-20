@@ -320,7 +320,7 @@ export async function reportCloudResult(brief, {
   // the blocked reconciliation path, and a mention must not replace the assignment's monitor.
   const parkable = stillRunning && !stale && brief.issue?.id && Number.isSafeInteger(originalVersion) &&
     !isMentionWakeReason(brief.wakeReason);
-  const parkedSince = parkable ? pendingDispatch?.parkedSince ?? new Date().toISOString() : null;
+  const parkedSince = pendingDispatch?.parkedSince ?? (parkable ? new Date().toISOString() : null);
   const parkExpired = parkable && !(Date.now() - Date.parse(parkedSince) < cloudParkMaxHours() * 3_600_000);
   const note = pending
     ? `[hermes-cloud] ${reference} ${waiting ? "is waiting for approval on Hermes Cloud." :
@@ -455,7 +455,7 @@ export function admittedCloudRunFromComments(comments, planId, agentId = current
       continue;
     }
     const marker = lines[0]?.match(PLAN_MARKER_RE);
-    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)$/);
+    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)(?: parkedSince=\S+)?$/);
     if (fields && fields[1] === planId) return marker[1];
   }
   return null;
