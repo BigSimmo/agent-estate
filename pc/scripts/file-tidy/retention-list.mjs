@@ -35,9 +35,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   runCli(() => {
     const a = process.argv.slice(2);
     const vj = arg(a, '--verify-json'); const out = arg(a, '--out'); const dir = arg(a, '--local-dir');
-    const months = Number(arg(a, '--months', '12'));
+    const rawMonths = arg(a, '--months', '12');
     if (!vj || !out || !dir) { console.error('usage: --verify-json F --local-dir D --out F [--months 12]'); return 2; }
-    if (!Number.isInteger(months) || months < 0) { console.error('--months must be a whole number, 0 or more'); return 2; }
+    if (!/^\d+$/.test(rawMonths)) { console.error('--months must be a whole number, 0 or more'); return 2; }
+    const months = Number(rawMonths);
     const statOf = p => { try { const s = lstatSync(join(dir, p)); return s.isFile() ? { size: s.size, mtimeMs: s.mtimeMs } : null; } catch { return null; } };
     const list = candidates(JSON.parse(readFileSync(vj, 'utf8')), { months, statOf });
     writePrivate(out, list);

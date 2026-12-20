@@ -23,3 +23,4 @@ Typical PC run (B13 K4, in the wave's single PC run):
 Tests: `node --test pc/scripts/file-tidy/test-file-tidy.mjs` (made-up files only).
 
 Exit codes: 0 ok / no gaps, 1 gaps, 2 usage or empty input, 3 error (only an error code is printed, never a path). Duplicate paths (Drive allows them, and case-only differences) are reported as `ambiguous-path` gaps.
+The retention list is a snapshot: re-run `copy-verify.mjs` (md5) on the listed files immediately before anyone acts on it.

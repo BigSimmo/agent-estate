@@ -144,3 +144,10 @@ test('retention drops files that changed or vanished since verification', () => 
   const stats = { same: { size: 5, mtimeMs: old }, edited: { size: 5, mtimeMs: old + 1 } };
   assert.deepEqual(candidates(rows, { now, statOf: p => stats[p] ?? null }).map(r => r.path), ['same']);
 });
+
+test('retention CLI rejects --months that is not a plain whole number', () => {
+  for (const m of ['', ' ', '1e1', '-1']) {
+    const p = spawnSync(process.execPath, [join(here, 'retention-list.mjs'), '--verify-json', 'x', '--local-dir', '.', '--out', 'y', '--months', m], { encoding: 'utf8' });
+    assert.equal(p.status, 2, JSON.stringify(m));
+  }
+});
