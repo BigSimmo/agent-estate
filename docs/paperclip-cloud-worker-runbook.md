@@ -67,17 +67,17 @@ The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (H
 
 ## Verify (before cutover)
 
-- `systemctl start paperclip-cloud-worker`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
-- `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): `lastPoll.cloud` is recent.
-- `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key): `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
+- `systemctl enable --now paperclip-cloud-worker` (enable, so it starts again after a VM reboot; `install-worker.sh` only installs the unit), confirm `systemctl is-enabled paperclip-cloud-worker` says `enabled`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
+- `curl -s http://127.0.0.1:3102/worker-leases/status` (with the worker auth the sidecar requires): the `lastPoll` entry keyed `cloud:cloud` (or bare `cloud`) is recent; `pc:cloud` is the PC worker and does not count. Its `at` is in milliseconds.
+- `sudo -u paperclip-worker node /opt/paperclip/worker/adapters/dispatch-cloud.mjs -Health -Json` (as the service user, with the unit's env and secrets loaded, so it uses the dedicated key), run once with the PC awake and once with the PC asleep: `https_health` and `ssh_health` must both be `ok` and `ok` true. HTTPS alone does not pass; an SSH failure (key refused, host key mismatch) fails the check.
 - With the PC worker still claiming (switch unset), the cloud worker only receives work if the PC worker is asleep. Run one harmless test issue per seat and confirm the run completes with exit 0 and the origin marking is present.
 - The Edge Hub shows `paperclip-cloud-worker` fresh (under 10 minutes). Needs `EDGE_HUB_CHECKIN_URL` in the unit env and `edge-hub-checkin.key` in the secrets map; optional `CLOUD_WORKER_CHECKIN_SEC` (default 300).
 - ESTOP: create the cloud ESTOP marker, confirm the next run is refused (fail closed), remove it.
 
-Gate check: `vm/verification/cloud-cutover-gate.mjs` automates the per-seat test above. It creates one probe issue per cloud seat, waits for each to be done with a GATE-OK comment and the cloud origin marking, and with the optional flags also checks the sidecar's `lastPoll.cloud` and whether the PC was asleep throughout. Exit 0 means every check passed; it never prints the API key.
+Gate check: `vm/verification/cloud-cutover-gate.mjs` automates the per-seat test above. It creates one probe issue per cloud seat, waits for each to be done with a GATE-OK comment and the cloud origin marking, and with the optional flags also checks the sidecar's cloud `lastPoll` and whether the PC was asleep throughout. Exit 0 means every check passed; it never prints any token. The sidecar URL must be loopback. The hub check-in URL uses its own token (`PAPERCLIP_PC_CHECKIN_TOKEN`), never the board key or worker token. Every request times out after `--http-timeout-sec` (default 15).
 
 ```
-PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<token> \
+PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<token> PAPERCLIP_PC_CHECKIN_TOKEN=<hub token> \
   node vm/verification/cloud-cutover-gate.mjs --company-id <uuid> \
   --sidecar-status-url http://127.0.0.1:3102/worker-leases/status --pc-checkin-url <edge hub check-in url> --out gate.json
 ```
@@ -86,7 +86,9 @@ PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<to
 
 Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
 
-Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to its absolute path on the VM and run these commands from the reviewed checkout.
+Use the sidecar env file confirmed for the running unit (`/etc/paperclip/paperclip.env` on the current VM). Set `sidecar_env` to its absolute path on the VM and run these commands from a checkout pinned to the reviewed commit: `git -C <checkout> rev-parse HEAD` must equal the merge commit recorded on the cutover task before you start.
+
+Order, with no step skipped: hold intake (task drain, see "First-time upgrade") → drain checks → drill backup → flip → verify → lift the hold → 4-hour gate (5a). Lift the hold only after `flip` has printed the undo command, which it does only after the sidecar confirms the cloud route.
 
 1. Take and verify the drill backup. Record the printed backup path and keep the backup private because it contains the full env file.
 
@@ -95,19 +97,35 @@ Use the sidecar env file confirmed for the running unit. Set `sidecar_env` to it
    sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
    ```
 
+   `drill` refuses unless `paperclip.service` does not depend on the sidecar (so a sidecar restart cannot restart Paperclip) and the sidecar unit passes `systemd-analyze verify`. Besides the env copy it writes `<env>.drillstate.<time>.tar` (0600) with the sidecar unit, its state file and run ledger. Only the newest two drills and tarballs are kept.
+
 2. Run one harmless test issue per seat (`hermes-cloud`, `openclaw-cloud`) with the PC worker still claiming. Each must complete with exit 0 and carry the origin marking. Record the issue IDs.
 3. Drain all seats using the checks above and keep intake held.
-4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. The script updates the flag, restarts the sidecar and prints the undo command.
+4. After the final drain check, flip with a successful drill less than 24 hours old. If the env file changed since the drill, repeat the drill before flipping. `flip` reads the sidecar's authenticated drain-readiness itself and refuses unless every runbook drain condition holds (it uses `PAPERCLIP_WORKER_TOKEN` from the env file, or `CUTOVER_WORKER_TOKEN` when the shared token is disabled). It also requires the cloud worker to be enabled and running and repeats the dependency check. It pins the drill it used as `<env>.preflip` (atomically, never overwriting), updates the flag and restarts the sidecar. It then polls `/worker-leases/status` for up to `CUTOVER_VERIFY_SEC` seconds (default 90) until the sidecar reports `pcClaimsCloudAgents: false` and a cloud-worker poll (`cloud:cloud`) under 2 minutes old; if that never happens it runs `undo` by itself and exits non-zero. Only on success does it print the undo command. Both sidecar URLs (`CUTOVER_DRAIN_URL`, `CUTOVER_STATUS_URL`) must be loopback. After the flip, `drill` and a second `flip` refuse until `undo` has run, so a later drill can never become the undo target.
 
    ```bash
    sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" flip --drain-ok
    sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" status
    ```
 
-5. Confirm the flag is `0` and verify sidecar health before reopening intake. With the PC worker stopped or the PC asleep, check that `/worker-leases/status` shows a recent `lastPoll.cloud` and that one more test issue per seat completes through the cloud worker alone.
+5. Confirm the flag is `0` and verify sidecar health before reopening intake. With the PC worker stopped or the PC asleep, check that `/worker-leases/status` shows a recent cloud worker's own `lastPoll` entry (`cloud:cloud` or `cloud`; a `pc:cloud` entry is the PC worker and does not count) and that one more test issue per seat completes through the cloud worker alone.
+5a. **4-hour PC-asleep gate, run on the VM, with automatic undo.** Nothing in the gate or its undo may depend on the PC. Put the keys in a root-only file (`/root/b6-gate.env`, 0600) with `PAPERCLIP_API_URL`, `PAPERCLIP_API_KEY`, `PAPERCLIP_WORKER_TOKEN` and, if the hub check is used, `PAPERCLIP_PC_CHECKIN_TOKEN`. Then start the gate as a transient VM unit that undoes the cutover by itself if the gate fails, and still ends failed so the failure is visible:
+
+   ```bash
+   sudo systemd-run --unit=b6-cutover-gate --property=EnvironmentFile=/root/b6-gate.env --property=TimeoutStopSec=300 \
+     --property='ExecStopPost=/usr/bin/bash -c "case $$SERVICE_RESULT:$$EXIT_STATUS in success:*|exit-code:2|exit-code:127) exit 0;; esac; exec /usr/bin/bash <checkout>/vm/worker/cutover.sh --env-file /etc/paperclip/paperclip.env undo"' \
+     /usr/bin/node <checkout>/vm/verification/cloud-cutover-gate.mjs --company-id <uuid> \
+       --min-duration-min 240 --probe-interval-min 60 --timeout-min 45 \
+       --sidecar-status-url http://127.0.0.1:3102/worker-leases/status --pc-checkin-url <edge hub check-in url> \
+       --out /root/b6-gate.json
+   ```
+
+   The undo lives in `ExecStopPost`, so it runs however the gate ends except a pass (exit 0) or an input error (exit 2; fix the command and start again). `TimeoutStopSec=300` gives the undo time to stop the cloud worker (up to 30 s), restart the sidecar and wait out `CUTOVER_VERIFY_SEC` (90 s) without systemd killing it. Check `command -v node` matches `/usr/bin/node` on the VM first; a wrong path fails to start (exit 203) and also runs the undo, which is harmless before the flip. A real gate failure (exit 1), a kill, an out-of-memory kill, `systemctl stop b6-cutover-gate` or a VM shutdown during the gate all undo the cutover. `cutover.sh` takes the worker token from `PAPERCLIP_WORKER_TOKEN` in the gate env when the sidecar env has none. This automatic undo runs with intake open and no drain; that is the one exception to rollback gate 3 below, and it changes only the flag line.
+
+   The gate cannot pass before 240 minutes. It re-runs the per-seat probes every hour and on every poll checks `pcClaimsCloudAgents: false` and that the cloud worker is alive: a fresh cloud poll, or a fresh heartbeat on a cloud seat's lease while every slot is busy (`--sidecar-max-age-sec`, default 120); any miss fails it at once. `--timeout-min` is per probe round. Watch with `systemctl status b6-cutover-gate` and `journalctl -u b6-cutover-gate`. Exit 0 = gate passed. On failure the unit has already run `undo` (which stops the cloud worker and waits until the sidecar reports PC claim mode); post the journal tail and `/root/b6-gate.json` on the cutover task, then verify the PC route. Remove `/root/b6-gate.env` when done.
 6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
 
-Keep the pre-flip drill as the newest backup until the cutover is accepted. When the rollback gates below are met, the following command restores that env file and restarts the sidecar. Verify health and the previous worker route before reopening intake.
+`undo` puts back the flag value from the pinned `<env>.preflip` (or the newest drill if no pin exists; a pin that is a symlink or not a regular file makes it stop instead), rewriting only the flag line so other env edits made since the flip survive. It does nothing if the env is not cut over and no pin remains; if the flag is already restored but the pin remains (a retry after a failed restart or check), it redoes only the stop, restart and check, and refuses a backup whose flag is itself `0`. It stops the cloud worker, rewrites the flag, restarts the sidecar and waits for `pcClaimsCloudAgents: true`. Only then does it rename the pin to `<env>.preflip.restored.<time>`; it prints `status` and exits non-zero if any step could not be confirmed. Verify health and the previous worker route before reopening intake. When the rollback gates below are met, run:
 
 ```bash
 sudo bash vm/worker/cutover.sh --env-file "$sidecar_env" undo
@@ -119,7 +137,7 @@ For local readiness, the trusted operator adapter can use `readDrain: () => read
 
 1. Pass all drain checks above. Before any change, use `preflightWorkerRollback` in `vm/services/paperclip-worker-rollback.mjs` through an independently administered caller. It must supply authenticated, read-only drain readiness, the live all-seat hold observation, pinned trust and one-use challenge storage outside the recovery set, and a current reconciliation report bound to the measured candidate. The check re-reads readiness and hold after consuming the challenge. It returns review eligibility only, not authority to restart or restore. If these adapters or independent evidence are unavailable, **stop**; there is no supported operational rollback in this checkout without them.
 2. A matched lease JSON/SQLite pair can be stale. Require every later fence and completion to be accounted for with durable receipts and released ownership. Keep lease JSON, its paired SQLite ledger, and any recovery files together; do not restore only JSON or downgrade to a runtime that ignores the ledger. The operator must pin the measured artifact and enforce the same hold through the separate approved action.
-3. Only after the above gates and separate operational approval, undo the cutover setting (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` or unset), restart the sidecar, and stop the cloud worker while intake remains held. Verify the intended worker route and health before reopening intake. Do not replay an interrupted run.
+3. Only after the above gates and separate operational approval, run `cutover.sh ... undo` while intake remains held. It stops the cloud worker, puts back the pre-flip setting (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1` or unset) and restarts the sidecar. The 5a gate's automatic undo is the same command run without a hold; confirm Josh's J5 approval covers that before starting the gate. Verify the intended worker route and health before reopening intake. Do not replay an interrupted run.
 
 ## Tests
 
