@@ -40,6 +40,10 @@ async function fixture(t, options = {}) {
     else if (key === 'issues') row = listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status));
     else if (key === 'agent-wakeup-requests') row = wakeups;
     else if (key === 'force-release' || key === 'release') row = {};
+    else if (url.pathname.startsWith('/api/projects/')) {
+      const owner = [...issues.values()].find((i) => i.projectId === key);
+      row = owner ? { id: key, primaryWorkspace: owner.project?.primaryWorkspace ?? {}, workspaces: [] } : null;
+    }
     else row = issues.get(key) || runs.get(key);
     // A scoped company inventory must prove it is complete, not truncated.
     if (key === 'issues' && url.pathname.startsWith('/api/companies/')) {
@@ -219,13 +223,21 @@ test('a stale queued run is not executable even without a status poll',async t=>
   assert.equal(Boolean(await f.poll()),false);
   assert.equal((await f.request(`remote-runs/${i.executionRunId}`)).status,'failed');
 });
-test('same project serialises, independent work fits capacity, release restores capacity',async t=>{
-  const f=await fixture(t); const i=await f.queue(); const a=await f.poll(); assert.equal(a.issueId,i.id);
-  const j=await f.queue(i.projectId); const k=await f.queue(); assert.equal((await f.poll()).issueId,k.id);
+test('same project folder serialises, independent work fits capacity, release restores capacity',async t=>{
+  const f=await fixture(t); const i=await f.queue(); i.project={primaryWorkspace:{cwd:'/srv/shared-folder'}};
+  const a=await f.poll(); assert.equal(a.issueId,i.id);
+  const j=await f.queue(i.projectId); j.project={primaryWorkspace:{cwd:'/srv/shared-folder/'}};
+  const k=await f.queue(); assert.equal((await f.poll()).issueId,k.id);
   assert.equal(await f.poll(),null);
   assert.equal((await f.request(`worker-leases/${a.leaseId}/complete`,{exitCode:0,status:'done'})).code,200);
   assert.deepEqual(f.writes,[]);
   assert.equal((await f.poll()).issueId,j.id);
+});
+test('a project with no repo or folder runs two jobs at once; a third waits',async t=>{
+  const f=await fixture(t,{maxPcGlobalWip:5}); const i=await f.queue();
+  const j=await f.queue(i.projectId), k=await f.queue(i.projectId);
+  assert.equal((await f.poll()).issueId,i.id); assert.equal((await f.poll()).issueId,j.id);
+  assert.equal(await f.poll(),null); void k;
 });
 test('old attempt, wrong owner and paused seat do not get a lease',async t=>{
   const f=await fixture(t); const i=await f.queue(); i.executionRunId=randomUUID();

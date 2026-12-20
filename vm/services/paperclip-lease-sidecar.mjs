@@ -437,6 +437,30 @@ export class LeaseStore {
   }
 }
 
+// Fingerprints of the repo and every folder the PC adapter may run a project's job in
+// (pc/adapters/paperclip-run-helper.mjs: primary pcCwd, each workspace's pcCwd, primary cwd, codebase folders).
+// Never stores a URL or path. folderUnknown when the project could not be read.
+export function workspaceResources(project, issue = null) {
+  const src = project || issue?.project || null;
+  if (!src || typeof src !== 'object') return { resources: [], folderUnknown: true };
+  const ws = src.primaryWorkspace;
+  const out = new Set();
+  const repo = typeof ws?.repoUrl === 'string' ? ws.repoUrl.trim().replace(/\.git\/?$|\/+$/i, '').toLowerCase() : '';
+  if (repo) out.add(sha(repo));
+  const folders = [
+    ws?.metadata?.pcCwd,
+    ...(Array.isArray(src.workspaces) ? src.workspaces.flatMap((w) => [w?.metadata?.pcCwd, w?.cwd]) : []),
+    ws?.cwd,
+    src.codebase?.effectiveLocalFolder,
+    src.codebase?.localFolder,
+  ];
+  for (const f of folders) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    out.add(sha(`cwd:${f.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}`));
+  }
+  return { resources: [...out], folderUnknown: !project };
+}
+
 export function createLeaseSidecarServer(userOptions = {}) {
   const opts = {
     host: userOptions.host ?? DEFAULT_HOST,
@@ -482,6 +506,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
     maxRepoWip: userOptions.maxRepoWip ?? 1,
+    // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
+    // independent tasks, so allow two at once by default. Repo (one per checkout) and issue (one per task)
+    // limits still apply on their own.
+    maxProjectWip: userOptions.maxProjectWip ?? (Number(process.env.PAPERCLIP_PROJECT_WIP) > 0 ? Number(process.env.PAPERCLIP_PROJECT_WIP) : 2),
     nowFn: userOptions.nowFn ?? (() => Date.now()),
     // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
     // shim), the shim registers it here, and the PC worker executes it with that run's identity.
@@ -869,6 +897,29 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return { ok: false, reason: 'wip_openclaw_local_limit' };
       }
     }
+    if (candidate.workspaceKnown) {
+      // Remote runs know the project's repo and every folder the PC adapter might run in (`resources`,
+      // fingerprints only). Jobs sharing any of them run one at a time, across projects too. A job beside an older
+      // todo/wakeup/reconciled lease in the same project (folder unknown) waits, and so does any job whose project
+      // could not be read. Otherwise up to maxProjectWip jobs from one project run at once.
+      const sameProject = candidate.projectId ? active.filter((l) => l.projectId === candidate.projectId) : [];
+      if (sameProject.some((l) => l.kind !== 'remote_run' || l.folderUnknown || !Array.isArray(l.resources))) {
+        return { ok: false, reason: 'wip_repo_limit' };
+      }
+      if (candidate.folderUnknown && sameProject.length) return { ok: false, reason: 'wip_project_limit' };
+      const mineRes = new Set(candidate.resources || []);
+      if (mineRes.size) {
+        const shared = active.filter((l) => Array.isArray(l.resources) ? l.resources.some((r) => mineRes.has(r))
+          : l.repo != null && mineRes.has(l.repo)).length;
+        if (shared >= opts.maxRepoWip) return { ok: false, reason: 'wip_repo_limit' };
+      }
+      if (sameProject.length >= opts.maxProjectWip) return { ok: false, reason: 'wip_project_limit' };
+      return { ok: true };
+    }
+    // Todo/wakeup candidates do not know the folder: any remote lease in the same project blocks them.
+    if (candidate.projectId && active.some((l) => l.kind === 'remote_run' && l.projectId === candidate.projectId)) {
+      return { ok: false, reason: 'wip_repo_limit' };
+    }
     const repoKey = candidate.repo || candidate.projectId || null;
     if (repoKey) {
       const repoCount = active.filter((l) => (l.repo || l.projectId) === repoKey).length;
@@ -1050,20 +1101,22 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const issue = await remoteCandidate(candidate, lookupSignal);
         checkPoll();
         if (!issue?.projectId) continue;
+        const projectId = issue.projectId;
+        // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
+        const project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
+        checkPoll();
         const claimedAt = opts.nowFn();
         expireQueued(rec, claimedAt);
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
-        const projectId = issue.projectId;
-        const repo = issue.project?.primaryWorkspace?.repoUrl?.replace(/\.git\/?$|\/$/i, '').toLowerCase();
-        // Store a stable resource fingerprint, never a remote URL or environment.
-        const resource = repo ? sha(repo) : null;
+        const { resources, folderUnknown } = workspaceResources(project && typeof project === 'object' ? project : null, issue);
         if (store.hasActiveIssueLease(issue.id, claimedAt) ||
-            store.getActiveLeases(claimedAt).some(l => l.projectId === projectId) ||
-            !canClaimUnderWip({projectId, repo:resource, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt, profile).ok) continue;
+            !canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
+              agentFilterSlug, claimedAt, profile).ok) continue;
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,
-          agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resource,
+          agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resources[0] ?? null,
+          resources, folderUnknown,
           status:issue.status, kind:'remote_run', wakeupId:null, claimedAt, lastHeartbeatAt:claimedAt,
           deadlineAt:claimedAt + timeoutMs, expiresAt:claimedAt + Math.min(opts.ttlMs, timeoutMs),
           heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs, workerProfile:profile,
