@@ -880,6 +880,9 @@ test('device sign-in and password change reach Paperclip with only their own fie
     ['/api/auth/reset-password', { ['newPass' + 'word']: 'Made-Up-Value-67890', token: 'made-up' }, signedIn],
     ['/api/issues/../auth/change-password', change, signedIn],
   ]) await send(path, { type: json, body: JSON.stringify(body), headers });
+  // None of the callers above used the door: the normal checks masked the patient-like text in whatever they passed.
+  assert.ok(seen.length > 0, 'the negative cases reached Paperclip');
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
   // A session that was valid (and is in the proxy's identity cache) but is revoked: the password door re-checks it now.
   seen.length = 0;
   assert.equal(await send('/api/issues', { method: 'GET', headers: signedIn }) >= 0, true);
@@ -890,12 +893,13 @@ test('device sign-in and password change reach Paperclip with only their own fie
   await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn });
   assert.ok(seen.every((s) => !s.body.includes('A1234567')), 'revoked session: the cached identity is not reused');
   sessionLive = true;
+  seen.length = 0;
   const gzip = { ...signedIn, 'content-encoding': 'gzip' };
   assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: gzip }), 415);
   await send(changeUrl, {
     type: json, body: JSON.stringify({ ...change, revokeOtherSessions: true, pad: ' '.repeat(16 * 1024) }), headers: signedIn,
   });
-  // The normal checks masked the patient-like text in whatever they let through, so none of these used the door.
+  // The gzip and oversized requests did not use the door either.
   assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
   seen.length = 0;
 
