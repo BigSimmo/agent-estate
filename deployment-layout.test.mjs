@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, copyFileSync, constants, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, copyFileSync, constants, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,8 +16,8 @@ function stage(label, files) {
 
 test('detached Windows adapter and VM sweeper both load the shipped evidence parser, not a repository fallback', async () => {
   const helper = 'paperclip-run-helper.mjs';
-  const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], [shared,source(shared)]]);
-  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs','paperclip-automation-checker.mjs','paperclip-spend-meter.mjs','paperclip-spend-readers.mjs','paperclip-freshness.mjs'].map(name=>[name,source(name)]));
+  const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], ['run-budget.mjs',new URL('./pc/adapters/run-budget.mjs', import.meta.url)], [shared,source(shared)]]);
+  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs','paperclip-automation-checker.mjs','paperclip-spend-meter.mjs','paperclip-spend-readers.mjs','paperclip-freshness.mjs','paperclip-b10-gate.mjs'].map(name=>[name,source(name)]));
   assert.deepEqual(readFileSync(pc(shared)),readFileSync(vm(shared)));
   const { completionProof } = await import(pc(helper));
   const { hasAssigneeProofSinceCheckout } = await import(vm('paperclip-sweeper.mjs'));
@@ -59,7 +59,7 @@ test('Windows worker entry can run Hermes Cloud without replacing the live share
   ]);
   const bundle = new URL('./hermes-cloud-release/', pc('run-hermes-cloud.mjs'));
   mkdirSync(bundle);
-  for (const name of ['run-hermes-cloud.mjs', 'paperclip-run-helper.mjs', 'cloud-dispatch-journal.mjs', 'dispatch-guard-retry.mjs',
+  for (const name of ['run-hermes-cloud.mjs', 'paperclip-run-helper.mjs', 'run-budget.mjs', 'codex-api-lane.mjs', 'cloud-dispatch-journal.mjs', 'dispatch-guard-retry.mjs',
     'owner-approval.mjs', 'board-notice.mjs']) {
     copyFileSync(new URL(`./pc/adapters/${name}`, import.meta.url), new URL(name, bundle));
   }
@@ -69,4 +69,15 @@ test('Windows worker entry can run Hermes Cloud without replacing the live share
   const stdout = execFileSync(process.execPath, [fileURLToPath(pc('run-hermes-cloud.mjs')), '--dry-run'], { encoding: 'utf8' });
   const result = JSON.parse(stdout);
   assert.equal(result.wrapper, 'run-hermes-cloud');
+});
+
+test('every local module the installed cloud adapters import is in the install list', () => {
+  const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
+  const listed = new Set(script.match(/[\w.-]+\.mjs/g));
+  for (const name of [...listed].filter(file => existsSync(new URL(`./pc/adapters/${file}`, import.meta.url)))) {
+    const text = readFileSync(new URL(`./pc/adapters/${name}`, import.meta.url), 'utf8');
+    for (const [, dep] of text.matchAll(/^(?:import|export)\b[^;]*?from "\.\/([\w.-]+\.mjs)"/gm)) {
+      assert.ok(listed.has(dep), `${name} imports ${dep}, which install-worker.sh does not copy`);
+    }
+  }
 });
