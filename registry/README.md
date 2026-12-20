@@ -165,8 +165,8 @@ One source of truth for every agent and every piece of work done on the system (
 - **Who did it** is read from, in order: an `AUTHOR-AGENT:` line, the branch prefix (`duet/`, `codex/`, `antigravity/`, `claude/` ...), a `Claude-Session:` or `Co-Authored-By:` trailer, then the commit author name. Anything else is `unattributed`; dependabot, GitHub Actions and backup pushes are `automation`. Older agent work made under Josh's own account often shows as `unattributed`.
 - **Stored**: `ledger/work.jsonl` (one line per item: date, kind, place, title, agent, task ids). Titles only: no diffs, bodies, mail, people or patient detail; addresses, long numbers and token-like strings are removed and `check` refuses them.
 - **Views**: `views/ledger.md` for people, `views/ledger.json` (compact) for the Hub.
-- **Where the data lives**: only on the separate `ledger` branch (open `registry/views/ledger.md` there). `review-base` holds the collector, its configuration and tests, never the harvested records (this repo keeps runtime records out of the reviewed snapshot).
-- **Kept current** by `.github/workflows/system-ledger.yml` every day at 07:00 AWST, which commits only to the `ledger` branch (never `review-base`). Its first run fills everything back to `start` in `sources.json`. It reads private repos with `LEDGER_READ_TOKEN`, else `DOCS_READ_TOKEN` (Contents: read on every watched repo).
+- **Where the data lives**: in the private repo BigSimmo/system-ledger (`views/ledger.md`, `views/ledger.json`, `data/`), together with a private mirror of the estate change log (Josh's decision card, 20 Dec 2026 22:13 AWST: "New private ledger repo"). `review-base` holds only the collector, its configuration and tests. That keeps runtime records out of this public repo.
+- **Kept current** by the PC scheduled task "System ledger sync" (daily 07:00 AWST), which runs `run.py` in system-ledger. That script uses this collector, merges the PC's estate change log by id, and pushes to system-ledger `main`. Private repo titles are shown there.
 
 | Command | Does |
 | --- | --- |
@@ -176,4 +176,4 @@ One source of truth for every agent and every piece of work done on the system (
 | `python3 -B registry/ledger.py view [--as-of YYYY-MM-DD]` | Rebuilds both views. |
 | `python3 -B registry/ledger.py check` | Validates records and the agent maps. |
 
-Undo: delete `registry/ledger.py`, `registry/ledger/`, `registry/views/ledger.*`, `registry/test_ledger.py`, the workflow and the `ledger` branch. Nothing else reads them.
+Undo: delete `registry/ledger.py`, `registry/ledger/`, `registry/test_ledger.py`, the PC task "System ledger sync" and the system-ledger repo. Only the Hub's Ledger page reads them.

@@ -56,14 +56,31 @@ Example: `{"paperclip":"D:\\Backups\\paperclip","hermes":"D:\\Backups\\hermes","
 `real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc` (or `real-hermes`, `real-openclaw`, `real-ocenc-<folder>`: lowercase letters, digits and hyphens only, max 40 characters, as the hub requires), `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
 **Caveat:** the hub keeps one latest result (`backup-gate:latest`), so a real-drill post overwrites the synthetic gate's result and vice versa. A separate "real drill" tile needs a hub change (second KV key chosen by the `real-` kind prefix or the body's `source: "real-drill"` field, which the hub currently drops).
 
-### Monthly real drill (`install-monthly-drill.ps1`)
+### Monthly real drill (`drill-via-agentvault.mjs`, `install-monthly-drill.ps1`)
 
 ```
+node pc/scripts/backup-gate/drill-via-agentvault.mjs --config FILE --out RECEIPT [--only hermes,wardflow] [--post https://URL]
 powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1                    # same as -WhatIf: prints what it would register
 powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Install           # registers "Estate monthly real restore drill"
 powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo              # removes only that task
 ```
-Options: `-ConfigPath` (drill.json, default `%LOCALAPPDATA%\estate-drill\drill.json`; it should list `hermes` and `openclaw` as above), `-ReceiptDir` (default `%LOCALAPPDATA%\estate-drill\receipts`), `-RepoPath` (default: three folders above the script). Defaults are computed inside the script body so the default preview works in Windows PowerShell 5.1 as well as PowerShell 7 (written for 5.1, not executed here). Runs day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 30 minute limit. `monthly-drill-wrapper.ps1` runs `agentvault run -- node real-drill.mjs --config ... --apply --post ... --out <receipts>\real-drill-<time>-<guid>.json` and exits with its code (0 ok, 1 restore failed, 3 post failed, 127 tool missing). `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
+
+**What one run does**, kind by kind: copies the single newest backup into `<workRoot>\monthly-<time>\offpc\<kind>`, checks its `.sha256` if one is published, restores it with `real-drill.mjs`, then deletes the copies.
+- **Newest** means the newest timestamp in the file name. Modified times are ignored because copying resets them.
+- **Sources** are only listed by name and read, never written to, moved or deleted. `r2` downloads from the bucket with the `aws` CLI. `folder` holds the backups directly. `dated-folders` looks in the 6 latest `YYYY-MM-DD` folders. Nothing is searched recursively.
+- **Keys** are injected by agentvault into one child process per kind, and Ward Flow needs none. If the local agentvault hub is healthy it is used, otherwise the launcher is started over stdio. The route is chosen once: after a command is sent, a timeout or error is a failure and is never retried, so a slow drill cannot run twice.
+- **Limits:** each vault call is capped at 600 seconds by agentvault, so each restore gets 540 seconds and can wipe its own temp folder first.
+- **Clean-up** deletes only files this run created, then folders that are empty. Anything else (for example a clone left by a killed child) is kept, and the receipt says `cleanupComplete: false` with its location. Restored data may be in there, so check it by hand.
+
+**Config** is a JSON file on the PC, never in this repo, because it names vault items. Copy `monthly-drill.example.json` to `%USERPROFILE%\.estate-drill\monthly-drill.json`. Set `offPc` to `false` for a backup that only exists on the PC; it is copied into the receipt.
+
+**Receipt:** `{checkedAt, ok, passed, failed, skipped, cleanupComplete, kinds:[{kind, ok, files, offPc, source, backup, sha256, msElapsed, reason?}]}`. `sha256` is `match`, or `none` when no checksum is published. `files` is 1 for a Hermes or OpenClaw backup in the W5 format, which holds one archive. Exit codes: 0 ok, 1 a kind failed or clean-up is incomplete, 2 bad arguments or config, 3 post failed, 127 script or node missing.
+
+**Posting to the hub is off by default.** `-Post` (and optionally `-HubUrl`) on the installer or wrapper turns it on; it needs `keys.EDGE_HUB_TOKEN` in the config and sends counts only.
+
+**Installer options:** `-ConfigPath`, `-ReceiptDir` (default `%USERPROFILE%\.estate-drill\receipts`), `-RepoPath` (default: three folders above the script), `-Post`, `-HubUrl`. The task runs on day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 2 hour limit. `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
+
+Tests (synthetic only): `node --test pc/scripts/backup-gate/test-drill-via-agentvault.mjs pc/scripts/backup-gate/lib/test-drill-fetch.mjs pc/scripts/backup-gate/lib/test-vault-run.mjs`
 
 ### Sandbox kit (`sandbox-drill/`)
 

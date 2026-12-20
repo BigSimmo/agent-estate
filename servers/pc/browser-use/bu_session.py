@@ -702,7 +702,8 @@ def start(a):
     if url is not None:
         _validate_url_origin(url, "start")
         url = url.strip()
-    pid = _profile_id_for(a)
+    # handover --extend-to passes the original browser's profileId so a renewal never changes profile.
+    pid = getattr(a, "profile_id", None) or _profile_id_for(a)
     phone = bool(getattr(a, "phone", False))
     width = getattr(a, "width", None)
     height = getattr(a, "height", None)
@@ -1244,12 +1245,16 @@ def handover(i, site=None, action=None, no_prep=False, extend_to=None, mode="pho
             # fresh josh-shared browser with the longer window. Page-local state (unsent form text) is lost.
             cur_url = None
             try:
-                cur_url = _active_page_eval(i, "location.href")
+                _bid, cur_url = _active_page_eval(i, "location.href")
             except Exception:
                 cur_url = None
             call("PATCH", f"/api/v4/browsers/{i}", {"action": "stop"})
+            # Keep the original browser's profile: start() would otherwise re-resolve it from this
+            # process's environment (default josh-shared), losing an isolated/ephemeral profile.
+            orig_profile = b.get("profileId") or b.get("profile_id")
             ns = argparse.Namespace(minutes=min(240, max(int(extend_to), 1)), url=cur_url if isinstance(cur_url, str) and cur_url.startswith("http") else None,
-                                    proxy="au", phone=False, width=None, height=None, show_live=False)
+                                    proxy="au", phone=False, width=None, height=None, show_live=False,
+                                    profile_id=orig_profile if isinstance(orig_profile, str) and orig_profile else None)
             with contextlib.redirect_stdout(open(os.devnull, "w")):
                 nb = start(ns)
             renewed_from, i = i, nb["id"]
@@ -1934,10 +1939,19 @@ def _active_browser_ids():
         return None
 
 
-def _stop_new_v4_browsers(before_ids, profile_id):
-    """Stop browsers that appeared during this v4-run, leaving browsers that were already active."""
+def _stop_new_v4_browsers(before_ids, profile_id, run=None):
+    """Stop only browsers owned by the completed run.
+
+    Appearing after the run started is not ownership: a sibling agent may start a browser on the same
+    shared profile meanwhile. A browser is stopped only when the Browser Use API ties it to this run
+    (its sessionId/runId equals the run's sessionId/id, or it is the browser id the run reports).
+    Browsers that merely appeared are left running (they time out on their own)."""
     stopped = []
-    if before_ids is None:
+    if before_ids is None or not isinstance(run, dict):
+        return stopped
+    owner_keys = {v for v in (run.get("sessionId"), run.get("id")) if v}
+    owned_ids = {v for v in (run.get("browserId"), (run.get("browser") or {}).get("id") if isinstance(run.get("browser"), dict) else None) if v}
+    if not owner_keys and not owned_ids:
         return stopped
     try:
         for br in _browsers(True):
@@ -1945,6 +1959,9 @@ def _stop_new_v4_browsers(before_ids, profile_id):
             if not bid or bid in before_ids:
                 continue
             if profile_id and br.get("profileId") and br.get("profileId") != profile_id:
+                continue
+            linked = {br.get("sessionId"), br.get("runId"), br.get("session_id")} & owner_keys
+            if not linked and bid not in owned_ids:
                 continue
             r = call("PATCH", f"/api/v4/browsers/{bid}", {"action": "stop"})
             stopped.append({"id": bid, "status": (r or {}).get("status") if isinstance(r, dict) else None})
@@ -2079,7 +2096,7 @@ def v4_run(a):
                 sys.exit(f"Invalid v4-run status response for {run_id}.")
     out = {k: run.get(k) for k in _V4_RUN_KEYS}
     if auto_stop and isinstance(run, dict) and run.get("status") in _TERMINAL_RUN_STATUSES:
-        stopped = _stop_new_v4_browsers(before_ids, pid)
+        stopped = _stop_new_v4_browsers(before_ids, pid, run)
         if stopped:
             out["stoppedBrowsers"] = stopped
     print(json.dumps(out, indent=2))
