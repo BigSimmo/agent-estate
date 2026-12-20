@@ -5,7 +5,7 @@
 //   PAPERCLIP_API_URL=... PAPERCLIP_API_KEY=... [PAPERCLIP_WORKER_TOKEN=...] [PAPERCLIP_PC_CHECKIN_TOKEN=...] \
 //   node vm/verification/cloud-cutover-gate.mjs \
 //     --company-id <uuid> [--seats hermes-cloud,openclaw-cloud] [--project-id <uuid>] [--timeout-min 240] \
-//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <loopback url>] \
+//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <loopback url>] [--worker-telemetry-file /var/log/paperclip-worker/bridge-telemetry.jsonl] \
 //     [--pc-checkin-url <url>] [--min-duration-min 240] [--probe-interval-min 60] [--sidecar-max-age-sec 120] \
 //     [--http-timeout-sec 15] [--out report.json] [--dry-run]
 // Exit 0 = every check passed, 1 = a check failed, 2 = bad input.
@@ -19,7 +19,7 @@
 // Board paths reused from the repo: GET /api/companies/:cid/agents (paperclip-lease-sidecar.mjs),
 // POST /api/companies/:cid/issues (paperclip-spend-meter.mjs), GET /api/issues/:id and /api/issues/:id/comments
 // (paperclip-sweeper.mjs), GET /api/issues/:id/runs and /api/heartbeat-runs/:id (paperclip-sweeper.mjs).
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_SEATS = ["hermes-cloud", "openclaw-cloud"];
@@ -34,7 +34,7 @@ export function parseArgs(argv, env) {
   const f = { seats: DEFAULT_SEATS, timeoutMin: 240, pollSec: 60, dryRun: false, minDurationMin: 0,
     probeIntervalMin: 60, sidecarMaxAgeSec: DEFAULT_SIDECAR_MAX_AGE_SEC, httpTimeoutSec: DEFAULT_HTTP_TIMEOUT_SEC };
   const valued = new Set(["seats", "company-id", "project-id", "timeout-min", "poll-sec", "agent-ids",
-    "sidecar-status-url", "pc-checkin-url", "out", "min-duration-min", "probe-interval-min", "sidecar-max-age-sec",
+    "sidecar-status-url", "worker-telemetry-file", "pc-checkin-url", "out", "min-duration-min", "probe-interval-min", "sidecar-max-age-sec",
     "http-timeout-sec"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -50,6 +50,7 @@ export function parseArgs(argv, env) {
     else if (k === "poll-sec") f.pollSec = Number(v);
     else if (k === "agent-ids") f.agentIds = Object.fromEntries(v.split(",").map((p) => p.split("=").map((s) => s.trim())));
     else if (k === "sidecar-status-url") f.sidecarUrl = v;
+    else if (k === "worker-telemetry-file") f.telemetryFile = v;
     else if (k === "pc-checkin-url") f.pcUrl = v;
     else if (k === "out") f.out = v;
     else if (k === "min-duration-min") f.minDurationMin = Number(v);
@@ -67,6 +68,7 @@ export function parseArgs(argv, env) {
   if (!(f.sidecarMaxAgeSec > 0)) throw new InputError("--sidecar-max-age-sec must be > 0");
   if (!(f.httpTimeoutSec > 0)) throw new InputError("--http-timeout-sec must be > 0");
   if (f.sidecarUrl) assertLoopbackUrl(f.sidecarUrl, "--sidecar-status-url");
+  if (f.telemetryFile && !f.sidecarUrl) throw new InputError("--worker-telemetry-file needs --sidecar-status-url");
   if (f.minDurationMin > 0 && !f.sidecarUrl) throw new InputError("--min-duration-min needs --sidecar-status-url (per-poll sidecar checks)");
   f.apiUrl = (env.PAPERCLIP_API_URL || "").replace(/\/+$/, "");
   f.apiKey = env.PAPERCLIP_API_KEY || "";
@@ -122,6 +124,24 @@ const rows = (j, key) => (Array.isArray(j) ? j : Array.isArray(j?.[key]) ? j[key
 // worker too), not WHERE it ran. Where it ran comes from the sidecar instead: with --sidecar-status-url every poll
 // requires pcClaimsCloudAgents === false (so the PC profile cannot claim cloud seats), and any lease seen on a probe
 // issue must have workerProfile 'cloud' (a missing profile counts as PC, as in the sidecar); otherwise it fails.
+// The VM cloud worker's own run log (bridge-telemetry.jsonl, written only by adapters the cloud worker runs on the
+// VM). A probe counts if a line names its identifier, the same seat as worker, a good outcome, and a time no earlier
+// than the probe's creation. Unreadable file or no such line -> false (fail closed).
+const TELEMETRY_OK = new Set(["ok", "result_received"]);
+export function cloudTelemetryMatch(text, { identifier, seat, createdAt }) {
+  if (typeof text !== "string" || !identifier || !seat) return false;
+  const since = toMs(createdAt);
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r?.issue !== identifier || r?.worker !== seat || !TELEMETRY_OK.has(r?.outcome)) continue;
+    const at = toMs(r?.ts);
+    if (since != null && (at == null || at < since)) continue;
+    return true;
+  }
+  return false;
+}
+
 export function originFromRun(run) {
   const holders = [run?.contextSnapshot?.env, run?.env, run?.resultJson?.env, run?.result?.env, run];
   for (const h of holders) {
@@ -263,6 +283,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         entry.issueId = issue?.id;
         if (!entry.issueId) throw new Error("create returned no id");
         entry.createdAt = issue.createdAt || null;
+        entry.identifier = typeof issue.identifier === "string" ? issue.identifier : null;
         probes.push(entry);
       } catch (e) { entry.reasons.push(`create failed: ${redact(e.message)}`); }
     }
@@ -322,12 +343,20 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       // workerProfile 'cloud' and none on any other profile, on top of pcClaimsCloudAgents === false on every poll,
       // shows where the run happened. Without the sidecar, or if the lease was never seen, a cloud origin marking is
       // still required; neither is ever inferred from the assignee.
+      // A fast probe can finish between sidecar polls (hermes-cloud took ~12 s on 21 Dec), so when no lease was seen,
+      // --worker-telemetry-file lets the VM cloud worker's own run log stand in, still only with the sidecar guard on.
       const sidecarCloud = Boolean(flags.sidecarUrl) && e.checks.locationObserved && !e.ranOnPc;
-      e.checks.origin = Boolean(e.origin) || sidecarCloud;
-      e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : null;
+      let telemetryCloud = false;
+      if (!e.origin && !sidecarCloud && flags.telemetryFile && flags.sidecarUrl && !e.ranOnPc) {
+        try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); }
+        catch (err) { e.telemetryError = redact(err.message); }
+      }
+      e.checks.origin = Boolean(e.origin) || sidecarCloud || telemetryCloud;
+      e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : telemetryCloud ? "cloud-worker-log" : null;
       if (!e.checks.origin) {
         e.reasons.push(`origin marking not observable${e.originError ? ` (${e.originError})` : ""}` +
-          (flags.sidecarUrl ? " and no cloud lease seen on the probe" : ""));
+          (flags.sidecarUrl ? " and no cloud lease seen on the probe" : "") +
+          (flags.telemetryFile ? ` and no matching cloud worker log line${e.telemetryError ? ` (${e.telemetryError})` : ""}` : ""));
       }
       e.pass = e.checks.done && e.checks.gateOk && e.checks.origin && e.checks.location !== false;
     }
