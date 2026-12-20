@@ -16,6 +16,7 @@ import {
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
+  setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
 import { claimOwnerApproval, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
@@ -380,44 +381,13 @@ export function readSessionChoice(file, { keep = false } = {}) {
 
 export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attach on this wake (no resend).";
 
-/**
- * Park a long OpenClaw run with a Paperclip issue monitor instead of a self-owned block.
- * Paperclip reverses a self-owned "blocked" while a follow-on run is queued
- * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
- * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
- * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
- * "issue_monitor_due"). The wake can re-attach only if it still owns the original
- * dispatch generation. Existing executionPolicy fields are kept.
- */
-export async function setLongRunMonitor(
-  issueId,
-  summary,
-  delaySec,
-  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), origin } = {},
-) {
-  if (!issueId) return { ok: false, reason: "no_issue" };
-  const route = `/issues/${encodeURIComponent(issueId)}`;
-  const current = await fetchImpl(route);
-  if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
-  // Only the current assignee of an active task may replace its monitor: a mention run on
-  // someone else's task, or a task reassigned mid-run, must not get our re-attach wake.
-  if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
-    return { ok: false, reason: "not_owner" };
-  }
-  if (origin && !matchesOrigin(origin, current.body)) return { ok: false, reason: "stale_dispatch" };
-  const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
-    ? current.body.executionPolicy
-    : {};
-  const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
-  const body = {
-    executionPolicy: {
-      ...policy,
-      monitor: { nextCheckAt, notes: LONG_RUN_MONITOR_NOTES, scheduledBy: "assignee" },
-    },
-  };
-  if (summary) body.comment = String(summary).slice(0, 4000);
-  const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
-  return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
+/** Park a long OpenClaw run on a Paperclip monitor; refused once the task has a newer dispatch generation. */
+export function setLongRunMonitor(issueId, summary, delaySec, { origin, ...opts } = {}) {
+  return setIssueMonitor(issueId, summary, delaySec, {
+    ...opts,
+    notes: LONG_RUN_MONITOR_NOTES,
+    ...(origin ? { stillCurrent: issue => matchesOrigin(origin, issue) } : {}),
+  });
 }
 
 export function rewakeDelaySeconds(env = process.env) {
@@ -841,7 +811,9 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 // the run's own Paperclip identity, so tell OpenClaw to reply only.
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
   + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
-  + "Where the task asks you to post a comment or mark it done, put that text in your reply.";
+  + "Where the task asks you to post a comment or mark it done, put that text in your reply. "
+  + "For Windows PC tasks, call `node_exec` directly on the Windows Browser (JOSH) node: `nodes` needs operator.admin, which "
+  + "this route lacks. If `nodes` returns an owner-authority refusal, treat it as non-fatal and carry on with `node_exec`.";
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
 const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
 const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;

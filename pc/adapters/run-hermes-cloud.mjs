@@ -19,6 +19,7 @@ import {
   recordBridgeTelemetry,
   reportRunResult,
   resolvePaperclipTaskBrief,
+  setIssueMonitor,
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
 import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
@@ -46,6 +47,13 @@ const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
 const STATUS_CHECK_RESERVE_MS = 80_000;
 const DISPATCH_KILL_RESERVE_MS = 50_000;
 const REPORT_RESERVE_MS = 30_000;
+// A run still going when the wait ends is parked on a Paperclip monitor, which wakes this seat once to collect it.
+// A self-owned "blocked" has no such wake, and its status change would make the collected proof count as stale.
+export const CLOUD_MONITOR_NOTES = "Hermes Cloud long run still working; re-attach on this wake (no resend).";
+export function cloudRewakeDelaySeconds(env = process.env) {
+  const n = Number(env.PAPERCLIP_HERMES_CLOUD_REWAKE_SEC);
+  return Number.isFinite(n) && n >= 30 ? Math.min(Math.round(n), 3600) : 600;
+}
 // One stat per poll. A missing dispatch script does not wait in this process and
 // does not close the issue. The next poll stats again and runs as soon as the file is back.
 export function hermesDispatchPoll({ scriptPresent, pending = false } = {}) {
@@ -321,7 +329,17 @@ export async function reportCloudResult(brief, {
   const disposition = scriptMissing ? undefined : received && !(pending && pendingDispatch)
     ? (evidence ? "done" : undefined) : (pending || res || inboxStale) ? "blocked" : undefined;
   const published = scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note;
-  const reported = await reportRunResult(brief.issue, envelope ? `${envelope}\n${published}` : published, disposition, {
+  const comment = envelope ? `${envelope}\n${published}` : published;
+  const stillRunning = pending && correlated && ["running", "queued", "pending", "accepted"].includes(receipt.status);
+  // Only while the task is still the version this run was sent for: a newer one needs the blocked reconciliation path.
+  const parked = stillRunning && !stale && brief.issue?.id
+    ? await setIssueMonitor(brief.issue.id, comment, cloudRewakeDelaySeconds(), {
+      notes: CLOUD_MONITOR_NOTES,
+      stillCurrent: issue => issue.statusVersion === originalVersion,
+    }) : null;
+  if (parked) process.stderr.write(`[run-hermes-cloud] ${parked.ok
+    ? `Long run parked with a Paperclip monitor (next check ${parked.nextCheckAt})` : `Monitor park failed (${parked.reason}); blocking instead`}.\n`);
+  const reported = parked?.ok || await reportRunResult(brief.issue, comment, disposition, {
     wakeReason: brief.wakeReason,
     agentName: "hermes-cloud",
     inlineProofOnly: true,
