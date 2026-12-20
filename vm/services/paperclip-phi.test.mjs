@@ -197,14 +197,23 @@ test('checkSecrets secret_assignment is linear-time and ignores plain-word value
   assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
 });
 
-// JOSA-1092: shared B3 case file (ai-rules main fccb28f, fixtures/safety-gate-cases.json). Synthetic data only.
-const b3Cases = JSON.parse(
+// JOSA-1092: shared B3 case file (ai-rules main f8cacca, fixtures/safety-gate-cases.json). Synthetic data only.
+const b3AllCases = JSON.parse(
   fs.readFileSync(new URL('../../pc/worker/fixtures/safety-gate-cases.json', import.meta.url), 'utf8'),
 );
-assert.ok(b3Cases.length >= 7, 'expected shared B3 case file to contain at least 7 cases');
+// clinical_path cases (renamed clinical folder) carry no text: they test the PC door's path check,
+// not this text filter, and the ai-rules safety gate runs them against the door. Every other case runs here.
+const b3Cases = b3AllCases.filter((c) => c.kind !== 'clinical_path');
+assert.ok(b3Cases.length >= 7, 'expected shared B3 case file to contain at least 7 text cases');
+// Secret cases that must block are split into parts so no scanner sees a whole secret; must_pass ones are plain text.
+const b3Payload = (c) => (Array.isArray(c.secret_parts) ? c.secret_parts.join('') : (c.payload ?? c.text));
+assert.ok(
+  b3Cases.every((c) => b3Payload(c) !== undefined && b3Payload(c) !== null),
+  'every shared B3 text case must have a payload',
+);
 
 for (const c of b3Cases) {
-  const payload = c.kind === 'secret' ? c.secret_parts.join('') : (c.payload ?? c.text);
+  const payload = b3Payload(c);
   test(`B3 shared case ${c.id} (${c.kind}, ${c.expect})`, () => {
     const res = checkPaperclipPhi(payload);
     assert.equal(res.tier, 'paperclip');

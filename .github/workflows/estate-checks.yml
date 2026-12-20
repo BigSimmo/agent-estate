@@ -25,7 +25,7 @@ jobs:
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5b6036b3327035b2a0037909eb2d8e9d1a6669a9
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/f8cacca30c1ffc8f71165d6f023498dfc6fde312
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
