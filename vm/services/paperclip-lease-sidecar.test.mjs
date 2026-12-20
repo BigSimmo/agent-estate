@@ -1581,3 +1581,41 @@ test('one roster read per scan, and a not-ready run is not re-read within the re
     assert.equal(boardHits.runs, afterFirst);
   });
 });
+
+test('an orphaned remote lease settles its ledger row after a restart, and stays fenced', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'orphan');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    await withSidecar(opts, async (call) => {
+      assert.ok((await drain(call)).json.unknownRuns > 0, 'the restart leaves an unsettled run');
+      now += 24 * 60 * 60 * 1000; // past the lease TTL
+      await poll(call, 'pc-key'); // any claim scan expires the lease
+      const snapshot = (await drain(call)).json;
+      assert.equal(snapshot.unknownRuns, 0);
+      assert.equal(snapshot.activeLeases, 0);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409, 'the run id stays fenced');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('unserved overflow clears once the terminal results are collected', async () => {
+  await withSidecar({ maxRemoteRuns: 1 }, async (call) => {
+    for (const id of ['of-1', 'of-2']) {
+      assert.equal((await register(call, 'codex', id)).status, 202);
+      const { lease } = (await poll(call, 'pc-key')).json;
+      await call('POST', `/worker-leases/${lease.leaseId}/complete`, { token: 'pc-key', body: { exitCode: 0 } });
+    }
+    assert.equal((await drain(call)).json.unknownRuns, 1, 'overflow cannot establish idle');
+    assert.equal((await runStatus(call, 'of-1')).status, 200); // collects the one tracked terminal run
+    const snapshot = (await drain(call)).json;
+    assert.equal(snapshot.terminalUncollected, 0);
+    assert.equal(snapshot.unknownRuns, 0);
+  });
+});

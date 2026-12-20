@@ -6,15 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 
 // Only the stalled-body cases should exercise a deliberately short deadline.
-async function runShim(handler, onSpawn, requestMs = 1000) {
+async function runShim(handler, onSpawn, requestMs = 1000, extraEnv = {}) {
   const server = createServer((req, res) => { req.resume(); handler(req, res); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./paperclip-remote-run.mjs', import.meta.url))], {
-      timeout: 4000, killSignal: 'SIGKILL', env: {
+      timeout: 8000, killSignal: 'SIGKILL', env: {
         PAPERCLIP_REMOTE_RUN_SIDECAR: `http://127.0.0.1:${server.address().port}`,
-        PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: String(requestMs), PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture',
+        PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: String(requestMs), PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture', ...extraEnv,
       },
     });
     onSpawn?.(child);
@@ -134,3 +134,26 @@ for (const phase of ['register', 'poll', 'cancel']) {
     assert.equal(cancellations, 1);
   });
 }
+
+test('a sidecar outage during registration and polling is ridden out', async () => {
+  let posts = 0, gets = 0;
+  const code = await runShim((req, res) => {
+    if (req.method === 'POST') { if (++posts < 3) return res.destroy(); return queued(res); }
+    if (++gets < 3) return res.writeHead(503).end('{}');
+    status(res, { status: 'done', exitCode: 0 });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '3000' });
+  assert.equal(code, 0);
+  assert.equal(posts, 3);
+  assert.ok(gets >= 3);
+});
+
+test('an outage longer than the window still fails and cancels', async () => {
+  let cancels = 0;
+  const code = await runShim((req, res) => {
+    if (req.url.endsWith('/cancel')) cancels++;
+    if (req.method === 'POST' && !req.url.endsWith('/cancel')) return queued(res);
+    res.writeHead(503).end('{}');
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '1000' });
+  assert.equal(code, 4);
+  assert.ok(cancels >= 1);
+});

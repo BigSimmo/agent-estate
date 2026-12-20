@@ -18,6 +18,11 @@ const POLL_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_POLL_MS || 5000);
 const requestTimeout = Number(process.env.PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS || 30000);
 const REQUEST_MS = Number.isInteger(requestTimeout) && requestTimeout > 0 ? Math.min(requestTimeout, 30000) : 30000;
 const MAX_STATUS_FAILURES = 3;
+// Transient sidecar outages (restart, network blip) are ridden out with backoff inside this window before they count as failure.
+const outageEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_OUTAGE_MS || 90000);
+const OUTAGE_MS = Number.isFinite(outageEnv) ? Math.max(1000, outageEnv) : 90000;
+const BACKOFF_BASE_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) > 0 ? Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) : 1000;
+const BACKOFF_CAP_MS = Math.max(BACKOFF_BASE_MS, 15000);
 const REGISTER_ENV = /^PAPERCLIP_(TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
 
 const runId = process.env.PAPERCLIP_RUN_ID || "";
@@ -33,9 +38,19 @@ async function call(method, path, body, stopSignal) {
     body: body ? JSON.stringify(body) : undefined,
   });
   let json = null;
-  try { json = await res.json(); } catch { signal.throwIfAborted(); }
+  try { json = await res.json(); } catch { try { signal.throwIfAborted(); } catch (e) { e.bodyStalled = true; throw e; } }
   return { status: res.status, json };
 }
+
+// Connect-refused/reset or timeout (never a caller abort), or a gateway-class HTTP status.
+function transientError(err, stopSignal) {
+  // A stalled body means the request reached the sidecar; its outcome is unknown, so it is not retried.
+  if (stopSignal?.aborted || err?.bodyStalled) return false;
+  const codes = [err?.code, err?.cause?.code, err?.name, err?.cause?.name];
+  return err?.name === "TypeError" || codes.some((c) => ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET", "TimeoutError", "UND_ERR_CONNECT_TIMEOUT"].includes(c));
+}
+const transientStatus = (s) => [502, 503, 504].includes(s);
+const backoff = (attempt) => Math.round(Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt) * (0.5 + Math.random() / 2));
 
 async function register(signal) {
   const env = {};
@@ -59,7 +74,17 @@ async function main() {
   process.on("SIGTERM", onStop);
   process.on("SIGINT", onStop);
   try {
-    const r = await register(stop.signal);
+    let r;
+    for (let attempt = 0, since = 0;; attempt++) {
+      try { r = await register(stop.signal); break; }
+      catch (err) {
+        if (!transientError(err, stop.signal)) throw err;
+        since ||= Date.now();
+        if (Date.now() - since >= OUTAGE_MS) throw err;
+        log("sidecar unreachable during registration; retrying");
+        await delay(backoff(attempt), undefined, { signal: stop.signal });
+      }
+    }
     if (r.status === 422) { log("agent is not PC-executable"); return 3; }
     const registrationConflict = r.status === 409;
     if (registrationConflict) {
@@ -74,11 +99,21 @@ async function main() {
 
     let lastStatus;
     let failures = 0;
+    let outageSince = 0;
+    let outageAttempt = 0;
     for (;;) {
       await delay(POLL_MS, undefined, { signal: stop.signal });
       let s;
-      try { s = await call("GET", path, undefined, stop.signal); }
-      catch { stop.signal.throwIfAborted(); }
+      let transient = false;
+      try { s = await call("GET", path, undefined, stop.signal); transient = transientStatus(s.status); }
+      catch (err) { stop.signal.throwIfAborted(); transient = transientError(err, stop.signal); }
+      if (transient) {
+        outageSince ||= Date.now();
+        if (Date.now() - outageSince < OUTAGE_MS) {
+          await delay(backoff(outageAttempt++), undefined, { signal: stop.signal });
+          continue;
+        }
+      } else { outageSince = 0; outageAttempt = 0; }
       if (s?.status === 404 || s?.status === 409) {
         // A missing in-memory record does not prove the worker stopped.
         log("run status lost; outcome unknown, reconciliation required; not resubmitting");
