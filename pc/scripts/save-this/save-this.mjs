@@ -40,7 +40,10 @@ export function inspectFile(file) {
   if (!TEXT_EXTS.has(path.extname(file).toLowerCase())) return { kind: 'opaque' };
   if (statSync(file).size > MAX_CHECK_BYTES) return { kind: 'too-large' };
   const buf = readFileSync(file);
-  if (buf.includes(0)) return { kind: 'opaque' };
+  // UTF-16 with a byte-order mark (common from Notepad and PowerShell) is decoded so markers are still seen.
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.length % 2 ? { kind: 'unreadable-text' } : { kind: 'text', text: buf.subarray(2).toString('utf16le') };
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) { if (buf.length % 2) return { kind: 'unreadable-text' }; const le = Buffer.from(buf.subarray(2)); le.swap16(); return { kind: 'text', text: le.toString('utf16le') }; }
+  if (buf.includes(0)) return { kind: 'unreadable-text' };
   return { kind: 'text', text: buf.toString('utf8') };
 }
 
@@ -105,7 +108,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     err(`error: ${e.message}`); return 2;
   }
   if (plan.refused) { err(`refused: ${plan.reason}`); out(JSON.stringify({ mode: 'refused', reason: plan.reason })); return 1; }
-  if (fileKind === 'opaque' && plan.lane !== 'work') {
+  if ((fileKind === 'opaque' || fileKind === 'unreadable-text') && plan.lane !== 'work') {
     const reason = 'contents cannot be checked for patient detail; save it by hand';
     err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1;
   }

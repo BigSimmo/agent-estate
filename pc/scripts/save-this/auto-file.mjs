@@ -19,13 +19,14 @@ const sha = text => createHash('sha256').update(text).digest('hex');
 const sidecarsFile = journal => `${journal}.sidecars.json`;
 
 // Same item for plan and apply. Text-like files are checked by content (patient markers); other types are decided by
-// file name only (they stay inside the owner's own Drive). `check` is 'ok' | 'too-large'.
+// file name only (they stay inside the owner's own Drive). A text-type file that cannot be read as text (NUL bytes,
+// unknown encoding) is never decided by name: `check` is 'ok' | 'too-large' | 'unreadable-text'.
 function itemFor(from, f) {
   const ext = path.extname(f);
   const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f };
   let check = 'ok';
   const insp = inspectFile(from);
-  if (insp.kind === 'text') item.text = insp.text; else if (insp.kind === 'too-large') check = 'too-large';
+  if (insp.kind === 'text') item.text = insp.text; else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text') check = insp.kind;
   return { item, check };
 }
 
@@ -39,6 +40,7 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
     const base = { from, size: st.size, mtimeMs: st.mtimeMs };
     const { item, check } = itemFor(from, f);
     if (check === 'too-large') { entries.push({ ...base, action: 'skip', reason: 'too large to check for patient detail' }); continue; }
+    if (check === 'unreadable-text') { entries.push({ ...base, action: 'skip', reason: 'text could not be read to check for patient detail' }); continue; }
     let p;
     try { p = planSave(item, lanesConfig, now); } catch (e) {
       if (e instanceof SaveRefusal) { entries.push({ ...base, action: 'skip', reason: e.code }); continue; }
@@ -87,6 +89,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     let sc;
     try { sc = itemFor(e.from, f); } catch { throw bad('source-unreadable'); }
     if (sc.check === 'too-large') throw bad('too-large-to-check');
+    if (sc.check === 'unreadable-text') throw bad('unreadable-text');
     let p;
     try { p = planSave(sc.item, lanesConfig, now ?? (() => new Date(plan.createdAt))); } catch { throw bad('refused-on-recheck'); }
     if (p.refused) throw bad('patient-detail-on-recheck');
@@ -123,14 +126,18 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
 export function undoApply(journal, lanesConfig, { apply = false } = {}) {
   const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => { const a = path.resolve(r); try { return realpathSync(a); } catch { return a; } });
   const out = [];
+  // Undo the moves first; sidecars are removed only if every move undo went through, so a refused undo keeps them.
+  const moves = undoJournal(journal, { apply });
+  const movesOk = !moves.some(m => m.status === 'refused');
   const companion = sidecarsFile(journal);
   if (existsSync(companion)) {
     let list;
     try { list = JSON.parse(readFileSync(companion, 'utf8')).sidecars; if (!Array.isArray(list)) throw new Error(); } catch { throw new Error('sidecars-record-unreadable'); }
     for (const s of list) {
-      const r = { sidecar: s.path, status: 'planned' };
+      const r = { sidecar: typeof s?.path === 'string' ? s.path : null, status: 'planned' };
+      if (!movesOk) { r.status = 'skipped'; r.reason = 'move-undo-incomplete'; out.push(r); continue; }
       try {
-        if (typeof s.path !== 'string' || !s.path.endsWith('.tags.json')) throw new Error('not-a-sidecar');
+        if (!s || typeof s.path !== 'string' || !s.path.endsWith('.tags.json')) throw new Error('not-a-sidecar');
         let st; try { st = lstatSync(s.path); } catch { r.status = 'skipped'; r.reason = 'already-gone'; out.push(r); continue; }
         if (!st.isFile()) throw new Error('not-a-regular-file');
         const real = realpathSync(s.path);
@@ -141,7 +148,7 @@ export function undoApply(journal, lanesConfig, { apply = false } = {}) {
       out.push(r);
     }
   }
-  return { sidecars: out, moves: undoJournal(journal, { apply }) };
+  return { sidecars: out, moves };
 }
 
 export function run(argv, env = process.env, out = console.log, err = console.error) {

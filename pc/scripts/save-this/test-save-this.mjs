@@ -422,3 +422,43 @@ test('auto-file apply: an existing sidecar blocks the whole plan before any move
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   assert.match(JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(e => e.from.endsWith('WA Health roster.pdf')).to, / \(2\)\.pdf$/);
 });
+
+test('UTF-16 text (with byte-order mark) is decoded and checked; unreadable text is never filed by name', () => {
+  const { root, lanes, env } = setup();
+  const le = join(root, 'holiday trip.txt');
+  writeFileSync(le, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Patient: made up\n', 'utf16le')]));
+  const r = cli(SAVE, ['--title', 'Holiday trip', '--file', le], env);
+  assert.equal(r.status, 1); assert.match(r.stderr, /possible patient detail/);
+  const be = join(root, 'big endian.txt'); const b = Buffer.from('MRN 000000\n', 'utf16le'); b.swap16();
+  writeFileSync(be, Buffer.concat([Buffer.from([0xfe, 0xff]), b]));
+  assert.match(cli(SAVE, ['--title', 'Notes', '--file', be], env).stderr, /possible patient detail/);
+  const clean = join(root, 'clean16.txt'); writeFileSync(clean, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('banana bread\n', 'utf16le')]));
+  assert.equal(cli(SAVE, ['--title', 'Banana bread recipe', '--file', clean], env).status, 0);
+  for (const l of Object.values(lanes)) assert.equal(files(l).length, 0);
+  // auto-file: UTF-16 patient text skipped; NUL text without a mark skipped as unreadable, never moved by name
+  const s = inboxSetup();
+  writeFileSync(join(s.inbox, 'holiday trip.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Patient: made up\n', 'utf16le')]));
+  writeFileSync(join(s.inbox, 'travel notes.txt'), Buffer.from('Patient: made up\n', 'utf16le'));
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ents = JSON.parse(readFileSync(s.plan, 'utf8')).entries;
+  assert.equal(ents.find(e => e.from.endsWith('holiday trip.txt')).action, 'skip');
+  const nul = ents.find(e => e.from.endsWith('travel notes.txt'));
+  assert.equal(nul.action, 'skip'); assert.match(nul.reason, /could not be read/);
+});
+
+test('auto-file undo: a refused move undo keeps the sidecars; a malformed sidecar record entry is refused, not thrown', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const journal = `${s.plan}.undo.jsonl`;
+  const ban = planned.find(e => e.from.endsWith('banana bread recipe.pdf'));
+  writeFileSync(ban.to, 'changed since move');
+  cli(AUTO, ['--undo', journal, '--apply', '--config', s.cfg], s.env);
+  for (const e of planned) assert.ok(existsSync(`${e.to}.tags.json`) || !existsSync(e.to), e.to);
+  assert.ok(existsSync(`${ban.to}.tags.json`));
+  const rec = JSON.parse(readFileSync(`${journal}.sidecars.json`, 'utf8')); rec.sidecars.unshift(null);
+  writeFileSync(`${journal}.sidecars.json`, JSON.stringify(rec));
+  const r = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--json'], s.env);
+  assert.ok(!/TypeError/.test(r.stderr), r.stderr);
+});

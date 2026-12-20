@@ -24,10 +24,12 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
   "patient:" or "patient_notes"/"patient name/record/id/details", nothing is saved
   and no lane is chosen (exit 1). The refusal message never repeats the text.
 - **File contents are checked too (`--file`).** Text-like files (`.txt .md .markdown .csv .tsv .json .html .htm .xml .yaml .yml
-  .log .rtf`, up to 5 MB, UTF-8) are read and checked for the same markers as if the text had been typed; a hit is refused.
-  A larger text file is refused ("too large to check"). Any other type (pdf, docx, images, UTF-16 text...) cannot be
+  .log .rtf`, up to 5 MB, UTF-8 or UTF-16 with a byte-order mark) are read and checked for the same markers as if the text had been typed; a hit is refused.
+  A larger text file is refused ("too large to check"). Any other type (pdf, docx, images, or text that cannot be read, e.g. NUL bytes without a byte-order mark) cannot be
   checked, so it is refused with "contents cannot be checked for patient detail; save it by hand" unless the lane is
   `work` (the work lane is never searched, indexed or remembered). There is no bypass flag. Contents are never printed.
+  `auto-file.mjs` checks text-type files the same way and skips any it cannot read; other types are decided by file name
+  (they only move inside the owner's own Drive). Its undo removes sidecars only after every move undo succeeded.
 
 ## Config (outside git)
 
