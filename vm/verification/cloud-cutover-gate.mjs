@@ -131,12 +131,13 @@ const TELEMETRY_OK = new Set(["ok", "result_received"]);
 export function cloudTelemetryMatch(text, { identifier, seat, createdAt }) {
   if (typeof text !== "string" || !identifier || !seat) return false;
   const since = toMs(createdAt);
+  if (since == null) return false; // no probe creation time, no way to tie a log line to this probe
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (r?.issue !== identifier || r?.worker !== seat || !TELEMETRY_OK.has(r?.outcome)) continue;
     const at = toMs(r?.ts);
-    if (since != null && (at == null || at < since)) continue;
+    if (at == null || at < since) continue;
     return true;
   }
   return false;
@@ -239,12 +240,13 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     try { j = await call("GET", flags.sidecarUrl, null, flags.workerToken); }
     catch (err) { s.reason = redact(err.message); throw new GateAbort(`sidecar unreachable: ${s.reason}`); }
     for (const e of watchedProbes) {
-      const lease = (Array.isArray(j?.activeLeases) ? j.activeLeases : []).find((l) => l?.issueId === e.issueId);
-      if (!lease) continue;
-      // The sidecar counts a lease with no recorded profile as a PC lease; so does the gate ("legacy").
-      const prof = lease.workerProfile || "legacy";
-      e.leaseProfiles = [...new Set([...(e.leaseProfiles || []), prof])];
-      if (prof !== "cloud") e.ranOnPc = true;
+      // Every lease on the probe counts: one cloud lease must not hide a PC lease listed after it.
+      for (const lease of (Array.isArray(j?.activeLeases) ? j.activeLeases : []).filter((l) => l?.issueId === e.issueId)) {
+        // The sidecar counts a lease with no recorded profile as a PC lease; so does the gate ("legacy").
+        const prof = lease.workerProfile || "legacy";
+        e.leaseProfiles = [...new Set([...(e.leaseProfiles || []), prof])];
+        if (prof !== "cloud") e.ranOnPc = true;
+      }
     }
     const at = cloudLastPoll(j);
     s.lastPollCloudAt = at ? new Date(at).toISOString() : null;

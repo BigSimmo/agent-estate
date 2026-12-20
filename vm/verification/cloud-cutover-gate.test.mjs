@@ -20,7 +20,7 @@ const AGENTS = [
 ];
 
 // Local fixture of the Paperclip board. `cfg` is replaced per test.
-let server, base, cfg, issues, seen, activeLeaseOverride = null;
+let server, base, cfg, issues, seen, activeLeaseOverride = null, activeLeaseListOverride = null;
 function json(res, code, body) { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); }
 function readBody(req) { return new Promise((r) => { let s = ""; req.on("data", (c) => (s += c)); req.on("end", () => r(s ? JSON.parse(s) : {})); }); }
 
@@ -38,7 +38,7 @@ before(async () => {
     if (url.pathname === "/sidecar/status") {
       if (auth !== `Bearer ${WORKER_TOKEN}`) return json(res, 401, {});
       return json(res, 200, { ok: true, pcClaimsCloudAgents: cfg.pcClaims,
-        activeLeases: activeLeaseOverride ? [...issues.keys()].map(activeLeaseOverride)
+        activeLeases: activeLeaseListOverride ? activeLeaseListOverride([...issues.keys()]) : activeLeaseOverride ? [...issues.keys()].map(activeLeaseOverride)
           : cfg.leaseProfile ? [...issues.keys()].map((issueId) => ({ issueId, agentSlug: "hermes-cloud", workerProfile: cfg.leaseProfile, lastHeartbeatAt: Date.now() })) : [],
         lastPoll: cfg.sidecarAt == null ? { pc: { at: Date.now() } } : { pc: { at: Date.now() }, "cloud:cloud": { at: cfg.sidecarAt ?? Date.now() } } });
     }
@@ -447,6 +447,21 @@ test("cloudTelemetryMatch needs identifier, seat, good outcome and a time after 
   assert.equal(cloudTelemetryMatch(line({ ts: "2026-12-20T18:00:00Z" }), p), false);
   assert.equal(cloudTelemetryMatch("not json\n" + line({}), p), true);
   assert.equal(cloudTelemetryMatch(line({}), { ...p, identifier: null }), false);
+  assert.equal(cloudTelemetryMatch(line({}), { ...p, createdAt: null }), false); // Hermes Cloud review JOSA-1500
+  assert.equal(cloudTelemetryMatch(line({ ts: undefined }), p), false);
+});
+
+test("a cloud lease listed before a PC lease on the same probe still fails (Hermes Cloud review JOSA-1500)", async () => {
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`, "--poll-sec", "1"];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  resetFixture({ leaseProfile: "cloud", doneAfterMs: 1500 });
+  const both = (id) => [{ issueId: id, agentSlug: "hermes-cloud", workerProfile: "cloud", lastHeartbeatAt: Date.now() },
+    { issueId: id, agentSlug: "hermes-cloud", workerProfile: "pc", lastHeartbeatAt: Date.now() }];
+  activeLeaseListOverride = (ids) => ids.flatMap(both);
+  const r = await run(args, env);
+  activeLeaseListOverride = null;
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /leased to the PC worker profile/);
 });
 
 test("SIGTERM writes a partial report naming live probes", async () => {
