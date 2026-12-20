@@ -1,0 +1,9 @@
+{
+ "name": "Approval relay and Telegram notary",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "How the notary signs approvals relayed from Telegram and how to switch it on or off.",
+ "maxAgeDays": 30,
+ "docs": [],
+ "gap": "The switch-on runbook exists only in the project's shared files, not in a repository. Owner: B4 approval relay."
+}

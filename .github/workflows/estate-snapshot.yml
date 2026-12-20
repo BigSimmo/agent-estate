@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: 24
       - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs vm/services/paperclip-phi.test.mjs vm/verification/mcp-portal-proof.test.mjs vm/verification/doors-gate.test.mjs vm/verification/mcp-config-audit.test.mjs vm/verification/cloud-cutover-gate.test.mjs vm/verification/door-config-gen.test.mjs
-      - run: python3 -B registry/test_registry.py && python3 -B registry/test_gate.py && python3 -B registry/test_nudge.py && python3 -B registry/test_exists_check.py && python3 -B registry/test_retire_proposals.py && python3 -B registry/test_trends.py && python3 -B registry/test_sweep.py && python3 registry/gate.py
+      - run: python3 -B registry/test_registry.py && python3 -B registry/test_gate.py && python3 -B registry/test_nudge.py && python3 -B registry/test_exists_check.py && python3 -B registry/test_retire_proposals.py && python3 -B registry/test_trends.py && python3 -B registry/test_sweep.py && python3 -B registry/test_docs_check.py && python3 registry/gate.py
       - run: node --test vm/services/paperclip-automation-checker.test.mjs pc/scripts/test-deployed-vs-repo-check.mjs pc/scripts/test-archive-proposals.mjs
 
   prune-drive-refusal:

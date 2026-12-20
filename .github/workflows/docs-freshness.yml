@@ -1,0 +1,22 @@
+name: Docs freshness
+# Warns (never fails) when a pull request changes code that a registered document describes
+# but leaves the document untouched. The register is registry/docs/; see registry/README.md.
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check docs that describe changed paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE_SHA"...HEAD > "$RUNNER_TEMP/changed.txt"
+          python3 -B registry/docs_check.py pr --changed $(cat "$RUNNER_TEMP/changed.txt")

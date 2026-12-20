@@ -1,0 +1,27 @@
+{
+ "name": "Hermes (local and cloud)",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Hermes's own instructions, profile and the estate's Hermes pieces.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "hermes-agent",
+   "path": "SOUL.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "hermes-profile.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "hermes/README.md",
+   "kind": "guide",
+   "watches": [
+    "hermes"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,26 @@
+{
+ "name": "Agents: who does what",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Which agents exist, where they run, how they wake and what each is for.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "docs/AGENT-HANDBOOK.md",
+   "kind": "guide",
+   "watches": [
+    "scripts/handbook-drift.mjs"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "registry/views/manual.md",
+   "kind": "generated",
+   "watches": [
+    "registry/agents",
+    "registry/build.py"
+   ]
+  }
+ ]
+}

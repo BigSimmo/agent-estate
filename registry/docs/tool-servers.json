@@ -1,0 +1,42 @@
+{
+ "name": "Tool servers (MCP)",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Every tool server, where it runs, who uses it and how it is managed.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "docs/tool-servers-inventory.md",
+   "kind": "guide",
+   "watches": [
+    "servers"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "servers/README.md",
+   "kind": "guide",
+   "watches": [
+    "servers"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "vm/mcp-management/README.md",
+   "kind": "guide",
+   "watches": [
+    "vm/mcp-management"
+   ]
+  },
+  {
+   "repo": "outlook-local-mcp",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "bin",
+    "scripts"
+   ]
+  }
+ ]
+}

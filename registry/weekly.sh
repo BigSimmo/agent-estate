@@ -30,5 +30,21 @@ step exists_check exists_check.json python3 -B "$HERE/exists_check.py"
 step build_status build_status.json python3 -B "$HERE/build.py" status --as-of "$TODAY"
 rm -f "$LAST_SEEN"
 
+# Documentation freshness (plan F113/F15): clone every registered repository this run can read.
+# Public repositories need no token; private ones need the optional read-only DOCS_READ_TOKEN.
+# Anything not cloned is reported as "unchecked", never as healthy.
+DOCS_ROOT=$(mktemp -d)
+for repo in $(python3 -B -c "import sys; sys.path.insert(0, '$HERE'); import docs_check; print(' '.join(docs_check.REPOS))"); do
+  if [ -n "${DOCS_READ_TOKEN:-}" ]; then
+    auth=$(printf 'x-access-token:%s' "$DOCS_READ_TOKEN" | base64 | tr -d '\n')
+    git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" clone -q --filter=blob:none \
+      "https://github.com/BigSimmo/$repo.git" "$DOCS_ROOT/$repo" > /dev/null 2>&1 || true
+  else
+    GIT_TERMINAL_PROMPT=0 git clone -q --filter=blob:none "https://github.com/BigSimmo/$repo.git" "$DOCS_ROOT/$repo" > /dev/null 2>&1 || true
+  fi
+done
+step docs_report docs_report.json python3 -B "$HERE/docs_check.py" report --repos-root "$DOCS_ROOT" --as-of "$TODAY"
+rm -rf "$DOCS_ROOT"
+
 cat "$OUT/summary.txt"
 exit "$GATE_RC"
