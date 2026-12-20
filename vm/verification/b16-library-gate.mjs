@@ -11,7 +11,8 @@ import { createRedactor } from "./mcp-portal-proof.mjs";
 const USAGE = `Usage: node vm/verification/b16-library-gate.mjs [--json] [--dry-run] [--only <check-id>[,<check-id>...]]
   --only runs just the named checks (ids: search-reach, work-attachment-privacy, library-daily-test, save-round-trip);
   the other checks are not run and need no env. An unknown id exits 2.
-Env (names only): B16_SEARCH_URL, GATEWAY_CF_ACCESS_CLIENT_ID, GATEWAY_CF_ACCESS_CLIENT_SECRET,
+Env (names only): B16_SEARCH_URL, B16_GATEWAY_TOKEN (gateway bearer key; preferred, the gateway's tool
+  routes take only bearer/OAuth) or the older GATEWAY_CF_ACCESS_CLIENT_ID + GATEWAY_CF_ACCESS_CLIENT_SECRET pair,
   B16_CANARY_TITLE, B16_ATTACH_CANARY_NAME, B16_LIBRARY_TITLE,
   B16_SEARCH_TOOL (search_everywhere), B16_LIBRARY_TOOL (library_search), B16_MEMORY_TOOL (memory_search),
   B16_SAVE_ENTRY_TOOL (unset = save round trip is expected-pending), B16_TIMEOUT_MS (15000)
@@ -23,7 +24,7 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 export function loadConfig(env) {
   return {
-    url: env.B16_SEARCH_URL, id: env.GATEWAY_CF_ACCESS_CLIENT_ID, secret: env.GATEWAY_CF_ACCESS_CLIENT_SECRET,
+    url: env.B16_SEARCH_URL, token: env.B16_GATEWAY_TOKEN, id: env.GATEWAY_CF_ACCESS_CLIENT_ID, secret: env.GATEWAY_CF_ACCESS_CLIENT_SECRET,
     canary: env.B16_CANARY_TITLE, attach: env.B16_ATTACH_CANARY_NAME, libraryTitle: env.B16_LIBRARY_TITLE,
     searchTool: env.B16_SEARCH_TOOL || "search_everywhere", libraryTool: env.B16_LIBRARY_TOOL || "library_search",
     memoryTool: env.B16_MEMORY_TOOL || "memory_search", saveTool: env.B16_SAVE_ENTRY_TOOL || "",
@@ -33,7 +34,7 @@ export function loadConfig(env) {
 
 async function query(cfg, redact, tool, q) {
   const r = await mcpSession({
-    url: cfg.url, headers: { "CF-Access-Client-Id": cfg.id, "CF-Access-Client-Secret": cfg.secret },
+    url: cfg.url, headers: authHeaders(cfg),
     tool, toolArgs: { query: q }, timeoutMs: cfg.timeoutMs, redact, wantList: false
   });
   if (!r.ok) return { error: `${r.stage} failed${r.httpStatus ? ` (HTTP ${r.httpStatus})` : ""}` };
@@ -43,10 +44,17 @@ async function query(cfg, redact, tool, q) {
 
 const fail = (check, detail, extra = {}) => ({ check, status: "FAIL", detail, ...extra });
 const missingConfig = (cfg, names) => names.filter(([, v]) => !v).map(([n]) => n);
+// A bearer key wins; otherwise the Cloudflare Access pair (both halves) is used.
+export function authHeaders(cfg) {
+  if (cfg.token) return { Authorization: `Bearer ${cfg.token}` };
+  return { "CF-Access-Client-Id": cfg.id, "CF-Access-Client-Secret": cfg.secret };
+}
+const AUTH_NAME = "B16_GATEWAY_TOKEN (or GATEWAY_CF_ACCESS_CLIENT_ID+GATEWAY_CF_ACCESS_CLIENT_SECRET)";
+const authOk = (cfg) => Boolean(cfg.token || (cfg.id && cfg.secret));
 
 // Reusable by B15: one query for a canary title must reach every required source.
 export async function searchReach(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_CANARY_TITLE", cfg.canary]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_CANARY_TITLE", cfg.canary]]);
   if (miss.length) return fail("search-reach", `missing env: ${miss.join(",")}`);
   const r = await query(cfg, redact, cfg.searchTool, cfg.canary);
   if (r.error) return fail("search-reach", r.error);
@@ -79,7 +87,7 @@ export function countAllHits(data) {
 }
 
 async function attachmentPrivacy(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_ATTACH_CANARY_NAME", cfg.attach]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_ATTACH_CANARY_NAME", cfg.attach]]);
   if (miss.length) return fail("work-attachment-privacy", `missing env: ${miss.join(",")}`);
   const leaks = {};
   for (const [label, tool] of [["search", cfg.searchTool], ["library_search", cfg.libraryTool], ["memory_search", cfg.memoryTool]]) {
@@ -94,7 +102,7 @@ async function attachmentPrivacy(cfg, redact) {
 }
 
 async function libraryDaily(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_LIBRARY_TITLE", cfg.libraryTitle]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_LIBRARY_TITLE", cfg.libraryTitle]]);
   if (miss.length) return fail("library-daily-test", `missing env: ${miss.join(",")}`);
   const r = await query(cfg, redact, cfg.libraryTool, cfg.libraryTitle);
   if (r.error) return fail("library-daily-test", r.error);
@@ -115,7 +123,7 @@ export async function runGate(cfg, { dryRun = false, only = null } = {}) {
     const checks = selected.map((check) => ({ check, status: "DRY-RUN", detail: "no request made" }));
     return { exitCode: 0, report: { gate: "b16_library_gate", dryRun: true, status: "DRY-RUN", checks } };
   }
-  const redact = createRedactor([cfg.id, cfg.secret]);
+  const redact = createRedactor([cfg.token, cfg.id, cfg.secret].filter(Boolean));
   const runners = {
     "search-reach": () => searchReach(cfg, redact),
     "work-attachment-privacy": () => attachmentPrivacy(cfg, redact),

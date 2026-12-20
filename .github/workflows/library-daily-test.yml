@@ -1,7 +1,8 @@
 name: Library daily test
 # F70: one read-only search of the clinical library, daily at 06:47 AWST. The gate is counts-only: it prints
 # check ids, PASS/FAIL and a rank, never result text or token values. See vm/verification/b16-library-gate.mjs.
-# Dormant until the four secrets below exist: without them the run reports NOT_CONFIGURED (exit 0, no pass claimed).
+# Signs in with one gateway bearer key (the gateway's tool routes take only bearer/OAuth, not a Cloudflare Access pair).
+# Dormant until the three secrets below exist: without them the run reports NOT_CONFIGURED (exit 0, no pass claimed).
 on:
   schedule:
     - cron: '47 22 * * *' # 06:47 AWST
@@ -22,12 +23,11 @@ jobs:
       - name: Library daily test (counts only)
         env:
           B16_SEARCH_URL: ${{ secrets.B16_SEARCH_URL }}
-          GATEWAY_CF_ACCESS_CLIENT_ID: ${{ secrets.GATEWAY_CF_ACCESS_CLIENT_ID }}
-          GATEWAY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.GATEWAY_CF_ACCESS_CLIENT_SECRET }}
+          B16_GATEWAY_TOKEN: ${{ secrets.B16_GATEWAY_TOKEN }}
           B16_LIBRARY_TITLE: ${{ secrets.B16_LIBRARY_TITLE }}
         run: |
           mkdir -p library-daily-out
-          if [ -z "$B16_SEARCH_URL" ] || [ -z "$GATEWAY_CF_ACCESS_CLIENT_ID" ] || [ -z "$GATEWAY_CF_ACCESS_CLIENT_SECRET" ] || [ -z "$B16_LIBRARY_TITLE" ]; then
+          if [ -z "$B16_SEARCH_URL" ] || [ -z "$B16_GATEWAY_TOKEN" ] || [ -z "$B16_LIBRARY_TITLE" ]; then
             msg="NOT_CONFIGURED: library daily test secrets missing"
             echo "$msg"
             echo "$msg (no search was made; this is not a pass)" >> "$GITHUB_STEP_SUMMARY"
