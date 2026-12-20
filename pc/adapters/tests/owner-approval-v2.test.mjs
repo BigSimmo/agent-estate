@@ -61,6 +61,7 @@ test("refusals each fire for the right reason", () => {
   assert.equal(v(rec("valid_card"), { ...REQ, hard_line: "patient-data", question: "Restart test-service-x?" }).reason, "hard-line-needs-typed-words");
   assert.equal(v(rec("valid_card"), { ...REQ, question: "Something else?" }).reason, "card-question-mismatch");
   assert.equal(v(rec("valid_typed"), { ...REQ, hard_line: "bogus" }).reason, "unknown-hard-line");
+  assert.equal(v(rec("valid_typed"), { ...REQ, hard_line: "patient-data" }).reason, "hard-line-needs-hard-line-record");
   assert.equal(v(rec("valid_typed"), REQ, { agent: "someone-else" }).reason, "unknown-agent");
   assert.equal(v(rec("valid_typed"), REQ, { acted: new Set(["t1|test-service-x|restart"]) }).reason, "already-used");
   assert.equal(v(rec("valid_typed"), REQ, { now: NOW - 3 * 3600e3 }).reason, "bad-time");
