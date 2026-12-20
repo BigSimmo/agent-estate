@@ -2230,6 +2230,68 @@ test('queued hold: the sweeper comment never contains the takeover marker', asyn
   assert.doesNotMatch(comment[2].body, QUEUED_HOLD_MARKER);
 });
 
+test('due daily jobs report missing setting names in their stale alerts', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const jobIds = ['paperclip-spend-meter', 'paperclip-morning-brief'];
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: jobIds.map(id => `| ${id} | 2026-12-18T23:00:00Z |`).join('\n') },
+  });
+  const report = await sweepOnce({
+    ...options, nowMs, dryRun: false, writerKey: 'synthetic-writer',
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '',
+    automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+    automationRegister: { hubIssue: 'JOSA-770',
+      jobs: jobIds.map(id => ({ id, status: 'active', maxGapMinutes: 1440 })) },
+  });
+  assert.deepEqual(report.spendSkipped, [
+    'PAPERCLIP_SPEND_HUB_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID', 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID',
+  ]);
+  assert.deepEqual(report.morningBriefSkipped, ['PAPERCLIP_DAILY_BRIEF_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID']);
+  assert.deepEqual(report.automationCheck.stale, jobIds);
+  for (const [index, missing] of [report.spendSkipped, report.morningBriefSkipped].entries()) {
+    const alert = writes().find(([method, , body]) =>
+      method === 'POST' && body?.title?.endsWith(jobIds[index]));
+    assert.ok(alert, `Missing stale alert for ${jobIds[index]}`);
+    assert.ok(alert[2].description.includes(`Skipped: missing settings ${missing.join(', ')}`));
+    assert.ok(!alert[2].description.includes('synthetic-writer'));
+  }
+});
+
+test('daily skip reports respect Perth due time and same-day completion', async (t) => {
+  const { options } = await mockSweep(t);
+  const input = { ...options, dryRun: true, automationCheck: false,
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '', writerKey: '' };
+  const atSeven = Date.parse('2026-12-19T23:00:00Z');
+  const beforeDue = await sweepOnce({ ...input, nowMs: atSeven - 1 });
+  const alreadyRan = await sweepOnce({ ...input, nowMs: atSeven,
+    state: { lastSpendDate: '2026-12-20', lastMorningBriefDate: '2026-12-20', escalations: {} } });
+  for (const report of [beforeDue, alreadyRan]) {
+    assert.equal(report.spendSkipped, undefined);
+    assert.equal(report.morningBriefSkipped, undefined);
+  }
+});
+
+for (const { option, setting, spend, brief } of [
+  { option: 'spendIssueId', setting: 'PAPERCLIP_SPEND_HUB_ISSUE_ID', spend: true },
+  { option: 'agentOpsProjectId', setting: 'PAPERCLIP_AGENT_OPS_PROJECT_ID', spend: true, brief: true },
+  { option: 'briefIssueId', setting: 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID', spend: true, brief: true },
+  { option: 'writerKey', setting: 'PAPERCLIP_SWEEPER_WRITER_KEY', spend: true, brief: true },
+  { option: 'companyId', setting: 'PAPERCLIP_COMPANY_ID', brief: true },
+]) {
+  test(`due daily jobs identify missing ${setting}`, async (t) => {
+    const { options } = await mockSweep(t, {
+      '/api/issues/daily/documents/morning-brief-2026-12-20': { statusCode: 404 },
+    });
+    const report = await sweepOnce({ ...options, dryRun: false, writerKey: 'synthetic-writer',
+      automationCheck: false, nowMs: Date.parse('2026-12-19T23:00:00Z'),
+      spendIssueId: 'hub', agentOpsProjectId: 'ops', briefIssueId: 'daily', [option]: '' });
+    assert.deepEqual(report.spendSkipped, spend ? [setting] : undefined);
+    assert.deepEqual(report.morningBriefSkipped, brief ? [setting] : undefined);
+  });
+}
+
 test('spend meter still publishes when an agent has marked the standing hub issue done', async (t) => {
   const nowMs = Date.parse('2026-12-20T00:30:00Z');
   const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
@@ -2242,6 +2304,8 @@ test('spend meter still publishes when an agent has marked the standing hub issu
   const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
     spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
   assert.equal(report.spendError, undefined);
+  assert.equal(report.spendSkipped, undefined);
+  assert.equal(report.morningBriefSkipped, undefined);
   assert.equal(typeof report.spendSummary, 'string');
   assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
 });
