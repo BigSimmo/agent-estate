@@ -193,7 +193,11 @@ function applyStop(file, reason, expiresAt) {
 
 function failClosedDecision(marker) {
   if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
-  if (marker?.exists && marker.active && marker.by === RELAY_BY) return { action: 'none', reason: 'already_mirrored' };
+  // A permanent relay stop can stay as-is. A temporary one must be strengthened: if its expiry
+  // passed between polls during the outage, readEstop() would treat it as inactive and work would resume.
+  if (marker?.exists && marker.active && marker.by === RELAY_BY && (marker.expiresMs == null)) {
+    return { action: 'none', reason: 'already_mirrored' };
+  }
   return { action: 'stop', reason: HUB_UNREACHABLE_REASON, expiresAt: null };
 }
 

@@ -335,6 +335,25 @@ test('run: optional fail-closed writes ESTOP after N minutes and a later hub cle
   assert.equal(readdirSync(dir).some((n) => n.startsWith('ESTOP.cleared-')), true);
 });
 
+test('run: fail-closed strengthens a temporary hub-relay stop to permanent', async (t) => {
+  const { file } = tmp(t);
+  const future = '2099-01-01T00:00:00.000Z'; // writeEstop and readEstop use the real clock
+  writeFileSync(file, JSON.stringify({ reason: 'hub-estop', by: 'hub-relay', since: '2026-12-20T00:00:00Z', expires_at: future }) + '\n');
+  assert.equal(readMarker(file).expiresMs, Date.parse(future));
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '5' };
+  const down = async () => { throw new Error('down'); };
+  await relayOnce({ env, file, nowMs: NOW, fetchImpl: down });
+  const stillTimed = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(stillTimed.expires_at, future);
+  const later = await relayOnce({ env, file, nowMs: NOW + 5 * 60_000, fetchImpl: down });
+  assert.deepEqual([later.action, later.reason, later.applied], ['stop', 'hub-unreachable', true]);
+  const marker = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(marker.by, 'hub-relay');
+  assert.equal(marker.reason, 'hub-unreachable');
+  assert.equal(marker.expires_at, undefined);
+  assert.equal(readEstop(file).active, true);
+});
+
 test('run: fail-closed never overwrites a local stop', async (t) => {
   const { file } = tmp(t);
   const local = JSON.stringify({ reason: 'local', by: 'josh', since: '2026-12-19T00:00:00Z' }) + '\n';
