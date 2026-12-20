@@ -1,4 +1,7 @@
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import {
   checkAndAdvanceRoute,
@@ -12,7 +15,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { reportRunUsage } from "./run-usage.mjs";
+import { agySessionFromRun, readAgyLogText, reportRunUsage } from "./run-usage.mjs";
 
 const AGY_CANDIDATES = [
   "C:\\Users\\joshs\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\agy.exe",
@@ -23,9 +26,33 @@ const executable =
   AGY_CANDIDATES.find((candidate) => existsSync(candidate)) ?? AGY_CANDIDATES[0];
 
 function hasCliFlag(args, flagNames) {
-  return args.some((arg) =>
-    flagNames.some((flag) => arg === flag || arg.startsWith(`${flag}=`)),
-  );
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (flagNames.some((flag) => arg === flag || arg.startsWith(`${flag}=`))) return true;
+  }
+  return false;
+}
+
+function cliFlagValue(args, flagNames) {
+  let found;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = String(args[i]);
+    if (arg === "--") break;
+    for (const flag of flagNames) {
+      if (arg === flag) {
+        if (i + 1 < args.length) {
+          found = String(args[i + 1]);
+          i += 1;
+        }
+        break;
+      }
+      if (arg.startsWith(`${flag}=`)) {
+        found = arg.slice(flag.length + 1);
+        break;
+      }
+    }
+  }
+  return found;
 }
 
 const rawArgs = process.argv.slice(2);
@@ -54,10 +81,13 @@ if (!isPaperclipMode) {
       ? `antigravity:${agyEffort}`
       : "antigravity";
 
-  const buildAgyArgs = (promptText, forwardedArgs = []) => {
+  const buildAgyArgs = (promptText, forwardedArgs = [], logFile = "") => {
     const args = ["-p", promptText, "--output-format", "text", "--disable-slash-commands"];
     if (!hasCliFlag(forwardedArgs, ["--new-project"])) {
       args.push("--new-project");
+    }
+    if (logFile && !hasCliFlag(forwardedArgs, ["--log-file"])) {
+      args.push("--log-file", logFile);
     }
     args.push(...forwardedArgs);
     if (agyModel && !hasCliFlag(args, ["--model"])) {
@@ -162,16 +192,48 @@ if (!isPaperclipMode) {
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
   const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
+  const hasUserLogFile = hasCliFlag(forwardedArgs, ["--log-file"]);
+  const userLogFile = cliFlagValue(forwardedArgs, ["--log-file"]);
   const maxAttempts = 3;
   let res;
+  let agySession = { sessionId: undefined, subagentSessionIds: [] };
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    res = await execChecked({
-      executable,
-      args: buildAgyArgs(prompt, forwardedArgs),
-      env: childEnv,
-      cwd: brief.projectCwd,
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
-    });
+    const tempLogFile = hasUserLogFile ? null : path.join(tmpdir(), `agy-run-${randomUUID()}.log`);
+    const logFile = userLogFile
+      ? path.resolve(brief.projectCwd || process.cwd(), userLogFile)
+      : tempLogFile;
+    let preLogSize = 0;
+    if (userLogFile && logFile) {
+      try {
+        preLogSize = statSync(logFile).size;
+      } catch {
+        preLogSize = 0;
+      }
+    }
+    const agyArgs = buildAgyArgs(prompt, forwardedArgs, tempLogFile || "");
+    try {
+      res = await execChecked({
+        executable,
+        args: agyArgs,
+        env: childEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      });
+      agySession = agySessionFromRun({
+        logText: readAgyLogText(logFile, { startOffset: preLogSize }),
+        stdout: res.stdout,
+        args: agyArgs,
+        ownLogFile: Boolean(tempLogFile),
+      });
+    } finally {
+      if (tempLogFile) {
+        try {
+          rmSync(tempLogFile, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
     const hasStdout = Boolean((res.stdout || "").trim());
     const combined = `${res.stderr || ""}\n${res.stdout || ""}`;
     const emptyConvErr = !res.timedOut && !hasStdout && /backend returned an empty conversation id/i.test(combined);
@@ -184,9 +246,17 @@ if (!isPaperclipMode) {
     await new Promise((r) => setTimeout(r, 2000));
   }
 
-  // B12: agy has no documented local usage format yet, so this reports nothing (see TODO in run-usage.mjs).
-  await reportRunUsage({ kind: "agy", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
-    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd() });
+  // B12: report the launched session's token use, with a 5 s timeout on posting.
+  await reportRunUsage({
+    kind: "agy",
+    startedAtMs: startedAt,
+    post: paperclipFetch,
+    env: childEnv,
+    issueId: brief.issue?.id,
+    cwd: brief.projectCwd ?? process.cwd(),
+    sessionId: agySession.sessionId,
+    subagentSessionIds: agySession.subagentSessionIds,
+  });
 
   const trimmedStdout = (res.stdout || "").trim();
   const trimmedStderr = (res.stderr || "").trim();
