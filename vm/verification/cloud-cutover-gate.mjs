@@ -61,7 +61,7 @@ export function parseArgs(argv, env) {
   if (!f.seats.length) throw new InputError("--seats is empty");
   for (const s of f.seats) if (!DEFAULT_SEATS.includes(s)) throw new InputError(`unknown seat: ${s}`);
   if (!(f.timeoutMin > 0)) throw new InputError("--timeout-min must be > 0");
-  if (!(f.pollSec >= 0)) throw new InputError("--poll-sec must be >= 0");
+  if (!(f.pollSec > 0)) throw new InputError("--poll-sec must be > 0");
   if (!(f.minDurationMin >= 0)) throw new InputError("--min-duration-min must be >= 0");
   if (!(f.probeIntervalMin > 0 && f.probeIntervalMin <= 60)) throw new InputError("--probe-interval-min must be > 0 and <= 60");
   if (!(f.sidecarMaxAgeSec > 0)) throw new InputError("--sidecar-max-age-sec must be > 0");
@@ -118,6 +118,10 @@ const rows = (j, key) => (Array.isArray(j) ? j : Array.isArray(j?.[key]) ? j[key
 // run record: we look at the run's contextSnapshot.env / env / resultJson.env and top-level PC_TASK_ORIGIN, and as a
 // last resort the issue's kvLabels['pc-task-origin']. If none carries a value containing "cloud", the check fails
 // with "origin marking not observable"; we never infer it from the assignee.
+// NOTE (JOSA-1258): PC_TASK_ORIGIN says who ASKED for the run (agent-made work is marked "hermes-cloud" on the PC
+// worker too), not WHERE it ran. Where it ran comes from the sidecar instead: with --sidecar-status-url every poll
+// requires pcClaimsCloudAgents === false (so the PC profile cannot claim cloud seats), and any lease seen on a probe
+// issue must have workerProfile 'cloud' (a missing profile counts as PC, as in the sidecar); otherwise it fails.
 export function originFromRun(run) {
   const holders = [run?.contextSnapshot?.env, run?.env, run?.resultJson?.env, run?.result?.env, run];
   for (const h of holders) {
@@ -153,7 +157,7 @@ export function cloudLeaseHeartbeat(status, seats) {
   return best;
 }
 
-export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep } = {}) {
+export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep, onReport = () => {} } = {}) {
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   const life = new AbortController(); // aborted on every exit path so no request or timer outlives the gate
   const httpMs = (flags.httpTimeoutSec ?? DEFAULT_HTTP_TIMEOUT_SEC) * 1000;
@@ -182,7 +186,9 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
   const cid = encodeURIComponent(flags.companyId);
   const start = now();
   const report = { gate: "cloud_cutover_gate", startedAt: new Date(start).toISOString(), seats: [], pass: false, rounds: 0 };
+  onReport(report); // lets main() write a partial report if the process is stopped by a signal
   if (flags.sidecarUrl) report.sidecar = { pass: false, checks: 0 };
+  let watchedProbes = new Set();
   try {
     return await body();
   } catch (e) {
@@ -202,6 +208,14 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     let j;
     try { j = await call("GET", flags.sidecarUrl, null, flags.workerToken); }
     catch (err) { s.reason = redact(err.message); throw new GateAbort(`sidecar unreachable: ${s.reason}`); }
+    for (const e of watchedProbes) {
+      const lease = (Array.isArray(j?.activeLeases) ? j.activeLeases : []).find((l) => l?.issueId === e.issueId);
+      if (!lease) continue;
+      // The sidecar counts a lease with no recorded profile as a PC lease; so does the gate ("legacy").
+      const prof = lease.workerProfile || "legacy";
+      e.leaseProfiles = [...new Set([...(e.leaseProfiles || []), prof])];
+      if (prof !== "cloud") e.ranOnPc = true;
+    }
     const at = cloudLastPoll(j);
     s.lastPollCloudAt = at ? new Date(at).toISOString() : null;
     s.pcClaimsCloudAgents = j?.pcClaimsCloudAgents;
@@ -245,6 +259,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
 
     const deadline = now() + flags.timeoutMin * 60 * 1000;
     const pending = new Set(probes);
+    watchedProbes = pending;
     while (pending.size) {
       await checkSidecar();
       for (const e of [...pending]) {
@@ -287,7 +302,13 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         e.checks.origin = Boolean(origin);
         if (!origin) e.reasons.push("origin marking not observable");
       } catch (err) { e.checks.origin = false; e.reasons.push(`origin marking not observable (${redact(err.message)})`); }
-      e.pass = e.checks.done && e.checks.gateOk && e.checks.origin;
+      // Location (see the JOSA-1258 note above originFromRun): the guard is pcClaimsCloudAgents === false on every
+      // poll; on top of that a probe seen leased to a non-cloud profile fails. A fast probe may finish between polls,
+      // so not seeing its lease is "not disproven", reported separately as locationObserved.
+      e.checks.location = flags.sidecarUrl ? !e.ranOnPc : null;
+      e.checks.locationObserved = Boolean(e.leaseProfiles?.includes("cloud"));
+      if (e.ranOnPc) e.reasons.push("probe was leased to the PC worker profile");
+      e.pass = e.checks.done && e.checks.gateOk && e.checks.origin && e.checks.location !== false;
     }
     for (const e of roundSeats) if (!e.pass && !e.reasons.length) e.reasons.push("probe did not pass");
     report.rounds = round;
@@ -322,8 +343,9 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     return finalize();
   }
 
-  function finalize() {
+  async function finalize() {
     if (flags.sidecarUrl) report.sidecar.pass = report.sidecar.checks > 0 && !report.sidecar.reason;
+    await cancelUnfinishedProbes();
     if (flags.pcUrl) return finalizePc().then(done);
     return done();
   }
@@ -337,6 +359,17 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       !report.error && !report.abortReason;
     report.finishedAt = new Date(now()).toISOString();
     return report;
+  }
+  // Leave no live probe behind on the board: an unfinished probe is cancelled (best effort, short timeout).
+  async function cancelUnfinishedProbes() {
+    for (const e of report.seats) {
+      if (!e.issueId || e.status === "done" || TERMINAL_BAD.has(e.status)) continue;
+      try {
+        await call("PATCH", api(`/api/issues/${encodeURIComponent(e.issueId)}`),
+          { status: "cancelled", comment: "Gate probe cancelled: the cloud cutover gate ended before this probe finished." });
+        e.probeCancelled = true;
+      } catch (err) { e.probeCancelled = false; e.cancelError = redact(err.message); }
+    }
   }
   async function finalizePc() {
     let checkin = null;
@@ -379,9 +412,18 @@ async function main() {
     catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exit(2); }
   }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
-  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => { console.error(`gate stopped by ${sig}`); process.exit(1); });
+  let partial = null;
+  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => {
+    console.error(`gate stopped by ${sig}`);
+    if (flags.out && partial) {
+      const probes = partial.seats.filter((e) => e.issueId && e.status !== "done").map((e) => e.issueId);
+      const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
+      try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
+    }
+    process.exit(1);
+  });
   let report;
-  try { report = await runGate(flags); }
+  try { report = await runGate(flags, { onReport: (r) => { partial = r; } }); }
   catch (e) { report = { gate: "cloud_cutover_gate", pass: false, seats: [], error: redact(e.message) }; }
   const out = redact(JSON.stringify(report, null, 2));
   console.log(out);
