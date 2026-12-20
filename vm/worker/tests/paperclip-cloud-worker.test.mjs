@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,13 +22,17 @@ function sandbox() {
   return { root, adapters, runs, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-/** Fake adapter: prints what the worker handed it, so tests can assert on the environment and arguments. */
+/** Fake adapter: records what the worker handed it in a side file, so tests can assert on the environment and
+ *  arguments. It writes to a file, not stdout, because the worker's result filter rightly withholds a summary that
+ *  echoes secret-named fields such as PAPERCLIP_API_KEY. */
 function writeAdapter(dir, name, body) {
   writeFileSync(join(dir, name), body);
 }
-const ECHO_ADAPTER = `
+const echoAdapter = (out) => `
+import { writeFileSync } from "node:fs";
 const keep = ["PAPERCLIP_RUN_ID","PAPERCLIP_API_KEY","PAPERCLIP_WORKER_LEASE_ID","PAPERCLIP_WORKER_TOKEN","PAPERCLIP_TASK_ID","PC_TASK_ORIGIN","PC_TASK_VIA","PAPERCLIP_API_URL","PAPERCLIP_PROMPT","PAPERCLIP_WRAPPER_TIMEOUT_MS","ANTHROPIC_API_KEY","OP_SERVICE_ACCOUNT_TOKEN"];
-console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(keep.filter(k => k in process.env).map(k => [k, process.env[k]])) }));
+writeFileSync(${JSON.stringify(out)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(keep.filter(k => k in process.env).map(k => [k, process.env[k]])) }));
+console.log("adapter done");
 `;
 
 const defaultReceipt = (action, leaseId) => ({ ok: true, action, lease: { leaseId } });
@@ -254,7 +258,8 @@ test("origin: the intake module decides when present (Josh's own task runs unmar
 test("a remote run executes the adapter with the run's identity and a clean env, then completes", async () => {
   const sb = sandbox();
   try {
-    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", ECHO_ADAPTER);
+    const out = join(sb.root, "seen.json");
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", echoAdapter(out));
     const side = fakeSidecar();
     const worker = makeWorker(sb, { fetchFn: side.fetchFn });
     const r = await worker.executeLease(remoteLease(), { issue: { identifier: "JOSA-560" } });
@@ -264,7 +269,8 @@ test("a remote run executes the adapter with the run's identity and a clean env,
     const complete = side.of("complete")[0];
     assert.equal(complete.auth, `Bearer ${SECRET_TOKEN}`);
     assert.equal(complete.body.exitCode, 0);
-    const seen = JSON.parse(complete.body.summary);
+    assert.equal(complete.body.summary.trim(), "adapter done");
+    const seen = JSON.parse(readFileSync(out, "utf8"));
     assert.equal(seen.env.PAPERCLIP_RUN_ID, "run-1");
     assert.equal(seen.env.PAPERCLIP_API_KEY, "run-token-1"); // the run's own token, not the worker key
     assert.equal(seen.env.PAPERCLIP_TASK_ID, "task-9");
@@ -282,11 +288,12 @@ test("a remote run executes the adapter with the run's identity and a clean env,
 test("openclaw-cloud gets --target cloud; its lease args are appended", async () => {
   const sb = sandbox();
   try {
-    writeAdapter(sb.adapters, "run-openclaw.mjs", ECHO_ADAPTER);
+    const out = join(sb.root, "seen.json");
+    writeAdapter(sb.adapters, "run-openclaw.mjs", echoAdapter(out));
     const side = fakeSidecar();
     const worker = makeWorker(sb, { fetchFn: side.fetchFn });
     await worker.executeLease(remoteLease({ agentSlug: "openclaw-cloud", args: ["--session", "s1"] }));
-    const seen = JSON.parse(side.of("complete")[0].body.summary);
+    const seen = JSON.parse(readFileSync(out, "utf8"));
     assert.deepEqual(seen.args, ["--target", "cloud", "--session", "s1"]);
   } finally { sb.done(); }
 });

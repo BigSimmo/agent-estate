@@ -189,3 +189,20 @@ test('R2 output excludes credentials, signed headers, and raw provider errors', 
   assert.ok(authorization);
   for (const sensitive of [...Object.values(r2Env), authorization]) assert.ok(!output.includes(sensitive));
 });
+
+test('the scheduled workflow passes every variable the monitor reads', async () => {
+  const { readFileSync } = await import('node:fs');
+  const read = name => readFileSync(new URL(name, import.meta.url), 'utf8');
+  const script = read('./backup-freshness.mjs');
+  const workflow = read('../../.github/workflows/backup-freshness.yml');
+  // GITHUB_REPOSITORY is set by the Actions runner itself.
+  const wanted = [...new Set([...script.matchAll(/\benv\.([A-Z][A-Z0-9_]*)/g)].map(match => match[1]))]
+    .filter(name => name !== 'GITHUB_REPOSITORY').sort();
+  const step = workflow.split(/\n\s*- name: /).find(block => block.startsWith('Check backup freshness'));
+  assert.ok(step, 'Check backup freshness step not found');
+  assert.match(step, /run: node pc\/scripts\/backup-freshness\.mjs/);
+  const passed = [...step.matchAll(/^\s+([A-Z][A-Z0-9_]*): \$\{\{ (?:secrets\.([A-Z0-9_]+)|github\.token) \}\}\s*$/gm)];
+  assert.deepEqual(passed.map(match => match[1]).sort(), wanted);
+  for (const [, name, secret] of passed) if (secret) assert.equal(secret, name);
+  assert.ok(wanted.includes('BACKUP_READ_TOKEN'));
+});

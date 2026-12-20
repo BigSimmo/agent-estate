@@ -16,6 +16,18 @@ const canary = (over = {}) => task({ title: 'Fixture stuck canary', status: 'in_
 const rescued = (stalledMs, afterMs, actorType = 'system') => [{ action: 'issue.updated', actorType,
   createdAt: iso(stalledMs + afterMs), details: { changes: { status: { from: 'in_progress', to: 'todo' } } } }];
 
+test('Duet queue waives ownership only for the exact label, not project, proof or duplicates', () => {
+  const queue = { assigneeAgentId: null, kvLabels: { for: 'claude-duet' }, title: 'Duplicate queue task' };
+  const first = task(queue), second = task({ ...queue, projectId: null });
+  const other = task({ assigneeAgentId: null, kvLabels: { for: 'claude-duet-extra' } });
+  const done = task({ ...queue, status: 'done', completedAt: iso(NOW - H) });
+  const { checks } = evaluateGate({ issues: [first, second, other, done], projects, nowMs: NOW });
+  assert.deepEqual(checks.noOwner.ids, [other.identifier]);
+  assert.deepEqual(checks.noProject.ids, [second.identifier]);
+  assert.deepEqual(checks.doneWithoutProof.ids, [done.identifier]);
+  assert.deepEqual(checks.duplicateFamilies.families, [[first.identifier, second.identifier].sort()]);
+});
+
 test('clean snapshot passes every check', () => {
   const c = canary();
   const done = task({ status: 'done', completedAt: iso(NOW - 2 * H) });

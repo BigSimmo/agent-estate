@@ -1,0 +1,49 @@
+{
+ "name": "Paperclip task tracker",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The master task board: server, workers, leases, queue limits and keys.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "vm/services"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/paperclip-cloud-worker-runbook.md",
+   "kind": "runbook",
+   "watches": [
+    "pc/worker",
+    "vm/worker"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/josa-996-queue-budget.md",
+   "kind": "guide",
+   "watches": [
+    "vm/services"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/stale-lock-release.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/paperclip-key-consumers.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/operator-door.md",
+   "kind": "guide"
+  }
+ ]
+}

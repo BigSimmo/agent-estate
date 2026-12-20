@@ -10,7 +10,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
-  stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
+  mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
@@ -205,6 +205,49 @@ async function mockSweep(t, routes = {}) {
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
+
+test('task hygiene re-reads Done comments only when the verdict can change', async (t) => {
+  let completedAt = '2026-12-12T05:00:00Z';
+  const done = (id) => ({ id, status: 'done', title: 'Synthetic title', projectId: 'project', assigneeAgentId: 'agent',
+    updatedAt: completedAt, completedAt });
+  let lateProof = [];
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done')
+      ? [done('with-proof'), done('no-proof'), done('failed-read')] : [],
+    '/api/issues/with-proof/comments': [{ body: '[PROOF] synthetic' }],
+    '/api/issues/no-proof/comments': () => lateProof,
+    '/api/issues/failed-read/comments': { statusCode: 503 },
+  });
+  const sweep = async (offsetMs) => {
+    requests.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, nowMs: options.nowMs + offsetMs });
+    const read = requests.map(([, route]) => route.match(/^\/api\/issues\/([^/]+)\/comments/)?.[1]).filter(Boolean).sort();
+    return { read, missing: report.taskHygiene.recentDoneWithoutProof.ids };
+  };
+  const MIN = 60_000;
+  assert.deepEqual(await sweep(0), { read: ['failed-read', 'no-proof', 'with-proof'], missing: ['no-proof'] });
+  // Same answer without re-reading; a failed read is never remembered.
+  assert.deepEqual(await sweep(5 * MIN), { read: ['failed-read'], missing: ['no-proof'] });
+  // Proof added later is noticed within the hour.
+  lateProof = [{ body: '[PROOF] late' }];
+  assert.deepEqual(await sweep(60 * MIN), { read: ['failed-read', 'no-proof'], missing: [] });
+  // Finishing the task again starts over.
+  completedAt = '2026-12-12T06:00:00Z';
+  assert.deepEqual(await sweep(65 * MIN), { read: ['failed-read', 'no-proof', 'with-proof'], missing: [] });
+});
+
+test('Duet queue still needs a project and near matches still need an owner', async (t) => {
+  const queue = { status: 'backlog', projectId: 'p', kvLabels: { for: 'claude-duet' }, updatedAt: '2026-12-12T05:19:59Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [
+      { ...queue, id: 'queued' }, { ...queue, id: 'missing-project', projectId: null },
+      { ...queue, id: 'near', kvLabels: { for: 'Claude-Duet' } },
+    ],
+  });
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.deepEqual(report.taskHygiene.openMissingProjectOrOwner, { count: 2, ids: ['missing-project', 'near'] });
+  assert.deepEqual(writes(), []);
+});
 
 test('task hygiene reports IDs only and makes no task writes', async (t) => {
   const open = (id, fields) => ({ id, status: 'todo', title: 'Synthetic title', projectId: 'project',
@@ -2203,6 +2246,34 @@ test('queued hold: rechecks board comments before cancelling', async (t) => {
   assert.deepEqual(writes(), []);
 });
 
+test('queued hold: a failed fresh comment read blocks writes and is shared with retry cap', async (t) => {
+  let reads = 0;
+  const { options, writes } = await queuedSweep(t, { extraRoutes: {
+    '/api/issues/Q1/comments': () => ++reads === 1 ? [boardNote] : { statusCode: 503 },
+  } });
+  const report = await sweepOnce({ ...options, retryCap: 'apply' });
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'comments_unavailable' }]);
+  assert.equal(report.retryCap.cacheHits, 1);
+  assert.equal(reads, 2);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: partial or unreadable run history prevents cancellation', async (t) => {
+  for (const [initial, fresh, reason] of [
+    [{ runs: [qhRun()], hasMore: true }, null, 'runs_unavailable'],
+    [[null, qhRun()], null, 'runs_unavailable'],
+    [[qhRun()], { statusCode: 503 }, 'run_state_changed'],
+  ]) {
+    let reads = 0;
+    const { options, writes } = await queuedSweep(t, { extraRoutes: {
+      '/api/issues/Q1/runs': () => ++reads === 1 ? initial : (fresh ?? initial),
+    } });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason }]);
+    assert.deepEqual(writes(), []);
+  }
+});
+
 test('queued hold: diagnoses a non-capacity cause', async (t) => {
   const { options, writes } = await queuedSweep(t, { runs: [qhRun({ execution: { cause: 'other' } })] });
   const report = await sweepOnce(options);
@@ -2331,4 +2402,731 @@ test('queued hold: the sweeper comment never contains the takeover marker', asyn
   const comment = writes().find(([m, u]) => m === 'POST' && u.endsWith('/comments'));
   assert.ok(comment);
   assert.doesNotMatch(comment[2].body, QUEUED_HOLD_MARKER);
+});
+
+test('due daily jobs report missing setting names in their stale alerts', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const jobIds = ['paperclip-spend-meter', 'paperclip-morning-brief'];
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: jobIds.map(id => `| ${id} | 2026-12-18T23:00:00Z |`).join('\n') },
+  });
+  const report = await sweepOnce({
+    ...options, nowMs, dryRun: false, writerKey: 'synthetic-writer',
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '',
+    automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+    automationRegister: { hubIssue: 'JOSA-770',
+      jobs: jobIds.map(id => ({ id, status: 'active', maxGapMinutes: 1440 })) },
+  });
+  assert.deepEqual(report.spendSkipped, [
+    'PAPERCLIP_SPEND_HUB_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID', 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID',
+  ]);
+  assert.deepEqual(report.morningBriefSkipped, ['PAPERCLIP_DAILY_BRIEF_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID']);
+  assert.deepEqual(report.automationCheck.stale, jobIds);
+  for (const [index, missing] of [report.spendSkipped, report.morningBriefSkipped].entries()) {
+    const alert = writes().find(([method, , body]) =>
+      method === 'POST' && body?.title?.endsWith(jobIds[index]));
+    assert.ok(alert, `Missing stale alert for ${jobIds[index]}`);
+    assert.ok(alert[2].description.includes(`Skipped: missing settings ${missing.join(', ')}`));
+    assert.ok(!alert[2].description.includes('synthetic-writer'));
+  }
+});
+
+test('daily skip reports respect Perth due time and same-day completion', async (t) => {
+  const { options } = await mockSweep(t);
+  const input = { ...options, dryRun: true, automationCheck: false,
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '', writerKey: '' };
+  const atSeven = Date.parse('2026-12-19T23:00:00Z');
+  const beforeDue = await sweepOnce({ ...input, nowMs: atSeven - 1 });
+  const alreadyRan = await sweepOnce({ ...input, nowMs: atSeven,
+    state: { lastSpendDate: '2026-12-20', lastMorningBriefDate: '2026-12-20', escalations: {} } });
+  for (const report of [beforeDue, alreadyRan]) {
+    assert.equal(report.spendSkipped, undefined);
+    assert.equal(report.morningBriefSkipped, undefined);
+  }
+});
+
+for (const { option, setting, spend, brief } of [
+  { option: 'spendIssueId', setting: 'PAPERCLIP_SPEND_HUB_ISSUE_ID', spend: true },
+  { option: 'agentOpsProjectId', setting: 'PAPERCLIP_AGENT_OPS_PROJECT_ID', spend: true, brief: true },
+  { option: 'briefIssueId', setting: 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID', spend: true, brief: true },
+  { option: 'writerKey', setting: 'PAPERCLIP_SWEEPER_WRITER_KEY', spend: true, brief: true },
+  { option: 'companyId', setting: 'PAPERCLIP_COMPANY_ID', brief: true },
+]) {
+  test(`due daily jobs identify missing ${setting}`, async (t) => {
+    const { options } = await mockSweep(t, {
+      '/api/issues/daily/documents/morning-brief-2026-12-20': { statusCode: 404 },
+    });
+    const report = await sweepOnce({ ...options, dryRun: false, writerKey: 'synthetic-writer',
+      automationCheck: false, nowMs: Date.parse('2026-12-19T23:00:00Z'),
+      spendIssueId: 'hub', agentOpsProjectId: 'ops', briefIssueId: 'daily', [option]: '' });
+    assert.deepEqual(report.spendSkipped, spend ? [setting] : undefined);
+    assert.deepEqual(report.morningBriefSkipped, brief ? [setting] : undefined);
+  });
+}
+
+test('spend meter still publishes when an agent has marked the standing hub issue done', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const hub = { id: 'hub', identifier: 'JOSA-770', title: 'Automation Hub', status: 'done', projectId: 'ops' };
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': hub,
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved', latestRevisionId: 'r1' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, undefined);
+  assert.equal(report.spendSkipped, undefined);
+  assert.equal(report.morningBriefSkipped, undefined);
+  assert.equal(typeof report.spendSummary, 'string');
+  assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
+});
+
+test('spend meter refuses a fetched issue that is not the verified hub', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { id: 'hub', identifier: 'JOSA-999', status: 'done', projectId: 'ops' },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
+});
+
+test('spend meter writes the document on a closed hub returned in a wrapped shape', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const hub = { id: 'hub', identifier: 'JOSA-770', title: 'Automation Hub', status: 'done', projectId: 'ops' };
+  const docRoute = '/api/issues/hub/documents/spend-meter-2026-12-20';
+  let saved = null;
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { issue: hub },
+    [docRoute]: ({ method }, body) => {
+      if (method === 'PUT') { saved = body; return { statusCode: 200 }; }
+      return saved ? { key: 'spend-meter-2026-12-20', body: saved.body } : { statusCode: 404 };
+    },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { statusCode: 404 },
+  });
+  const report = await sweepOnce({ ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }), notify: () => ({ sent: true }) });
+  assert.equal(report.spendError, undefined);
+  assert.ok(writes().some(([method, url]) => method === 'PUT' && url === docRoute));
+  assert.match(saved.body, /<!-- spend-cap-aud=60 -->/);
+});
+
+test('spend meter fails closed when the hub lookup returns 404', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { statusCode: 404 },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved', latestRevisionId: 'r1' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
+  assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
+});
+
+test('self-polling agent (claude-duet) is never re-woken or reassigned while idle between polls; escalates at 24h', async () => {
+  const { classifyStaleIssue, SELF_POLLING_AGENT_NAMES } = await import('./paperclip-sweeper.mjs');
+  assert.equal(SELF_POLLING_AGENT_NAMES.has('claude-duet'), true);
+  const now = Date.parse('2026-12-20T07:00:00Z');
+  const agents = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'idle' }]);
+  const base = { id: 'd1', identifier: 'JOSA-901', status: 'todo', projectId: 'proj-1', assigneeAgentId: 'ag-duet' };
+  const at = (h) => new Date(now - h * 3600_000).toISOString();
+  const opts = { stuckReassignEnabled: true };
+  // Overnight gap (9h) with reassign writes enabled: no rewake, no reassign.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: at(2) }, agents, now, {}, new Map(), opts), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'in_progress', updatedAt: at(9) }, agents, now, {}, new Map(), opts), { action: null });
+  // 24h untouched: escalate to Josh, still no reassign.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: at(24) }, agents, now, {}, new Map(), opts), { action: 'escalate', reason: 'self_polling_owner_idle(claude-duet)' });
+  // Paused Duet falls back to the normal owner-cannot-run reassignment.
+  const paused = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'paused' }]);
+  assert.equal(classifyStaleIssue({ ...base, updatedAt: at(2) }, paused, now, {}, new Map(), opts).action, 'reassign');
+});
+
+test('mapLimit keeps order and never exceeds its concurrency', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await mapLimit(Array.from({ length: 23 }, (_, i) => i), 5, async (n) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, (23 - n) % 4));
+    inFlight--;
+    return n * 2;
+  });
+  assert.deepEqual(out, Array.from({ length: 23 }, (_, i) => i * 2));
+  assert.equal(peak, 5);
+  assert.deepEqual(await mapLimit([], 5, async () => assert.fail('no items')), []);
+});
+
+test('a sweep reads status=done once and bounds parallel hygiene and queued-hold reads', async (t) => {
+  const total = 160;
+  const done = Array.from({ length: total }, (_, i) => ({ id: `d${i}`, status: 'done', title: 'Synthetic title',
+    projectId: 'project', assigneeAgentId: 'agent', completedAt: new Date(Date.parse('2026-12-12T05:00:00Z') - i * 1000).toISOString() }));
+  const todo = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, status: 'todo', title: `Synthetic todo ${i} unique`,
+    projectId: 'project', assigneeAgentId: `solo-${i}`, updatedAt: '2026-12-12T05:19:59Z' }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 5);
+    return undefined; // Fixture drives the response.
+  };
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? done : todo,
+  };
+  for (const issue of done) routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  for (const issue of todo) routes[`/api/issues/${issue.id}/runs`] = slow([]);
+  const { options, requests } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, automationCheck: false, dryRun: true, forceSpotAudit: true });
+  assert.equal(requests.filter(([method, route]) => method === 'GET' && route.includes('status=done')).length, 1);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
+  const commentReads = requests.filter(([, route]) => /^\/api\/issues\/d\d+\/comments$/.test(route));
+  assert.equal(commentReads.length, 150);
+  assert.ok(!commentReads.some(([, route]) => route === '/api/issues/d159/comments'));
+  assert.equal(report.taskHygiene.commentChecksOverCap, 10);
+  assert.equal(report.taskHygiene.recentDoneWithoutProof.count, 150);
+});
+
+test('a done issue reopened by the no-proof pass leaves the cached done list for the spot audit', async (t) => {
+  const mk = (id) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' });
+  const nop = mk('nop');
+  const ok = Array.from({ length: 20 }, (_, i) => mk(`ok${i}`));
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [nop, ...ok] : [],
+    '/api/issues/nop/comments': [{ id: '99999999-2222-3333-4444-555555555555', authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: 'all done' }],
+    '/api/issues/nop': { ...nop, status: 'todo' },
+  };
+  for (const issue of ok) routes[`/api/issues/${issue.id}/comments`] = [{ id: "11111111-2222-3333-4444-555555555555", authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }];
+  const { options, writes } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, writerKey: 'synthetic', automationCheck: false, forceSpotAudit: true });
+  assert.deepEqual(report.doneWithoutProof, ['nop']);
+  assert.equal(writes().length, 1);
+  assert.ok(!report.spotAuditIds.includes('nop'), 'reopened issue must not be spot-audited');
+  assert.ok(report.spotAuditIds.length > 0);
+});
+
+test('blocked-proof prefetch keeps individual endpoint reads within the concurrency cap', async (t) => {
+  const blocked = Array.from({ length: 12 }, (_, i) => ({ ...blockedIssue, id: `b${i}`, identifier: `JOSA-b${i}`, assigneeAgentId: `agent-${i}` }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 10);
+    return undefined;
+  };
+  const routes = { '/api/companies/company/issues': blocked };
+  for (const issue of blocked) {
+    routes[`/api/issues/${issue.id}/activity`] = slow([]);
+    routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  }
+  const { options, requests } = await mockSweep(t, routes);
+  await sweepOnce({ ...options, automationCheck: false, dryRun: true });
+  const reads = requests.filter(([, route]) => /^\/api\/issues\/b\d+\/(activity|comments)$/.test(route));
+  assert.ok(reads.length >= 24, `expected prefetch reads, got ${reads.length}`);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
+});
+
+// I87 retry cap: stop the repeated "disposition repair exhausted" notices after 3 in 24 hours.
+const rcIssue = { id: 'R1', identifier: 'JOSA-R1', title: 'Synthetic', status: 'in_progress', assigneeAgentId: 'a1', assigneeUserId: null,
+  createdAt: '2026-12-11T03:00:00Z', updatedAt: '2026-12-12T04:00:00Z' };
+const rcNotice = (n, createdAt, extra = {}) => ({ id: `n${n}`, authorType: 'system', authorAgentId: null, createdAt,
+  body: 'Disposition repair exhausted. Press Retry.',
+  metadata: { recovery: { kind: 'disposition_repair_escalated', reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'a1', ...extra } } });
+const rcRecent = [rcNotice(1, '2026-12-12T03:00:00Z'), rcNotice(2, '2026-12-12T03:30:00Z'), rcNotice(3, '2026-12-12T04:00:00Z')];
+
+async function retryCapSweep(t, { comments = rcRecent, issue = rcIssue, estop = false, mode = 'apply' } = {}) {
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': [issue],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    [`/api/issues/${issue.id}`]: (req, body) => body ? { ...issue, ...body } : issue,
+    [`/api/issues/${issue.id}/runs`]: [],
+    [`/api/issues/${issue.id}/comments`]: (req, body) => req.method === 'POST' ? { id: 'c9', body: body?.body } : comments,
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  if (estop) writeFileSync(join(dir, 'estop'), JSON.stringify({ reason: 'test' }));
+  mock.options = { ...mock.options, retryCap: mode, writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) };
+  mock.capWrites = () => mock.writes().filter(([m, u]) => u === `/api/issues/${issue.id}` || u.endsWith('/comments'));
+  return mock;
+}
+
+test('retry cap: below 3 notices does nothing', async (t) => {
+  const m = await retryCapSweep(t, { comments: rcRecent.slice(0, 2) });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: 3 notices in 24 h blocks once with one comment that never asks for Retry', async (t) => {
+  const m = await retryCapSweep(t);
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.retryCapped, ['JOSA-R1']);
+  assert.deepEqual(report.retryCap.capped, [{ issueId: 'R1', count: 3, priorStatus: 'in_progress' }]);
+  assert.match(m.capWrites()[0][2].comment, /prior_status=in_progress/);
+  const writes = m.capWrites();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], 'PATCH');
+  assert.equal(writes[0][2].status, 'blocked');
+  assert.match(writes[0][2].comment, /\[retry-cap I87\]/);
+  assert.match(writes[0][2].comment, /3 /);
+  assert.match(writes[0][2].comment, /unchanged\\?_source/);
+  assert.doesNotMatch(writes[0][2].comment, /press retry|click retry/i);
+});
+
+test('retry cap: an already capped issue is left alone', async (t) => {
+  const m = await retryCapSweep(t, { comments: [...rcRecent, { id: 'c1', authorType: 'user', body: '[retry-cap I87] earlier', createdAt: '2026-12-12T04:10:00Z' }] });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: notices older than 24 h, other assignees and non-system comments are not counted', async (t) => {
+  const old = [rcNotice(1, '2026-12-11T03:00:00Z'), rcNotice(2, '2026-12-11T04:00:00Z'), rcNotice(3, '2026-12-12T04:00:00Z')];
+  const m = await retryCapSweep(t, { comments: old });
+  assert.deepEqual((await sweepOnce(m.options)).retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+  const other = [rcNotice(1, '2026-12-12T03:00:00Z', { assigneeAgentId: 'a2' }), rcNotice(2, '2026-12-12T03:30:00Z'),
+    { ...rcNotice(3, '2026-12-12T04:00:00Z'), authorType: 'agent' }];
+  const m2 = await retryCapSweep(t, { comments: other });
+  assert.deepEqual((await sweepOnce(m2.options)).retryCapped, []);
+  assert.deepEqual(m2.capWrites(), []);
+});
+
+test('retry cap: done and cancelled issues are never touched', async (t) => {
+  const m = await retryCapSweep(t, { issue: { ...rcIssue, status: 'done' } });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: ESTOP active and a missing writer key make no writes', async (t) => {
+  const m = await retryCapSweep(t, { estop: true });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.retryCap.failures, [{ issueId: 'R1', reason: 'estop_active' }]);
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+  const k = await retryCapSweep(t);
+  const kr = await sweepOnce({ ...k.options, writerKey: undefined });
+  assert.deepEqual(kr.retryCap.failures, [{ issueId: 'R1', reason: 'writer credential required' }]);
+  assert.deepEqual(k.capWrites(), []);
+});
+
+test('retry cap: sweeper dry run (even in apply mode) lists the candidate and writes nothing', async (t) => {
+  const m = await retryCapSweep(t);
+  const report = await sweepOnce({ ...m.options, dryRun: true });
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(report.retryCap.capped, []);
+  assert.equal(report.retryCap.count, 1);
+  assert.equal(report.retryCap.candidates[0].identifier, 'JOSA-R1');
+  assert.deepEqual(m.writes(), []);
+});
+
+test('retry cap: default mode is report, writes nothing and lists candidates with a count', async (t) => {
+  const { retryCapConfig } = await import('./paperclip-sweeper.mjs');
+  assert.equal(retryCapConfig({}, {}).mode, 'report');
+  assert.equal(retryCapConfig({}, { PAPERCLIP_RETRY_CAP: 'bogus' }).mode, 'report');
+  const m = await retryCapSweep(t, { mode: undefined });
+  delete m.options.retryCap;
+  const saved = process.env.PAPERCLIP_RETRY_CAP;
+  delete process.env.PAPERCLIP_RETRY_CAP;
+  t.after(() => { if (saved !== undefined) process.env.PAPERCLIP_RETRY_CAP = saved; });
+  const report = await sweepOnce(m.options);
+  assert.equal(report.retryCap.mode, 'report');
+  assert.equal(report.retryCap.count, 1);
+  assert.deepEqual(report.retryCap.candidates, [{ issueId: 'R1', identifier: 'JOSA-R1', status: 'in_progress', count: 3 }]);
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(m.writes(), []);
+});
+
+test('retry cap: env PAPERCLIP_RETRY_CAP=report writes nothing even with a writer key', async (t) => {
+  const m = await retryCapSweep(t, { mode: 'report' });
+  const report = await sweepOnce(m.options);
+  assert.equal(report.retryCap.count, 1);
+  assert.deepEqual(m.writes(), []);
+});
+
+test('retry cap: off mode makes no comment reads and no writes', async (t) => {
+  const m = await retryCapSweep(t, { mode: 'off' });
+  const report = await sweepOnce(m.options);
+  assert.equal(report.retryCap.mode, 'off');
+  assert.deepEqual(report.retryCap.candidates, []);
+  assert.deepEqual(m.writes(), []);
+  assert.equal(m.requests.filter(([, route]) => route === '/api/issues/R1/comments').length, 0);
+});
+
+test('retry cap: apply mode blocks at most PAPERCLIP_RETRY_CAP_MAX_PER_RUN issues per run and records the prior status', async (t) => {
+  const issues = ['R1', 'R2', 'R3', 'R4', 'R5'].map((id, n) => ({ ...rcIssue, id, identifier: `JOSA-${id}`, status: n === 1 ? 'todo' : 'in_progress' }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = { ...mock.options, retryCap: 'apply', writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) };
+  const report = await sweepOnce({ ...base, retryCapMaxPerRun: 2 });
+  assert.equal(report.retryCapped.length, 2);
+  assert.equal(report.retryCap.count, 5);
+  assert.equal(report.retryCap.held.filter((h) => h.reason === 'per_run_cap').length, 3);
+  const patches = mock.writes().filter(([m]) => m === 'PATCH');
+  assert.equal(patches.length, 2);
+  for (const [, , body] of patches) assert.match(body.comment, /\[retry-cap I87\] prior_status=(in_progress|todo) /);
+  const dflt = await sweepOnce({ ...base });
+  assert.equal(dflt.retryCapped.length, 3, 'default per-run cap is 3');
+});
+
+test('retry cap: only issues updated in the last 24 h are read', async (t) => {
+  const fresh = { ...rcIssue, id: 'F1', identifier: 'JOSA-F1', updatedAt: '2026-12-12T04:00:00Z' };
+  const stale = { ...rcIssue, id: 'S1', identifier: 'JOSA-S1', updatedAt: '2026-12-10T04:00:00Z' };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': [fresh, stale],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries([fresh, stale].flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const report = await sweepOnce({ ...mock.options, retryCap: 'report', automationCheck: false });
+  assert.equal(report.retryCap.scanned, 1);
+  assert.deepEqual(report.retryCap.candidates.map((c) => c.issueId), ['F1']);
+  assert.equal(mock.requests.filter(([, route]) => route === '/api/issues/S1/comments').length, 0);
+});
+
+test('retry cap: reads at most 40 comment lists per run, newest first', async (t) => {
+  const { RETRY_CAP_MAX_COMMENT_READS } = await import('./paperclip-sweeper.mjs');
+  assert.equal(RETRY_CAP_MAX_COMMENT_READS, 40);
+  const issues = Array.from({ length: 120 }, (_, n) => ({ ...rcIssue, id: `S${n}`, identifier: `JOSA-S${n}`,
+    updatedAt: new Date(Date.parse('2026-12-12T00:00:00Z') + n * 60_000).toISOString() }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, []]])),
+  });
+  const report = await sweepOnce({ ...mock.options, retryCap: 'report', dryRun: true, automationCheck: false });
+  const commentReads = mock.requests.filter(([, route]) => /^\/api\/issues\/S\d+\/comments$/.test(route));
+  assert.ok(report.retryCap.readLimitHit);
+  assert.equal(report.retryCap.commentReads, 40);
+  assert.ok(commentReads.length >= 40);
+  // The retry-cap pass itself reads exactly the 40 newest; other passes may read more, but never the oldest for this pass.
+  assert.ok(report.retryCap.commentReads <= 40);
+});
+
+test('retry cap: the pass stops when its time budget is spent', async (t) => {
+  const issues = Array.from({ length: 20 }, (_, n) => ({ ...rcIssue, id: `T${n}`, identifier: `JOSA-T${n}`, updatedAt: '2026-12-12T04:00:00Z' }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, []]])),
+  });
+  const report = await sweepOnce({ ...mock.options, retryCap: 'report', retryCapBudgetMs: 0, dryRun: true, automationCheck: false });
+  assert.equal(report.retryCap.timeBudgetHit, true);
+  assert.equal(report.retryCap.commentReads, 0);
+});
+
+test('retry cap: comments already read earlier in the sweep are reused', async (t) => {
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': [rcIssue],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    '/api/issues/R1': rcIssue, '/api/issues/R1/runs': [], '/api/issues/R1/comments': rcRecent,
+  });
+  const cache = new Map([['R1', { statusCode: 200, json: rcRecent }]]);
+  const { runRetryCapPass } = await import('./paperclip-sweeper.mjs');
+  const report = {};
+  const call = async () => assert.fail('no read expected');
+  await runRetryCapPass({ report, issues: [rcIssue], call, dryRun: true, nowMs: at('05:20:00'), options: { retryCap: 'report' }, commentCache: cache });
+  assert.equal(report.retryCap.cacheHits, 1);
+  assert.equal(report.retryCap.commentReads, 0);
+  assert.equal(report.retryCap.count, 1);
+});
+
+test('retry cap undo: dry run lists, --apply restores the prior status recorded in the marker', async (t) => {
+  const { retryCapComment } = await import('./paperclip-sweeper.mjs');
+  const marker = (prior) => ({ id: 'm', authorType: 'user', createdAt: '2026-12-12T05:00:00Z', body: retryCapComment(3, 'x', prior) });
+  const blk = (id, extra = {}) => ({ ...rcIssue, id, identifier: `JOSA-${id}`, status: 'blocked', ...extra });
+  const issues = [blk('U1'), blk('U2'), blk('U3'), blk('U4', { checkoutRunId: 'run-1' }), { ...rcIssue, id: 'U5', identifier: 'JOSA-U5', status: 'blocked' }];
+  const comments = { U1: [marker('in_progress')], U2: [marker('todo')], U3: [{ id: 'x', authorType: 'user', body: 'plain', createdAt: '2026-12-12T05:00:00Z' }],
+    U4: [marker('in_progress')], U5: [marker('in_progress'), { id: 'u', authorType: 'user', body: '[retry-cap I87 undo] done', createdAt: '2026-12-12T05:10:00Z' }] };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/comments`, comments[i.id]]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = { ...mock.options, writerKey: 'synthetic', estopFile: join(dir, 'estop'), retryCapUndo: true };
+  const dry = await sweepOnce(base);
+  assert.deepEqual(dry.retryCapUndo.candidates.map((c) => [c.issueId, c.restoreTo]).sort(), [['U1', 'in_progress'], ['U2', 'todo'], ['U4', 'in_progress']]);
+  assert.deepEqual(mock.writes(), []);
+  const applied = await sweepOnce({ ...base, retryCapUndoApply: true });
+  assert.deepEqual(applied.retryCapUndo.restored.map((r) => [r.issueId, r.restoredTo]).sort(), [['U1', 'in_progress'], ['U2', 'todo']]);
+  assert.ok(applied.retryCapUndo.held.some((h) => h.issueId === 'U4' && h.reason === 'execution_locked'));
+  assert.ok(applied.retryCapUndo.held.some((h) => h.issueId === 'U5' && h.reason === 'already_undone'));
+  const patches = mock.writes().filter(([m]) => m === 'PATCH');
+  assert.deepEqual(patches.map(([, u, b]) => [u, b.status]).sort(), [['/api/issues/U1', 'in_progress'], ['/api/issues/U2', 'todo']]);
+  for (const [, , b] of patches) assert.match(b.comment, /^\[retry-cap I87 undo\]/);
+});
+
+test('retry cap undo: parseSweeperArgs keeps --apply from enabling normal writes', async () => {
+  const { parseSweeperArgs } = await import('./paperclip-sweeper.mjs');
+  const dry = parseSweeperArgs(['node', 's', '--retry-cap-undo']);
+  assert.equal(dry.retryCapUndo, true);
+  assert.equal(dry.retryCapUndoApply, false);
+  const live = parseSweeperArgs(['node', 's', '--retry-cap-undo', '--apply']);
+  assert.equal(live.retryCapUndoApply, true);
+  assert.equal(live.applyProvenClose, false);
+  assert.equal(live.closeOnly, false);
+  const preview = parseSweeperArgs(['node', 's', '--retry-cap-undo', '--apply', '--dry-run']);
+  assert.equal(preview.retryCapUndoApply, false);
+});
+
+test('retry cap: deleted notices and a deleted marker are ignored', async (t) => {
+  const deleted = [rcNotice(1, '2026-12-12T03:00:00Z'), rcNotice(2, '2026-12-12T03:30:00Z'), { ...rcNotice(3, '2026-12-12T04:00:00Z'), deletedAt: '2026-12-12T04:05:00Z' }];
+  const m = await retryCapSweep(t, { comments: deleted });
+  assert.deepEqual((await sweepOnce(m.options)).retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+  const m2 = await retryCapSweep(t, { comments: [...rcRecent, { id: 'c1', authorType: 'user', body: '[retry-cap I87] old', deletedAt: '2026-12-12T04:20:00Z', createdAt: '2026-12-12T04:10:00Z' }] });
+  assert.deepEqual((await sweepOnce(m2.options)).retryCapped, ['JOSA-R1']);
+});
+
+test('retry cap: an issue with an execution lock or checkout run is held, not blocked', async (t) => {
+  const m = await retryCapSweep(t, { issue: { ...rcIssue, checkoutRunId: 'run-1' } });
+  const report = await sweepOnce({ ...m.options, staleLockRelease: false });
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: 'R1', reason: 'execution_locked' }]);
+  assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: a missing writer key is reported once per sweep, not per issue', async (t) => {
+  const issues = ['R1', 'R2', 'R3'].map((id) => ({ ...rcIssue, id, identifier: `JOSA-${id}` }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({ ...mock.options, retryCap: 'apply', writerKey: undefined, estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) });
+  assert.equal(report.retryCap.failures.filter((f) => f.reason === 'writer credential required').length, 1);
+});
+
+test('retry cap: an issue reassigned since the listing is held', async (t) => {
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': [rcIssue],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }, { id: 'a2', name: 'other', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': [],
+    '/api/issues/R1': { ...rcIssue, assigneeAgentId: 'a2' },
+    '/api/issues/R1/runs': [],
+    '/api/issues/R1/comments': rcRecent,
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({ ...mock.options, retryCap: 'apply', writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) });
+  assert.deepEqual(report.retryCapped, []);
+  assert.ok(report.retryCap.held.some((h) => h.reason === 'issue_changed'));
+  assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
+});
+
+test('lounge: ESTOP active blocks lounge create and cancel writes; without ESTOP they proceed', async (t) => {
+  const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', description: '<!-- agent-lounge -->\nold', status: 'todo', projectId: 'proj-ops',
+    createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': () => [old],
+    '/api/issues/lo-old': () => ({ ...old, status: 'cancelled' }),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-lounge-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const estopFile = join(dir, 'estop');
+  const options = { ...mock.options, writerKey: 'synthetic', estopFile, agentLounge: 'on', agentOpsProjectId: 'proj-ops',
+    automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) };
+  const loungeWrites = () => mock.writes().filter(([, url]) => /issues/.test(url));
+  writeFileSync(estopFile, 'ESTOP');
+  await sweepOnce(options);
+  assert.deepEqual(loungeWrites(), []);
+  rmSync(estopFile);
+  await sweepOnce(options);
+  assert.ok(loungeWrites().some(([m, u]) => m === 'POST' && u === '/api/companies/company/issues'));
+});
+
+test('classifyStaleIssue never escalates the weekly lounge task', () => {
+  const now = at('06:00:00');
+  const lounge = { id: 'l', title: 'Agent lounge 2026-W51', status: 'todo', projectId: 'p', assigneeAgentId: null, assigneeUserId: null,
+    createdAt: new Date(now - 72 * 3600_000).toISOString(), updatedAt: new Date(now - 72 * 3600_000).toISOString() };
+  assert.deepEqual(classifyStaleIssue(lounge, new Map(), now), { action: null });
+  assert.notDeepEqual(classifyStaleIssue({ ...lounge, title: 'Real work' }, new Map(), now), { action: null });
+});
+
+test('lounge: report.lounge absent when switch is off; no create when open-issue listing is paginated', async (t) => {
+  const off = await mockSweep(t, { '/api/companies/company/issues': () => [] });
+  const offReport = await sweepOnce({ ...off.options, writerKey: 'synthetic', agentOpsProjectId: 'proj-ops', automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+  assert.equal(Object.hasOwn(offReport, 'lounge'), false);
+  const paged = await mockSweep(t, { '/api/companies/company/issues': () => ({ issues: [], nextCursor: 'abc' }) });
+  const report = await sweepOnce({ ...paged.options, writerKey: 'synthetic', agentLounge: 'on', agentOpsProjectId: 'proj-ops', automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+  assert.equal(report.lounge.skipped, 'issue_list_incomplete');
+  assert.deepEqual(paged.writes().filter(([m, u]) => m === 'POST' && /issues$/.test(u)), []);
+});
+
+test('hand-off note: require refuses an auto-note reassignment; flag proceeds and flags', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-1', title: 'x', status: 'in_progress', projectId: 'proj-ops',
+    assigneeAgentId: 'ag-claude', assigneeUserId: null,
+    createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const req = await reassignSweep(t, { issues: [stuck] });
+  const held = await sweepOnce({ ...req.options, nowMs: now, stuckReassignApply: true, handoffNote: 'require' });
+  assert.equal(held.stuckReassign.reassigned.length, 0);
+  assert.equal(held.stuckReassign.held[0].reason, 'handoff_note_required');
+  assert.equal(req.current['stuck-1'].assigneeAgentId, 'ag-claude');
+  assert.ok(!req.writes().some(([m]) => m === 'PATCH'));
+  const flag = await reassignSweep(t, { issues: [stuck] });
+  const done = await sweepOnce({ ...flag.options, nowMs: now, stuckReassignApply: true, handoffNote: 'flag' });
+  assert.equal(done.stuckReassign.reassigned.length, 1);
+  assert.match(flag.commentsPosted[0].body, /Hand-off note flagged: auto_generated/);
+});
+
+// ---- Sweeper autonomy (F91 self-assign, F111 self-check after repair, F106 night shift): all off by default ----
+const SA_AGENTS_LIVE = [
+  { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
+  { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
+  { id: 'ag-hlocal', name: 'hermes-local', role: 'devops', status: 'idle' },
+];
+const saTask = (n, extra = {}) => ({ id: `sa-${n}`, identifier: `JOSA-9${n}`, title: `Task ${n}`, status: 'todo', projectId: 'proj-ops',
+  labels: ['skill:node-tests'], assigneeAgentId: null, assigneeUserId: null, createdAt: '2026-12-12T05:00:00Z', updatedAt: '2026-12-12T05:30:00Z', ...extra });
+
+test('autonomy switches unset: no new report keys, no extra writes or reads', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1)], agents: SA_AGENTS_LIVE });
+  const report = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null });
+  for (const key of ['selfAssign', 'repairSelfcheck', 'nightShift']) assert.equal(Object.hasOwn(report, key), false, key);
+  assert.deepEqual(mock.writes(), []);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+});
+
+test('F91: PAPERCLIP_SELF_ASSIGN=on assigns a skill-matched task to an idle agent, with the F105 reason line, and skips excluded tasks', async (t) => {
+  const tasks = [saTask(1), saTask(2, { labels: ['skill:node-tests', 'hold'] }), saTask(3, { projectId: null }), saTask(4, { labels: ['skill:node-tests', 'clinical'] })];
+  const mock = await reassignSweep(t, { issues: tasks, agents: SA_AGENTS_LIVE });
+  const report = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on' });
+  assert.equal(report.selfAssign.assigned.length, 1);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, 'ag-codex');
+  for (const id of ['sa-2', 'sa-3', 'sa-4']) assert.equal(mock.current[id].assigneeAgentId, null, id);
+  assert.deepEqual(report.selfAssign.skipped.map((s) => s.reason).sort(), ['clinical_lane', 'held', 'no_project']);
+  assert.match(mock.commentsPosted[0].body, /^Self-assigned \(sweeper\): self-assign chose codex: has node-tests$/);
+  assert.deepEqual(mock.writes().map(([m, u]) => `${m} ${u}`), ['PATCH /api/issues/sa-1', 'POST /api/issues/sa-1/comments']);
+});
+
+test('F91: dry run plans but writes nothing; busy agent and max-per-sweep are respected', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE,
+    runs: [{ id: 'r1', issueId: 'other', agentId: 'ag-codex', status: 'running' }] });
+  const dry = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', dryRun: true });
+  assert.equal(dry.selfAssign.planned.length, 0); // codex has an active run, claude-cli is paused: nobody idle
+  assert.deepEqual(mock.writes(), []);
+  const free = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE });
+  const dry2 = await sweepOnce({ ...free.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', dryRun: true });
+  assert.equal(dry2.selfAssign.planned.length, 1);
+  assert.deepEqual(free.writes(), []);
+});
+
+test('F106: PAPERCLIP_NIGHT_SHIFT=on keeps heavy tasks queued by day and starts them in the Perth night window', async (t) => {
+  const heavy = saTask(1, { labels: ['skill:node-tests', 'heavy'] });
+  const mock = await reassignSweep(t, { issues: [heavy], agents: SA_AGENTS_LIVE });
+  const day = await sweepOnce({ ...mock.options, nowMs: at('06:00:00'), pcHealth: null, selfAssign: 'on', nightShift: 'on' });
+  assert.equal(day.nightShift.enabled, true);
+  assert.deepEqual(day.nightShift.selfAssignHeld, ['JOSA-91']);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+  assert.equal(mock.current['sa-1'].status, 'todo'); // queued, not failed
+  const night = await sweepOnce({ ...mock.options, nowMs: at('15:00:00'), pcHealth: null, selfAssign: 'on', nightShift: 'on' }); // 23:00 Perth
+  assert.equal(night.selfAssign.assigned.length, 1);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, 'ag-codex');
+});
+
+test('F111: a repair with no follow-through is marked unproven and escalated once; a proven repair is not', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const agents = [...LIVE_AGENTS];
+  const mock = await reassignSweep(t, { issues: [stuck], agents });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  const first = await sweepOnce({ ...opts, nowMs: now });
+  assert.equal(first.stuckReassign.reassigned.length, 1);
+  assert.deepEqual(first.repairSelfcheck.recorded, ['JOSA-10540:reassign']);
+  assert.deepEqual(first.repairSelfcheck.checked, []);
+  const writesAfterRepair = mock.writes().length;
+  // Next sweep inside the grace: pending, no writes.
+  const early = await sweepOnce({ ...opts, nowMs: now + 5 * 60_000 });
+  assert.deepEqual(early.repairSelfcheck.checked, []);
+  assert.equal(mock.writes().length, writesAfterRepair);
+  // After the grace with no run, no lease and no progress: unproven, comment + needs=josh flag, once.
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.kind, c.outcome]), [['reassign', 'unproven']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, ['JOSA-10540']);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, 'josh');
+  assert.match(mock.commentsPosted.at(-1).body, /unproven/);
+  const commentsAfter = mock.commentsPosted.length;
+  const again = await sweepOnce({ ...opts, nowMs: now + 90 * 60_000 });
+  assert.deepEqual(again.repairSelfcheck.checked, []);
+  assert.equal(mock.commentsPosted.length, commentsAfter);
+});
+
+test('F111: a failed needs=josh flag keeps the escalation and does not repeat the comment; a later sweep completes it', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  let failFlag = false;
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS],
+    patchFn: (id, body, current) => { if (failFlag && body.kvLabels) return { statusCode: 500 }; current[id] = { ...current[id], ...body }; return current[id]; } });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  failFlag = true;
+  const failed = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(failed.repairSelfcheck.escalated, []);
+  assert.ok(failed.repairSelfcheck.failures.some((f) => /flag HTTP 500/.test(f.reason)));
+  const unproven = () => mock.commentsPosted.filter((c) => /unproven/.test(c.body)).length;
+  assert.equal(unproven(), 1);
+  failFlag = false;
+  const retry = await sweepOnce({ ...opts, nowMs: now + 60 * 60_000 });
+  assert.deepEqual(retry.repairSelfcheck.escalated, ['JOSA-10540']);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, 'josh');
+  assert.equal(unproven(), 1); // the comment was not duplicated
+  const done = await sweepOnce({ ...opts, nowMs: now + 90 * 60_000 });
+  assert.deepEqual(done.repairSelfcheck.checked, []);
+});
+
+test('F111: a repair followed by a started run is proven and not escalated', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const runs = [];
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS], runs });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  runs.push({ id: 'run-new', issueId: 'stuck-1', agentId: 'ag-codex', status: 'running', startedAt: new Date(now + 2 * 60_000).toISOString(), createdAt: new Date(now + 2 * 60_000).toISOString() });
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, []);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, undefined);
+});
+
+test('F111: a repair followed by a run that already failed is proven and not escalated', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const runs = [];
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS], runs });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  runs.push({ id: 'run-new', issueId: 'stuck-1', agentId: 'ag-codex', status: 'failed', startedAt: new Date(now + 2 * 60_000).toISOString(), createdAt: new Date(now + 2 * 60_000).toISOString() });
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, []);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, undefined);
 });

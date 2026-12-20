@@ -216,3 +216,174 @@ test('symlink in restored paperclip archive is an integrity failure', { skip: !H
   const r = await runDrill({ locations: { paperclip: loc }, apply: true, tmpRoot, keyProvider: async () => key });
   assert.equal(r.kinds[0].ok, false); assert.equal(r.kinds[0].reason, 'integrity check failed'); tmpClean(tmpRoot);
 });
+
+// ---- --post to the hub (local http server stands in for edge.joshsimpson.me) ----
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { realHubBody } from './real-drill.mjs';
+
+// Same rules as edge-platform src/backupGate.ts validateBackupGate (shape only).
+function hubAccepts(b) {
+  const int = (v) => Number.isInteger(v) && v >= 0 && v <= 1e9;
+  assert.match(b.checkedAt, /^\d{4}-\d\d-\d\dT/); assert.equal(typeof b.ok, 'boolean');
+  for (const f of ['passed', 'failed', 'skipped']) assert.ok(int(b[f]), f);
+  assert.ok(Array.isArray(b.kinds) && b.kinds.length <= 20);
+  for (const k of b.kinds) {
+    assert.match(k.kind, /^[a-z0-9][a-z0-9-]{0,39}$/); assert.equal(typeof k.ok, 'boolean');
+    assert.ok(int(k.files) && int(k.msElapsed)); assert.equal(typeof k.skipped, 'boolean');
+    if (k.reason !== undefined) assert.ok(typeof k.reason === 'string' && k.reason.length <= 160);
+  }
+}
+async function hub(status = 200) {
+  const got = [];
+  const srv = http.createServer((req, res) => {
+    let b = ''; req.on('data', (d) => { b += d; });
+    req.on('end', () => { got.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: b }); res.statusCode = status; res.end('{}'); });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { got, url: `http://127.0.0.1:${srv.address().port}/api/backup-gate`, close: () => new Promise((r) => srv.close(r)) };
+}
+const cli = (args, env) => new Promise((resolve) => {
+  const c = spawn(process.execPath, [path.join(HERE, 'real-drill.mjs'), ...args], { env: { PATH: process.env.PATH, ...env } });
+  let out = '', err = ''; c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { err += d; });
+  c.on('close', (status) => resolve({ status, out, err }));
+});
+const KEYENV = { DRILL_OCENC_PRIVATE_KEY: PEM, DRILL_BROWSERNODE_PASSPHRASE: PASS };
+const cfgFor = (t, loc) => { const p = path.join(mk(t), 'c.json'); fs.writeFileSync(p, JSON.stringify({ ocenc: loc.ocenc, browsernode: loc.browsernode })); return p; };
+
+test('--post sends a hub-valid, counts-only body with the bearer token; --out written first', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const outFile = path.join(mk(t), 'r.json');
+  const r = await cli(['--config', cfgFor(t, loc), '--apply', '--out', outFile, '--post', h.url], { ...KEYENV, EDGE_HUB_TOKEN: 'tok-123' });
+  assert.equal(r.status, 0, r.err);
+  assert.equal(h.got.length, 1); assert.equal(h.got[0].method, 'POST'); assert.equal(h.got[0].auth, 'Bearer tok-123');
+  const b = JSON.parse(h.got[0].body); hubAccepts(b);
+  assert.deepEqual(b.kinds.map((k) => k.kind).sort(), ['real-browsernode', 'real-ocenc', 'real-paperclip', 'real-wardflow-bundle']);
+  assert.equal(b.kinds.find((k) => k.kind === 'real-ocenc').files, 3);
+  const raw = h.got[0].body; for (const n of ['new.enc', 'old.enc', 'a.ocbackup', 'newest', 'ageHours', 'tok-123', 'PRIVATE KEY', PASS, ...SECRET_NAMES.map((x) => x.replace('.txt', ''))]) assert.ok(!raw.includes(n), n);
+  assert.ok(!r.out.includes('tok-123') && !r.err.includes('tok-123'));
+  assert.equal(JSON.parse(fs.readFileSync(outFile, 'utf8')).kinds.length, 4);
+});
+
+test('--post failure (hub 500, no token, unreachable) exits 3 after writing --out and printing JSON', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false });
+  const cfg = cfgFor(t, loc);
+  const bad = await hub(500); t.after(bad.close);
+  for (const [url, env] of [[bad.url, { EDGE_HUB_TOKEN: 'x' }], [bad.url, {}], ['http://127.0.0.1:1/x', { EDGE_HUB_TOKEN: 'x' }]]) {
+    const outFile = path.join(mk(t), 'r.json');
+    const r = await cli(['--config', cfg, '--apply', '--out', outFile, '--post', url], { ...KEYENV, ...env });
+    assert.equal(r.status, 3, r.err); assert.match(r.err, /post FAILED/);
+    assert.equal(JSON.parse(r.out).kinds.length, 4); assert.ok(fs.existsSync(outFile));
+  }
+});
+
+test('--post is refused without --apply or with a non-https remote URL; dry run never posts', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const cfg = cfgFor(t, loc);
+  assert.equal((await cli(['--config', cfg, '--post', h.url], { EDGE_HUB_TOKEN: 'x' })).status, 2);
+  assert.equal((await cli(['--config', cfg, '--apply', '--post', 'http://example.com/x'], { EDGE_HUB_TOKEN: 'x' })).status, 2);
+  assert.equal(h.got.length, 0);
+});
+
+test('a failed drill is still posted (red tile), with generic reasons only', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const r = await cli(['--config', cfgFor(t, loc), '--apply', '--post', h.url], { EDGE_HUB_TOKEN: 'x' }); // no keys
+  assert.equal(r.status, 1);
+  const b = JSON.parse(h.got[0].body); hubAccepts(b); assert.equal(b.ok, false);
+  assert.equal(b.kinds.find((k) => k.kind === 'real-ocenc').reason, 'key unavailable');
+});
+
+test('realHubBody drops newest/extra fields and cuts reasons', () => {
+  const b = realHubBody({ checkedAt: new Date().toISOString(), ok: true, passed: 1, failed: 0, skipped: 0, kinds: [{ kind: 'ocenc', ok: true, files: 1, msElapsed: 2, newest: { name: 'secret.enc' }, reason: 'r'.repeat(300) }] });
+  hubAccepts(b); assert.ok(!JSON.stringify(b).includes('secret.enc'));
+});
+
+// ---- JOSA drill defects (20 Dec): one-line key on the W5 path, timeouts, several ocenc folders ----
+import { expandTargets, parseArgs, hubKind, DEFAULT_TIMEOUT_MS, RESTORE } from './real-drill.mjs';
+
+test('a one-line PEM key restores a W5 (Hermes-style) envelope through the drill', async (t) => {
+  const { restoreW5Envelope } = await import('./lib/w5-envelope-decrypt.mjs');
+  // Same shape as lib/test-w5 lanef fixture, kept tiny: 1 chunk.
+  const key = crypto.randomBytes(32), prefix = crypto.randomBytes(8);
+  const payload = Buffer.from('synthetic w5 payload');
+  const sha = (d) => crypto.createHash('sha256').update(d).digest();
+  const u32 = (n) => Buffer.from(n.toString(16).padStart(8, '0'), 'hex');
+  const fp = sha(publicKey.export({ type: 'spki', format: 'der' }));
+  const header = Buffer.from(JSON.stringify({ format: 'lanef-backup-v1', cipher: 'AES-256-GCM chunked', chunk: 1024, nonce_prefix: prefix.toString('hex'),
+    wrapped_key: crypto.publicEncrypt({ key: publicKey, oaepHash: 'sha256' }, key).toString('base64'), pub_sha256_der: fp.toString('hex'),
+    plaintext_sha256: sha(payload).toString('hex'), plaintext_bytes: payload.length }));
+  const counter = u32(0), c = crypto.createCipheriv('aes-256-gcm', key, Buffer.concat([prefix, counter]));
+  c.setAAD(Buffer.concat([Buffer.from('lanef-v1|'), counter, Buffer.from([1])]));
+  const enc = Buffer.concat([c.update(payload), c.final(), c.getAuthTag()]);
+  const dir = mk(t), file = path.join(dir, 'x.enc');
+  fs.writeFileSync(file, Buffer.concat([u32(header.length), header, u32(enc.length), enc]));
+  const flat = PEM.trim().replace(/\n/g, ' ');
+  assert.ok(!flat.includes('\n'));
+  const out = path.join(dir, 'f0');
+  assert.equal(restoreW5Envelope(file, out, flat), 1);
+  assert.deepEqual(fs.readFileSync(out), payload);
+});
+
+test('the configured timeout reaches the restorer without a 60 s cap', async (t) => {
+  assert.equal(DEFAULT_TIMEOUT_MS, 600000);
+  const root = mk(t); fs.mkdirSync(path.join(root, 'w')); fs.writeFileSync(path.join(root, 'w', 'a.bundle'), 'x');
+  const seen = [];
+  const restorers = { ...RESTORE, 'wardflow-bundle': async ({ timeoutMs }) => { seen.push(timeoutMs); return 1; } };
+  await runDrill({ locations: { wardflow: path.join(root, 'w') }, apply: true, tmpRoot: mk(t), timeoutMs: 900000, restorers });
+  await runDrill({ locations: { wardflow: path.join(root, 'w') }, apply: true, tmpRoot: mk(t), restorers });
+  assert.deepEqual(seen, [900000, 600000]);
+});
+
+test('the configured timeout reaches the git child (a stub git that hangs is killed at that limit)', { skip: process.platform === 'win32' }, async (t) => {
+  const bin = mk(t); fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
+  const dir = mk(t), tmp = mk(t); fs.writeFileSync(path.join(dir, 'a.bundle'), 'x');
+  const oldPath = process.env.PATH; process.env.PATH = bin + path.delimiter + oldPath;
+  const t0 = Date.now();
+  try { await assert.rejects(RESTORE['wardflow-bundle']({ file: path.join(dir, 'a.bundle'), tmp, timeoutMs: 400 }), { reason: 'timeout' }); }
+  finally { process.env.PATH = oldPath; }
+  assert.ok(Date.now() - t0 < 10000);
+});
+
+test('expandTargets: single string keeps the name ocenc; list gives ocenc:<folder>; hermes/openclaw are explicit', () => {
+  const names = (l) => expandTargets(l).map((x) => x.name);
+  assert.deepEqual(names({ ocenc: '/b/one' }), ['paperclip', 'ocenc', 'browsernode', 'wardflow-bundle']);
+  assert.deepEqual(names({}), ['paperclip', 'ocenc', 'browsernode', 'wardflow-bundle']);
+  assert.deepEqual(names({ ocenc: ['/b/hermes-cloud', 'C:\\Backups\\openclaw-cloud\\'] }), ['paperclip', 'ocenc:hermes-cloud', 'ocenc:openclaw-cloud', 'browsernode', 'wardflow-bundle']);
+  assert.deepEqual(names({ ocenc: ['/a/x', '/b/x'] }).filter((n) => n.startsWith('ocenc')), ['ocenc:x', 'ocenc:x-2']);
+  assert.deepEqual(names({ hermes: '/h', openclaw: '/o' }), ['paperclip', 'hermes', 'openclaw', 'browsernode', 'wardflow-bundle']);
+  assert.equal(hubKind('ocenc:Hermes_Cloud'), 'real-ocenc-hermes-cloud');
+  assert.match(hubKind('ocenc:' + 'x'.repeat(80)), /^[a-z0-9][a-z0-9-]{0,39}$/);
+});
+
+test('hermes and openclaw folders are both restored and reported as separate entries, with the shared key', async (t) => {
+  const root = mk(t), tmpRoot = mk(t);
+  for (const d of ['hermes', 'openclaw']) fs.mkdirSync(path.join(root, d));
+  fs.writeFileSync(path.join(root, 'hermes', 'h.enc'), makeOcenc({ a: Buffer.from('1'), b: Buffer.from('2') }));
+  fs.writeFileSync(path.join(root, 'openclaw', 'o.enc'), makeOcenc({ a: Buffer.from('1') }));
+  const asked = [];
+  const r = await runDrill({ locations: { hermes: path.join(root, 'hermes'), openclaw: path.join(root, 'openclaw') }, apply: true, tmpRoot, keyProvider: async (k) => { asked.push(k); return PEM; } });
+  tmpClean(tmpRoot);
+  const by = Object.fromEntries(r.kinds.map((k) => [k.kind, k]));
+  assert.equal(by.hermes.ok, true); assert.equal(by.hermes.files, 2);
+  assert.equal(by.openclaw.ok, true); assert.equal(by.openclaw.files, 1);
+  assert.ok(!('ocenc' in by));
+  assert.deepEqual([...new Set(asked)], ['ocenc']);
+  // list form
+  const r2 = await runDrill({ locations: { ocenc: [path.join(root, 'hermes'), path.join(root, 'openclaw')] }, apply: true, tmpRoot, keyProvider: async () => PEM });
+  const by2 = Object.fromEntries(r2.kinds.map((k) => [k.kind, k]));
+  assert.equal(by2['ocenc:hermes'].files, 2); assert.equal(by2['ocenc:openclaw'].files, 1);
+  hubAccepts(realHubBody(r2));
+});
+
+test('CLI/config: repeated --ocenc, JSON array, hermes/openclaw keys, single string stays a string', (t) => {
+  const d = mk(t); const cfg = path.join(d, 'c.json');
+  const q = (x) => path.resolve(x);
+  assert.equal(parseArgs(['--ocenc', '/a/one']).locations.ocenc, q('/a/one'));
+  assert.deepEqual(parseArgs(['--ocenc', '/a/one', '--ocenc', '/a/two']).locations.ocenc, [q('/a/one'), q('/a/two')]);
+  assert.deepEqual(parseArgs(['--hermes', '/h', '--openclaw', '/o']).locations, { hermes: q('/h'), openclaw: q('/o') });
+  fs.writeFileSync(cfg, JSON.stringify({ ocenc: ['/a/one', '/a/two'], hermes: '/h', openclaw: '/o', paperclip: '/p' }));
+  assert.deepEqual(parseArgs(['--config', cfg]).locations, { ocenc: [q('/a/one'), q('/a/two')], hermes: q('/h'), openclaw: q('/o'), paperclip: q('/p') });
+  assert.equal(parseArgs(['--config', cfg, '--ocenc', '/z']).locations.ocenc, q('/z'), 'flag overrides config');
+  fs.writeFileSync(cfg, JSON.stringify({ ocenc: '/legacy' }));
+  assert.equal(parseArgs(['--config', cfg]).locations.ocenc, q('/legacy'));
+});

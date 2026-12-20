@@ -337,12 +337,14 @@ for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous 
   });
 }
 
+const codexDone = { ...success, stdout: `Status: done\n${success.stdout}` };
+
 for (const wrapper of ["agy", "claude", "codex", "grok", "hermes-local"]) {
   test(`${wrapper}: child success cannot mask an accepted close with a retained run lock`, async () => {
     const child = wrapper === "hermes-local" ? {
       ...success,
       stdout: "Status: done\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=issue issue=fixture",
-    } : success;
+    } : wrapper === "codex" ? codexDone : success;
     const { code, requests, writes, stderr } = await run(wrapper, { patch: "locked", child });
     assert.deepEqual(writes.map(({ body }) => body.status), ["done"], stderr);
     assert.equal(requests.at(-1).method, "GET");
@@ -351,14 +353,17 @@ for (const wrapper of ["agy", "claude", "codex", "grok", "hermes-local"]) {
   });
 }
 
-test("Codex preserves verified completion and accepted review", async () => {
-  for (const [child, expected] of [
-    [success, "done"],
-    [{ ...success, stdout: "This is a fixture response without proof." }, "in_review"],
-
+test("Codex reports task disposition independently of successful process exit", async () => {
+  for (const [child, expected, method] of [
+    [codexDone, "done", "PATCH"],
+    [{ ...success, stdout: "Status: in_review\nThe draft is ready for the assigned reviewer." }, "in_review", "PATCH"],
+    [{ ...success, stdout: "Status: blocked\nWaiting for a required decision." }, "blocked", "PATCH"],
+    [{ ...success, stdout: "JOSA-871 remains in progress.\n[PROOF] command=paperclipGetComment exit_code=0" }, "comment", "POST"],
+    [{ ...success, stdout: "Status: done\nThis is a fixture response without proof." }, "comment", "POST"],
   ]) {
     const { code, writes, stderr } = await run("codex", { child });
     assert.deepEqual(writes.map(({ body }) => body.status ?? "comment"), [expected], stderr);
+    assert.deepEqual(writes.map((write) => write.method), [method], stderr);
     assert.equal(code, 0, stderr);
   }
 });

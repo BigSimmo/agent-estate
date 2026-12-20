@@ -1,6 +1,22 @@
 // Shared Paperclip Option A PHI filter, strict store_send egress redaction,
 // and secret token detection (Node 24 ESM, zero external deps).
 
+import { existsSync } from 'node:fs';
+
+// Load the canonical filter from the same ./vendor/patient-filter.mjs layout
+// as paperclip-guard-proxy.mjs (/opt/paperclip/services/vendor/ on the VM, or
+// staged by CI). Fall back to the single tracked copy at pc/worker/vendor/
+// only when running from an unstaged repository checkout; fail closed (throw
+// on import) if neither exists.
+const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
+const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
+const { checkObjectCoreContent } = await import(
+  (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
+);
+if (typeof checkObjectCoreContent !== 'function') {
+  throw new Error('Vendored patient-filter.mjs does not export checkObjectCoreContent');
+}
+
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
 
 // --- UMRN / MRN patterns (Option A) ---
@@ -186,18 +202,31 @@ export function collectPayloadText(value, keyPath = [], out = []) {
   return out;
 }
 
-// Admin comments carry random v1-v8 UUIDs (run, issue and company ids) and JOSA-nnn task ids. A UUID segment such as
+// Admin comments carry UUID-shaped ids (run, issue, company, request) and JOSA-nnn task ids. A UUID segment such as
 // "a1234567" looks like a bare UMRN (letter + 7 digits), so those two shapes are removed before the BARE check only.
-// The labelled check still sees the full text, and a bare UMRN outside a well-formed UUID is still caught.
-const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![a-z0-9])/gi;
+// Any 8-4-4-4-12 hex token is treated as a UUID, including nil/non-RFC ids, EXCEPT one whose first group is itself
+// UMRN-shaped (letter A-F + 7 digits) and which is not a real RFC 4122/9562 UUID (version 1-8, variant 8-b): that is how
+// a bare UMRN could be hidden ("A1234567-0000-0000-0000-000000000000"), so it stays visible to the bare check.
+// Paperclip's own ids are RFC v4/v7, so they are still exempt. The labelled check still sees the full text.
+const UUID_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UMRN_SHAPED_GROUP_RE = /^[a-f]\d{7}-/i;
+export function stripUuidIds(text) {
+  return text.replace(UUID_RE, (id) => (UMRN_SHAPED_GROUP_RE.test(id) && !RFC_UUID_RE.test(id) ? id : ' '));
+}
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 // A short git commit id (letter + 7 digits) is NOT exempted: it cannot be told apart from a real lowercase UMRN next to a
 // name, so it stays blocked (review of PR 112). Write commit ids with more than 8 characters or in a code field.
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
-  const bareText = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
-  return BARE_UMRN_RE.test(bareText) || LABELLED_UMRN_RE.test(text);
+  // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
+  // UMRN-headed non-RFC token. Either one finding a bare UMRN is a signal (review of PR 301).
+  const allStripped = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
+  const strict = stripUuidIds(text).replace(JOSA_ID_RE, ' ');
+  if (BARE_UMRN_RE.test(allStripped)) return true;
+  BARE_UMRN_RE.lastIndex = 0;
+  return BARE_UMRN_RE.test(strict) || LABELLED_UMRN_RE.test(text);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case
@@ -256,23 +285,50 @@ function hasNameSignal(text) {
 
 /**
  * Evaluate Option A `paperclip` PHI tier on a payload (string or JSON object).
- * Rejects UMRN/MRN paired ANYWHERE in the payload with ANY name-like signal.
- * Allows standalone UMRN and Name + clinical prose without UMRN.
+ * Routes through the canonical ai-rules core filter (`checkObjectCoreContent`)
+ * while keeping local heuristics in force (tighten-only: blocked if either
+ * the canonical filter or the local check blocks). Fails closed on canonical
+ * filter errors or malformed verdicts.
  */
-export function checkPaperclipPhi(payload) {
+export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
+  let canonical;
+  try {
+    canonical = canonicalCheck(payload ?? '');
+  } catch {
+    canonical = { blocked: true, reasons: ['canonical_filter_error'] };
+  }
+  if (canonical === null || typeof canonical !== 'object' || typeof canonical.blocked !== 'boolean') {
+    canonical = { blocked: true, reasons: ['canonical_filter_malformed'] };
+  }
+  const canonicalBlocked = canonical.blocked;
+  const canonicalReasons = Array.isArray(canonical.reasons)
+    ? canonical.reasons.filter((r) => typeof r === 'string' && r.length > 0)
+    : [];
+
   const joined = normalizeForScan(
     typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
   );
-  if (!joined.trim()) return { blocked: false, tier: 'paperclip', reasons: [] };
+  const hasText = Boolean(joined.trim());
+  const umrn = hasText && hasUmrnSignal(joined);
+  const nameKind = hasText ? hasNameSignal(joined) : null;
+  const localBlocked = Boolean(umrn && nameKind);
 
-  const umrn = hasUmrnSignal(joined);
-  const nameKind = hasNameSignal(joined);
-
-  if (umrn && nameKind) {
+  if (localBlocked || canonicalBlocked) {
+    const reasons = [];
+    if (localBlocked) reasons.push(`umrn_and_${nameKind}`);
+    if (canonicalBlocked) {
+      if (!localBlocked) {
+        reasons.push(...(canonicalReasons.length ? canonicalReasons : ['canonical_filter_blocked']));
+      } else {
+        for (const r of canonicalReasons) {
+          if (r !== 'paperclip_umrn_and_name') reasons.push(r);
+        }
+      }
+    }
     return {
       blocked: true,
       tier: 'paperclip',
-      reasons: [`umrn_and_${nameKind}`],
+      reasons: [...new Set(reasons)],
     };
   }
   return { blocked: false, tier: 'paperclip', reasons: [] };

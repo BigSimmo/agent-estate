@@ -44,6 +44,16 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
   configurations are outside this move. Grok Bot stays listed as paused
   with its documented recovery path under JOSA-932. Antigravity stays active.
 
+## Least access (F129)
+
+Each agent should hold only the keys its job needs. Everything here is optional, report-only data; nothing is invented, so most agents show `unknown` until someone records it.
+
+- Agent records may carry `allowedServices`: a list of distinct lowercase labels (connection IDs or coarse service labels) the agent's job needs. `[]` means it needs no keys; leaving it out means unknown. No digit runs of six or more, `@`, URLs or vault references.
+- Credential records may carry a coarse `service` label, in the same style, so a held key can be matched to a service.
+- `registry/holdings/<agent-id>.json` (optional folder) records which credentials an agent actually holds: `name`, `source`, optional `checkedOn` and `holds`, a list of pseudonymous IDs that exist in `registry/credentials/`. Only add a holding you can source from a file or check; otherwise leave it out. Holdings are not part of the `dashboard`, `paperclip`, `status` or `manual` views.
+- `python registry/build.py least-access [--strict]` lists, per agent, `allowed`, `held`, `extra` (held, service known, not in `allowedServices`), `unclassified` (held, credential has no `service`) and a `status` of `ok`, `extra` or `unknown` (allowed or held not recorded). It exits 0 by default; `--strict` exits 1 if any agent has an extra key. The weekly run (`weekly.sh`) writes it to `least_access.json` in report-only mode and never fails on it.
+- Undo: delete the `holdings/` folder and the new optional fields; the view then reports every agent as `unknown`.
+
 ## Incidents
 
 `registry/incidents/` holds one JSON record per incident: `name`, `source`, `owner`, `openedOn`, `status` (`open` or `closed`) and, for closed incidents, `closedOn`. A missing owner, other status, or a closed record without `closedOn` fails to load. The folder may be empty or absent. Incidents are a separate register: they are excluded from the `status`, `dashboard` and `paperclip` views. Keep patient detail and credentials out of incident records. Synthetic examples for tests live in `registry/fixtures/incidents/`.
@@ -58,7 +68,7 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 - [MCP manifest](https://github.com/BigSimmo/ai-rules/blob/main/mcp/manifest.json) describes per-client routing and boundaries. Use the registry for connection inventory. Keep the manifest for routing, permissions, and validation.
 - [Automation register](https://github.com/BigSimmo/agent-estate/blob/review-base/docs/automation-register.md) supplies the current checker runtime format. Generate the production input from this registry before changing the VM checker path. Verify all existing jobs by ID and preserve their schedules, aliases and freshness conditions during the cutover. Keep the preceding operational artifact for one-step recovery.
 - [JOSA-770](https://paperclip.joshsimpson.me/JOSA/issues/JOSA-770) contains the Schedule directory evidence. The registry incorporates its dated agent and project inventory and the observed Windows estate tasks. Schedule estimates, missing Windows rows, legacy relay rows and unidentified runtimes still need reconciliation. A recorded item is an inventory claim, with its source, and does not imply a fresh check-in.
-- [Edge Hub](https://github.com/BigSimmo/cloudflare-edge-hub/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
+- [Edge Hub](https://github.com/BigSimmo/edge-platform/blob/phaseA-estop/HUB.md) keeps observed health in D1. Join inventory and check-ins by stable ID, and show missing evidence distinctly from healthy state. Keep the generated inventory behind the same existing Access policy as the summary.
 
 Paperclip's live project creation and alert deduplication are tracked under JOSA-931. Agent contract checks and timer installation are tracked under JOSA-932. JOSA-926 owns the live Hub deployment.
 ## Renewal and removal (JOSA-981)
@@ -99,4 +109,71 @@ no date authorises deletion. Preserve the historical records.
 
 ## Cloudflare export (JOSA-1102)
 
-`CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b | --repos-file FILE] [--dry-run]` reads Cloudflare with GET requests only and writes one sorted JSON file per area under `registry/cloudflare/` (accounts, zones, dns, access, workers, pages, r2). Any field whose name contains secret, token, key, password or value is stripped recursively; TXT record content is omitted. It prints the I71 list (Workers and Pages projects with no linked GitHub repo, or whose repo is not in the `--repos` list) as JSON on stdout. Workers expose no repo link in the API, so a Worker counts as linked only if it has a `github:owner/name` tag. Tests: `node --test registry/test-cloudflare-export.mjs`.
+`CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b | --repos-file FILE] [--dry-run]` reads Cloudflare with GET requests only and writes one sorted JSON file per area under `registry/cloudflare/` (accounts, zones, dns, access, workers, pages, r2). Any field whose name contains secret, token, key, password or value is stripped recursively; TXT record content is omitted. It prints the I71 list (Workers and Pages projects with no linked GitHub repo, or whose repo is not in the `--repos` list) as JSON on stdout. Workers expose no repo link in the API, so a Worker counts as linked only if it has a `github:owner/name` tag. Opt-in extras (off by default; flags `--worker-source` / `--d1-schema` or env `CLOUDFLARE_EXPORT_WORKER_SOURCE=1` / `CLOUDFLARE_EXPORT_D1_SCHEMA=1`): `--worker-source` GETs each Worker's script content to `workers/<account>/<name>.js`, or `workers/<account>/<name>/<part>` byte-for-byte when a module Worker returns multipart (review it before committing; source can embed secrets that field-name stripping cannot catch); `--d1-schema` runs one fixed `SELECT` on `sqlite_master` per D1 database (the only non-GET call, refused unless a single SELECT) and writes `d1/<account>/<name>.sql` with table-then-index (then view/trigger) DDL only, no data rows. `<account>` is the sanitised account name (name plus id if two accounts share a name); names changed by sanitising get a short hash so paths never collide. Tests: `node --test registry/test-cloudflare-export.mjs`.
+
+Offline restore drill (JOSA-1281): run `node --test registry/test-cloudflare-restore-drill.mjs` with Node.js 24 and `tar`. This packs synthetic fixtures into a tar.gz, unpacks into a fresh directory, verifies SHA-256 checksums, syntax-checks Worker JavaScript without executing it, opens D1 schema in in-memory SQLite, and parses KV key-list fixtures and the R2 bucket inventory. To check an already unpacked synthetic directory, run `node registry/cloudflare-restore-drill.mjs <export-dir>` with the manifest saved at pack time. Use `--write-manifest` only when preparing fixtures. The exporter emits neither a manifest nor KV data, so the drill supplies the synthetic KV fixture under `kv/<account>/<namespace>.json`.
+
+## Documentation register (plan F113, F15)
+
+`registry/docs/` holds one JSON record per documentation area (rules, approvals, Paperclip, hub, backups, mail and so on): `name`, `source`, `owner`, `purpose`, `maxAgeDays`, an optional `checkedOn` and `docs`. Each doc names its `repo` (one of `docs_check.REPOS`), a relative `path`, a `kind` (`rules`, `guide`, `runbook`, `agent-instructions` or `generated`) and optional `watches`: paths in the same repository that the doc describes. An area with no documents must say what is missing in `gap`. Record places only: no private paths, people, account names or secrets (this repository may be public).
+
+| Command | Output |
+| --- | --- |
+| `python registry/docs_check.py report --repos-root DIR [--as-of YYYY-MM-DD]` | JSON freshness report across every repository checked out under `DIR`. An area is `missing` (a listed file is gone), `gap` (no doc yet), `behind` (a watched path changed after both the doc and `checkedOn`), `broken-links`, `review-due` (never checked, or older than `maxAgeDays`), `unchecked` (repository not available to the run) or `ok`. `nudges` lists one stable key per area that needs its owner. |
+| `python registry/docs_check.py map --output registry/views/docs-map.md` | The start-here documentation map, generated from the register only. A test fails if the committed copy is out of date. |
+| `python registry/docs_check.py pr --changed FILE ...` | Pull request warning (workflow `docs-freshness.yml`): a watched path in this repository changed but its doc did not. It warns and never blocks. |
+
+How it stays current:
+
+1. **When code changes:** whoever changes a watched path updates the doc in the same pull request, or, if the doc is still right, sets `checkedOn` to today in the area record. The PR workflow warns when neither happened.
+2. **Every day:** `registry/docs_run.sh` (daily from `docs-freshness.yml` at 07:30 AWST, and inside the weekly run) clones each registered repository it can read, writes `docs_report.json` and, when the check-in-only secret `HUB_CHECKIN_KEY_DOCS_REGISTER` is set, posts a counts-only check-in (agent `docs-register`) to the hub. Public repositories need no token; private ones are read only when the optional read-only secret `DOCS_READ_TOKEN` is set, and are otherwise reported as `unchecked`, never as healthy.
+3. **Rechecks:** an area owner reads the docs against what they describe, fixes what is wrong, and sets `checkedOn`. A new area starts without `checkedOn`, so it shows as due until someone has really checked it.
+4. **Installed rule copies** on each agent are checked by the rules canary (ai-rules B9), not here: this register covers the source documents.
+
+Note: editing an area record in a pull request silences that area's PR warning on purpose (it is the explicit "I checked this" signal); reviewers should see `checkedOn` move in the diff.
+
+Notion pages can be listed with `"repo": "notion"`, the 32-character page id as `path` and an optional `title`. They are outside Git, so their freshness rests on the area's `checkedOn` alone (doc status `external`). The Notion guides are copies: where they differ from the GitHub docs, GitHub wins, and the weekly Atlas review (Codex, Monday 08:00 AWST) refreshes them from `registry/views/docs-map.md` and the docs it lists, then sets `checkedOn`.
+
+## Archive candidates (plan F114)
+
+`python3 registry/archive_candidates.py --branches B.json --prs P.json --tasks T.json [--as-of YYYY-MM-DD] [--format json|markdown]` lists what is safe to archive after 14 days. It reads three JSON files by path and makes no network calls. (`pc/scripts/archive-proposals.mjs` is the older proposal-only script with the same 14-day rule; this one works from files.)
+
+- **Branches:** every pull request for the branch is closed or merged, none is labelled `hold`, the latest close or merge (and `lastCommitDate`, if given) is more than 14 days old. `main`, `master`, `review-base`, `phaseA-estop`, `live`, `--default-branch` and protected branches are never listed. Branches with no pull request are left alone.
+- **Tasks:** Paperclip tasks with status `done` or `cancelled`, not labelled `hold`, whose `updatedAt` (else `completedAt`) is more than 14 days old.
+- **Default is a dry run.** `--apply` only prints the commands an operator would run (`gh api -X DELETE .../git/refs/heads/<branch>`, and a note for each task); the script never runs them.
+- **Weekly:** `registry-weekly.yml` fetches this repo's branches and PRs read-only with the default `GITHUB_TOKEN` (`pull-requests: read`), writes `archive_candidates.json` into the weekly artifact and posts the list as the job summary. It deletes nothing and adds no secrets. To switch it off, remove the "Archive candidates report" step.
+
+Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
+
+## One source of truth checker (plan F87)
+
+`python3 registry/fact_check.py [--root DIR] [--config registry/facts.json] [--strict]` checks that a changeable fact is stated in one owning file and that other docs agree with it. `facts.json` lists each fact: `id`, `owner` (the file that owns it), `regexes` (capture group 1 is the value) and optional `owner_regexes` when the owner words it differently. Seeded facts: morning brief time, quiet hours, agent-estate default branch, PC global job limit default.
+
+Findings: `conflict` (a non-owner file states a different value), `unpointed` (same value, but the file never names the owner), `owner-unresolved` (the owner file no longer states the fact; fix the config or the doc). It is report-only: exit code 0 unless `--strict` is passed. `weekly.sh` runs it and writes `fact_check.json`. Add a fact only after checking the owner file states it; change a value in the owner file, then fix every conflict it reports.
+
+Tests: `python3 -B -m unittest registry/test_fact_check.py` (synthetic docs, plus a check that this repo has no conflicts).
+
+## System ledger
+
+One source of truth for every agent and every piece of work done on the system (asked for by Josh, 20 Dec 2026).
+
+- **Agents** come from this registry (`agents/`, `retired-agents/`). The ledger lists each one with its status, whether it is in Paperclip, its last recorded work and how much it did in the last 7 and 30 days. A name that did work but has no record is flagged under "Work by agents missing from the roster".
+- **Work** is collected automatically, so nothing depends on an agent remembering to log it:
+  - every change that landed on the main branch of each repository in `ledger/sources.json` (merged pull requests and direct pushes; backup pushes are counted, not listed). Only the first-parent line is walked, so each landed change counts once;
+  - the ai-rules estate edit ledger (live PC, VM, cloud and Cloudflare changes). Each import replaces all earlier edit records, so an edit later rolled back or superseded drops out;
+  - finished Paperclip tasks, from a Paperclip export written by a Paperclip-side job into `ledger/tasks.jsonl` (`python3 -B registry/ledger.py import-tasks EXPORT.json`). Until that job runs, task-only work shows as "none recorded".
+- **Who did it** is read from, in order: an `AUTHOR-AGENT:` line, the branch prefix (`duet/`, `codex/`, `antigravity/`, `claude/` ...), a `Claude-Session:` or `Co-Authored-By:` trailer, then the commit author name. Anything else is `unattributed`; dependabot, GitHub Actions and backup pushes are `automation`. Older agent work made under Josh's own account often shows as `unattributed`.
+- **Stored**: `ledger/work.jsonl` (one line per item: date, kind, place, title, agent, task ids). Titles only: no diffs, bodies, mail, people or patient detail; addresses, long numbers and token-like strings are removed and `check` refuses them.
+- **Views**: `views/ledger.md` for people, `views/ledger.json` (compact) for the Hub.
+- **Where the data lives**: in the private repo BigSimmo/system-ledger (`views/ledger.md`, `views/ledger.json`, `data/`), together with a private mirror of the estate change log (Josh's decision card, 20 Dec 2026 22:13 AWST: "New private ledger repo"). `review-base` holds only the collector, its configuration and tests. That keeps runtime records out of this public repo.
+- **Kept current** by the PC scheduled task "System ledger sync" (daily 07:00 AWST), which runs `run.py` in system-ledger. That script uses this collector, merges the PC's estate change log by id, and pushes to system-ledger `main`. Private repo titles are shown there.
+
+| Command | Does |
+| --- | --- |
+| `python3 -B registry/ledger.py harvest [--since YYYY-MM-DD] [--repo NAME] [--via gh]` | Adds new main-branch work (from the last record minus 3 days, or `start` in `sources.json`). |
+| `python3 -B registry/ledger.py import-edits github:BigSimmo/ai-rules/ledger/estate-edits.jsonl` | Adds live edits (rolled-back and superseded ones are skipped). |
+| `python3 -B registry/ledger.py import-tasks EXPORT.json` | Adds finished Paperclip tasks, matched to agents by `paperclipId` or the `for` label. |
+| `python3 -B registry/ledger.py view [--as-of YYYY-MM-DD]` | Rebuilds both views. |
+| `python3 -B registry/ledger.py check` | Validates records and the agent maps. |
+
+Undo: delete `registry/ledger.py`, `registry/ledger/`, `registry/test_ledger.py`, the PC task "System ledger sync" and the system-ledger repo. Only the Hub's Ledger page reads them.

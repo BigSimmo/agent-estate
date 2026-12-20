@@ -9,6 +9,9 @@ param(
     [string]$DestDir = "D:\PaperclipCloudBackups",
     [string]$R2EndpointUrl = $env:PAPERCLIP_R2_ENDPOINT_URL,
     [int]$KeepDays = 30,
+
+    # Hermes Cloud backups (hermes\hermes-daily-*.enc): keep only the newest N on this PC. R2 itself is never changed.
+    [ValidateRange(2, 365)][int]$KeepHermes = 14,
     [switch]$DryRun,
 
     # -VerifyOnly: skip the sync; check the newest local *.age archive starts with the age-encryption.org/v1 header.
@@ -66,7 +69,7 @@ function Test-AgeHeader {
 }
 
 function Invoke-VerifyAndDecrypt {
-    $newest = Get-NewestArchive -Dir $resolvedDest
+    param($newest = (Get-NewestArchive -Dir $resolvedDest))
     if ($null -eq $newest) { throw "No *.age archive found under $resolvedDest" }
     Write-Log "Newest archive: $($newest.FullName) ($([math]::Round($newest.Length / 1MB, 2)) MB, $($newest.LastWriteTime))"
     if (-not (Test-AgeHeader -FilePath $newest.FullName)) {
@@ -126,28 +129,53 @@ if ($DryRun) {
     return
 }
 
+# Newest $KeepHermes Hermes backups only, so a copy pruned here is not downloaded again the next night.
+$hermesRx = '^hermes-daily-[0-9]{8}T[0-9]{6}Z\.enc$'
+$listing = @(& aws.exe s3 ls "s3://$BucketName/hermes/" --endpoint-url $R2EndpointUrl)
+if ($LASTEXITCODE -eq 0) {
+    $r2Hermes = @($listing | ForEach-Object { ($_ -split '\s+')[-1] } | Where-Object { $_ -cmatch $hermesRx } | Sort-Object -Descending)
+    foreach ($old in @($r2Hermes | Select-Object -Skip $KeepHermes)) {
+        $syncArgs += @("--exclude", "hermes/$old", "--exclude", "hermes/$old.sha256")
+    }
+} else {
+    Write-Warning "Could not list Hermes backups in R2; syncing everything this time"
+}
+
 Write-Log "Syncing encrypted backups from s3://$BucketName/ -> $resolvedDest"
 & aws.exe @syncArgs
 if ($LASTEXITCODE -ne 0) {
     throw "aws s3 sync failed with exit code $LASTEXITCODE"
 }
 
+# Never expire an archive before checking the sync result.
+$newest = Get-NewestArchive -Dir $resolvedDest
+Invoke-VerifyAndDecrypt -newest $newest
+if ($null -eq $newest -or $KeepDays -lt 1) { throw "Unsafe archive retention state" }
 $cutoff = (Get-Date).AddDays(-$KeepDays)
+if ($newest.LastWriteTime -lt $cutoff) { throw "Newest backup is older than retention window" }
+$daily = Join-Path $resolvedDest 'daily'
+if (Test-Path -LiteralPath $daily -PathType Container) {
+    $pending = @(Get-ChildItem -LiteralPath $daily -Filter "*.age" -File |
+        Where-Object { $_.LastWriteTime -lt $cutoff }).Count
+    if ($pending) { Write-Warning "$pending expired nested copies retained for review" }
+}
 $expired = Get-ChildItem -Path $resolvedDest -Filter "*.age" -File -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt $cutoff }
 
 foreach ($file in $expired) {
     Write-Log "Pruning expired local R2 copy: $($file.FullName)"
-    Remove-Item -Path $file.FullName -Force
+    Remove-Item -LiteralPath $file.FullName -Force
+}
+
+$hermesDir = Join-Path $resolvedDest 'hermes'
+if (Test-Path -LiteralPath $hermesDir -PathType Container) {
+    $oldHermes = @(Get-ChildItem -LiteralPath $hermesDir -Filter 'hermes-daily-*.enc' -File |
+        Where-Object { $_.Name -cmatch $hermesRx } | Sort-Object Name -Descending | Select-Object -Skip $KeepHermes)
+    foreach ($file in $oldHermes) {
+        Write-Log "Pruning old local Hermes copy: $($file.Name)"
+        Remove-Item -LiteralPath $file.FullName -Force
+        Remove-Item -LiteralPath ($file.FullName + '.sha256') -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Log "R2 backup pull complete."
-
-if ($Decrypt) {
-    Invoke-VerifyAndDecrypt
-} else {
-    $newest = Get-NewestArchive -Dir $resolvedDest
-    if ($null -ne $newest -and -not (Test-AgeHeader -FilePath $newest.FullName)) {
-        throw "Newest archive $($newest.Name) is not age-encrypted (missing age-encryption.org/v1 header)."
-    }
-}

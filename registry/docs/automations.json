@@ -1,0 +1,23 @@
+{
+ "name": "Scheduled jobs and automations",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Every cron job and automated task, its host, cadence and freshness limit.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "docs/automation-register.md",
+   "kind": "guide",
+   "watches": [
+    "docs/automation-register.json",
+    "registry/automations"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "scripts/handbook-weekly-routine.md",
+   "kind": "runbook"
+  }
+ ]
+}

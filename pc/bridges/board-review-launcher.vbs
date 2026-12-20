@@ -5,6 +5,9 @@ Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 sh.CurrentDirectory = "C:\Users\joshs\.paperclip\bridges"
 logDir = "C:\Users\joshs\.paperclip\instances\default\logs"
+If Not fso.FolderExists("C:\Users\joshs\.paperclip\instances") Then fso.CreateFolder "C:\Users\joshs\.paperclip\instances"
+If Not fso.FolderExists("C:\Users\joshs\.paperclip\instances\default") Then fso.CreateFolder "C:\Users\joshs\.paperclip\instances\default"
+If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
 outLog = logDir & "\board-review.log"
 errRunLog = logDir & "\board-review-stderr.log"
 errArchive = logDir & "\board-review.err.log"
@@ -33,4 +36,8 @@ If code <> 0 Or Len(Trim(stderrText)) > 0 Then
   outStream.Close
 End If
 On Error GoTo 0
+' 13 Dec 2026: close Josh's routine in_review tasks for him (proof + nothing vital); vital ones get [needs-josh]. Josh: "Everything in paperclip should be handled by bots/agents".
+Dim acCmd
+acCmd = "cmd.exe /d /s /c """"C:\Users\joshs\AppData\Local\Programs\Python\Python312\python.exe"" -B ""C:\Users\joshs\.paperclip\bridges\paperclip-review-autoclose.py"" --apply < NUL > """ & logDir & "\review-autoclose.log"" 2> """ & logDir & "\review-autoclose.err.log"""""
+sh.Run acCmd, 0, True
 WScript.Quit code

@@ -12,7 +12,9 @@ Credentials and renewals are shown as counts only.
 | ChatGPT Work | - | not checked |
 | Claude.ai | - | not checked |
 | claude-cli | - | not checked |
+| Claude Code cloud threads | - | not checked |
 | claude-desktop | - | not checked |
+| claude-duet | - | not checked |
 | codex | - | not checked |
 | Codex Cloud | - | not checked |
 | Command Code CLI | - | not checked |
@@ -87,6 +89,7 @@ Credentials and renewals are shown as counts only.
 | Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
+| Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
 | skills-index-freshness | - | not checked |
 | docs-search-monitor | - | not checked |
@@ -175,10 +178,11 @@ Credentials and renewals are shown as counts only.
 | Josh daily config and workspace backup | - | not checked |
 | trigger-prechecks | - | not checked |
 | Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness | - | not checked |
-| Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up) | - | not checked |
+| Agent Ops · Daily brief (codex Paperclip routine; writes morning-brief-<YYYY-MM-DD> on JOSA-839) | - | not checked |
+| Daily morning brief document on the 'Daily brief' issue (sweeper; retired 20 Dec 2026, replaced by the codex Daily brief routine) | paperclip-ops | not checked |
 | Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold | - | not checked |
 | Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed) | - | not checked |
-| Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED) | - | not checked |
+| Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED) | - | not checked |
 | Weekly 10% Done spot-audit notification (sweeper) | - | not checked |
 | Runs approved admin requests every minute while logged on (task AgentAdminBroker) | - | not checked |
 | AI_Setup_Backups_Drive_Sync | - | not checked |
@@ -216,6 +220,7 @@ Credentials and renewals are shown as counts only.
 | Estate_Version_Radar | - | not checked |
 | Estate weekly Drive copy | - | not checked |
 | Estate weekly unpushed-work backup | - | not checked |
+| File-tidy weekly sync check (PC and cloud copies compared) | - | not checked |
 | Hermes-Always-On-Watchdog | - | not checked |
 | Hermes_Clinical_RAG_Local_Shared | - | not checked |
 | Hermes_Cloud_File_Sync | - | not checked |

@@ -1,0 +1,27 @@
+{
+ "name": "Mail gateway",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "How agents read mail through the gateway, where sign-ins are stored and mail search.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "josh-mcp-gateway",
+   "path": "README-MAIL-MCP.md",
+   "kind": "guide",
+   "watches": [
+    "src"
+   ]
+  },
+  {
+   "repo": "josh-mcp-gateway",
+   "path": "AUTH_STORAGE.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "josh-mcp-gateway",
+   "path": "EDGE_SEARCH.md",
+   "kind": "guide"
+  }
+ ]
+}

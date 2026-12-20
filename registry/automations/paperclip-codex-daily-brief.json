@@ -1,0 +1,6 @@
+{
+  "name": "Agent Ops · Daily brief (codex Paperclip routine; writes morning-brief-<YYYY-MM-DD> on JOSA-839)",
+  "source": "Paperclip run issues JOSA-840, JOSA-856, JOSA-1248 (created daily 07:00 Australia/Perth, assigned codex), seen 20 Dec 2026",
+  "host": "Paperclip routine (codex)",
+  "cadence": "Daily 07:00 Australia/Perth"
+}

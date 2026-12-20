@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createServer, request } from 'node:http';
+import { createMeCache } from './paperclip-me-cache.mjs';
 import {
   findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
   textHasValidProof,
@@ -62,6 +63,7 @@ test('automatic closure accepts only assignment-scoped proof in the JOSA-543 lin
   assert.equal(findStoredAssigneeProof(issue, said(`[agent] ACK\n[agent] ${scoped}`)), `[agent] ${scoped}`);
   assert.equal(findStoredAssigneeProof(issue, said('ACK\n[PROOF] command=check exit_code=0')), null);
   assert.equal(findStoredAssigneeProof(issue, said(scoped)), null);
+  assert.equal(findStoredAssigneeProof(issue, said('```\nACK\n```\n' + scoped)), null);
   assert.equal(findStoredAssigneeProof(issue, said(`ACK\n\`\`\`\n${scoped}\n\`\`\``)), null);
   assert.equal(findStoredAssigneeProof({ ...issue, status: 'in_progress' }, said(`ACK\n${scoped}`)), null);
 
@@ -82,11 +84,18 @@ test('guard accepts status-only automation closure only with stored assignment-s
   const evidence = {
     authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
   };
+  const stall = {
+    authorType: 'system', createdAt: '2026-12-12T04:45:00Z',
+    metadata: { recovery: { kind: 'disposition_repair_escalated',
+      reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent' } },
+  };
   let comments = [evidence];
   let activity = [];
   let children = [];
   const writes = [];
+  const requests = [];
   const upstream = createServer(async (req, res) => {
+    requests.push([req.method, req.url]);
     const url = new URL(req.url, 'http://127.0.0.1');
     let body;
     if (req.method === 'PATCH') {
@@ -122,7 +131,16 @@ test('guard accepts status-only automation closure only with stored assignment-s
       method: 'PATCH', headers: { authorization: 'Bearer fixture-key', 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
+  const unstalled = await close();
+  assert.equal(unstalled.status, 422);
+  assert.equal((await unstalled.json()).error, 'missing_stalled_closure');
+  comments = [evidence, { ...stall, createdAt: '2026-12-12T00:50:00Z' }];
+  assert.equal((await close()).status, 422);
+  comments = [evidence, stall];
   assert.equal((await close()).status, 200);
+  assert.deepEqual(requests.slice(-2), [
+    ['GET', '/api/issues/issue'], ['PATCH', '/api/issues/issue'],
+  ]);
   assert.equal((await close({ status: 'done', assigneeAgentId: 'other' })).status, 422);
   children = [{ id: 'child', status: 'todo' }];
   assert.equal((await close()).status, 422);
@@ -167,6 +185,7 @@ test('guard accepts status-only automation closure only with stored assignment-s
   activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
   comments = [
     { ...evidence, createdAt: '2026-12-12T04:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0' },
+    stall,
     { ...evidence, body: '[agent] ACK\n[agent] [PROOF] command=check verified_at=2026-12-12T05:00:00Z scope=assignment' },
   ];
   issueReads = [issue, issue];
@@ -177,12 +196,16 @@ test('guard accepts status-only automation closure only with stored assignment-s
   assert.equal(unavailable.status, 422);
   assert.equal((await unavailable.json()).error, 'issue_activity_unavailable');
   activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
+  comments = [evidence, stall];
   issueReads = [issue, issue];
   assert.equal((await close()).status, 200);
   activity = [];
   for (const changed of [
     { ...issue, status: 'in_progress' },
     { ...issue, assigneeAgentId: 'other' },
+    { ...issue, statusVersion: 2 },
+    { ...issue, checkoutRunId: 'new-run' },
+    { ...issue, updatedAt: '2026-12-12T06:00:00Z' },
     { ...issue, executionLockedAt: '2026-12-15T00:00:00Z' },
   ]) {
     issueReads = [issue, changed];
@@ -355,6 +378,97 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
     { description: masked },
     { method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: masked } } },
   ]);
+});
+
+test('sign-in requests (OAuth token, renewal, revoke and board login) reach Paperclip; every other body stays checked', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-oauth-'));
+  const stopFile = join(dir, 'ESTOP');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method === 'GET') return res.writeHead(401).end('{}');
+    seen.push({ url: req.url, type: req.headers['content-type'], body: Buffer.concat(chunks).toString() });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: '', automationKey: '', githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const form = 'application/x-www-form-urlencoded';
+  // node:http sends the path as written; fetch would normalise "..".
+  const send = (path, {
+    method = 'POST', type = form, body = 'grant_type=refresh_token&refresh_token=made-up', headers = {},
+  } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port, path, method, headers: { 'content-type': type, ...headers },
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  const allowed = ['/mcp/oauth/token', '/mcp/oauth/revoke', '/mcp/runner/oauth/token', '/mcp/runner/oauth/revoke'];
+  for (const path of allowed) assert.equal(await send(path), 200, path);
+  assert.equal(await send('/mcp/oauth/token', { type: `${form}; charset=UTF-8` }), 200);
+  assert.deepEqual(seen.map((s) => s.url), [...allowed, '/mcp/oauth/token']);
+  assert.ok(seen.every((s) => s.type.startsWith(form) && s.body === 'grant_type=refresh_token&refresh_token=made-up'));
+
+  seen.length = 0;
+  for (const path of [
+    '/mcp', '/mcp/paperclip', '/mcp/runner', '/mcp/oauth/register', '/mcp/oauth/token/x', '/mcp/oauth/token?x=1',
+    '/MCP/oauth/token', '/api/issues', '/api/issues/../../mcp/oauth/token', '/mcp/oauth/token/../../paperclip',
+  ]) assert.equal(await send(path), 415, path);
+  assert.equal(await send('/mcp/oauth/token', { method: 'PUT' }), 415);
+  assert.equal(await send('/mcp/oauth/token', { type: 'text/plain' }), 415);
+  assert.equal(await send('/mcp/oauth/token', { headers: { 'content-encoding': 'gzip' } }), 415);
+  assert.equal(await send('/mcp/oauth/token', { body: 'a'.repeat(16 * 1024 + 1) }), 415);
+  assert.deepEqual(seen, []);
+
+  for (const body of [
+    'grant_type=authorization_code&code=made-up&code_verifier=made-up&client_id=made-up&redirect_uri=https%3A%2F%2Fexample.invalid%2Fcb&resource=https%3A%2F%2Fexample.invalid%2Fmcp',
+    'grant_type=refresh_token&refresh_token=made-up&scope=paperclip%3Aread+paperclip%3Awrite+offline_access',
+    'token=made-up&token_type_hint=refresh_token&client_id=made-up',
+  ]) assert.equal(await send('/mcp/oauth/token', { body }), 200, body);
+  seen.length = 0;
+  for (const body of [
+    'code=made-up&note=x', 'code=made-up&code=again', 'code=two+words', 'code=two%20words', 'scope=free+text+here',
+    'code=caf%C3%A9', `code=${'a'.repeat(4097)}`, '&',
+  ]) assert.equal(await send('/mcp/runner/oauth/token', { body }), 415, body.slice(0, 40));
+  assert.deepEqual(seen, []);
+
+  // Board login: the password must arrive unchanged, and only the login form's own fields may travel with it.
+  const loginUrl = '/api/auth/sign-in/email';
+  const login = { email: 'nobody@example.invalid', ['pass' + 'word']: 'Made-Up-Value-12345' };
+  const json = 'application/json';
+  for (const body of [login, { ...login, rememberMe: true, callbackURL: '/' }]) {
+    seen.length = 0;
+    assert.equal(await send(loginUrl, { type: json, body: JSON.stringify(body) }), 200);
+    assert.deepEqual(JSON.parse(seen[0].body), body);
+  }
+  seen.length = 0;
+  const doubled = JSON.stringify(login).replace('{', '{"email":"hidden free text",');
+  assert.equal(await send(loginUrl, { type: json, body: doubled }), 200);
+  assert.ok(!seen[0].body.includes('hidden'), 'a duplicate key does not carry text through');
+  seen.length = 0;
+  for (const [path, body] of [
+    [loginUrl, { ...login, note: 'extra' }],
+    [loginUrl, { ...login, email: 'two words@example.invalid' }],
+    [loginUrl, { ...login, callbackURL: 'free text here' }],
+    [`${loginUrl}?x=1`, login],
+    ['/api/issues', login],
+    ['/api/issues/../auth/sign-in/email', login],
+  ]) assert.equal(await send(path, { type: json, body: JSON.stringify(body) }), 422, path);
+  assert.equal(await send(loginUrl), 415);
+
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send('/mcp/oauth/token'), 423);
+  assert.equal(await send(loginUrl, { type: json, body: JSON.stringify(login) }), 423);
+  assert.deepEqual(seen, []);
 });
 
 test('WebSocket upgrade is forwarded only for GET on the live-events path', { skip: !vendorStaged }, async (t) => {
@@ -544,4 +658,443 @@ test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 10
     const ms = performance.now() - t0;
     assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
   }
+});
+
+test('operator door: only listed agents may cancel a run or pause an agent (never resume), sent with the operator key', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createGuardProxyServer, matchOperatorRoute, parseOperatorAgentIds } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-operator-'));
+  const estopFile = join(dir, 'stop');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const auth = req.headers.authorization || '';
+    if (req.method === 'GET' && req.url === '/api/agents/me') {
+      const id = { 'Bearer allowed-key': 'agent-allowed-1', 'Bearer other-key': 'agent-other-22' }[auth];
+      if (!id) return res.writeHead(401).end('{}');
+      return res.end(JSON.stringify({ id }));
+    }
+    if (req.method === 'GET') return res.writeHead(404).end('{}');
+    seen.push({ url: req.url, auth, body: Buffer.concat(chunks).toString('utf8'), extra: req.headers['x-evil'] });
+    if (auth !== `Bearer ${'w'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
+    res.end(JSON.stringify({ ok: true, url: req.url }));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const log = t.mock.method(console, 'log', () => {});
+  const start = async (options) => {
+    const proxy = createGuardProxyServer({
+      upstreamPort: upstream.address().port, estopFile, automationKey: 'a'.repeat(32), githubWebhookSecret: '',
+      boardUserId: 'owner', ...options,
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    return proxy;
+  };
+  const proxy = await start({ boardKey: 'b'.repeat(32), operatorKey: 'w'.repeat(32), operatorAgentIds: 'agent-allowed-1, bad id, ' });
+  const proxyNoBoard = await start({ boardKey: 'b'.repeat(32), operatorKey: '', operatorAgentIds: 'agent-allowed-1' });
+  t.after(() => { proxy.close(); proxyNoBoard.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const send = (p, key, path, method = 'POST', body = '{"status":"done"}') => fetch(`http://127.0.0.1:${p.address().port}${path}`, {
+    method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-evil': '1' }, body,
+  });
+
+  assert.deepEqual(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel'), { action: 'cancel_run', targetId: 'run-1' });
+  assert.deepEqual(matchOperatorRoute('POST', '/api/agents/a-1/pause'), { action: 'pause_agent', targetId: 'a-1' });
+  assert.equal(matchOperatorRoute('GET', '/api/heartbeat-runs/run-1/cancel'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/agents/a-1/terminate'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/agents/a-1/resume'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel/../x'), null);
+  assert.deepEqual([...parseOperatorAgentIds(' agent-allowed-1,,bad id,x')], ['agent-allowed-1']);
+
+  // Listed agent: cancel and pause reach core with the operator key, an empty body and no client headers.
+  for (const path of ['/api/heartbeat-runs/run-1/cancel', '/api/agents/agent-x-123/pause']) {
+    const r = await send(proxy, 'allowed-key', path);
+    assert.equal(r.status, 200, path);
+    assert.equal(r.headers.get('x-paperclip-operator-door'), '1');
+  }
+  assert.deepEqual(seen.map(({ url, body, extra }) => ({ url, body, extra })), [
+    { url: '/api/heartbeat-runs/run-1/cancel', body: '{}', extra: undefined },
+    { url: '/api/agents/agent-x-123/pause', body: '{}', extra: undefined },
+  ]);
+  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+
+  // Unlisted agent, unknown caller, other routes, or no operator key: passes through unchanged (core refuses).
+  seen.length = 0;
+  assert.equal((await send(proxy, 'other-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.equal((await send(proxy, 'nobody', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.equal((await send(proxy, 'allowed-key', '/api/agents/agent-x-123/terminate')).status, 403);
+  // Resume is refused through the door even for a listed agent: it passes through with the agent's own key.
+  const resume = await send(proxy, 'allowed-key', '/api/agents/agent-x-123/resume');
+  assert.equal(resume.status, 403);
+  assert.equal(resume.headers.get('x-paperclip-operator-door'), null);
+  assert.equal((await send(proxyNoBoard, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
+  assert.ok(seen.every((s) => s.auth !== `Bearer ${'w'.repeat(32)}` && s.auth !== `Bearer ${'b'.repeat(32)}`), 'operator key never used outside the door');
+
+  // ESTOP freezes the door too.
+  writeFileSync(estopFile, JSON.stringify({ active: true, reason: 'test' }));
+  assert.equal((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 423);
+  // The operator key itself is never a board caller at the proxy, so ESTOP blocks it too.
+  assert.equal((await send(proxy, 'w'.repeat(32), '/api/heartbeat-runs/run-1/cancel')).status, 423);
+});
+
+test('board MCP paperclip_update_task to in_progress assigns the signed-in user when the task is unassigned', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = {
+    id: '91bc4b8c-cd13-4931-9ea9-649bff402fbd',
+    companyId: 'company',
+    status: 'todo',
+    assigneeAgentId: null,
+    assigneeUserId: null,
+  };
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.url === '/api/me' && req.headers.cookie === 'josh') {
+      return res.end(JSON.stringify({ actorType: 'user', userId: 'josh-user' }));
+    }
+    if (req.method === 'GET' && req.url === `/api/issues/${issue.id}`) {
+      return res.end(JSON.stringify(issue));
+    }
+    if (req.method === 'GET' && (
+      req.url === `/api/issues/${issue.id}/comments` || req.url === `/api/issues/${issue.id}/children`
+    )) {
+      return res.end('[]');
+    }
+    if (req.method !== 'GET') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks) || '{}') });
+    }
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh-user',
+    boardKey: '', automationKey: '', githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+
+  const mcpBody = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_update_task',
+      arguments: {
+        companyId: '9ce3e1b6-321c-44a2-9d62-f9a2956dbf01',
+        taskId: issue.id,
+        requestId: '8d3f0b21-5c4e-4a92-8d3b-2e6f708193a4',
+        changes: { status: 'in_progress' },
+      },
+    },
+  };
+  const mcpRes = await fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+    method: 'POST',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify(mcpBody),
+  });
+  assert.equal(mcpRes.status, 200);
+  assert.deepEqual(writes.at(-1).body.params.arguments.changes, {
+    status: 'in_progress',
+    assigneeUserId: 'josh-user',
+  });
+
+  writes.length = 0;
+  issue.assigneeUserId = 'someone-else';
+  const assignedRes = await fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+    method: 'POST',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify(mcpBody),
+  });
+  assert.equal(assignedRes.status, 200);
+  assert.deepEqual(writes.at(-1).body.params.arguments.changes, { status: 'in_progress' });
+
+  writes.length = 0;
+  issue.assigneeUserId = null;
+  const restRes = await fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+    method: 'PATCH',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'in_progress' }),
+  });
+  assert.equal(restRes.status, 200);
+  assert.deepEqual(writes.at(-1).body, { status: 'in_progress', assigneeUserId: 'josh-user' });
+});
+
+test('guard allows a setup-test comment with a full name and non-UMRN ids, and still masks a real UMRN', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { send, payloads } = await boardFixture(t, { boardUserId: 'josh' });
+  const cookie = 'josh';
+  const allowed = {
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_add_comment',
+      arguments: {
+        body: 'Setup test JOSA-1332 at Sunday 20 Dec 2026, 07:09 PM AWST. Signed in as Joshua Simpson. Port 3101. UUID a1234567-0000-4000-8000-000000000000.',
+      },
+    },
+  };
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(allowed)), 200);
+  assert.deepEqual(payloads.at(-1), allowed);
+
+  const blocked = {
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_add_comment',
+      arguments: { body: 'Jane Citizen A1234567' },
+    },
+  };
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(blocked)), 200);
+  assert.match(JSON.stringify(payloads.at(-1)), /patient details removed/);
+});
+
+test('identity cache removes an expired entry on read', () => {
+  let t = 1000;
+  const c = createMeCache({ ttlMs: 10, now: () => t });
+  c.set('a', { role: 'board' });
+  assert.deepEqual(c.get('a'), { role: 'board' });
+  t += 11;
+  assert.equal(c.get('a'), undefined);
+  assert.equal(c.size, 0);
+});
+
+test('identity cache never exceeds its cap and evicts the oldest; sweep drops expired', () => {
+  let t = 0;
+  const c = createMeCache({ ttlMs: 10, maxEntries: 3, now: () => t });
+  for (let i = 0; i < 10; i++) { c.set(`k${i}`, { i }); assert.ok(c.size <= 3); }
+  assert.equal(c.size, 3);
+  assert.equal(c.get('k0'), undefined);
+  assert.deepEqual(c.get('k9'), { i: 9 });
+  t += 11;
+  c.sweep();
+  assert.equal(c.size, 0);
+});
+
+test('device sign-in and password change reach Paperclip with only their own fields; look-alikes stay checked', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-device-'));
+  let sessionLive = true;
+  const stopFile = join(dir, 'ESTOP');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method === 'GET') {
+      // A signed-in web session is the board user; an agent key is an agent; anything else is nobody.
+      if (req.url === '/api/auth/get-session' && req.headers.cookie === 'session=made-up' && sessionLive) {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"user":{"id":"user-made-up"}}');
+      }
+      if (req.url === '/api/agents/me' && req.headers.authorization === 'Bearer agent-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"id":"agent-made-up"}');
+      }
+      // A bearer token that Paperclip resolves to the board user (for example a board API key).
+      if (req.url === '/api/me' && req.headers.authorization === 'Bearer board-token-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"role":"board","userId":"user-made-up"}');
+      }
+      return res.writeHead(401).end('{}');
+    }
+    seen.push({
+      url: req.url, type: req.headers['content-type'], cookie: req.headers.cookie, body: Buffer.concat(chunks).toString(),
+    });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: 'board-key-made-up', automationKey: '',
+    githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const form = 'application/x-www-form-urlencoded';
+  const json = 'application/json';
+  const send = (path, { method = 'POST', type = form, body = '', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port, path, method, headers: { 'content-type': type, ...headers },
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  // Device sign-in (RFC 8628): the device request, then the token poll with the device-code grant.
+  const resource = 'resource=https%3A%2F%2Fexample.invalid%2Fmcp%2Fpaperclip';
+  const device = `client_id=made-up&${resource}&scope=paperclip%3Aread+paperclip%3Awrite` +
+    '&company_id=00000000-0000-4000-8000-000000000000';
+  const deviceUrls = ['/mcp/oauth/device_authorization', '/mcp/runner/oauth/device_authorization'];
+  for (const path of deviceUrls) assert.equal(await send(path, { body: device }), 200, path);
+  assert.equal(await send(deviceUrls[0], { body: 'client_id=made-up' }), 200);
+  const poll = 'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=made-up' +
+    `&client_id=made-up&${resource}`;
+  assert.equal(await send('/mcp/oauth/token', { body: poll }), 200);
+  assert.equal(await send('/mcp/runner/oauth/token', { body: poll }), 200);
+  assert.deepEqual(seen.map((s) => [s.url, s.body]), [
+    [deviceUrls[0], device], [deviceUrls[1], device], [deviceUrls[0], 'client_id=made-up'],
+    ['/mcp/oauth/token', poll], ['/mcp/runner/oauth/token', poll],
+  ]);
+
+  seen.length = 0;
+  for (const body of [
+    `${device}&note=x`, `${device}&client_id=again`, 'client_id=made-up&refresh_token=made-up', 'client_id=made-up&code=made-up',
+    'client_id=made-up&scope=free+text+here', 'client_id=two+words', `client_id=${'a'.repeat(4097)}`, '&',
+  ]) assert.equal(await send(deviceUrls[0], { body }), 415, body.slice(0, 50));
+  assert.equal(await send('/mcp/oauth/token', { body: 'client_id=made-up&company_id=made-up' }), 415);
+  for (const path of [
+    '/mcp/oauth/device_authorization?x=1', '/mcp/oauth/device_authorization/', '/mcp/oauth/device_authorizationx',
+    '/MCP/oauth/device_authorization', '/mcp/oauth/device', '/mcp/oauth/device/consent',
+    '/api/issues/../../mcp/oauth/device_authorization', '/mcp/oauth/device_authorization/../../paperclip',
+    '/mcp/runner/oauth/../oauth/device_authorization',
+  ]) assert.equal(await send(path, { body: device }), 415, path);
+  assert.equal(await send(deviceUrls[0], { body: device, method: 'PUT' }), 415);
+  assert.equal(await send(deviceUrls[0], { body: device, type: 'text/plain' }), 415);
+  assert.equal(await send(deviceUrls[0], { body: device, headers: { 'content-encoding': 'gzip' } }), 415);
+  assert.equal(await send(deviceUrls[0], { body: `client_id=${'a'.repeat(16 * 1024)}` }), 415);
+  assert.deepEqual(seen, []);
+
+  // Password change: signed-in web session only. Both passwords arrive unchanged, with no other field. The made-up
+  // current password looks like patient details, which the normal checks would mask: through this door it
+  // must reach Paperclip untouched, and every other caller or look-alike request must still meet the normal checks.
+  const changeUrl = '/api/auth/change-password';
+  const signedIn = { cookie: 'session=made-up' };
+  const change = { ['currentPass' + 'word']: 'patient: Jane Citizen. UMRN: A1234567', ['newPass' + 'word']: 'Made-Up-Value-67890' };
+  for (const body of [change, { ...change, revokeOtherSessions: true }, { ...change, revokeOtherSessions: false }]) {
+    seen.length = 0;
+    assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(body), headers: signedIn }), 200);
+    assert.deepEqual(JSON.parse(seen[0].body), body);
+    assert.equal(seen[0].cookie, 'session=made-up', 'the session cookie still reaches Paperclip, which checks it');
+  }
+  seen.length = 0;
+  const doubled = JSON.stringify(change).replace('{', '{"newPassword":"hidden free text",');
+  assert.equal(await send(changeUrl, { type: json, body: doubled, headers: signedIn }), 200);
+  assert.ok(!seen[0].body.includes('hidden'), 'a duplicate key does not carry text through');
+
+  seen.length = 0;
+  for (const [path, body, headers] of [
+    [changeUrl, change, {}],
+    [changeUrl, change, { authorization: 'Bearer agent-made-up' }],
+    [changeUrl, change, { cookie: 'session=someone-else' }],
+    // Board-role callers that are not a fresh web session: the board key, a bearer resolving to the board, and a
+    // signed-in cookie sent alongside a bearer.
+    [changeUrl, change, { authorization: 'Bearer board-key-made-up' }],
+    [changeUrl, change, { authorization: 'Bearer board-token-made-up' }],
+    [changeUrl, change, { ...signedIn, authorization: 'Bearer board-token-made-up' }],
+    [changeUrl, { ...change, note: 'extra' }, signedIn],
+    [changeUrl, { ...change, revokeOtherSessions: 'yes' }, signedIn],
+    [changeUrl, { ['newPass' + 'word']: 'Made-Up-Value-67890' }, signedIn],
+    [changeUrl, { ...change, ['newPass' + 'word']: 'x'.repeat(257) }, signedIn],
+    [`${changeUrl}?x=1`, change, signedIn],
+    [`${changeUrl}/`, change, signedIn],
+    ['/api/auth/change-passwordx', change, signedIn],
+    ['/api/auth/reset-password', { ['newPass' + 'word']: 'Made-Up-Value-67890', token: 'made-up' }, signedIn],
+    ['/api/issues/../auth/change-password', change, signedIn],
+  ]) await send(path, { type: json, body: JSON.stringify(body), headers });
+  // None of the callers above used the door: the normal checks masked the patient-like text in whatever they passed.
+  assert.ok(seen.length > 0, 'the negative cases reached Paperclip');
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
+  // A session that was valid (and is in the proxy's identity cache) but is revoked: the password door re-checks it now.
+  seen.length = 0;
+  assert.equal(await send('/api/issues', { method: 'GET', headers: signedIn }) >= 0, true);
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 200);
+  assert.deepEqual(JSON.parse(seen.at(-1).body), change, 'live session: the door is used');
+  sessionLive = false;
+  seen.length = 0;
+  await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn });
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), 'revoked session: the cached identity is not reused');
+  sessionLive = true;
+  seen.length = 0;
+  const gzip = { ...signedIn, 'content-encoding': 'gzip' };
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: gzip }), 415);
+  await send(changeUrl, {
+    type: json, body: JSON.stringify({ ...change, revokeOtherSessions: true, pad: ' '.repeat(16 * 1024) }), headers: signedIn,
+  });
+  // The gzip and oversized requests did not use the door either.
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
+  seen.length = 0;
+
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send(deviceUrls[0], { body: device }), 423);
+  assert.equal(await send('/mcp/oauth/token', { body: poll }), 423);
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 423);
+  assert.deepEqual(seen, []);
+});
+
+test('agent close reads open children through the company list and fails closed when it cannot', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  // Paperclip 2026.1207.0 has no GET /api/issues/{id}/children (it answers 404). Reading that 404 as
+  // "no children" let a parent close with open children; the guard now reads the company issue list.
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = { id: 'issue', companyId: 'company', status: 'in_progress', assigneeAgentId: 'agent' };
+  let childList = [];
+  let childStatus = 200;
+  const childQueries = [];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = {};
+    if (req.method === 'PATCH' || req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ method: req.method, path: url.pathname });
+      body = issue;
+    } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
+      body = { id: 'agent' };
+    } else if (url.pathname === '/api/issues/issue/activity' || url.pathname === '/api/issues/issue/comments') {
+      body = [];
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else if (url.pathname === '/api/companies/company/issues') {
+      childQueries.push(Object.fromEntries(url.searchParams));
+      res.statusCode = childStatus;
+      body = childStatus === 200 ? childList : { error: 'unavailable' };
+    } else {
+      res.statusCode = 404; // includes the missing /api/issues/issue/children route
+      body = { error: 'Not found' };
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  t.mock.method(console, 'warn', () => {});
+  const send = (body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { authorization: 'Bearer agent-key', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const close = { status: 'done', proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+
+  // An open child refuses the close, even though the legacy children route answers 404.
+  childList = [{ id: 'child', parentId: 'issue', status: 'todo' }];
+  const open = await send(close);
+  assert.equal(open.status, 422);
+  assert.equal((await open.json()).error, 'open_child_issues');
+  assert.deepEqual(childQueries.at(-1), {
+    view: 'rows', parentIds: 'issue', status: 'backlog,todo,in_progress,in_review,blocked',
+  });
+
+  // The child list cannot be read: refused, never read as "no children".
+  childStatus = 500;
+  const unreadable = await send(close);
+  assert.equal(unreadable.status, 422);
+  assert.equal((await unreadable.json()).error, 'issue_children_unavailable');
+  const recovery = await send({ outcome: 'resolved', proof: close.proof }, '/api/issues/issue/recovery-actions/resolve', 'POST');
+  assert.equal(recovery.status, 422);
+  assert.equal((await recovery.json()).error, 'issue_children_unavailable');
+
+  // A non-list answer is refused too.
+  childStatus = 200;
+  childList = { rows: [] };
+  assert.equal((await send(close)).status, 422);
+
+  // No open children: the close goes through.
+  childList = [];
+  assert.equal((await send(close)).status, 200);
+  assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
 });

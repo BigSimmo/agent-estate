@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { configProblems, runMonthly } from './drill-via-agentvault.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const example = () => JSON.parse(fs.readFileSync(path.join(HERE, 'monthly-drill.example.json'), 'utf8'));
+const mk = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'dv-test-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
+const NAMES = { hermes: 'hermes-daily-20260102T000000Z.enc', browsernode: 'OpenClaw-BrowserNode-20260102-000000.ocbackup', wardflow: 'ward-flow-dedicated-2026-01-02.bundle' };
+
+function setup(t) {
+  const root = mk(t), c = { ...example(), workRoot: path.join(root, 'work'), sources: {} };
+  for (const [k, n] of Object.entries(NAMES)) { const d = path.join(root, k); fs.mkdirSync(d); fs.writeFileSync(path.join(d, n), k); c.sources[k] = { type: 'folder', dir: d, offPc: k !== 'browsernode' }; }
+  return { root, c };
+}
+const outOf = (s) => /'--out',? '([^']+)'/.exec(s)?.[1] ?? /'--out' '([^']+)'/.exec(s)[1];
+const write = (out, r) => fs.writeFileSync(out, JSON.stringify({ kinds: [{ kind: 'x', ok: true, skipped: true }, r] }));
+
+test('example config is synthetic and, on Windows paths, complete', () => {
+  const c = example(); c.workRoot = os.tmpdir();
+  assert.deepEqual(configProblems(c), []);
+  assert.deepEqual(configProblems(c, { post: true }), ['keys.EDGE_HUB_TOKEN is required with --post']);
+  for (const v of Object.values({ ...c.keys, ...c.r2Env })) assert.match(v.item, /^example-/);
+});
+
+test('config problems are listed without repeating config values', () => {
+  const c = example(); c.workRoot = 'relative'; c.keys.DRILL_AGE_IDENTITY = {}; c.sources.secretkind = {}; delete c.r2Env.R2_ENDPOINT_URL;
+  const p = configProblems(c).join('|');
+  assert.match(p, /workRoot/); assert.match(p, /DRILL_AGE_IDENTITY/); assert.match(p, /R2_ENDPOINT_URL/); assert.doesNotMatch(p, /secretkind|example-/);
+  assert.deepEqual(configProblems([]), ['config must be a JSON object']);
+});
+
+test('one vault call per keyed kind with only its own key, none for Ward Flow; everything cleaned up', async (t) => {
+  const { c } = setup(t), calls = [], direct = [];
+  const r = await runMonthly(c, { deps: {
+    vault: async (_v, a) => { calls.push(a); write(outOf(a.command), { ok: true, files: 3 }); return 0; },
+    direct: async (a) => { direct.push(a); write(a[a.indexOf('--out') + 1], { ok: true, files: 5 }); return 0; } } });
+  assert.equal(r.ok, true); assert.equal(r.cleanupComplete, true);
+  assert.deepEqual(calls.map((x) => Object.keys(x.env)), [['DRILL_OCENC_PRIVATE_KEY'], ['DRILL_BROWSERNODE_PASSPHRASE']]);
+  for (const x of calls) assert.doesNotMatch(x.command, /example-/); // item names never reach a command line
+  assert.equal(direct.length, 1);
+  assert.deepEqual(r.kinds.map((k) => [k.kind, k.files, k.offPc]), [['hermes', 3, true], ['browsernode', 3, false], ['wardflow-bundle', 5, true]]);
+  assert.deepEqual(fs.readdirSync(c.workRoot), []);
+  for (const [k, n] of Object.entries(NAMES)) assert.ok(fs.existsSync(path.join(c.sources[k].dir, n)));
+});
+
+test('a vault timeout fails that kind once, and the others still run', async (t) => {
+  const { c } = setup(t); let hermes = 0;
+  const r = await runMonthly(c, { deps: {
+    vault: async (_v, a) => { if (a.env.DRILL_OCENC_PRIVATE_KEY) { hermes++; throw new Error('vault timeout'); } write(outOf(a.command), { ok: true, files: 1 }); return 0; },
+    direct: async () => { throw new Error('some internal detail'); } } });
+  assert.equal(hermes, 1); assert.equal(r.ok, false); assert.equal(r.failed, 2);
+  assert.deepEqual(r.kinds.map((k) => k.reason), ['vault timeout', undefined, 'fetch or restore failed']);
+  assert.deepEqual(fs.readdirSync(c.workRoot), []);
+});
+
+test('a child that leaves files in the temp folder: they are kept, reported, and the run is not ok', async (t) => {
+  const { c } = setup(t); delete c.sources.hermes; delete c.sources.browsernode;
+  const r = await runMonthly(c, { deps: { direct: async (a) => { const out = a[a.indexOf('--out') + 1]; write(out, { ok: true, files: 1 }); fs.mkdirSync(path.join(path.dirname(out), '..', 'tmp', 'clone', '.git'), { recursive: true }); } } });
+  assert.equal(r.kinds[0].ok, true); assert.equal(r.ok, false); assert.equal(r.cleanupComplete, false);
+  assert.ok(fs.existsSync(path.join(r.leftIn, 'tmp', 'clone', '.git')));
+});
+
+test('r2 kinds: fetch and restore are separate vault calls, and a failed fetch is not restored', async (t) => {
+  const { c } = setup(t); c.sources = { hermes: { type: 'r2', bucket: 'b', prefix: 'p/', offPc: true } };
+  const envs = [];
+  const r = await runMonthly(c, { deps: { vault: async (_v, a) => {
+    envs.push(Object.keys(a.env).sort());
+    const m = /'--child-fetch-r2' '(\w+)' 'b' 'p\/' '([^']+)' '([^']+)'/.exec(a.command);
+    if (m) { fs.writeFileSync(path.join(m[2], NAMES.hermes), 'x'); fs.writeFileSync(m[3], JSON.stringify({ name: NAMES.hermes, sha256: 'match' })); } else write(outOf(a.command), { ok: true, files: 1 });
+    return 0; } } });
+  assert.deepEqual([r.ok, r.kinds[0].source, r.kinds[0].sha256], [true, 'r2', 'match']);
+  assert.deepEqual(envs, [['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'R2_ENDPOINT_URL'], ['DRILL_OCENC_PRIVATE_KEY']]);
+  let n = 0;
+  const bad = await runMonthly(c, { deps: { now: new Date(Date.now() + 5000), vault: async () => { n++; return 1; } } });
+  assert.deepEqual([bad.ok, bad.kinds[0].reason, n], [false, 'fetch failed', 1]);
+});
+
+test('bad arguments and an unusable config exit 2', () => {
+  const run = (...a) => spawnSync(process.execPath, [path.join(HERE, 'drill-via-agentvault.mjs'), ...a], { encoding: 'utf8' });
+  assert.equal(run().status, 2);
+  assert.equal(run('--config', 'missing.json', '--out', 'x.json').status, 2);
+  assert.equal(run('--config', 'a', '--out', 'b', '--post', 'http://example.com').status, 2);
+});

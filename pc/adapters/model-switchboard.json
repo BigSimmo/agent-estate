@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "adapters": {
+    "claude": { "default": "sonnet", "light": "haiku", "subagent": "haiku" },
+    "codex": { "default": "gpt-6.2-sol", "light": "gpt-6-luna" },
+    "grok": { "default": "grok-4.7-build-fast" }
+  }
+}

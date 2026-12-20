@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore } from './paperclip-lease-sidecar.mjs';
+import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore, NO_PROJECT_BUCKET } from './paperclip-lease-sidecar.mjs';
 import { spawn } from 'node:child_process';
 
 test('saved lease state never treats corrupt, incomplete or unknown state as an empty startup', () => {
@@ -84,24 +84,47 @@ const workerKeys = {
 // Synthetic Paperclip: a queued run is admitted only after the sidecar proves the current assignment
 // (JOSA-543), so each registered run gets a running heartbeat run and an in-progress issue it owns.
 // Agent ids are the slugs, so the roster maps each id to itself.
-const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
+const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud', 'openclaw-local'];
 const registeredRuns = new Map();
+// Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
+const runProjects = new Map();
+let agentsMeDelayMs = 0;
+const agentStatus = new Map();
+const boardHits = { agents: 0, runs: 0 };
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = null;
-    if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
-      body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      await new Promise((r) => setTimeout(r, agentsMeDelayMs));
+      const slug = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
+      body = SEATS.includes(slug) ? { id: slug } : null;
+    } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
+      boardHits.agents++;
+      body = SEATS.map((slug) => ({ id: slug, name: slug, status: agentStatus.get(slug) || 'idle' }));
+    } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
+      const pid = decodeURIComponent(url.pathname.split('/').pop());
+      for (const [runId] of registeredRuns) {
+        const proj = runProjects.get(runId);
+        if ((proj?.projectId ?? `project-${runId}`) !== pid || proj?.unreadable) continue;
+        body = { id: pid, primaryWorkspace: { repoUrl: proj?.repoUrl, cwd: proj?.cwd, metadata: { pcCwd: proj?.pcCwd } },
+          workspaces: proj?.workspaces ?? [] };
+      }
     } else if (req.method === 'GET') {
       const id = decodeURIComponent(url.pathname.split('/').pop());
       for (const [runId, slug] of registeredRuns) {
         const issueId = `issue-${runId}`;
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
+          boardHits.runs++;
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
-          body = { id: issueId, identifier: issueId, projectId: `project-${runId}`, status: 'in_progress',
-            assigneeAgentId: slug, executionRunId: runId };
+          const proj = runProjects.get(runId);
+          body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
+            assigneeAgentId: slug, executionRunId: runId,
+            ...(proj?.repoUrl || proj?.cwd
+              ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
+              : {}) };
           if (beforeIssueReply) body = await beforeIssueReply(body, runId);
         }
       }
@@ -119,6 +142,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
 
 async function withSidecar(options, fn) {
   registeredRuns.clear();
+  runProjects.clear();
   return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
 }
 
@@ -160,6 +184,12 @@ const register = (call, slug, runId) => {
 };
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
 const runStatus = (call, id) => call('GET', `/remote-runs/${id}`, { token: 'codex' });
+// Simulates a run leased by a sidecar that wrote no adoptable record (the version before adopt-on-boot), so the
+// restart genuinely loses the live record and the fence-and-settle path still applies.
+const forgetAdoptable = (stateFile) => {
+  const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+  try { db.exec('DELETE FROM adoptable_runs'); } finally { db.close(); }
+};
 
 test('remote registration requires durable state even when using the server factory', async () => {
   await withSidecar({ stateFile: null }, async (call) => {
@@ -378,6 +408,7 @@ test('restart fences heartbeats for remote leases whose run record was lost', as
       await register(call, 'codex', 'restart');
       leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
     });
+    forgetAdoptable(opts.stateFile);
     await withSidecar(opts, async (call) => {
       assert.equal((await runStatus(call, 'restart')).status, 404);
       assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
@@ -693,6 +724,7 @@ test('force-release after restart durably settles the persisted lease', async ()
       assert.equal((await register(call, 'codex', runId)).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
     });
+    forgetAdoptable(opts.stateFile);
     await withSidecar(opts, async (call) => {
       assert.equal((await runStatus(call, runId)).status, 404);
       const forceRelease = () => call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId } });
@@ -778,6 +810,7 @@ test('a heartbeat fence on a lost run leaves it settleable by a later force-rele
       await register(call, 'codex', 'lost-run');
       leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
     });
+    forgetAdoptable(stateFile);
     await withSidecar({ stateFile }, async (call) => {
       // The live run record is gone after the restart: the renewal is fenced.
       assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
@@ -809,6 +842,7 @@ test('restart refuses to renew a saved remote lease without its live run and ret
       assert.deepEqual(backwards.json.lease, renewed.json.lease);
       assert.deepEqual(readFileSync(stateFile), before);
     });
+    forgetAdoptable(stateFile);
     await withSidecar(opts, async call => {
       assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'pc-key', body: {} })).status, 409);
       assert.equal((await register(call, 'codex', 'restart-hb')).status, 409);
@@ -1000,14 +1034,17 @@ test('drain distinguishes queued, leased and terminal results before the shim re
       assert.equal(status, 200);
       assert.deepEqual(json, {
         ok: true, admission: 'unknown', inFlightAdmissions: 0, bootReconciliationPending: false,
-        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0,
-        sidecarIdle: false, ...expected,
+        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0, unadoptableRuns: 0, adoptedRuns: 0,
+        sidecarIdle: false, lastSkipReasons: { at: null, counts: {} }, ...expected,
       });
     };
     await snapshot({ sidecarIdle: true });
     await register(call, 'hermes-cloud', 'r-drain');
     await snapshot({ queued: 1 });
     const { json: { lease } } = await poll(call, 'cloud-key');
+    // Granted but not yet confirmed by a heartbeat: a restart would fence it (unadoptable).
+    await snapshot({ running: 1, activeLeases: 1, unadoptableRuns: 1 });
+    assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
     await snapshot({ running: 1, activeLeases: 1 });
     await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
       token: 'cloud-key', body: { exitCode: 0, summary: 'synthetic result' },
@@ -1434,4 +1471,479 @@ test('legacy consume hold survives a restart without recording consumption', asy
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('one project runs two PC jobs at once by default; the third waits on the project limit', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['p1', 'p2', 'p3']) {
+      runProjects.set(runId, { projectId: 'agent-ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'p1');
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'p2');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('the repo limit still allows one job per repo, across projects too', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('q1', { projectId: 'proj-a', repoUrl: 'https://github.com/example/one.git' });
+    runProjects.set('q2', { projectId: 'proj-b', repoUrl: 'https://github.com/example/one' });
+    runProjects.set('q3', { projectId: 'proj-c', repoUrl: 'https://github.com/example/two' });
+    for (const runId of ['q1', 'q2', 'q3']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    const first = (await poll(call, 'agent-key')).json.lease;
+    const second = (await poll(call, 'agent-key')).json.lease;
+    assert.deepEqual([first.runId, second.runId], ['q1', 'q3']);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('maxProjectWip 1 restores one job per project', async () => {
+  await withSidecar({ maxPcGlobalWip: 5, maxProjectWip: 1 }, async (call) => {
+    for (const runId of ['s1', 's2']) {
+      runProjects.set(runId, { projectId: 'agent-ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 's1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a shared workspace folder without a repo URL does not serialise (two per project)', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['w1', 'w2']) {
+      runProjects.set(runId, { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w1');
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w2');
+  });
+});
+
+test('a repo in a non-primary workspace is shared across projects and serialises', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('x1', { projectId: 'agent-ops', workspaces: [{ repoUrl: 'https://github.com/example/ops.git' }] });
+    runProjects.set('x2', { projectId: 'other', repoUrl: 'https://GitHub.com/example/ops/' });
+    for (const runId of ['x1', 'x2']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'x1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('an unreadable project runs only one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['u1', 'u2']) {
+      runProjects.set(runId, { projectId: 'agent-ops', unreadable: true });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'u1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a queued task with projectId null is offered when slots are free', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np1', { projectId: null });
+    assert.equal((await register(call, 'codex', 'np1')).status, 202);
+    const lease = (await poll(call, 'agent-key')).json.lease;
+    assert.equal(lease.runId, 'np1');
+    assert.equal(lease.projectId, NO_PROJECT_BUCKET);
+  });
+});
+
+test('the per-project cap still applies to the no-project bucket', async () => {
+  await withSidecar({ maxPcGlobalWip: 5, maxProjectWip: 1 }, async (call) => {
+    for (const runId of ['np2', 'np3']) {
+      runProjects.set(runId, { projectId: null });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np2');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('the global PC cap still applies to no-project tasks', async () => {
+  await withSidecar({ maxPcGlobalWip: 1 }, async (call) => {
+    runProjects.set('np4', { projectId: null });
+    runProjects.set('np5', { projectId: 'agent-ops' });
+    for (const runId of ['np4', 'np5']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np4');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose issue has no projectId at all still fails closed', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np6', { projectId: undefined });
+    assert.equal((await register(call, 'codex', 'np6')).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose project cannot be read still fails closed to one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['pe1', 'pe2']) {
+      runProjects.set(runId, { projectId: 'broken-project', unreadable: true });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'pe1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a slow token check gets the longer upstream timeout; claim reads keep the short one', async () => {
+  agentsMeDelayMs = 250;
+  try {
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 1000 }, async (call) => {
+      registeredRuns.set('slow-me', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'slow-me', env: { PAPERCLIP_TASK_ID: 'issue-slow-me' } } });
+      assert.equal(r.status, 202);
+    });
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 120 }, async (call) => {
+      registeredRuns.set('too-slow', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'too-slow', env: { PAPERCLIP_TASK_ID: 'issue-too-slow' } } });
+      assert.equal(r.status, 500);
+    });
+  } finally { agentsMeDelayMs = 0; }
+});
+
+test('a 5xx is logged with the route masked and secrets redacted', async () => {
+  const logged = [];
+  const orig = console.error;
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    await withSidecar({ verifyRunToken: async () => {
+      throw new Error('timed out Bearer secret-xyz PAPERCLIP_API_KEY=abc123 tok_0123456789abcdef0123456789abcdef');
+    } }, async (call) => {
+      assert.equal((await register(call, 'codex', 'fail-1')).status, 500);
+    });
+  } finally { console.error = orig; }
+  const line = logged.find((l) => l.includes('/remote-runs'));
+  assert.ok(line && line.includes('-> 500') && line.includes('timed out'), String(line));
+  for (const bad of ['secret-xyz', 'abc123', 'tok_0123456789abcdef']) assert.ok(!line.includes(bad), line);
+});
+
+test('one roster read per scan, and a not-ready run is not re-read within the recheck window', async () => {
+  await withSidecar({}, async (call) => {
+    for (const runId of ['c1', 'c2']) {
+      registeredRuns.set(runId, 'codex');
+      assert.equal((await call('POST', '/remote-runs', { token: 'codex', body: { runId, env: { PAPERCLIP_TASK_ID: 'issue-mismatch' } } })).status, 202);
+    }
+    assert.equal((await register(call, 'codex', 'c3')).status, 202);
+    boardHits.agents = 0;
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'c3');
+    assert.equal(boardHits.agents, 1);
+  });
+  await withSidecar({ candidateRecheckMs: 60_000 }, async (call) => {
+    registeredRuns.set('nr', 'codex');
+    assert.equal((await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'nr', env: { PAPERCLIP_TASK_ID: 'issue-other' } } })).status, 202);
+    boardHits.runs = 0;
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    const afterFirst = boardHits.runs;
+    assert.ok(afterFirst >= 1);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    assert.equal(boardHits.runs, afterFirst);
+  });
+});
+
+test('an orphaned remote lease settles its ledger row after a restart, and stays fenced', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'orphan');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    forgetAdoptable(opts.stateFile);
+    await withSidecar(opts, async (call) => {
+      assert.ok((await drain(call)).json.unknownRuns > 0, 'the restart leaves an unsettled run');
+      now += 24 * 60 * 60 * 1000; // past the lease TTL
+      await poll(call, 'pc-key'); // any claim scan expires the lease
+      const snapshot = (await drain(call)).json;
+      assert.equal(snapshot.unknownRuns, 0);
+      assert.equal(snapshot.activeLeases, 0);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409, 'the run id stays fenced');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PAPERCLIP_PC_GLOBAL_WIP raises the PC job limit; bad values keep the default of 2', async () => {
+  const prev = process.env.PAPERCLIP_PC_GLOBAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 2], ['abc', 2], ['2.5', 2]]) {
+      process.env.PAPERCLIP_PC_GLOBAL_WIP = value;
+      await withSidecar({ maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['g1', 'g2', 'g3', 'g4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `proj-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'codex', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'agent-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_PC_GLOBAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_PC_GLOBAL_WIP; else process.env.PAPERCLIP_PC_GLOBAL_WIP = prev;
+  }
+});
+
+test('an agent marked error after a failed run is still claimed; a paused agent is not', async () => {
+  try {
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'error');
+      runProjects.set('err-1', { projectId: 'proj-err-1' });
+      assert.equal((await register(call, 'codex', 'err-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'err-1');
+    });
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'paused');
+      runProjects.set('pause-1', { projectId: 'proj-pause-1' });
+      assert.equal((await register(call, 'codex', 'pause-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    });
+  } finally { agentStatus.clear(); }
+});
+
+test('PAPERCLIP_OPENCLAW_LOCAL_WIP raises the openclaw-local limit; bad values keep 1', async () => {
+  const prev = process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 1], ['x', 1]]) {
+      process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = value;
+      await withSidecar({ maxPcGlobalWip: 10, maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['o1', 'o2', 'o3', 'o4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `oc-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'openclaw-local', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'pc-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_OPENCLAW_LOCAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP; else process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = prev;
+  }
+});
+
+// Adopt on boot: a sidecar restart keeps a live leased run instead of failing it as lease_lost.
+const adoptableRows = (stateFile) => {
+  const db = new DatabaseSync(`${stateFile}.runs.sqlite`, { readOnly: true });
+  try { return db.prepare('SELECT * FROM adoptable_runs').all().map((row) => ({ ...row })); } finally { db.close(); }
+};
+const runKey = (runId) => createHash('sha256').update(runId).digest('hex');
+const RAW_RUN_TOKEN = 'synthetic-run-token-adopt-7f3a9c';
+const tokenAgent = async (token) => ({ agentId: token === RAW_RUN_TOKEN ? 'codex' : token });
+
+test('restart adopts a fresh leased run: heartbeat and completion succeed, the record is removed and the run is not re-claimed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-fresh';
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now, verifyRunToken: tokenAgent };
+  const registerRaw = (call) => {
+    registeredRuns.set(runId, 'codex');
+    return call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } });
+  };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await registerRaw(call)).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+      const rows = adoptableRows(stateFile);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, runKey(runId));
+      assert.equal(rows[0].leaseId, leaseId);
+      assert.equal(rows[0].tokenHash, runKey(RAW_RUN_TOKEN));
+    });
+    // Persisted state never holds the raw run token or the run's env.
+    assert.doesNotMatch(readFileSync(stateFile, 'utf8'), new RegExp(RAW_RUN_TOKEN));
+    assert.doesNotMatch(readFileSync(`${stateFile}.runs.sqlite`, 'latin1'), new RegExp(`${RAW_RUN_TOKEN}|PAPERCLIP_|codex`));
+    now += 60_000;
+    await withSidecar(opts, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      const readiness = (await drain(call)).json;
+      assert.equal(readiness.adoptedRuns, 1);
+      assert.equal(readiness.running, 1);
+      assert.equal(readiness.unknownRuns, 0);
+      assert.equal(readiness.sidecarIdle, false);
+      const status = await call('GET', `/remote-runs/${runId}`, { token: RAW_RUN_TOKEN });
+      assert.equal(status.status, 200);
+      assert.equal(status.json.status, 'leased');
+      assert.equal((await call('GET', `/remote-runs/${runId}`, { token: 'codex' })).status, 403);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+      // No double execution: the adopted run is neither offered to a worker nor admitted again.
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+      assert.equal((await registerRaw(call)).json.status, 'leased');
+      const done = await call('POST', `/worker-leases/${leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0, summary: 'synthetic adopted result' },
+      });
+      assert.equal(done.status, 200);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      const outcome = await call('GET', `/remote-runs/${runId}`, { token: RAW_RUN_TOKEN });
+      assert.equal(outcome.json.status, 'done');
+      assert.equal(outcome.json.exitCode, 0);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0, 'a completed run is never resurrected');
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 410);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('restart past the lease expiry does not adopt; the run is refused and fenced as before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now, ttlMs: 60_000 };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-expired')).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    now += 60_001;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await runStatus(call, 'adopt-expired')).status, 404);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'adopt-expired')).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a saved record that no longer matches its lease is not adopted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-deadline')).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    // Corrupt only the saved deadline record so it no longer matches the lease: refused.
+    const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try { db.prepare('UPDATE adoptable_runs SET deadlineAt = deadlineAt + 1').run(); } finally { db.close(); }
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a queued run is not adopted and stays fenced after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-queued')).status, 202);
+      assert.deepEqual(adoptableRows(stateFile), []);
+    });
+    await withSidecar({ stateFile }, async (call) => {
+      const readiness = (await drain(call)).json;
+      assert.equal(readiness.adoptedRuns, 0);
+      assert.equal(readiness.queued, 0);
+      assert.ok(readiness.unknownRuns > 0);
+      assert.equal((await runStatus(call, 'adopt-queued')).status, 404);
+      assert.equal((await register(call, 'codex', 'adopt-queued')).status, 409);
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a run already terminal in the ledger is not adopted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-terminal';
+  try {
+    let leaseId;
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    // The ledger shows a terminal outcome while the lease and the adoptable row survived (an interrupted settle).
+    const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try {
+      db.prepare("UPDATE runs SET tokenHash = NULL, status = 'failed', exitCode = 1, outcomeKind = 'lease_lost' WHERE id = ?")
+        .run(runKey(runId));
+    } finally { db.close(); }
+    assert.equal(adoptableRows(stateFile).length, 1);
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      })).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cancel, force-release and lease loss remove the adoptable record', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  try {
+    await withSidecar({ stateFile, nowFn: () => now, maxPcGlobalWip: 5, maxProjectWip: 5, maxRepoWip: 5 }, async (call) => {
+      const leases = {};
+      for (const id of ['rm-cancel', 'rm-force', 'rm-expire']) {
+        assert.equal((await register(call, 'codex', id)).status, 202);
+        leases[id] = (await poll(call, 'pc-key')).json.lease.leaseId;
+        assert.equal((await call('POST', `/worker-leases/${leases[id]}/heartbeat`, { token: 'pc-key' })).status, 200);
+      }
+      assert.equal(adoptableRows(stateFile).length, 3);
+      assert.equal((await call('POST', '/remote-runs/rm-cancel/cancel', { token: 'codex' })).json.status, 'cancelled');
+      assert.equal((await call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId: leases['rm-force'] } })).status, 200);
+      assert.deepEqual(adoptableRows(stateFile).map((row) => row.id), [runKey('rm-expire')]);
+      now += 24 * 60 * 60 * 1000;
+      await poll(call, 'pc-key'); // the claim scan revokes the expired lease
+      assert.deepEqual(adoptableRows(stateFile), []);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a leased run whose adoptable record could not be saved is reported in unadoptableRuns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-unsaved-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-unsaved';
+  const opts = { stateFile, verifyRunToken: tokenAgent };
+  await withSidecar(opts, async (call) => {
+    registeredRuns.set(runId, 'codex');
+    assert.equal((await call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } })).status, 202);
+    const breaker = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try { breaker.exec('DROP TABLE adoptable_runs'); } finally { breaker.close(); }
+    const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+    assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    const readiness = (await drain(call)).json;
+    assert.equal(readiness.running, 1);
+    assert.equal(readiness.unadoptableRuns, 1, 'a run a restart would fence blocks the relaxed restart check');
+    assert.equal(readiness.sidecarIdle, false);
+  });
+});
+
+test('a run whose worker never heartbeated is not saved for adoption: counted in unadoptableRuns and fenced on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-handoff-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-no-handoff')).status, 202);
+      assert.ok((await poll(call, 'pc-key')).json.lease);
+      // Granted but never confirmed by a heartbeat (e.g. the sidecar died before the worker got the lease).
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await drain(call)).json.unadoptableRuns, 1);
+    });
+    now += 1_000;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0, 'nothing to adopt: no slot is held by a run nobody holds');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
