@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Pull relay: mirrors the cloud hub's global emergency stop onto this VM's ESTOP marker.
-// Run by paperclip-hub-estop-relay.timer every 60 s. The hub endpoint is public and read-only; no credentials are sent.
+// Run by paperclip-hub-estop-relay.timer every 60 s. The hub endpoint (GET /api/estop/state) is public and read-only; no credentials are sent. Body: {stopped, corrupt, effective_expiry, server_time}; the stop reason is never read.
 //  - Hub stopped (or its state is corrupt): write the local marker with by="hub-relay" (writeEstop never weakens a stop).
 //  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept).
 //  - Anything unclear (network error, non-200, bad JSON, missing fields, unreadable marker): change nothing, exit 0.
@@ -9,8 +9,10 @@ import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { estopFile, readEstop, writeEstop } from './paperclip-ops-common.mjs';
 
-export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop';
+export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop/state';
 export const RELAY_BY = 'hub-relay';
+// The public state endpoint carries no reason (only stopped, corrupt, effective_expiry, server_time), and any extra field is ignored.
+export const HUB_STOP_REASON = 'hub-estop';
 const ALLOWED_HOSTS = new Set(['edge.joshsimpson.me', 'hub.joshsimpson.me']);
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -60,7 +62,6 @@ export function decideRelay({ hub, marker, nowMs = Date.now() }) {
     // Never overwrite an ACTIVE stop set by anyone else (writeEstop would relabel its `by`). An expired marker is inert
     // (readEstop treats it as inactive), so it must not block a new hub stop.
     if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
-    const text = sanitiseReason(hub.reason) || (hub.corrupt === true ? 'hub state corrupt' : 'stopped');
     const expMs = hub.effective_expiry ? Date.parse(String(hub.effective_expiry)) : NaN;
     const expiresAt = Number.isFinite(expMs) && expMs > nowMs ? new Date(expMs).toISOString() : null;
     if (marker?.exists && marker.active && marker.by === RELAY_BY) {
@@ -69,7 +70,7 @@ export function decideRelay({ hub, marker, nowMs = Date.now() }) {
       const stronger = current !== null && current !== undefined && (expiresAt === null || Date.parse(expiresAt) > current);
       if (!stronger) return { action: 'none', reason: 'already_mirrored' };
     }
-    return { action: 'stop', reason: `hub-estop: ${text}`.slice(0, 200), expiresAt };
+    return { action: 'stop', reason: HUB_STOP_REASON, expiresAt };
   }
   if (!marker?.exists) return { action: 'none', reason: 'no_local_marker' };
   if (marker.by !== RELAY_BY) return { action: 'none', reason: marker.by === null ? 'marker_unreadable' : 'local_stop_not_ours' };

@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: read # archive candidates list closed PRs (read-only, F114)
   actions: read # read last week's artifact for the nudge state (B7 F80)
 jobs:
   weekly:
@@ -32,6 +33,41 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
         run: bash registry/weekly.sh registry-weekly-out
+      - name: Archive candidates report (read-only, F114)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Lists only. No deletion, no extra secrets: the default token reads branches, commits and PRs of this repo.
+          # A failed read must show as a failure marker, never as "none".
+          set -uo pipefail
+          mkdir -p registry-weekly-out
+          fail=0
+          pr_shape='[.[] | select(.head.repo.full_name == $repo) | {number, state, merged_at, closed_at, head: {ref: .head.ref, repo: {full_name: .head.repo.full_name}}, labels: [.labels[] | {name}]}]'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" \
+            | jq -c --arg repo "$GITHUB_REPOSITORY" "$pr_shape" | jq -s 'add // []' > "$RUNNER_TEMP/prs.json" || fail=1
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            | jq -c --arg repo "$GITHUB_REPOSITORY" "$pr_shape" | jq -s 'add // []' > "$RUNNER_TEMP/open-prs.json" || fail=1
+          gh api --paginate "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
+            --jq '[.[] | {name: .name, protected: .protected, sha: .commit.sha}]' | jq -s 'add // []' > "$RUNNER_TEMP/branch-list.json" || fail=1
+          if [ "$fail" = 1 ]; then
+            echo "ARCHIVE CANDIDATES UNAVAILABLE: a GitHub read failed; no list produced." | tee -a "$GITHUB_STEP_SUMMARY" > registry-weekly-out/archive_candidates.txt
+            exit 0
+          fi
+          jq -s 'add' "$RUNNER_TEMP/prs.json" "$RUNNER_TEMP/open-prs.json" > "$RUNNER_TEMP/all-prs.json"
+          # Tip commit date for each branch that has a PR of ours (bounded to 300 read-only calls).
+          jq -c --slurpfile prs "$RUNNER_TEMP/all-prs.json" '($prs[0] | map(.head.ref)) as $refs | [.[] | select(.name as $n | $refs | index($n))] | .[0:300] | .[]' \
+            "$RUNNER_TEMP/branch-list.json" > "$RUNNER_TEMP/with-pr.jsonl"
+          : > "$RUNNER_TEMP/dated.jsonl"
+          while IFS= read -r row; do
+            sha=$(printf '%s' "$row" | jq -r .sha)
+            date=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq '.commit.committer.date' 2>/dev/null || true)
+            printf '%s' "$row" | jq -c --arg d "$date" '{name, protected, lastCommitDate: (if $d == "" then null else $d end)}' >> "$RUNNER_TEMP/dated.jsonl"
+          done < "$RUNNER_TEMP/with-pr.jsonl"
+          jq -s '.' "$RUNNER_TEMP/dated.jsonl" > "$RUNNER_TEMP/branches.json"
+          python3 -B registry/archive_candidates.py --branches "$RUNNER_TEMP/branches.json" --prs "$RUNNER_TEMP/all-prs.json" \
+            --default-branch review-base --repo "$GITHUB_REPOSITORY" --format json > registry-weekly-out/archive_candidates.json || echo "ARCHIVE CANDIDATES SCRIPT FAILED" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B registry/archive_candidates.py --branches "$RUNNER_TEMP/branches.json" --prs "$RUNNER_TEMP/all-prs.json" \
+            --default-branch review-base --repo "$GITHUB_REPOSITORY" --format markdown >> "$GITHUB_STEP_SUMMARY" || echo "ARCHIVE CANDIDATES SCRIPT FAILED" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

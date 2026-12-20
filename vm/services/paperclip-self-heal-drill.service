@@ -1,0 +1,18 @@
+# EXAMPLE ONLY. Not installed. Merging this file changes nothing live.
+# Install and undo steps are in docs/self-heal-drills.md.
+[Unit]
+Description=Paperclip monthly self-healing practice drills (synthetic, no real key or connection is broken)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+# The hub token is read from a 0600 file; it is never put on the command line.
+Environment=EDGE_HUB_TOKEN_FILE=/run/paperclip-secrets/edge-hub-drill.token
+ExecStart=/usr/bin/node /opt/paperclip/scripts/self-heal-drill.mjs --run all-safe --results-dir /var/lib/paperclip-drills
+# Exit 1 means a drill failed; the result files and the journal hold the detail.
+SuccessExitStatus=1
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paperclip-drills

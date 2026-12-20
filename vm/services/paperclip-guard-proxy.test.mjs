@@ -740,6 +740,120 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
   assert.equal((await send(proxy, 'w'.repeat(32), '/api/heartbeat-runs/run-1/cancel')).status, 423);
 });
 
+test('board MCP paperclip_update_task to in_progress assigns the signed-in user when the task is unassigned', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = {
+    id: '91bc4b8c-cd13-4931-9ea9-649bff402fbd',
+    companyId: 'company',
+    status: 'todo',
+    assigneeAgentId: null,
+    assigneeUserId: null,
+  };
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.url === '/api/me' && req.headers.cookie === 'josh') {
+      return res.end(JSON.stringify({ actorType: 'user', userId: 'josh-user' }));
+    }
+    if (req.method === 'GET' && req.url === `/api/issues/${issue.id}`) {
+      return res.end(JSON.stringify(issue));
+    }
+    if (req.method === 'GET' && (
+      req.url === `/api/issues/${issue.id}/comments` || req.url === `/api/issues/${issue.id}/children`
+    )) {
+      return res.end('[]');
+    }
+    if (req.method !== 'GET') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks) || '{}') });
+    }
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh-user',
+    boardKey: '', automationKey: '', githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+
+  const mcpBody = {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_update_task',
+      arguments: {
+        companyId: '9ce3e1b6-321c-44a2-9d62-f9a2956dbf01',
+        taskId: issue.id,
+        requestId: '8d3f0b21-5c4e-4a92-8d3b-2e6f708193a4',
+        changes: { status: 'in_progress' },
+      },
+    },
+  };
+  const mcpRes = await fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+    method: 'POST',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify(mcpBody),
+  });
+  assert.equal(mcpRes.status, 200);
+  assert.deepEqual(writes.at(-1).body.params.arguments.changes, {
+    status: 'in_progress',
+    assigneeUserId: 'josh-user',
+  });
+
+  writes.length = 0;
+  issue.assigneeUserId = 'someone-else';
+  const assignedRes = await fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+    method: 'POST',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify(mcpBody),
+  });
+  assert.equal(assignedRes.status, 200);
+  assert.deepEqual(writes.at(-1).body.params.arguments.changes, { status: 'in_progress' });
+
+  writes.length = 0;
+  issue.assigneeUserId = null;
+  const restRes = await fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+    method: 'PATCH',
+    headers: { cookie: 'josh', 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'in_progress' }),
+  });
+  assert.equal(restRes.status, 200);
+  assert.deepEqual(writes.at(-1).body, { status: 'in_progress', assigneeUserId: 'josh-user' });
+});
+
+test('guard allows a setup-test comment with a full name and non-UMRN ids, and still masks a real UMRN', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { send, payloads } = await boardFixture(t, { boardUserId: 'josh' });
+  const cookie = 'josh';
+  const allowed = {
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_add_comment',
+      arguments: {
+        body: 'Setup test JOSA-1332 at Sunday 20 Dec 2026, 07:09 PM AWST. Signed in as Joshua Simpson. Port 3101. UUID a1234567-0000-0000-0000-000000000000.',
+      },
+    },
+  };
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(allowed)), 200);
+  assert.deepEqual(payloads.at(-1), allowed);
+
+  const blocked = {
+    method: 'tools/call',
+    params: {
+      name: 'paperclip_add_comment',
+      arguments: { body: 'Jane Citizen A1234567' },
+    },
+  };
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(blocked)), 200);
+  assert.match(JSON.stringify(payloads.at(-1)), /patient details removed/);
+});
+
 test('identity cache removes an expired entry on read', () => {
   let t = 1000;
   const c = createMeCache({ ttlMs: 10, now: () => t });
