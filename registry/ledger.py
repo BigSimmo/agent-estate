@@ -17,8 +17,8 @@ Commands (run from the repository root):
 
 The data file is registry/ledger/work.jsonl (one record per piece of work, sorted, deduplicated).
 Views: registry/views/ledger.md (for people) and registry/views/ledger.json (compact, for the Hub).
-Data and views live only on the separate `ledger` branch, written by the daily workflow; review-base
-holds the collector, its configuration and tests, never the harvested records.
+Data and views live in the private repo BigSimmo/system-ledger (its run.py drives this collector daily);
+review-base holds the collector, its configuration and tests, never the harvested records.
 Only titles, dates, places and task ids are kept: no diffs, bodies, mail, people or patient detail.
 """
 
