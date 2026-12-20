@@ -694,3 +694,77 @@ test('auto-file undo: a published copy removed before undo still restores the ar
   const filed = join(s.inbox, '.filed');
   assert.equal(readdirSync(join(filed, readdirSync(filed)[0])).includes('banana bread recipe.txt'), false);
 });
+
+const inoStr = f => statSync(f, { bigint: true }).ino.toString();
+const shaHex = b => createHash('sha256').update(b).digest('hex');
+function craftedJournal(s, { archivedText, occupyInbox }) {
+  const from = join(s.inbox, 'banana bread recipe.txt');
+  const to = join(s.lanes.personal, '2026-03-05 banana bread recipe.txt');
+  writeFileSync(to, 'SCREENED'); writeFileSync(`${to}.tags.json`, '{}');
+  const lines = [
+    { seq: 0, status: 'intent', from, to, sha256: shaHex('SCREENED'), sidecar: `${to}.tags.json`, sidecarSha256: shaHex('{}') },
+    { seq: 0, status: 'sidecar-written', ino: inoStr(`${to}.tags.json`) },
+    { seq: 0, status: 'published', ino: inoStr(to) },
+  ];
+  if (archivedText !== undefined) {
+    const dir = join(s.inbox, '.filed', 'x'); mkdirSync(dir, { recursive: true });
+    const archived = join(dir, 'banana bread recipe.txt'); writeFileSync(archived, archivedText);
+    lines.push({ seq: 0, status: 'archived', archived });
+  }
+  lines.push({ seq: 0, status: 'done' });
+  if (occupyInbox) writeFileSync(from, 'SOMETHING ELSE'); else unlinkSync(from);
+  const journal = join(s.root, 'j.jsonl');
+  writeFileSync(journal, lines.map(x => JSON.stringify(x)).join('\n') + '\n');
+  return { from, to, journal };
+}
+const undoCli = (s, journal) => cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--apply', '--json'], s.env);
+
+test('auto-file undo keeps the lane copy when the archived revision differs from what was screened', () => {
+  const s = inboxSetup();
+  const { from, to, journal } = craftedJournal(s, { archivedText: 'NEWER' });
+  const r = undoCli(s, journal); assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(from, 'utf8'), 'NEWER');
+  assert.equal(readFileSync(to, 'utf8'), 'SCREENED');
+  assert.match(JSON.parse(r.stdout).results[0].copy, /only copy/);
+  assert.ok(existsSync(`${to}.tags.json`));
+});
+
+test('auto-file undo keeps the lane copy when there is no archive and the inbox path is occupied', () => {
+  const s = inboxSetup();
+  const { from, to, journal } = craftedJournal(s, { occupyInbox: true });
+  const r = undoCli(s, journal); assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(from, 'utf8'), 'SOMETHING ELSE');
+  assert.equal(readFileSync(to, 'utf8'), 'SCREENED');
+});
+
+test('auto-file: replaying an old undo journal never removes a later filing (undone marker, then inode identity)', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j1 = `${s.plan}.undo.jsonl`;
+  assert.equal(undoCli(s, j1).status, 0);
+  // file the same thing again with a fresh plan and journal: same path, same bytes, same tags
+  const plan2 = join(s.root, 'plan2.json');
+  cli(AUTO, ['--inbox', s.inbox, '--out', plan2], s.env);
+  assert.equal(cli(AUTO, ['--apply', '--plan', plan2, '--inbox', s.inbox], s.env).status, 0);
+  assert.ok(existsSync(ban.to));
+  const replay = undoCli(s, j1);
+  assert.ok(JSON.parse(replay.stdout).results.every(x => x.status === 'skipped'));
+  assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`));
+  // even with the 'undone' lines stripped, inode identity protects the later filing
+  writeFileSync(j1, readFileSync(j1, 'utf8').split('\n').filter(l => !l.includes('"undone"')).join('\n'));
+  undoCli(s, j1);
+  assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`));
+});
+
+test('screen: rtf/html are refused; a marker split by markdown emphasis is still caught', () => {
+  const { root, env } = setup();
+  for (const ext of ['.rtf', '.html', '.xml']) {
+    const f = join(root, `notes${ext}`); writeFileSync(f, 'banana');
+    assert.equal(cli(SAVE, ['--title', 'Banana bread recipe', '--file', f], env).status, 1);
+  }
+  const md = join(root, 'notes.md'); writeFileSync(md, 'Contact M**R**N 12345');
+  const r = cli(SAVE, ['--title', 'Banana bread recipe', '--file', md], env);
+  assert.equal(r.status, 1); assert.doesNotMatch(r.stdout + r.stderr, /12345/);
+});

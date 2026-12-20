@@ -9,7 +9,7 @@
 //   node auto-file.mjs --undo <journal.jsonl> --inbox <folder> --config <lanes.json> [--apply]
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, linkSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, linkSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,7 @@ import { SaveRefusal, planSave } from './save-lib.mjs';
 import { defaultConfigPath, inspectFile, loadLanesConfig, sidecarContent, sidecarOf } from './save-this.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
+const inoOf = file => statSync(file, { bigint: true }).ino.toString();
 const hashFile = file => { try { return sha(readFileSync(file)); } catch { return null; } };
 
 // Same item for plan and apply. Only files whose contents can be read and checked (source and patient markers) are
@@ -136,29 +137,41 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, now } = {}) {
       const sc = sidecars[i];
       const r = { seq: i, status: 'refused' };
       log({ seq: i, status: 'intent', from: path.resolve(e.from), to: sc.to, sha256: e.sha256, sidecar: sc.sidecar, sidecarSha256: sc.sha256 });
+      // Sidecar first, then the copy: a copy never exists without its tags (noIndex for work). Each create is
+      // exclusive, and its identity (inode) is journalled so undo can only ever remove what this apply created.
       try {
         mkdirSync(path.dirname(sc.to), { recursive: true });
+        writeFileSync(sc.sidecar, sc.content, { flag: 'wx' });
+        log({ seq: i, status: 'sidecar-written', ino: inoOf(sc.sidecar) });
+      } catch (err) { r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; log({ seq: i, status: 'refused', reason: r.reason }); return r; }
+      try {
         writeFileSync(sc.to, sc.bytes, { flag: 'wx' });
-      } catch (err) { r.reason = `publish-failed:${err.code ?? 'error'}`; log({ seq: i, status: 'refused', reason: r.reason }); return r; }
-      log({ seq: i, status: 'published' });
-      try { writeFileSync(sc.sidecar, sc.content, { flag: 'wx' }); log({ seq: i, status: 'sidecar-written' }); } catch (err) { r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; }
+        log({ seq: i, status: 'published', ino: inoOf(sc.to) });
+      } catch (err) {
+        r.reason = `publish-failed:${err.code ?? 'error'}`;
+        try { unlinkSync(sc.sidecar); log({ seq: i, status: 'sidecar-removed' }); } catch { /* reported by undo */ }
+        log({ seq: i, status: 'refused', reason: r.reason }); return r;
+      }
       try {
         const archived = path.join(archiveDir, path.basename(e.from));
         if (existsSync(archived)) throw Object.assign(new Error('archive-name-taken'), { code: 'EEXIST' });
         renameSync(e.from, archived);
-        log({ seq: i, status: 'archived', archived });
+        const same = hashFile(archived) === e.sha256;
+        log({ seq: i, status: 'archived', archived, sameAsPublished: same });
         r.archived = archived;
-      } catch (err) { r.reason = r.reason ?? `source-kept-in-inbox:${err.code ?? 'error'}`; }
-      r.status = r.reason?.startsWith('sidecar-write-failed') ? 'refused' : 'done';
+        r.status = 'done';
+        if (!same) r.note = 'inbox held a newer revision: it is archived as well, the lane holds the screened one';
+      } catch (err) { r.status = 'partial'; r.reason = `published but source kept in inbox:${err.code ?? 'error'}`; }
       log({ seq: i, status: r.status, ...(r.reason ? { reason: r.reason } : {}) });
       return r;
     });
   } finally { closeSync(fd); }
 }
 
-// Undoes one apply from its journal, newest first. Only artifacts the journal records as created by that apply
-// (published copy, sidecar) are ever removed, and only if they still match their recorded digest. The archived source
-// is renamed back if the inbox path is free; nothing is ever overwritten.
+// Undoes one apply from its journal, newest first. Only artifacts that this apply created (same path AND same inode
+// as journalled, unchanged content) are removed. The lane copy is removed only when its exact revision is still
+// recoverable from the inbox side (restored file or archive with the same digest). Completed entries are journalled as
+// 'undone', so replaying a journal never touches a later filing.
 export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
   if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
   const real = p => { const abs = path.resolve(p); try { return realpathSync(abs); } catch { return abs; } };
@@ -171,49 +184,53 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
     if (!l || !Number.isInteger(l.seq)) continue;
     if (l.status === 'intent') { if (bySeq.has(l.seq)) throw new Error('journal-duplicate-seq'); bySeq.set(l.seq, { rec: l }); continue; }
     const st = bySeq.get(l.seq); if (!st) continue;
-    if (l.status === 'published') st.published = true;
-    if (l.status === 'sidecar-written') st.sidecar = true;
+    if (l.status === 'published') st.copyIno = l.ino;
+    if (l.status === 'sidecar-written') st.sidecarIno = l.ino;
+    if (l.status === 'sidecar-removed') st.sidecarIno = undefined;
     if (l.status === 'archived' && typeof l.archived === 'string') st.archived = l.archived;
+    if (l.status === 'undone') st.undone = true;
   }
   const resolvedInbox = real(inbox);
   const filedRoot = path.join(resolvedInbox, '.filed');
+  const owned = (file, ino) => { try { const x = lstatSync(file, { bigint: true }); return x.isFile() && typeof ino === 'string' && x.ino.toString() === ino; } catch { return false; } };
   const out = [];
   for (const [seq, st] of [...bySeq.entries()].sort((x, y) => y[0] - x[0])) {
     const rec = st.rec;
     const r = { seq, status: 'planned' };
     try {
       if (typeof rec.from !== 'string' || typeof rec.to !== 'string' || typeof rec.sha256 !== 'string') throw new Error('bad-entry');
-      if (!st.published) { r.status = 'skipped'; r.reason = 'not-created-by-this-apply'; out.push(r); continue; }
+      if (st.undone) { r.status = 'skipped'; r.reason = 'already-undone'; out.push(r); continue; }
+      if (!st.copyIno && !st.sidecarIno) { r.status = 'skipped'; r.reason = 'not-created-by-this-apply'; out.push(r); continue; }
       if (real(path.dirname(rec.from)) !== resolvedInbox) throw new Error('source-not-in-inbox');
       if (!roots.some(root => inside(root, real(rec.to)))) throw new Error('target-outside-lane-roots');
       if (rec.sidecar !== sidecarOf(rec.to)) throw new Error('bad-sidecar-path');
       if (st.archived && !inside(filedRoot, real(st.archived))) throw new Error('archive-outside-inbox');
-      // Each owned artifact is handled on its own: a missing copy does not block restoring the archive or the sidecar.
-      let bytes = null;
-      let tst = null; try { tst = lstatSync(rec.to); } catch { /* copy already gone */ }
-      if (tst) {
-        if (!tst.isFile()) throw new Error('target-not-regular-file');
-        bytes = readFileSync(rec.to);
-        if (sha(bytes) !== rec.sha256) throw new Error('target-changed');
-      }
+      const copyOwned = owned(rec.to, st.copyIno);
+      if (copyOwned && hashFile(rec.to) !== rec.sha256) throw new Error('target-changed');
+      if (existsSync(rec.to) && st.copyIno && !copyOwned) r.copy = 'kept: not the file this apply created';
       const haveArchive = Boolean(st.archived && existsSync(st.archived));
-      r.copy = bytes ? 'present' : 'already-gone';
-      r.action = haveArchive ? 'restore from archive' : bytes ? 'restore from copy' : 'nothing to restore';
+      r.action = haveArchive ? 'restore from archive' : copyOwned ? 'restore from copy' : 'nothing to restore';
       if (apply) {
-        // No-clobber restore: link() and exclusive create both fail if the inbox path is taken, so both revisions stay.
-        let restored = false;
+        let restoredSha = null;
         try {
-          if (haveArchive) { linkSync(st.archived, rec.from); unlinkSync(st.archived); restored = true; }
-          else if (bytes) { writeFileSync(rec.from, bytes, { flag: 'wx' }); restored = true; }
+          if (haveArchive) { linkSync(st.archived, rec.from); unlinkSync(st.archived); restoredSha = hashFile(rec.from); }
+          else if (copyOwned) { writeFileSync(rec.from, readFileSync(rec.to), { flag: 'wx' }); restoredSha = rec.sha256; }
         } catch (err) { if (err.code !== 'EEXIST') throw err; r.note = haveArchive ? 'inbox path occupied: archive kept' : 'inbox path occupied'; }
-        r.restored = restored;
-        if (bytes) unlinkSync(rec.to);
+        r.restored = restoredSha !== null;
+        if (copyOwned) {
+          // Remove the lane copy only if its exact revision survives on the inbox side.
+          const recoverable = restoredSha === rec.sha256 || (haveArchive && existsSync(st.archived) && hashFile(st.archived) === rec.sha256);
+          if (recoverable) { unlinkSync(rec.to); r.copy = 'removed'; } else r.copy = 'kept: only copy of the screened revision';
+        }
         r.status = 'undone';
       }
-      if (st.sidecar && existsSync(rec.sidecar) && lstatSync(rec.sidecar).isFile()) {
-        if (sha(readFileSync(rec.sidecar, 'utf8')) !== rec.sidecarSha256) r.sidecar = 'kept: changed';
+      if (st.sidecarIno && existsSync(rec.sidecar)) {
+        if (!owned(rec.sidecar, st.sidecarIno)) r.sidecar = 'kept: not created by this apply';
+        else if (sha(readFileSync(rec.sidecar, 'utf8')) !== rec.sidecarSha256) r.sidecar = 'kept: changed';
+        else if (r.copy?.startsWith('kept: only copy')) r.sidecar = 'kept: copy kept';
         else if (apply) { unlinkSync(rec.sidecar); r.sidecar = 'removed'; } else r.sidecar = 'would remove';
       }
+      if (apply && r.status === 'undone') appendFileSync(journal, JSON.stringify({ seq, status: 'undone' }) + '\n');
     } catch (e) { r.status = 'refused'; r.reason = e.message; }
     out.push(r);
   }
@@ -246,7 +263,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
       const res = applyPlan(plan, lanes, { inbox: v.inbox, journal });
       out(JSON.stringify({ mode: 'apply', journal, results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason, sourceRemoved: r.sourceRemoved })) }));
       out(`Undo: node auto-file.mjs --undo ${journal} --inbox <same inbox> --config <lanes.json> --apply`);
-      return res.some(r => r.status === 'refused') ? 1 : 0;
+      return res.some(r => r.status === 'refused' || r.status === 'partial') ? 1 : 0;
     } catch (e) { err(`refused: ${e.message}`); return 1; }
   }
   if (!v.inbox || !existsSync(v.inbox) || !statSync(v.inbox).isDirectory()) { err('error: --inbox must be an existing folder'); return 2; }

@@ -8,11 +8,11 @@
 //   `cloud` is a folder (e.g. a synced cloud-drive folder) or a JSON array of {path|name,size,md5|md5Checksum}.
 // Usage: node sync-check.mjs [--config F] [--reports-dir D]
 // Exit: 0 no differences, 1 differences found, 2 bad or missing config, 3 error.
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { arg, runCli, writePrivate } from './listing.mjs';
+import { arg, runCli } from './listing.mjs';
 import { compare, localListing } from './copy-verify.mjs';
 
 export function defaultConfigPath(env = process.env, platform = process.platform, home = homedir()) {
@@ -62,9 +62,17 @@ export async function runSyncCheck(pairs, { reportsDir, now = new Date() } = {})
   const report = { check: 'sync-check', ranAt: now.toISOString(), status: bad ? 'DIFFERENCES' : err ? 'ERROR' : 'IN-SYNC', pairs: results };
   let reportFile = null;
   if (reportsDir) {
+    // Reports never go inside a compared folder (resolved paths), and never overwrite an existing file.
+    const realOf = p => { let cur = resolve(p); const tail = []; while (!existsSync(cur)) { const up = dirname(cur); if (up === cur) break; tail.unshift(cur.slice(up.length).replace(/^[\\/]/, '')); cur = up; } return join(realpathSync(cur), ...tail); };
+    const within = (root, p) => { const rel = relative(root, p); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)); };
+    const target = realOf(reportsDir);
+    for (const p of pairs) for (const root of [p.pc, p.cloud]) {
+      if (typeof root === 'string' && existsSync(root) && within(realOf(root), target)) throw new Error('reports-dir-inside-compared-folder');
+    }
     mkdirSync(reportsDir, { recursive: true });
     reportFile = join(reportsDir, `sync-check-${now.toISOString().replace(/[:.]/g, '-')}.json`);
-    writePrivate(reportFile, report);
+    writeFileSync(reportFile, JSON.stringify(report, null, 2), { mode: 0o600, flag: 'wx' });
+    try { chmodSync(reportFile, 0o600); } catch { /* Windows: profile ACLs apply */ }
   }
   return { report, reportFile, exitCode: bad ? 1 : err ? 3 : 0 };
 }

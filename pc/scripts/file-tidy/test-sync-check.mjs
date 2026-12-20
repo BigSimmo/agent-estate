@@ -92,3 +92,17 @@ test('CLI: exit 2 without config, 0 when in sync, report written beside config, 
   assert.equal(readdirSync(join(d, 'reports')).length, 1);
   rmSync(d, { recursive: true, force: true });
 });
+
+test('reports never go inside a compared folder and never overwrite an existing file', async () => {
+  const pc = tmp(), cloud = tmp(), rep = tmp();
+  for (const d of [pc, cloud]) put(d, 'a.txt', 'same');
+  const before = snapshot(pc);
+  await assert.rejects(runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: join(pc, 'reports') }), /reports-dir-inside-compared-folder/);
+  await assert.rejects(runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: cloud }), /reports-dir-inside-compared-folder/);
+  assert.equal(snapshot(pc), before);
+  const now = new Date('2026-12-20T00:00:00Z');
+  const first = await runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: rep, now });
+  writeFileSync(first.reportFile, 'KEEP');
+  await assert.rejects(runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: rep, now }), /EEXIST/);
+  assert.equal(readFileSync(first.reportFile, 'utf8'), 'KEEP');
+});
