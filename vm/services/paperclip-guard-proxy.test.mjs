@@ -836,7 +836,7 @@ test('guard allows a setup-test comment with a full name and non-UMRN ids, and s
     params: {
       name: 'paperclip_add_comment',
       arguments: {
-        body: 'Setup test JOSA-1332 at Sunday 20 Dec 2026, 07:09 PM AWST. Signed in as Joshua Simpson. Port 3101. UUID a1234567-0000-0000-0000-000000000000.',
+        body: 'Setup test JOSA-1332 at Sunday 20 Dec 2026, 07:09 PM AWST. Signed in as Joshua Simpson. Port 3101. UUID a1234567-0000-4000-8000-000000000000.',
       },
     },
   };

@@ -43,6 +43,7 @@ const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const adoptBinding = (lease) => sha(JSON.stringify(['adopt-v1', lease.runId, lease.agentId, lease.agentSlug, lease.issueId]));
 const QUEUE_UNCLAIMED = {
   status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
   summary: 'queue_unclaimed: worker unavailable before claim',
@@ -311,6 +312,13 @@ export class LeaseStore {
       } else if (version !== 1) throw new Error('invalid remote run ledger version');
       const identity = db.prepare('SELECT id FROM ledger_identity').get()?.id;
       if (!isDigest(identity) || (marked && marked !== identity)) throw new Error('remote run ledger mismatch');
+      // Adoptable leased runs (restart without killing running jobs). Added without a user_version bump so an
+      // older binary still opens the ledger and simply ignores this table (it then fences the leases, as before).
+      // Keyed by sha256(runId); holds the run-token hash only, never the token or the run's env. Agent and issue
+      // identity stay in the JSON lease; the row keeps only a digest binding them, so no raw text enters SQLite.
+      db.exec(`CREATE TABLE IF NOT EXISTS adoptable_runs (id TEXT PRIMARY KEY, leaseId TEXT NOT NULL,
+        tokenHash TEXT NOT NULL, binding TEXT NOT NULL, timeoutMs INTEGER NOT NULL, deadlineAt INTEGER NOT NULL)
+        WITHOUT ROWID, STRICT`);
       const lookup = db.prepare('SELECT tokenHash, status, exitCode, outcomeKind FROM runs WHERE id = ?');
       if (legacyFences.size) {
         const migrate = db.prepare('INSERT OR IGNORE INTO runs VALUES (?, ?, ?, ?, ?)');
@@ -330,6 +338,9 @@ export class LeaseStore {
           SELECT ? WHERE (SELECT count(*) FROM runs) < ? ON CONFLICT(id) DO NOTHING`),
         finish: db.prepare(`UPDATE runs SET tokenHash = ?, status = ?, exitCode = ?, outcomeKind = ?
           WHERE id = ? AND status IS NULL`),
+        saveAdopt: db.prepare('INSERT OR REPLACE INTO adoptable_runs VALUES (?, ?, ?, ?, ?, ?)'),
+        dropAdopt: db.prepare('DELETE FROM adoptable_runs WHERE id = ?'),
+        listAdopt: db.prepare('SELECT * FROM adoptable_runs'),
       };
       return this.runLedger;
     } catch {
@@ -359,10 +370,32 @@ export class LeaseStore {
 
   finishRemoteRun(rec, status, exitCode, outcomeKind) {
     try {
-      return this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
+      const done = this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
+      if (done) this.dropAdoptable(sha(rec.runId));
+      return done;
     } catch {
       return false;
     }
+  }
+
+  // A leased remote run a restarted sidecar may adopt. Best effort: a missing row only means the run is fenced
+  // on restart (the pre-adoption behaviour). Boot re-validates every row against the lease and the ledger.
+  saveAdoptable(rec, lease) {
+    try {
+      this.openRunLedger().saveAdopt.run(sha(rec.runId), lease.leaseId, rec.tokenHash, adoptBinding(lease),
+        lease.timeoutMs, lease.deadlineAt);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  dropAdoptable(key) {
+    try { this.runLedger?.dropAdopt.run(key); } catch { /* boot validation still refuses a stale row */ }
+  }
+
+  listAdoptable() {
+    try { return this.runLedger?.listAdopt.all() ?? []; } catch { return []; }
   }
 
   getActiveLeases(now = Date.now()) {
@@ -415,6 +448,7 @@ export class LeaseStore {
         this.state.activeLeases[leaseId] = existing;
         throw err;
       }
+      if (stateId(existing.runId)) this.dropAdoptable(sha(existing.runId));
       this.recentRemoteRevocations.set(leaseId, revocation);
       if (this.recentRemoteRevocations.size > MAX_REMOTE_RUNS) {
         this.recentRemoteRevocations.delete(this.recentRemoteRevocations.keys().next().value);
@@ -431,6 +465,7 @@ export class LeaseStore {
     if (existing) {
       delete this.state.activeLeases[leaseId];
       this.persist();
+      if (existing.kind === 'remote_run' && stateId(existing.runId)) this.dropAdoptable(sha(existing.runId));
     }
     return existing || null;
   }
@@ -663,6 +698,36 @@ export function createLeaseSidecarServer(userOptions = {}) {
   loadQueueWaits();
   pruneQueueWaits(opts.nowFn());
 
+  // Adopt on boot: a restart keeps running remote jobs alive instead of failing them as lease_lost. Only a run
+  // whose lease is still live (unexpired, inside its deadline), whose saved record matches that lease, and whose
+  // ledger row is not terminal is rebuilt, as 'leased' with no env. The run id stays admitted in the ledger, so it
+  // cannot be registered or claimed a second time. Anything else keeps the fence-and-settle path. Queued runs
+  // were never persisted and stay fenced, as before.
+  let adoptedRuns = 0;
+  (function adoptLeasedRuns(now = opts.nowFn()) {
+    const rows = store.listAdoptable();
+    if (!rows.length) return;
+    const estopActive = readEstop(opts.estopFile).active;
+    for (const row of rows) {
+      const lease = store.getLease(row.leaseId);
+      let saved;
+      try { saved = isDigest(row.id) ? store.findRemoteRun(row.id) : undefined; } catch { saved = undefined; }
+      const adopt = !estopActive && lease?.kind === 'remote_run' && stateId(lease.runId) && sha(lease.runId) === row.id &&
+        adoptBinding(lease) === row.binding && lease.timeoutMs === row.timeoutMs && lease.deadlineAt === row.deadlineAt && isDigest(row.tokenHash) &&
+        saved && saved.status == null && lease.expiresAt > now && now < lease.deadlineAt &&
+        !remoteRuns.has(lease.runId) && remoteRuns.size < opts.maxRemoteRuns;
+      if (!adopt) { store.dropAdoptable(row.id); continue; }
+      remoteRuns.set(lease.runId, {
+        runId: lease.runId, agentId: lease.agentId, agentSlug: lease.agentSlug, issueId: lease.issueId,
+        tokenHash: row.tokenHash, status: 'leased', leaseId: lease.leaseId, exitCode: null, summary: '',
+        timeoutMs: lease.timeoutMs, queuedAt: null, queueWait: null, queueDeadline: null,
+        queueFence: new AbortController(), adopted: true, adoptSaved: true, updatedAt: now,
+      });
+      adoptedRuns++;
+    }
+    if (adoptedRuns) opts.log(`[sidecar] adopted ${adoptedRuns} leased remote run(s) after restart`);
+  })();
+
   // Raise exactly one task per held queue wait. The hold (alertedAt) starts only when Paperclip confirms the
   // task; a failed post leaves it unset so the next attempt retries, and an ambiguous outcome (timeout, reset,
   // 5xx) is reconciled against the issue list first so a created-but-unacknowledged task is not duplicated.
@@ -749,7 +814,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     try {
       return store.revokeLease(leaseId, reason);
     } finally {
-      // A restart dropped the live record: settle the ledger row so drain readiness does not count it forever.
+      // No live record (a restart could not adopt the run: no adoptable record, lease expired or past its
+      // deadline, or ESTOP): settle the ledger row so drain readiness does not count it forever.
       if (!shutdown.signal.aborted && lease?.kind === 'remote_run' && !rec) settleLostRemoteRun(lease.runId);
       if (!shutdown.signal.aborted && rec?.status === 'leased' && rec.leaseId === leaseId) {
         stopRun(rec, 'failed', 1, 'lease_lost');
@@ -758,7 +824,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
-  // A remote run whose live record is gone (a restart dropped it) still needs a terminal
+  // A remote run whose live record is gone (a restart did not adopt it) still needs a terminal
   // disposition, so the outcome is never lost and the run id stays fenced.
   function settleLostRemoteRun(runId) {
     if (!runId) return false;
@@ -1262,6 +1328,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (rec.issueId !== issue.id) queueWaits.delete(issue.id);
         persistQueueWaits();
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
+        // The slim restart record is saved on the worker's first heartbeat, not here: a heartbeat proves the worker
+        // holds the lease, so a crash between grant and hand-off never leaves an adopted run nobody is running.
+        // Until then the run counts in unadoptableRuns and a restart fences it (the pre-adoption behaviour).
+        rec.adoptSaved = false;
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
@@ -1627,10 +1697,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (method === 'GET' && pathname === '/worker-leases/drain-readiness') {
         const counts = { queued: 0, running: 0, terminalUncollected: unservedTerminal.size,
           activeLeases: Object.keys(store.state.activeLeases).length,
-          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow) };
+          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow),
+          // Leased runs whose adoptable record was not saved: a restart would fence them, so they block a restart.
+          unadoptableRuns: 0 };
         for (const rec of remoteRuns.values()) {
           if (rec.status === 'queued') counts.queued++;
-          else if (rec.status === 'leased') counts.running++;
+          else if (rec.status === 'leased') { counts.running++; if (rec.adoptSaved !== true) counts.unadoptableRuns++; }
           else counts.unknownRuns++; // Includes terminal runs whose durable write has not completed.
         }
         try {
@@ -1640,7 +1712,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const bootReconciliationPending = bootPending();
         res.setHeader('Cache-Control', 'no-store');
         return sendJson(res, 200, {
-          ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts,
+          ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts, adoptedRuns,
           lastSkipReasons: { ...lastSkipReasons, counts: { ...lastSkipReasons.counts } },
           sidecarIdle: inFlightAdmissions === 0 && !bootReconciliationPending && Object.values(counts).every((n) => n === 0),
         });
@@ -1668,7 +1740,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           revokedLeases: { ...store.state.revokedLeases, ...Object.fromEntries(store.recentRemoteRevocations) },
           pcClaimsCloudAgents: opts.pcClaimsCloudAgents,
           ...(!opts.remoteRunsOnly && { legacyClaimHolds: store.state.legacyClaimHolds }),
-          lastPoll,
+          lastPoll, adoptedRuns,
         });
       }
 
@@ -1739,7 +1811,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (existing.kind === 'remote_run') {
             const run = remoteRuns.get(existing.runId);
             if (run?.status !== 'leased' || run.leaseId !== leaseId) {
-              // The live run record is gone (a restart dropped it). Fence the renewal, but keep the
+              // No live run record (a restart that could not adopt it, see adoptLeasedRuns). Fence the renewal, but keep the
               // lease and the unknown run visible: a force-release must still be able to settle the
               // run durably, and the drain must keep reporting the seat as not idle.
               if (run && (!run.outcomeKind || run.leaseId !== leaseId)) {
@@ -1749,6 +1821,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           const updated = store.touchLease(leaseId, opts.ttlMs, now);
+          if (existing.kind === 'remote_run') {
+            const run = remoteRuns.get(existing.runId);
+            // First heartbeat = confirmed hand-off: now save the slim restart record (no env, no raw token).
+            if (run && run.adoptSaved !== true) {
+              run.adoptSaved = store.saveAdoptable(run, updated);
+              if (!run.adoptSaved) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run (counted in unadoptableRuns)');
+            }
+          }
           return sendJson(res, 200, { ok: true, lease: updated });
         });
       }

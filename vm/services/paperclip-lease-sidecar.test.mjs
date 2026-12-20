@@ -184,6 +184,12 @@ const register = (call, slug, runId) => {
 };
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
 const runStatus = (call, id) => call('GET', `/remote-runs/${id}`, { token: 'codex' });
+// Simulates a run leased by a sidecar that wrote no adoptable record (the version before adopt-on-boot), so the
+// restart genuinely loses the live record and the fence-and-settle path still applies.
+const forgetAdoptable = (stateFile) => {
+  const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+  try { db.exec('DELETE FROM adoptable_runs'); } finally { db.close(); }
+};
 
 test('remote registration requires durable state even when using the server factory', async () => {
   await withSidecar({ stateFile: null }, async (call) => {
@@ -402,6 +408,7 @@ test('restart fences heartbeats for remote leases whose run record was lost', as
       await register(call, 'codex', 'restart');
       leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
     });
+    forgetAdoptable(opts.stateFile);
     await withSidecar(opts, async (call) => {
       assert.equal((await runStatus(call, 'restart')).status, 404);
       assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
@@ -717,6 +724,7 @@ test('force-release after restart durably settles the persisted lease', async ()
       assert.equal((await register(call, 'codex', runId)).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
     });
+    forgetAdoptable(opts.stateFile);
     await withSidecar(opts, async (call) => {
       assert.equal((await runStatus(call, runId)).status, 404);
       const forceRelease = () => call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId } });
@@ -802,6 +810,7 @@ test('a heartbeat fence on a lost run leaves it settleable by a later force-rele
       await register(call, 'codex', 'lost-run');
       leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
     });
+    forgetAdoptable(stateFile);
     await withSidecar({ stateFile }, async (call) => {
       // The live run record is gone after the restart: the renewal is fenced.
       assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
@@ -833,6 +842,7 @@ test('restart refuses to renew a saved remote lease without its live run and ret
       assert.deepEqual(backwards.json.lease, renewed.json.lease);
       assert.deepEqual(readFileSync(stateFile), before);
     });
+    forgetAdoptable(stateFile);
     await withSidecar(opts, async call => {
       assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'pc-key', body: {} })).status, 409);
       assert.equal((await register(call, 'codex', 'restart-hb')).status, 409);
@@ -1024,7 +1034,7 @@ test('drain distinguishes queued, leased and terminal results before the shim re
       assert.equal(status, 200);
       assert.deepEqual(json, {
         ok: true, admission: 'unknown', inFlightAdmissions: 0, bootReconciliationPending: false,
-        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0,
+        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0, unadoptableRuns: 0, adoptedRuns: 0,
         sidecarIdle: false, lastSkipReasons: { at: null, counts: {} }, ...expected,
       });
     };
@@ -1032,6 +1042,9 @@ test('drain distinguishes queued, leased and terminal results before the shim re
     await register(call, 'hermes-cloud', 'r-drain');
     await snapshot({ queued: 1 });
     const { json: { lease } } = await poll(call, 'cloud-key');
+    // Granted but not yet confirmed by a heartbeat: a restart would fence it (unadoptable).
+    await snapshot({ running: 1, activeLeases: 1, unadoptableRuns: 1 });
+    assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
     await snapshot({ running: 1, activeLeases: 1 });
     await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
       token: 'cloud-key', body: { exitCode: 0, summary: 'synthetic result' },
@@ -1643,6 +1656,7 @@ test('an orphaned remote lease settles its ledger row after a restart, and stays
       await register(call, 'codex', 'orphan');
       leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
     });
+    forgetAdoptable(opts.stateFile);
     await withSidecar(opts, async (call) => {
       assert.ok((await drain(call)).json.unknownRuns > 0, 'the restart leaves an unsettled run');
       now += 24 * 60 * 60 * 1000; // past the lease TTL
@@ -1709,4 +1723,227 @@ test('PAPERCLIP_OPENCLAW_LOCAL_WIP raises the openclaw-local limit; bad values k
   } finally {
     if (prev === undefined) delete process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP; else process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = prev;
   }
+});
+
+// Adopt on boot: a sidecar restart keeps a live leased run instead of failing it as lease_lost.
+const adoptableRows = (stateFile) => {
+  const db = new DatabaseSync(`${stateFile}.runs.sqlite`, { readOnly: true });
+  try { return db.prepare('SELECT * FROM adoptable_runs').all().map((row) => ({ ...row })); } finally { db.close(); }
+};
+const runKey = (runId) => createHash('sha256').update(runId).digest('hex');
+const RAW_RUN_TOKEN = 'synthetic-run-token-adopt-7f3a9c';
+const tokenAgent = async (token) => ({ agentId: token === RAW_RUN_TOKEN ? 'codex' : token });
+
+test('restart adopts a fresh leased run: heartbeat and completion succeed, the record is removed and the run is not re-claimed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-fresh';
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now, verifyRunToken: tokenAgent };
+  const registerRaw = (call) => {
+    registeredRuns.set(runId, 'codex');
+    return call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } });
+  };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await registerRaw(call)).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+      const rows = adoptableRows(stateFile);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, runKey(runId));
+      assert.equal(rows[0].leaseId, leaseId);
+      assert.equal(rows[0].tokenHash, runKey(RAW_RUN_TOKEN));
+    });
+    // Persisted state never holds the raw run token or the run's env.
+    assert.doesNotMatch(readFileSync(stateFile, 'utf8'), new RegExp(RAW_RUN_TOKEN));
+    assert.doesNotMatch(readFileSync(`${stateFile}.runs.sqlite`, 'latin1'), new RegExp(`${RAW_RUN_TOKEN}|PAPERCLIP_|codex`));
+    now += 60_000;
+    await withSidecar(opts, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      const readiness = (await drain(call)).json;
+      assert.equal(readiness.adoptedRuns, 1);
+      assert.equal(readiness.running, 1);
+      assert.equal(readiness.unknownRuns, 0);
+      assert.equal(readiness.sidecarIdle, false);
+      const status = await call('GET', `/remote-runs/${runId}`, { token: RAW_RUN_TOKEN });
+      assert.equal(status.status, 200);
+      assert.equal(status.json.status, 'leased');
+      assert.equal((await call('GET', `/remote-runs/${runId}`, { token: 'codex' })).status, 403);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+      // No double execution: the adopted run is neither offered to a worker nor admitted again.
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+      assert.equal((await registerRaw(call)).json.status, 'leased');
+      const done = await call('POST', `/worker-leases/${leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0, summary: 'synthetic adopted result' },
+      });
+      assert.equal(done.status, 200);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      const outcome = await call('GET', `/remote-runs/${runId}`, { token: RAW_RUN_TOKEN });
+      assert.equal(outcome.json.status, 'done');
+      assert.equal(outcome.json.exitCode, 0);
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0, 'a completed run is never resurrected');
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 410);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('restart past the lease expiry does not adopt; the run is refused and fenced as before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now, ttlMs: 60_000 };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-expired')).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    now += 60_001;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await runStatus(call, 'adopt-expired')).status, 404);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'adopt-expired')).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a saved record that no longer matches its lease is not adopted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-deadline')).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    // Corrupt only the saved deadline record so it no longer matches the lease: refused.
+    const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try { db.prepare('UPDATE adoptable_runs SET deadlineAt = deadlineAt + 1').run(); } finally { db.close(); }
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a queued run is not adopted and stays fenced after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-queued')).status, 202);
+      assert.deepEqual(adoptableRows(stateFile), []);
+    });
+    await withSidecar({ stateFile }, async (call) => {
+      const readiness = (await drain(call)).json;
+      assert.equal(readiness.adoptedRuns, 0);
+      assert.equal(readiness.queued, 0);
+      assert.ok(readiness.unknownRuns > 0);
+      assert.equal((await runStatus(call, 'adopt-queued')).status, 404);
+      assert.equal((await register(call, 'codex', 'adopt-queued')).status, 409);
+      assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a run already terminal in the ledger is not adopted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-terminal';
+  try {
+    let leaseId;
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+      ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    });
+    // The ledger shows a terminal outcome while the lease and the adoptable row survived (an interrupted settle).
+    const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try {
+      db.prepare("UPDATE runs SET tokenHash = NULL, status = 'failed', exitCode = 1, outcomeKind = 'lease_lost' WHERE id = ?")
+        .run(runKey(runId));
+    } finally { db.close(); }
+    assert.equal(adoptableRows(stateFile).length, 1);
+    await withSidecar({ stateFile }, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0);
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      })).status, 409);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cancel, force-release and lease loss remove the adoptable record', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  try {
+    await withSidecar({ stateFile, nowFn: () => now, maxPcGlobalWip: 5, maxProjectWip: 5, maxRepoWip: 5 }, async (call) => {
+      const leases = {};
+      for (const id of ['rm-cancel', 'rm-force', 'rm-expire']) {
+        assert.equal((await register(call, 'codex', id)).status, 202);
+        leases[id] = (await poll(call, 'pc-key')).json.lease.leaseId;
+        assert.equal((await call('POST', `/worker-leases/${leases[id]}/heartbeat`, { token: 'pc-key' })).status, 200);
+      }
+      assert.equal(adoptableRows(stateFile).length, 3);
+      assert.equal((await call('POST', '/remote-runs/rm-cancel/cancel', { token: 'codex' })).json.status, 'cancelled');
+      assert.equal((await call('POST', '/admin/force-release', { token: 'pc-key', body: { leaseId: leases['rm-force'] } })).status, 200);
+      assert.deepEqual(adoptableRows(stateFile).map((row) => row.id), [runKey('rm-expire')]);
+      now += 24 * 60 * 60 * 1000;
+      await poll(call, 'pc-key'); // the claim scan revokes the expired lease
+      assert.deepEqual(adoptableRows(stateFile), []);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a leased run whose adoptable record could not be saved is reported in unadoptableRuns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-unsaved-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-unsaved';
+  const opts = { stateFile, verifyRunToken: tokenAgent };
+  await withSidecar(opts, async (call) => {
+    registeredRuns.set(runId, 'codex');
+    assert.equal((await call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } })).status, 202);
+    const breaker = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try { breaker.exec('DROP TABLE adoptable_runs'); } finally { breaker.close(); }
+    const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+    assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
+    const readiness = (await drain(call)).json;
+    assert.equal(readiness.running, 1);
+    assert.equal(readiness.unadoptableRuns, 1, 'a run a restart would fence blocks the relaxed restart check');
+    assert.equal(readiness.sidecarIdle, false);
+  });
+});
+
+test('a run whose worker never heartbeated is not saved for adoption: counted in unadoptableRuns and fenced on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-handoff-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-no-handoff')).status, 202);
+      assert.ok((await poll(call, 'pc-key')).json.lease);
+      // Granted but never confirmed by a heartbeat (e.g. the sidecar died before the worker got the lease).
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await drain(call)).json.unadoptableRuns, 1);
+    });
+    now += 1_000;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0, 'nothing to adopt: no slot is held by a run nobody holds');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

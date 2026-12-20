@@ -607,6 +607,10 @@ function hasLikelyName(text) {
 }
 
 const UUID_SHAPED_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/gi;
+// Same rule as paperclip-phi.mjs: a non-RFC UUID-shaped token whose first group is UMRN-shaped is not exempt.
+const RFC_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UMRN_SHAPED_GROUP_RE = /^[a-f]\d{7}-/i;
+const stripUuidIds = (text) => text.replace(UUID_SHAPED_RE, (id) => (UMRN_SHAPED_GROUP_RE.test(id) && !RFC_UUID_RE.test(id) ? id : " "));
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 
 function umrnMatchNearName(scanText, re) {
@@ -624,8 +628,11 @@ export function umrnNearName(text) {
   // Labelled UMRN/MRN stays visible even when the value is UUID-shaped. UUID and JOSA
   // exemptions apply only to the bare letter+7-digit check, matching paperclip-phi.mjs.
   if (umrnMatchNearName(input, LABELLED_UMRN_RE)) return true;
-  const bareText = input.replace(UUID_SHAPED_RE, " ").replace(JOSA_ID_RE, " ");
-  return umrnMatchNearName(bareText, BARE_UMRN_RE);
+  // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
+  // UMRN-headed non-RFC token, because keeping the token can change what the name window sees (review of PR 301).
+  const allStripped = input.replace(UUID_SHAPED_RE, " ").replace(JOSA_ID_RE, " ");
+  if (umrnMatchNearName(allStripped, BARE_UMRN_RE)) return true;
+  return umrnMatchNearName(stripUuidIds(input).replace(JOSA_ID_RE, " "), BARE_UMRN_RE);
 }
 
 /**

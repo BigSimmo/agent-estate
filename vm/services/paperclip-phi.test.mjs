@@ -96,6 +96,13 @@ test('real UMRN/MRN beside a name is still blocked, even next to a JOSA id or UU
   }
 });
 
+test('a non-RFC UUID-shaped token whose first group is UMRN-shaped does not hide a bare UMRN beside a name', () => {
+  for (const text of ['Name: Jane Citizen A1234567-0000-0000-0000-000000000000',
+    'Name: Jane Citizen a1234567-0000-4000-0000-000000000000', 'Name: Jane Citizen f7654321-1111-2222-3333-444444444444',
+    'Name: Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567']) {
+    assert.equal(checkPaperclipPhi(text).blocked, true, text);
+  }
+});
 test('non-UMRN numbers beside a full name are allowed (issue id, date, time, UUID, port, year)', () => {
   const name = 'Joshua Simpson';
   for (const text of [
@@ -107,8 +114,6 @@ test('non-UMRN numbers beside a full name are allowed (issue id, date, time, UUI
     `${name} 2026-12-20T11:09:00.000Z`,
     `${name} Sunday 20 December 2026 07:09 PM Perth`,
     `${name} a1234567-1234-4321-8abc-123456789abc`,
-    `${name} a1234567-0000-0000-0000-000000000000`,
-    `${name} a1234567-0000-4000-0000-000000000000`,
     `${name} 00000000-0000-0000-0000-000000000000`,
     `${name} port 3101`,
     `${name} year 2026`,
@@ -119,7 +124,7 @@ test('non-UMRN numbers beside a full name are allowed (issue id, date, time, UUI
       arguments: {
         companyId: '9ce3e1b6-321c-44a2-9d62-f9a2956dbf01',
         taskId: '3392d519-a932-4d69-b831-f4d3f8ee6f61',
-        requestId: 'a1234567-0000-0000-0000-000000000000',
+        requestId: 'a1234567-0000-4000-8000-000000000000',
         body: `Setup test JOSA-1332 at 2026-12-20 19:09 AWST. Signed in as ${name}. Port 3101.`,
       },
     },
