@@ -21,16 +21,6 @@
     "registry/agents",
     "registry/build.py"
    ]
-  },
-  {
-   "repo": "agent-estate",
-   "path": "registry/views/ledger.md",
-   "kind": "generated",
-   "watches": [
-    "registry/ledger.py",
-    "registry/ledger/sources.json",
-    "registry/agents"
-   ]
   }
  ]
 }

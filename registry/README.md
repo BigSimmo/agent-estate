@@ -160,12 +160,13 @@ One source of truth for every agent and every piece of work done on the system (
 - **Agents** come from this registry (`agents/`, `retired-agents/`). The ledger lists each one with its status, whether it is in Paperclip, its last recorded work and how much it did in the last 7 and 30 days. A name that did work but has no record is flagged under "Work by agents missing from the roster".
 - **Work** is collected automatically, so nothing depends on an agent remembering to log it:
   - every change that landed on the main branch of each repository in `ledger/sources.json` (merged pull requests and direct pushes; backup pushes are counted, not listed). Only the first-parent line is walked, so each landed change counts once;
-  - the ai-rules estate edit ledger (live PC, VM, cloud and Cloudflare changes);
+  - the ai-rules estate edit ledger (live PC, VM, cloud and Cloudflare changes). Each import replaces all earlier edit records, so an edit later rolled back or superseded drops out;
   - finished Paperclip tasks, from a Paperclip export written by a Paperclip-side job into `ledger/tasks.jsonl` (`python3 -B registry/ledger.py import-tasks EXPORT.json`). Until that job runs, task-only work shows as "none recorded".
 - **Who did it** is read from, in order: an `AUTHOR-AGENT:` line, the branch prefix (`duet/`, `codex/`, `antigravity/`, `claude/` ...), a `Claude-Session:` or `Co-Authored-By:` trailer, then the commit author name. Anything else is `unattributed`; dependabot, GitHub Actions and backup pushes are `automation`. Older agent work made under Josh's own account often shows as `unattributed`.
 - **Stored**: `ledger/work.jsonl` (one line per item: date, kind, place, title, agent, task ids). Titles only: no diffs, bodies, mail, people or patient detail; addresses, long numbers and token-like strings are removed and `check` refuses them.
 - **Views**: `views/ledger.md` for people, `views/ledger.json` (compact) for the Hub.
-- **Kept current** by `.github/workflows/system-ledger.yml` every day at 07:00 AWST, which commits only to the `ledger` branch (never `review-base`). The `ledger` branch is the live copy; the copy on `review-base` is the first fill. It reads private repos with `LEDGER_READ_TOKEN`, else `DOCS_READ_TOKEN` (Contents: read on every watched repo).
+- **Where the data lives**: only on the separate `ledger` branch (open `registry/views/ledger.md` there). `review-base` holds the collector, its configuration and tests, never the harvested records (this repo keeps runtime records out of the reviewed snapshot).
+- **Kept current** by `.github/workflows/system-ledger.yml` every day at 07:00 AWST, which commits only to the `ledger` branch (never `review-base`). Its first run fills everything back to `start` in `sources.json`. It reads private repos with `LEDGER_READ_TOKEN`, else `DOCS_READ_TOKEN` (Contents: read on every watched repo).
 
 | Command | Does |
 | --- | --- |

@@ -17,6 +17,8 @@ Commands (run from the repository root):
 
 The data file is registry/ledger/work.jsonl (one record per piece of work, sorted, deduplicated).
 Views: registry/views/ledger.md (for people) and registry/views/ledger.json (compact, for the Hub).
+Data and views live only on the separate `ledger` branch, written by the daily workflow; review-base
+holds the collector, its configuration and tests, never the harvested records.
 Only titles, dates, places and task ids are kept: no diffs, bodies, mail, people or patient detail.
 """
 
@@ -314,7 +316,8 @@ def paperclip_roster_ids(registry: Path = REGISTRY) -> dict[str, str]:
 
 # ---------------------------------------------------------------- store
 
-def load_work(path: Path = WORK) -> list[dict]:
+def load_work(path: Path | None = None) -> list[dict]:
+    path = path or WORK
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -322,7 +325,7 @@ def load_work(path: Path = WORK) -> list[dict]:
 
 def load_all() -> list[dict]:
     """Everything for the views: repo and edit records plus finished tasks, in date order."""
-    return sorted(load_work(WORK) + load_work(TASKS), key=lambda r: (r["date"], r["id"]))
+    return sorted(load_work() + load_work(TASKS), key=lambda r: (r["date"], r["id"]))
 
 
 def validate(records: list[dict]) -> list[str]:
@@ -349,7 +352,8 @@ def validate(records: list[dict]) -> list[str]:
     return errors
 
 
-def save_work(records: list[dict], path: Path = WORK) -> None:
+def save_work(records: list[dict], path: Path | None = None) -> None:
+    path = path or WORK
     merged: dict[str, dict] = {}
     for rec in records:
         merged[rec["id"]] = rec  # later records win (fresh harvest replaces an older copy)
@@ -512,7 +516,10 @@ def cmd_import_edits(args) -> int:
     else:
         lines = Path(src).read_text(encoding="utf-8").splitlines()
     edits = records_from_edits(lines)
-    save_work(load_work() + edits)
+    # The source file is complete, so it replaces every earlier edit record: an edit later marked
+    # rolled_back or superseded drops out instead of lingering from an older import.
+    kept = [r for r in load_work() if r["kind"] != "edit"]
+    save_work(kept + edits)
     print(f"estate edits: {len(edits)} records")
     return 0
 
@@ -536,7 +543,7 @@ def cmd_view(args) -> int:
 
 
 def cmd_check(_args) -> int:
-    errors = validate(load_work(WORK)) + validate(load_work(TASKS))
+    errors = validate(load_work()) + validate(load_work(TASKS))
     roster = load_roster()
     for agent in BRANCH_AGENTS.values():
         if agent not in roster:

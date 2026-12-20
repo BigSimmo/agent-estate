@@ -94,6 +94,28 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(compact["unregistered"], ["mystery-bot"])
         self.assertEqual(render_again(recs, roster), md)
 
+    def test_reimporting_edits_drops_ones_later_rolled_back(self):
+        import tempfile, pathlib
+        with tempfile.TemporaryDirectory() as tmp:
+            work, src = pathlib.Path(tmp) / "work.jsonl", pathlib.Path(tmp) / "edits.jsonl"
+            old_work = ledger.WORK
+            ledger.WORK = work
+            try:
+                pr = {"id": "x#1", "date": "2026-12-19T09:00:00+08:00", "kind": "pr", "where": "x", "ref": "#1",
+                      "title": "t", "agent": "codex", "tasks": []}
+                ledger.save_work([pr], work)
+                entry = {"id": "EE-9", "date_awst": "2026-12-19T10:00:00+08:00", "actor": "codex", "machine": "pc",
+                         "summary": "s", "task_ids": [], "status": "applied"}
+                src.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+                args = type("A", (), {"source": str(src), "via": "http"})
+                ledger.cmd_import_edits(args)
+                self.assertEqual({r["id"] for r in ledger.load_work(work)}, {"x#1", "edit:EE-9"})
+                src.write_text(json.dumps({**entry, "status": "rolled_back"}) + "\n", encoding="utf-8")
+                ledger.cmd_import_edits(args)
+                self.assertEqual({r["id"] for r in ledger.load_work(work)}, {"x#1"})
+            finally:
+                ledger.WORK = old_work
+
     def test_committed_ledger_is_valid_and_maps_name_real_agents(self):
         self.assertEqual(ledger.cmd_check(None), 0)
 
