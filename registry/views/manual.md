@@ -178,7 +178,8 @@ Credentials and renewals are shown as counts only.
 | Josh daily config and workspace backup | - | not checked |
 | trigger-prechecks | - | not checked |
 | Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness | - | not checked |
-| Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up) | - | not checked |
+| Agent Ops · Daily brief (codex Paperclip routine; writes morning-brief-<YYYY-MM-DD> on JOSA-839) | - | not checked |
+| Daily morning brief document on the 'Daily brief' issue (sweeper; retired 20 Dec 2026, replaced by the codex Daily brief routine) | paperclip-ops | not checked |
 | Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold | - | not checked |
 | Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed) | - | not checked |
 | Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED) | - | not checked |
