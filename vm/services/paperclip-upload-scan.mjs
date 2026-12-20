@@ -77,6 +77,17 @@ function pdfStrings(text) {
       }
       out.push(unescapePdfLiteral(text.slice(i + 1, j - 1)));
       i = j;
+    } else if (text[i] === '<' && text[i + 1] === '<') i += 2; // dictionary start, not a string
+    else if (text[i] === '<') {
+      // Hex string, e.g. <4A6F686E> Tj. Decoded so patient text written this way is still scanned.
+      const close = text.indexOf('>', i + 1);
+      if (close === -1) { i += 1; continue; }
+      const hex = text.slice(i + 1, close).replace(/\s+/g, '');
+      if (/^[0-9a-fA-F]*$/.test(hex)) {
+        const even = hex.length % 2 ? `${hex}0` : hex;
+        out.push(Buffer.from(even, 'hex').toString('latin1'));
+        i = close + 1;
+      } else i += 1;
     } else i += 1;
   }
   return out;

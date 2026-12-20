@@ -7,7 +7,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
-  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
+  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
@@ -524,29 +524,43 @@ export function createGuardProxyServer(userOptions = {}) {
     return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
   }
 
+  // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
+  // Returns the event list, or null when it could not be read (callers fail closed).
+  async function readIssueActivity(issueId, reqHeaders) {
+    const fwd = {};
+    if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
+    else {
+      if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
+      if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
+    }
+    const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+      `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
+    return res?.statusCode === 200
+      ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
+      : null;
+  }
+
   async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller, body) {
     let reason = terminalStatusRefusal(issue, requestedStatus);
     // G31: an agent (never automation) may move a cancelled/done issue back to an open status, with a reason.
-    // Closing it again still needs the [PROOF] checks above; a human's later status decision is checked as before.
+    // A board user's own cancelled/done decision still wins: the latest human status change is read
+    // first, and an unreadable activity log refuses the reopen (fail closed).
     if (reason === 'issue_terminal_status' && opts.agentReopen && caller.role === 'agent' &&
         REOPEN_TARGET_STATUSES.has(String(requestedStatus ?? '').toLowerCase()) && reopenReason(body)) {
+      const events = await readIssueActivity(issueId, reqHeaders);
+      if (events === null) {
+        return terminalStatusResponse(issueId, caller, 'issue_status_unverified', issue?.status, requestedStatus);
+      }
+      const human = latestHumanStatusChange(events);
+      if (human && TERMINAL_ISSUE_STATUSES.has(human.status)) {
+        return terminalStatusResponse(issueId, caller, 'human_terminal_status', issue?.status, requestedStatus);
+      }
       console.log(`[paperclip-guard-proxy] agent ${caller.agentId} reopened issue ${issueId} ` +
         `(${issue?.status} -> ${requestedStatus}) with a reason`);
       return null;
     }
     if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
-      // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
-      const fwd = {};
-      if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
-      else {
-        if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
-        if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
-      }
-      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-        `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
-      const events = res?.statusCode === 200
-        ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
-        : null;
+      const events = await readIssueActivity(issueId, reqHeaders);
       reason = terminalStatusRefusal(issue, requestedStatus, events);
     }
     return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;

@@ -768,6 +768,7 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const issue = { id: 'issue', companyId: 'company', status: 'done', assigneeAgentId: 'agent' };
   const writes = [];
+  let activity = [];
   const upstream = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = {};
@@ -777,7 +778,10 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
       writes.push(JSON.parse(Buffer.concat(chunks) || '{}'));
       body = issue;
     } else if (url.pathname === '/api/agents/me') body = { id: 'agent' };
-    else if (url.pathname === '/api/issues/issue/activity') body = [];
+    else if (url.pathname === '/api/issues/issue/activity') {
+      if (activity === null) res.statusCode = 500;
+      body = activity ?? {};
+    }
     else if (url.pathname === '/api/issues/issue') body = issue;
     else if (url.pathname.endsWith('/comments') || url.pathname.endsWith('/children')) body = [];
     else res.statusCode = 404;
@@ -807,6 +811,16 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   assert.equal(writes.length, 2);
   const off = await make({ agentReopen: false });
   assert.equal((await off({ status: 'in_progress', reason: 'Tests failed' })).status, 409);
+  assert.equal(writes.length, 2);
+  // A board user's own done/cancelled decision still wins over an agent reopen.
+  activity = [{ action: 'issue.updated', actorType: 'user', actorId: 'josh', createdAt: '2026-12-20T01:00:00Z',
+    details: { changes: { status: { from: 'in_progress', to: 'done' } } } }];
+  { const r = await send({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 409);
+    assert.equal((await r.json()).reason, 'human_terminal_status'); }
+  // Unreadable activity refuses the reopen (fail closed).
+  activity = null;
+  { const r = await send({ status: 'in_progress', reason: 'Tests failed' }); assert.equal(r.status, 409);
+    assert.equal((await r.json()).reason, 'issue_status_unverified'); }
   assert.equal(writes.length, 2);
 });
 
@@ -857,6 +871,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal(bad.status, 422);
   assert.equal((await bad.json()).error, 'phi_blocked');
   assert.equal((await send(Buffer.from('Patient: Jane Citizen UMRN: A1234567'), 'text/plain')).status, 422);
+  // The same text written as PDF hex strings is decoded and refused too.
+  const hexBad = await send(pdf('BT <50617469656E743A204A616E6520436974697A656E> Tj [<554D524E3A20> -20 <4131323334353637>] TJ ET', true), 'application/pdf');
+  assert.equal(hexBad.status, 422);
+  assert.equal((await hexBad.json()).error, 'phi_blocked');
   // Secret in a text file.
   assert.equal((await send(Buffer.from('api_key = sk-abcdefghijklmnopqrstuvwx0123456789'), 'text/plain')).status, 422);
   // Unreadable content fails closed: image, encrypted PDF, undecodable stream.
