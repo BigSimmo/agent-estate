@@ -8,6 +8,7 @@ stdout carries counts only.
 | --- | --- | --- |
 | `attachment-inventory.mjs <root>` | B13 K2 (F216, I91) | Files and bytes per lane folder, from metadata only. Never opens a file. |
 | `copy-verify.mjs` | B13 K3, B16 L2 (F181) | Compares a local folder (md5 computed locally) with a cloud listing. A copy counts only when size **and** md5 match. `--bidirectional` also counts cloud-only files (weekly two-way check). Exit 0 = no gaps, 1 = gaps. |
+| `sync-check.mjs` | B16 L2 (F181) | Weekly two-way check. Loops over `{name, pc, cloud}` pairs from a local config (outside git), runs the same size + md5 compare in both directions, and writes one counts-only JSON report per run. Never touches compared files. Exit 0 in sync, 1 differences, 2 bad config, 3 error. |
 | `retention-list.mjs` | B13 K5 (F221) | Lists local files older than N months (default 12) that already have a verified cloud copy and are unchanged since (re-checked against `--local-dir`). List only. |
 
 The cloud listing is a JSON array of `{path or name, size, md5 or md5Checksum}`, for example a Google Drive
@@ -39,3 +40,13 @@ Dry run: `node safe-file-action.mjs plan.json --config cfg.json`
 Apply: `node safe-file-action.mjs plan.json --config cfg.json --apply --journal <file.jsonl>`
 Undo: `node safe-file-action.mjs undo <file.jsonl> --config <cfg>` (preview) then `... undo <file.jsonl> --config <cfg> --apply`. The allow-list and protected-root checks always run on undo, using the config you pass with `--config` (required: the journal header never chooses it; undo also refuses if the config changed since the journal was written). Reverses in order; refuses if the file changed or the old path is now taken.
 Tests: `node --test pc/scripts/file-tidy/test-safe-file-action.mjs`.
+
+## Weekly two-way sync check (F181): `sync-check.mjs`
+
+Compares each PC folder with its cloud copy (a synced cloud folder, or a JSON listing as above) by path, size and md5, in both directions: files only on the PC, files only in the cloud, and changed files all count as differences. It is read-only. stdout and the report hold counts and the pair labels you chose; no file names or paths.
+
+- Config (never committed): `%LOCALAPPDATA%\file-tidy\sync-check.json` on Windows, `~/.config/file-tidy/sync-check.json` elsewhere, or `--config <file>`. Shape: `{"pairs":[{"name","pc","cloud"}]}`. Copy `sync-check.example.json` (placeholder paths only) and edit it.
+- Reports: `reports/` beside the config (or `--reports-dir`), one file per run, mode 600.
+- Run by hand: `node sync-check.mjs`. An empty side or an unreadable folder is an error (exit 3), never a pass.
+- Schedule: `install-weekly-sync-check.ps1` registers task "File-tidy weekly sync check", Sundays 05:13 local. `-WhatIf` only prints. Undo: `install-weekly-sync-check.ps1 -Uninstall`. Not installed yet: the registry record `pc-file-tidy-weekly-sync-check` is paused until that PC step is done.
+- Tests: `node --test pc/scripts/file-tidy/test-sync-check.mjs` (temp folders, made-up files).

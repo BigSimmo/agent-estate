@@ -8,8 +8,11 @@ import { fileURLToPath } from "node:url";
 import { countBySource, mcpSession, resultData } from "./doors-gate.mjs";
 import { createRedactor } from "./mcp-portal-proof.mjs";
 
-const USAGE = `Usage: node vm/verification/b16-library-gate.mjs [--json] [--dry-run]
-Env (names only): B16_SEARCH_URL, GATEWAY_CF_ACCESS_CLIENT_ID, GATEWAY_CF_ACCESS_CLIENT_SECRET,
+const USAGE = `Usage: node vm/verification/b16-library-gate.mjs [--json] [--dry-run] [--only <check-id>[,<check-id>...]]
+  --only runs just the named checks (ids: search-reach, work-attachment-privacy, library-daily-test, save-round-trip);
+  the other checks are not run and need no env. An unknown id exits 2.
+Env (names only): B16_SEARCH_URL, B16_GATEWAY_TOKEN (gateway bearer key; preferred, the gateway's tool
+  routes take only bearer/OAuth) or the older GATEWAY_CF_ACCESS_CLIENT_ID + GATEWAY_CF_ACCESS_CLIENT_SECRET pair,
   B16_CANARY_TITLE, B16_ATTACH_CANARY_NAME, B16_LIBRARY_TITLE,
   B16_SEARCH_TOOL (search_everywhere), B16_LIBRARY_TOOL (library_search), B16_MEMORY_TOOL (memory_search),
   B16_SAVE_ENTRY_TOOL (unset = save round trip is expected-pending), B16_TIMEOUT_MS (15000)
@@ -21,7 +24,7 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 export function loadConfig(env) {
   return {
-    url: env.B16_SEARCH_URL, id: env.GATEWAY_CF_ACCESS_CLIENT_ID, secret: env.GATEWAY_CF_ACCESS_CLIENT_SECRET,
+    url: env.B16_SEARCH_URL, token: env.B16_GATEWAY_TOKEN, id: env.GATEWAY_CF_ACCESS_CLIENT_ID, secret: env.GATEWAY_CF_ACCESS_CLIENT_SECRET,
     canary: env.B16_CANARY_TITLE, attach: env.B16_ATTACH_CANARY_NAME, libraryTitle: env.B16_LIBRARY_TITLE,
     searchTool: env.B16_SEARCH_TOOL || "search_everywhere", libraryTool: env.B16_LIBRARY_TOOL || "library_search",
     memoryTool: env.B16_MEMORY_TOOL || "memory_search", saveTool: env.B16_SAVE_ENTRY_TOOL || "",
@@ -31,7 +34,7 @@ export function loadConfig(env) {
 
 async function query(cfg, redact, tool, q) {
   const r = await mcpSession({
-    url: cfg.url, headers: { "CF-Access-Client-Id": cfg.id, "CF-Access-Client-Secret": cfg.secret },
+    url: cfg.url, headers: authHeaders(cfg),
     tool, toolArgs: { query: q }, timeoutMs: cfg.timeoutMs, redact, wantList: false
   });
   if (!r.ok) return { error: `${r.stage} failed${r.httpStatus ? ` (HTTP ${r.httpStatus})` : ""}` };
@@ -41,10 +44,17 @@ async function query(cfg, redact, tool, q) {
 
 const fail = (check, detail, extra = {}) => ({ check, status: "FAIL", detail, ...extra });
 const missingConfig = (cfg, names) => names.filter(([, v]) => !v).map(([n]) => n);
+// A bearer key wins; otherwise the Cloudflare Access pair (both halves) is used.
+export function authHeaders(cfg) {
+  if (cfg.token) return { Authorization: `Bearer ${cfg.token}` };
+  return { "CF-Access-Client-Id": cfg.id, "CF-Access-Client-Secret": cfg.secret };
+}
+const AUTH_NAME = "B16_GATEWAY_TOKEN (or GATEWAY_CF_ACCESS_CLIENT_ID+GATEWAY_CF_ACCESS_CLIENT_SECRET)";
+const authOk = (cfg) => Boolean(cfg.token || (cfg.id && cfg.secret));
 
 // Reusable by B15: one query for a canary title must reach every required source.
 export async function searchReach(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_CANARY_TITLE", cfg.canary]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_CANARY_TITLE", cfg.canary]]);
   if (miss.length) return fail("search-reach", `missing env: ${miss.join(",")}`);
   const r = await query(cfg, redact, cfg.searchTool, cfg.canary);
   if (r.error) return fail("search-reach", r.error);
@@ -77,7 +87,7 @@ export function countAllHits(data) {
 }
 
 async function attachmentPrivacy(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_ATTACH_CANARY_NAME", cfg.attach]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_ATTACH_CANARY_NAME", cfg.attach]]);
   if (miss.length) return fail("work-attachment-privacy", `missing env: ${miss.join(",")}`);
   const leaks = {};
   for (const [label, tool] of [["search", cfg.searchTool], ["library_search", cfg.libraryTool], ["memory_search", cfg.memoryTool]]) {
@@ -92,7 +102,7 @@ async function attachmentPrivacy(cfg, redact) {
 }
 
 async function libraryDaily(cfg, redact) {
-  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], ["GATEWAY_CF_ACCESS_CLIENT_ID", cfg.id], ["GATEWAY_CF_ACCESS_CLIENT_SECRET", cfg.secret], ["B16_LIBRARY_TITLE", cfg.libraryTitle]]);
+  const miss = missingConfig(cfg, [["B16_SEARCH_URL", cfg.url], [AUTH_NAME, authOk(cfg)], ["B16_LIBRARY_TITLE", cfg.libraryTitle]]);
   if (miss.length) return fail("library-daily-test", `missing env: ${miss.join(",")}`);
   const r = await query(cfg, redact, cfg.libraryTool, cfg.libraryTitle);
   if (r.error) return fail("library-daily-test", r.error);
@@ -107,31 +117,51 @@ function saveRoundTrip(cfg) {
   return fail("save-round-trip", "save entry point configured but read-only round-trip verification is not implemented");
 }
 
-export async function runGate(cfg, { dryRun = false } = {}) {
+export async function runGate(cfg, { dryRun = false, only = null } = {}) {
+  const selected = only ? CHECKS.filter((c) => only.includes(c)) : CHECKS;
   if (dryRun) {
-    const checks = CHECKS.map((check) => ({ check, status: "DRY-RUN", detail: "no request made" }));
+    const checks = selected.map((check) => ({ check, status: "DRY-RUN", detail: "no request made" }));
     return { exitCode: 0, report: { gate: "b16_library_gate", dryRun: true, status: "DRY-RUN", checks } };
   }
-  const redact = createRedactor([cfg.id, cfg.secret]);
-  const checks = [await searchReach(cfg, redact), await attachmentPrivacy(cfg, redact), await libraryDaily(cfg, redact), saveRoundTrip(cfg)];
+  const redact = createRedactor([cfg.token, cfg.id, cfg.secret].filter(Boolean));
+  const runners = {
+    "search-reach": () => searchReach(cfg, redact),
+    "work-attachment-privacy": () => attachmentPrivacy(cfg, redact),
+    "library-daily-test": () => libraryDaily(cfg, redact),
+    "save-round-trip": () => saveRoundTrip(cfg)
+  };
+  const checks = [];
+  for (const id of selected) checks.push(await runners[id]());
   const bad = checks.some((c) => c.status === "FAIL");
   return { exitCode: bad ? 1 : 0, report: { gate: "b16_library_gate", dryRun: false, status: bad ? "FAIL" : "PASS", checks } };
 }
 
 async function main() {
-  const flags = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  let only = null;
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--only") {
+      const v = argv[++i];
+      only = (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+      if (!only.length || only.some((x) => !CHECKS.includes(x))) { console.error(`[PROOF] b16_library_gate status=REFUSED reason="unknown check id"`); process.exit(2); }
+    } else rest.push(argv[i]);
+  }
+  const flags = new Set(rest);
   const unknown = [...flags].filter((f) => !["--json", "--dry-run", "--help"].includes(f));
   if (unknown.length) { console.error(`[PROOF] b16_library_gate status=REFUSED reason="unknown flag"`); process.exit(2); }
   if (flags.has("--help")) { process.stdout.write(USAGE); process.exit(0); }
-  const { exitCode, report } = await runGate(loadConfig(process.env), { dryRun: flags.has("--dry-run") });
+  const { exitCode, report } = await runGate(loadConfig(process.env), { dryRun: flags.has("--dry-run"), only });
   if (flags.has("--json")) console.log(JSON.stringify(report, null, 2));
   else {
     for (const c of report.checks) console.log(`[PROOF] b16_library_gate check=${c.check} status=${c.status} ${JSON.stringify(c.detail)}${c.counts ? ` counts=${JSON.stringify(c.counts)}` : ""}`);
     console.log(`[PROOF] b16_library_gate status=${report.status}`);
   }
-  process.exit(exitCode);
+  // Set the code and let Node exit on its own once sockets close: a forced exit while network handles are still
+  // closing trips a libuv assertion on some Windows Node 24 builds.
+  process.exitCode = exitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(() => { console.error("Fatal error in b16 library gate"); process.exit(1); });
+  main().catch(() => { console.error("Fatal error in b16 library gate"); process.exitCode = 1; });
 }
