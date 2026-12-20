@@ -79,6 +79,7 @@ test('needsOwnerYes is true for money, secrets, deletion, deploys, mail and clin
     ['Send an email about the weekly summary.', 'needsOwnerYes:mail_sending'],
     ['Send the email about the weekly backup.', 'needsOwnerYes:mail_sending'],
     ['Email the weekly summary to the team.', 'needsOwnerYes:mail_sending'],
+    ['Email Alex our weekly summary', 'needsOwnerYes:mail_sending'],
     ['Summarise the clinical guideline wording.', 'needsOwnerYes:clinical_content'],
   ];
   for (const [text, reason] of cases) {
@@ -98,11 +99,15 @@ test('common mail-sending wording still needs owner yes', () => {
   for (const text of [
     'Send the email about the weekly backup.',
     'Email the weekly summary to the team.',
+    'Email Alex our weekly summary',
+    'Send an email about the weekly backup.',
   ]) {
     const draft = draftFromText(text, registry);
     assert.equal(draft.needsOwnerYes, true, text);
     assert.ok(draft.reasons.includes('needsOwnerYes:mail_sending'), text);
     assert.equal(draft.suggestedAgent, 'joshmail', text);
+    const body = toPaperclipBody(draft, registry);
+    assert.equal(body.kvLabels.needsOwnerYes, 'true', text);
   }
 });
 

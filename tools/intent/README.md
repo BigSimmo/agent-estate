@@ -20,7 +20,7 @@ printf '%s\n' "Research how the registry status view is generated." | node tools
 
 Default output fields: `title`, `description`, `suggestedProject`, `suggestedAgent`, `kind` (`build`, `research` or `ops`), `needsOwnerYes`, and `reasons`.
 
-`needsOwnerYes` is true when the wording touches money, keys or secrets, deletion, deploys, mail sending, or clinical content.
+`needsOwnerYes` is true when the wording touches money, keys or secrets, deletion, deploys, mail sending, or clinical content. Mail sending includes requests such as "Send an email …" and "Email Alex our weekly summary".
 
 `--paperclip-json` prints the body a coordinator could later post to Paperclip create-task (`title`, `description`, optional `projectId` and `assigneeAgentId`, and `kvLabels`). The tool still does not send that body. The coordinator must add `companyId` and `requestId`.
 

@@ -31,9 +31,29 @@ const OWNER_YES_RULES = [
   { id: 'keys_or_secrets', re: /\b(secret|secrets|api[- ]?keys?|tokens?|passwords?|credentials?|vault|1password|private key)\b/i },
   { id: 'deletion', re: /\b(delete|remove|destroy|wipe|purge|drop table|erase)\b/i },
   { id: 'deploy', re: /\b(deploy|deployment|roll[- ]?out|release to (?:live|production)|install (?:on|to) (?:the )?(?:vm|pc|production))\b/i },
-  { id: 'mail_sending', re: /\b(?:send|email|e-mail)\b.{0,80}\b(?:e-?mails?|mail|message|inbox|mailbox)\b|\bemail\s+the\b|\breply to\b|\bforward\b.{0,40}\b(?:e-?mail|mail|message)\b|\bsmtp\b/i },
   { id: 'clinical_content', re: /\b(clinical|patient|diagnosis|medication|prescribe|discharge summary|ward round|mental state)\b/i },
 ];
+
+// Nouns that follow "email"/"mail" when the request is about mail systems, not sending.
+const MAIL_SYSTEM_NOUNS = new Set([
+  'setting', 'settings', 'config', 'configuration', 'server', 'servers',
+  'filter', 'filters', 'template', 'templates', 'address', 'addresses',
+  'account', 'accounts', 'delivery', 'folder', 'folders', 'client', 'clients',
+  'draft', 'drafts', 'thread', 'threads', 'header', 'headers', 'body', 'subject',
+  'support', 'routing', 'route', 'routes',
+]);
+
+function looksLikeMailSending(text) {
+  if (/\b(?:send|sending)\b.{0,80}\b(?:e-?mails?|mail|message)\b/i.test(text)) return true;
+  if (/\breply(?:ing)?\s+to\b/i.test(text)) return true;
+  if (/\bforward(?:ing)?\b.{0,40}\b(?:e-?mail|mail|message)\b/i.test(text)) return true;
+  if (/\bsmtp\b/i.test(text)) return true;
+  // Imperative or outbound "Email Alex …" / "mail the team …", including a recipient name.
+  for (const match of text.matchAll(/\b(?:e-?mail|mail)\s+(?:to\s+)?([A-Za-z][\w'’-]*)/gi)) {
+    if (!MAIL_SYSTEM_NOUNS.has(match[1].toLowerCase())) return true;
+  }
+  return false;
+}
 
 const PROJECT_ALIASES = {
   'agent-estate': ['agent estate', 'agent-estate'],
@@ -104,7 +124,9 @@ function classifyKind(text) {
 }
 
 function ownerYesReasons(text) {
-  return OWNER_YES_RULES.filter((rule) => rule.re.test(text)).map((rule) => `needsOwnerYes:${rule.id}`);
+  const reasons = OWNER_YES_RULES.filter((rule) => rule.re.test(text)).map((rule) => `needsOwnerYes:${rule.id}`);
+  if (looksLikeMailSending(text)) reasons.push('needsOwnerYes:mail_sending');
+  return reasons;
 }
 
 function projectAliases(record) {
