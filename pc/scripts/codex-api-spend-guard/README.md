@@ -16,11 +16,11 @@ Paperclip Codex runs and Hermes Cloud are back on the ChatGPT/Codex subscription
 1. Re-register the scheduled task from the XML saved in the backup folder above.
 2. Run `codex-api-spend-guard.ps1 -Init` only if there is no baseline state file yet.
 3. Set `PAPERCLIP_CODEX_HOME` (Codex lane) and/or `PAPERCLIP_HERMES_API_LANE=1` (Hermes lane) for the adapters.
-4. For Hermes Cloud, switch the model block in `config.yaml` back to the API provider on the host, then restart gracefully.
+4. For Hermes Cloud, on `ssh hermes-cloud` restore `/opt/data/config.yaml` from the newest `config.yaml.bak-*-api-revert` backup (taken just before the switch to the subscription, so it holds the API model block), check it shows `provider: openai-api`, then restart the gateway gracefully.
 
 ## Turn it off again (Hermes Cloud)
 
-On `ssh hermes-cloud`, restore `config.yaml` from the newest `*-api-revert` backup (`hermes-api-lane-revert.sh` creates it), then do a graceful gateway restart.
+On `ssh hermes-cloud`, run `/opt/data/bin/hermes-api-lane-revert.sh`. It backs up the current config to `config.yaml.bak-<time>-api-revert`, then swaps the model block to the subscription (`provider: openai-codex`); it is idempotent. Then do a graceful gateway restart. Do not restore an `*-api-revert` backup to turn it off: those hold the API config.
 
 ## Tests
 
