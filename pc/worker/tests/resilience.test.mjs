@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -100,7 +100,91 @@ test("single-instance lock: live holder blocks, dead holder is taken over, relea
   takeover.release();
   assert.ok(!existsSync(lockPath));
   writeFileSync(lockPath, "garbage");
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lockPath, old, old);
   assert.equal(acquireSingleInstanceLock({ lockPath, pid: 444, isPidAliveFn: () => true }).acquired, true);
+});
+
+test("lock: concurrent creators, exactly one wins", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-lock-"));
+  const lockPath = path.join(dir, "w.lock");
+  const results = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+    Promise.resolve().then(() => acquireSingleInstanceLock({ lockPath, pid: 1000 + i, isPidAliveFn: () => true }))));
+  const winners = results.filter((r) => r.acquired);
+  assert.equal(winners.length, 1);
+  assert.deepEqual(readdirSync(dir), ["w.lock"]);
+  winners[0].release();
+});
+
+test("lock: young unparsable lock is held; old one is taken over", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-lock-"));
+  const lockPath = path.join(dir, "w.lock");
+  writeFileSync(lockPath, "");
+  assert.equal(acquireSingleInstanceLock({ lockPath, pid: 5, isPidAliveFn: () => false }).acquired, false);
+  assert.ok(existsSync(lockPath));
+  const old = new Date(Date.now() - 31_000);
+  utimesSync(lockPath, old, old);
+  const got = acquireSingleInstanceLock({ lockPath, pid: 5, isPidAliveFn: () => false });
+  assert.equal(got.acquired, true);
+  got.release();
+});
+
+test("lock: stale takeover never removes a fresh lock", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-lock-"));
+  const lockPath = path.join(dir, "w.lock");
+  writeFileSync(lockPath, JSON.stringify({ pid: 111 }));
+  // Holder 111 is dead; while we judge it, a fresh worker (pid 222) replaces the lock.
+  let swapped = false;
+  const res = acquireSingleInstanceLock({
+    lockPath, pid: 333,
+    isPidAliveFn: (p) => {
+      if (!swapped) { swapped = true; writeFileSync(lockPath, JSON.stringify({ pid: 222 })); }
+      return p === 222;
+    },
+  });
+  assert.equal(res.acquired, false);
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 222);
+  assert.deepEqual(readdirSync(dir), ["w.lock"]);
+});
+
+test("lock: live pid but mtime 10 min old is stale (pid reuse)", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-lock-"));
+  const lockPath = path.join(dir, "w.lock");
+  writeFileSync(lockPath, JSON.stringify({ pid: 111 }));
+  const old = new Date(Date.now() - 10 * 60_000);
+  utimesSync(lockPath, old, old);
+  const got = acquireSingleInstanceLock({ lockPath, pid: 222, isPidAliveFn: () => true });
+  assert.equal(got.acquired, true);
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 222);
+  got.release();
+});
+
+test("backoff sleep is capped at the fence point and the child is killed by expiry", async () => {
+  const start = Date.now();
+  const expiresAt = start + 5_001 + 300; // first renewal attempt will run ~300ms in, with 5.001 s left
+  const f = heartbeatFixture((n) => { if (n === 1) return receipt(expiresAt); throw new Error("timeout"); }, { realDelay: 1 });
+  let abortedAt = 0;
+  const out = await f.worker.pollOnce({ runnerOverride: async ({ abortSignal }) => {
+    abortSignal.addEventListener("abort", () => { abortedAt = Date.now(); });
+    while (!abortSignal.aborted) await delay(5);
+    return { exitCode: 143 };
+  } });
+  assert.equal(out.status, "fenced");
+  assert.ok(f.sleeps.every((ms) => ms <= 8000));
+  assert.ok(abortedAt <= expiresAt + 100, `aborted ${abortedAt - expiresAt}ms after expiry`);
+});
+
+test("an 8 s backoff cannot overrun the fence: sleep is capped", async () => {
+  const expiresAt = Date.now() + 5_050;
+  let calls = 0;
+  const f = heartbeatFixture((n) => { calls = n; if (n === 1) return receipt(expiresAt); throw new Error("timeout"); }, { realDelay: 1 });
+  const out = await f.worker.pollOnce({ runnerOverride: async ({ abortSignal }) => {
+    while (!abortSignal.aborted) await delay(5);
+    return { exitCode: 143 };
+  } });
+  assert.equal(out.status, "fenced");
+  // every sleep fits inside the time left before expiry minus the 5 s margin
+  assert.ok(f.sleeps.every((ms) => ms <= 1000), JSON.stringify(f.sleeps));
 });
 
 test("standby probe is shared across slots, cached for 60 s, and skipped after the boot window", async () => {

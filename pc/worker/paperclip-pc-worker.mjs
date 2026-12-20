@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -256,9 +256,31 @@ export function defaultWorkerLockPath() {
     path.win32.join(path.win32.dirname(DEFAULT_ACTIVE_RUNS_DIR), ".pc-worker.lock");
 }
 
+const LOCK_YOUNG_UNPARSABLE_MS = 30_000;
+const LOCK_STALE_MTIME_MS = 5 * 60_000;
+const LOCK_TOUCH_INTERVAL_MS = 60_000;
+
+function readLockFile(lockPath) {
+  let raw;
+  try {
+    raw = readFileSync(lockPath, "utf8");
+  } catch {
+    return { raw: null, holder: null };
+  }
+  try {
+    return { raw, holder: JSON.parse(raw) };
+  } catch {
+    return { raw, holder: null };
+  }
+}
+
 /**
- * Single-instance lock: exclusive-create a lock file holding {pid, startedAt}. A live holder
- * means another worker is running; a dead or unreadable holder is stale and is taken over.
+ * Single-instance lock. The file is created atomically (content written to a temp file, then
+ * hard-linked to the lock path, which fails if it exists), holding {pid, startedAt}. A live holder
+ * whose lock file is being refreshed means another worker is running. A dead holder, or a live pid
+ * whose lock mtime is older than 5 minutes (pid reuse), is stale. An unparsable lock younger than
+ * 30 s is treated as held (its creator may still be writing). A stale lock is moved aside only if
+ * its content is unchanged since it was read, then creation is retried.
  */
 export function acquireSingleInstanceLock({
   lockPath = defaultWorkerLockPath(),
@@ -267,41 +289,68 @@ export function acquireSingleInstanceLock({
   now = () => Date.now(),
 } = {}) {
   mkdirSync(path.dirname(lockPath), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const content = JSON.stringify({ pid, startedAt: new Date(now()).toISOString(), startedAtMs: now() });
+  let touchTimer;
+  const release = () => {
+    clearInterval(touchTimer);
     try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeFileSync(fd, JSON.stringify({ pid, startedAt: new Date(now()).toISOString() }));
-      } finally {
-        closeSync(fd);
-      }
-      const release = () => {
-        try {
-          const held = JSON.parse(readFileSync(lockPath, "utf8"));
-          if (held?.pid === pid) unlinkSync(lockPath);
-        } catch {
-          // Already gone or taken over.
-        }
-      };
-      return { acquired: true, release, lockPath };
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      let holder = null;
-      try {
-        holder = JSON.parse(readFileSync(lockPath, "utf8"));
-      } catch {
-        holder = null;
-      }
-      const holderPid = Number(holder?.pid);
-      if (Number.isInteger(holderPid) && holderPid !== pid && isPidAliveFn(holderPid)) {
-        return { acquired: false, holder, lockPath };
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // Lost a race to another taker; the next attempt reports it.
-      }
+      const { holder } = readLockFile(lockPath);
+      if (holder?.pid === pid) unlinkSync(lockPath);
+    } catch {
+      // Already gone or taken over.
     }
+  };
+  const tryCreate = () => {
+    const tmp = `${lockPath}.${pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    writeFileSync(tmp, content, { flag: "wx" });
+    try {
+      linkSync(tmp, lockPath);
+      return true;
+    } catch (err) {
+      if (err?.code === "EEXIST") return false;
+      throw err;
+    } finally {
+      try { unlinkSync(tmp); } catch { /* temp already gone */ }
+    }
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (tryCreate()) {
+      // Heartbeat the lock so a reused pid cannot keep a dead worker's lock alive.
+      touchTimer = setInterval(() => {
+        try { const t = new Date(); utimesSync(lockPath, t, t); } catch { /* lock gone */ }
+      }, LOCK_TOUCH_INTERVAL_MS);
+      touchTimer.unref?.();
+      return { acquired: true, release, lockPath };
+    }
+    const { raw, holder } = readLockFile(lockPath);
+    let ageMs = 0;
+    try {
+      ageMs = now() - statSync(lockPath).mtimeMs;
+    } catch {
+      continue; // vanished between create and stat: retry the create
+    }
+    const holderPid = Number(holder?.pid);
+    if (raw === null) continue;
+    if (!Number.isInteger(holderPid)) {
+      if (ageMs < LOCK_YOUNG_UNPARSABLE_MS) return { acquired: false, holder: null, lockPath };
+    } else if (holderPid !== pid && isPidAliveFn(holderPid) && ageMs < LOCK_STALE_MTIME_MS) {
+      return { acquired: false, holder, lockPath };
+    }
+    // Stale. Move it aside only if it is still exactly what was judged stale.
+    const reread = readLockFile(lockPath);
+    if (reread.raw !== raw) continue;
+    const aside = `${lockPath}.stale.${pid}.${Math.random().toString(36).slice(2)}`;
+    try {
+      renameSync(lockPath, aside);
+    } catch {
+      continue;
+    }
+    // Verify what was moved is what we judged stale; if a fresh lock slipped in, put it back.
+    const moved = readLockFile(aside);
+    if (moved.raw !== raw) {
+      try { linkSync(aside, lockPath); } catch { /* someone created a new one; theirs wins */ }
+    }
+    try { unlinkSync(aside); } catch { /* ignore */ }
   }
   return { acquired: false, holder: null, lockPath };
 }
@@ -1087,6 +1136,7 @@ export class PaperclipPcWorker {
     let leaseLoss;
     let freezeRelay;
     let hbTimer;
+    let expiryTimer;
     const expired = { status: null, reason: "lease_expired" };
     const loseLease = (failure) => {
       leaseLoss = failure;
@@ -1120,6 +1170,19 @@ export class PaperclipPcWorker {
       freezeWatch = null;
     }
 
+    // Independent fence: whatever the heartbeat loop is doing (a backoff sleep, a stalled request),
+    // the child is stopped when the currently confirmed expiry passes.
+    const armExpiryTimer = () => {
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => {
+        if (renewController.signal.aborted) return;
+        if (Date.now() >= expiresAt) loseLease(expired);
+        else armExpiryTimer();
+      }, Math.max(0, expiresAt - Date.now()));
+      expiryTimer.unref?.();
+    };
+    armExpiryTimer();
+
     const scheduleHeartbeat = () => {
       // One renewal at a time; a stalled request cannot outlive the last confirmed expiry.
       hbTimer = setTimeout(async () => {
@@ -1144,14 +1207,17 @@ export class PaperclipPcWorker {
           const transient = hb.status === null || (hb.status >= 500 && hb.status <= 599);
           if (!transient || Date.now() >= expiresAt - HEARTBEAT_EXPIRY_MARGIN_MS) break;
           const backoff = Math.min(HEARTBEAT_RETRY_MAX_MS, HEARTBEAT_RETRY_BASE_MS * 2 ** attempt) + this.heartbeatJitterFn();
-          await this.heartbeatSleepFn(backoff);
+          // Never sleep past the fence point (expiry minus margin); re-check after waking.
+          await this.heartbeatSleepFn(Math.min(backoff, Math.max(0, expiresAt - HEARTBEAT_EXPIRY_MARGIN_MS - Date.now())));
           if (renewController.signal.aborted) return;
+          if (Date.now() >= expiresAt - HEARTBEAT_EXPIRY_MARGIN_MS) return loseLease(expired);
           if (checkFreezeMarker({ freezeDir: this.freezeDir }).frozen) return; // the freeze watcher stops the child
         }
         const receivedAt = Date.now();
         if (receivedAt >= expiresAt) return loseLease(expired);
         if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
         expiresAt = hb.expiresAt;
+        armExpiryTimer();
         scheduleHeartbeat();
       }, Math.min(this.heartbeatMs, (expiresAt - Date.now()) / 2));
       hbTimer.unref?.();
@@ -1188,6 +1254,7 @@ export class PaperclipPcWorker {
       }
     } finally {
       clearTimeout(hbTimer);
+      clearTimeout(expiryTimer);
       clearInterval(freezeWatcher);
       freezeWatch?.close?.();
       renewController.abort();
@@ -1439,7 +1506,8 @@ async function main() {
       process.exit(0);
     }
     process.on("exit", lock.release);
-    for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(0));
+    const releaseSignals = ["SIGINT", "SIGTERM", "SIGHUP", ...(process.platform === "win32" ? ["SIGBREAK"] : [])];
+    for (const sig of releaseSignals) process.on(sig, () => process.exit(0));
   }
   const worker = new PaperclipPcWorker();
   worker.boot();
