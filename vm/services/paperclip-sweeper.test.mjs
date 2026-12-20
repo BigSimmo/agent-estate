@@ -206,6 +206,36 @@ async function mockSweep(t, routes = {}) {
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
 
+test('task hygiene re-reads Done comments only when the verdict can change', async (t) => {
+  let completedAt = '2026-12-12T05:00:00Z';
+  const done = (id) => ({ id, status: 'done', title: 'Synthetic title', projectId: 'project', assigneeAgentId: 'agent',
+    updatedAt: completedAt, completedAt });
+  let lateProof = [];
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done')
+      ? [done('with-proof'), done('no-proof'), done('failed-read')] : [],
+    '/api/issues/with-proof/comments': [{ body: '[PROOF] synthetic' }],
+    '/api/issues/no-proof/comments': () => lateProof,
+    '/api/issues/failed-read/comments': { statusCode: 503 },
+  });
+  const sweep = async (offsetMs) => {
+    requests.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, nowMs: options.nowMs + offsetMs });
+    const read = requests.map(([, route]) => route.match(/^\/api\/issues\/([^/]+)\/comments/)?.[1]).filter(Boolean).sort();
+    return { read, missing: report.taskHygiene.recentDoneWithoutProof.ids };
+  };
+  const MIN = 60_000;
+  assert.deepEqual(await sweep(0), { read: ['failed-read', 'no-proof', 'with-proof'], missing: ['no-proof'] });
+  // Same answer without re-reading; a failed read is never remembered.
+  assert.deepEqual(await sweep(5 * MIN), { read: ['failed-read'], missing: ['no-proof'] });
+  // Proof added later is noticed within the hour.
+  lateProof = [{ body: '[PROOF] late' }];
+  assert.deepEqual(await sweep(60 * MIN), { read: ['failed-read', 'no-proof'], missing: [] });
+  // Finishing the task again starts over.
+  completedAt = '2026-12-12T06:00:00Z';
+  assert.deepEqual(await sweep(65 * MIN), { read: ['failed-read', 'no-proof', 'with-proof'], missing: [] });
+});
+
 test('Duet queue still needs a project and near matches still need an owner', async (t) => {
   const queue = { status: 'backlog', projectId: 'p', kvLabels: { for: 'claude-duet' }, updatedAt: '2026-12-12T05:19:59Z' };
   const { options, writes } = await mockSweep(t, {

@@ -973,6 +973,7 @@ function proofReference(comments, issue, since, nowMs) {
 // assignee or Josh since the task was created); whether the proof matches the pass/fail test stays a reviewer call.
 export const DONE_PROOF_WINDOW_MS = 6 * HOUR_MS;
 export const NO_PROOF_STATE_KEEP_MS = 3 * DAY_MS;
+const HYGIENE_PROOF_RECHECK_MS = HOUR_MS;
 export const NO_PROOF_ONCE_KEEP_MS = 60 * DAY_MS;
 export const NO_PROOF_MAX_REOPENS_PER_SWEEP = 5;
 export const NO_PROOF_MARKER = '[sweeper:no-proof-reopen]';
@@ -2239,22 +2240,44 @@ export async function sweepOnce(options = {}) {
         return issue.status === 'done' && !reopenedThisSweep.has(issue.id) &&
           completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs;
       });
-      // Keep the most recent HYGIENE_MAX_DONE_COMMENT_CHECKS, but report them in list order.
-      const keep = new Set([...recentDone].sort((x, y) => Date.parse(y.completedAt) - Date.parse(x.completedAt))
+      // Remember each verdict for the same completion. Reading every recent Done task's comments on every sweep cost
+      // about 370 requests a pass on 20 Dec. Proof found stays found; proof missing is re-read hourly.
+      const seen = state.hygieneProof ?? {};
+      const kept = {};
+      const verdict = new Map();
+      const toRead = [];
+      for (const issue of recentDone) {
+        const prior = Object.hasOwn(seen, issue.id) ? seen[issue.id] : null;
+        if (prior?.completedAt === issue.completedAt &&
+            (prior.proof === true || (nowMs >= prior.at && nowMs - prior.at < HYGIENE_PROOF_RECHECK_MS))) {
+          kept[issue.id] = prior;
+          verdict.set(issue.id, prior.proof === true);
+        } else {
+          toRead.push(issue);
+        }
+      }
+      // Of the tasks still to read, keep the most recent HYGIENE_MAX_DONE_COMMENT_CHECKS, but report in list order.
+      const keep = new Set([...toRead].sort((x, y) => Date.parse(y.completedAt) - Date.parse(x.completedAt))
         .slice(0, HYGIENE_MAX_DONE_COMMENT_CHECKS));
-      const checked = recentDone.filter((issue) => keep.has(issue));
-      if (recentDone.length > checked.length) hygiene.commentChecksOverCap = recentDone.length - checked.length;
+      const checked = toRead.filter((issue) => keep.has(issue));
+      if (toRead.length > checked.length) hygiene.commentChecksOverCap = toRead.length - checked.length;
       const commentResponses = await mapLimit(checked, READ_CONCURRENCY, (issue) =>
         call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
       for (const [index, issue] of checked.entries()) {
         const comments = completeProofList(commentResponses[index], 'comments');
         if (!comments) {
           unavailable.push(issue.id);
-        } else if (!comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&
-            comment.body.startsWith('[PROOF]'))) {
-          ids.push(issue.id);
+          continue;
         }
+        const proof = comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&
+          comment.body.startsWith('[PROOF]'));
+        kept[issue.id] = { completedAt: issue.completedAt, proof, at: nowMs };
+        verdict.set(issue.id, proof);
       }
+      for (const issue of recentDone) {
+        if (verdict.get(issue.id) === false) ids.push(issue.id);
+      }
+      state.hygieneProof = kept;
       hygiene.recentDoneWithoutProof = { count: ids.length, ids };
       hygiene.commentChecksUnavailable = unavailable;
     }
