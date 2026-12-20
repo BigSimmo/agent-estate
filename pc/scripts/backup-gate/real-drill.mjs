@@ -2,7 +2,7 @@
 // Real-backup restore drill (JOSA-1097). DRY-RUN IS THE DEFAULT.
 //
 //   node real-drill.mjs [--config FILE] [--paperclip DIR] [--ocenc DIR] [--browsernode DIR] [--wardflow DIR]
-//                       [--apply] [--timeout-ms N] [--out FILE]
+//                       [--apply] [--timeout-ms N] [--out FILE] [--post https://URL]
 //
 // Dry run: for each kind, lists the newest real backup it WOULD use (name, age, size). Writes nothing.
 // --apply: per kind, decrypts/verifies the newest backup into a fresh temp folder, counts files, wipes the folder
@@ -14,6 +14,9 @@
 //   except the age stdin pipe. Child processes use safeEnv() and carry a timeout.
 // Output: one JSON line {checkedAt, ok, passed, failed, skipped, kinds:[{kind, ok, files, msElapsed, reason?}]}.
 //   Counts only: no file names or content from inside a backup; reasons are generic. Exit 0 if ok, else 1 (2 = bad args).
+// --post URL (needs --apply; Bearer from env EDGE_HUB_TOKEN): sends a counts-only result to the hub's /api/backup-gate
+//   AFTER --out is written. Kinds are renamed real-<kind> so they are never mistaken for the synthetic gate's kinds;
+//   backup names, ages and sizes are never sent. Exit 3 if the post fails (the JSON is still printed).
 // Config JSON: {"paperclip":"DIR","ocenc":"DIR","browsernode":"DIR","wardflow":"DIR"} (flags override).
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,6 +28,7 @@ import { safeEnv, rmTree } from './lib/kind-util.mjs';
 import { decryptOcenc } from './lib/ocenc-decrypt.mjs';
 import { decryptL308 } from './kinds/browsernode.mjs';
 import { isSafeTarMember } from './kinds/paperclip-age.mjs';
+import { postJson, cutReason, isPostUrl } from './lib/post.mjs';
 
 const CHILD_TIMEOUT_MS = 60000;
 export const KINDS = [
@@ -188,8 +192,10 @@ export function parseArgs(a) {
     else if (a[i] === '--out') o.out = val(++i, '--out');
     else if (['--paperclip', '--ocenc', '--browsernode', '--wardflow'].includes(a[i])) o.locations[a[i].slice(2)] = path.resolve(val(++i, a[i]));
     else if (a[i] === '--timeout-ms') { const v = val(++i, '--timeout-ms'); if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer'); o.timeoutMs = Number(v); }
+    else if (a[i] === '--post') { o.post = val(++i, '--post'); if (!isPostUrl(o.post)) usage('--post needs an https URL'); }
     else usage(`unknown argument ${a[i]}`);
   }
+  if (o.post && !o.apply) usage('--post needs --apply (a dry run restores nothing, so it must not reach the hub)');
   if (config) {
     let c; try { c = JSON.parse(fs.readFileSync(config, 'utf8')); } catch { usage('cannot read --config'); }
     if (!c || typeof c !== 'object' || Array.isArray(c)) usage('--config must be a JSON object');
@@ -198,11 +204,28 @@ export function parseArgs(a) {
   return o;
 }
 
+// Hub body: only fields backupGate.ts keeps, kinds renamed real-<kind>, no names/ages/sizes. `source` is ignored by the hub today.
+export function realHubBody(report) {
+  return {
+    source: 'real-drill',
+    checkedAt: report.checkedAt, ok: report.ok, passed: report.passed, failed: report.failed, skipped: report.skipped,
+    kinds: report.kinds.slice(0, 20).map((k) => ({
+      kind: `real-${k.kind}`, ok: k.ok, files: k.files, msElapsed: k.msElapsed, skipped: !!k.skipped,
+      ...(k.reason !== undefined && { reason: cutReason(k.reason) }),
+    })),
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { out, ...opts } = parseArgs(process.argv.slice(2));
+  const { out, post, ...opts } = parseArgs(process.argv.slice(2));
   const report = await runDrill(opts);
   const json = JSON.stringify(report);
   if (out) fs.writeFileSync(out, json + '\n');
   console.log(json);
+  if (post) {
+    const p = await postJson(post, realHubBody(report));
+    console.error(`real-drill.mjs: post ${p.ok ? 'stored' : 'FAILED'} (status ${p.status}${p.error ? ', ' + p.error : ''})`);
+    if (!p.ok) process.exit(3);
+  }
   process.exit(report.ok ? 0 : 1);
 }
