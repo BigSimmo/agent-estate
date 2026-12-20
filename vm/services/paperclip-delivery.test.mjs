@@ -40,6 +40,10 @@ async function fixture(t, options = {}) {
     else if (key === 'issues') row = listed.filter(i => url.searchParams.get('status')?.split(',').includes(i.status));
     else if (key === 'agent-wakeup-requests') row = wakeups;
     else if (key === 'force-release' || key === 'release') row = {};
+    else if (url.pathname.startsWith('/api/projects/')) {
+      const owner = [...issues.values()].find((i) => i.projectId === key);
+      row = owner ? { id: key, primaryWorkspace: owner.project?.primaryWorkspace ?? {}, workspaces: [] } : null;
+    }
     else row = issues.get(key) || runs.get(key);
     // A scoped company inventory must prove it is complete, not truncated.
     if (key === 'issues' && url.pathname.startsWith('/api/companies/')) {

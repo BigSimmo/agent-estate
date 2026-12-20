@@ -95,6 +95,14 @@ async function withFakePaperclip(fn, beforeIssueReply) {
     let body = null;
     if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
       body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
+    } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
+      const pid = decodeURIComponent(url.pathname.split('/').pop());
+      for (const [runId] of registeredRuns) {
+        const proj = runProjects.get(runId);
+        if ((proj?.projectId ?? `project-${runId}`) !== pid || proj?.unreadable) continue;
+        body = { id: pid, primaryWorkspace: { repoUrl: proj?.repoUrl, cwd: proj?.cwd, metadata: { pcCwd: proj?.pcCwd } },
+          workspaces: proj?.workspaces ?? [] };
+      }
     } else if (req.method === 'GET') {
       const id = decodeURIComponent(url.pathname.split('/').pop());
       for (const [runId, slug] of registeredRuns) {
@@ -1455,11 +1463,11 @@ test('one project runs two PC jobs at once by default; the third waits on the pr
   });
 });
 
-test('the repo limit still allows one job per repo inside a project', async () => {
+test('the repo limit still allows one job per repo, across projects too', async () => {
   await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
-    runProjects.set('q1', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/one.git' });
-    runProjects.set('q2', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/one' });
-    runProjects.set('q3', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/two' });
+    runProjects.set('q1', { projectId: 'proj-a', repoUrl: 'https://github.com/example/one.git' });
+    runProjects.set('q2', { projectId: 'proj-b', repoUrl: 'https://github.com/example/one' });
+    runProjects.set('q3', { projectId: 'proj-c', repoUrl: 'https://github.com/example/two' });
     for (const runId of ['q1', 'q2', 'q3']) assert.equal((await register(call, 'codex', runId)).status, 202);
     const first = (await poll(call, 'agent-key')).json.lease;
     const second = (await poll(call, 'agent-key')).json.lease;
@@ -1485,6 +1493,28 @@ test('a project workspace folder without a repo URL still allows one job at a ti
     runProjects.set('w2', { projectId: 'agent-ops', cwd: '/srv/other', pcCwd: 'c:\\work\\ops\\' });
     for (const runId of ['w1', 'w2']) assert.equal((await register(call, 'codex', runId)).status, 202);
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a folder in a non-primary workspace is shared across projects and serialises', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('x1', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
+    runProjects.set('x2', { projectId: 'other', pcCwd: 'd:/ops/' });
+    runProjects.set('x3', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
+    for (const runId of ['x1', 'x2', 'x3']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'x1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('an unreadable project runs only one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['u1', 'u2']) {
+      runProjects.set(runId, { projectId: 'agent-ops', unreadable: true });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'u1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
 });
