@@ -500,7 +500,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // the PC worker no longer takes them. Setting it back to 1 is the whole rollback.
     pcClaimsCloudAgents:
       userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
-    maxPcGlobalWip: userOptions.maxPcGlobalWip ?? 2,
+    // PC jobs at once across all PC agents. Env PAPERCLIP_PC_GLOBAL_WIP (whole number >= 1) overrides the default
+    // of 2, so the limit can match the PC worker's own slot count without a code change.
+    maxPcGlobalWip: userOptions.maxPcGlobalWip ??
+      (Number.isInteger(Number(process.env.PAPERCLIP_PC_GLOBAL_WIP)) && Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) >= 1
+        ? Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) : 2),
     // JOSA-996 (interim until the JOSA-925 cutover): cloud-to-cloud runs claimed by a PC worker do not count
     // against, or wait for, the PC slots above. They have their own small cap instead.
     maxCloudLaneWip: userOptions.maxCloudLaneWip ?? Number(process.env.PAPERCLIP_CLOUD_LANE_WIP || 2),

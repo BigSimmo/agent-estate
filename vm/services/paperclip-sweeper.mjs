@@ -819,6 +819,25 @@ function boardTakeoverMarker(comments, sinceMs) {
     QUEUED_HOLD_MARKER.test(c.body) && Date.parse(c.createdAt) > sinceMs);
 }
 
+// Bounded-parallel map: at most `limit` calls in flight, results in input order. Reads only; writes stay serial.
+export const READ_CONCURRENCY = 5;
+export async function mapLimit(items, limit, fn) {
+  const list = Array.from(items);
+  const results = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const i = next++;
+      results[i] = await fn(list[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), list.length) }, worker));
+  return results;
+}
+
+// Most recent done issues checked for [PROOF] comments per pass; the rest are counted, not read.
+export const HYGIENE_MAX_DONE_COMMENT_CHECKS = 150;
+
 export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {} }) {
   const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
   try {
@@ -829,9 +848,10 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       .slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
     const candidates = [];
     const allQueued = [];
-    for (const issue of open) {
-      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null);
-      const runs = runListOf(res);
+    const runResponses = await mapLimit(open, READ_CONCURRENCY,
+      (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null));
+    for (const [index, issue] of open.entries()) {
+      const runs = runListOf(runResponses[index]);
       if (!runs) continue;
       const atCap = runs.filter(isAtCapacityRun);
       allQueued.push(...atCap);
@@ -1272,11 +1292,22 @@ export async function sweepOnce(options = {}) {
     if (!stopped) return null;
     return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
   };
-  const readIssues = async (status) => {
-    const result = await call('GET', `${companyPath}/issues?status=${status}`);
-    if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
-    return asList(result);
+  // One read per status per sweep; a failed read is not cached, so a later caller retries as before.
+  const issueReads = new Map();
+  const readIssues = (status) => {
+    if (!issueReads.has(status)) {
+      const pending = (async () => {
+        const result = await call('GET', `${companyPath}/issues?status=${status}`);
+        if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
+        return asList(result);
+      })();
+      pending.catch(() => { if (issueReads.get(status) === pending) issueReads.delete(status); });
+      issueReads.set(status, pending);
+    }
+    return issueReads.get(status);
   };
+  // Done issues this sweep reopened: the memoized done list is older than the write, so hygiene skips them.
+  const reopenedThisSweep = new Set();
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
   report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
     .map(({ id }) => id);
@@ -1622,6 +1653,7 @@ export async function sweepOnce(options = {}) {
           continue;
         }
         state.noProofReopened[issue.id] = issue.completedAt;
+        reopenedThisSweep.add(issue.id);
         state.noProofReopenedOnce[issue.id] = nowMs;
       }
     } catch {
@@ -1651,6 +1683,20 @@ export async function sweepOnce(options = {}) {
       }
     }
   };
+
+  // Blocked-issue proof reads (activity + comments) are read-only: fetch them in bounded parallel up front.
+  // Lease reads that gate writes are not touched here.
+  const blockedToRead = issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
+    !held.has(issue.id) && !alertClosed.has(issue.id) &&
+    !(issue.id === briefIssueId || (staleCanaryIds.has(issue.id) && !isB10StuckCanary(issue))));
+  const blockedProofReads = new Map(await mapLimit(blockedToRead, READ_CONCURRENCY, async (issue) => {
+    const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
+    const pair = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
+      const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
+      return completeProofList(response, endpoint);
+    }));
+    return [issue.id, pair];
+  }));
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
@@ -1685,10 +1731,7 @@ export async function sweepOnce(options = {}) {
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const [activity, comments] = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
-        const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
-        return completeProofList(response, endpoint);
-      }));
+      const [activity, comments] = blockedProofReads.get(issue.id) ?? [null, null];
       const identifier = issue.identifier || issue.id;
       if (!activity || !comments) {
         report.proofChecksUnavailable.push(identifier);
@@ -2066,11 +2109,15 @@ export async function sweepOnce(options = {}) {
   const spotDue = toAwstParts(nowMs).dayOfWeek === 0 && hour === 9 && state.lastSpotAuditDate !== todayAwst;
   if (options.forceSpotAudit || spotDue) {
     let doneRes = null;
+    let doneList = null;
     if (companyId && companyId !== 'default') {
-      doneRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues?status=done`, authHeaders);
+      try { doneList = await readIssues('done'); } catch { doneList = null; }
     }
-    if (!hasValidIssuesShape(doneRes)) doneRes = await paperclip('GET', '/api/issues?status=done', authHeaders);
-    const picks = selectWeeklyDoneSpotAudit(asList(doneRes), nowMs);
+    if (!doneList) {
+      doneRes = await paperclip('GET', '/api/issues?status=done', authHeaders);
+      doneList = asList(doneRes);
+    }
+    const picks = selectWeeklyDoneSpotAudit(doneList, nowMs);
     report.spotAuditIds = picks.map((i) => i.id);
     if (picks.length) {
       console.log(`[paperclip-sweeper] weekly spot-audit picks: ${picks.map((i) => i.identifier || i.id).join(', ')}`);
@@ -2159,12 +2206,20 @@ export async function sweepOnce(options = {}) {
     if (done) {
       const ids = [];
       const unavailable = [];
-      for (const issue of done) {
+      const recentDone = done.filter((issue) => {
         const completedAt = Date.parse(issue.completedAt);
-        if (issue.status !== 'done' || !(completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs)) continue;
-        const route = `/api/issues/${encodeURIComponent(issue.id)}/comments`;
-        const response = await call('GET', route).catch(() => null);
-        const comments = completeProofList(response, 'comments');
+        return issue.status === 'done' && !reopenedThisSweep.has(issue.id) &&
+          completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs;
+      });
+      // Keep the most recent HYGIENE_MAX_DONE_COMMENT_CHECKS, but report them in list order.
+      const keep = new Set([...recentDone].sort((x, y) => Date.parse(y.completedAt) - Date.parse(x.completedAt))
+        .slice(0, HYGIENE_MAX_DONE_COMMENT_CHECKS));
+      const checked = recentDone.filter((issue) => keep.has(issue));
+      if (recentDone.length > checked.length) hygiene.commentChecksOverCap = recentDone.length - checked.length;
+      const commentResponses = await mapLimit(checked, READ_CONCURRENCY, (issue) =>
+        call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
+      for (const [index, issue] of checked.entries()) {
+        const comments = completeProofList(commentResponses[index], 'comments');
         if (!comments) {
           unavailable.push(issue.id);
         } else if (!comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&

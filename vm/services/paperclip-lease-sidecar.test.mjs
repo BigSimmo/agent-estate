@@ -1604,3 +1604,22 @@ test('an orphaned remote lease settles its ledger row after a restart, and stays
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('PAPERCLIP_PC_GLOBAL_WIP raises the PC job limit; bad values keep the default of 2', async () => {
+  const prev = process.env.PAPERCLIP_PC_GLOBAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 2], ['abc', 2], ['2.5', 2]]) {
+      process.env.PAPERCLIP_PC_GLOBAL_WIP = value;
+      await withSidecar({ maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['g1', 'g2', 'g3', 'g4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `proj-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'codex', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'agent-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_PC_GLOBAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_PC_GLOBAL_WIP; else process.env.PAPERCLIP_PC_GLOBAL_WIP = prev;
+  }
+});
