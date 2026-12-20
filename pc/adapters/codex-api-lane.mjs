@@ -1,4 +1,8 @@
 // Codex API lane (josh, 20 Dec 2026 00:07 AWST: "Run Codex Paperclip jobs on API credits, US$200 cap.").
+// RETIRED 20 Dec 2026 ~18:56 AWST (josh: "Just use my codex subscription"): the lanes are OFF. Neither
+// PAPERCLIP_CODEX_HOME nor PAPERCLIP_HERMES_API_LANE is set, so no guard check runs and Paperclip uses the
+// ChatGPT/Codex subscription. The code stays as the undo path; the spend guard only applies if someone sets
+// the env vars again (see pc/scripts/codex-api-spend-guard/README.md).
 // When PAPERCLIP_CODEX_HOME is set, Paperclip codex runs use that CODEX_HOME (logged in with the
 // org API key) instead of the desktop ChatGPT login in ~/.codex. Every run first reads the spend-guard
 // state file written by codex-api-spend-guard; the lane fails closed if the guard is paused, missing,
