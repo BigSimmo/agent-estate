@@ -4,7 +4,7 @@
 //
 //   node safe-file-action.mjs plan.json --config safe-file-action.config.json            (dry run)
 //   node safe-file-action.mjs plan.json --config <cfg> --apply --journal <file.jsonl>
-//   node safe-file-action.mjs undo <journal.jsonl> [--apply] [--config <cfg>]
+//   node safe-file-action.mjs undo <journal.jsonl> --config <cfg> [--apply]
 //
 // plan.json: {"actions":[{"op":"move","from":"C:\\a\\x.pdf","to":"C:\\b\\x.pdf"},
 //                        {"op":"rename","from":"C:\\a\\x.pdf","to":"y.pdf"},
