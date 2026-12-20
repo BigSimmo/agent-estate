@@ -88,6 +88,7 @@ Credentials and renewals are shown as counts only.
 | Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
+| Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
 | skills-index-freshness | - | not checked |
 | docs-search-monitor | - | not checked |
@@ -217,6 +218,7 @@ Credentials and renewals are shown as counts only.
 | Estate_Version_Radar | - | not checked |
 | Estate weekly Drive copy | - | not checked |
 | Estate weekly unpushed-work backup | - | not checked |
+| File-tidy weekly sync check (PC and cloud copies compared) | - | not checked |
 | Hermes-Always-On-Watchdog | - | not checked |
 | Hermes_Clinical_RAG_Local_Shared | - | not checked |
 | Hermes_Cloud_File_Sync | - | not checked |

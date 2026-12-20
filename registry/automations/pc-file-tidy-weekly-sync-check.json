@@ -1,0 +1,20 @@
+{
+  "name": "File-tidy weekly sync check (PC and cloud copies compared)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/pc/scripts/file-tidy/install-weekly-sync-check.ps1",
+  "checker": {
+    "id": "pc-file-tidy-weekly-sync-check",
+    "owner": "hermes",
+    "host": "pc",
+    "schedule": {
+      "cron": "13 5 * * 0",
+      "tz": "local"
+    },
+    "purpose": "Two-way PC vs cloud copy comparison by size and md5, counts-only report (F181)",
+    "maxGapMinutes": 11640,
+    "evidence": "unknown",
+    "status": "paused",
+    "undo": "install-weekly-sync-check.ps1 -Uninstall (or Unregister-ScheduledTask 'File-tidy weekly sync check')",
+    "source": "Not installed: the scheduled task is registered in a later PC step, after sync-check.json exists"
+  },
+  "checkerOrder": 36
+}
