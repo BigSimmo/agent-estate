@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { createClient, runExport, stripSecrets, assertSelectOnly, D1_SCHEMA_SQL } from "./cloudflare-export.mjs";
 
+const shortHash = (n) => createHash("sha256").update(n).digest("hex").slice(0, 8);
 const TOKEN = "tok-SHOULD-NEVER-APPEAR-123";
 
 function page(result, p = 1, total = 1) {
@@ -232,18 +234,20 @@ test("extras are off by default: no content or D1 requests, no extra files", asy
 test("workerSource downloads each script to workers/<name>.js via GET only; 204 is skipped", async () => {
   const dir = tmp(), log = [];
   const r = await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, workerSource: true });
-  assert.ok(fs.readFileSync(path.join(dir, "workers", "with-repo.js"), "utf8").includes("export default"));
-  assert.ok(!fs.existsSync(path.join(dir, "workers", "orphan.js")));
+  assert.ok(fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes("export default"));
+  assert.ok(!fs.existsSync(path.join(dir, "workers", "Acct", "orphan.js")));
   assert.equal(r.summary.extras, 1);
   assert.ok(log.filter((l) => l.path.includes("/content/v2")).every((l) => l.method === "GET"));
-  assert.ok(!fs.readFileSync(path.join(dir, "workers", "with-repo.js"), "utf8").includes(TOKEN));
+  assert.ok(!fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes(TOKEN));
 });
 
 test("d1Schema writes schema SQL only, with a single fixed SELECT as the only non-GET call", async () => {
   const dir = tmp(), log = [];
   await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, d1Schema: true });
-  const sql = fs.readFileSync(path.join(dir, "d1", "my_db.sql"), "utf8");
+  const sql = fs.readFileSync(path.join(dir, "d1", "Acct", `my_db-${shortHash("my/db")}.sql`), "utf8");
   assert.ok(sql.includes("CREATE TABLE t") && sql.includes("CREATE INDEX i"));
+  assert.ok(sql.indexOf("CREATE TABLE") < sql.indexOf("CREATE INDEX"));
+  assert.match(D1_SCHEMA_SQL, /ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1/);
   assert.ok(sql.includes("no data"));
   const nonGet = log.filter((l) => l.method !== "GET");
   assert.equal(nonGet.length, 1);
@@ -260,4 +264,56 @@ test("a non-SELECT D1 query is refused before any request is sent", async () => 
   }
   assert.equal(log.length, 0);
   assert.equal(assertSelectOnly("select * from sqlite_master;"), "select * from sqlite_master");
+});
+
+test("d1Query only runs the pinned schema constant, even for another SELECT", async () => {
+  const log = [];
+  const c = createClient({ fetch: async (...a) => { log.push(a); return new Response("{}"); }, token: TOKEN });
+  await assert.rejects(() => c.d1Query("a1", "db", "SELECT * FROM users"), /fixed schema query/);
+  assert.equal(log.length, 0);
+});
+
+test("multipart Worker content is split per part, bytes preserved, filenames sanitised", async () => {
+  const dir = tmp(), log = [];
+  const wasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x80]);
+  const base = extrasFetch(log);
+  const fetchMock = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/with-repo/content/v2")) {
+      const fd = new FormData();
+      fd.append("index.js", new Blob(["export default {};"], { type: "application/javascript+module" }), "index.js");
+      fd.append("mod.wasm", new Blob([wasm], { type: "application/wasm" }), "../../evil/mod.wasm");
+      const r = new Response(fd);
+      return new Response(await r.arrayBuffer(), { status: 200, headers: { "content-type": r.headers.get("content-type") } });
+    }
+    return base(url, init);
+  };
+  await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
+  const wdir = path.join(dir, "workers", "Acct", "with-repo");
+  assert.equal(fs.readFileSync(path.join(wdir, "index.js"), "utf8"), "export default {};");
+  const wasmRel = fs.readdirSync(wdir, { recursive: true }).find((f) => f.endsWith("mod.wasm"));
+  assert.ok(wasmRel, "wasm part written inside the worker folder");
+  assert.equal(Buffer.compare(fs.readFileSync(path.join(wdir, wasmRel)), wasm), 0);
+  assert.ok(!fs.existsSync(path.join(dir, "evil")) && !fs.existsSync(path.join(dir, "workers", "evil")));
+});
+
+test("same Worker name in two accounts yields two files; empty/odd names get safe fallbacks", async () => {
+  const dir = tmp();
+  const fetchMock = async (url) => {
+    const u = new URL(url);
+    const p = u.pathname.replace(/^\/client\/v4/, "");
+    const ok = (r) => new Response(JSON.stringify(page(r)), { status: 200 });
+    if (p === "/accounts") return ok([{ id: "a1", name: "Acct One" }, { id: "a2", name: "Acct/Two" }]);
+    if (p === "/zones") return ok([]);
+    if (p.endsWith("/workers/scripts")) return ok([{ id: "same" }, { id: "a/b" }, { id: "a_b" }]);
+    if (p.endsWith("/content/v2")) return new Response("// " + p, { status: 200, headers: { "content-type": "application/javascript" } });
+    if (p.endsWith("/r2/buckets")) return ok({ buckets: [] });
+    return ok([]);
+  };
+  const r = await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
+  const all = fs.readdirSync(path.join(dir, "workers"), { recursive: true }).filter((f) => f.endsWith(".js"));
+  assert.equal(all.length, 6, all.join(","));
+  assert.equal(new Set(all).size, 6);
+  assert.ok(all.some((f) => f.includes("Acct_Two-") && f.endsWith("same.js")));
+  assert.equal(r.summary.extras, 6);
 });
