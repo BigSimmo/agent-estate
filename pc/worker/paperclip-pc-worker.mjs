@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -32,6 +32,16 @@ const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8
 const COMPLETION_TIMEOUT_MS = 15_000;
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const RELAY_TIMEOUT_MS = 15_000;
+const HEARTBEAT_RETRY_BASE_MS = 1_000;
+const HEARTBEAT_RETRY_MAX_MS = 8_000;
+const HEARTBEAT_EXPIRY_MARGIN_MS = 5_000;
+const STANDBY_CACHE_TTL_MS = 60_000;
+const POLL_BACKOFF_BASE_MS = 2_000;
+const POLL_BACKOFF_MAX_MS = 60_000;
+const OUTPUT_HEAD_BYTES = 16 * 1024;
+const OUTPUT_TAIL_BYTES = 512 * 1024;
+const jitter250 = () => Math.floor(Math.random() * 250);
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export const PC_AGENT_SLUGS = new Set([
   "claude-cli",
@@ -239,6 +249,61 @@ function isPidAlive(pid) {
   } catch (err) {
     return err?.code === "EPERM";
   }
+}
+
+export function defaultWorkerLockPath() {
+  return process.env.PAPERCLIP_PC_WORKER_LOCK ||
+    path.win32.join(path.win32.dirname(DEFAULT_ACTIVE_RUNS_DIR), ".pc-worker.lock");
+}
+
+/**
+ * Single-instance lock: exclusive-create a lock file holding {pid, startedAt}. A live holder
+ * means another worker is running; a dead or unreadable holder is stale and is taken over.
+ */
+export function acquireSingleInstanceLock({
+  lockPath = defaultWorkerLockPath(),
+  pid = process.pid,
+  isPidAliveFn = isPidAlive,
+  now = () => Date.now(),
+} = {}) {
+  mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid, startedAt: new Date(now()).toISOString() }));
+      } finally {
+        closeSync(fd);
+      }
+      const release = () => {
+        try {
+          const held = JSON.parse(readFileSync(lockPath, "utf8"));
+          if (held?.pid === pid) unlinkSync(lockPath);
+        } catch {
+          // Already gone or taken over.
+        }
+      };
+      return { acquired: true, release, lockPath };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let holder = null;
+      try {
+        holder = JSON.parse(readFileSync(lockPath, "utf8"));
+      } catch {
+        holder = null;
+      }
+      const holderPid = Number(holder?.pid);
+      if (Number.isInteger(holderPid) && holderPid !== pid && isPidAliveFn(holderPid)) {
+        return { acquired: false, holder, lockPath };
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // Lost a race to another taker; the next attempt reports it.
+      }
+    }
+  }
+  return { acquired: false, holder: null, lockPath };
 }
 
 /**
@@ -468,7 +533,15 @@ export async function detectModernStandbyLoginScreen({
   fallbackSessionRunner = defaultWin11HomeSessionRunner,
   uptimeSecondsFn = () => os.uptime(),
   bootThresholdSeconds = DEFAULT_BOOT_THRESHOLD_SEC,
+  skipProbeAfterBoot = false,
 } = {}) {
+  if (skipProbeAfterBoot) {
+    const up = Number(uptimeSecondsFn()) || 0;
+    if (up > bootThresholdSeconds) {
+      // Past the boot window the answer is "not a login screen" whatever the probe says.
+      return { isLoginScreen: false, hasActiveSession: true, uptimeSeconds: up, reason: "probe_skipped_after_boot_window" };
+    }
+  }
   let res = await queryUserRunner();
   if (isMissingBinaryResult(res) && typeof fallbackSessionRunner === "function") {
     res = await fallbackSessionRunner();
@@ -570,6 +643,38 @@ export function formatExternalLog(message) {
  * - 3s postExitTimer for Windows inherited stdio handles
  * - taskkill /T /F on abort/fencing/timeout
  */
+/** Keeps the first and last part of a stream; the middle is dropped and counted. */
+export function createBoundedOutput({ headBytes = OUTPUT_HEAD_BYTES, tailBytes = OUTPUT_TAIL_BYTES } = {}) {
+  let head = "";
+  let headFull = false;
+  let tail = "";
+  let dropped = 0;
+  const trim = () => {
+    if (tail.length <= tailBytes) return;
+    const cut = tail.length - tailBytes;
+    dropped += Buffer.byteLength(tail.slice(0, cut));
+    tail = tail.slice(cut);
+  };
+  return {
+    append(text) {
+      let s = String(text);
+      if (!headFull) {
+        const room = headBytes - head.length;
+        head += s.slice(0, room);
+        s = s.slice(room);
+        if (head.length >= headBytes) headFull = true;
+      }
+      if (!s) return;
+      tail += s;
+      if (tail.length > tailBytes + 64 * 1024) trim();
+    },
+    toString() {
+      trim();
+      return dropped ? `${head}\n[truncated ${dropped} bytes]\n${tail}` : head + tail;
+    },
+  };
+}
+
 export function runIsolatedChild({
   executable,
   args = [],
@@ -590,18 +695,18 @@ export function runIsolatedChild({
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutBuf = createBoundedOutput();
+    const stderrBuf = createBoundedOutput();
     let settled = false;
     let timedOut = false;
     let fenced = false;
     let postExitTimer = null;
 
     child.stdout?.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
+      stdoutBuf.append(chunk.toString("utf8"));
     });
     child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+      stderrBuf.append(chunk.toString("utf8"));
     });
 
     const killTree = () => {
@@ -649,8 +754,8 @@ export function runIsolatedChild({
     child.on("error", (err) => {
       finish({
         exitCode: 1,
-        stdout,
-        stderr: `${stderr}\n[pc-worker] spawn error: ${err.message}`.trim(),
+        stdout: stdoutBuf.toString(),
+        stderr: `${stderrBuf.toString()}\n[pc-worker] spawn error: ${err.message}`.trim(),
         timedOut: false,
         fenced,
         pid: child.pid ?? null,
@@ -665,8 +770,8 @@ export function runIsolatedChild({
         try { child.stderr?.destroy(); } catch {}
         finish({
           exitCode: fenced ? 143 : timedOut ? 124 : (typeof code === "number" ? code : 1),
-          stdout,
-          stderr,
+          stdout: stdoutBuf.toString(),
+          stderr: stderrBuf.toString(),
           timedOut,
           fenced,
           pid: child.pid ?? null,
@@ -678,8 +783,8 @@ export function runIsolatedChild({
     child.on("close", (code) => {
       finish({
         exitCode: fenced ? 143 : timedOut ? 124 : (typeof code === "number" ? code : 1),
-        stdout,
-        stderr,
+        stdout: stdoutBuf.toString(),
+        stderr: stderrBuf.toString(),
         timedOut,
         fenced,
         pid: child.pid ?? null,
@@ -723,6 +828,30 @@ export class PaperclipPcWorker {
     this.uptimeSecondsFn = options.uptimeSecondsFn || (() => os.uptime());
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${formatExternalLog(msg)}\n`));
     this.preservedWorktrees = [];
+    this.standbyTtlMs = options.standbyTtlMs ?? STANDBY_CACHE_TTL_MS;
+    this.nowFn = options.nowFn || (() => Date.now());
+    this.heartbeatSleepFn = options.heartbeatSleepFn || realSleep;
+    this.heartbeatJitterFn = options.heartbeatJitterFn || jitter250;
+    this._standbyCache = null;
+  }
+
+  // One probe result is shared by every slot for standbyTtlMs, including concurrent callers.
+  _cachedStandbyProbe() {
+    const now = this.nowFn();
+    const c = this._standbyCache;
+    if (c && now - c.at < this.standbyTtlMs) return c.promise;
+    const promise = (async () => {
+      let res = await this.queryUserRunner();
+      if (isMissingBinaryResult(res) && typeof this.fallbackSessionRunner === "function") {
+        res = await this.fallbackSessionRunner();
+      }
+      return res;
+    })();
+    this._standbyCache = { at: now, promise };
+    promise.catch(() => {
+      if (this._standbyCache?.promise === promise) this._standbyCache = null;
+    });
+    return promise;
   }
 
   _headers() {
@@ -779,9 +908,10 @@ export class PaperclipPcWorker {
     if (deferClaim) return { status: "waiting_for_capacity" };
 
     const standby = await detectModernStandbyLoginScreen({
-      queryUserRunner: this.queryUserRunner,
-      fallbackSessionRunner: this.fallbackSessionRunner,
+      queryUserRunner: () => this._cachedStandbyProbe(),
+      fallbackSessionRunner: null,
       uptimeSecondsFn: this.uptimeSecondsFn,
+      skipProbeAfterBoot: true,
     });
     if (standby.isLoginScreen) {
       this.logFn(`[pc-worker] Modern Standby login screen detected (${standby.reason}); skipping claim`);
@@ -1002,10 +1132,22 @@ export class PaperclipPcWorker {
           freezeRelay = this.relayEstopToCloud(localFreeze.reason, localFreeze.expiresAt);
           return;
         }
-        const hb = await this.sendHeartbeat(leaseId, {
-          deadline: Math.min(now + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
-        });
-        if (renewController.signal.aborted) return;
+        // A timeout, network error or HTTP 5xx is transient: keep the lease and retry with backoff
+        // while the confirmed expiry (minus a margin) still lies ahead. Only 409/410 or expiry fence.
+        let hb;
+        for (let attempt = 0; ; attempt++) {
+          hb = await this.sendHeartbeat(leaseId, {
+            deadline: Math.min(Date.now() + HEARTBEAT_TIMEOUT_MS, expiresAt), stopSignal: renewController.signal,
+          });
+          if (renewController.signal.aborted) return;
+          if (hb.expiresAt > Date.now()) break;
+          const transient = hb.status === null || (hb.status >= 500 && hb.status <= 599);
+          if (!transient || Date.now() >= expiresAt - HEARTBEAT_EXPIRY_MARGIN_MS) break;
+          const backoff = Math.min(HEARTBEAT_RETRY_MAX_MS, HEARTBEAT_RETRY_BASE_MS * 2 ** attempt) + this.heartbeatJitterFn();
+          await this.heartbeatSleepFn(backoff);
+          if (renewController.signal.aborted) return;
+          if (checkFreezeMarker({ freezeDir: this.freezeDir }).frozen) return; // the freeze watcher stops the child
+        }
         const receivedAt = Date.now();
         if (receivedAt >= expiresAt) return loseLease(expired);
         if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
@@ -1245,6 +1387,7 @@ export async function runPollSlots(worker, {
   staggerMs = 700,
   pauseMs = 2000,
   running = () => true,
+  jitter = jitter250,
 } = {}) {
   const limited = () => (typeof underPressure.limited === "function" ? underPressure.limited() : underPressure());
   const sample = async () => {
@@ -1253,29 +1396,33 @@ export async function runPollSlots(worker, {
       await sleep(sampleIntervalMs);
     }
   };
-  const loop = async (slot) => {
-    if (slot > 0) await sleep(slot * staggerMs);
+  // Per-slot exponential backoff after a thrown error or a poll_error result; any other result resets it.
+  const backoffLoop = async (label, poll, first = 0) => {
+    if (first > 0) await sleep(first);
+    let failures = 0;
     while (running()) {
+      let failed = false;
       try {
-        await worker.pollOnce({ deferClaim: slot > 0 && limited(), running, lane: cloudSlots > 0 ? "pc" : null });
+        const result = await poll();
+        failed = result?.status === "poll_error";
       } catch (err) {
-        worker.logFn(`[pc-worker] Poll loop error (slot ${slot}): ${err.message}`);
+        failed = true;
+        worker.logFn(`[pc-worker] Poll loop error (${label}): ${err.message}`);
       }
       if (!running()) break;
-      await sleep(pauseMs);
-    }
-  };
-  const cloudLoop = async (slot) => {
-    while (running()) {
-      try {
-        await worker.pollOnce({ lane: "cloud", running });
-      } catch (err) {
-        worker.logFn(`[pc-worker] Poll loop error (cloud slot ${slot}): ${err.message}`);
+      if (failed) {
+        const delay = Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_BASE_MS * 2 ** failures) + jitter();
+        failures = Math.min(failures + 1, 16);
+        await sleep(Math.max(pauseMs, delay));
+      } else {
+        failures = 0;
+        await sleep(pauseMs);
       }
-      if (!running()) break;
-      await sleep(pauseMs);
     }
   };
+  const loop = (slot) => backoffLoop(`slot ${slot}`, () =>
+    worker.pollOnce({ deferClaim: slot > 0 && limited(), running, lane: cloudSlots > 0 ? "pc" : null }), slot * staggerMs);
+  const cloudLoop = (slot) => backoffLoop(`cloud slot ${slot}`, () => worker.pollOnce({ lane: "cloud", running }));
   await Promise.all([
     sample(),
     ...Array.from({ length: slots }, (_, i) => loop(i)),
@@ -1285,6 +1432,15 @@ export async function runPollSlots(worker, {
 
 async function main() {
   const args = new Set(process.argv.slice(2));
+  if (!args.has("--dry-run") && !args.has("--once")) {
+    const lock = acquireSingleInstanceLock();
+    if (!lock.acquired) {
+      process.stdout.write(`[pc-worker] Another worker instance holds ${lock.lockPath} (pid ${lock.holder?.pid ?? "unknown"}); exiting\n`);
+      process.exit(0);
+    }
+    process.on("exit", lock.release);
+    for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(0));
+  }
   const worker = new PaperclipPcWorker();
   worker.boot();
 
