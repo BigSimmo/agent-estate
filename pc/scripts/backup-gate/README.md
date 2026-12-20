@@ -38,13 +38,22 @@ Dry run by default: lists the newest real backup per kind (Paperclip `.age`, Her
 `--apply` restores each into a fresh temp folder (always wiped), counts files, and prints the same JSON shape as `run.mjs` (counts only, generic reasons). Keys only via `agentvault run` env (`DRILL_AGE_IDENTITY`, `DRILL_OCENC_PRIVATE_KEY`, `DRILL_BROWSERNODE_PASSPHRASE`); never written to disk or logged.
 
 ```
-node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; {"paperclip":DIR,"ocenc":DIR,"browsernode":DIR,"wardflow":DIR}
+node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; see config keys below
 agentvault run -- node pc/scripts/backup-gate/real-drill.mjs --config drill.json --apply
 ```
 
+**Config keys** (`--config` JSON; a flag of the same name overrides): `paperclip`, `browsernode`, `wardflow` (one folder each), and for the Hermes/OpenClaw encrypted backups (all use the `ocenc` restore and the same `DRILL_OCENC_PRIVATE_KEY`):
+- `hermes` and `openclaw`: one folder each, reported as their own entries `hermes` and `openclaw`. Use these when both Cloud backups live in different folders.
+- `ocenc`: a single folder string (as before, reported as `ocenc`) **or** a JSON array of folders (or repeat `--ocenc DIR`), each reported as `ocenc:<folder name>` (a second folder with the same name gets `-2`).
+Example: `{"paperclip":"D:\\Backups\\paperclip","hermes":"D:\\Backups\\hermes","openclaw":"D:\\Backups\\openclaw","browsernode":"D:\\Backups\\bn","wardflow":"D:\\Backups\\wf"}`. Each kind restores its folder's newest backup.
+
+**Key format:** `DRILL_OCENC_PRIVATE_KEY` may be a normal multi-line PEM or a PEM flattened onto one line (header, body and footer separated by spaces or nothing); it is re-wrapped at 64 characters before use (`lib/pem.mjs`), for both the OCENC1 and the W5 envelopes. The key is never logged.
+
+**Timeouts:** `--timeout-ms` (default 600000 = 10 minutes) is the limit for each kind and for every child process (`git`, `age`, `tar`) inside it; there is no separate 60 s cap (a `git fsck` on a 126 MB Ward Flow bundle took 62 s). Every child still has a timeout.
+
 ### Posting the result: `--post`
 
-`real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc`, `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
+`real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc` (or `real-hermes`, `real-openclaw`, `real-ocenc-<folder>`: lowercase letters, digits and hyphens only, max 40 characters, as the hub requires), `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
 **Caveat:** the hub keeps one latest result (`backup-gate:latest`), so a real-drill post overwrites the synthetic gate's result and vice versa. A separate "real drill" tile needs a hub change (second KV key chosen by the `real-` kind prefix or the body's `source: "real-drill"` field, which the hub currently drops).
 
 ### Monthly real drill (`install-monthly-drill.ps1`)
@@ -54,7 +63,7 @@ powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1               
 powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Install           # registers "Estate monthly real restore drill"
 powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo              # removes only that task
 ```
-Options: `-ConfigPath` (drill.json, default `%LOCALAPPDATA%\estate-drill\drill.json`), `-ReceiptDir` (default `%LOCALAPPDATA%\estate-drill\receipts`), `-RepoPath`. Runs day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 30 minute limit. `monthly-drill-wrapper.ps1` runs `agentvault run -- node real-drill.mjs --config ... --apply --post ... --out <receipts>\real-drill-<time>-<guid>.json` and exits with its code (0 ok, 1 restore failed, 3 post failed, 127 tool missing). `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
+Options: `-ConfigPath` (drill.json, default `%LOCALAPPDATA%\estate-drill\drill.json`; it should list `hermes` and `openclaw` as above), `-ReceiptDir` (default `%LOCALAPPDATA%\estate-drill\receipts`), `-RepoPath` (default: three folders above the script). Defaults are computed inside the script body so the default preview works in Windows PowerShell 5.1 as well as PowerShell 7 (written for 5.1, not executed here). Runs day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 30 minute limit. `monthly-drill-wrapper.ps1` runs `agentvault run -- node real-drill.mjs --config ... --apply --post ... --out <receipts>\real-drill-<time>-<guid>.json` and exits with its code (0 ok, 1 restore failed, 3 post failed, 127 tool missing). `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
 
 ### Sandbox kit (`sandbox-drill/`)
 

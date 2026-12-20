@@ -1,6 +1,7 @@
 // Decryptor for OCENC1 envelopes produced by openclaw-backup.mjs (OCBK1 -> gzip -> AES-256-GCM, RSA-OAEP-SHA256 key wrap).
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { normalizePem } from './pem.mjs';
 
 const BEGIN = '-----BEGIN OPENCLAW BACKUP v1-----';
 const END = '-----END OPENCLAW BACKUP v1-----';
@@ -19,7 +20,7 @@ export function decryptOcenc(input, privateKeyPem) {
   const iv = b.subarray(8 + wl, 20 + wl);
   const ct = b.subarray(20 + wl, b.length - 16);
   const tag = b.subarray(b.length - 16);
-  const key = crypto.privateDecrypt({ key: privateKeyPem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, wrapped);
+  const key = crypto.privateDecrypt({ key: normalizePem(privateKeyPem), padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, wrapped);
   const d = crypto.createDecipheriv('aes-256-gcm', key, iv);
   d.setAuthTag(tag);
   const gz = Buffer.concat([d.update(ct), d.final()]); // final() throws if the auth tag does not verify
