@@ -237,7 +237,7 @@ def lifecycle(registry):
                 report['dryRuns'] += tested
                 due = item.get('renewOn')
                 if not (tested and owned(item) and isinstance(due, str) and dated(due) and
-                        (not item['expiresOn'] or due <= item['expiresOn'])):
+                        (not item.get('expiresOn') or due <= item['expiresOn'])):
                     report['invalidKeys'] += 1
             checker = item.get('checker', {})
             if not isinstance(checker, dict):
