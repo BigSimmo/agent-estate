@@ -37,6 +37,7 @@ REPOS = (
 )
 EXTERNAL = {"notion"}  # pages outside Git: their freshness rests on the area's checkedOn alone
 NOTION_ID = re.compile(r"[0-9a-f]{32}")
+TITLE = re.compile(r"[A-Za-z0-9 ,.&'/:-]{1,80}")  # plain text only: it is written into the markdown map
 KINDS = ("rules", "guide", "runbook", "agent-instructions", "generated")
 AREA_KEYS = {"name", "source", "owner", "purpose", "checkedOn", "maxAgeDays", "docs", "gap"}
 DOC_KEYS = {"repo", "path", "kind", "watches", "title"}
@@ -80,11 +81,12 @@ def load_areas(folder=DOCS):
             if doc.get("repo") not in REPOS:
                 raise ValueError(f"{path.name}: unknown repository {doc.get('repo')!r}")
             if "title" in doc and (doc["repo"] not in EXTERNAL or not isinstance(doc["title"], str)
-                                   or not doc["title"].strip() or "@" in doc["title"]):
-                raise ValueError(f"{path.name}: title is only for Notion pages and must be plain text")
+                                   or not doc["title"].strip() or not TITLE.fullmatch(doc["title"])):
+                raise ValueError(f"{path.name}: title is only for Notion pages and must be plain text "
+                                 "(letters, digits, spaces and , . & ' / : -, up to 80 characters)")
             if doc["repo"] in EXTERNAL:
                 if not NOTION_ID.fullmatch(str(doc.get("path"))) or doc.get("kind") not in KINDS or doc.get("watches"):
-                    raise ValueError(f"{path.name}: a Notion doc needs its 32-character page id as path and no watches")
+                    raise ValueError(f"{path.name}: a Notion doc needs its 32-character lowercase page id as path, a kind and no watches")
             elif not safe_rel(doc.get("path")) or doc.get("kind") not in KINDS:
                 raise ValueError(f"{path.name}: document needs a relative path and a kind ({', '.join(KINDS)})")
             watches = doc.get("watches", [])

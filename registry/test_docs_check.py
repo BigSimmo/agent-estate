@@ -67,6 +67,16 @@ class RegisterTests(unittest.TestCase):
             "bad age": area(maxAgeDays=0),
             "notion with watches": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "watches": ["x"]}]),
             "notion bad id": area(docs=[{"repo": "notion", "path": "Atlas home", "kind": "guide"}]),
+            "notion uppercase id": area(docs=[{"repo": "notion", "path": "4387889E8A228148ADF1EF72BE3B782D", "kind": "guide"}]),
+            "notion short id": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782", "kind": "guide"}]),
+            "notion long id": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d0", "kind": "guide"}]),
+            "notion bad kind": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "poem"}]),
+            "title on git doc": area(docs=[{"repo": "agent-estate", "path": "a.md", "kind": "guide", "title": "A"}]),
+            "empty title": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": " "}]),
+            "title with at": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": "a@b"}]),
+            "title link injection": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": "a](https://evil.example) [b"}]),
+            "title newline": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": "a\nb"}]),
+            "title too long": area(docs=[{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": "a" * 81}]),
             "duplicate doc": area(docs=[{"repo": "agent-estate", "path": "a.md", "kind": "guide"}] * 2),
         }
         for label, rec in bad.items():
@@ -175,6 +185,23 @@ class ReportTests(unittest.TestCase):
         r = self.run_report([area(docs=notion), area(docs=notion, checkedOn="2026-12-18")])
         self.assertEqual([a["status"] for a in r["areas"]], ["review-due", "ok"])
         self.assertEqual(r["areas"][0]["docs"][0]["status"], "external")
+
+    def test_notion_page_cannot_hide_a_git_doc_problem(self):
+        commit(self.repo, {"HUB.md": "# hub\n"}, "2026-12-01")
+        commit(self.repo, {"src/a.ts": "2"}, "2026-12-10")
+        mixed = [{"repo": "agent-estate", "path": "HUB.md", "kind": "guide", "watches": ["src"]},
+                 {"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide"}]
+        missing = [{"repo": "agent-estate", "path": "GONE.md", "kind": "guide"},
+                   {"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide"}]
+        r = self.run_report([area(docs=mixed, checkedOn="2026-12-05"), area(docs=missing, checkedOn="2026-12-18")])
+        self.assertEqual([a["status"] for a in r["areas"]], ["behind", "missing"])
+
+    def test_map_links_notion_pages_with_title_or_id(self):
+        docs = [{"repo": "notion", "path": "4387889e8a228148adf1ef72be3b782d", "kind": "guide", "title": "Atlas home"},
+                {"repo": "notion", "path": "4387889e8a228136990ac557ceca5650", "kind": "guide"}]
+        text = docs_check.docs_map([{"id": "hub", **area(docs=docs)}])
+        self.assertIn("- [Notion: Atlas home](https://app.notion.com/p/4387889e8a228148adf1ef72be3b782d) - guide", text)
+        self.assertIn("- [Notion: 4387889e8a228136990ac557ceca5650](https://app.notion.com/p/4387889e8a228136990ac557ceca5650) - guide", text)
 
 
 class PrTests(unittest.TestCase):
