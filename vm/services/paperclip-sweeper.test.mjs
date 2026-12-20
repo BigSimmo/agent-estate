@@ -245,7 +245,7 @@ test('task hygiene reports IDs only and makes no task writes', async (t) => {
   assert.deepEqual(writes(), []);
 
   requests.length = 0;
-  const disabled = await sweepOnce({ ...input, taskHygieneCheck: false });
+  const disabled = await sweepOnce({ ...input, taskHygieneCheck: false, queuedHoldRelease: 'off' });
   assert.equal(disabled.taskHygiene, undefined);
   assert.ok(!requests.some(([, route]) => route.endsWith('?status=done')));
   assert.deepEqual(writes(), []);
@@ -2250,6 +2250,22 @@ test('queued hold: a run that started or changed between snapshot and write is h
   const r2 = await sweepOnce(already.options);
   assert.deepEqual(r2.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_started_or_other_hold' }]);
   assert.deepEqual(already.writes(), []);
+});
+
+test('queued hold: leaves a second run alone if it starts during the first cancellation', async (t) => {
+  let cancelled = false;
+  const second = qhRun({ runId: 'run-q2' });
+  const { options, writes } = await queuedSweep(t, {
+    cancel: () => { cancelled = true; return { id: 'run-q1', status: 'cancelled' }; },
+    extraRoutes: {
+      '/api/issues/Q1/runs': () => cancelled
+        ? [qhRun({ status: 'cancelled' }), { ...second, status: 'running', startedAt: '2026-12-12T04:20:00Z' }]
+        : [qhRun(), second],
+    },
+  });
+  const report = await sweepOnce(options);
+  assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']]);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_state_changed' }]);
 });
 
 test('queued hold: switch off, ESTOP and a missing key make no writes; the report still lists the agent', async (t) => {
