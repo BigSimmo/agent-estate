@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createClient, runExport, stripSecrets } from "./cloudflare-export.mjs";
+import { createClient, runExport, stripSecrets, assertSelectOnly, D1_SCHEMA_SQL } from "./cloudflare-export.mjs";
 
 const TOKEN = "tok-SHOULD-NEVER-APPEAR-123";
 
@@ -195,4 +195,69 @@ test("pages projects are listed with per_page within the Pages limit", async () 
   const pages = JSON.parse(fs.readFileSync(path.join(dir, "pages.json"), "utf8"));
   assert.deepEqual(pages.map((p) => p.name), ["nosrc", "site"]);
   assert.ok(log.some((l) => l.path === "/accounts/a1/pages/projects"));
+});
+
+// ---- JOSA-1294: opt-in worker source + D1 schema (all mocked, no network) ----
+function extrasFetch(log) {
+  const base = makeFetch(log);
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    const p = u.pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/content/v2")) {
+      log.push({ method: init.method || "GET", path: p });
+      return p.includes("/orphan/") ? new Response(null, { status: 204 }) : new Response("export default { fetch() { return new Response('hi'); } };", { status: 200 });
+    }
+    if (p === "/accounts/a1/d1/database") {
+      log.push({ method: "GET", path: p });
+      return new Response(JSON.stringify(page([{ uuid: "db-uuid-1", name: "my/db" }])), { status: 200 });
+    }
+    if (p === "/accounts/a1/d1/database/db-uuid-1/query") {
+      log.push({ method: init.method, path: p, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ success: true, errors: [], result: [{ results: [
+        { type: "table", name: "t", tbl_name: "t", sql: "CREATE TABLE t (id INTEGER PRIMARY KEY)" },
+        { type: "index", name: "i", tbl_name: "t", sql: "CREATE INDEX i ON t(id)" },
+      ] }] }), { status: 200 });
+    }
+    return base(url, init);
+  };
+}
+
+test("extras are off by default: no content or D1 requests, no extra files", async () => {
+  const dir = tmp(), log = [];
+  await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir });
+  assert.ok(!log.some((l) => l.path.includes("/content/v2") || l.path.includes("/d1/")));
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => !f.endsWith(".json")), []);
+});
+
+test("workerSource downloads each script to workers/<name>.js via GET only; 204 is skipped", async () => {
+  const dir = tmp(), log = [];
+  const r = await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, workerSource: true });
+  assert.ok(fs.readFileSync(path.join(dir, "workers", "with-repo.js"), "utf8").includes("export default"));
+  assert.ok(!fs.existsSync(path.join(dir, "workers", "orphan.js")));
+  assert.equal(r.summary.extras, 1);
+  assert.ok(log.filter((l) => l.path.includes("/content/v2")).every((l) => l.method === "GET"));
+  assert.ok(!fs.readFileSync(path.join(dir, "workers", "with-repo.js"), "utf8").includes(TOKEN));
+});
+
+test("d1Schema writes schema SQL only, with a single fixed SELECT as the only non-GET call", async () => {
+  const dir = tmp(), log = [];
+  await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, d1Schema: true });
+  const sql = fs.readFileSync(path.join(dir, "d1", "my_db.sql"), "utf8");
+  assert.ok(sql.includes("CREATE TABLE t") && sql.includes("CREATE INDEX i"));
+  assert.ok(sql.includes("no data"));
+  const nonGet = log.filter((l) => l.method !== "GET");
+  assert.equal(nonGet.length, 1);
+  assert.equal(nonGet[0].path, "/accounts/a1/d1/database/db-uuid-1/query");
+  assert.equal(nonGet[0].body.sql, D1_SCHEMA_SQL);
+  assert.ok(/^select /i.test(nonGet[0].body.sql) && /sqlite_master/.test(nonGet[0].body.sql));
+});
+
+test("a non-SELECT D1 query is refused before any request is sent", async () => {
+  const log = [];
+  const c = createClient({ fetch: async (...a) => { log.push(a); return new Response("{}"); }, token: TOKEN });
+  for (const sql of ["DROP TABLE t", "INSERT INTO t VALUES (1)", "DELETE FROM t", "UPDATE t SET a=1", "SELECT 1; DROP TABLE t", "PRAGMA writable_schema=1", "", "WITH x AS (SELECT 1) DELETE FROM t"]) {
+    await assert.rejects(() => c.d1Query("a1", "db", sql), /only a single SELECT/, sql);
+  }
+  assert.equal(log.length, 0);
+  assert.equal(assertSelectOnly("select * from sqlite_master;"), "select * from sqlite_master");
 });
