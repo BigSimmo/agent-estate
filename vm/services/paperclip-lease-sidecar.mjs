@@ -26,8 +26,10 @@ const DEFAULT_PAPERCLIP_HOST = '127.0.0.1';
 const DEFAULT_PAPERCLIP_PORT = 3101;
 const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
-// Allow a second minute of polling on the same registration, never a second dispatch.
-const DEFAULT_QUEUE_TTL_MS = 120_000;
+// How long one registration may wait for a PC slot (never a second dispatch). 20 Dec: 2 min was shorter than a
+// typical job, so with both PC slots busy most waiting runs expired and retried (11 in 3 min). Capped by maxQueueMs.
+const envMs = (name, fallback) => (Number(process.env[name]) > 0 ? Number(process.env[name]) : fallback);
+const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
 // 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
@@ -44,7 +46,8 @@ const QUEUE_UNCLAIMED = {
 };
 // JOSA-996: a task whose runs have waited this long in total for a worker raises one Paperclip task and its
 // further runs fail fast for QUEUE_ALERT_HOLD_MS instead of queueing again.
-const DEFAULT_MAX_QUEUE_WAIT_MS = 10 * 60_000;
+// Total queued time per task across retries before the one alert and the fail-fast hold (was 10 min).
+const DEFAULT_MAX_QUEUE_WAIT_MS = envMs('PAPERCLIP_MAX_QUEUE_WAIT_MS', 30 * 60_000);
 const DEFAULT_QUEUE_ALERT_HOLD_MS = 30 * 60_000;
 const QUEUE_WAIT_EXCEEDED = {
   status: 'failed', exitCode: 75, reason: 'queue_wait_exceeded',

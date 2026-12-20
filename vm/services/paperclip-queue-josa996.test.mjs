@@ -53,7 +53,9 @@ async function harness(options, fn) {
   const sidecar = createLeaseSidecarServer({
     host: '127.0.0.1', port: 0, workerKeys, verifyRunToken: async (t) => ({ agentId: t }),
     remoteRunsOnly: true, estopFile: '/nonexistent/josa996-ESTOP', stateFile: join(dir, 'leases.json'),
-    paperclipPort: paperclip.address().port, companyId: 'co', nowFn: () => clock.now, ...options,
+    paperclipPort: paperclip.address().port, companyId: 'co', nowFn: () => clock.now,
+    // These tests pin the original 2-min registration / 10-min task limits; the defaults are longer since 20 Dec.
+    queueTtlMs: 120_000, maxQueueWaitMs: 10 * 60_000, ...options,
   });
   await new Promise((r) => sidecar.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${sidecar.address().port}`;
@@ -262,5 +264,18 @@ test('(P1) an alert that is never confirmed does not block the task forever', as
     const reg = await register('codex', 'n-fresh', 'task-n');
     assert.equal(reg.status, 202, 'a fresh wait queues again instead of failing fast indefinitely');
     assert.equal((await status('codex', 'n-fresh')).json.status, 'queued');
+  });
+});
+
+test('default limits: a registration waits 5 min for a slot and the task allowance is 30 min', async () => {
+  await harness({ queueTtlMs: undefined, maxQueueWaitMs: undefined }, async ({ register, poll, status, clock }) => {
+    assert.equal((await register('codex', 'long-wait', 'task-long')).status, 202);
+    clock.now += 4 * 60_000; // past the old 2-min limit
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'long-wait')).json.status, 'queued');
+    clock.now += 61_000; // past 5 min
+    await poll('cloud-key');
+    const s = (await status('codex', 'long-wait')).json;
+    assert.equal(s.reason, 'queue_unclaimed'); // not yet over the 30-min task allowance
   });
 });
