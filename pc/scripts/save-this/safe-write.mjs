@@ -39,8 +39,8 @@ export function snapshot(file) {
 }
 
 // Moves `file` to a random name only this call knows, then decides. `verify(path, ctx)` must return true for a file
-// this caller owns; ctx = { before, after, idChanged } holds the file id just before and just after the move (some
-// cloud folders give a file a new id when it moves). Anything not verified is put back with a no-overwrite step (hard
+// this caller owns; ctx = { before, after, idChanged } holds the file id just before and just after the move (after
+// is read from the random name, so it is the moved file's own id). Anything not verified is put back with a no-overwrite step (hard
 // link, or the Windows no-overwrite move) or left under the random name; it is never deleted or overwritten.
 // Returns 'removed' | 'gone' | 'kept' | 'kept-at:<name>'.
 export function removeOwned(file, verify, { link = linkSync, move = process.platform === 'win32' ? noReplaceMove : null } = {}) {
@@ -58,14 +58,16 @@ export function removeOwned(file, verify, { link = linkSync, move = process.plat
   return `kept-at:${path.basename(q)}`;
 }
 
-// Verifier for removeOwned: the file must be the one recorded (same id, or the recorded id right before a move that
-// changed it) AND hold exactly the recorded bytes. `seen` (optional object) gets sameContent so callers can tell
-// "changed by someone" (final) from "same bytes, identity not provable" (retry later).
+// Verifier for removeOwned: the file set aside must carry the recorded id (read from the set-aside file itself, so
+// a sync client cannot swap it) AND hold exactly the recorded bytes. A changed id is never taken as ours: the id read
+// before the move may belong to a different file than the one moved, so such a file is kept. `seen` (optional) gets
+// sameContent and unreadable so callers can tell "changed by someone" (final) from "same bytes or unreadable,
+// identity not provable" (keep, retry later).
 export const ownedBy = (ino, sum, seen) => (q, ctx) => {
-  const same = typeof sum === 'string' && hashFile(q) === sum;
-  if (seen) seen.sameContent = same;
-  const id = ctx.after === ino || (ctx.idChanged && ctx.before === ino);
-  return same && typeof ino === 'string' && id;
+  const got = typeof sum === 'string' ? hashFile(q) : null;
+  const same = got !== null && got === sum;
+  if (seen) { seen.sameContent = same; seen.unreadable = typeof sum === 'string' && got === null; }
+  return same && typeof ino === 'string' && ctx.after === ino;
 };
 
 // Windows no-overwrite move: .NET File.Move(src, dst) calls MoveFile without MOVEFILE_REPLACE_EXISTING, so it is an
