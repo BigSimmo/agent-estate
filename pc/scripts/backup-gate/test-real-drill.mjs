@@ -222,7 +222,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { realHubBody } from './real-drill.mjs';
 
-// Same rules as cloudflare-edge-hub src/backupGate.ts validateBackupGate (shape only).
+// Same rules as edge-platform src/backupGate.ts validateBackupGate (shape only).
 function hubAccepts(b) {
   const int = (v) => Number.isInteger(v) && v >= 0 && v <= 1e9;
   assert.match(b.checkedAt, /^\d{4}-\d\d-\d\dT/); assert.equal(typeof b.ok, 'boolean');

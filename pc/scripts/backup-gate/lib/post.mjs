@@ -1,4 +1,4 @@
-// Shared hub poster for run.mjs and real-drill.mjs. POST /api/backup-gate (cloudflare-edge-hub src/backupGate.ts).
+// Shared hub poster for run.mjs and real-drill.mjs. POST /api/backup-gate (edge-platform src/backupGate.ts).
 // Token from env EDGE_HUB_TOKEN, never printed or put in a result.
 
 export const cutReason = (r) => (r === undefined ? undefined : String(r).slice(0, 160));

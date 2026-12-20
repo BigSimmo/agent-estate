@@ -30,9 +30,9 @@ HERE = Path(__file__).resolve().parent
 DOCS = HERE / "docs"
 THIS_REPO = "agent-estate"
 REPOS = (
-    "ai-rules", "agent-estate", "cloudflare-edge-hub", "josh-mcp-gateway", "clinical-rag-mcp",
+    "ai-rules", "agent-estate", "edge-platform", "josh-mcp-gateway", "clinical-rag-mcp",
     "outlook-local-mcp", "zotero-local-mcp", "cloud-docling-mcp", "openclaw-pc-integrations",
-    "openclaw-backups-enc", "openclaw-hermes-config-backups", "hermes-agent", "ward-flow-backup",
+    "agent-backups", "hermes-agent", "ward-flow-backup",
     "notion",
 )
 EXTERNAL = {"notion"}  # pages outside Git: their freshness rests on the area's checkedOn alone

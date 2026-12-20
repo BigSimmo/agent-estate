@@ -32,7 +32,7 @@ function fakeServer(b = {}) {
     if (body.method === "tools/list") return rpc(res, body.id, { tools: [{ name: "x" }] });
     if (body.method !== "tools/call") { res.writeHead(202).end(); return; }
     const { name, arguments: args } = body.params;
-    seen.push({ name, query: args.query, auth: req.headers["cf-access-client-id"] });
+    seen.push({ name, query: args.query, auth: req.headers["cf-access-client-id"], bearer: req.headers.authorization });
     if ((b.toolError ?? []).includes(name)) return rpc(res, body.id, { isError: true, content: [{ type: "text", text: SECRET_SNIPPET }] });
     if (b.rawFor && b.rawFor[name] !== undefined && args.query === ATTACH) return rpc(res, body.id, text(b.rawFor[name]));
     if (name === "search_everywhere") {
@@ -154,6 +154,26 @@ test("missing token FAILs search checks without network", async () => {
   assert.equal(checkOf(JSON.parse(r.stdout), "search-reach").status, "FAIL");
 });
 
+test("bearer key: sent as Authorization, no CF pair needed, never printed", async () => {
+  const BEARER = ["fake", "bearer", "3"].join("-");
+  const extra = { B16_GATEWAY_TOKEN: BEARER, GATEWAY_CF_ACCESS_CLIENT_ID: "", GATEWAY_CF_ACCESS_CLIENT_SECRET: "" };
+  await withServer({ toolError: ["library_search"] }, ["--only", "library-daily-test"], extra, (r, s) => {
+    assert.equal(r.code, 1);
+    assert.ok(s.seen.length > 0 && s.seen.every((x) => x.bearer === `Bearer ${BEARER}` && x.auth === undefined));
+    assert.ok(!r.stdout.includes(BEARER) && !r.stderr.includes(BEARER));
+  });
+  await withServer({}, ["--only", "library-daily-test", "--json"], extra, (r) => {
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(checkOf(JSON.parse(r.stdout), "library-daily-test").status, "PASS");
+  });
+});
+
+test("half a CF pair and no bearer key FAILs without network", async () => {
+  const r = await run(["--only", "library-daily-test", "--json"], { ...envFor("http://127.0.0.1:9/mcp"), GATEWAY_CF_ACCESS_CLIENT_SECRET: "" });
+  assert.equal(r.code, 1);
+  assert.match(checkOf(JSON.parse(r.stdout), "library-daily-test").detail, /B16_GATEWAY_TOKEN/);
+});
+
 test("--dry-run makes no requests, prints env names only, exits 0", async () => {
   await withServer({}, ["--dry-run", "--json"], {}, (r, s) => {
     assert.equal(r.code, 0, r.stderr);
@@ -203,4 +223,44 @@ test("unrecognised response shape fails closed instead of PASS", async () => {
       assert.match(c.detail, /unrecognised response shape/);
     });
   }
+});
+
+test("--only library-daily-test runs one check and needs no other env", async () => {
+  await withServer({}, ["--only", "library-daily-test", "--json"], { B16_CANARY_TITLE: "", B16_ATTACH_CANARY_NAME: "" }, (r, s) => {
+    assert.equal(r.code, 0, r.stderr);
+    const rep = JSON.parse(r.stdout);
+    assert.deepEqual(rep.checks.map((c) => c.check), ["library-daily-test"]);
+    assert.equal(rep.status, "PASS");
+    assert.deepEqual([...new Set(s.seen.map((x) => x.name))], ["library_search"]);
+  });
+});
+
+test("--only with several ids runs just those, in gate order", async () => {
+  await withServer({}, ["--only", "save-round-trip,library-daily-test", "--json"], {}, (r) => {
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).checks.map((c) => c.check), ["library-daily-test", "save-round-trip"]);
+  });
+});
+
+test("--only still FAILs (exit 1) when the selected check fails", async () => {
+  await withServer({ libraryTop: ["a"] }, ["--only", "library-daily-test", "--json"], {}, (r) => {
+    assert.equal(r.code, 1);
+  });
+});
+
+test("--only with an unknown id exits 2 and makes no request", async () => {
+  await withServer({}, ["--only", "nope"], {}, (r, s) => {
+    assert.equal(r.code, 2);
+    assert.equal(s.seen.length, 0);
+  });
+  const r2 = await run(["--only"], { PATH: process.env.PATH });
+  assert.equal(r2.code, 2);
+});
+
+test("--only with --dry-run lists only the selected check", async () => {
+  await withServer({}, ["--only", "library-daily-test", "--dry-run", "--json"], {}, (r, s) => {
+    assert.equal(r.code, 0);
+    assert.equal(s.seen.length, 0);
+    assert.deepEqual(JSON.parse(r.stdout).checks.map((c) => c.check), ["library-daily-test"]);
+  });
 });

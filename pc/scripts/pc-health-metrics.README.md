@@ -2,7 +2,7 @@
 
 `pc-health-metrics.mjs` collects a few PC numbers and sends them to the hub as the optional `metrics` field of a normal host check-in, so the hub's PC health tile can show disk, CPU, sleep state and helper versions.
 
-**Pairs with the hub PR** in `BigSimmo/cloudflare-edge-hub` ("Hub: accept PC disk, CPU and sleep numbers in check-ins"). Install on the PC **only after that hub change is deployed**; an older hub refuses nothing it does not know, but it would simply ignore the numbers.
+**Pairs with the hub PR** in `BigSimmo/edge-platform` ("Hub: accept PC disk, CPU and sleep numbers in check-ins"). Install on the PC **only after that hub change is deployed**; an older hub refuses nothing it does not know, but it would simply ignore the numbers.
 
 ## What it sends
 

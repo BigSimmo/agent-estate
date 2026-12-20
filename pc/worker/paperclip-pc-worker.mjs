@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -686,6 +686,39 @@ export function formatExternalLog(message) {
   return redactForStoreSend(String(message ?? ""));
 }
 
+const DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Append already-redacted log lines to a file with simple size rotation.
+ * PC_WORKER_LOG overrides the path ("off" disables); PC_WORKER_LOG_MAX_BYTES the rotation size.
+ * File errors never throw; the first one is reported once via onError (default stderr).
+ */
+export function createFileLogger({ env = process.env, onError } = {}) {
+  const configured = env.PC_WORKER_LOG;
+  if (configured && configured.trim().toLowerCase() === "off") return () => {};
+  const file = configured && configured.trim() ? configured.trim() : path.join(os.homedir(), ".paperclip", "logs", "pc-worker.log");
+  const parsedMax = Number.parseInt(env.PC_WORKER_LOG_MAX_BYTES ?? "", 10);
+  const maxBytes = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : DEFAULT_LOG_MAX_BYTES;
+  const report = onError || ((err) => process.stderr.write(`[pc-worker] File logging disabled for this error: ${formatExternalLog(err?.message)}\n`));
+  let reported = false;
+  return (line) => {
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      try {
+        if (statSync(file).size > maxBytes) renameSync(file, `${file}.1`);
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      appendFileSync(file, `${line}\n`);
+    } catch (err) {
+      if (!reported) {
+        reported = true;
+        try { report(err); } catch { /* never crash on logging */ }
+      }
+    }
+  };
+}
+
 /**
  * Execute an isolated child CLI process with:
  * - shell: false, windowsHide: true
@@ -876,7 +909,7 @@ export class PaperclipPcWorker {
     this.queryUserRunner = options.queryUserRunner || (() => defaultQueryUserRunner({ execFileFn: this.execFileFn }));
     this.fallbackSessionRunner = options.fallbackSessionRunner || (() => defaultWin11HomeSessionRunner({ execFileFn: this.execFileFn }));
     this.uptimeSecondsFn = options.uptimeSecondsFn || (() => os.uptime());
-    this.logFn = options.logFn || ((msg) => process.stdout.write(`${formatExternalLog(msg)}\n`));
+    this.logFn = options.logFn || defaultLogFn();
     this.preservedWorktrees = [];
     this.standbyTtlMs = options.standbyTtlMs ?? STANDBY_CACHE_TTL_MS;
     this.nowFn = options.nowFn || (() => Date.now());
@@ -1499,12 +1532,20 @@ export async function runPollSlots(worker, {
   ]);
 }
 
+function defaultLogFn(fileLogger = createFileLogger()) {
+  return (msg) => {
+    const line = formatExternalLog(msg);
+    process.stdout.write(`${line}\n`);
+    fileLogger(line);
+  };
+}
+
 async function main() {
   const args = new Set(process.argv.slice(2));
   if (!args.has("--dry-run") && !args.has("--once")) {
     const lock = acquireSingleInstanceLock();
     if (!lock.acquired) {
-      process.stdout.write(`[pc-worker] Another worker instance holds ${lock.lockPath} (pid ${lock.holder?.pid ?? "unknown"}); exiting\n`);
+      defaultLogFn()(`[pc-worker] Another worker instance holds ${lock.lockPath} (pid ${lock.holder?.pid ?? "unknown"}); exiting`);
       process.exit(0);
     }
     process.on("exit", lock.release);

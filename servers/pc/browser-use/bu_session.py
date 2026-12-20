@@ -22,13 +22,14 @@ Key lookup order (same as the browser-use CLI/connector): $BROWSER_USE_API_KEY, 
   bu_session.py v4-status <run_id>            # safe metadata for a v4 run
   bu_session.py v4-stop <run_id>              # stop/cancel a v4 run
   bu_session.py fill-login <browser_id> [--submit]  # fill login from BU_FILL_USERNAME/BU_FILL_PASSWORD env only
+  bu_session.py fill-code <browser_id> [--submit]   # fill authenticator code from BU_FILL_CODE (+BU_FILL_CODE_SITE) env only; safe sites only; BU_CODE_FILL=off disables
   bu_session.py stop-all               # stop every active browser in the project (cleanup / safety net)
   bu_session.py stop-mine [--owner X] [--include-handover]  # stop every still-active browser this PC started (ledger)
   bu_session.py stop-idle [--idle-minutes 45] [--owner X] [--dry-run]  # stop genuinely idle/orphaned browsers (keeps handover:true & active <45m)
   bu_session.py watch <browser_id> [--grace 75]  # internal: stop just before timeout so cookies are saved
 Exit codes: 0 ok, 1 error (message on stderr-style exit text). Output is JSON.
 """
-import contextlib, json, os, re, sys, time, argparse, pathlib, urllib.request, urllib.error, urllib.parse, socket, ssl, base64, struct, threading
+import contextlib, ipaddress, json, os, re, sys, time, argparse, pathlib, urllib.request, urllib.error, urllib.parse, socket, ssl, base64, struct, threading
 from datetime import datetime, timedelta, timezone
 
 API = "https://api.browser-use.com"
@@ -1547,6 +1548,255 @@ _FILL_LOGIN_JS = r"""(function(args) {
 })"""
 
 
+_CODE_ONLY_SENSITIVE_SUFFIXES = (".gov", ".gov.au", ".gov.uk", ".mil", ".health")
+_CODE_ONLY_SENSITIVE_LABELS = frozenset((
+    "bank", "banking", "pay", "payment", "payments", "paypal", "checkout", "health",
+    "hospital", "clinic", "medicare", "mygov", "webmail", "mail", "1password", "ato", "centrelink",
+))
+_CODE_ONLY_SENSITIVE_DOMAINS = ("health.wa.gov.au",)
+# Brand-style hosts: substring match on each host label (and hyphen token) for these stems.
+# "pay" is the exception: it only matches as a label prefix or suffix (paypal, applepay,
+# payments) so mid-word hits such as "display" are not refused.
+_CODE_ONLY_SENSITIVE_SUBSTRINGS = (
+    "bank", "health", "medic", "hospital", "clinic", "mygov", "centrelink", "webmail", "1password",
+)
+_CODE_PUBLIC_SUFFIXES = frozenset((
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au", "asn.au", "id.au",
+    "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz", "co.jp", "co.in", "co.za", "com.br", "com.cn", "com.sg",
+    "com.hk", "co.kr", "com.mx", "com.tr", "com.ar", "co.id", "co.il",
+))
+_CODE_RE = re.compile(r"^\d{6,8}$")
+_CODE_OFF_VALUES = ("off", "0", "false", "no")
+
+_FILL_CODE_JS = r"""(function(args) {
+  try {
+    var curHost = String(location.hostname || '').toLowerCase().replace(/\.+$/, '');
+    if (location.protocol !== 'https:' || !args.host || curHost !== String(args.host).toLowerCase().replace(/\.+$/, '')) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'origin changed' };
+    }
+    function isVisible(el) {
+      if (!el || !el.getBoundingClientRect) return false;
+      if (el.disabled || el.readOnly) return false;
+      var cur = el;
+      while (cur && cur.nodeType === 1) {
+        var cs = getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+        cur = cur.parentElement;
+      }
+      var r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      var ecs = getComputedStyle(el);
+      if (ecs.position !== 'fixed' && el.offsetParent === null && el.getClientRects().length === 0) return false;
+      return true;
+    }
+    var valDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    var nativeSetter = valDesc && valDesc.set;
+    function setNativeValue(el, val) {
+      if (typeof el.focus === 'function') el.focus();
+      if (nativeSetter) { nativeSetter.call(el, val); } else { el.value = val; }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    var otpRe = new RegExp(args.re, 'i');
+    var allInputs = Array.prototype.slice.call(document.querySelectorAll('input'));
+    var visible = allInputs.filter(function(el) {
+      var t = (el.type || el.getAttribute('type') || 'text').toLowerCase();
+      return t !== 'password' && t !== 'hidden' && t !== 'checkbox' && t !== 'radio' && t !== 'submit' && t !== 'button' && isVisible(el);
+    });
+    var targets = visible.filter(function(el) {
+      return (el.getAttribute('autocomplete') || '').toLowerCase().indexOf('one-time-code') !== -1;
+    });
+    if (targets.length === 0) {
+      targets = visible.filter(function(el) {
+        var fields = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')];
+        for (var f = 0; f < fields.length; f++) {
+          if (fields[f] && otpRe.test(fields[f])) return true;
+        }
+        return false;
+      });
+    }
+    var code = String(args.c || '');
+    var boxes = [];
+    if (targets.length === 1) {
+      var only = targets[0];
+      var ml = parseInt(only.getAttribute('maxlength') || '0', 10);
+      if (ml === 1) {
+        boxes = [];
+      } else {
+        boxes = [only];
+      }
+    }
+    if (boxes.length === 0) {
+      var split = (targets.length > 1 ? targets : visible).filter(function(el) {
+        return parseInt(el.getAttribute('maxlength') || '0', 10) === 1;
+      });
+      var groups = [];
+      split.forEach(function(el) {
+        var scope = el.form || (el.closest ? el.closest('form') : null) || document.body;
+        for (var g = 0; g < groups.length; g++) {
+          if (groups[g].scope === scope) { groups[g].els.push(el); return; }
+        }
+        groups.push({ scope: scope, els: [el] });
+      });
+      // Single-character boxes alone are not evidence of a code field: require a box marked as a code
+      // field, or code wording on the box group's form/container (Codex P2 on PR 294).
+      var evidenceRe = /authenticator|verification|security code|one[- ]?time|enter (the |your )?(6|six|8|eight)?[- ]?digit|enter (the |your )?code|2fa|two[- ]factor|otp/i;
+      function marked(el) {
+        if ((el.getAttribute('autocomplete') || '').toLowerCase().indexOf('one-time-code') !== -1) return true;
+        var fs = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')];
+        for (var q = 0; q < fs.length; q++) { if (fs[q] && otpRe.test(fs[q])) return true; }
+        return false;
+      }
+      function hasEvidence(g) {
+        for (var e = 0; e < g.els.length; e++) { if (marked(g.els[e])) return true; }
+        var sc = g.scope;
+        var lbl = (sc.getAttribute && (sc.getAttribute('aria-label') || '')) || '';
+        var txt = String(sc.innerText || sc.textContent || '').slice(0, 3000);
+        return evidenceRe.test(lbl) || evidenceRe.test(txt);
+      }
+      var fit = groups.filter(function(g) { return g.els.length >= 4 && g.els.length <= 8 && hasEvidence(g); });
+      if (fit.length === 1 && fit[0].els.length === code.length) {
+        boxes = fit[0].els;
+      }
+    }
+    if (boxes.length === 0 || (boxes.length > 1 && boxes.length !== code.length)) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'no single one-time-code field found' };
+    }
+    if (boxes.length === 1) {
+      setNativeValue(boxes[0], code);
+    } else {
+      for (var d = 0; d < boxes.length; d++) setNativeValue(boxes[d], code.charAt(d));
+    }
+    var submitted = false;
+    if (args.submit) {
+      var anchor = boxes[boxes.length - 1];
+      var form = anchor.form || (anchor.closest ? anchor.closest('form') : null);
+      var badBtn = /resend|send again|new code|cancel|back/i;
+      if (form) {
+        var btns = form.querySelectorAll('button[type="submit"],input[type="submit"]');
+        for (var b = 0; b < btns.length; b++) {
+          var bt = (btns[b].innerText || btns[b].value || btns[b].getAttribute('aria-label') || '');
+          if (isVisible(btns[b]) && !btns[b].disabled && !badBtn.test(bt)) { btns[b].click(); submitted = true; break; }
+        }
+      }
+    }
+    return { code_filled: true, boxes: boxes.length, submitted: submitted };
+  } catch (e) {
+    return { code_filled: false, boxes: 0, submitted: false, error: 'fill failed' };
+  }
+})"""
+_FILL_CODE_OTP_REGEX = r"otp|totp|2fa|passcode|verification.?code|one.?time|auth.?code|security.?code"
+
+
+def _code_fill_enabled():
+    return (os.environ.get("BU_CODE_FILL") or "on").strip().lower() not in _CODE_OFF_VALUES
+
+
+def _norm_host(host):
+    return (host or "").strip().lower().rstrip(".")
+
+
+def _is_code_sensitive_host(host):
+    """Stricter code-only sensitivity check on a bare hostname (True = refuse)."""
+    host = _norm_host(host)
+    if not host:
+        return True
+    if _is_sensitive_origin(f"https://{host}/"):
+        return True
+    for suf in _CODE_ONLY_SENSITIVE_SUFFIXES:
+        if host.endswith(suf):
+            return True
+    for dom in _CODE_ONLY_SENSITIVE_DOMAINS:
+        if host == dom or host.endswith("." + dom):
+            return True
+    toks = [tok for part in host.split(".") for tok in [part] + part.split("-") if tok]
+    if set(toks) & _CODE_ONLY_SENSITIVE_LABELS:
+        return True
+    for tok in toks:
+        if any(stem in tok for stem in _CODE_ONLY_SENSITIVE_SUBSTRINGS):
+            return True
+        if tok.startswith("pay") or tok.endswith("pay"):
+            return True
+    return False
+
+
+def _is_registrable_host(host):
+    """True for a registrable domain (not a bare label, public suffix or IP literal)."""
+    host = _norm_host(host)
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return False
+    except ValueError:
+        pass
+    if host.replace(".", "").isdigit():
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or not all(labels):
+        return False
+    return host not in _CODE_PUBLIC_SUFFIXES
+
+
+def _host_in_site(host, site):
+    host, site = _norm_host(host), _norm_host(site)
+    return bool(host) and bool(site) and (host == site or host.endswith("." + site))
+
+
+def _validate_code_origin(url, site):
+    """Validate the active page for fill-code; return origin. Never mentions the code."""
+    if not url or not isinstance(url, str) or not url.strip():
+        sys.exit("Refusing fill-code: URL is missing.")
+    u = urllib.parse.urlsplit(url.strip())
+    scheme = (u.scheme or "").lower()
+    if scheme != "https":
+        sys.exit("Refusing fill-code: https pages only.")
+    host = _norm_host(u.hostname)
+    if not u.netloc or not host:
+        sys.exit("Refusing fill-code: URL host is missing.")
+    if _is_code_sensitive_host(host):
+        sys.exit(f"Refusing fill-code: sensitive origin ({host}).")
+    if not _host_in_site(host, site):
+        sys.exit(f"Refusing fill-code: page host ({host}) does not match BU_FILL_CODE_SITE.")
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"https://{host_fmt}" + (f":{u.port}" if u.port else "")
+
+
+def fill_code(i, submit=False):
+    if not _code_fill_enabled():
+        sys.exit("Refusing fill-code: disabled by BU_CODE_FILL=off. Use `handover`.")
+    code = os.environ.get("BU_FILL_CODE") or ""
+    if not _CODE_RE.fullmatch(code):
+        sys.exit("Refusing fill-code: BU_FILL_CODE must be set to a numeric authenticator code.")
+    site = _norm_host(os.environ.get("BU_FILL_CODE_SITE"))
+    if not site or not _DOMAIN_LABEL_RE.fullmatch(site):
+        sys.exit("Refusing fill-code: BU_FILL_CODE_SITE must be a bare hostname such as example.com.")
+    if not _is_registrable_host(site):
+        sys.exit("Refusing fill-code: BU_FILL_CODE_SITE must be a registrable domain, not a public suffix or IP.")
+    if _is_code_sensitive_host(site):
+        sys.exit(f"Refusing fill-code: BU_FILL_CODE_SITE is a sensitive site ({site}).")
+    browser_id, s = _open_active_page_ws(i)
+    try:
+        current_url = _eval_ws(s, 1, i, "location.href")
+        origin = _validate_code_origin(current_url, site)
+        page_host = _norm_host(urllib.parse.urlsplit(current_url.strip()).hostname)
+        args_json = json.dumps({"c": code, "submit": bool(submit), "re": _FILL_CODE_OTP_REGEX, "host": page_host})
+        val = _eval_ws(s, 2, i, f"{_FILL_CODE_JS}({args_json})")
+    finally:
+        s.close()
+    if not isinstance(val, dict):
+        sys.exit(f"Unexpected CDP response for browser {i}.")
+    if not val.get("code_filled"):
+        sys.exit("Refusing fill-code: no single one-time-code field found.")
+    out = {
+        "browser_id": browser_id,
+        "origin": origin,
+        "code_filled": True,
+        "boxes": int(val.get("boxes") or 0),
+        "submitted": bool(val.get("submitted")),
+    }
+    print(json.dumps(out, indent=2))
+    return out
+
+
 def integrations():
     r = call("GET", "/api/v4/integrations")
     if isinstance(r, list):
@@ -2053,6 +2303,9 @@ def build_parser():
     fl = sp.add_parser("fill-login")
     fl.add_argument("id")
     fl.add_argument("--submit", action="store_true")
+    fc = sp.add_parser("fill-code")
+    fc.add_argument("id")
+    fc.add_argument("--submit", action="store_true")
 
     handlers = {
         "whoami": lambda a: whoami(),
@@ -2076,6 +2329,7 @@ def build_parser():
         "v4-status": lambda a: v4_status(a.id),
         "v4-stop": lambda a: v4_stop(a.id),
         "fill-login": lambda a: fill_login(a.id, a.submit),
+        "fill-code": lambda a: fill_code(a.id, a.submit),
     }
 
     here = os.path.dirname(os.path.abspath(__file__))

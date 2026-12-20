@@ -42,7 +42,7 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 
 **10. Hermes gateway.** Agents set the Bot API base URL for Hermes at `platforms.telegram.extra.base_url` (`HUB.md`). Hermes has a Telegram platform and tool preset (`hermes-agent/cli-config.yaml.example`). The adapter code was not read for this doc.
 
-**11. Comms MCP.** `cloudflare-edge-hub/a13-c115/workers/mcp-comms/src/index.ts` lists two channel ids and reports `sendingEnabled: false`.
+**11. Comms MCP.** `edge-platform/a13-c115/workers/mcp-comms/src/index.ts` lists two channel ids and reports `sendingEnabled: false`.
 
 ## Approval over Telegram
 

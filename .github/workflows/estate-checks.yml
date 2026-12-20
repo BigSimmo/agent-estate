@@ -23,7 +23,11 @@ jobs:
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
       - name: File-tidy tools (B13/B16, made-up files)
-        run: node --test pc/scripts/file-tidy/test-file-tidy.mjs
+        run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
+      - name: Save-this and auto-file (B16 L3, made-up files)
+        run: node --test pc/scripts/save-this/test-save-this.mjs
+      - name: B16 library gate (fake local server, made-up data)
+        run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
@@ -44,7 +48,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $producer = Join-Path $env:RUNNER_TEMP 'openclaw-backup.mjs'
-          $uri = 'https://api.github.com/repos/BigSimmo/openclaw-backups-enc/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
+          $uri = 'https://api.github.com/repos/BigSimmo/agent-backups/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw+json' }
           $response = Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $producer -PassThru -SkipHttpErrorCheck
           Remove-Item Env:GH_TOKEN

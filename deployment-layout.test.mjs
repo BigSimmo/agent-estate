@@ -3,21 +3,43 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, copyFileSync, constants, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const shared = 'paperclip-completion-evidence.mjs';
 const source = name => new URL(`./vm/services/${name}`, import.meta.url);
 function stage(label, files) {
   const dir = mkdtempSync(join(tmpdir(), `${label}-`));
-  for (const [name, src] of files) copyFileSync(src, join(dir, name), constants.COPYFILE_EXCL);
+  for (const [name, src] of files) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    copyFileSync(src, join(dir, name), constants.COPYFILE_EXCL);
+  }
   return name => pathToFileURL(join(dir, name));
+}
+
+// Every local module the installed sweeper loads, found by following its "./" imports. A hand-kept list here went
+// stale each time the sweeper gained an import (paperclip-b10-gate.mjs, then paperclip-discipline.mjs), and the
+// README install rows went stale with it, so a deploy that followed the README would leave the sweeper unable to start.
+function sweeperModules() {
+  const seen = new Set();
+  const visit = name => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    const text = readFileSync(source(name), 'utf8');
+    for (const [, dep] of text.matchAll(/^(?:import|export)\b[^;]*?from ['"]\.\/([\w.-]+\.mjs)['"]/gm)) visit(dep);
+  };
+  visit('paperclip-sweeper.mjs');
+  return [...seen];
 }
 
 test('detached Windows adapter and VM sweeper both load the shipped evidence parser, not a repository fallback', async () => {
   const helper = 'paperclip-run-helper.mjs';
   const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], ['run-budget.mjs',new URL('./pc/adapters/run-budget.mjs', import.meta.url)], [shared,source(shared)]]);
-  const vm = stage('services', [shared, 'paperclip-sweeper.mjs','paperclip-ops-common.mjs','paperclip-phi.mjs','paperclip-shadow.mjs','paperclip-automation-checker.mjs','paperclip-spend-meter.mjs','paperclip-spend-readers.mjs','paperclip-freshness.mjs','paperclip-b10-gate.mjs'].map(name=>[name,source(name)]));
+  // paperclip-phi.mjs loads the patient filter from ./vendor/ beside it (/opt/paperclip/services/vendor/ on the VM)
+  // and only falls back to the repository copy when run from a checkout, so the staged folder carries it too.
+  const vendor = ['patient-filter.mjs', 'sensitive-patterns.json']
+    .map(name => [`vendor/${name}`, new URL(`./pc/worker/vendor/${name}`, import.meta.url)]);
+  const vm = stage('services', [...sweeperModules().map(name=>[name,source(name)]), ...vendor]);
   assert.deepEqual(readFileSync(pc(shared)),readFileSync(vm(shared)));
   const { completionProof } = await import(pc(helper));
   const { hasAssigneeProofSinceCheckout } = await import(vm('paperclip-sweeper.mjs'));
@@ -80,4 +102,23 @@ test('every local module the installed cloud adapters import is in the install l
       assert.ok(listed.has(dep), `${name} imports ${dep}, which install-worker.sh does not copy`);
     }
   }
+});
+
+test('every local module the sweeper imports has a README install row under /opt/paperclip/services', () => {
+  const readme = readFileSync(new URL('./README.md', import.meta.url), 'utf8');
+  const modules = sweeperModules();
+  assert.ok(modules.includes(shared), 'the sweeper loads the shared evidence parser');
+  for (const name of modules) {
+    assert.ok(readme.includes(`| \`vm/services/${name}\` | \`/opt/paperclip/services/${name}\``),
+      `the sweeper loads ${name}, which README.md does not list for /opt/paperclip/services`);
+  }
+});
+
+test('every local module the installed cloud worker imports is copied beside it', () => {
+  const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
+  const beside = new Set([...script.matchAll(/^run install .*"\$W\/"$/gm)].flatMap(([line]) => line.match(/[\w.-]+\.mjs/g) ?? []));
+  const text = readFileSync(new URL('./vm/worker/paperclip-cloud-worker.mjs', import.meta.url), 'utf8');
+  const deps = [...text.matchAll(/^import\b[^;]*?from "\.\/([\w.-]+\.mjs)"/gm)].map(([, dep]) => dep);
+  assert.ok(deps.includes('hub-checkin.mjs'));
+  for (const dep of deps) assert.ok(beside.has(dep), `paperclip-cloud-worker.mjs imports ${dep}, which install-worker.sh does not copy`);
 });

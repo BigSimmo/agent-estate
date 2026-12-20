@@ -563,6 +563,35 @@ export function createGuardProxyServer(userOptions = {}) {
     return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;
   }
 
+  function boardUserIdForAssign(caller) {
+    if (caller?.role !== 'board') return null;
+    const userId = caller.userId;
+    if (!userId || userId === 'board') return null;
+    return userId;
+  }
+
+  // Paperclip rejects status=in_progress unless the issue has an assignee
+  // ("in_progress issues require an assignee"). Board MCP clients often send a
+  // status-only update, so fill the signed-in board user when the task is unassigned.
+  async function assignBoardUserIfStartingUnassigned(issueId, bodyObj, caller, reqHeaders) {
+    if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return false;
+    if (String(bodyObj.status ?? '').toLowerCase() !== 'in_progress') return false;
+    if (bodyObj.assigneeUserId || bodyObj.assigneeAgentId) return false;
+    const userId = boardUserIdForAssign(caller);
+    if (!userId) return false;
+    let ctx;
+    try {
+      ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+    } catch {
+      return false;
+    }
+    const issue = ctx.issue;
+    if (!issue) return false;
+    if (issue.assigneeUserId || issue.assigneeAgentId) return false;
+    bodyObj.assigneeUserId = userId;
+    return true;
+  }
+
   async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
@@ -892,6 +921,17 @@ export function createGuardProxyServer(userOptions = {}) {
             if (mcpMutationErr) return sendJson(res, mcpMutationErr.status, mcpMutationErr.payload);
           }
 
+          // Public MCP paperclip_update_task nests fields under changes and PATCHes /issues/:id.
+          if (/update_?task/i.test(toolName) && args.taskId && args.changes && typeof args.changes === 'object') {
+            const assigned = await assignBoardUserIfStartingUnassigned(
+              args.taskId, args.changes, caller, req.headers,
+            );
+            if (assigned) {
+              parsedBody.params.arguments = args;
+              forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
+            }
+          }
+
           const secretRes = checkSecrets(parsedBody.params);
           if (secretRes.blocked) {
             return sendJson(res, 422, { error: 'secret_blocked', reasons: secretRes.reasons });
@@ -938,6 +978,14 @@ export function createGuardProxyServer(userOptions = {}) {
       const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers);
       if (mutationErr) {
         return sendJson(res, mutationErr.status, mutationErr.payload);
+      }
+
+      const restPatchMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
+      if (restPatchMatch && parsedBody && typeof parsedBody === 'object') {
+        const assigned = await assignBoardUserIfStartingUnassigned(
+          decodeURIComponent(restPatchMatch[1]), parsedBody, caller, req.headers,
+        );
+        if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
       }
 
       return forwardToUpstream(req, forwardBody, res, opts);

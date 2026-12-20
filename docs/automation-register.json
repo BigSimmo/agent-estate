@@ -225,7 +225,7 @@
       "evidence": "Worker /health inboxDrainCompletedAt, observed by the sweeper",
       "status": "active",
       "undo": "Roll back josh-edge-hub to the previous Worker version",
-      "source": "BigSimmo/cloudflare-edge-hub src/index.ts scheduled handler"
+      "source": "BigSimmo/edge-platform src/index.ts scheduled handler"
     },
     {
       "id": "paperclip-sweeper",
@@ -606,6 +606,36 @@
       "evidence": "unknown",
       "status": "retired",
       "undo": "Already removed"
+    },
+    {
+      "id": "gha-library-daily-test",
+      "owner": "github-actions",
+      "host": "github-actions",
+      "schedule": {
+        "cron": "47 22 * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Clinical library daily test search: one read-only library_search for a known title (F70)",
+      "maxGapMinutes": 2880,
+      "evidence": "GitHub Actions run list for library-daily-test.yml; no hub check-in yet",
+      "status": "paused",
+      "undo": "Disable the workflow or revert the schedule line",
+      "source": "Dormant until the secrets B16_SEARCH_URL, B16_GATEWAY_TOKEN (gateway bearer key) and B16_LIBRARY_TITLE are added; until then each run reports NOT_CONFIGURED and fails (never a green run without a search)"
+    },
+    {
+      "id": "pc-file-tidy-weekly-sync-check",
+      "owner": "hermes",
+      "host": "pc",
+      "schedule": {
+        "cron": "13 5 * * 0",
+        "tz": "local"
+      },
+      "purpose": "Two-way PC vs cloud copy comparison by size and md5, counts-only report (F181)",
+      "maxGapMinutes": 11640,
+      "evidence": "unknown",
+      "status": "paused",
+      "undo": "install-weekly-sync-check.ps1 -Uninstall (or Unregister-ScheduledTask 'File-tidy weekly sync check')",
+      "source": "Not installed: the scheduled task is registered in a later PC step, after sync-check.json exists"
     }
   ]
 }

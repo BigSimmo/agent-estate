@@ -42,6 +42,7 @@ async function withMockPaperclip(handler, fn) {
       const parsedBody = raw ? JSON.parse(raw) : null;
       requests.push({ method: req.method, url: req.url, body: parsedBody, runId: req.headers["x-paperclip-run-id"] });
       const reply = handler(req.method, req.url, parsedBody) ?? { status: 404 };
+      if (reply.noAnswer) return; // the client has to give up on its own
       res.statusCode = reply.status ?? 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(reply.body ?? null));
@@ -685,8 +686,16 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
   assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
   assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
   assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
   // A UMRN/MRN next to a likely patient name stays refused.
   for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+    "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
+    "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
+    // A non-RFC UUID-shaped token with a UMRN-shaped first group no longer hides a bare UMRN.
+    "Jane Citizen A1234567-0000-0000-0000-000000000000", "Jane Citizen f7654321-1111-2222-3333-444444444444",
+    // PR 301 review: a kept non-RFC token between the name words must not hide a separate record number.
+    "Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567", "John_a1234567-0000-0000-0000-000000000000_Smith A1234567",
     "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
     // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
@@ -1294,4 +1303,62 @@ test("a queued run with a fresh lease keeps its budget (JOSA-996)", () => {
   });
   assert.equal(budget.preExpired, false);
   assert.ok(budget.wrapperTimeoutMs > 700_000);
+});
+
+// JOSA-1175: Paperclip took up to 40 s to answer a status write, so a saved result was reported as a failed run.
+for (const [label, saved, expected] of [
+  ["saved by this run", {}, true],
+  ["not saved", { status: "in_progress", statusVersion: 7 }, false],
+  ["moved again after the save", { statusVersion: 9 }, false],
+  ["reassigned", { assigneeAgentId: "another-agent" }, false],
+  ["saved by another run", { run: "another-run" }, false],
+  ["saved with other text", { text: "Something else" }, false],
+  ["saved, run shown only as derived provenance", { derived: true }, true],
+  ["saved by another agent", { agent: "another-agent" }, false],
+]) {
+  for (const disposition of ["blocked", "in_review"]) {
+    test(`an unanswered ${disposition} write is read back once and never resent: ${label}`, async () => {
+      const issue = makeBaseIssue();
+      const { run = RUN_ID, text, derived, agent = AGENT_ID, ...change } = saved;
+      const route = `/api/issues/${ISSUE_ID}`;
+      let sent;
+      process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS = "150";
+      try {
+        await withMockPaperclip((method, url, body) => {
+          if (method === "PATCH" && url === route) { sent = body; return { noAnswer: true }; }
+          if (method === "GET" && url === route) {
+            return { body: sent ? { ...issue, status: disposition, statusVersion: 8, ...change } : issue };
+          }
+          if (url.startsWith(`${route}/comments`)) {
+            const provenance = derived ? { derivedAuthorAgentId: agent, derivedCreatedByRunId: run } : { authorAgentId: agent, createdByRunId: run };
+            return { body: sent ? [{ id: "c1", ...provenance, body: text ?? sent.comment }] : [] };
+          }
+          return { body: [] };
+        }, async (requests) => {
+          assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", disposition), expected);
+          assert.deepEqual(writes(requests).map(({ method }) => method), ["PATCH"]);
+        });
+      } finally {
+        delete process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS;
+      }
+    });
+  }
+}
+
+test("a status write slower than the read limit still succeeds", { timeout: 30_000 }, async () => {
+  const issue = makeBaseIssue();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const body = JSON.stringify(req.method === "GET" && !req.url.endsWith(ISSUE_ID) ? [] : issue);
+    setTimeout(() => res.end(body), req.method === "PATCH" ? 13_000 : 0);
+  });
+  await withMockPaperclip(() => ({ body: [] }), async () => {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
