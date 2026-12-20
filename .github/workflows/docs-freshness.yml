@@ -19,4 +19,4 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           git diff --name-only "$BASE_SHA"...HEAD > "$RUNNER_TEMP/changed.txt"
-          python3 -B registry/docs_check.py pr --changed $(cat "$RUNNER_TEMP/changed.txt")
+          python3 -B registry/docs_check.py pr --changed-file "$RUNNER_TEMP/changed.txt"

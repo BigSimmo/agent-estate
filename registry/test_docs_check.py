@@ -114,7 +114,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("never checked", r["areas"][0]["reasons"][0])
 
     def test_missing_file_broken_link_gap_and_unchecked_repo(self):
-        commit(self.repo, {"HUB.md": "see [x](docs/none.md) and [y](https://example.invalid/)\n"}, "2026-12-01")
+        commit(self.repo, {"HUB.md": "see [x](docs/none.md) and [y](https://example.invalid/)\n", "src/a.ts": "1"}, "2026-12-01")
         r = self.run_report([
             area(checkedOn="2026-12-15"),
             area(checkedOn="2026-12-15", docs=[{"repo": "agent-estate", "path": "GONE.md", "kind": "guide"}]),
@@ -128,14 +128,60 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("docs:a3:unchecked", [n["key"] for n in r["nudges"]])
 
 
+    def test_partly_checked_area_is_never_ok(self):
+        commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
+        mixed = area(checkedOn="2026-12-15", docs=[
+            {"repo": "agent-estate", "path": "HUB.md", "kind": "guide"},
+            {"repo": "ai-rules", "path": "a.md", "kind": "guide"}])
+        r = self.run_report([mixed])
+        self.assertEqual(r["areas"][0]["status"], "unchecked")
+        self.assertEqual(r["counts"]["ok"], 0)
+
+    def test_missing_watch_path_and_unreadable_history(self):
+        commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
+        (self.repo / "NEW.md").write_text("# untracked\n", encoding="utf-8")
+        r = self.run_report([
+            area(checkedOn="2026-12-15", docs=[{"repo": "agent-estate", "path": "HUB.md", "kind": "guide", "watches": ["nope"]}]),
+            area(checkedOn="2026-12-15", docs=[{"repo": "agent-estate", "path": "NEW.md", "kind": "guide"}]),
+        ])
+        self.assertEqual([a["status"] for a in r["areas"]], ["missing", "unchecked"])
+
+    def test_future_checked_on_is_review_due(self):
+        commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
+        r = self.run_report([area(checkedOn="2027-01-05")])
+        self.assertEqual(r["areas"][0]["status"], "review-due")
+
+    def test_links_in_code_blocks_and_encoded_names(self):
+        commit(self.repo, {"HUB.md": "```\n[x](nowhere.md)\n```\n[y](my%20file.md)\n", "my file.md": "y"}, "2026-12-01")
+        r = self.run_report([area(checkedOn="2026-12-15", docs=[{"repo": "agent-estate", "path": "HUB.md", "kind": "guide"}])])
+        self.assertEqual(r["areas"][0]["status"], "ok")
+
+    def test_checkin_is_counts_only(self):
+        commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
+        body = docs_check.checkin(self.run_report([area()]), "abc1234")
+        self.assertEqual((body["agent"], body["kind"], body["version"]), ("docs-register", "source", "abc1234"))
+        note = json.loads(body["note"])
+        self.assertEqual(note["areas"], 1)
+        self.assertEqual(note["review-due"], 1)
+        self.assertNotIn("HUB.md", json.dumps(body))
+
+
 class PrTests(unittest.TestCase):
     def test_warns_only_when_watched_paths_change_without_the_doc(self):
         areas = [{"id": "hub", **area()}]
         self.assertEqual(len(docs_check.pr_warnings(areas, ["src/a.ts"])), 1)
         self.assertEqual(docs_check.pr_warnings(areas, ["src/a.ts", "HUB.md"]), [])
         self.assertEqual(docs_check.pr_warnings(areas, ["srcx/a.ts", "README.md"]), [])
+        self.assertEqual(docs_check.pr_warnings(areas, ["src/a.ts", "registry/docs/hub.json"]), [])
         other = [{"id": "x", **area(docs=[{"repo": "ai-rules", "path": "HUB.md", "kind": "guide", "watches": ["src"]}])}]
         self.assertEqual(docs_check.pr_warnings(other, ["src/a.ts"]), [])
+
+
+    def test_changed_file_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listing = Path(tmp, "changed.txt")
+            listing.write_text("-odd name.md\nREADME.md\n", encoding="utf-8")
+            self.assertEqual(docs_check.main(["pr", "--changed-file", str(listing)]), 0)
 
 
 if __name__ == "__main__":

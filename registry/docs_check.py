@@ -11,7 +11,9 @@ Commands (run from the repository root):
       Repositories that are absent are reported as "unchecked", never as healthy.
   python registry/docs_check.py map [--output registry/views/docs-map.md]
       Start-here map of every area and its documents, generated from the register only.
-  python registry/docs_check.py pr --changed FILE [FILE ...]
+  python registry/docs_check.py checkin --report docs_report.json --version SHA
+      Hub check-in body (agent "docs-register", kind "source"): counts only.
+  python registry/docs_check.py pr --changed FILE [FILE ...] | --changed-file LIST
       For a pull request in this repository: warns when watched paths change but their document does not.
 Exit codes: 0 done (findings are data); 2 invalid register.
 """
@@ -21,6 +23,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+from urllib.parse import unquote
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -88,21 +91,23 @@ def load_areas(folder=DOCS):
     return areas
 
 
-def git_date(repo_dir, paths):
-    """Date of the newest commit touching any of the paths, or None."""
-    out = subprocess.run(["git", "-C", str(repo_dir), "log", "-1", "--format=%cs", "--", *paths],
+def git_time(repo_dir, paths):
+    """Commit time (UTC) of the newest commit touching any of the paths, or None if unknown."""
+    out = subprocess.run(["git", "-C", str(repo_dir), "log", "-1", "--format=%ct", "--", *paths],
                          capture_output=True, text=True, check=False)
     value = out.stdout.strip()
-    return date.fromisoformat(value) if out.returncode == 0 and value else None
+    return datetime.fromtimestamp(int(value), timezone.utc) if out.returncode == 0 and value.isdigit() else None
 
 
 def broken_links(repo_dir, doc_path):
     text = (repo_dir / doc_path).read_text(encoding="utf-8", errors="replace")
+    text = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1[^\n]*$", "", text)  # links inside fenced code are examples
     base = (repo_dir / doc_path).parent
     bad = []
     for target in LINK.findall(text):
         if re.match(r"[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("<"):
             continue
+        target = unquote(target)
         resolved = (repo_dir / target.lstrip("/")) if target.startswith("/") else (base / target)
         if not resolved.exists() and target not in bad:
             bad.append(target)
@@ -124,13 +129,17 @@ def check_doc(area, doc, repos_root, checked_on):
         return {**row, "status": "broken-links" if bad else "unchecked",
                 "reasons": (["broken links: " + ", ".join(bad[:5])] if bad else [])
                 + ["shallow checkout: change dates not compared (clone with full history)"]}
-    changed = git_date(repo_dir, [doc["path"]])
-    row["lastChanged"] = changed.isoformat() if changed else None
-    if doc.get("watches") and changed:
-        moved = git_date(repo_dir, doc["watches"])
-        if moved and moved > changed and moved > checked_on:
-            status = "behind"
-            reasons.append(f"what it describes changed on {moved.isoformat()}, after the doc ({changed.isoformat()})")
+    gone = [w for w in doc.get("watches", []) if not (repo_dir / w).exists()]
+    if gone:
+        return {**row, "status": "missing", "reasons": ["watched path not found: " + ", ".join(gone)]}
+    changed = git_time(repo_dir, [doc["path"]])
+    moved = git_time(repo_dir, doc["watches"]) if doc.get("watches") else None
+    if changed is None or (doc.get("watches") and moved is None):
+        return {**row, "status": "unchecked", "reasons": ["change history could not be read"]}
+    row["lastChanged"] = changed.date().isoformat()
+    if moved and moved > changed and moved.date() > checked_on:
+        status = "behind"
+        reasons.append(f"what it describes changed on {moved.date().isoformat()}, after the doc ({changed.date().isoformat()})")
     bad = broken_links(repo_dir, doc["path"])
     if bad:
         status = status if status == "behind" else "broken-links"
@@ -156,14 +165,17 @@ def report(areas, repos_root, as_of):
         if due is None:
             statuses.append("review-due")
             reasons.append("never checked against what it describes")
+        elif checked > as_of:
+            statuses.append("review-due")
+            reasons.append(f"checkedOn {area['checkedOn']} is after the report date")
         elif as_of > due:
             statuses.append("review-due")
             reasons.append(f"last checked {area['checkedOn']}; recheck was due {due.isoformat()}")
         problems = [s for s in statuses if s not in ("ok", "unchecked")]
         if problems:
             status = worst(problems)
-        elif statuses and all(s == "unchecked" for s in statuses):
-            status = "unchecked"
+        elif "unchecked" in statuses:
+            status = "unchecked"  # partly checked is never reported as healthy
         else:
             status = "ok"
         counts[status] += 1
@@ -173,6 +185,14 @@ def report(areas, repos_root, as_of):
               for r in rows if r["status"] not in ("ok", "unchecked")]
     unchecked = sorted({d["repo"] for r in rows for d in r["docs"] if d["status"] == "unchecked"})
     return {"generatedAt": as_of.isoformat(), "counts": counts, "uncheckedRepos": unchecked, "nudges": nudges, "areas": rows}
+
+
+def checkin(rep, version):
+    """Hub check-in body: counts only, never document text or paths."""
+    counts = {k: rep["counts"][k] for k in SEVERITY}
+    return {"agent": "docs-register", "kind": "source", "version": version,
+            "note": json.dumps({"asOf": rep["generatedAt"], "areas": sum(counts.values()), **counts},
+                               separators=(",", ":"))}
 
 
 def docs_map(areas):
@@ -202,7 +222,7 @@ def pr_warnings(areas, changed):
     out = []
     for a in areas:
         for d in a["docs"]:
-            if d["repo"] != THIS_REPO or d["path"] in changed:
+            if d["repo"] != THIS_REPO or d["path"] in changed or f"registry/docs/{a['id']}.json" in changed:
                 continue
             hits = sorted(c for c in changed for w in d.get("watches", []) if c == w or c.startswith(w.rstrip("/") + "/"))
             if hits:
@@ -216,7 +236,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("report"); r.add_argument("--repos-root", required=True); r.add_argument("--as-of")
     m = sub.add_parser("map"); m.add_argument("--output")
+    c = sub.add_parser("checkin"); c.add_argument("--report", required=True); c.add_argument("--version", required=True)
     p = sub.add_parser("pr"); p.add_argument("--changed", nargs="*", default=[])
+    p.add_argument("--changed-file", help="file with one changed path per line")
     a = ap.parse_args(argv)
     try:
         areas = load_areas()
@@ -226,6 +248,9 @@ def main(argv=None):
     if a.cmd == "report":
         as_of = date.fromisoformat(a.as_of) if a.as_of else datetime.now(PERTH).date()
         sys.stdout.write(json.dumps(report(areas, Path(a.repos_root), as_of), indent=1) + "\n")
+    elif a.cmd == "checkin":
+        rep = json.loads(Path(a.report).read_text(encoding="utf-8"))
+        sys.stdout.write(json.dumps(checkin(rep, a.version)) + "\n")
     elif a.cmd == "map":
         text = docs_map(areas)
         if a.output:
@@ -233,7 +258,10 @@ def main(argv=None):
         else:
             sys.stdout.write(text)
     else:
-        for line in pr_warnings(areas, a.changed):
+        changed = list(a.changed)
+        if a.changed_file:
+            changed += Path(a.changed_file).read_text(encoding="utf-8").splitlines()
+        for line in pr_warnings(areas, changed):
             print(f"::warning::{line}")
     return 0
 
