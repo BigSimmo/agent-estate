@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -667,4 +667,30 @@ test('auto-file never deletes an inbox file: the source is archived under .filed
   // a second plan ignores the .filed folder
   cli(AUTO, ['--inbox', s.inbox, '--out', join(s.root, 'plan2.json')], s.env);
   assert.ok(!JSON.parse(readFileSync(join(s.root, 'plan2.json'), 'utf8')).entries.some(x => x.from.includes('.filed')));
+});
+
+test('auto-file apply refuses when <inbox>/.filed is a link to somewhere else; nothing is published or moved', () => {
+  const s = inboxSetup();
+  const outside = join(s.root, 'outside'); mkdirSync(outside);
+  symlinkSync(outside, join(s.inbox, '.filed'), 'junction');
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  refusedWith(cli(AUTO, applyArgs(s), s.env), /archive-unavailable/);
+  for (const l of Object.values(s.lanes)) assert.equal(readdirSync(l).length, 0);
+  assert.equal(readdirSync(outside).length, 0);
+  assert.ok(existsSync(join(s.inbox, 'banana bread recipe.txt')));
+});
+
+test('auto-file undo: a published copy removed before undo still restores the archived source and removes the owned sidecar', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  writeFileSync(`${ban.to}.bak`, ''); // unrelated file stays
+  unlinkSync(ban.to); // sync or the user removed the copy
+  const u = cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
+  assert.equal(u.status, 0, u.stderr);
+  assert.equal(readFileSync(ban.from, 'utf8'), 'AAA');
+  assert.ok(!existsSync(`${ban.to}.tags.json`));
+  const filed = join(s.inbox, '.filed');
+  assert.equal(readdirSync(join(filed, readdirSync(filed)[0])).includes('banana bread recipe.txt'), false);
 });

@@ -9,7 +9,7 @@
 //   node auto-file.mjs --undo <journal.jsonl> --inbox <folder> --config <lanes.json> [--apply]
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -120,7 +120,17 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, now } = {}) {
   const log = rec => writeSync(fd, JSON.stringify(rec) + '\n');
   // Sources are never deleted: each is renamed (atomic, whatever revision is at the path) into a fresh per-apply
   // folder under <inbox>/.filed/, so a newer revision saved meanwhile is kept, not lost.
-  const archiveDir = path.join(path.resolve(inbox), '.filed', `${path.basename(journal).replace(/[^\w.-]/g, '_')}-${Date.now()}`);
+  // Reserve the archive folder before anything is published: <real inbox>/.filed must be a real folder (no link or
+  // junction), and the per-apply folder is created fresh (non-recursive mkdir fails if it exists).
+  let archiveDir;
+  try {
+    const filed = path.join(resolvedInbox, '.filed');
+    try { mkdirSync(filed); } catch (err) { if (err.code !== 'EEXIST') throw err; }
+    if (!lstatSync(filed).isDirectory() || realpathSync(filed) !== filed) throw new Error('archive-folder-is-a-link');
+    archiveDir = path.join(filed, `${path.basename(journal).replace(/[^\w.-]/g, '_')}-${Date.now()}`);
+    mkdirSync(archiveDir);
+    if (!lstatSync(archiveDir).isDirectory() || realpathSync(archiveDir) !== archiveDir) throw new Error('archive-folder-is-a-link');
+  } catch (err) { closeSync(fd); throw new Error(`archive-unavailable:${err.code ?? err.message}`); }
   try {
     return moves.map((e, i) => {
       const sc = sidecars[i];
@@ -133,7 +143,6 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, now } = {}) {
       log({ seq: i, status: 'published' });
       try { writeFileSync(sc.sidecar, sc.content, { flag: 'wx' }); log({ seq: i, status: 'sidecar-written' }); } catch (err) { r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; }
       try {
-        if (i === 0 || !existsSync(archiveDir)) mkdirSync(archiveDir, { recursive: true });
         const archived = path.join(archiveDir, path.basename(e.from));
         if (existsSync(archived)) throw Object.assign(new Error('archive-name-taken'), { code: 'EEXIST' });
         renameSync(e.from, archived);
@@ -179,20 +188,29 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
       if (!roots.some(root => inside(root, real(rec.to)))) throw new Error('target-outside-lane-roots');
       if (rec.sidecar !== sidecarOf(rec.to)) throw new Error('bad-sidecar-path');
       if (st.archived && !inside(filedRoot, real(st.archived))) throw new Error('archive-outside-inbox');
-      let tst; try { tst = lstatSync(rec.to); } catch { r.status = 'skipped'; r.reason = 'already-gone'; out.push(r); continue; }
-      if (!tst.isFile()) throw new Error('target-not-regular-file');
-      const bytes = readFileSync(rec.to);
-      if (sha(bytes) !== rec.sha256) throw new Error('target-changed');
-      const sourceFree = !existsSync(rec.from);
-      const fromArchive = sourceFree && st.archived && existsSync(st.archived);
-      r.action = fromArchive ? 'restore from archive' : sourceFree ? 'restore from copy' : 'remove copy (inbox path occupied; archive kept)';
+      // Each owned artifact is handled on its own: a missing copy does not block restoring the archive or the sidecar.
+      let bytes = null;
+      let tst = null; try { tst = lstatSync(rec.to); } catch { /* copy already gone */ }
+      if (tst) {
+        if (!tst.isFile()) throw new Error('target-not-regular-file');
+        bytes = readFileSync(rec.to);
+        if (sha(bytes) !== rec.sha256) throw new Error('target-changed');
+      }
+      const haveArchive = Boolean(st.archived && existsSync(st.archived));
+      r.copy = bytes ? 'present' : 'already-gone';
+      r.action = haveArchive ? 'restore from archive' : bytes ? 'restore from copy' : 'nothing to restore';
       if (apply) {
-        if (fromArchive) renameSync(st.archived, rec.from);
-        else if (sourceFree) writeFileSync(rec.from, bytes, { flag: 'wx' });
-        unlinkSync(rec.to);
+        // No-clobber restore: link() and exclusive create both fail if the inbox path is taken, so both revisions stay.
+        let restored = false;
+        try {
+          if (haveArchive) { linkSync(st.archived, rec.from); unlinkSync(st.archived); restored = true; }
+          else if (bytes) { writeFileSync(rec.from, bytes, { flag: 'wx' }); restored = true; }
+        } catch (err) { if (err.code !== 'EEXIST') throw err; r.note = haveArchive ? 'inbox path occupied: archive kept' : 'inbox path occupied'; }
+        r.restored = restored;
+        if (bytes) unlinkSync(rec.to);
         r.status = 'undone';
       }
-      if (st.sidecar && existsSync(rec.sidecar)) {
+      if (st.sidecar && existsSync(rec.sidecar) && lstatSync(rec.sidecar).isFile()) {
         if (sha(readFileSync(rec.sidecar, 'utf8')) !== rec.sidecarSha256) r.sidecar = 'kept: changed';
         else if (apply) { unlinkSync(rec.sidecar); r.sidecar = 'removed'; } else r.sidecar = 'would remove';
       }

@@ -67,6 +67,8 @@ match the recomputed target apart from a ` (n)` suffix, so an edited plan cannot
 whole plan, and at most 50 files go per apply. Each file is then **published from the exact screened bytes** with
 exclusive create (never an overwrite), its sidecar is written, and the source is **never deleted**: it is renamed into
 a fresh `<inbox>/.filed/<apply>/` folder (plan ignores dot folders), so a newer revision saved meanwhile is kept too.
+That folder is reserved before anything is published and must be a real folder inside the real inbox (a link or junction
+is refused, `archive-unavailable`).
 Every step is logged to a journal **reserved with exclusive create** (default `plan.json.undo.jsonl`; an existing one
 is refused, so two applies never share a journal).
 
@@ -84,8 +86,9 @@ and its hash are recorded in the journal.
 `node auto-file.mjs --undo plan.json.undo.jsonl --inbox <same inbox> --config <lanes.json> --apply` (`--config` is required)
 Newest first, it touches only artifacts the journal records as created by that apply (others: `not-created-by-this-apply`).
 It checks each published copy is inside a lane root and still matches its recorded sha256 (else `target-changed`, left
-alone), renames the archived source back if the inbox path is free (or writes the copy there; never overwriting; an
+alone), restores the archived source with a no-clobber link (or writes the copy there with exclusive create; an
 occupied path keeps both the new file and the archive), removes the copy, and removes the sidecar only if unchanged.
+Each artifact is handled on its own, so a copy removed before undo does not block restoring the source or the sidecar.
 
 ## Cloud agents with only a Drive connector
 
