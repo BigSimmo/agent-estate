@@ -177,8 +177,8 @@ test('auto-file apply needs a plan only, moves with an undo journal, and undo re
   assert.match(readFileSync(journal, 'utf8'), /"status":"intent"/);
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
   for (const e of planned) assert.ok(existsSync(e.to));
-  const sfa = join(here, '..', 'file-tidy', 'safe-file-action.mjs');
-  const u = spawnSync(process.execPath, [sfa, 'undo', journal, '--apply'], { env: s.env, encoding: 'utf8' });
+  assert.equal(cli(AUTO, ['--undo', journal, '--config', s.cfg, '--apply'], s.env).status, 2); // --inbox required for undo
+  const u = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
   assert.equal(u.status, 0, u.stdout + u.stderr);
   assert.ok(existsSync(join(s.inbox, 'banana bread recipe.pdf')));
   for (const e of planned) assert.ok(!existsSync(e.to));
@@ -398,7 +398,7 @@ test('auto-file apply writes tags sidecars (noIndex true for WA Health); undo re
   assert.ok(existsSync(`${journal}.sidecars.json`));
   // a sidecar edited since apply is left alone
   writeFileSync(`${ban.to}.tags.json`, '{"edited":true}');
-  const cfgArg = ['--config', s.cfg];
+  const cfgArg = ['--config', s.cfg, '--inbox', s.inbox];
   const dry = cli(AUTO, ['--undo', journal, ...cfgArg], s.env);
   assert.equal(dry.status, 0, dry.stderr); assert.ok(existsSync(`${wa.to}.tags.json`) && existsSync(wa.to));
   const u = cli(AUTO, ['--undo', journal, '--apply', ...cfgArg], s.env);
@@ -458,11 +458,22 @@ test('auto-file undo: a refused move undo keeps the sidecars; a malformed sideca
   const journal = `${s.plan}.undo.jsonl`;
   const ban = planned.find(e => e.from.endsWith('banana bread recipe.pdf'));
   writeFileSync(ban.to, 'changed since move');
-  cli(AUTO, ['--undo', journal, '--apply', '--config', s.cfg], s.env);
+  cli(AUTO, ['--undo', journal, '--apply', '--config', s.cfg, '--inbox', s.inbox], s.env);
   for (const e of planned) assert.ok(existsSync(`${e.to}.tags.json`) || !existsSync(e.to), e.to);
   assert.ok(existsSync(`${ban.to}.tags.json`));
   const rec = JSON.parse(readFileSync(`${journal}.sidecars.json`, 'utf8')); rec.sidecars.unshift(null);
   writeFileSync(`${journal}.sidecars.json`, JSON.stringify(rec));
-  const r = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--json'], s.env);
+  const r = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--json'], s.env);
   assert.ok(!/TypeError/.test(r.stderr), r.stderr);
+});
+
+test('auto-file undo: a lanes config changed since apply is refused and nothing moves back', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  const cfg = JSON.parse(readFileSync(s.cfg, 'utf8')); cfg.lanes.system = join(s.root, 'somewhere-else');
+  writeFileSync(s.cfg, JSON.stringify(cfg));
+  refusedWith(cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env), /config-changed-since-journal/);
+  for (const e of planned) assert.ok(existsSync(e.to));
 });

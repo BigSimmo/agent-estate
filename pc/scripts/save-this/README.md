@@ -73,7 +73,7 @@ the whole plan before moving anything (`sidecar-exists`), and plan avoids names 
 and content hashes are recorded in `<journal>.sidecars.json` before the moves start.
 
 **Undo** (a dry run unless `--apply` is given):
-`node auto-file.mjs --undo plan.json.undo.jsonl --apply --config <lanes.json>`
+`node auto-file.mjs --undo plan.json.undo.jsonl --inbox <same inbox> --config <lanes.json> --apply` (the move allow-list is rebuilt from the inbox and lanes config you pass, never read from the journal; a changed lanes config is refused)
 It deletes only the recorded sidecars that still hold exactly what was written (an edited one is left alone and reported as
 `sidecar-changed`), then reverses the moves with the same journal logic as `safe-file-action.mjs undo`.
 

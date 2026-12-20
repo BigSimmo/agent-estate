@@ -4,7 +4,7 @@
 // Moves go through ../file-tidy/safe-file-action.mjs (journal, hash check, never overwrites). After the moves a
 // "<name>.tags.json" sidecar ({tags, lane, noIndex}) is created next to each moved file (create-only) and recorded in
 // "<journal>.sidecars.json". Undo (dry run unless --apply) removes only those unchanged sidecars, then reverses the moves:
-//   node auto-file.mjs --undo <journal.jsonl> [--apply] --config <lanes.json>
+//   node auto-file.mjs --undo <journal.jsonl> --inbox <folder> --config <lanes.json> [--apply]
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -105,8 +105,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     const content = sidecarContent(p);
     sidecars.push({ to: got, sidecar: sidecarOf(got), content, sha256: sha(content) });
   }
-  const allowRoots = [plan.inbox, ...Object.values(lanesConfig.lanes)];
-  writeFileSync(cfgFile, JSON.stringify({ allowRoots, maxActions: 50 }, null, 2) + '\n');
+  writeFileSync(cfgFile, safeConfigText(plan.inbox, lanesConfig));
   const safeCfg = loadSafeConfig(cfgFile);
   // Companion record written BEFORE the moves, so undo can find the sidecars even after a crash.
   const companion = sidecarsFile(journal);
@@ -122,12 +121,22 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
   return results;
 }
 
+// The move helper's allow-list is derived only from the inbox and the lanes config the caller passes, never from the
+// journal. Apply and undo build it the same way, so undo's config hash matches the one recorded at apply time.
+export function safeConfigText(inbox, lanesConfig) {
+  const allowRoots = [path.resolve(inbox), ...Object.values(lanesConfig.lanes)];
+  return JSON.stringify({ allowRoots, maxActions: 50 }, null, 2) + '\n';
+}
+
 // Deletes only the sidecars recorded by apply, and only if they still hold exactly what was written, then undoes the moves.
-export function undoApply(journal, lanesConfig, { apply = false } = {}) {
+export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
+  if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
+  const cfgFile = `${journal}.sfa-config.json`;
+  writeFileSync(cfgFile, safeConfigText(inbox, lanesConfig));
   const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => { const a = path.resolve(r); try { return realpathSync(a); } catch { return a; } });
   const out = [];
   // Undo the moves first; sidecars are removed only if every move undo went through, so a refused undo keeps them.
-  const moves = undoJournal(journal, { apply });
+  const moves = undoJournal(journal, { apply, cfg: loadSafeConfig(cfgFile), configPath: cfgFile });
   const movesOk = !moves.some(m => m.status === 'refused');
   const companion = sidecarsFile(journal);
   if (existsSync(companion)) {
@@ -161,8 +170,9 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   let lanes;
   try { lanes = loadLanesConfig(cfgPath); } catch (e) { err(`error: ${e.message}`); return 2; }
   if (v.undo) {
+    if (!v.inbox) { err('error: --undo takes --inbox <folder> (the same inbox the plan was made from) and --config <lanes.json>'); return 2; }
     try {
-      const res = undoApply(v.undo, lanes, { apply: !!v.apply });
+      const res = undoApply(v.undo, lanes, { apply: !!v.apply, inbox: v.inbox });
       out(JSON.stringify({ mode: v.apply ? 'undo' : 'undo-dry-run', sidecars: res.sidecars, moves: res.moves.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
       return [...res.sidecars, ...res.moves].some(r => r.status === 'refused') ? 1 : 0;
     } catch (e) { err(`refused: ${e.message}`); return 1; }
@@ -175,7 +185,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     try {
       const res = applyPlan(plan, lanes, { inbox: v.inbox, journal, cfgFile: `${v.plan}.sfa-config.json` });
       out(JSON.stringify({ mode: 'apply', journal, results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
-      out(`Undo: node auto-file.mjs --undo ${journal} --apply --config <lanes.json>`);
+      out(`Undo: node auto-file.mjs --undo ${journal} --inbox <same inbox> --config <lanes.json> --apply`);
       return res.some(r => r.status === 'refused') ? 1 : 0;
     } catch (e) { err(`refused: ${e.message}`); return 1; }
   }
