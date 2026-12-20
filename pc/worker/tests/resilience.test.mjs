@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -257,6 +257,7 @@ test("first loser wins: a freeze stays frozen when the expiry timer fires later,
   const out = await f.worker.pollOnce({ runnerOverride: async ({ abortSignal }) => {
     writeFileSync(path.join(freezeDir, "ESTOP"), JSON.stringify({ active: true }));
     while (!abortSignal.aborted) await delay(5);
+    unlinkSync(path.join(freezeDir, "ESTOP")); // stop the watcher re-asserting the freeze; only the expiry timer remains
     while (Date.now() < expiresAt + 100) await delay(10); // the expiry timer fires after the freeze
     return { exitCode: 143 };
   } });
