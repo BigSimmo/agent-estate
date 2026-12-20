@@ -242,7 +242,7 @@ function main(argv) {
       if (!flag('--config')) throw new Error('config-required-for-undo');
       const res = undoJournal(pos[1], { apply, cfg: loadConfig(flag('--config')), configPath: flag('--config') });
       console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
-      return res.some(r => r.status === 'refused') ? 1 : 0;
+      return res.some(r => r.status === 'refused' || r.verify === 'mismatch') ? 1 : 0;
     }
     const cfg = loadConfig(flag('--config'));
     const plan = JSON.parse(readFileSync(pos[0], 'utf8'));
@@ -250,7 +250,7 @@ function main(argv) {
     const res = runPlan(plan, cfg, { apply, journal, configPath: flag('--config') });
     console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', journal: apply ? journal : undefined, results: res.map(r => ({ seq: r.seq, op: r.op, status: r.status, reason: r.reason })) }));
     if (apply) console.log(`Undo: node safe-file-action.mjs undo ${journal} --config <same config> --apply`);
-    return res.some(r => r.status === 'refused') ? 1 : 0;
+    return res.some(r => r.status === 'refused' || r.verify === 'mismatch') ? 1 : 0;
   } catch (e) { console.error(`error: ${e.message}`); return 2; }
 }
 
