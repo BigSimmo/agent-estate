@@ -20,6 +20,7 @@ the weekly registry run reports areas that are overdue, missing or behind the co
 | [Memory](#memory) | What agents save to memory, the namespaces, core facts and the recall test. | claude-duet | not checked | 30 days |
 | [Money, usage and limits](#money-limits) | Spending caps, per-service allowances, job and concurrency limits and where each is enforced. | claude-duet | not checked | 30 days |
 | [Approval relay and Telegram notary](#notary-relay) | How the notary signs approvals relayed from Telegram and how to switch it on or off. | claude-duet | not checked | 30 days |
+| [Notion guides (AI Productivity Atlas)](#notion-guides) | Josh's readable guides in Notion: Atlas home, agent field guide and system map. They are copies; GitHub docs win where they differ. | codex | not checked | 7 days |
 | [OpenClaw (local and cloud)](#openclaw) | OpenClaw's managed rules, health checks and PC integrations. | claude-duet | not checked | 30 days |
 | [Paperclip task tracker](#paperclip) | The master task board: server, workers, leases, queue limits and keys. | claude-duet | not checked | 30 days |
 | [PC setup and browser](#pc) | Rebuilding the PC, file tidy and the browser ladder. | claude-duet | not checked | 60 days |
@@ -161,6 +162,15 @@ Spending caps, per-service allowances, job and concurrency limits and where each
 How the notary signs approvals relayed from Telegram and how to switch it on or off.
 
 **Gap:** The switch-on runbook exists only in the project's shared files, not in a repository. Owner: B4 approval relay.
+
+## Notion guides (AI Productivity Atlas)
+<a id="notion-guides"></a>
+
+Josh's readable guides in Notion: Atlas home, agent field guide and system map. They are copies; GitHub docs win where they differ.
+
+- [Notion: Atlas home and weekly reviews](https://app.notion.com/p/4387889e8a228148adf1ef72be3b782d) - guide
+- [Notion: Agent field guide](https://app.notion.com/p/4387889e8a228136990ac557ceca5650) - guide
+- [Notion: System map](https://app.notion.com/p/4387889e8a22815dae63f42cae33fee2) - guide
 
 ## OpenClaw (local and cloud)
 <a id="openclaw"></a>

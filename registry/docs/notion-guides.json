@@ -1,0 +1,27 @@
+{
+ "name": "Notion guides (AI Productivity Atlas)",
+ "source": "Docs register, 20 Dec 2026: Notion Atlas pages, last edited 19 Dec 2026",
+ "owner": "codex",
+ "purpose": "Josh's readable guides in Notion: Atlas home, agent field guide and system map. They are copies; GitHub docs win where they differ.",
+ "maxAgeDays": 7,
+ "docs": [
+  {
+   "repo": "notion",
+   "path": "4387889e8a228148adf1ef72be3b782d",
+   "kind": "guide",
+   "title": "Atlas home and weekly reviews"
+  },
+  {
+   "repo": "notion",
+   "path": "4387889e8a228136990ac557ceca5650",
+   "kind": "guide",
+   "title": "Agent field guide"
+  },
+  {
+   "repo": "notion",
+   "path": "4387889e8a22815dae63f42cae33fee2",
+   "kind": "guide",
+   "title": "System map"
+  }
+ ]
+}

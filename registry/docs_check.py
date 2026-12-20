@@ -33,10 +33,14 @@ REPOS = (
     "ai-rules", "agent-estate", "cloudflare-edge-hub", "josh-mcp-gateway", "clinical-rag-mcp",
     "outlook-local-mcp", "zotero-local-mcp", "cloud-docling-mcp", "openclaw-pc-integrations",
     "openclaw-backups-enc", "openclaw-hermes-config-backups", "hermes-agent", "ward-flow-backup",
+    "notion",
 )
+EXTERNAL = {"notion"}  # pages outside Git: their freshness rests on the area's checkedOn alone
+NOTION_ID = re.compile(r"[0-9a-f]{32}")
+TITLE = re.compile(r"[A-Za-z0-9 ,.&'/:-]{1,80}")  # plain text only: it is written into the markdown map
 KINDS = ("rules", "guide", "runbook", "agent-instructions", "generated")
 AREA_KEYS = {"name", "source", "owner", "purpose", "checkedOn", "maxAgeDays", "docs", "gap"}
-DOC_KEYS = {"repo", "path", "kind", "watches"}
+DOC_KEYS = {"repo", "path", "kind", "watches", "title"}
 AREA_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 LINK = re.compile(r"\]\(([^)\s#]+)(?:#[^)]*)?\)")
 SEVERITY = ("missing", "gap", "behind", "broken-links", "review-due", "unchecked", "ok")
@@ -76,7 +80,14 @@ def load_areas(folder=DOCS):
                 raise ValueError(f"{path.name}: unknown document fields")
             if doc.get("repo") not in REPOS:
                 raise ValueError(f"{path.name}: unknown repository {doc.get('repo')!r}")
-            if not safe_rel(doc.get("path")) or doc.get("kind") not in KINDS:
+            if "title" in doc and (doc["repo"] not in EXTERNAL or not isinstance(doc["title"], str)
+                                   or not doc["title"].strip() or not TITLE.fullmatch(doc["title"])):
+                raise ValueError(f"{path.name}: title is only for Notion pages and must be plain text "
+                                 "(letters, digits, spaces and , . & ' / : -, up to 80 characters)")
+            if doc["repo"] in EXTERNAL:
+                if not NOTION_ID.fullmatch(str(doc.get("path"))) or doc.get("kind") not in KINDS or doc.get("watches"):
+                    raise ValueError(f"{path.name}: a Notion doc needs its 32-character lowercase page id as path, a kind and no watches")
+            elif not safe_rel(doc.get("path")) or doc.get("kind") not in KINDS:
                 raise ValueError(f"{path.name}: document needs a relative path and a kind ({', '.join(KINDS)})")
             watches = doc.get("watches", [])
             if not isinstance(watches, list) or not all(safe_rel(w) for w in watches):
@@ -117,6 +128,8 @@ def broken_links(repo_dir, doc_path):
 def check_doc(area, doc, repos_root, checked_on):
     repo_dir = repos_root / doc["repo"]
     row = {"repo": doc["repo"], "path": doc["path"], "kind": doc["kind"]}
+    if doc["repo"] in EXTERNAL:
+        return {**row, "status": "external", "reasons": ["outside Git: checked only through the area's checkedOn"]}
     if not (repo_dir / ".git").exists():
         return {**row, "status": "unchecked", "reasons": ["repository checkout not available to this run"]}
     if not (repo_dir / doc["path"]).is_file():
@@ -156,7 +169,7 @@ def report(areas, repos_root, as_of):
     for area in areas:
         checked = date.fromisoformat(area["checkedOn"]) if area.get("checkedOn") else date.min
         docs = [check_doc(area, d, repos_root, checked) for d in area["docs"]]
-        statuses = [d["status"] for d in docs]
+        statuses = [d["status"] for d in docs if d["status"] != "external"]
         reasons = []
         if not area["docs"]:
             statuses.append("gap")
@@ -214,9 +227,11 @@ def docs_map(areas):
             lines.append(f"**Gap:** {a['gap']}")
             continue
         for d in a["docs"]:
-            url = f"https://github.com/BigSimmo/{d['repo']}/blob/HEAD/{d['path']}"
+            url = (f"https://app.notion.com/p/{d['path']}" if d["repo"] in EXTERNAL
+                   else f"https://github.com/BigSimmo/{d['repo']}/blob/HEAD/{d['path']}")
             watch = f" (describes: {', '.join('`' + w + '`' for w in d['watches'])})" if d.get("watches") else ""
-            lines.append(f"- [{d['repo']}/{d['path']}]({url}) - {d['kind']}{watch}")
+            label = f"Notion: {d.get('title', d['path'])}" if d["repo"] in EXTERNAL else f"{d['repo']}/{d['path']}"
+            lines.append(f"- [{label}]({url}) - {d['kind']}{watch}")
     return "\n".join(lines) + "\n"
 
 
