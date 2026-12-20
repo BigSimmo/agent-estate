@@ -953,6 +953,7 @@ function proofReference(comments, issue, since, nowMs) {
 // assignee or Josh since the task was created); whether the proof matches the pass/fail test stays a reviewer call.
 export const DONE_PROOF_WINDOW_MS = 6 * HOUR_MS;
 export const NO_PROOF_STATE_KEEP_MS = 3 * DAY_MS;
+const HYGIENE_PROOF_RECHECK_MS = HOUR_MS;
 export const NO_PROOF_ONCE_KEEP_MS = 60 * DAY_MS;
 export const NO_PROOF_MAX_REOPENS_PER_SWEEP = 5;
 export const NO_PROOF_MARKER = '[sweeper:no-proof-reopen]';
@@ -2159,19 +2160,33 @@ export async function sweepOnce(options = {}) {
     if (done) {
       const ids = [];
       const unavailable = [];
+      // Remember each verdict for the same completion. Reading every recent Done task's comments on every sweep cost
+      // about 370 requests a pass on 20 Dec. Proof found stays found; proof missing is re-read hourly.
+      const seen = state.hygieneProof ?? {};
+      const kept = {};
       for (const issue of done) {
         const completedAt = Date.parse(issue.completedAt);
         if (issue.status !== 'done' || !(completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs)) continue;
+        const prior = Object.hasOwn(seen, issue.id) ? seen[issue.id] : null;
+        if (prior?.completedAt === issue.completedAt &&
+            (prior.proof === true || (nowMs >= prior.at && nowMs - prior.at < HYGIENE_PROOF_RECHECK_MS))) {
+          kept[issue.id] = prior;
+          if (!prior.proof) ids.push(issue.id);
+          continue;
+        }
         const route = `/api/issues/${encodeURIComponent(issue.id)}/comments`;
         const response = await call('GET', route).catch(() => null);
         const comments = completeProofList(response, 'comments');
         if (!comments) {
           unavailable.push(issue.id);
-        } else if (!comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&
-            comment.body.startsWith('[PROOF]'))) {
-          ids.push(issue.id);
+          continue;
         }
+        const proof = comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&
+          comment.body.startsWith('[PROOF]'));
+        kept[issue.id] = { completedAt: issue.completedAt, proof, at: nowMs };
+        if (!proof) ids.push(issue.id);
       }
+      state.hygieneProof = kept;
       hygiene.recentDoneWithoutProof = { count: ids.length, ids };
       hygiene.commentChecksUnavailable = unavailable;
     }
