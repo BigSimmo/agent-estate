@@ -1,7 +1,7 @@
 [Unit]
 Description=Publish the current shared rules to the Paperclip shared-rules document
-# Runs after the rules pull so it publishes what was just installed.
-After=network-online.target ai-rules-cloud-pull.service
+# Independent of the rules pull timer; it checks core.md against the receipt before publishing.
+After=network-online.target
 Wants=network-online.target
 
 [Service]
