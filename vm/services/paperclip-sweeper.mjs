@@ -937,9 +937,11 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
 export const RETRY_CAP_MARKER = '[retry-cap I87]';
 export const RETRY_CAP_COUNT = 3;
 export const RETRY_CAP_WINDOW_MS = DAY_MS;
+export const RETRY_CAP_MAX_ISSUES_SCANNED = 300;
 
 export function retryCapEvents(issue, comments, nowMs) {
   return (Array.isArray(comments) ? comments : []).filter((comment) => {
+    if (comment?.deletedAt) return false;
     const recovery = comment?.metadata?.recovery;
     if (comment?.authorType !== 'system' || recovery?.kind !== 'disposition_repair_escalated') return false;
     if (recovery.assigneeAgentId && issue.assigneeAgentId && recovery.assigneeAgentId !== issue.assigneeAgentId) return false;
@@ -962,7 +964,11 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
   const rc = report.retryCap = { capped: [], held: [], failures: [] };
   report.retryCapped = [];
   try {
-    const open = issues.filter((i) => OPEN_STATUSES.includes(i.status) && !trackingOnly(i));
+    // Most recently updated first, capped like the queued-hold pass, so API load does not grow with the backlog.
+    const updatedMs = (i) => Date.parse(i.updatedAt || i.createdAt) || 0;
+    const open = issues.filter((i) => OPEN_STATUSES.includes(i.status) && !trackingOnly(i))
+      .sort((a, b) => updatedMs(b) - updatedMs(a)).slice(0, RETRY_CAP_MAX_ISSUES_SCANNED);
+    let keyReported = false;
     const results = await mapLimit(open, READ_CONCURRENCY,
       (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
     let stopped = false;
@@ -973,17 +979,25 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const events = retryCapEvents(issue, res.json, nowMs);
       if (events.length < RETRY_CAP_COUNT) continue;
       const label = issue.identifier || issue.id;
-      if (res.json.some((c) => typeof c?.body === 'string' && c.body.includes(RETRY_CAP_MARKER))) continue;
+      if (res.json.some((c) => !c?.deletedAt && typeof c?.body === 'string' && c.body.includes(RETRY_CAP_MARKER))) continue;
+      const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
+      if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
       if (dryRun) { rc.held.push({ issueId: issue.id, reason: 'dry_run', count: events.length }); report.retryCapped.push(label); continue; }
       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
-      if (!writerKey) { fail('writer credential required'); continue; }
+      if (!writerKey) {
+        if (!keyReported) { fail('writer credential required'); keyReported = true; }
+        continue;
+      }
       if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
       const fresh = await call('GET', route).catch(() => null);
       const current = fresh?.json?.issue ?? fresh?.json;
       if (fresh?.statusCode !== 200 || current?.id !== issue.id) { fail('issue_state_unavailable'); continue; }
-      if (!OPEN_STATUSES.includes(current.status)) { rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue; }
+      if (!OPEN_STATUSES.includes(current.status) || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null)) {
+        rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue;
+      }
+      if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       const patched = await call('PATCH', route, { status: 'blocked',
         comment: retryCapComment(events.length, latest.metadata?.recovery?.reason) }).catch(() => null);
       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {

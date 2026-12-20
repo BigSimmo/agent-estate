@@ -3,7 +3,7 @@ Description=Check the cloud hub emergency stop every 60 seconds
 
 [Timer]
 OnBootSec=60
-OnUnitActiveSec=60
+OnUnitInactiveSec=60
 AccuracySec=5
 
 [Install]

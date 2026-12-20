@@ -2597,3 +2597,68 @@ test('retry cap: dry run reports the issue and writes nothing', async (t) => {
   assert.deepEqual(report.retryCap.capped, []);
   assert.deepEqual(m.writes(), []);
 });
+
+test('retry cap: deleted notices and a deleted marker are ignored', async (t) => {
+  const deleted = [rcNotice(1, '2026-12-12T03:00:00Z'), rcNotice(2, '2026-12-12T03:30:00Z'), { ...rcNotice(3, '2026-12-12T04:00:00Z'), deletedAt: '2026-12-12T04:05:00Z' }];
+  const m = await retryCapSweep(t, { comments: deleted });
+  assert.deepEqual((await sweepOnce(m.options)).retryCapped, []);
+  assert.deepEqual(m.capWrites(), []);
+  const m2 = await retryCapSweep(t, { comments: [...rcRecent, { id: 'c1', authorType: 'user', body: '[retry-cap I87] old', deletedAt: '2026-12-12T04:20:00Z', createdAt: '2026-12-12T04:10:00Z' }] });
+  assert.deepEqual((await sweepOnce(m2.options)).retryCapped, ['JOSA-R1']);
+});
+
+test('retry cap: an issue with an execution lock or checkout run is held, not blocked', async (t) => {
+  const m = await retryCapSweep(t, { issue: { ...rcIssue, checkoutRunId: 'run-1' } });
+  const report = await sweepOnce({ ...m.options, staleLockRelease: false });
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: 'R1', reason: 'execution_locked' }]);
+  assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: a missing writer key is reported once per sweep, not per issue', async (t) => {
+  const issues = ['R1', 'R2', 'R3'].map((id) => ({ ...rcIssue, id, identifier: `JOSA-${id}` }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({ ...mock.options, writerKey: undefined, estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) });
+  assert.equal(report.retryCap.failures.filter((f) => f.reason === 'writer credential required').length, 1);
+});
+
+test('retry cap: scans at most 300 issues, most recently updated first', async (t) => {
+  const { RETRY_CAP_MAX_ISSUES_SCANNED } = await import('./paperclip-sweeper.mjs');
+  assert.equal(RETRY_CAP_MAX_ISSUES_SCANNED, 300);
+  const issues = Array.from({ length: 320 }, (_, n) => ({ ...rcIssue, id: `S${n}`, identifier: `JOSA-S${n}`,
+    updatedAt: new Date(Date.parse('2026-12-12T00:00:00Z') + n * 60_000).toISOString() }));
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, []]])),
+  });
+  await sweepOnce({ ...mock.options, dryRun: true, automationCheck: false });
+  const commentReads = mock.requests.filter(([, route]) => /^\/api\/issues\/S\d+\/comments$/.test(route));
+  assert.ok(commentReads.length <= 300, `read ${commentReads.length}`);
+  assert.ok(!commentReads.some(([, route]) => route === '/api/issues/S0/comments'), 'oldest issue should be skipped');
+});
+
+test('retry cap: an issue reassigned since the listing is held', async (t) => {
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': [rcIssue],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }, { id: 'a2', name: 'other', status: 'idle' }],
+    '/api/companies/company/heartbeat-runs': [],
+    '/api/issues/R1': { ...rcIssue, assigneeAgentId: 'a2' },
+    '/api/issues/R1/runs': [],
+    '/api/issues/R1/comments': rcRecent,
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) });
+  assert.deepEqual(report.retryCapped, []);
+  assert.ok(report.retryCap.held.some((h) => h.reason === 'issue_changed'));
+  assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
+});

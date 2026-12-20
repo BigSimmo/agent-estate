@@ -170,3 +170,72 @@ test('run: dry run decides but writes nothing', async (t) => {
   assert.deepEqual([r.action, r.applied], ['stop', false]);
   assert.equal(existsSync(file), false);
 });
+
+test('decide: an expired local marker does not block a hub stop', () => {
+  const expired = { exists: true, by: 'josh', active: false, expiresMs: NOW - 1000 };
+  assert.equal(decideRelay({ hub: stoppedHub, marker: expired, nowMs: NOW }).action, 'stop');
+});
+
+test('decide: a mirrored stop is strengthened when the hub extends it or makes it permanent', () => {
+  const soon = NOW + 60_000;
+  const mirrored = { exists: true, by: 'hub-relay', active: true, expiresMs: soon };
+  const later = new Date(NOW + 3_600_000).toISOString();
+  assert.equal(decideRelay({ hub: { ...stoppedHub, effective_expiry: later }, marker: mirrored, nowMs: NOW }).action, 'stop');
+  assert.equal(decideRelay({ hub: stoppedHub, marker: mirrored, nowMs: NOW }).action, 'stop'); // permanent now
+  assert.equal(decideRelay({ hub: { ...stoppedHub, effective_expiry: new Date(soon).toISOString() }, marker: mirrored, nowMs: NOW }).reason, 'already_mirrored');
+  assert.equal(decideRelay({ hub: stoppedHub, marker: { ...mirrored, expiresMs: null }, nowMs: NOW }).reason, 'already_mirrored');
+});
+
+test('run: an expired local marker is replaced by a hub stop and the hub extension is written', async (t) => {
+  const { file } = tmp(t);
+  writeFileSync(file, JSON.stringify({ reason: 'old', by: 'josh', since: '2020-01-01T00:00:00Z', expires_at: '2020-01-02T00:00:00Z' }) + '\n');
+  const r = await run(file, jsonResponse(stoppedHub));
+  assert.deepEqual([r.action, r.applied], ['stop', true]);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).by, 'hub-relay');
+});
+
+test('run: a stop that appears between the read and the write is not overwritten', async (t) => {
+  const { file } = tmp(t);
+  const local = JSON.stringify({ reason: 'local', by: 'josh', since: '2026-12-19T00:00:00Z' }) + '\n';
+  const r = await run(file, async () => { writeFileSync(file, local); return jsonResponse(stoppedHub)(); });
+  // marker did not exist at decision time (the fetch ran first), so the re-check must catch it
+  assert.deepEqual([r.action, r.reason, r.applied], ['none', 'local_stop_present', false]);
+  assert.equal(readFileSync(file, 'utf8'), local);
+});
+
+test('run: a failed stop write is flagged as a failure; a failed clear is not', async (t) => {
+  const { dir } = tmp(t);
+  writeFileSync(join(dir, 'blocker'), 'a file, so the marker directory cannot exist');
+  const file = join(dir, 'blocker', 'ESTOP');
+  const r = await run(file, jsonResponse(stoppedHub));
+  assert.deepEqual([r.action, r.reason, r.applied, r.failed], ['stop', 'write_failed', false, true]);
+});
+
+test('relay script exits 1 with a distinct ERROR line when the stop cannot be written', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { dir } = tmp(t);
+  writeFileSync(join(dir, 'blocker'), 'a file, so the marker directory cannot exist');
+  const loader = join(dir, 'fake-fetch.mjs');
+  writeFileSync(loader, `globalThis.fetch = async () => ({ status: 200, headers: new Map(), text: async () => ${JSON.stringify(JSON.stringify(stoppedHub))} });\n`);
+  const res = spawnSync(process.execPath, ['--import', loader, new URL('./paperclip-hub-estop-relay.mjs', import.meta.url).pathname],
+    { env: { ...process.env, PAPERCLIP_ESTOP_FILE: join(dir, 'blocker', 'ESTOP') }, encoding: 'utf8' });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stderr, /ERROR hub says stopped/);
+});
+
+test('url: a non-default port is refused', () => {
+  assert.equal(checkHubUrl('https://edge.joshsimpson.me:8443/api/estop', {}), null);
+  assert.ok(checkHubUrl('https://edge.joshsimpson.me:443/api/estop', {}));
+});
+
+test('run: a body over 64 KB is rejected by Content-Length or by size, without parsing', async (t) => {
+  const { file } = tmp(t);
+  let read = false;
+  const declared = async () => ({ status: 200, headers: { get: () => String(70 * 1024) }, text: async () => { read = true; return '{}'; } });
+  assert.equal((await run(file, declared)).reason, 'body_too_large');
+  assert.equal(read, false);
+  const big = JSON.stringify({ ...stoppedHub, pad: 'x'.repeat(70 * 1024) });
+  assert.equal((await run(file, async () => ({ status: 200, headers: { get: () => null }, text: async () => big }))).reason, 'body_too_large');
+  const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(big)); c.close(); } });
+  assert.equal((await run(file, async () => ({ status: 200, headers: { get: () => null }, body: stream }))).reason, 'body_too_large');
+});
