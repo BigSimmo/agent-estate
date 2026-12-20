@@ -79,6 +79,27 @@ Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
 
+## Paperclip proven-close
+
+The sweeper reports eligible blocked issues and holds their automatic close with
+`atomic_close_unavailable` when no higher-priority hold applies. Neither
+`--apply-usage-retry` nor `--apply` enables an automatic close in this revision.
+An invocation without apply flags previews actions and prints a warning.
+
+The status-only automation guard requires current assignee ACK, assignment-scoped
+proof, a recorded stall in that assignment, and no open children. After checking
+the board's terminal decisions, it re-reads the issue immediately before forwarding
+the PATCH. Paperclip's `expectedStatusVersion` supports backlog-to-todo only.
+The PATCH remains unconditional: an issue or its evidence can change after the
+last relevant read. Keep scheduled proven-close on hold until Paperclip can enforce
+the close preconditions atomically.
+
+The board owns any future activation. After atomic closure is available and tested,
+save a dated copy of `/etc/systemd/system/paperclip-sweeper.service` before changing
+its `ExecStart`. Apply the supported activation setting, reload systemd, and verify
+the effective command and a controlled eligible closure. To undo, restore the saved
+unit and reload systemd as one rollback operation, then verify the original command.
+
 ## OpenClaw PC node ESTOP guard (merged to this repository; install status not verified here)
 
 Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for the Windows Browser node once installed. Until then that row stays "Pending".
