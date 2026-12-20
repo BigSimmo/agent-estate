@@ -1034,7 +1034,7 @@ test('drain distinguishes queued, leased and terminal results before the shim re
       assert.equal(status, 200);
       assert.deepEqual(json, {
         ok: true, admission: 'unknown', inFlightAdmissions: 0, bootReconciliationPending: false,
-        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0, adoptedRuns: 0,
+        queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0, unadoptableRuns: 0, adoptedRuns: 0,
         sidecarIdle: false, lastSkipReasons: { at: null, counts: {} }, ...expected,
       });
     };
@@ -1899,4 +1899,22 @@ test('cancel, force-release and lease loss remove the adoptable record', async (
       assert.deepEqual(adoptableRows(stateFile), []);
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a leased run whose adoptable record could not be saved is reported in unadoptableRuns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-unsaved-'));
+  const stateFile = join(dir, 'leases.json');
+  const runId = 'adopt-unsaved';
+  const opts = { stateFile, verifyRunToken: tokenAgent };
+  await withSidecar(opts, async (call) => {
+    registeredRuns.set(runId, 'codex');
+    assert.equal((await call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } })).status, 202);
+    const breaker = new DatabaseSync(`${stateFile}.runs.sqlite`);
+    try { breaker.exec('DROP TABLE adoptable_runs'); } finally { breaker.close(); }
+    assert.ok((await poll(call, 'pc-key')).json.lease);
+    const readiness = (await drain(call)).json;
+    assert.equal(readiness.running, 1);
+    assert.equal(readiness.unadoptableRuns, 1, 'a run a restart would fence blocks the relaxed restart check');
+    assert.equal(readiness.sidecarIdle, false);
+  });
 });

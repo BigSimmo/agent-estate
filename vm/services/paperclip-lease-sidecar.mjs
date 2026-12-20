@@ -721,7 +721,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         runId: lease.runId, agentId: lease.agentId, agentSlug: lease.agentSlug, issueId: lease.issueId,
         tokenHash: row.tokenHash, status: 'leased', leaseId: lease.leaseId, exitCode: null, summary: '',
         timeoutMs: lease.timeoutMs, queuedAt: null, queueWait: null, queueDeadline: null,
-        queueFence: new AbortController(), adopted: true, updatedAt: now,
+        queueFence: new AbortController(), adopted: true, adoptSaved: true, updatedAt: now,
       });
       adoptedRuns++;
     }
@@ -1329,7 +1329,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         persistQueueWaits();
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
         // Slim restart record (no env, no raw token) so a sidecar restart adopts this run instead of failing it.
-        if (!store.saveAdoptable(rec, lease)) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run');
+        rec.adoptSaved = store.saveAdoptable(rec, lease);
+        if (!rec.adoptSaved) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run (counted in unadoptableRuns)');
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
@@ -1695,10 +1696,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (method === 'GET' && pathname === '/worker-leases/drain-readiness') {
         const counts = { queued: 0, running: 0, terminalUncollected: unservedTerminal.size,
           activeLeases: Object.keys(store.state.activeLeases).length,
-          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow) };
+          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow),
+          // Leased runs whose adoptable record was not saved: a restart would fence them, so they block a restart.
+          unadoptableRuns: 0 };
         for (const rec of remoteRuns.values()) {
           if (rec.status === 'queued') counts.queued++;
-          else if (rec.status === 'leased') counts.running++;
+          else if (rec.status === 'leased') { counts.running++; if (rec.adoptSaved !== true) counts.unadoptableRuns++; }
           else counts.unknownRuns++; // Includes terminal runs whose durable write has not completed.
         }
         try {
