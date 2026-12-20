@@ -1582,6 +1582,29 @@ test('one roster read per scan, and a not-ready run is not re-read within the re
   });
 });
 
+test('an orphaned remote lease settles its ledger row after a restart, and stays fenced', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'orphan');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    await withSidecar(opts, async (call) => {
+      assert.ok((await drain(call)).json.unknownRuns > 0, 'the restart leaves an unsettled run');
+      now += 24 * 60 * 60 * 1000; // past the lease TTL
+      await poll(call, 'pc-key'); // any claim scan expires the lease
+      const snapshot = (await drain(call)).json;
+      assert.equal(snapshot.unknownRuns, 0);
+      assert.equal(snapshot.activeLeases, 0);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409, 'the run id stays fenced');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('PAPERCLIP_PC_GLOBAL_WIP raises the PC job limit; bad values keep the default of 2', async () => {
   const prev = process.env.PAPERCLIP_PC_GLOBAL_WIP;
   try {

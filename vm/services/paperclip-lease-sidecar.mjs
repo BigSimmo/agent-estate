@@ -659,6 +659,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     try {
       return store.revokeLease(leaseId, reason);
     } finally {
+      // A restart dropped the live record: settle the ledger row so drain readiness does not count it forever.
+      if (!shutdown.signal.aborted && lease?.kind === 'remote_run' && !rec) settleLostRemoteRun(lease.runId);
       if (!shutdown.signal.aborted && rec?.status === 'leased' && rec.leaseId === leaseId) {
         stopRun(rec, 'failed', 1, 'lease_lost');
         archiveRun(rec);
@@ -1097,6 +1099,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // One roster read per scan, not one per queued run (20 Dec: per-run re-reads of agents, runs and issues
       // multiplied Paperclip load ~15x while runs were queueing).
       let roster;
+      const projectReads = new Map(); // One project read per scan per project, not per queued run.
       for (const rec of [...remoteRuns.values()].sort((a,b) => rank(a) - rank(b))) {
         checkPoll();
         expireQueued(rec, opts.nowFn());
@@ -1126,7 +1129,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
         }
         const projectId = issue.projectId;
         // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
-        const project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
+        let project = projectReads.get(projectId);
+        if (project === undefined) {
+          project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
+          projectReads.set(projectId, project ?? null);
+        }
         checkPoll();
         const claimedAt = opts.nowFn();
         expireQueued(rec, claimedAt);
@@ -1157,6 +1164,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
       // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
       if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
+      // No PC slot free (and no cloud lane seat a PC scan could use): the todo/wakeup reads could not lead to a claim.
+      if (profile === 'pc' && !scope.agents) {
+        const full = (slug) => canClaimUnderWip({ targetAgentSlug: slug }, agentFilterSlug, now, profile).reason;
+        const cloudSlug = [...opts.cloudAgents][0];
+        const cloudBlocked = agentFilterSlug ? !opts.cloudAgents.has(agentFilterSlug) : !cloudSlug || full(cloudSlug) === 'wip_cloud_lane_limit';
+        if (cloudBlocked && full(undefined) === 'wip_pc_global_limit') return { ok: true, lease: null, issue: null };
+      }
       const candidates = await fetchCandidates(agentFilterSlug, signal);
       const attemptedIssues = new Set();
       for (const cand of candidates) {
@@ -1464,7 +1478,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           }
           requireDurableOutcome(rec);
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
-          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => unservedTerminal.delete(rec.runId));
+          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); });
           return sendJson(res, 200, out);
         }
         return sendJson(res, 405, { error: 'method_not_allowed' });
