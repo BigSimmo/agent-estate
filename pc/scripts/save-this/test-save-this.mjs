@@ -1025,6 +1025,36 @@ test('auto-file undo: a copy set aside under a random name is journalled; undo s
   assert.ok(!existsSync(`${ban.to}.tags.json`));
 });
 
+test('auto-file undo: a same-byte copy put back unverified (changed id) stays pending on retries until it is gone', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const lines = readFileSync(j, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const seq = lines.find(l => l.status === 'intent' && l.from === ban.from).seq;
+  // an earlier undo restored the source, then found the copy with the same bytes but a new id and put it back
+  const bytes = readFileSync(ban.to);
+  const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
+  writeFileSync(ban.from, readFileSync(archived)); unlinkSync(archived);
+  unlinkSync(ban.to); writeFileSync(ban.to, bytes); // new inode, same bytes
+  writeFileSync(j, readFileSync(j, 'utf8') + [
+    { seq, status: 'undo-restored', sha256: shaHex(readFileSync(ban.from)), from: 'archive' },
+    { seq, status: 'undo-archive-removed' },
+    { seq, status: 'undo-unverified', kind: 'copy', at: ban.to, sha256: shaHex(bytes) },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  for (let i = 0; i < 2; i++) {
+    const r = undoCli(s, j);
+    assert.equal(r.status, 1, r.stderr);
+    assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`));
+    assert.ok(!readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+  }
+  unlinkSync(ban.to); // the person removes the filed copy
+  const r = undoCli(s, j);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+});
+
 test('safe-write: on a folder without hard links, a declined file is put back without overwriting a new file at its name', () => {
   const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
   const f = join(dir, 'x.txt'); writeFileSync(f, 'mine');
