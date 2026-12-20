@@ -17,8 +17,11 @@ a pause Josh chose (budget, quota or his own). Resuming stays with Josh in the P
 The proxy checks the caller's identity with core (`/api/agents/me`), then sends just that call upstream with the
 sweeper's existing writer key (`PAPERCLIP_SWEEPER_WRITER_KEY`, already in `/etc/paperclip/paperclip.env`; the
 sweeper uses it for queued-run cancels). The proxy never treats that key as a board caller, so ESTOP still blocks it.
-`PAPERCLIP_BOARD_KEY` is deliberately not used: setting it would make the proxy treat any holder as board and exempt
-from ESTOP. It sends an empty body and drops the client's headers. Each use is
+`PAPERCLIP_BOARD_KEY` is deliberately not used: setting it would make the proxy treat any holder of that key as a
+board caller, with every board power (ESTOP still blocks board writes too).
+
+Note: Paperclip records door actions under the sweeper writer's identity, not the agent's; the proxy journal line
+names the agent. The key is shared with the sweeper, so rotating it affects both. It sends an empty body and drops the client's headers. Each use is
 logged to the service journal as `operator <action> <id> by agent <agentId>: upstream <status>`. The agent never sees
 the board key. Every other call from that agent is handled as before.
 
