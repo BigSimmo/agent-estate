@@ -1979,7 +1979,7 @@ class ProxyDefaultAndV4AutoStopTests(unittest.TestCase):
         _ap, _sp, handlers = bu_session.build_parser()
         self.assertIn("downloads", handlers)
 
-    def _run(self, argv, existing=(), new=()):
+    def _run(self, argv, existing=(), new=(), sibling_new=()):
         pid = bu_session.PROFILE_ID
         state = {"listed": 0, "calls": []}
 
@@ -1989,7 +1989,8 @@ class ProxyDefaultAndV4AutoStopTests(unittest.TestCase):
                 state["listed"] += 1
                 items = [{"id": b, "status": "active", "profileId": pid} for b in existing]
                 if state["listed"] > 1:
-                    items += [{"id": b, "status": "active", "profileId": pid} for b in new]
+                    items += [{"id": b, "status": "active", "profileId": pid, "sessionId": "s-a"} for b in new]
+                    items += [{"id": b, "status": "active", "profileId": pid, "sessionId": "s-other"} for b in sibling_new]
                 return {"items": items, "pageSize": 100, "totalItems": len(items)}
             if method == "POST" and path == "/api/v4/runs":
                 return {"id": "run-a", "sessionId": "s-a", "status": "running", "model": "gpt-6-luna"}
@@ -2015,6 +2016,17 @@ class ProxyDefaultAndV4AutoStopTests(unittest.TestCase):
         self.assertEqual(stops, ["/api/v4/browsers/b-new"])
         self.assertEqual([s["id"] for s in out["stoppedBrowsers"]], ["b-new"])
 
+    def test_v4_run_wait_does_not_stop_sibling_browser_started_meanwhile(self):
+        # A sibling agent starts a browser on the same profile while this run is waiting: it is
+        # "new" but not owned by this run (different sessionId), so it must stay running.
+        out, stops = self._run(["v4-run", "--task", "t", "--no-vault", "--wait"], new=["b-new"], sibling_new=["b-sibling-new"])
+        self.assertEqual(stops, ["/api/v4/browsers/b-new"])
+        self.assertEqual([s["id"] for s in out["stoppedBrowsers"]], ["b-new"])
+
+    def test_v4_run_wait_stops_nothing_when_ownership_unknown(self):
+        out, stops = self._run(["v4-run", "--task", "t", "--no-vault", "--wait"], sibling_new=["b-sibling-new"])
+        self.assertEqual(stops, [])
+
     def test_v4_run_keep_alive_does_not_autostop(self):
         out, stops = self._run(["v4-run", "--task", "t", "--no-vault", "--wait", "--keep-alive", "600"], new=["b-new"])
         self.assertEqual(stops, [])
@@ -2030,6 +2042,71 @@ class ProxyDefaultAndV4AutoStopTests(unittest.TestCase):
     def test_v4_run_without_wait_does_not_autostop(self):
         out, stops = self._run(["v4-run", "--task", "t", "--no-vault"], new=["b-new"])
         self.assertEqual(stops, [])
+
+class HandoverRenewTests(unittest.TestCase):
+    def _renew(self, profile_id="p-isolated"):
+        old = {"id": "b-old", "status": "active", "profileId": profile_id,
+               "timeoutAt": "2020-01-01T00:00:00Z", "liveUrl": "https://live.example.test/v"}
+        new = {"id": "b-new", "status": "active", "profileId": profile_id,
+               "timeoutAt": "2099-01-01T00:00:00Z", "liveUrl": "https://live.example.test/n"}
+        captured = {}
+
+        def fake_call(method, path, body=None, *a, **k):
+            if method == "GET" and path == "/api/v4/browsers/b-old":
+                return old
+            if method == "GET" and path == "/api/v4/browsers/b-new":
+                return new
+            if method == "PATCH":
+                return {"status": "stopped"}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        def fake_start(ns):
+            captured["ns"] = ns
+            captured["pid"] = bu_session._profile_id_for(ns) if not getattr(ns, "profile_id", None) else ns.profile_id
+            return {"id": "b-new"}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(bu_session, "call", side_effect=fake_call),
+            mock.patch.object(bu_session, "_active_page_eval", return_value=("b-old", "https://app.example.test/page")),
+            mock.patch.object(bu_session, "start", side_effect=fake_start),
+            contextlib.redirect_stdout(buf),
+        ):
+            bu_session.handover("b-old", no_prep=True, extend_to=30)
+        return captured
+
+    def test_extend_to_reopens_original_url_from_eval_tuple(self):
+        cap = self._renew()
+        self.assertEqual(cap["ns"].url, "https://app.example.test/page")
+
+    def test_extend_to_keeps_original_profile_id(self):
+        cap = self._renew("p-isolated")
+        self.assertEqual(cap["ns"].profile_id, "p-isolated")
+
+    def test_start_uses_explicit_profile_id_over_environment_default(self):
+        import argparse
+        posted = {}
+
+        def fake_call(method, path, body=None, *a, **k):
+            if method == "POST" and path == "/api/v4/browsers":
+                posted.update(body)
+                return {"id": "b-x", "status": "active", "liveUrl": "https://l.example.test/x", "cdpUrl": "https://c.example.test/x"}
+            return {"id": "b-x", "status": "active", "liveUrl": "https://l.example.test/x"}
+
+        ns = argparse.Namespace(minutes=5, url=None, proxy="au", phone=False, width=None, height=None,
+                                show_live=False, profile_id="p-isolated")
+        with (
+            mock.patch.object(bu_session, "call", side_effect=fake_call),
+            mock.patch.object(bu_session, "_ledger_add"),
+            mock.patch.object(bu_session, "_spawn_watch", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                bu_session.start(ns)
+            except SystemExit:
+                pass
+        self.assertEqual(posted.get("profileId"), "p-isolated")
+
 
 if __name__ == "__main__":
     unittest.main()
