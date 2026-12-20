@@ -1527,6 +1527,168 @@ class FillLoginTests(unittest.TestCase):
 
 
 
+class FillCodeTests(unittest.TestCase):
+    CODE = "493817"
+    _mock_fill_cdp = FillLoginTests._mock_fill_cdp
+
+    def _env(self, **kw):
+        base = {"BU_FILL_CODE": self.CODE, "BU_FILL_CODE_SITE": "example.com"}
+        base.update(kw)
+        env = {k: v for k, v in base.items() if v is not None}
+        return mock.patch.dict(os.environ, env, clear=False)
+
+    def _run(self, url, argv=("fill-code", "b-fill"), result=None, env_kw=None, drop=()):
+        browser, sock, seen, urlopen = self._mock_fill_cdp(url, result)
+        out, err = io.StringIO(), io.StringIO()
+        env_kw = env_kw or {}
+        for k in drop:
+            os.environ.pop(k, None)
+        with (
+            self._env(**env_kw),
+            mock.patch.object(bu_session, "call", return_value=browser),
+            mock.patch.object(bu_session.urllib.request, "urlopen", side_effect=urlopen),
+            mock.patch.object(bu_session, "ws_connect", return_value=sock),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                bu_session.main(list(argv))
+                exc = None
+            except SystemExit as e:
+                exc = e
+        return exc, out.getvalue(), err.getvalue(), sock, seen
+
+    def _assert_refused(self, exc, out, err):
+        self.assertIsNotNone(exc)
+        self.assertNotEqual(exc.code, 0)
+        self.assertNotIn(self.CODE, out + err + str(exc.code))
+
+    def test_refuses_bad_or_missing_code_without_touching_browser(self):
+        for bad in ("", "12345", "123456789", "12a456", "123 456", None):
+            with self.subTest(code=bad):
+                with mock.patch.dict(os.environ, {"BU_FILL_CODE_SITE": "example.com"}, clear=False):
+                    if bad is None:
+                        os.environ.pop("BU_FILL_CODE", None)
+                    else:
+                        os.environ["BU_FILL_CODE"] = bad
+                    with mock.patch.object(bu_session, "call") as m_call:
+                        with self.assertRaises(SystemExit) as ctx:
+                            bu_session.main(["fill-code", "b-fill"])
+                    m_call.assert_not_called()
+                    self.assertNotEqual(ctx.exception.code, 0)
+                    if bad:
+                        self.assertNotIn(bad, str(ctx.exception.code))
+                    os.environ.pop("BU_FILL_CODE", None)
+
+    def test_refuses_missing_or_sensitive_site_env(self):
+        for site in (None, "", "not a host", "https://example.com", "bank.example.com", "x.gov.au"):
+            with self.subTest(site=site):
+                os.environ.pop("BU_FILL_CODE_SITE", None)
+                with self._env(BU_FILL_CODE_SITE=site):
+                    with mock.patch.object(bu_session, "call") as m_call:
+                        with self.assertRaises(SystemExit) as ctx:
+                            bu_session.main(["fill-code", "b-fill"])
+                    m_call.assert_not_called()
+                    self.assertNotIn(self.CODE, str(ctx.exception.code))
+
+    def test_refuses_site_mismatch_and_lookalikes(self):
+        for url in (
+            "https://example.com.evil.net/login",
+            "https://notexample.com/login",
+            "https://evilexample.com/",
+            "https://other.test/",
+            "https://example.com.au/",
+        ):
+            with self.subTest(url=url):
+                exc, out, err, sock, _ = self._run(url)
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)  # only location.href, never the code
+
+    def test_refuses_sensitive_and_stricter_hosts(self):
+        for url in (
+            "https://bank.example.com/",
+            "https://pay.example.com/",
+            "https://checkout.example.com/",
+            "https://portal.health.example.com/",
+            "https://mail.example.com/",
+            "https://x.gov.au/",
+            "https://x.gov.uk/",
+            "https://x.mil/",
+            "https://clinic.example.com/",
+            "https://app.health.wa.gov.au/",
+            "https://my.1password.com/",
+            "https://webmail.example.com/",
+        ):
+            with self.subTest(url=url):
+                host = url.split("/")[2]
+                exc, out, err, sock, _ = self._run(url, env_kw={"BU_FILL_CODE_SITE": host})
+                self._assert_refused(exc, out, err)
+                self.assertLessEqual(len(sock.sent), 1)
+
+    def test_refuses_http_and_non_web_pages(self):
+        for url in ("http://example.com/login", "", "about:blank", "file:///x.html"):
+            with self.subTest(url=url):
+                exc, out, err, sock, _ = self._run(url)
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)
+
+    def test_switch_off_refuses_before_any_call(self):
+        for val in ("off", "0", "false", "No", "OFF"):
+            with self.subTest(val=val):
+                with self._env(BU_CODE_FILL=val):
+                    with mock.patch.object(bu_session, "call") as m_call:
+                        with self.assertRaises(SystemExit) as ctx:
+                            bu_session.main(["fill-code", "b-fill"])
+                    m_call.assert_not_called()
+                    self.assertIn("BU_CODE_FILL", str(ctx.exception.code))
+                    self.assertNotIn(self.CODE, str(ctx.exception.code))
+
+    def test_success_subdomain_receipt_has_no_code_and_payload_is_right(self):
+        os.environ.pop("BU_CODE_FILL", None)
+        exc, out, err, sock, seen = self._run(
+            "https://Login.Example.com./verify?x=1",
+            argv=("fill-code", "b-fill", "--submit"),
+            result={"code_filled": True, "boxes": 6, "submitted": True},
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(len(sock.sent), 2)
+        sent2 = bu_session.recv(FakeSocket(sock.sent[1]))
+        expr = sent2["params"]["expression"]
+        self.assertIn(json.dumps({"c": self.CODE, "submit": True, "re": bu_session._FILL_CODE_OTP_REGEX}), expr)
+        self.assertTrue(expr.startswith(bu_session._FILL_CODE_JS))
+        receipt = json.loads(out)
+        self.assertEqual(
+            receipt,
+            {"browser_id": "b-fill", "origin": "https://login.example.com", "code_filled": True, "boxes": 6, "submitted": True},
+        )
+        self.assertNotIn(self.CODE, out + err)
+        self.assertNotIn("code_length", out)
+
+    def test_no_single_field_found_refuses_without_code(self):
+        os.environ.pop("BU_CODE_FILL", None)
+        exc, out, err, sock, _ = self._run(
+            "https://example.com/verify", result={"code_filled": False, "boxes": 0, "submitted": False}
+        )
+        self._assert_refused(exc, out, err)
+        self.assertIn("no single one-time-code field found", str(exc.code))
+        self.assertEqual(out, "")
+
+    def test_fill_code_js_syntax_valid_with_node_check(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        js = f"{bu_session._FILL_CODE_JS}({json.dumps({'c': '123456', 'submit': True, 're': bu_session._FILL_CODE_OTP_REGEX})});"
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(js)
+            tf_path = tf.name
+        try:
+            proc = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        finally:
+            os.remove(tf_path)
+
+
+
 class GrokFixSessionTests(unittest.TestCase):
     """9 Dec 2026: live URLs hidden on plain start, --show-live, minutes bounds, stop-mine, watch."""
 
