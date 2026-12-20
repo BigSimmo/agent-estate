@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: '0 0 * * 1' # Monday 08:00 AWST
   workflow_dispatch:
+    inputs:
+      allow_fresh_nudge_state:
+        description: Start the nudge history empty if no earlier run has usable state (deliberate reset)
+        type: boolean
+        default: false
 permissions:
   contents: read
   pull-requests: read # archive candidates list closed PRs (read-only, F114)
@@ -15,19 +20,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Fetch last week's nudge state
+      - name: Fetch last usable nudge state
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow registry-weekly.yml --branch review-base \
-            --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
-          if [ -n "$run_id" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name registry-weekly \
-            --dir "$RUNNER_TEMP/last-weekly" && [ -s "$RUNNER_TEMP/last-weekly/nudge-state.json" ]; then
-            echo "NUDGE_STATE_FROM=$RUNNER_TEMP/last-weekly/nudge-state.json" >> "$GITHUB_ENV"
-            echo "Using nudge state from run $run_id."
-          else
-            echo "No earlier nudge state; starting fresh."
-          fi
+          DEST_DIR: ${{ runner.temp }}/last-weekly
+          ALLOW_FRESH_NUDGE_STATE: ${{ inputs.allow_fresh_nudge_state && '1' || '' }}
+        run: bash registry/fetch-nudge-state.sh
       - name: Run registry checks
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
