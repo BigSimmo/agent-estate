@@ -109,6 +109,7 @@ worker_token() {
     env_value PAPERCLIP_WORKER_TOKEN "$env_file"
     token=$value
     unset value
+    [[ -n $token ]] || token=${PAPERCLIP_WORKER_TOKEN:-}
     [[ -n $token ]] || fail 'no worker token for the sidecar checks (set CUTOVER_WORKER_TOKEN)'
 }
 
@@ -119,7 +120,8 @@ loopback_url() {
 drain_url=${CUTOVER_DRAIN_URL:-http://127.0.0.1:3102/worker-leases/drain-readiness}
 status_url=${CUTOVER_STATUS_URL:-http://127.0.0.1:3102/worker-leases/status}
 verify_sec=${CUTOVER_VERIFY_SEC:-90}
-[[ $verify_sec =~ ^[0-9]+$ ]] || fail 'CUTOVER_VERIFY_SEC must be whole seconds'
+[[ $verify_sec =~ ^[0-9]{1,5}$ ]] || fail 'CUTOVER_VERIFY_SEC must be whole seconds'
+verify_sec=$((10#$verify_sec))
 loopback_url "$drain_url"
 loopback_url "$status_url"
 
@@ -153,7 +155,7 @@ verify_mode() {
             if (want) process.exit(0);
             const now = Date.now();
             const fresh = Object.entries(j.lastPoll || {}).some(([k, v]) =>
-                (k === "cloud" || k.endsWith(":cloud")) && v && Number.isFinite(v.at) && now - v.at <= 120000 && now - v.at >= -5000);
+                (k === "cloud" || k === "cloud:cloud") && v && Number.isFinite(v.at) && now - v.at <= 120000 && now - v.at >= -5000);
             process.exit(fresh ? 0 : 1);'; then
             return 0
         fi
@@ -189,9 +191,24 @@ print_status() {
     if [[ -e $env_file.preflip || -L $env_file.preflip ]]; then printf 'preflip=%s\n' "$env_file.preflip"; fi
 }
 
-# Restores the pinned pre-flip env (or the newest drill), stops the cloud worker and proves the PC route is back.
+# Writes the flag line of the current env to the given state (1, or unset = remove), changing nothing else.
+write_flag() {
+    local want=$1
+    if [[ $want == unset ]]; then
+        sed -E "/^[[:blank:]]*$flag[[:blank:]]*=/d" -- "$env_file" > "$scratch/env" || fail 'could not prepare the restored env'
+    else
+        sed -E "/^[[:blank:]]*$flag[[:blank:]]*=/ {
+            /\r$/ s/.*/$flag=$want\r/
+            /\r$/! s/.*/$flag=$want/
+        }" -- "$env_file" > "$scratch/env" || fail 'could not prepare the restored env'
+    fi
+}
+
+# Puts back the pre-flip flag value (from the pinned pre-flip env, or the newest drill), stops the cloud
+# worker and waits for the sidecar to report the PC claim mode. Only the flag line changes, so other env
+# edits made since the flip survive. Every step checks itself, because flip calls this with errexit off.
 do_undo() {
-    local rc=0 pinned=
+    local rc=0 pinned= saved_env=$env_file current
     if [[ -e $env_file.preflip || -L $env_file.preflip ]]; then
         [[ -f $env_file.preflip && ! -L $env_file.preflip ]] || fail 'pre-flip backup is not a regular file: restore by hand'
         backup=$env_file.preflip
@@ -200,21 +217,36 @@ do_undo() {
         newest_backup
     fi
     [[ -n $backup ]] || fail 'no drill backup to restore'
-    local saved_env=$env_file
+    read_flag
+    current=$state
     env_file=$backup read_flag
     env_file=$saved_env
     [[ $state != 0 ]] || fail 'the backup is itself cut over: restore by hand'
+    if [[ $current != 0 ]]; then
+        printf 'cutover: not cut over; nothing to undo\n' >&2
+        if [[ -n $pinned ]]; then
+            mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)" || fail 'could not retire the pre-flip pin'
+        fi
+        print_status
+        return 0
+    fi
     systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not stop the cloud worker\n' >&2; rc=1; }
     [[ -n ${scratch:-} ]] || make_scratch
-    cp -p -- "$env_file" "$scratch/env"
-    cat -- "$backup" > "$scratch/env"
-    mv -T -- "$scratch/env" "$env_file"
+    cp -p -- "$env_file" "$scratch/env" || fail 'could not stage the restored env'
+    write_flag "$state"
+    local check
+    check=$( { env_file=$scratch/env read_flag; printf '%s' "$state"; } ) || fail 'restored env does not parse'
+    [[ $check == "$state" ]] || fail 'restored env has the wrong flag'
+    mv -T -- "$scratch/env" "$env_file" || fail 'could not publish the restored env'
     restart_sidecar || fail 'env restored but sidecar restart failed'
-    verify_mode true || { printf 'cutover: env restored but the sidecar does not report the PC route\n' >&2; rc=1; }
-    if [[ -n $pinned && $rc == 0 ]]; then
-        mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)"
+    if ! verify_mode true; then
+        printf 'cutover: env restored but the sidecar does not report PC claim mode\n' >&2
+        rc=1
     fi
-    print_status
+    if [[ -n $pinned && $rc == 0 ]]; then
+        mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)" || fail 'could not retire the pre-flip pin'
+    fi
+    print_status || rc=1
     return "$rc"
 }
 
@@ -283,6 +315,8 @@ case "$action" in
         fi
         # Pin the pre-flip env atomically (a hard link never overwrites), then publish the flip.
         ln -T -- "$scratch/preflip" "$env_file.preflip" || fail 'could not pin the pre-flip backup'
+        printf 'cutover: flipping; if this session drops, undo with: ' >&2
+        undo_command >&2
         mv -T -- "$scratch/env" "$env_file"
         if ! restart_sidecar; then
             printf 'cutover: sidecar restart failed. After checking drain, undo with:\n' >&2
@@ -291,7 +325,8 @@ case "$action" in
         fi
         if ! verify_mode false; then
             printf 'cutover: the sidecar did not confirm the cloud route; undoing\n' >&2
-            do_undo >&2 || true
+            do_undo >&2 || printf 'cutover: automatic undo did not fully confirm; check status
+' >&2
             exit 1
         fi
         undo_command

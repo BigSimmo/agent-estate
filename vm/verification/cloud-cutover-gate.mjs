@@ -129,12 +129,13 @@ export function originFromRun(run) {
 const isCloudOrigin = (o) => typeof o === "string" && /cloud/i.test(o);
 
 export function cloudLastPoll(status) {
-  // The sidecar keys lastPoll by `<profile>:cloud` (e.g. 'cloud:cloud'); accept a bare 'cloud' too. Freshest wins.
+  // Only the cloud worker's own polls count: 'cloud:cloud' (cloud profile, cloud lane) or bare 'cloud'.
+  // A PC worker polling its cloud lane is keyed 'pc:cloud' and must not count. Freshest wins.
   const lp = status?.lastPoll;
   if (!lp || typeof lp !== "object") return null;
   let best = null;
   for (const [k, v] of Object.entries(lp)) {
-    if (k !== "cloud" && !k.endsWith(":cloud")) continue;
+    if (k !== "cloud" && k !== "cloud:cloud") continue;
     const at = toMs(v?.at);
     if (at != null && (best == null || at > best)) best = at;
   }
@@ -177,7 +178,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     if (!(e instanceof GateAbort)) report.error = redact(e.message);
     else report.abortReason = e.message;
     for (const s of report.seats) if (!s.pass && !s.reasons.length) s.reasons.push(`aborted: ${e.message}`);
-    return finalize();
+    return await finalize();
   } finally {
     life.abort(); // cancel unfinished probes/requests and wake any sleeper
   }
@@ -353,6 +354,11 @@ async function main() {
         ...(flags.pcUrl ? ["check PC asleep proof"] : [])] }, null, 2));
     return;
   }
+  // Fail fast on an unwritable --out, rather than after a 4-hour pass (which would look like a failure).
+  if (flags.out) {
+    try { writeFileSync(flags.out, ""); }
+    catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exit(2); }
+  }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
   for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => { console.error(`gate stopped by ${sig}`); process.exit(1); });
   let report;
@@ -361,7 +367,10 @@ async function main() {
   const out = redact(JSON.stringify(report, null, 2));
   console.log(out);
   for (const l of proofLines(report)) console.log(redact(l));
-  if (flags.out) writeFileSync(flags.out, out + "\n");
+  if (flags.out) {
+    try { writeFileSync(flags.out, out + "\n"); }
+    catch (e) { console.error(`could not write --out (verdict unchanged): ${redact(e.message)}`); }
+  }
   process.exit(report.pass ? 0 : 1);
 }
 

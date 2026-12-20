@@ -2,9 +2,8 @@
 Description=Paperclip cloud worker (hermes-cloud + openclaw-cloud seats only; JOSA-560)
 After=network-online.target paperclip-lease-sidecar.service tailscaled.service
 Wants=network-online.target tailscaled.service
-# Stop retrying after 5 failed starts in 10 minutes instead of looping forever (journal shows why).
-StartLimitIntervalSec=600
-StartLimitBurst=5
+# Never give up restarting: after cutover nothing else claims the cloud seats.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

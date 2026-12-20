@@ -340,3 +340,9 @@ test("option validation: probe interval <= 60, min-duration needs the sidecar UR
   const f = parseArgs(["--company-id", COMPANY], env);
   assert.deepEqual([f.minDurationMin, f.probeIntervalMin, f.sidecarMaxAgeSec, f.httpTimeoutSec], [0, 60, 120, 15]);
 });
+
+test("cloudLastPoll ignores the PC worker's cloud-lane poll", async () => {
+  const { cloudLastPoll } = await import("./cloud-cutover-gate.mjs");
+  assert.equal(cloudLastPoll({ lastPoll: { "pc:cloud": { at: 1766190000000 } } }), null);
+  assert.equal(cloudLastPoll({ lastPoll: { "pc:cloud": { at: 1766190009000 }, "cloud:cloud": { at: 1766190000000 } } }), 1766190000000);
+});

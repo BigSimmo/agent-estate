@@ -371,3 +371,41 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("state.json.runs.sqlite", listing)
         self.assertIn("paperclip-lease-sidecar.service", listing)
         self.assertEqual(tars[0].stat().st_mode & 0o777, 0o600)
+
+    # Independent review (456803bc) fixes.
+    def test_undo_changes_only_the_flag_and_keeps_later_edits(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        edited = self.env_file.read_bytes() + b"\nROTATED=later\n"
+        self.env_file.write_bytes(edited)
+        self.run_cutover("undo")
+        self.assertEqual(self.env_file.read_bytes(), edited.replace(FLAG + b"=0", FLAG + b"=1"))
+
+    def test_undo_when_not_cut_over_is_a_no_op(self):
+        self.drill()
+        self.assertIn("nothing to undo", self.run_cutover("undo").stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.restart_log.exists())
+
+    def test_pc_cloud_lane_poll_does_not_prove_the_cloud_worker(self):
+        self.drill()
+        self.env["STATUS_JSON"] = (
+            '{"ok":true,"pcClaimsCloudAgents":false,"lastPoll":{"pc:cloud":{"at":%d}}}' % int(time.time() * 1000))
+        self.run_cutover("flip", "--drain-ok", success=False)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+
+    def test_worker_token_falls_back_to_process_env(self):
+        self.env.pop("CUTOVER_WORKER_TOKEN")
+        self.env["PAPERCLIP_WORKER_TOKEN"] = "fixture-token"
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+
+    def test_verify_seconds_with_leading_zero(self):
+        self.env["CUTOVER_VERIFY_SEC"] = "000"
+        self.run_cutover("status")
+
+    def test_flip_prints_undo_before_restart(self):
+        self.drill()
+        self.env["RESTART_EXIT"] = "1"
+        err = self.run_cutover("flip", "--drain-ok", success=False).stderr
+        self.assertLess(err.index("if this session drops"), err.index("restart failed"))
