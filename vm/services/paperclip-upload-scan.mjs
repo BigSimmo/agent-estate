@@ -73,6 +73,29 @@ function unescapePdfLiteral(raw) {
     .replace(/\\(.)/gs, '$1');
 }
 
+// PDF text strings may be UTF-16BE (FE FF byte-order mark) or UTF-8 (EF BB BF). Decode them faithfully so patient
+// text stored that way is still scanned (Codex review of PR 293). Other bytes are read as latin1; any NUL bytes left
+// (UTF-16 without a mark) carry no text and are dropped so the letters join up.
+function decodePdfTextBytes(bytes) {
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const body = Buffer.from(bytes.subarray(2, bytes.length - (bytes.length % 2)));
+    body.swap16();
+    return body.toString('utf16le');
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2, bytes.length - (bytes.length % 2)).toString('utf16le');
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3).toString('utf8');
+  return bytes.toString('latin1').replace(/\u0000/g, '');
+}
+
+// PDF names may hide letters as #xx escapes (/FlateDecod#65 is /FlateDecode). Normalise before reading names.
+function normalizePdfNames(text) {
+  return text.replace(/\/[^\s/<>\[\]()%{}]*#[0-9a-fA-F]{2}[^\s/<>\[\]()%{}]*/g,
+    (name) => name.replace(/#([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+}
+
+const KNOWN_PDF_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW', 'ASCII85Decode', 'A85', 'ASCIIHexDecode', 'AHx',
+  'RunLengthDecode', 'RL', 'DCTDecode', 'DCT', 'JPXDecode', 'CCITTFaxDecode', 'CCF', 'JBIG2Decode', 'Crypt']);
+
 function pdfStrings(text) {
   const out = [];
   let i = 0;
@@ -85,7 +108,7 @@ function pdfStrings(text) {
         else if (text[j] === ')') depth -= 1;
         j += 1;
       }
-      out.push(unescapePdfLiteral(text.slice(i + 1, j - 1)));
+      out.push(decodePdfTextBytes(Buffer.from(unescapePdfLiteral(text.slice(i + 1, j - 1)), 'latin1')));
       i = j;
     } else if (text[i] === '<' && text[i + 1] === '<') i += 2; // dictionary start, not a string
     else if (text[i] === '<') {
@@ -95,7 +118,7 @@ function pdfStrings(text) {
       const hex = text.slice(i + 1, close).replace(/\s+/g, '');
       if (/^[0-9a-fA-F]*$/.test(hex)) {
         const even = hex.length % 2 ? `${hex}0` : hex;
-        out.push(Buffer.from(even, 'hex').toString('latin1'));
+        out.push(decodePdfTextBytes(Buffer.from(even, 'hex')));
         i = close + 1;
       } else i += 1;
     } else i += 1;
@@ -112,8 +135,9 @@ export function extractPdfText(buf) {
   const texts = [];
   let opaque = false; let reason = '';
   const flag = (why) => { if (!opaque) { opaque = true; reason = why; } };
-  if (/\/Encrypt\b/.test(raw)) flag('pdf_encrypted');
-  if (/\/(?:Identity-H|Identity-V|Type0|CIDFontType)/.test(raw)) flag('pdf_glyph_encoded_fonts');
+  const names = normalizePdfNames(raw);
+  if (/\/Encrypt\b/.test(names)) flag('pdf_encrypted');
+  if (/\/(?:Identity-H|Identity-V|Type0|CIDFontType)/.test(names)) flag('pdf_glyph_encoded_fonts');
   const streamRe = /<<((?:(?!stream\r?\n)[\s\S])*?)>>\s*stream\r?\n/g;
   const outside = [];
   let last = 0; let m;
@@ -124,9 +148,19 @@ export function extractPdfText(buf) {
     outside.push(raw.slice(last, m.index + m[0].length - 1));
     last = end;
     streamRe.lastIndex = end;
-    const dict = m[1];
-    const filters = [...dict.matchAll(/\/(FlateDecode|Fl|LZWDecode|ASCII85Decode|ASCIIHexDecode|RunLengthDecode|DCTDecode|JPXDecode|CCITTFaxDecode|JBIG2Decode|Crypt)\b/g)].map((x) => x[1]);
+    const dict = normalizePdfNames(m[1]);
     if (/\/Subtype\s*\/Image/.test(dict)) { flag('pdf_contains_images'); continue; }
+    // Read the /Filter value itself (a name or an array of names). Anything else, such as an indirect reference,
+    // or a filter name not known to PDF, cannot be resolved here and fails closed.
+    const filterKey = /\/Filter\b\s*(\[[^\]]*\]|\/[^\s/<>\[\]()%{}]+)?/.exec(dict);
+    let filters = [];
+    if (filterKey) {
+      if (!filterKey[1]) { flag('pdf_unsupported_stream_filter'); continue; }
+      const value = filterKey[1].startsWith('[') ? filterKey[1].slice(1, -1) : filterKey[1];
+      if (value.replace(/\/[^\s/<>\[\]()%{}]+/g, '').trim()) { flag('pdf_unsupported_stream_filter'); continue; }
+      filters = [...value.matchAll(/\/([^\s/<>\[\]()%{}]+)/g)].map((x) => x[1]);
+      if (filters.some((f) => !KNOWN_PDF_FILTERS.has(f))) { flag('pdf_unsupported_stream_filter'); continue; }
+    }
     let data = Buffer.from(raw.slice(dataStart, end), 'latin1');
     if (filters.length > 1 || (filters.length === 1 && !['FlateDecode', 'Fl'].includes(filters[0]))) {
       flag('pdf_unsupported_stream_filter'); continue;

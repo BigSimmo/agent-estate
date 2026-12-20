@@ -1212,6 +1212,19 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   const hexBad = await send(pdf('BT <50617469656E743A204A616E6520436974697A656E> Tj [<554D524E3A20> -20 <4131323334353637>] TJ ET', true), 'application/pdf');
   assert.equal(hexBad.status, 422);
   assert.equal((await hexBad.json()).error, 'phi_blocked');
+  // A UTF-16BE text string (FE FF mark) in a PDF dictionary is decoded and refused (Codex review of PR 293).
+  const u16 = (str) => { const b = Buffer.from(str, 'utf16le'); b.swap16(); return Buffer.concat([Buffer.from([0xfe, 0xff]), b]).toString('hex'); };
+  const titleBad = Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Title <${u16('Patient: Jane Citizen UMRN: A1234567')}> >>\nendobj\n%%EOF`);
+  { const r = await send(titleBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  const litBad = Buffer.concat([Buffer.from('%PDF-1.4\n1 0 obj\n<< /Title ('), Buffer.from(u16('Patient: Jane Citizen UMRN: A1234567'), 'hex'), Buffer.from(') >>\nendobj\n%%EOF')]);
+  { const r = await send(litBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  // A filter name written with a #xx escape is still recognised, so the compressed patient text is read and refused.
+  const escData = deflateSync(Buffer.from('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET'));
+  const escBad = Buffer.concat([Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Length ${escData.length} /Filter /FlateDecod#65 >>\nstream\n`), escData, Buffer.from('\nendstream\nendobj\n%%EOF')]);
+  { const r = await send(escBad, 'application/pdf'); assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  // An unknown or indirect filter fails closed.
+  assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /MadeUpDecode >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
+  assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
   // Secret in a text file.
   assert.equal((await send(Buffer.from('api_key = sk-abcdefghijklmnopqrstuvwx0123456789'), 'text/plain')).status, 422);
   // Unreadable content fails closed: image, encrypted PDF, undecodable stream.
