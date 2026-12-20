@@ -223,10 +223,10 @@ test('a stale queued run is not executable even without a status poll',async t=>
   assert.equal(Boolean(await f.poll()),false);
   assert.equal((await f.request(`remote-runs/${i.executionRunId}`)).status,'failed');
 });
-test('same project folder serialises, independent work fits capacity, release restores capacity',async t=>{
-  const f=await fixture(t); const i=await f.queue(); i.project={primaryWorkspace:{cwd:'/srv/shared-folder'}};
+test('same project repo serialises, independent work fits capacity, release restores capacity',async t=>{
+  const f=await fixture(t); const i=await f.queue(); i.project={primaryWorkspace:{repoUrl:'https://example.invalid/r.git'}};
   const a=await f.poll(); assert.equal(a.issueId,i.id);
-  const j=await f.queue(i.projectId); j.project={primaryWorkspace:{cwd:'/srv/shared-folder/'}};
+  const j=await f.queue(i.projectId); j.project={primaryWorkspace:{repoUrl:'https://example.invalid/r'}};
   const k=await f.queue(); assert.equal((await f.poll()).issueId,k.id);
   assert.equal(await f.poll(),null);
   assert.equal((await f.request(`worker-leases/${a.leaseId}/complete`,{exitCode:0,status:'done'})).code,200);

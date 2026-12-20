@@ -1487,22 +1487,22 @@ test('maxProjectWip 1 restores one job per project', async () => {
   });
 });
 
-test('a project workspace folder without a repo URL still allows one job at a time', async () => {
+test('a shared workspace folder without a repo URL does not serialise (two per project)', async () => {
   await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
-    runProjects.set('w1', { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
-    runProjects.set('w2', { projectId: 'agent-ops', cwd: '/srv/other', pcCwd: 'c:\\work\\ops\\' });
-    for (const runId of ['w1', 'w2']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    for (const runId of ['w1', 'w2']) {
+      runProjects.set(runId, { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w1');
-    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w2');
   });
 });
 
-test('a folder in a non-primary workspace is shared across projects and serialises', async () => {
+test('a repo in a non-primary workspace is shared across projects and serialises', async () => {
   await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
-    runProjects.set('x1', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
-    runProjects.set('x2', { projectId: 'other', pcCwd: 'd:/ops/' });
-    runProjects.set('x3', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
-    for (const runId of ['x1', 'x2', 'x3']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    runProjects.set('x1', { projectId: 'agent-ops', workspaces: [{ repoUrl: 'https://github.com/example/ops.git' }] });
+    runProjects.set('x2', { projectId: 'other', repoUrl: 'https://GitHub.com/example/ops/' });
+    for (const runId of ['x1', 'x2']) assert.equal((await register(call, 'codex', runId)).status, 202);
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'x1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
@@ -1517,4 +1517,23 @@ test('an unreadable project runs only one job at a time', async () => {
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'u1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
+});
+
+test('a slow token check gets the longer upstream timeout and a failure is logged without the token', async () => {
+  const logged = [];
+  const orig = console.error;
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    await withSidecar({ upstreamTimeoutMs: 400, requestTimeoutMs: 5000,
+      verifyRunToken: async () => { await delay(150); return { agentId: 'codex' }; } }, async (call) => {
+      assert.equal((await register(call, 'codex', 'slow-ok')).status, 202);
+    });
+    await withSidecar({ verifyRunToken: async () => { throw new Error('board request timed out Bearer secret-xyz'); } },
+      async (call) => {
+        assert.equal((await register(call, 'codex', 'fail-1')).status, 500);
+      });
+  } finally { console.error = orig; }
+  const line = logged.find((l) => l.includes('/remote-runs'));
+  assert.ok(line && line.includes('-> 500') && line.includes('timed out'), String(line));
+  assert.ok(!line.includes('secret-xyz'));
 });
