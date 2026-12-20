@@ -52,3 +52,39 @@ test("existing password-key JSON detection is unchanged", () => {
   const text = '{"password":"' + "hunter2" + 'hunter2"}';
   assert.ok(secretSpans(text).length > 0);
 });
+
+// Escaped-quote password and other secret keys (serialised JSON inside a log string). Synthetic values.
+const SYN = "Made-Up-" + "Value-1";
+const KEY_MUST_BLOCK = [
+  '{"pass' + 'word":"' + SYN + '"}',
+  '{\\"pass' + 'word\\":\\"' + SYN + '\\"}',
+  '{\\"pass' + 'word\\": \\"' + SYN + '\\", \\"x\\":1}',
+  '{\\"db_pass' + 'word\\":\\"' + SYN + '\\"}',
+  '{\\"api_' + 'key\\":\\"' + SYN + '\\"}',
+  '{\\"to' + 'ken\\":\\"' + SYN + '\\"}',
+];
+
+for (const text of KEY_MUST_BLOCK) {
+  test(`blocks escaped-quote secret key in ${text}`, () => {
+    const spans = secretSpans(text);
+    assert.ok(spans.length > 0, "expected a secret span");
+    assert.ok(spans.some(([s, e]) => text.slice(s, e).includes(SYN)), "span must cover the value");
+  });
+}
+
+const KEY_MUST_PASS = [
+  '{\\"pass' + 'word_hint\\":\\"' + SYN + '\\"}',
+  '{\\"pass' + 'word\\":\\"short\\"}',
+  '{\\"pass' + 'word\\":\\"changeme\\"}',
+  '{\\"pass' + 'word\\":\\"<redacted>\\"}',
+  '{\\"pass' + 'word\\":null}',
+  '{\\"pass' + 'word\\":\\"\\"}',
+  '{\\"next_page_to' + 'ken\\":\\"' + SYN + '\\"}',
+  '{"pass' + 'word_hint":"' + SYN + '"}',
+];
+
+for (const text of KEY_MUST_PASS) {
+  test(`does not flag ${text}`, () => {
+    assert.deepEqual(secretSpans(text), []);
+  });
+}
