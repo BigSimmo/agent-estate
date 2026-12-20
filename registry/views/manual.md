@@ -179,7 +179,7 @@ Credentials and renewals are shown as counts only.
 | Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up) | - | not checked |
 | Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold | - | not checked |
 | Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed) | - | not checked |
-| Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED) | - | not checked |
+| Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED) | - | not checked |
 | Weekly 10% Done spot-audit notification (sweeper) | - | not checked |
 | Runs approved admin requests every minute while logged on (task AgentAdminBroker) | - | not checked |
 | AI_Setup_Backups_Drive_Sync | - | not checked |
