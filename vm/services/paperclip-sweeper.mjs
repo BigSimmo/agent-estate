@@ -20,7 +20,7 @@ import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
-import { autoHandoffNote, checkHandoff, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, skillReasonLine } from './paperclip-discipline.mjs';
+import { autoHandoffNote, checkHandoff, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, skillReasonLine } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -482,6 +482,8 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   const owned = Boolean(issue.assigneeAgentId || issue.assigneeUserId);
   const s = issue.status;
   const canary = isB10StuckCanary(issue);
+  // F16: the weekly lounge is intentionally unassigned and long-lived; never a work-stall alert.
+  if (typeof issue.title === 'string' && issue.title.startsWith(LOUNGE_PREFIX)) return { action: null };
   const reassignEnabled = options.stuckReassignEnabled !== false;
   const reassignCount = Number(state?.reassignments?.[issue.id]?.count || 0);
 
@@ -2050,13 +2052,14 @@ export async function sweepOnce(options = {}) {
       const plan = planLounge({ issues, projectId, nowMs });
       report.lounge.planned = { create: plan.create, close: plan.close.map((i) => i.identifier || i.id) };
       if (!dryRun && writerKey) {
-        if (plan.create) {
+        if (plan.create && !readEstop(options.estopFile).active) {
           const made = await call('POST', `${companyPath}/issues`, { title: plan.create, description: LOUNGE_DESCRIPTION,
             status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null });
           if (made?.statusCode >= 200 && made.statusCode < 300) report.lounge.created = plan.create;
           else report.lounge.failures.push({ reason: `create HTTP ${made?.statusCode}` });
         }
         for (const old of plan.close) {
+          if (readEstop(options.estopFile).active) { report.lounge.failures.push({ issueId: old.id, reason: 'estop_active' }); break; }
           const closed = await call('PATCH', `/api/issues/${encodeURIComponent(old.id)}`, { status: 'cancelled' }).catch(() => null);
           if (closed?.statusCode >= 200 && closed.statusCode < 300) report.lounge.closed.push(old.identifier || old.id);
           else report.lounge.failures.push({ issueId: old.id, reason: `close HTTP ${closed?.statusCode}` });

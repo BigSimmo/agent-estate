@@ -2504,3 +2504,32 @@ test('blocked-proof prefetch keeps individual endpoint reads within the concurre
   assert.ok(reads.length >= 24, `expected prefetch reads, got ${reads.length}`);
   assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
 });
+
+test('lounge: ESTOP active blocks lounge create and cancel writes; without ESTOP they proceed', async (t) => {
+  const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', status: 'todo', projectId: 'proj-ops',
+    createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': () => [old],
+    '/api/issues/lo-old': () => ({ ...old, status: 'cancelled' }),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-lounge-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const estopFile = join(dir, 'estop');
+  const options = { ...mock.options, writerKey: 'synthetic', estopFile, agentLounge: 'on', agentOpsProjectId: 'proj-ops',
+    automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) };
+  const loungeWrites = () => mock.writes().filter(([, url]) => /issues/.test(url));
+  writeFileSync(estopFile, 'ESTOP');
+  await sweepOnce(options);
+  assert.deepEqual(loungeWrites(), []);
+  rmSync(estopFile);
+  await sweepOnce(options);
+  assert.ok(loungeWrites().some(([m, u]) => m === 'POST' && u === '/api/companies/company/issues'));
+});
+
+test('classifyStaleIssue never escalates the weekly lounge task', () => {
+  const now = at('06:00:00');
+  const lounge = { id: 'l', title: 'Agent lounge 2026-W51', status: 'todo', projectId: 'p', assigneeAgentId: null, assigneeUserId: null,
+    createdAt: new Date(now - 72 * 3600_000).toISOString(), updatedAt: new Date(now - 72 * 3600_000).toISOString() };
+  assert.deepEqual(classifyStaleIssue(lounge, new Map(), now), { action: null });
+  assert.notDeepEqual(classifyStaleIssue({ ...lounge, title: 'Real work' }, new Map(), now), { action: null });
+});
