@@ -282,19 +282,36 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
   return { ok: true };
 }
 
-// OAuth clients must send token and revoke requests form-encoded (RFC 6749, RFC 7009), and the body is a credential
-// by design, so the JSON and secret checks would refuse every sign-in and renewal. Matches the raw URL, not the
-// normalised path, so no other route can be reached through this door.
+// Sign-in requests carry a credential by design, so the JSON and secret checks would refuse every sign-in and renewal.
+// These are the only bodies forwarded uninspected. Both match the raw URL, not the normalised path, so no other route
+// can be reached through this door. After any change here, run vm/scripts/check-signin-passes.mjs (docs/guard-proxy-install.md).
+const SIGN_IN_MAX_BYTES = 16 * 1024;
+// Token and revoke requests are form-encoded (RFC 6749, RFC 7009).
 const OAUTH_FORM_URL_RE = /^\/mcp\/(?:runner\/)?oauth\/(?:token|revoke)$/;
-const OAUTH_FORM_MAX_BYTES = 16 * 1024;
+const BOARD_LOGIN_URL = '/api/auth/sign-in/email';
 
-function isOAuthTokenForm(method, req, rawBody) {
+function isSignInRequest(method, req, rawBody) {
+  if (method !== 'POST' || req.headers['content-encoding'] || rawBody.length > SIGN_IN_MAX_BYTES) return false;
   const contentType = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
-  return method === 'POST' &&
-    OAUTH_FORM_URL_RE.test(req.url || '') &&
-    contentType === 'application/x-www-form-urlencoded' &&
-    !req.headers['content-encoding'] &&
-    rawBody.length <= OAUTH_FORM_MAX_BYTES;
+  if (contentType === 'application/x-www-form-urlencoded') return OAUTH_FORM_URL_RE.test(req.url || '');
+  return contentType === 'application/json' && req.url === BOARD_LOGIN_URL && isLoginBody(rawBody);
+}
+
+// Only the login form's own fields, so nothing else can travel uninspected with them.
+function isLoginBody(rawBody) {
+  let body;
+  try {
+    body = JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const { email, password, rememberMe, callbackURL, ...rest } = body;
+  return Object.keys(rest).length === 0 &&
+    typeof email === 'string' && /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(email) &&
+    typeof password === 'string' && password.length <= 256 &&
+    ['undefined', 'boolean'].includes(typeof rememberMe) &&
+    (callbackURL === undefined || (typeof callbackURL === 'string' && /^\/[\w\-./]{0,200}$/.test(callbackURL)));
 }
 
 function forwardToUpstream(req, rawBody, res, opts) {
@@ -693,7 +710,7 @@ export function createGuardProxyServer(userOptions = {}) {
         return res.end(up.text);
       }
 
-      if (isOAuthTokenForm(method, req, rawBody)) return forwardToUpstream(req, rawBody, res, opts);
+      if (isSignInRequest(method, req, rawBody)) return forwardToUpstream(req, rawBody, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;

@@ -380,7 +380,7 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
   ]);
 });
 
-test('only form-encoded OAuth token and revoke requests pass uninspected; every other route stays checked', {
+test('sign-in requests (OAuth token, renewal, revoke and board login) reach Paperclip; every other body stays checked', {
   skip: !vendorStaged,
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -427,8 +427,34 @@ test('only form-encoded OAuth token and revoke requests pass uninspected; every 
   assert.equal(await send('/mcp/oauth/token', { type: 'text/plain' }), 415);
   assert.equal(await send('/mcp/oauth/token', { headers: { 'content-encoding': 'gzip' } }), 415);
   assert.equal(await send('/mcp/oauth/token', { body: 'a'.repeat(16 * 1024 + 1) }), 415);
+  assert.deepEqual(seen, []);
+
+  const grants = ['grant_type=authorization_code&code=made-up&code_verifier=made-up', 'token=made-up&token_type_hint=refresh_token'];
+  for (const body of grants) assert.equal(await send('/mcp/oauth/token', { body }), 200, body);
+
+  // Board login: the password must arrive unchanged, and only the login form's own fields may travel with it.
+  const loginUrl = '/api/auth/sign-in/email';
+  const login = { email: 'nobody@example.invalid', ['pass' + 'word']: 'Made-Up-Value-12345' };
+  const json = 'application/json';
+  for (const body of [login, { ...login, rememberMe: true, callbackURL: '/' }]) {
+    seen.length = 0;
+    assert.equal(await send(loginUrl, { type: json, body: JSON.stringify(body) }), 200);
+    assert.deepEqual(JSON.parse(seen[0].body), body);
+  }
+  seen.length = 0;
+  for (const [path, body] of [
+    [loginUrl, { ...login, note: 'extra' }],
+    [loginUrl, { ...login, email: 'two words@example.invalid' }],
+    [loginUrl, { ...login, callbackURL: 'free text here' }],
+    [`${loginUrl}?x=1`, login],
+    ['/api/issues', login],
+    ['/api/issues/../auth/sign-in/email', login],
+  ]) assert.equal(await send(path, { type: json, body: JSON.stringify(body) }), 422, path);
+  assert.equal(await send(loginUrl), 415);
+
   writeFileSync(stopFile, 'synthetic stop');
   assert.equal(await send('/mcp/oauth/token'), 423);
+  assert.equal(await send(loginUrl, { type: json, body: JSON.stringify(login) }), 423);
   assert.deepEqual(seen, []);
 });
 
