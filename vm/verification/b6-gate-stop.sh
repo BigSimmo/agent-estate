@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ExecStopPost for the transient b6-cutover-gate unit (runbook step 5a).
 # Usage: b6-gate-stop.sh <path to cutover.sh> <sidecar env file> [<Paperclip issue id to report on>]
-# Undoes the cutover unless the gate passed (exit 0) or had an input error (exit 2), then always reports the
+# Undoes the cutover unless the gate passed (exit 0) or had an input error (exit 2); any signal, including a clean
+# SIGTERM that systemd reports as success:TERM, undoes. Then it always reports the
 # outcome to the journal and, when an issue id and board credentials are set, as a comment on that issue.
 # Tokens come only from the environment (the unit's root-only EnvironmentFile) and are never printed.
 set -uo pipefail
@@ -11,7 +12,7 @@ issue=${3:-}
 result="${SERVICE_RESULT:-unknown}:${EXIT_STATUS:-unknown}"
 undo=skipped
 case $result in
-    success:*|exit-code:2) ;;
+    success:0|exit-code:2) ;;
     *)
         if bash "$cutover" --env-file "$env_file" undo; then undo=ok; else undo="FAILED (exit $?)"; fi
         ;;
@@ -31,8 +32,9 @@ if [[ -n $issue ]]; then
                 const r = JSON.parse(fs.readFileSync(process.env.REPORT, "utf8"));
                 extra = `\nGate report: pass=${r.pass === true} rounds=${r.rounds ?? "?"} elapsedMin=${r.elapsedMin ?? "?"}` +
                     (r.abortReason ? ` abortReason=${String(r.abortReason).slice(0, 300)}` : "") +
-                    (r.error ? ` error=${String(r.error).slice(0, 300)}` : "");
-            } catch { extra = "\nGate report: unreadable"; }
+                    (r.error ? ` error=${String(r.error).slice(0, 300)}` : "") +
+                    (Array.isArray(r.liveProbeIssues) && r.liveProbeIssues.length ? ` liveProbeIssues=${r.liveProbeIssues.join(",")} (cancel these)` : "");
+            } catch { extra = "\nGate report: unreadable; [gate] probe issues may still be open on the board: cancel them"; }
             const url = `${process.env.PAPERCLIP_API_URL.replace(/\/+$/, "")}/api/issues/${encodeURIComponent(process.env.ISSUE)}/comments`;
             fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(15000),
                 headers: { authorization: `Bearer ${process.env.PAPERCLIP_API_KEY}`, "content-type": "application/json" },

@@ -19,7 +19,7 @@ const AGENTS = [
 ];
 
 // Local fixture of the Paperclip board. `cfg` is replaced per test.
-let server, base, cfg, issues, seen;
+let server, base, cfg, issues, seen, activeLeaseOverride = null;
 function json(res, code, body) { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); }
 function readBody(req) { return new Promise((r) => { let s = ""; req.on("data", (c) => (s += c)); req.on("end", () => r(s ? JSON.parse(s) : {})); }); }
 
@@ -37,7 +37,8 @@ before(async () => {
     if (url.pathname === "/sidecar/status") {
       if (auth !== `Bearer ${WORKER_TOKEN}`) return json(res, 401, {});
       return json(res, 200, { ok: true, pcClaimsCloudAgents: cfg.pcClaims,
-        activeLeases: cfg.leaseProfile ? [...issues.keys()].map((issueId) => ({ issueId, agentSlug: "hermes-cloud", workerProfile: cfg.leaseProfile, lastHeartbeatAt: Date.now() })) : [],
+        activeLeases: activeLeaseOverride ? [...issues.keys()].map(activeLeaseOverride)
+          : cfg.leaseProfile ? [...issues.keys()].map((issueId) => ({ issueId, agentSlug: "hermes-cloud", workerProfile: cfg.leaseProfile, lastHeartbeatAt: Date.now() })) : [],
         lastPoll: cfg.sidecarAt == null ? { pc: { at: Date.now() } } : { pc: { at: Date.now() }, "cloud:cloud": { at: cfg.sidecarAt ?? Date.now() } } });
     }
     if (url.pathname === "/pc/checkin") {
@@ -372,7 +373,30 @@ test("a probe leased to the PC worker profile fails even with a cloud origin mar
   let r = await run([...args, "--poll-sec", "1"], env);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stdout, /leased to the PC worker profile/);
+  resetFixture({ leaseProfile: "", doneAfterMs: 1500 }); // a lease with no profile counts as PC, as in the sidecar
+  activeLeaseOverride = (id) => ({ issueId: id, agentSlug: "hermes-cloud", lastHeartbeatAt: Date.now() });
+  r = await run([...args, "--poll-sec", "1"], env);
+  activeLeaseOverride = null;
+  assert.equal(r.code, 1, r.stdout);
   resetFixture({ leaseProfile: "cloud", doneAfterMs: 1500 });
   r = await run([...args, "--poll-sec", "1"], env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.ok(summary(r.stdout).seats.every((e) => e.checks.locationObserved === true));
+});
+
+test("SIGTERM writes a partial report naming live probes", async () => {
+  resetFixture({ doneAfterMs: 1e9 });
+  const dir = mkdtempSync(join(tmpdir(), "gate-sig-"));
+  const out = join(dir, "r.json");
+  const child = execFile(process.execPath, [SCRIPT, "--company-id", COMPANY, "--poll-sec", "0.05", "--out", out], {
+    env: { PATH: process.env.PATH, PAPERCLIP_API_URL: base, PAPERCLIP_API_KEY: KEY } });
+  await new Promise((r) => setTimeout(r, 1000));
+  const code = await new Promise((r) => { child.on("exit", (c) => r(c)); child.kill("SIGTERM"); });
+  assert.equal(code, 1);
+  const rep = JSON.parse(readFileSync(out, "utf8"));
+  assert.equal(rep.pass, false);
+  assert.match(rep.abortReason, /SIGTERM/);
+  assert.equal(rep.liveProbeIssues.length, 2);
+  assert.ok(!readFileSync(out, "utf8").includes(KEY));
+  rmSync(dir, { recursive: true, force: true });
 });

@@ -68,7 +68,7 @@ class GateStopTests(unittest.TestCase):
                 self.assertIn("automatic undo: skipped", Board.posts[0][2])
 
     def test_failures_undo_and_report(self):
-        for result, status in (("exit-code", "1"), ("signal", "TERM"), ("oom-kill", "KILL"), ("exit-code", "203")):
+        for result, status in (("exit-code", "1"), ("signal", "TERM"), ("success", "TERM"), ("oom-kill", "KILL"), ("exit-code", "203")):
             with self.subTest(result=result, status=status):
                 Board.posts.clear()
                 self.log.unlink(missing_ok=True)
