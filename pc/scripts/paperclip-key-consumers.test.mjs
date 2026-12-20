@@ -70,7 +70,7 @@ test('fails closed for an unmapped binding and for a missing inventory', t => {
   const result = check();
   assert.equal(result.status, 2);
   assert.equal(result.stdout, '');
-  assert.match(result.stderr, /edge-hub\[1\] PAPERCLIP_API_KEY: unverified binding/);
+  assert.match(result.stderr, /edge-hub\[1\]: unverified binding/);
   assert.match(result.stderr, /vm-env: missing inventory/);
 });
 
@@ -85,19 +85,78 @@ test('checks a declared alias and blocks when its inventory no longer agrees', t
   write('gateway.json', '[]');
   const missing = check();
   assert.equal(missing.status, 2);
-  assert.match(missing.stderr, /gateway\[1\] GATEWAY_BOARD_CREDENTIAL: unverified binding/);
+  assert.match(missing.stderr, /gateway\[1\]: unverified binding/);
 });
 
-test('excludes values from successful output, parser errors and env-name exports', t => {
-  const { check, run, write } = fixture(t);
-  assert.doesNotMatch(check().stdout, new RegExp(value));
+test('checks Secrets Store and file-pointer bindings, including mixed case and a BOM', t => {
+  const { manifest, check, write } = fixture(t, other);
+  write('edge.json', '[{"name":"SS_PAPERCLIP_API_KEY"}]');
+  write('agent.json', JSON.stringify({ mcpServers: { paperclip: { env: { Paperclip_Api_Key: value } } } }));
+  write('vm.env', `\uFEFFpaperclip_worker_token_file=/synthetic/file\r\n`);
+  for (const group of ['edge-hub', 'pc-agent', 'vm-env']) manifest[group][0].keys = {};
+  const incomplete = check();
+  assert.equal(incomplete.status, 2);
+  assert.equal(incomplete.stdout, '');
+  assert.match(incomplete.stderr, /edge-hub\[1\]: unverified binding/);
+  assert.match(incomplete.stderr, /pc-agent\[1\]: unverified binding/);
+  assert.match(incomplete.stderr, /vm-env\[1\]: unverified binding/);
+
+  manifest['edge-hub'][0].keys.SS_PAPERCLIP_API_KEY = target;
+  manifest['pc-agent'][0].keys.Paperclip_Api_Key = target;
+  manifest['vm-env'][0].keys.paperclip_worker_token_file = target;
+  const found = check();
+  assert.equal(found.status, 1);
+  assert.equal(found.stderr, '');
+  assert.deepEqual(found.stdout.trim().split(/\r?\n/), [
+    'edge-hub[1] SS_PAPERCLIP_API_KEY',
+    'pc-agent[1] Paperclip_Api_Key',
+    'vm-env[1] paperclip_worker_token_file',
+  ]);
+});
+
+test('compares trimmed selectors and key references', t => {
+  const { check } = fixture(t, { id: ` ${target.id} `, name: ` ${target.name} ` });
+  assert.equal(check(target.id).status, 1);
+  assert.equal(check(` ${target.name} `).status, 1);
+});
+
+test('rejects source fields that the selected type would ignore', t => {
+  const { manifest, check } = fixture(t, other);
+  manifest['pc-env'][0].file = 'vm.env';
+  const result = check();
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /pc-env\[1\]: invalid or unreadable inventory/);
+});
+
+test('rejects malformed env files without echoing input', t => {
+  const { manifest, check, run, write } = fixture(t, other);
+  manifest['vm-env'][0].keys = {};
+  for (const input of [`{"PAPERCLIP_API_KEY":"${value}"}`, `${value}==`, `OTHER="${value}\n`]) {
+    write('vm.env', input);
+    const result = check(value);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /vm-env\[1\]: invalid or unreadable inventory/);
+    assert.ok(!result.stderr.includes(value));
+  }
+  const disabledExport = run('--env-names', 'vm.env');
+  assert.equal(disabledExport.status, 2);
+  assert.equal(disabledExport.stdout, '');
+  assert.ok(!disabledExport.stderr.includes(value));
+});
+
+test('excludes values from holder output and parser errors', t => {
+  const { check, write } = fixture(t);
+  write('vm.env', `${binding}="${value}\nPAPERCLIP_BOARD_KEY=still inside the value"\n`);
+  const found = check();
+  assert.equal(found.status, 1);
+  assert.equal(found.stderr, '');
+  assert.match(found.stdout, /vm-env\[1\] PAPERCLIP_API_KEY/);
+  assert.ok(!found.stdout.includes(value));
+  assert.ok(!found.stdout.includes('vm-env[1] PAPERCLIP_BOARD_KEY'));
+
   write('agent.json', value);
   const failed = check(value);
   assert.equal(failed.status, 2);
-  assert.doesNotMatch(failed.stdout + failed.stderr, new RegExp(value));
-  write('vm.env', `${binding}="${value}\nPAPERCLIP_BOARD_KEY=still inside the value"\n`);
-  const exported = run('--env-names', 'vm.env');
-  assert.equal(exported.status, 0);
-  assert.deepEqual(JSON.parse(exported.stdout), [binding]);
-  assert.equal(exported.stderr, '');
+  assert.ok(!(failed.stdout + failed.stderr).includes(value));
 });
