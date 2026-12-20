@@ -18,7 +18,7 @@ import {
   resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { reportRunUsage } from "./run-usage.mjs";
+import { claudeSessionFromArgs, reportRunUsage } from "./run-usage.mjs";
 
 function parseSemverParts(name) {
   const match = String(name || "").trim().match(/^v?(\d+(?:\.\d+)*)/i);
@@ -268,8 +268,9 @@ if (!isPaperclipMode) {
   const selectsSession = hasCliFlag(forwardedArgs, [
     "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
   ]);
-  const sessionId = selectsSession ? undefined : randomUUID();
-  const cliArgs = sessionId ? ["--session-id", sessionId, ...forwardedArgs] : forwardedArgs;
+  // A session the args choose is still reported when they name its id (B12, JOSA-1286).
+  const sessionId = selectsSession ? claudeSessionFromArgs(forwardedArgs) : randomUUID();
+  const cliArgs = selectsSession ? forwardedArgs : ["--session-id", sessionId, ...forwardedArgs];
   const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
   const res = await execChecked({
     executable: claudeExe,
