@@ -235,6 +235,29 @@ export function codexSessionId({ stdout = "", stderr = "" }, { json = false } = 
   return validSessionId(id) ? id : undefined;
 }
 
+// When the forwarded Claude args choose the session themselves, the adapter does not add its own --session-id, so the
+// session to report is the one the args name: --session-id <id>, else --resume/-r <id> (Claude appends the resumed run
+// to that session's file; lines before the run start are skipped). --continue, --fork-session without --session-id,
+// --from-pr and --teleport name no id up front: report nothing rather than guess.
+export function claudeSessionFromArgs(args = []) {
+  const valueOf = (names) => {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = String(args[i]);
+      for (const name of names) {
+        if (a === name) return args[i + 1];
+        if (a.startsWith(`${name}=`)) return a.slice(name.length + 1);
+      }
+    }
+    return undefined;
+  };
+  const has = (names) => args.some((a) => names.some((n) => a === n || String(a).startsWith(`${n}=`)));
+  const explicit = valueOf(["--session-id"]);
+  if (explicit !== undefined) return validSessionId(explicit) ? explicit : undefined;
+  if (has(["--continue", "-c", "--fork-session", "--from-pr", "--teleport"])) return undefined;
+  const resumed = valueOf(["--resume", "-r"]);
+  return validSessionId(resumed) ? resumed : undefined;
+}
+
 // Claude Code names a project folder after the working directory with every non-alphanumeric character as "-".
 export const claudeProjectSlug = (cwd) => String(cwd).replace(/[^A-Za-z0-9]/g, "-");
 

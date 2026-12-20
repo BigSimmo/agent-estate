@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  agySessionFromArgs, agySessionFromRun, codexSessionId, readAgyLogText, readAgyUsage,
+  agySessionFromArgs, agySessionFromRun, claudeSessionFromArgs, codexSessionId, readAgyLogText, readAgyUsage,
   readClaudeUsage, readCodexUsage, readLines, reportRunUsage,
 } from "./run-usage.mjs";
 
@@ -283,6 +283,38 @@ test("readLines: a file over the cap is read from its tail and the partial first
   assert.ok(tail.length > 0 && tail.length < 50);
   assert.deepEqual(tail.at(-1), '{"n":49}');
   for (const l of tail) assert.doesNotThrow(() => JSON.parse(l));
+  f.done();
+});
+
+test("Claude: forwarded args that pick a session name the session to report only when they give its id", () => {
+  assert.equal(claudeSessionFromArgs(["--resume", SESSION]), SESSION);
+  assert.equal(claudeSessionFromArgs(["-r", SESSION, "--model", "x"]), SESSION);
+  assert.equal(claudeSessionFromArgs([`--resume=${SESSION}`]), SESSION);
+  assert.equal(claudeSessionFromArgs(["--session-id", PEER_SESSION]), PEER_SESSION);
+  // A fork with its own --session-id writes to the new id, not the resumed one.
+  assert.equal(claudeSessionFromArgs(["--resume", SESSION, "--fork-session", "--session-id", PEER_SESSION]), PEER_SESSION);
+  for (const args of [
+    ["--continue"], ["-c"], ["--resume", SESSION, "--fork-session"], ["--from-pr", "12"], ["--teleport", "x"],
+    ["--resume"], ["--resume", "my-named-session"], ["--session-id", "not-a-uuid"], [],
+  ]) assert.equal(claudeSessionFromArgs(args), undefined, JSON.stringify(args));
+});
+
+test("Claude: a resumed session reports only this run's lines and posts one event", async () => {
+  const f = fixture();
+  f.put(CLAUDE + "/" + SESSION + ".jsonl", [
+    stamp(asst("earlier", "model-a", { input_tokens: 900, output_tokens: 900 }), before),
+    stamp(asst("this-run", "model-a", { input_tokens: 7, cache_read_input_tokens: 20, output_tokens: 3 }), later),
+  ], after);
+  const posts = [];
+  const r = await reportRunUsage({
+    kind: "claude", startedAtMs: START, env: ids, home: f.home, cwd: CWD, nowMs: after,
+    sessionId: claudeSessionFromArgs(["--resume", SESSION]),
+    post: async (route, opts) => { posts.push(opts.body); return { ok: true, status: 201 }; },
+  });
+  assert.deepEqual(r, { sent: 1 });
+  assert.equal(posts[0].inputTokens, 7);
+  assert.equal(posts[0].cachedInputTokens, 20);
+  assert.equal(posts[0].outputTokens, 3);
   f.done();
 });
 
