@@ -628,8 +628,11 @@ export function umrnNearName(text) {
   // Labelled UMRN/MRN stays visible even when the value is UUID-shaped. UUID and JOSA
   // exemptions apply only to the bare letter+7-digit check, matching paperclip-phi.mjs.
   if (umrnMatchNearName(input, LABELLED_UMRN_RE)) return true;
-  const bareText = stripUuidIds(input).replace(JOSA_ID_RE, " ");
-  return umrnMatchNearName(bareText, BARE_UMRN_RE);
+  // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
+  // UMRN-headed non-RFC token, because keeping the token can change what the name window sees (review of PR 301).
+  const allStripped = input.replace(UUID_SHAPED_RE, " ").replace(JOSA_ID_RE, " ");
+  if (umrnMatchNearName(allStripped, BARE_UMRN_RE)) return true;
+  return umrnMatchNearName(stripUuidIds(input).replace(JOSA_ID_RE, " "), BARE_UMRN_RE);
 }
 
 /**

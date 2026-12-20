@@ -694,6 +694,8 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
     "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
     // A non-RFC UUID-shaped token with a UMRN-shaped first group no longer hides a bare UMRN.
     "Jane Citizen A1234567-0000-0000-0000-000000000000", "Jane Citizen f7654321-1111-2222-3333-444444444444",
+    // PR 301 review: a kept non-RFC token between the name words must not hide a separate record number.
+    "Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567", "John_a1234567-0000-0000-0000-000000000000_Smith A1234567",
     "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
     // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",

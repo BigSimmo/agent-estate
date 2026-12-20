@@ -98,7 +98,8 @@ test('real UMRN/MRN beside a name is still blocked, even next to a JOSA id or UU
 
 test('a non-RFC UUID-shaped token whose first group is UMRN-shaped does not hide a bare UMRN beside a name', () => {
   for (const text of ['Name: Jane Citizen A1234567-0000-0000-0000-000000000000',
-    'Name: Jane Citizen a1234567-0000-4000-0000-000000000000', 'Name: Jane Citizen f7654321-1111-2222-3333-444444444444']) {
+    'Name: Jane Citizen a1234567-0000-4000-0000-000000000000', 'Name: Jane Citizen f7654321-1111-2222-3333-444444444444',
+    'Name: Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567']) {
     assert.equal(checkPaperclipPhi(text).blocked, true, text);
   }
 });

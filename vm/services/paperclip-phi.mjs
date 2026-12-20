@@ -220,8 +220,13 @@ const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
-  const bareText = stripUuidIds(text).replace(JOSA_ID_RE, ' ');
-  return BARE_UMRN_RE.test(bareText) || LABELLED_UMRN_RE.test(text);
+  // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
+  // UMRN-headed non-RFC token. Either one finding a bare UMRN is a signal (review of PR 301).
+  const allStripped = text.replace(UUID_RE, ' ').replace(JOSA_ID_RE, ' ');
+  const strict = stripUuidIds(text).replace(JOSA_ID_RE, ' ');
+  if (BARE_UMRN_RE.test(allStripped)) return true;
+  BARE_UMRN_RE.lastIndex = 0;
+  return BARE_UMRN_RE.test(strict) || LABELLED_UMRN_RE.test(text);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case
