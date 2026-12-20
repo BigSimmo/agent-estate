@@ -17,7 +17,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
-          EDGE_HUB_TOKEN: ${{ secrets.EDGE_HUB_TOKEN }}
         run: bash registry/weekly.sh registry-weekly-out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

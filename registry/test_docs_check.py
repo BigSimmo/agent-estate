@@ -159,7 +159,8 @@ class ReportTests(unittest.TestCase):
     def test_checkin_is_counts_only(self):
         commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
         body = docs_check.checkin(self.run_report([area()]), "abc1234")
-        self.assertEqual((body["agent"], body["kind"], body["version"]), ("docs-register", "source", "abc1234"))
+        self.assertEqual((body["agent"], body["kind"], body["version"], body["status"], body["interval_min"]),
+                         ("docs-register", "source", "abc1234", "warn", 1440))
         note = json.loads(body["note"])
         self.assertEqual(note["areas"], 1)
         self.assertEqual(note["review-due"], 1)

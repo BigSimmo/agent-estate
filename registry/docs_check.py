@@ -190,7 +190,10 @@ def report(areas, repos_root, as_of):
 def checkin(rep, version):
     """Hub check-in body: counts only, never document text or paths."""
     counts = {k: rep["counts"][k] for k in SEVERITY}
-    return {"agent": "docs-register", "kind": "source", "version": version,
+    worry = any(counts[k] for k in SEVERITY if k not in ("ok", "unchecked"))
+    status = "fail" if counts["missing"] else "warn" if worry or counts["unchecked"] else "ok"
+    # Sent once a day (docs-freshness.yml), so the hub marks it stale after two missed days.
+    return {"agent": "docs-register", "kind": "source", "version": version, "status": status, "interval_min": 1440,
             "note": json.dumps({"asOf": rep["generatedAt"], "areas": sum(counts.values()), **counts},
                                separators=(",", ":"))}
 

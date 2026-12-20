@@ -116,6 +116,8 @@ Offline restore drill (JOSA-1281): run `node --test registry/test-cloudflare-res
 How it stays current:
 
 1. **When code changes:** whoever changes a watched path updates the doc in the same pull request, or, if the doc is still right, sets `checkedOn` to today in the area record. The PR workflow warns when neither happened.
-2. **Every week:** `registry/weekly.sh` clones each registered repository it can read and writes `docs_report.json`. Public repositories need no token; private ones are read only when the optional read-only secret `DOCS_READ_TOKEN` is set, and are otherwise reported as `unchecked`, never as healthy.
+2. **Every day:** `registry/docs_run.sh` (daily from `docs-freshness.yml` at 07:30 AWST, and inside the weekly run) clones each registered repository it can read, writes `docs_report.json` and, when the `EDGE_HUB_TOKEN` secret is set, posts a counts-only check-in (agent `docs-register`) to the hub. Public repositories need no token; private ones are read only when the optional read-only secret `DOCS_READ_TOKEN` is set, and are otherwise reported as `unchecked`, never as healthy.
 3. **Rechecks:** an area owner reads the docs against what they describe, fixes what is wrong, and sets `checkedOn`. A new area starts without `checkedOn`, so it shows as due until someone has really checked it.
 4. **Installed rule copies** on each agent are checked by the rules canary (ai-rules B9), not here: this register covers the source documents.
+
+Note: editing an area record in a pull request silences that area's PR warning on purpose (it is the explicit "I checked this" signal); reviewers should see `checkedOn` move in the diff.
