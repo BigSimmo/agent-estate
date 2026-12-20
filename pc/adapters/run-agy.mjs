@@ -29,7 +29,7 @@ function hasCliFlag(args, flagNames) {
 }
 
 const rawArgs = process.argv.slice(2);
-const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--paperclip", "--help", "-h"]);
+const paperclipWrapperFlags = new Set(["--prompt", "--session", "--dry-run", "--check", "--paperclip", "--help", "-h"]);
 const isPaperclipMode =
   process.env.PAPERCLIP_WRAPPER_DRY_RUN !== "1" &&
   (rawArgs.length === 0 ||
@@ -40,8 +40,13 @@ if (!isPaperclipMode) {
 } else {
   const parsed = parseWrapperArgs(rawArgs.filter((a) => a !== "--paperclip"));
   if (parsed.helpOnly) {
-    process.stdout.write("Usage: node run-agy.mjs [--prompt TEXT] [--dry-run] | [raw agy.exe args]\n");
+    process.stdout.write("Usage: node run-agy.mjs [--prompt TEXT] [--check] [--dry-run] | [raw agy.exe args]\n");
     process.exit(0);
+  }
+  if (parsed.checkOnly) {
+    const ok = existsSync(executable);
+    process.stdout.write(`${JSON.stringify({ ok, wrapper: "run-agy", executable })}\n`);
+    process.exit(ok ? 0 : 127);
   }
 
   const agyModel = process.env.PAPERCLIP_AGY_MODEL?.trim() || "";

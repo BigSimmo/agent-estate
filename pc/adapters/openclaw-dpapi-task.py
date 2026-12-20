@@ -144,9 +144,22 @@ _NON_CLOSING_STATUSES = {
 }
 _DONE_STATUSES = {"done", "completed", "complete", "succeeded", "success"}
 
-_EXPLICIT_BLOCKED_RE = re.compile(
-    r"(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:blocked|error|failed|refused|denied)\b"
-    r"|\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b",
+_EXPLICIT_BLOCKED_STATUS_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:blocked|error|failed|refused|denied)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_NON_CLOSING_STATUS_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(pending|queued|working|in[_ ]progress|started|incomplete|partial|needs[_ ]input|needs[_ ]clarification|clarification|question|uncertain|waiting|comment[_ ]only|timed[_ ]?out|timeout)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DONE_MARKER_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*|[.;!]*)?\s*(?:\n|$)"
+    r"|(?:^|\.\s+)\s*(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*)?[.!]?\s*$"
+    r"|^\s*\[PROOF\]\s+\S+",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PROSE_BLOCKED_RE = re.compile(
+    r"\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b",
     re.IGNORECASE,
 )
 _REFUSAL_OR_INABILITY_RE = re.compile(
@@ -190,9 +203,11 @@ _UNCERTAIN_OR_INCOMPLETE_RE = re.compile(
 
 
 def _has_question_line(text):
-    for raw_line in text.splitlines():
+    without_code = re.sub(r"```[\s\S]*?```", "", str(text or ""))
+    without_code = re.sub(r"`[^`\n]+`", "", without_code)
+    for raw_line in without_code.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or line.startswith(">"):
             continue
         # Ignore URLs with query strings when checking for trailing question marks.
         stripped = re.sub(r"https?://\S+", "", line).strip().rstrip("'\")]*_`~")
@@ -229,7 +244,18 @@ def classify_reply_status(reply_text, stop_reason="", msg=None):
         except Exception:
             pass
 
-    if _EXPLICIT_BLOCKED_RE.search(text) or _REFUSAL_OR_INABILITY_RE.search(text):
+    if _EXPLICIT_BLOCKED_STATUS_RE.search(text):
+        return "blocked"
+    non_closing = _EXPLICIT_NON_CLOSING_STATUS_RE.search(text)
+    if non_closing:
+        norm = re.sub(r"\s+", "_", non_closing.group(1).lower())
+        if norm in _NON_CLOSING_STATUSES:
+            return norm
+    # Completed reports carrying explicit STATUS: done or [PROOF] can mention recovered
+    # sub-step diagnostics (e.g. "nodes unable to run; used node_exec") without being blocked.
+    if _EXPLICIT_DONE_MARKER_RE.search(text):
+        return "done"
+    if _PROSE_BLOCKED_RE.search(text) or _REFUSAL_OR_INABILITY_RE.search(text):
         return "blocked"
     cleaned = _strip_benign_negations(text)
     if _ERROR_OR_MISSING_RE.search(cleaned):

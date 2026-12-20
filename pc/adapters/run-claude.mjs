@@ -5,6 +5,7 @@ import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -76,6 +77,7 @@ function resolveClaudeExe() {
 const DEFAULT_CLAUDE_MODEL = "sonnet";
 // Preserve JOSA-636 installed routing for review and read-only tasks.
 const LIGHT_CLAUDE_MODEL = "haiku";
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -163,7 +165,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: claudeExe,
       args: buildClaudeArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-claude",
@@ -271,13 +273,25 @@ if (!isPaperclipMode) {
   const sessionId = selectsSession ? undefined : randomUUID();
   const cliArgs = sessionId ? ["--session-id", sessionId, ...forwardedArgs] : forwardedArgs;
   const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
-  const res = await execChecked({
-    executable: claudeExe,
-    args: buildClaudeArgs(prompt, cliArgs),
-    env: childEnv,
-    cwd: brief.projectCwd,
-    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
+    runStartedAtMs: brief.runStartedAtMs,
   });
+  const res = timeoutBudget.preExpired
+    ? {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-claude] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      }
+    : await execChecked({
+        executable: claudeExe,
+        args: buildClaudeArgs(prompt, cliArgs),
+        env: childEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: timeoutBudget.timeoutMs,
+        allowEnvTimeoutOverride: false,
+      });
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
@@ -292,8 +306,8 @@ if (!isPaperclipMode) {
     adapter: "run-claude",
     model: modelLabel,
     transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
+    outcome: res.timedOut ? "timed_out" : quotaReset !== null ? "quota_exhausted" : effectiveExitCode === 0 ? "ok" : "error",
+    exitCode: quotaReset !== null ? CLAUDE_QUOTA_EXIT : effectiveExitCode,
     durationMs: Date.now() - startedAt,
     issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
     worker: "claude-cli",
@@ -301,27 +315,44 @@ if (!isPaperclipMode) {
   });
 
   let reported = true;
+  let reportedQuotaBlock = false;
   if (brief.issue?.id) {
-    let summary = effectiveExitCode === 0
-      ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
-      : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
-    if (hasSensitiveContent(summary).blocked) {
-      summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
+    let summary;
+    let disposition = effectiveExitCode === 0 && !res.timedOut ? "done" : undefined;
+    let reportOpts = { wakeReason: brief.wakeReason };
+    if (quotaReset !== null) {
+      const resetLabel = quotaReset || "after cooldown";
+      const rawSnippet = (res.stderr || res.stdout || "(no output)").trim().slice(0, 1000);
+      summary =
+        `[claude-cli] Usage limit reached (resets ${resetLabel}); pausing task until reset:\n` +
+        `${rawSnippet}\n\n[claude-cli cooldown] ${quotaReset || "unknown"}`;
+      disposition = "blocked";
+      reportOpts = {
+        wakeReason: brief.wakeReason,
+        agentName: "claude-cli",
+        unblockAction: `Claude CLI usage limit reached (resets ${resetLabel}). Retry after quota reset.`,
+      };
+      if (hasSensitiveContent(summary).blocked) {
+        summary = `[claude-cli] Usage limit reached (resets ${resetLabel}); output redacted by secret/PHI guard.\n\n[claude-cli cooldown] ${quotaReset || "unknown"}`;
+      }
+    } else {
+      summary = effectiveExitCode === 0
+        ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
+        : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+      if (hasSensitiveContent(summary).blocked) {
+        summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
+      }
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    reported = await reportRunResult(
-      brief.issue,
-      summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason },
-    );
+    reported = await reportRunResult(brief.issue, summary, disposition, reportOpts);
+    if (quotaReset !== null) reportedQuotaBlock = Boolean(reported);
   }
 
   if (quotaReset !== null) {
     // The PC worker forwards the tail of stdout through the remote-run shim.
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
-  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : CLAUDE_QUOTA_EXIT;
+  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : (reportedQuotaBlock ? 0 : CLAUDE_QUOTA_EXIT);
 }

@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
@@ -78,8 +79,14 @@ const NON_CLOSING_STATUSES = new Set([
 ]);
 const DONE_STATUSES = new Set(["done", "completed", "complete", "succeeded", "success"]);
 
-const EXPLICIT_BLOCKED_RE =
-  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:blocked|error|failed|refused|denied)\b|\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b/i;
+const EXPLICIT_BLOCKED_STATUS_RE =
+  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:blocked|error|failed|refused|denied)\b/i;
+const EXPLICIT_NON_CLOSING_STATUS_RE =
+  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(pending|queued|working|in[_ ]progress|started|incomplete|partial|needs[_ ]input|needs[_ ]clarification|clarification|question|uncertain|waiting|comment[_ ]only|timed[_ ]?out|timeout)\b/i;
+const EXPLICIT_DONE_MARKER_RE =
+  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*|[.;!]*)?\s*(?:\n|$)|(?:^|\.\s+)\s*(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*)?[.!]?\s*$|^\s*\[PROOF\]\s+\S+/im;
+const PROSE_BLOCKED_RE =
+  /\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b/i;
 const REFUSAL_OR_INABILITY_RE =
   /\b(?:i\s+(?:cannot|can't|couldn't|am\s+unable\s+to|will\s+not|won't|must\s+decline|have\s+to\s+decline|refuse\s+to)|i(?:'m|\s+am)\s+sorry,?\s+(?:but\s+)?i\s+(?:cannot|can't|couldn't|won't|am\s+unable)|sorry,?\s+i\s+(?:cannot|can't|couldn't|am\s+unable)|i\s+(?:cannot|can't)\s+help|(?:unable|cannot|can't)\s+(?:to\s+)?(?:complete|finish|proceed|verify|access|connect|run|execute|read|write|find|locate|resolve|open|send|save|deploy|check|help)|not\s+possible\s+(?:to|without)|permission\s+denied|access\s+denied|unauthorized)\b/i;
 const ERROR_OR_MISSING_RE =
@@ -97,9 +104,12 @@ function stripBenignNegations(text) {
 }
 
 function hasQuestionLine(text) {
-  return text.split(/\r?\n/).some((rawLine) => {
+  const withoutCode = String(text ?? "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "");
+  return withoutCode.split(/\r?\n/).some((rawLine) => {
     const line = rawLine.trim();
-    if (!line) return false;
+    if (!line || line.startsWith(">")) return false;
     const stripped = line.replace(/https?:\/\/\S+/g, "").trim().replace(/['")\]]+$/g, "").replace(/[*_`~]+$/g, "");
     return stripped.endsWith("?");
   });
@@ -137,7 +147,20 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
     }
   }
 
-  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
+  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_STATUS_RE.test(text)) {
+    return "blocked";
+  }
+  const nonClosingMatch = text.match(EXPLICIT_NON_CLOSING_STATUS_RE);
+  if (nonClosingMatch) {
+    const norm = nonClosingMatch[1].toLowerCase().replace(/\s+/g, "_");
+    if (NON_CLOSING_STATUSES.has(norm)) return norm;
+  }
+  // Completed reports with an explicit STATUS: done or [PROOF] line can mention recovered
+  // sub-step diagnostics (e.g. "nodes unable to run; used node_exec") without being blocked.
+  if (EXPLICIT_DONE_MARKER_RE.test(text)) {
+    return "done";
+  }
+  if (PROSE_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
     return "blocked";
   }
   const cleaned = stripBenignNegations(text);
@@ -643,6 +666,41 @@ const OPENCLAW_WAIT_SECONDS = Number.isFinite(parsedWaitSec)
   : 780;
 const OPENCLAW_WRAPPER_TIMEOUT_MS = (OPENCLAW_WAIT_SECONDS + 60) * 1000;
 
+export function resolveOpenClawRunBudgets({
+  runStartedAtMs = null,
+  env = process.env,
+  nowMs = Date.now(),
+  baseWaitSeconds = OPENCLAW_WAIT_SECONDS,
+  baseWrapperTimeoutMs = OPENCLAW_WRAPPER_TIMEOUT_MS,
+} = {}) {
+  const budget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: baseWrapperTimeoutMs,
+    runStartedAtMs,
+    env,
+    nowMs,
+    serverMarginMs: 120_000,
+    minTimeoutMs: 75_000,
+  });
+  if (budget.preExpired) {
+    return {
+      preExpired: true,
+      waitSeconds: 0,
+      wrapperTimeoutMs: 0,
+      elapsedQueueMs: budget.elapsedQueueMs,
+      remainingServerMs: budget.remainingServerMs,
+    };
+  }
+  const wrapperTimeoutMs = Math.min(baseWrapperTimeoutMs, budget.timeoutMs);
+  const waitSeconds = Math.max(10, Math.min(baseWaitSeconds, Math.floor((wrapperTimeoutMs - 60_000) / 1000)));
+  return {
+    preExpired: false,
+    waitSeconds,
+    wrapperTimeoutMs,
+    elapsedQueueMs: budget.elapsedQueueMs,
+    remainingServerMs: budget.remainingServerMs,
+  };
+}
+
 async function main() {
 const parsed = parseWrapperArgs();
 const target = parsed.target === "cloud" ? "cloud" : "local";
@@ -929,6 +987,7 @@ const pendingRun = reservation ? {
   ...reservation,
   sessionSlug: readSessionChoice(sessionOutFile, { keep: true }) || savedRun?.sessionSlug || reservation.sessionSlug,
 } : savedRun;
+const ocBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
 if (pendingRun) {
   if (reservation?.route === "tray") await reconcile("the tray route cannot re-attach to the original send");
   const maxHours = pendingMaxHours();
@@ -937,7 +996,7 @@ if (pendingRun) {
   }
   let kind = "retry_later";
   if (reservation ? hasDpapiRoute : routeMode === "dpapi") {
-    const waitRes = await execChecked({
+    const waitRes = ocBudget.preExpired ? { exitCode: 1, timedOut: true, stdout: "", stderr: "" } : await execChecked({
       executable: PYTHON_EXE,
       args: [
         "-B", DPAPI_TASK_PY,
@@ -949,14 +1008,15 @@ if (pendingRun) {
         "--token",
         pendingRun.token,
         "--wait",
-        String(OPENCLAW_WAIT_SECONDS),
+        String(ocBudget.waitSeconds),
         // Lets the re-attach notice a gateway restart (or hours of silence) that killed the run.
         ...(Number.isFinite(Date.parse(pendingRun.startedAt || ""))
           ? ["--started-at", String(Math.floor(Date.parse(pendingRun.startedAt) / 1000))]
           : []),
       ],
       env: baseChildEnv,
-      defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+      defaultTimeoutMs: ocBudget.wrapperTimeoutMs,
+      allowEnvTimeoutOverride: false,
       streamOutput: false,
     });
     await requireCurrentOrigin();
@@ -1079,6 +1139,26 @@ if (!route.allowed) {
   process.exit(2);
 }
 
+// Before any reservation or send: a run that sat queued past its server budget is reported, not dispatched.
+const sendBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
+if (sendBudget.preExpired) {
+  const timeoutMsg = `[openclaw-${target}] Run queued ${Math.round(sendBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(sendBudget.remainingServerMs / 1000)}s) below safety margin. Nothing was sent.`;
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model: `openclaw-${target}`,
+    transport: routeMode,
+    outcome: "timed_out",
+    exitCode: 124,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief?.issue?.identifier || brief?.issue?.id || null,
+    worker: `openclaw-${target}`,
+  });
+  if (brief?.issue?.id) {
+    await reportRunResult(brief.issue, timeoutMsg, undefined, { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` });
+  }
+  process.exit(124);
+}
+
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
 const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
@@ -1121,7 +1201,7 @@ const sendArgs = [
   "--session",
   sessionSlug,
   "--wait",
-  String(OPENCLAW_WAIT_SECONDS),
+  String(sendBudget.waitSeconds),
   ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
@@ -1130,7 +1210,8 @@ const res = await execChecked({
   executable: execBin,
   args: sendArgs,
   env: childEnv,
-  defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+  defaultTimeoutMs: sendBudget.wrapperTimeoutMs,
+  allowEnvTimeoutOverride: false,
   streamOutput: !issueId,
 });
 if (issueId) {

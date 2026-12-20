@@ -664,12 +664,67 @@ export function parseWrapperArgs(argv = process.argv.slice(2)) {
   return out;
 }
 
-function resolveTimeoutMs(defaultTimeoutMs, allowEnvTimeoutOverride = true) {
+function resolveTimeoutMs(defaultTimeoutMs, allowEnvTimeoutOverride = true, env = process.env) {
   if (!allowEnvTimeoutOverride) return defaultTimeoutMs;
-  const raw = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
+  const raw = env?.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
   if (!raw) return defaultTimeoutMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultTimeoutMs;
+  // Env overrides from pc-worker (lease.timeoutMs - 60s) may tighten a wrapper's timeout
+  // under a shorter lease, but must never stretch an adapter's own tighter ceiling.
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(defaultTimeoutMs, parsed) : defaultTimeoutMs;
+}
+
+export function computeRemainingRunTimeoutMs({
+  defaultTimeoutMs,
+  runStartedAtMs = null,
+  env = process.env,
+  nowMs = Date.now(),
+  serverMarginMs = 120_000,
+  minTimeoutMs = 15_000,
+  defaultServerMarginMs = 60_000,
+} = {}) {
+  const baseTimeoutMs = resolveTimeoutMs(defaultTimeoutMs, true, env);
+  const rawEnvTimeout = env?.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
+  const parsedEnvTimeout = rawEnvTimeout ? Number(rawEnvTimeout) : NaN;
+  const envTimeoutMs = Number.isFinite(parsedEnvTimeout) && parsedEnvTimeout > 0 ? parsedEnvTimeout : null;
+  const serverCeilingMs = (envTimeoutMs !== null ? envTimeoutMs : defaultTimeoutMs) + defaultServerMarginMs;
+
+  const parsedEnvStart = Date.parse(String(env?.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
+  const effectiveStartMs = Number.isFinite(runStartedAtMs)
+    ? runStartedAtMs
+    : Number.isFinite(parsedEnvStart)
+      ? parsedEnvStart
+      : null;
+
+  if (effectiveStartMs !== null && effectiveStartMs <= nowMs) {
+    const elapsedQueueMs = nowMs - effectiveStartMs;
+    const remainingServerMs = serverCeilingMs - elapsedQueueMs;
+    const remainingSafeMs = remainingServerMs - serverMarginMs;
+    if (remainingSafeMs < minTimeoutMs) {
+      return {
+        timeoutMs: 0,
+        preExpired: true,
+        elapsedQueueMs,
+        remainingServerMs: Math.max(0, remainingServerMs),
+        serverCeilingMs,
+      };
+    }
+    return {
+      timeoutMs: Math.min(baseTimeoutMs, remainingSafeMs),
+      preExpired: false,
+      elapsedQueueMs,
+      remainingServerMs,
+      serverCeilingMs,
+    };
+  }
+
+  return {
+    timeoutMs: baseTimeoutMs,
+    preExpired: false,
+    elapsedQueueMs: 0,
+    remainingServerMs: serverCeilingMs,
+    serverCeilingMs,
+  };
 }
 
 function resolveExecutablePath(executable, env = process.env) {
@@ -703,7 +758,10 @@ function resolveExecutablePath(executable, env = process.env) {
 function forceKillWindowsTree(pid) {
   if (process.platform !== "win32" || !pid || pid <= 0) return;
   try {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    const sysRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+    const fullTaskkill = path.join(sysRoot, "System32", "taskkill.exe");
+    const cmd = existsSync(fullTaskkill) ? fullTaskkill : "taskkill.exe";
+    execFile(cmd, ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
   } catch {
     // Best-effort cleanup.
   }
@@ -759,6 +817,7 @@ export async function execChecked({
     let timedOut = false;
     let settled = false;
     let forceKillTimer = null;
+    let hardSettleTimer = null;
     let postExitTimer = null;
 
     child.stdout?.on("data", (chunk) => {
@@ -799,12 +858,22 @@ export async function execChecked({
         }
       }, graceMs);
       forceKillTimer.unref?.();
+      hardSettleTimer = setTimeout(() => {
+        if (settled) return;
+        if (process.platform === "win32") {
+          forceKillWindowsTree(child.pid);
+        }
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish(buildResult(child.exitCode, child.signalCode));
+      }, graceMs + 3000);
     }, timeoutMs);
     timeoutTimer.unref?.();
 
     const clearTimers = () => {
       clearTimeout(timeoutTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
       if (postExitTimer) clearTimeout(postExitTimer);
     };
 
@@ -1079,10 +1148,16 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
   let wakeReason = envWakeReason;
   let wakeCommentId = "";
   let retryOfRunId = "";
+  const envRunStartedAt = Date.parse(String(process.env.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
+  let runStartedAtMs = Number.isFinite(envRunStartedAt) ? envRunStartedAt : null;
 
-  if (runId && (!targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE)) {
+  if (runId) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
+      const parsedRunStart = Date.parse(String(runRes.body.startedAt || runRes.body.createdAt || "").trim());
+      if (Number.isFinite(parsedRunStart)) {
+        runStartedAtMs = parsedRunStart;
+      }
       const snap =
         runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
           ? runRes.body.contextSnapshot
@@ -1303,6 +1378,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     projectCwd,
     projectName,
     wakeReason,
+    runStartedAtMs,
   };
 }
 

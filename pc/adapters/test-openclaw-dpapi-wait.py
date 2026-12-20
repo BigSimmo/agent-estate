@@ -371,6 +371,31 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["lost"])
         self.assertEqual(out["reason"], "stale")
 
+    def test_classify_reply_status_honors_explicit_done_and_proof_with_diagnostics(self):
+        diag_done = (
+            "Checked PC pressure via node_exec (nodes status was unable to run: permission denied; "
+            "why? DPAPI lacks operator.admin).\n"
+            "STATUS: done\n"
+            "[PROOF] command=node_exec exit_code=0"
+        )
+        self.assertEqual(self.mod.classify_reply_status(diag_done), "done")
+        self.assertEqual(
+            self.mod.classify_reply_status("Nodes failed to authorize; used node_exec.\n[PROOF] command=node_exec exit_code=0"),
+            "done",
+        )
+        self.assertEqual(
+            self.mod.classify_reply_status("Checked script:\n```sh\necho \"why?\"\n```\nAll done."),
+            "done",
+        )
+        self.assertEqual(
+            self.mod.classify_reply_status("Status: blocked\n[PROOF] command=node_exec exit_code=1"),
+            "blocked",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 
 if __name__ == "__main__":
     unittest.main()
