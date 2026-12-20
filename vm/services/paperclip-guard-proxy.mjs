@@ -188,15 +188,19 @@ function isAutomationAllowedRoute(method, pathname, parsedBody) {
   return false;
 }
 
-async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders) {
+function forwardAuthHeaders(reqHeaders) {
   const fwdHeaders = {};
   if (reqHeaders.authorization) fwdHeaders.authorization = reqHeaders.authorization;
   if (reqHeaders.cookie) fwdHeaders.cookie = reqHeaders.cookie;
+  return fwdHeaders;
+}
 
-  const [issueRes, commentsRes, childrenRes] = await Promise.all([
+async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders) {
+  const fwdHeaders = forwardAuthHeaders(reqHeaders);
+
+  const [issueRes, commentsRes] = await Promise.all([
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}`, fwdHeaders),
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}/comments`, fwdHeaders),
-    upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}/children`, fwdHeaders),
   ]);
 
   const issue =
@@ -208,15 +212,31 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
       : Array.isArray(issue?.comments)
         ? issue.comments
         : [];
-  const children = Array.isArray(childrenRes.json)
-    ? childrenRes.json
-    : Array.isArray(childrenRes.json?.children)
-      ? childrenRes.json.children
-      : Array.isArray(issue?.children)
-        ? issue.children
-        : [];
 
-  return { issue, comments, children, issueStatus: issueRes.statusCode };
+  // children stays undefined until loadOpenChildren runs; checkIssueWideProofAndChildren refuses without it.
+  return { issue, comments, issueStatus: issueRes.statusCode };
+}
+
+// Open child issues, read through the company issue list. Paperclip 2026.1207.0 has no
+// GET /api/issues/{id}/children route (it answers 404), and reading that 404 as "no children"
+// let a parent close with open children. Any failure here leaves children unset, so the close is refused.
+// If the server ever ignored the parentIds filter, the list would hold other open issues and the close
+// would still be refused (fail closed), never allowed.
+async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
+  ctx.children = undefined;
+  const companyId = ctx.issue?.companyId;
+  const id = ctx.issue?.id;
+  if (!companyId || !id) return ctx;
+  let res;
+  try {
+    res = await upstreamRequest(upstreamHost, upstreamPort, 'GET',
+      `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
+      forwardAuthHeaders(reqHeaders));
+  } catch {
+    return ctx;
+  }
+  if (res.statusCode === 200 && Array.isArray(res.json)) ctx.children = res.json;
+  return ctx;
 }
 
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
@@ -267,7 +287,14 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     };
   }
 
-  const openChildren = (context.children || []).filter(
+  if (!Array.isArray(context.children)) {
+    return {
+      ok: false,
+      error: 'issue_children_unavailable',
+      message: 'Cannot close issue: its child issues could not be read, so open children cannot be ruled out',
+    };
+  }
+  const openChildren = context.children.filter(
     (ch) => ch && !['done', 'cancelled'].includes(String(ch.status || '').toLowerCase()),
   );
   if (openChildren.length > 0) {
@@ -641,16 +668,13 @@ export function createGuardProxyServer(userOptions = {}) {
             return { status: 422, payload: { error: 'missing_stalled_closure' } };
           }
           // The live API exposes children through the company list, not the legacy children route.
-          const { companyId, id } = ctx.issue;
-          if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
-          const children = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-            `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
-            { authorization: reqHeaders.authorization });
-          if (children.statusCode !== 200 || !Array.isArray(children.json)) {
+          const childCtx = await loadOpenChildren(opts.upstreamHost, opts.upstreamPort,
+            { issue: ctx.issue }, { authorization: reqHeaders.authorization });
+          if (!Array.isArray(childCtx.children)) {
             return { status: 422, payload: { error: 'issue_children_unavailable' } };
           }
           const proofCheck = checkIssueWideProofAndChildren(
-            { comments: [], children: children.json }, { proof }, caller);
+            { comments: [], children: childCtx.children }, { proof }, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
           const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
           if (refusal) return refusal;
@@ -668,6 +692,7 @@ export function createGuardProxyServer(userOptions = {}) {
           }
           return null;
         } else {
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -700,6 +725,7 @@ export function createGuardProxyServer(userOptions = {}) {
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -713,6 +739,7 @@ export function createGuardProxyServer(userOptions = {}) {
       if (bodyObj.outcome === 'resolved' || bodyObj.sourceIssueStatus === 'done') {
         const issueId = decodeURIComponent(recoveryMatch[1]);
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
         const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
       }

@@ -1023,3 +1023,78 @@ test('device sign-in and password change reach Paperclip with only their own fie
   assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 423);
   assert.deepEqual(seen, []);
 });
+
+test('agent close reads open children through the company list and fails closed when it cannot', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  // Paperclip 2026.1207.0 has no GET /api/issues/{id}/children (it answers 404). Reading that 404 as
+  // "no children" let a parent close with open children; the guard now reads the company issue list.
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = { id: 'issue', companyId: 'company', status: 'in_progress', assigneeAgentId: 'agent' };
+  let childList = [];
+  let childStatus = 200;
+  const childQueries = [];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = {};
+    if (req.method === 'PATCH' || req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ method: req.method, path: url.pathname });
+      body = issue;
+    } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
+      body = { id: 'agent' };
+    } else if (url.pathname === '/api/issues/issue/activity' || url.pathname === '/api/issues/issue/comments') {
+      body = [];
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else if (url.pathname === '/api/companies/company/issues') {
+      childQueries.push(Object.fromEntries(url.searchParams));
+      res.statusCode = childStatus;
+      body = childStatus === 200 ? childList : { error: 'unavailable' };
+    } else {
+      res.statusCode = 404; // includes the missing /api/issues/issue/children route
+      body = { error: 'Not found' };
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  t.mock.method(console, 'warn', () => {});
+  const send = (body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { authorization: 'Bearer agent-key', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const close = { status: 'done', proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+
+  // An open child refuses the close, even though the legacy children route answers 404.
+  childList = [{ id: 'child', parentId: 'issue', status: 'todo' }];
+  const open = await send(close);
+  assert.equal(open.status, 422);
+  assert.equal((await open.json()).error, 'open_child_issues');
+  assert.deepEqual(childQueries.at(-1), {
+    view: 'rows', parentIds: 'issue', status: 'backlog,todo,in_progress,in_review,blocked',
+  });
+
+  // The child list cannot be read: refused, never read as "no children".
+  childStatus = 500;
+  const unreadable = await send(close);
+  assert.equal(unreadable.status, 422);
+  assert.equal((await unreadable.json()).error, 'issue_children_unavailable');
+  const recovery = await send({ outcome: 'resolved', proof: close.proof }, '/api/issues/issue/recovery-actions/resolve', 'POST');
+  assert.equal(recovery.status, 422);
+  assert.equal((await recovery.json()).error, 'issue_children_unavailable');
+
+  // A non-list answer is refused too.
+  childStatus = 200;
+  childList = { rows: [] };
+  assert.equal((await send(close)).status, 422);
+
+  // No open children: the close goes through.
+  childList = [];
+  assert.equal((await send(close)).status, 200);
+  assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
+});
