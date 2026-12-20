@@ -1,8 +1,0 @@
-{
-  "lanes": {
-    "personal": "/example/drive/Personal",
-    "work": "/example/drive/Work",
-    "projects": "/example/drive/Projects",
-    "system": "/example/drive/System"
-  }
-}

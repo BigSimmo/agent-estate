@@ -106,3 +106,12 @@ test('reports never go inside a compared folder and never overwrite an existing 
   await assert.rejects(runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: rep, now }), /EEXIST/);
   assert.equal(readFileSync(first.reportFile, 'utf8'), 'KEEP');
 });
+
+test('reports guard: a child folder named "..x" is inside; a missing compared root is guarded too', async () => {
+  const pc = tmp(), cloud = tmp();
+  for (const d of [pc, cloud]) put(d, 'a.txt', 'same');
+  await assert.rejects(runSyncCheck([{ name: 'p1', pc, cloud }], { reportsDir: join(pc, '..reports') }), /reports-dir-inside-compared-folder/);
+  const missing = join(tmp(), 'not-yet');
+  await assert.rejects(runSyncCheck([{ name: 'p1', pc: missing, cloud }], { reportsDir: join(missing, 'r') }), /reports-dir-inside-compared-folder/);
+  assert.equal(readdirSync(pc).includes('..reports'), false);
+});

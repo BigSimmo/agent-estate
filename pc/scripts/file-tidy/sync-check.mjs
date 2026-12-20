@@ -64,10 +64,13 @@ export async function runSyncCheck(pairs, { reportsDir, now = new Date() } = {})
   if (reportsDir) {
     // Reports never go inside a compared folder (resolved paths), and never overwrite an existing file.
     const realOf = p => { let cur = resolve(p); const tail = []; while (!existsSync(cur)) { const up = dirname(cur); if (up === cur) break; tail.unshift(cur.slice(up.length).replace(/^[\\/]/, '')); cur = up; } return join(realpathSync(cur), ...tail); };
-    const within = (root, p) => { const rel = relative(root, p); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)); };
+    // Component-wise: a child folder named "..x" is still inside. Windows paths compare case-insensitively.
+    const norm = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const within = (root, p) => { const rel = relative(norm(root), norm(p)); return rel === '' || (rel.split(/[\\/]/)[0] !== '..' && !isAbsolute(rel)); };
     const target = realOf(reportsDir);
     for (const p of pairs) for (const root of [p.pc, p.cloud]) {
-      if (typeof root === 'string' && existsSync(root) && within(realOf(root), target)) throw new Error('reports-dir-inside-compared-folder');
+      // Missing roots are checked too (by their nearest existing ancestor), so a report can never create one.
+      if (typeof root === 'string' && root.trim() && within(realOf(root), target)) throw new Error('reports-dir-inside-compared-folder');
     }
     mkdirSync(reportsDir, { recursive: true });
     reportFile = join(reportsDir, `sync-check-${now.toISOString().replace(/[:.]/g, '-')}.json`);
