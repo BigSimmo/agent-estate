@@ -1,14 +1,14 @@
 // JOSA-1110: OpenClaw honours a relayed v2 signed owner approval record. Fixture is Python-signed (ai-rules PR 648).
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateKeyPairSync, sign as edSign } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   JOSH_USER_ID, MARKER, MARKER_V2, canonicalV2, loadOwnerPublicKeys, v2Norm, ownerOnlyV2, verifyOwnerApprovalV2,
-  findOwnerApprovalForRun, withOwnerApprovalLine, neutraliseApprovalClaims, NEUTRALISED, SECTION_HEAD_PREFIX, sectionHead, sectionTail, NO_APPROVAL_TEXT, freshNonce, RUN_STEP,
+  findOwnerApprovalForRun, claimOwnerApproval, withOwnerApprovalLine, neutraliseApprovalClaims, NEUTRALISED, SECTION_HEAD_PREFIX, sectionHead, sectionTail, NO_APPROVAL_TEXT, freshNonce, RUN_STEP,
 } from "../owner-approval.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -373,13 +373,28 @@ test("nonce never appears in the board text: regenerated on collision", () => {
   assert.throws(() => freshNonce("x", () => "x"));
 });
 
-test("run path: a record is single use (second run is refused already-used)", () => {
+test("run path: lookup alone does not consume; claim does (second lookup refused already-used)", () => {
   const opts = { issue: ISSUE, target: "cloud", publicKeys: genKeys, now: NOW };
   const first = findOwnerApprovalForRun([c(mk())], opts);
   assert.equal(first.ok, true);
+  assert.equal(existsSync(ledger), false);
+  assert.equal(findOwnerApprovalForRun([c(mk())], opts).ok, true);   // still unspent
+  assert.equal(withOwnerApprovalLine("p", [c(mk())], opts).match.ok, true);
+  assert.equal(claimOwnerApproval(first).ok, true);
   const second = findOwnerApprovalForRun([c(mk())], opts);
   assert.equal(second.ok, false); assert.equal(second.reason, "already-used");
   assert.equal(withOwnerApprovalLine("p", [c(mk())], opts).line, null);
+  assert.equal(claimOwnerApproval(first).reason, "already-used");     // a second claim of the same key is refused
+});
+
+test("run path: a claim write failure is fail-closed", () => {
+  const opts = { issue: ISSUE, target: "cloud", publicKeys: genKeys, now: NOW };
+  const m = findOwnerApprovalForRun([c(mk())], opts);
+  mkdirSync(ledger);                                   // a directory where the file should be
+  assert.equal(claimOwnerApproval(m).ok, false);
+  rmSync(ledger, { recursive: true });
+  assert.equal(claimOwnerApproval({ ok: true }).reason, "no-claim-key");
+  assert.equal(findOwnerApprovalForRun([c(mk())], opts).ok, true);   // nothing was recorded
 });
 
 test("run path: an unreadable or corrupt ledger refuses", () => {

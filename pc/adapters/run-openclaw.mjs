@@ -17,7 +17,7 @@ import {
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApproval, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -809,9 +809,11 @@ const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` :
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
 // The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
-const prompt = await (async () => {
+// Lookup only: the approval is claimed (single use) just before the task is really sent, see below.
+let approvalMatch = null;
+const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
+let prompt = await (async () => {
   if (!boardPrompt) return boardPrompt;
-  const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
   if (!brief.issue?.id) return noRecord();
   try {
     const keys = loadOwnerPublicKeys();
@@ -819,10 +821,12 @@ const prompt = await (async () => {
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
-    return withOwnerApprovalLine(boardPrompt, list, {
+    const out = withOwnerApprovalLine(boardPrompt, list, {
       issue: brief.issue, target, publicKeys: keys,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
-    }).prompt;
+    });
+    approvalMatch = out.match;
+    return out.prompt;
   } catch { return noRecord(); }
 })();
 if (!prompt) {
@@ -1097,6 +1101,15 @@ if (reservationFile) {
   if (!reserved) {
     process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "dispatch_already_reserved" })}\n`);
     process.exit(0);
+  }
+}
+// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used, ledger unwritable),
+// send the task without the approval line: the run then asks again, exactly as when no approval exists.
+if (approvalMatch) {
+  const claim = claimOwnerApproval(approvalMatch);
+  if (!claim.ok) {
+    process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; dispatching without it\n`);
+    prompt = noRecord();
   }
 }
 const sendArgs = [
