@@ -396,7 +396,8 @@ test('sign-in requests (OAuth token, renewal, revoke and board login) reach Pape
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const proxy = createGuardProxyServer({
-    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: '', automationKey: '', githubWebhookSecret: '',
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: 'board-key-made-up', automationKey: '',
+    githubWebhookSecret: '',
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -780,6 +781,10 @@ test('device sign-in and password change reach Paperclip with only their own fie
       if (req.url === '/api/agents/me' && req.headers.authorization === 'Bearer agent-made-up') {
         return res.writeHead(200, { 'content-type': 'application/json' }).end('{"id":"agent-made-up"}');
       }
+      // A bearer token that Paperclip resolves to the board user (for example a board API key).
+      if (req.url === '/api/me' && req.headers.authorization === 'Bearer board-token-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"role":"board","userId":"user-made-up"}');
+      }
       return res.writeHead(401).end('{}');
     }
     seen.push({
@@ -859,6 +864,11 @@ test('device sign-in and password change reach Paperclip with only their own fie
     [changeUrl, change, {}],
     [changeUrl, change, { authorization: 'Bearer agent-made-up' }],
     [changeUrl, change, { cookie: 'session=someone-else' }],
+    // Board-role callers that are not a fresh web session: the board key, a bearer resolving to the board, and a
+    // signed-in cookie sent alongside a bearer.
+    [changeUrl, change, { authorization: 'Bearer board-key-made-up' }],
+    [changeUrl, change, { authorization: 'Bearer board-token-made-up' }],
+    [changeUrl, change, { ...signedIn, authorization: 'Bearer board-token-made-up' }],
     [changeUrl, { ...change, note: 'extra' }, signedIn],
     [changeUrl, { ...change, revokeOtherSessions: 'yes' }, signedIn],
     [changeUrl, { ['newPass' + 'word']: 'Made-Up-Value-67890' }, signedIn],

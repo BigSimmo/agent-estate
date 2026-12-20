@@ -319,7 +319,8 @@ function signInBody(method, req, rawBody, caller) {
   }
   if (contentType !== 'application/json') return null;
   if (url === BOARD_LOGIN_URL) return loginBody(rawBody);
-  if (url === PASSWORD_CHANGE_URL && caller?.role === 'board') return passwordChangeBody(rawBody);
+  // A fresh web session only (cookie, no Authorization): never the board key or a bearer token that resolves to the board.
+  if (url === PASSWORD_CHANGE_URL && caller?.role === 'board' && caller.webSession === true) return passwordChangeBody(rawBody);
   return null;
 }
 
@@ -504,6 +505,8 @@ export function createGuardProxyServer(userOptions = {}) {
           const board = me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true;
           if (board && (!opts.boardUserId || userId === opts.boardUserId)) {
             caller = { role: 'board', agentId: null, userId: userId || 'board' };
+            // Resolved from the session cookie alone, with a real user id: the only caller the password door accepts.
+            if (!auth && cookie && userId) caller.webSession = true;
           } else if (me.actorType === 'agent' || me.agentId) {
             caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
           } else {
