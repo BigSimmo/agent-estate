@@ -168,7 +168,7 @@ export function directoryEvidence(job, directory, nowMs) {
   return seen.length ? Math.max(...seen) : undefined;
 }
 
-/** Classify every register job. `selfEvidence` maps job id -> ms for jobs the VM can observe itself. */
+/** `selfEvidence` maps job ids to a timestamp or { lastRunAt, missingSettings }. */
 export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set() } = {}) {
   const results = [];
   for (const job of register.jobs) {
@@ -177,7 +177,9 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     const gap = Number(job.maxGapMinutes);
     if (!Number.isFinite(gap) || gap <= 0) { results.push({ ...base, state: 'unmonitored' }); continue; }
     const fromDirectory = ignoreDirectory.has(job.id) ? undefined : directoryEvidence(job, directory, nowMs);
-    const seen = [fromDirectory, selfEvidence[job.id]].filter(Number.isFinite);
+    const evidence = selfEvidence[job.id];
+    const seen = [fromDirectory, evidence?.lastRunAt ?? evidence].filter(Number.isFinite);
+    if (evidence?.missingSettings?.length) base.missingSettings = evidence.missingSettings;
     if (!seen.length) {
       const due = Date.parse(job.firstEvidenceDueAt);
       const state = nowMs < due ? 'awaiting-first-evidence' : 'stale';
@@ -204,6 +206,9 @@ export function staleIssueBody(job, entry, register, nowMs) {
     `- Purpose: ${job.purpose ?? 'unknown'}`,
     `- Expected max gap: ${entry.maxGapMinutes} min`,
     `- Last evidence: ${entry.lastEvidenceAt ?? 'none recorded'}`,
+    ...(entry.missingSettings?.length
+      ? [`- Skipped: missing settings ${entry.missingSettings.join(', ')}`]
+      : []),
     `- How to tell it ran: ${job.evidence ?? 'unknown'}`,
     `- Undo / disable: ${job.undo ?? 'unknown'}`,
     '',
