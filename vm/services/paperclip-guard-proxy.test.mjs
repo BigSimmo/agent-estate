@@ -62,6 +62,7 @@ test('automatic closure accepts only assignment-scoped proof in the JOSA-543 lin
   assert.equal(findStoredAssigneeProof(issue, said(`[agent] ACK\n[agent] ${scoped}`)), `[agent] ${scoped}`);
   assert.equal(findStoredAssigneeProof(issue, said('ACK\n[PROOF] command=check exit_code=0')), null);
   assert.equal(findStoredAssigneeProof(issue, said(scoped)), null);
+  assert.equal(findStoredAssigneeProof(issue, said('```\nACK\n```\n' + scoped)), null);
   assert.equal(findStoredAssigneeProof(issue, said(`ACK\n\`\`\`\n${scoped}\n\`\`\``)), null);
   assert.equal(findStoredAssigneeProof({ ...issue, status: 'in_progress' }, said(`ACK\n${scoped}`)), null);
 
@@ -82,11 +83,18 @@ test('guard accepts status-only automation closure only with stored assignment-s
   const evidence = {
     authorAgentId: 'agent', createdAt: '2026-12-12T05:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0 scope=assignment',
   };
+  const stall = {
+    authorType: 'system', createdAt: '2026-12-12T04:45:00Z',
+    metadata: { recovery: { kind: 'disposition_repair_escalated',
+      reason: 'unchanged_source_state_exhausted', assigneeAgentId: 'agent' } },
+  };
   let comments = [evidence];
   let activity = [];
   let children = [];
   const writes = [];
+  const requests = [];
   const upstream = createServer(async (req, res) => {
+    requests.push([req.method, req.url]);
     const url = new URL(req.url, 'http://127.0.0.1');
     let body;
     if (req.method === 'PATCH') {
@@ -122,7 +130,16 @@ test('guard accepts status-only automation closure only with stored assignment-s
       method: 'PATCH', headers: { authorization: 'Bearer fixture-key', 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
+  const unstalled = await close();
+  assert.equal(unstalled.status, 422);
+  assert.equal((await unstalled.json()).error, 'missing_stalled_closure');
+  comments = [evidence, { ...stall, createdAt: '2026-12-12T00:50:00Z' }];
+  assert.equal((await close()).status, 422);
+  comments = [evidence, stall];
   assert.equal((await close()).status, 200);
+  assert.deepEqual(requests.slice(-2), [
+    ['GET', '/api/issues/issue'], ['PATCH', '/api/issues/issue'],
+  ]);
   assert.equal((await close({ status: 'done', assigneeAgentId: 'other' })).status, 422);
   children = [{ id: 'child', status: 'todo' }];
   assert.equal((await close()).status, 422);
@@ -167,6 +184,7 @@ test('guard accepts status-only automation closure only with stored assignment-s
   activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
   comments = [
     { ...evidence, createdAt: '2026-12-12T04:00:00Z', body: 'ACK\n[PROOF] command=check exit_code=0' },
+    stall,
     { ...evidence, body: '[agent] ACK\n[agent] [PROOF] command=check verified_at=2026-12-12T05:00:00Z scope=assignment' },
   ];
   issueReads = [issue, issue];
@@ -177,12 +195,16 @@ test('guard accepts status-only automation closure only with stored assignment-s
   assert.equal(unavailable.status, 422);
   assert.equal((await unavailable.json()).error, 'issue_activity_unavailable');
   activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
+  comments = [evidence, stall];
   issueReads = [issue, issue];
   assert.equal((await close()).status, 200);
   activity = [];
   for (const changed of [
     { ...issue, status: 'in_progress' },
     { ...issue, assigneeAgentId: 'other' },
+    { ...issue, statusVersion: 2 },
+    { ...issue, checkoutRunId: 'new-run' },
+    { ...issue, updatedAt: '2026-12-12T06:00:00Z' },
     { ...issue, executionLockedAt: '2026-12-15T00:00:00Z' },
   ]) {
     issueReads = [issue, changed];

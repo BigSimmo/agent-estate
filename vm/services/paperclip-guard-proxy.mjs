@@ -6,7 +6,7 @@ import http from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
-  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
+  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
@@ -510,6 +510,9 @@ export function createGuardProxyServer(userOptions = {}) {
               },
             };
           }
+          if (!hasStalledClosure(ctx.issue, currentComments)) {
+            return { status: 422, payload: { error: 'missing_stalled_closure' } };
+          }
           // The live API exposes children through the company list, not the legacy children route.
           const { companyId, id } = ctx.issue;
           if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
@@ -522,15 +525,21 @@ export function createGuardProxyServer(userOptions = {}) {
           const proofCheck = checkIssueWideProofAndChildren(
             { comments: [], children: children.json }, { proof }, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
-          // Upstream has no conditional update, so re-read the issue last to keep the window before
-          // the forwarded PATCH as short as possible. Refuse if it was reassigned, re-checked-out or unblocked.
+          const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+          if (refusal) return refusal;
+
+          // Keep this as the final upstream read. Paperclip has no atomic conditional close,
+          // so a change after this read can still race the unconditional PATCH.
           const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
             `/api/issues/${encodeURIComponent(issueId)}`, { authorization: reqHeaders.authorization });
-          const fresh = recheck.statusCode === 200 && recheck.json && typeof recheck.json === 'object' ? recheck.json : null;
-          if (!fresh || fresh.status !== 'blocked' || fresh.assigneeAgentId !== ctx.issue.assigneeAgentId ||
-              (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
+          const fresh = recheck.statusCode === 200 ? recheck.json : null;
+          if (!fresh || ![
+            'id', 'companyId', 'status', 'statusVersion', 'assigneeAgentId', 'assigneeUserId',
+            'checkoutRunId', 'executionRunId', 'executionLockedAt', 'updatedAt',
+          ].every((key) => (fresh[key] ?? null) === (ctx.issue[key] ?? null))) {
             return { status: 409, payload: { error: 'issue_changed_during_close' } };
           }
+          return null;
         } else {
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };

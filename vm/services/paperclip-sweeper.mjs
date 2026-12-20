@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, latestHumanStatusChange, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -597,21 +597,6 @@ function completeProofList(response, endpoint) {
         [meta.total, meta.totalCount].some(total => total != null && total !== rows.length)) return null;
   }
   return rows;
-}
-
-function hasStalledClosure(issue, comments) {
-  return comments.some((comment) => {
-    const recovery = comment.metadata?.recovery;
-    if (comment.authorType === 'system' && recovery?.kind === 'disposition_repair_escalated' &&
-        recovery.reason === 'unchanged_source_state_exhausted' &&
-        recovery.assigneeAgentId === issue.assigneeAgentId) return true;
-
-    if (comment.authorAgentId !== issue.assigneeAgentId || typeof comment.body !== 'string') return false;
-    return comment.body.split(/\r?\n/).some((line) =>
-      /\b(?:close|closure|status[=: ]+done)\b/i.test(line) &&
-      /\b(?:refused|rejected|denied|failed)\b/i.test(line) &&
-      /\b(?:missing_issue_wide_proof|forged_pr_merged_url_proof)\b/.test(line));
-  });
 }
 
 export function staleDigestLists(issues, nowMs) {
