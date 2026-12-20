@@ -1117,7 +1117,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
           checkPoll();
         }
         const agent = Array.isArray(roster) && roster.find(a => a.id === rec.agentId);
-        if (!agent || !['running','idle','active'].includes(agent.status)) continue;
+        // 'error' is allowed: Paperclip marks an agent 'error' after one failed run but still queues its next
+        // run, and refusing it here kept the agent stuck (each unclaimed run failed again). Paused, terminated
+        // and pending-approval agents stay skipped.
+        if (!agent || !['running','idle','active','error'].includes(agent.status)) continue;
         checkPoll();
         if (rec.status !== 'queued') continue;
         const candidate = { ...rec, env: { ...rec.env } };
