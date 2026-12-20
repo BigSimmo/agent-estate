@@ -202,6 +202,8 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // stale success cannot survive a failed re-evaluation; on any later API error it tries to post `failure` and rethrows.
 // Scheduled scans (onlyIfChanged) skip `pending` and post only when the result differs from the current status:
 // GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
+// `config` may be a loader function: it runs inside the per-head error handling, so an unreadable or malformed
+// config replaces any earlier success with `failure` instead of leaving a stale green status.
 export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
@@ -223,7 +225,8 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     }
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
-    const result = evaluate({ pr, files, comments, reviews, config });
+    const cfg = typeof config === 'function' ? config() : config;
+    const result = evaluate({ pr, files, comments, reviews, config: cfg });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     await post(head, result.state, result.description);
@@ -234,11 +237,11 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
   }
 }
 
-export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }) {
+export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }, load = loadConfig) {
   const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
   const scan = argv.includes('--scan');
   if (!token || !repo || !(number || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan; refusing'); return 1; }
-  const config = loadConfig();
+  const config = () => load();
   if (!scan) {
     await processPr({ repo, number, token, config, api });
     return 0;

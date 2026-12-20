@@ -237,3 +237,13 @@ test('scan posts nothing when the current status already matches (status cap)', 
   assert.equal(await main(env, ['--scan'], changed.api), 0);
   assert.deepEqual(changed.posts.map((p) => p.state), ['failure']);
 }));
+test('unreadable or malformed config replaces an earlier success with failure (event and scan)', quiet(async () => {
+  const broken = () => { throw new Error('config unreadable'); };
+  const ev = fakeApi();
+  await assert.rejects(main({ ...env, PR_NUMBER: '7' }, [], ev.api, broken), /config unreadable/);
+  assert.deepEqual(ev.posts.map((p) => p.state), ['pending', 'failure']);
+  const sc = fakeApi({ current: { [HEAD]: { state: 'success', description: 'old approval' } } });
+  assert.equal(await main(env, ['--scan'], sc.api, broken), 1);
+  assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
+  assert.match(sc.posts[0].description, /evaluation error/);
+}));
