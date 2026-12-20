@@ -2662,3 +2662,59 @@ test('retry cap: an issue reassigned since the listing is held', async (t) => {
   assert.ok(report.retryCap.held.some((h) => h.reason === 'issue_changed'));
   assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
 });
+
+test('lounge: ESTOP active blocks lounge create and cancel writes; without ESTOP they proceed', async (t) => {
+  const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', description: '<!-- agent-lounge -->\nold', status: 'todo', projectId: 'proj-ops',
+    createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': () => [old],
+    '/api/issues/lo-old': () => ({ ...old, status: 'cancelled' }),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-lounge-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const estopFile = join(dir, 'estop');
+  const options = { ...mock.options, writerKey: 'synthetic', estopFile, agentLounge: 'on', agentOpsProjectId: 'proj-ops',
+    automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) };
+  const loungeWrites = () => mock.writes().filter(([, url]) => /issues/.test(url));
+  writeFileSync(estopFile, 'ESTOP');
+  await sweepOnce(options);
+  assert.deepEqual(loungeWrites(), []);
+  rmSync(estopFile);
+  await sweepOnce(options);
+  assert.ok(loungeWrites().some(([m, u]) => m === 'POST' && u === '/api/companies/company/issues'));
+});
+
+test('classifyStaleIssue never escalates the weekly lounge task', () => {
+  const now = at('06:00:00');
+  const lounge = { id: 'l', title: 'Agent lounge 2026-W51', status: 'todo', projectId: 'p', assigneeAgentId: null, assigneeUserId: null,
+    createdAt: new Date(now - 72 * 3600_000).toISOString(), updatedAt: new Date(now - 72 * 3600_000).toISOString() };
+  assert.deepEqual(classifyStaleIssue(lounge, new Map(), now), { action: null });
+  assert.notDeepEqual(classifyStaleIssue({ ...lounge, title: 'Real work' }, new Map(), now), { action: null });
+});
+
+test('lounge: report.lounge absent when switch is off; no create when open-issue listing is paginated', async (t) => {
+  const off = await mockSweep(t, { '/api/companies/company/issues': () => [] });
+  const offReport = await sweepOnce({ ...off.options, writerKey: 'synthetic', agentOpsProjectId: 'proj-ops', automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+  assert.equal(Object.hasOwn(offReport, 'lounge'), false);
+  const paged = await mockSweep(t, { '/api/companies/company/issues': () => ({ issues: [], nextCursor: 'abc' }) });
+  const report = await sweepOnce({ ...paged.options, writerKey: 'synthetic', agentLounge: 'on', agentOpsProjectId: 'proj-ops', automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+  assert.equal(report.lounge.skipped, 'issue_list_incomplete');
+  assert.deepEqual(paged.writes().filter(([m, u]) => m === 'POST' && /issues$/.test(u)), []);
+});
+
+test('hand-off note: require refuses an auto-note reassignment; flag proceeds and flags', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-1', title: 'x', status: 'in_progress', projectId: 'proj-ops',
+    assigneeAgentId: 'ag-claude', assigneeUserId: null,
+    createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const req = await reassignSweep(t, { issues: [stuck] });
+  const held = await sweepOnce({ ...req.options, nowMs: now, stuckReassignApply: true, handoffNote: 'require' });
+  assert.equal(held.stuckReassign.reassigned.length, 0);
+  assert.equal(held.stuckReassign.held[0].reason, 'handoff_note_required');
+  assert.equal(req.current['stuck-1'].assigneeAgentId, 'ag-claude');
+  assert.ok(!req.writes().some(([m]) => m === 'PATCH'));
+  const flag = await reassignSweep(t, { issues: [stuck] });
+  const done = await sweepOnce({ ...flag.options, nowMs: now, stuckReassignApply: true, handoffNote: 'flag' });
+  assert.equal(done.stuckReassign.reassigned.length, 1);
+  assert.match(flag.commentsPosted[0].body, /Hand-off note flagged: auto_generated/);
+});

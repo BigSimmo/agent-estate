@@ -1346,6 +1346,40 @@ export async function postRunComment(issueId, body) {
 }
 
 
+/**
+ * Park a long remote run with a Paperclip issue monitor instead of a self-owned block.
+ * Paperclip reverses a self-owned "blocked" while a follow-on run is queued
+ * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
+ * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
+ * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
+ * "issue_monitor_due"). Existing executionPolicy fields are kept.
+ */
+export async function setIssueMonitor(
+  issueId,
+  summary,
+  delaySec,
+  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), notes, stillCurrent } = {},
+) {
+  if (!issueId) return { ok: false, reason: "no_issue" };
+  const route = `/issues/${encodeURIComponent(issueId)}`;
+  const current = await fetchImpl(route);
+  if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
+  // Only the current assignee of an active task may replace its monitor: a mention run on
+  // someone else's task, or a task reassigned mid-run, must not get our re-attach wake.
+  if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
+    return { ok: false, reason: "not_owner" };
+  }
+  if (stillCurrent && !stillCurrent(current.body)) return { ok: false, reason: "stale_dispatch" };
+  const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
+    ? current.body.executionPolicy
+    : {};
+  const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
+  const body = { executionPolicy: { ...policy, monitor: { nextCheckAt, notes, scheduledBy: "assignee" } } };
+  if (summary) body.comment = String(summary).slice(0, 4000);
+  const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
+  return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
+}
+
 // 14 Dec 2026 (Josh: agents, not Josh, clear routine review gates). A review wake sends
 // the stage's agent participant to an in_review task it does not execute. Run it only when
 // Paperclip made this run the current participant and this agent is not the executor.

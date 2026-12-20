@@ -207,7 +207,7 @@ def checkin(rep, version):
     status = "fail" if counts["missing"] else "warn" if worry or counts["unchecked"] else "ok"
     # Sent once a day (docs-freshness.yml), so the hub marks it stale after two missed days.
     return {"agent": "docs-register", "kind": "source", "version": version, "status": status, "interval_min": 1440,
-            "note": json.dumps({"asOf": rep["generatedAt"], "areas": sum(counts.values()), **counts},
+            "note": json.dumps({"asOf": rep["generatedAt"][:10], "areas": sum(counts.values()), **counts},
                                separators=(",", ":"))}
 
 

@@ -27,12 +27,13 @@ for repo in $(python3 -B -c "import sys; sys.path.insert(0, '$HERE'); import doc
 done
 python3 -B "$HERE/docs_check.py" report --repos-root "$DOCS_ROOT" --as-of "$TODAY" > "$OUT/docs_report.json"
 echo "docs_report: exit $?" >> "$OUT/summary.txt"
-# Counts-only hub check-in (agent docs-register), when the hub key is provided to this run.
-if [ -n "${EDGE_HUB_TOKEN:-}" ] && [ -s "$OUT/docs_report.json" ]; then
+# Counts-only hub check-in (agent docs-register), when its own check-in key is provided to this run.
+# HUB_CHECKIN_KEY works only for POST /api/checkin as agent "docs-register"; never the main hub token.
+if [ -n "${HUB_CHECKIN_KEY:-}" ] && [ -s "$OUT/docs_report.json" ]; then
   python3 -B "$HERE/docs_check.py" checkin --report "$OUT/docs_report.json" \
-    --version "$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)" > "$OUT/docs_checkin.json"
+    --version "$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)" > "$OUT/docs_checkin.json"
   hdr=$(mktemp); chmod 600 "$hdr"
-  printf 'Authorization: Bearer %s\n' "$EDGE_HUB_TOKEN" > "$hdr"
+  printf 'Authorization: Bearer %s\n' "$HUB_CHECKIN_KEY" > "$hdr"
   code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -H @"$hdr" -H 'Content-Type: application/json' \
     --data-binary @"$OUT/docs_checkin.json" https://edge.joshsimpson.me/api/checkin 2>/dev/null || echo 000)
   rm -f "$hdr"
