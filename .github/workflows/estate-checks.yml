@@ -24,6 +24,8 @@ jobs:
         run: node --test pc/scripts/check-vendor-patch.test.mjs
       - name: File-tidy tools (B13/B16, made-up files)
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs
+      - name: Save-this and auto-file (B16 L3, made-up files)
+        run: node --test pc/scripts/save-this/test-save-this.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |

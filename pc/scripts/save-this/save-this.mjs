@@ -1,0 +1,99 @@
+// "Save this" (B16 L3). Default is a DRY RUN: prints the plan and writes nothing.
+//   node save-this.mjs --title "Clinic roster idea" --text "..." [--lane x] [--tags a,b] [--config <lanes.json>] [--json]
+//   node save-this.mjs --title "Trip PDF" --file <path> --apply
+// --apply only CREATES: copies the file, or writes a .md note, under the lane root from config. If the target exists a
+// " (2)", " (3)" ... suffix is added. Nothing is ever deleted, moved or overwritten.
+// Exit codes: 0 ok / dry run, 1 refused (work lane rule or patient marker), 2 usage or config error.
+import { copyFileSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { LANES, SaveRefusal, planSave } from './save-lib.mjs';
+
+export function defaultConfigPath(env = process.env, platform = process.platform) {
+  if (env.SAVE_THIS_CONFIG) return env.SAVE_THIS_CONFIG;
+  if (platform === 'win32') return path.win32.join(env.LOCALAPPDATA || path.win32.join(os.homedir(), 'AppData', 'Local'), 'save-this', 'lanes.json');
+  return path.join(os.homedir(), '.config', 'save-this', 'lanes.json');
+}
+
+export function loadLanesConfig(file) {
+  let c;
+  try { c = JSON.parse(readFileSync(file, 'utf8')); } catch { throw new Error(`config-unreadable: ${file}`); }
+  if (!c || typeof c.lanes !== 'object') throw new Error('config-invalid: needs a "lanes" object');
+  for (const [k, v] of Object.entries(c.lanes)) {
+    if (!LANES.includes(k)) throw new Error(`config-invalid: unknown lane ${k}`);
+    if (typeof v !== 'string' || !v) throw new Error(`config-invalid: lane ${k} needs a folder path`);
+  }
+  return c;
+}
+
+const withSuffix = (name, n) => { const e = path.extname(name); return n === 1 ? name : `${name.slice(0, name.length - e.length)} (${n})${e}`; };
+const sidecarOf = file => `${file}.tags.json`;
+
+export function frontMatter(plan, title, date) {
+  const lines = ['---', `title: ${JSON.stringify(title)}`, `saved: ${date}`, `lane: ${plan.lane}`, `tags: [${plan.tags.join(', ')}]`];
+  if (plan.noIndex) lines.push('no_index: true');
+  return `${lines.join('\n')}\n---\n`;
+}
+
+// Create-only write. Returns the final path. Uses exclusive-create flags so an existing file can never be overwritten.
+export function applySave(plan, { title, file, text }) {
+  const dir = path.dirname(plan.targetPath);
+  mkdirSync(dir, { recursive: true });
+  for (let n = 1; n < 1000; n++) {
+    const target = path.join(dir, withSuffix(plan.name, n));
+    if (existsSync(target) || existsSync(sidecarOf(target))) continue;
+    try {
+      if (file) {
+        copyFileSync(file, target, constants.COPYFILE_EXCL);
+        writeFileSync(sidecarOf(target), JSON.stringify({ tags: plan.tags, lane: plan.lane, noIndex: plan.noIndex }, null, 2) + '\n', { flag: 'wx' });
+      } else {
+        writeFileSync(target, `${frontMatter(plan, title, plan.name.slice(0, 10))}\n${text}\n`, { flag: 'wx' });
+      }
+      return target;
+    } catch (e) { if (e.code === 'EEXIST') continue; throw e; }
+  }
+  throw new Error('too-many-name-clashes');
+}
+
+export function run(argv, env = process.env, out = console.log, err = console.error) {
+  let v;
+  try {
+    ({ values: v } = parseArgs({ args: argv, options: {
+      title: { type: 'string' }, file: { type: 'string' }, text: { type: 'string' }, lane: { type: 'string' }, tags: { type: 'string' },
+      config: { type: 'string' }, apply: { type: 'boolean' }, json: { type: 'boolean' }, kind: { type: 'string' }, source: { type: 'string' },
+    } }));
+  } catch (e) { err(`error: ${e.message}`); return 2; }
+  if (!v.title) { err('error: --title is required'); return 2; }
+  if (v.file && v.text !== undefined) { err('error: use --file or --text, not both'); return 2; }
+  if (v.apply && !v.file && v.text === undefined) { err('error: --apply needs --file or --text'); return 2; }
+  if (v.file && !(existsSync(v.file) && statSync(v.file).isFile())) { err('error: --file is not a readable file'); return 2; }
+  let config = null;
+  const cfgPath = v.config ?? defaultConfigPath(env);
+  if (existsSync(cfgPath) || v.apply) {
+    try { config = loadLanesConfig(cfgPath); } catch (e) { if (v.apply || v.config) { err(`error: ${e.message}. Copy lanes.example.json to ${cfgPath} and edit it.`); return 2; } }
+  }
+  const item = {
+    title: v.title, text: v.text, kind: v.kind, source: v.source, laneHint: v.lane,
+    tags: v.tags ? v.tags.split(',') : [], ext: v.file ? path.extname(v.file) : '.md',
+  };
+  let plan;
+  try { plan = planSave(item, config, () => new Date()); } catch (e) {
+    if (e instanceof SaveRefusal) { err(`refused: ${e.code}`); out(JSON.stringify({ mode: 'refused', code: e.code })); return 1; }
+    err(`error: ${e.message}`); return 2;
+  }
+  if (plan.refused) { err(`refused: ${plan.reason}`); out(JSON.stringify({ mode: 'refused', reason: plan.reason })); return 1; }
+  const result = { mode: v.apply ? 'apply' : 'dry-run', ...plan };
+  if (v.apply) {
+    if (!plan.targetPath) { err(`error: no folder for lane "${plan.lane}" in ${cfgPath}`); return 2; }
+    try { result.created = applySave(plan, { title: v.title, file: v.file, text: v.text }); } catch (e) { err(`error: ${e.code ?? e.message}`); return 2; }
+  }
+  out(v.json ? JSON.stringify(result) : [
+    `${result.mode}: lane=${plan.lane} folder=${plan.folder} reason=${plan.reason}`, `name: ${plan.name}`, `tags: ${plan.tags.join(', ')}`,
+    `target: ${result.created ?? plan.targetPath ?? '(no config: folder root unknown)'}`, plan.noIndex ? 'noIndex: true (work: never to search, library or memory)' : '',
+  ].filter(Boolean).join('\n'));
+  return 0;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) process.exitCode = run(process.argv.slice(2));

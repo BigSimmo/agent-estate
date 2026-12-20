@@ -1,0 +1,64 @@
+# Save this (plan item B16 L3) and auto-file (F151)
+
+Files a note or document into the right Drive lane with a dated name and tags. Plain Node, no installs, made-up
+data in the tests. **Default is a dry run: it prints the plan and writes nothing.**
+
+## Lanes and folders
+
+Same four lanes as the `remember` skill and the Drive map: `personal`, `work`, `projects`, `system`.
+The lane picks a sub-folder: personal and work use `Inbox`, system uses `Agent-Ops`, projects use the project folder
+(`PsychSift`, `Ward-Flow-Synthetic`, `Caring-Contacts`) or `General`. If nothing fits the item goes to personal `Inbox` with
+reason `unclear` (auto-file leaves unclear files where they are). The lane's **root** folder comes from your config.
+
+Names are `YYYY-MM-DD short title.ext` (Perth date, 60 characters of title, characters Windows and Drive reject removed).
+Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
+
+## Hard refusals
+
+- **Work stays work.** Anything marked work (`--lane work`, source WA Health or `health.wa.gov.au`, kind `work-mail` or
+  `work-attachment`) can only be saved to the work lane. Asking for another lane is refused (exit 1). Work results carry
+  `noIndex: true` (front matter `no_index: true`, or `"noIndex": true` in the sidecar): never send them to search, library or
+  memory (plan items F228, F150).
+- **Possible patient detail.** If the title or text contains MRN, UMRN, DOB, "date of birth" or "patient:", nothing is saved
+  and no lane is chosen (exit 1). The refusal message never repeats the text.
+
+## Config (outside git)
+
+JSON map of lane to folder root. Location: `SAVE_THIS_CONFIG`, else `%LOCALAPPDATA%\save-this\lanes.json` on Windows,
+else `~/.config/save-this/lanes.json`. Copy `lanes.example.json` and edit the paths. Missing config with `--apply` exits 2.
+
+## save-this.mjs
+
+```
+node save-this.mjs --title "Banana bread recipe" --text "..." [--lane x] [--tags a,b] [--kind k] [--source s] [--json]
+node save-this.mjs --title "Trip PDF" --file <path> --apply
+```
+
+`--apply` only **creates**: it copies the file, or writes a `.md` note. If the target exists it adds ` (2)`, ` (3)`...
+Nothing is deleted, moved or overwritten. Tags go in the note's front matter (`.md`) or a sidecar `<name>.tags.json`
+(`{"tags":[...],"lane":"...","noIndex":false}`) for other files. Exit codes: 0 ok, 1 refused, 2 usage or config.
+
+## auto-file.mjs (F151)
+
+```
+node auto-file.mjs --inbox <folder> --out plan.json            # step 1: write a plan, move nothing
+node auto-file.mjs --apply --plan plan.json                    # step 2: move, with an undo log
+```
+
+The plan (mode 600, it holds file names) lists from, to, lane, name, tags, reason, size and mtime for the top level of the
+folder only. Work files go only to the work lane. Patient-marker files are skipped, unclear files are left in place.
+Apply takes a stored plan only. It re-checks every source (exists, same size and mtime), refuses existing targets, and
+re-decides each lane from the file name so an edited plan cannot move a work file elsewhere. One bad entry refuses the
+whole plan. Moves use `../file-tidy/safe-file-action.mjs` (same volume only, never overwrites, journal written first).
+
+**Undo:** `node ../file-tidy/safe-file-action.mjs undo plan.json.undo.jsonl --apply`
+
+## Cloud agents with only a Drive connector
+
+They cannot run these scripts on the PC. Run `save-this.mjs --json` (a dry run, so no config is needed) on any machine or
+work out the same fields by hand: `lane`, `folder`, `name`, `tags`, `noIndex`. Then create the file with the Drive connector
+in that lane's folder, using that name, and put the tags in the note's front matter or a `.tags.json` file beside it.
+Same rules by hand: never put work in a non-work lane, never save anything with possible patient detail, never overwrite
+(add ` (2)`), never delete.
+
+Tests: `node --test pc/scripts/save-this/test-save-this.mjs`
