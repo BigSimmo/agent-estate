@@ -2229,3 +2229,32 @@ test('queued hold: the sweeper comment never contains the takeover marker', asyn
   assert.ok(comment);
   assert.doesNotMatch(comment[2].body, QUEUED_HOLD_MARKER);
 });
+
+test('spend meter still publishes when an agent has marked the standing hub issue done', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const hub = { id: 'hub', identifier: 'JOSA-770', title: 'Automation Hub', status: 'done', projectId: 'ops' };
+  const { options, requests } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': hub,
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved', latestRevisionId: 'r1' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, undefined);
+  assert.equal(typeof report.spendSummary, 'string');
+  assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
+});
+
+test('spend meter refuses a fetched issue that is not the verified hub', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [daily],
+    '/api/issues/hub': { id: 'hub', identifier: 'JOSA-999', status: 'done', projectId: 'ops' },
+    '/api/issues/daily/documents/morning-brief-2026-12-20': { body: 'already saved' },
+  });
+  const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
+    spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
+  assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
+});

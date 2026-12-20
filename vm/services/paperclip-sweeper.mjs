@@ -2017,7 +2017,13 @@ export async function sweepOnce(options = {}) {
   const spendIssueId = options.spendIssueId ?? process.env.PAPERCLIP_SPEND_HUB_ISSUE_ID;
   if (spendIssueId && projectId && (writerKey || dryRun) && hour >= 7 && state.lastSpendDate !== todayAwst) {
     try {
-      const hub = issues.find(issue => issue.id === spendIssueId && issue.identifier === 'JOSA-770' && issue.projectId === projectId);
+      // The hub is a standing record, but an agent can mark it done; look it up by id so a closed hub still publishes.
+      const isHub = issue => issue?.id === spendIssueId && issue.identifier === 'JOSA-770' && issue.projectId === projectId;
+      let hub = issues.find(isHub);
+      if (!hub) {
+        const fetched = await call('GET', `/api/issues/${encodeURIComponent(spendIssueId)}`).catch(() => null);
+        if (fetched?.statusCode === 200 && isHub(fetched.json)) hub = fetched.json;
+      }
       if (!hub) throw new Error('Spend meter requires the verified Automation Hub issue');
       const meter = await collectSpend(nowMs, options.spendReaders ?? spendReaders(), options.spendFetch);
       const summary = await publishSpend({ call, companyPath, issueId: hub.id, projectId, meter, dryRun });
