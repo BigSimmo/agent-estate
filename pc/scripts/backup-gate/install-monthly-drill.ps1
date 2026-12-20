@@ -14,11 +14,21 @@ param(
   [switch]$WhatIf,
   [switch]$Install,
   [switch]$Undo,
-  [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA 'estate-drill\drill.json'),
-  [string]$ReceiptDir = (Join-Path $env:LOCALAPPDATA 'estate-drill\receipts'),
-  [string]$RepoPath = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+  [string]$ConfigPath,
+  [string]$ReceiptDir,
+  [string]$RepoPath
 )
 $ErrorActionPreference = 'Stop'
+# Defaults are computed here, not in the param block: Windows PowerShell 5.1 can leave $PSScriptRoot empty or fail to
+# resolve it while defaults are bound, which broke the default -WhatIf preview unless -RepoPath was given.
+# Only 5.1-compatible syntax below (no ??, ?:, ?., -Parallel).
+$here = $PSScriptRoot
+if ([string]::IsNullOrEmpty($here)) { $here = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if ([string]::IsNullOrEmpty($RepoPath)) { $RepoPath = [System.IO.Path]::GetFullPath((Join-Path $here '..\..\..')) }
+$dataRoot = $env:LOCALAPPDATA
+if ([string]::IsNullOrEmpty($dataRoot)) { $dataRoot = Join-Path $env:USERPROFILE 'AppData\Local' }
+if ([string]::IsNullOrEmpty($ConfigPath)) { $ConfigPath = Join-Path $dataRoot 'estate-drill\drill.json' }
+if ([string]::IsNullOrEmpty($ReceiptDir)) { $ReceiptDir = Join-Path $dataRoot 'estate-drill\receipts' }
 $TaskName = 'Estate monthly real restore drill'
 $Wrapper  = Join-Path $RepoPath 'pc\scripts\backup-gate\monthly-drill-wrapper.ps1'
 
@@ -87,7 +97,7 @@ if ($WhatIf) {
   Write-Host "  Limits    : stop after 30 minutes; if already running, skip the new start"
   Write-Host "  Command   : powershell.exe $arguments"
   Write-Host "  Wrapper   : runs: agentvault run -- node <repo>\pc\scripts\backup-gate\real-drill.mjs --config <config> --apply --post https://edge.joshsimpson.me/api/backup-gate --out <receipts>\real-drill-<time>-<guid>.json"
-  Write-Host "  Config    : $ConfigPath (exists: $(Test-Path -LiteralPath $ConfigPath))"
+  Write-Host "  Config    : $ConfigPath (exists: $(Test-Path -LiteralPath $ConfigPath)); keys: paperclip, hermes, openclaw (or ocenc as a list), browsernode, wardflow"
   Write-Host "  Receipts  : $ReceiptDir"
   Write-Host "  Task exists already: $([bool]$existing)"
   Write-Host "Run with -Install to register it."

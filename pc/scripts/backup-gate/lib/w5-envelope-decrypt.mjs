@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { normalizePem } from './pem.mjs';
 
 const BLOCK = 1024 * 1024;
 const HEADER_LIMIT = 64 * 1024;
@@ -140,7 +141,7 @@ export function restoreW5Envelope(file, output, privateKeyPem) {
       : prefix.subarray(4, 4 + LANEF_MAGIC.length).equals(LANEF_MAGIC) ? restoreLanef : null;
     if (!format) return 0;
 
-    const key = crypto.createPrivateKey(privateKeyPem);
+    const key = crypto.createPrivateKey(normalizePem(privateKeyPem));
     const publicDer = crypto.createPublicKey(key).export({ type: 'spki', format: 'der' });
     const fingerprint = crypto.createHash('sha256').update(publicDer).digest();
     const hash = crypto.createHash('sha256');
