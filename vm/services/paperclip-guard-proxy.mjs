@@ -417,9 +417,6 @@ export function createGuardProxyServer(userOptions = {}) {
     agentReopen: userOptions.agentReopen ?? switchOn(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
     // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
     uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
-    // PAPERCLIP_GUARD_UPLOAD_METADATA_ONLY=1 also lets through files whose content cannot be read (images, archives,
-    // encrypted or font-encoded PDFs) after scanning only their names and form fields. Off by default.
-    uploadMetadataOnly: userOptions.uploadMetadataOnly ?? (process.env.PAPERCLIP_GUARD_UPLOAD_METADATA_ONLY === '1'),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
@@ -833,7 +830,6 @@ export function createGuardProxyServer(userOptions = {}) {
           rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'], pathname,
           urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '',
           disposition: String(req.headers['content-disposition'] || ''),
-          metadataOnly: opts.uploadMetadataOnly,
           checkers: { checkSecrets, redactObjectPatientData, checkPaperclipPhi },
         });
         if (!verdict.ok) {

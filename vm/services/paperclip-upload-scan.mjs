@@ -151,7 +151,7 @@ function classifyFile({ filename, contentType, body }) {
  * @returns {{ok: true, scanned: string} | {ok: false, error: string, message: string, reasons?: string[]}}
  */
 export function scanUploadBody({
-  rawBody, contentType, contentEncoding, pathname, urlFilename, disposition, metadataOnly, checkers,
+  rawBody, contentType, contentEncoding, pathname, urlFilename, disposition, checkers,
 }) {
   const refuse = (error, message, reasons) => ({ ok: false, error, message, reasons });
   if (contentEncoding && String(contentEncoding).toLowerCase() !== 'identity') {
@@ -188,7 +188,8 @@ export function scanUploadBody({
       if (pdf.opaque) reasons.push(pdf.reason);
     } else reasons.push('content_not_readable');
   }
-  if (reasons.length && !metadataOnly) {
+  // Unreadable content is always refused: only scanned content is let through (G32).
+  if (reasons.length) {
     return refuse('attachment_unscannable', 'The upload holds content the filter cannot read, so it is refused', [...new Set(reasons)]);
   }
 
@@ -205,5 +206,5 @@ export function scanUploadBody({
   }
   const phi = checkers.checkPaperclipPhi(payload);
   if (phi.blocked) return refuse('phi_blocked', 'The upload appears to contain patient details', phi.reasons);
-  return { ok: true, scanned: reasons.length ? 'metadata-only' : 'content' };
+  return { ok: true, scanned: 'content' };
 }

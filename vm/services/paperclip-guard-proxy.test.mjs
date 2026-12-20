@@ -885,10 +885,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await send(Buffer.from('%PDF-1.4\n/Encrypt 1 0 R\n'), 'application/pdf')).status, 422);
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /FlateDecode >>\nstream\nnot zlib\nendstream'), 'application/pdf')).status, 422);
   assert.equal(received.length, before, 'refused uploads never reach upstream');
-  // Off-switch and metadata-only option.
+  // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
   const off = await make({ uploads: false });
   assert.equal((await off(clean, 'application/pdf')).status, 422);
   assert.equal((await (await off(clean, 'application/pdf')).json()).error, 'attachment_upload_blocked');
   const meta = await make({ uploadMetadataOnly: true });
-  assert.equal((await meta(img, imgType)).status, 200);
+  assert.equal((await meta(img, imgType)).status, 422);
 });

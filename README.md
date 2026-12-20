@@ -140,7 +140,7 @@ the issue to `in_progress` for that run, and the run report set it back to `bloc
   Attachment uploads (G32): PDF, text and multipart files are scanned (text, PDF text and file names) with the shared
   secret and patient filters and forwarded untouched; patient details, secrets, or content that cannot be read
   (images, encrypted/glyph-font PDFs, archives) are refused with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
-  refusal; `PAPERCLIP_GUARD_UPLOAD_METADATA_ONLY=1` additionally lets unreadable files through on a name-only scan. Refusals are HTTP 409
+  refusal; there is no name-only exception for unreadable files. Status-change refusals are HTTP 409
   `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
   change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
 - **Run reports** (`pc/adapters/paperclip-run-helper.mjs` `reportRunResult`): before writing `blocked`, `done` or
