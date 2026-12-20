@@ -429,8 +429,17 @@ test('sign-in requests (OAuth token, renewal, revoke and board login) reach Pape
   assert.equal(await send('/mcp/oauth/token', { body: 'a'.repeat(16 * 1024 + 1) }), 415);
   assert.deepEqual(seen, []);
 
-  const grants = ['grant_type=authorization_code&code=made-up&code_verifier=made-up', 'token=made-up&token_type_hint=refresh_token'];
-  for (const body of grants) assert.equal(await send('/mcp/oauth/token', { body }), 200, body);
+  for (const body of [
+    'grant_type=authorization_code&code=made-up&code_verifier=made-up&client_id=made-up&redirect_uri=https%3A%2F%2Fexample.invalid%2Fcb&resource=https%3A%2F%2Fexample.invalid%2Fmcp',
+    'grant_type=refresh_token&refresh_token=made-up&scope=paperclip%3Aread+paperclip%3Awrite+offline_access',
+    'token=made-up&token_type_hint=refresh_token&client_id=made-up',
+  ]) assert.equal(await send('/mcp/oauth/token', { body }), 200, body);
+  seen.length = 0;
+  for (const body of [
+    'code=made-up&note=x', 'code=made-up&code=again', 'code=two+words', 'code=two%20words', 'scope=free+text+here',
+    'code=caf%C3%A9', `code=${'a'.repeat(4097)}`, '&',
+  ]) assert.equal(await send('/mcp/runner/oauth/token', { body }), 415, body.slice(0, 40));
+  assert.deepEqual(seen, []);
 
   // Board login: the password must arrive unchanged, and only the login form's own fields may travel with it.
   const loginUrl = '/api/auth/sign-in/email';
@@ -441,6 +450,10 @@ test('sign-in requests (OAuth token, renewal, revoke and board login) reach Pape
     assert.equal(await send(loginUrl, { type: json, body: JSON.stringify(body) }), 200);
     assert.deepEqual(JSON.parse(seen[0].body), body);
   }
+  seen.length = 0;
+  const doubled = JSON.stringify(login).replace('{', '{"email":"hidden free text",');
+  assert.equal(await send(loginUrl, { type: json, body: doubled }), 200);
+  assert.ok(!seen[0].body.includes('hidden'), 'a duplicate key does not carry text through');
   seen.length = 0;
   for (const [path, body] of [
     [loginUrl, { ...login, note: 'extra' }],
