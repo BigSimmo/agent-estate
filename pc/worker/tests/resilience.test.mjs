@@ -249,3 +249,17 @@ test("bounded output keeps head and tail with a truncation marker", async () => 
   assert.ok(res.stdout.length < 600_000);
   assert.match(res.stdout, /\[truncated/);
 });
+
+test("first loser wins: a freeze stays frozen when the expiry timer fires later, and the cloud relay is awaited", async () => {
+  const expiresAt = Date.now() + 700;
+  const f = heartbeatFixture((n) => (n === 1 ? receipt(expiresAt) : receipt(expiresAt)));
+  const freezeDir = f.worker.freezeDir;
+  const out = await f.worker.pollOnce({ runnerOverride: async ({ abortSignal }) => {
+    writeFileSync(path.join(freezeDir, "ESTOP"), JSON.stringify({ active: true }));
+    while (!abortSignal.aborted) await delay(5);
+    while (Date.now() < expiresAt + 100) await delay(10); // the expiry timer fires after the freeze
+    return { exitCode: 143 };
+  } });
+  assert.equal(out.status, "frozen");
+  assert.notEqual(out.cloudEstop, undefined, "freezeRelay was awaited");
+});

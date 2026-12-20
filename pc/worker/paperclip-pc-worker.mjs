@@ -278,7 +278,8 @@ function readLockFile(lockPath) {
  * Single-instance lock. The file is created atomically (content written to a temp file, then
  * hard-linked to the lock path, which fails if it exists), holding {pid, startedAt}. A live holder
  * whose lock file is being refreshed means another worker is running. A dead holder, or a live pid
- * whose lock mtime is older than 5 minutes (pid reuse), is stale. An unparsable lock younger than
+ * whose lock mtime is older than 5 minutes (pid reuse), is stale.
+ * (mtime staleness is best-effort across long sleep/Modern Standby, >5 min.) An unparsable lock younger than
  * 30 s is treated as held (its creator may still be writing). A stale lock is moved aside only if
  * its content is unchanged since it was read, then creation is retried.
  */
@@ -1139,6 +1140,7 @@ export class PaperclipPcWorker {
     let expiryTimer;
     const expired = { status: null, reason: "lease_expired" };
     const loseLease = (failure) => {
+      if (abortController.signal.aborted) return; // first caller wins: a later expiry must not overwrite a freeze
       leaseLoss = failure;
       abortController.abort();
     };
