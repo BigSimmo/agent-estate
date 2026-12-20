@@ -205,6 +205,12 @@ test("explicit proof does not bypass open, missing or ambiguous dependency data"
     [makeBaseIssue(), { children: { body: { children: [], hasMore: true } } }],
     [makeBaseIssue(), { children: { body: { children: [], nextPage: 2 } } }],
     [makeBaseIssue(), { children: { body: [{ id: "child" }] } }],
+    // The open-only query should never return a closed or malformed row; if it does, hold.
+    [makeBaseIssue(), { children: { body: [{ id: "child", status: "cancelled" }] } }],
+    [makeBaseIssue(), { children: { body: [{ id: "x y", status: "done" }] } }],
+    [makeBaseIssue(), { children: { body: [null] } }],
+    [makeBaseIssue(), { children: { status: 404 } }],
+    [makeBaseIssue(), { children: { body: null } }],
     [makeBaseIssue({ blockedBy: undefined }), {}],
     [makeBaseIssue({ blockedBy: [{}] }), {}],
     [makeBaseIssue({ blockedBy: ["dependency"] }), { blocker: { id: "dependency", companyId: COMPANY_ID, status: "blocked" } }],
@@ -244,10 +250,10 @@ test("OpenClaw and Codex summaries need assignment proof, not gateway or exit su
   }
 });
 
-test("terminal children and blockers preserve a legitimate linked close", async () => {
+test("no open children and terminal blockers preserve a legitimate linked close", async () => {
   const issue = makeBaseIssue({ blockedBy: ["dependency"] });
   await withMockPaperclip(completionHandler(issue, {
-    children: { body: [{ id: "child", status: "cancelled" }] },
+    children: { body: [] },
     blocker: { id: "dependency", companyId: COMPANY_ID, status: "done" },
   }), async (requests) => {
     await reportRunResult(issue, PROOF, "done");

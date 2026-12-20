@@ -1646,7 +1646,8 @@ async function dependencyHold(route, issue, ids) {
     `?view=rows&parentIds=${encodeURIComponent(issue.id)}&status=backlog,todo,in_progress,in_review,blocked`) : { ok: false };
   const children = result.body;
   if (!result.ok || !Array.isArray(children)) return "Could not verify all child issues.";
-  if (children.some((item) => !item?.id || !closedDependency(item))) return "A child issue is outstanding or unverified.";
+  // The query asks for open children only, so any row at all (even one shown as closed or malformed) holds the close.
+  if (children.length) return "A child issue is outstanding or unverified.";
   if (!ids) return "Could not verify the blocker list.";
   const blockers = await Promise.all(ids.map((id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`)));
   if (blockers.some(({ ok, body: item }, i) => !ok || item?.id !== ids[i] || item.companyId !== issue.companyId ||
