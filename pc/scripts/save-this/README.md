@@ -65,10 +65,10 @@ inside or equal to any lane root). It re-checks every source (sits directly in t
 or folder, same size and mtime), refuses existing targets, re-decides each lane from the file name, and requires `to` to
 match the recomputed target apart from a ` (n)` suffix, so an edited plan cannot move a work file elsewhere. One bad entry refuses the
 whole plan, and at most 50 files go per apply. Each file is then **published from the exact screened bytes** with
-exclusive create (never an overwrite, never a rename of the live source), its sidecar is written, and the source is
-removed only if it still hashes to the screened digest (otherwise it stays in the inbox, reported as
-`source-changed-after-screen`). Every step is logged to a **fresh journal** (default `plan.json.undo.jsonl`; an
-existing journal is refused, so one undo never touches another apply's files).
+exclusive create (never an overwrite), its sidecar is written, and the source is **never deleted**: it is renamed into
+a fresh `<inbox>/.filed/<apply>/` folder (plan ignores dot folders), so a newer revision saved meanwhile is kept too.
+Every step is logged to a journal **reserved with exclusive create** (default `plan.json.undo.jsonl`; an existing one
+is refused, so two applies never share a journal).
 
 **Content check:** for text-like files in the inbox (same extension list and 5 MB limit as above) the plan reads the content
 and skips the file with reason `possible patient detail` on a marker (or `too large to check for patient detail`). Other
@@ -82,9 +82,10 @@ and its hash are recorded in the journal.
 
 **Undo** (a dry run unless `--apply` is given):
 `node auto-file.mjs --undo plan.json.undo.jsonl --inbox <same inbox> --config <lanes.json> --apply` (`--config` is required)
-Newest first, it checks each source path is directly in the inbox and each published copy is inside a lane root and
-still matches its recorded sha256 (else `target-changed`, left alone). It writes the copy back to the source path if
-that path is free (never overwriting), removes the copy, and removes the sidecar only if unchanged (an edited one is kept).
+Newest first, it touches only artifacts the journal records as created by that apply (others: `not-created-by-this-apply`).
+It checks each published copy is inside a lane root and still matches its recorded sha256 (else `target-changed`, left
+alone), renames the archived source back if the inbox path is free (or writes the copy there; never overwriting; an
+occupied path keeps both the new file and the archive), removes the copy, and removes the sidecar only if unchanged.
 
 ## Cloud agents with only a Drive connector
 

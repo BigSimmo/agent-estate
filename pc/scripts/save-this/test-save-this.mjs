@@ -632,3 +632,39 @@ test('auto-file undo requires an explicit --config', () => {
   const r = cli(AUTO, ['--undo', journal, '--inbox', s.inbox, '--apply'], s.env); // SAVE_THIS_CONFIG is set, but not enough
   assert.equal(r.status, 2); assert.match(r.stderr, /--config/);
 });
+
+test('auto-file undo never deletes artifacts the apply did not create (publish refused, identical bytes elsewhere)', () => {
+  const s = inboxSetup();
+  const to = join(s.lanes.personal, 'other filing.txt');
+  writeFileSync(to, 'AAA'); writeFileSync(`${to}.tags.json`, '{}');
+  const from = join(s.inbox, 'banana bread recipe.txt');
+  const shaOf = b => createHash('sha256').update(b).digest('hex');
+  const journal = join(s.root, 'crafted.jsonl');
+  writeFileSync(journal, [
+    { seq: 0, status: 'intent', from, to, sha256: shaOf('AAA'), sidecar: `${to}.tags.json`, sidecarSha256: shaOf('{}') },
+    { seq: 0, status: 'refused', reason: 'publish-failed:EEXIST' },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  const r = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).results[0].reason, 'not-created-by-this-apply');
+  assert.ok(existsSync(to)); assert.ok(existsSync(`${to}.tags.json`)); assert.ok(existsSync(from));
+});
+
+test('auto-file never deletes an inbox file: the source is archived under .filed, and a newer revision saved later survives undo', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const filed = join(s.inbox, '.filed'); assert.ok(existsSync(filed));
+  const archiveDir = join(filed, readdirSync(filed)[0]);
+  assert.ok(existsSync(join(archiveDir, 'banana bread recipe.txt')));
+  writeFileSync(ban.from, 'NEWER REVISION'); // user saves a new copy at the old inbox path
+  const u = cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
+  assert.equal(u.status, 0, u.stderr);
+  assert.equal(readFileSync(ban.from, 'utf8'), 'NEWER REVISION');
+  assert.ok(existsSync(join(archiveDir, 'banana bread recipe.txt'))); // original kept, not deleted
+  assert.ok(!existsSync(ban.to));
+  // a second plan ignores the .filed folder
+  cli(AUTO, ['--inbox', s.inbox, '--out', join(s.root, 'plan2.json')], s.env);
+  assert.ok(!JSON.parse(readFileSync(join(s.root, 'plan2.json'), 'utf8')).entries.some(x => x.from.includes('.filed')));
+});
