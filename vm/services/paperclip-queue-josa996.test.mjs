@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
@@ -299,4 +299,57 @@ test('with every PC slot busy, a scan makes no board reads', async () => {
     assert.equal((await poll('pc-key')).json.lease, null);
     assert.deepEqual(ctl.hits, []);
   });
+});
+
+test('unclaimed queued runs log one skip summary per window, with counts only', async () => {
+  const lines = [];
+  await harness({ maxPcGlobalWip: 1, log: (l) => lines.push(l) }, async ({ register, poll, clock }) => {
+    for (const id of ['s-1', 's-2', 's-3']) await register('codex', id);
+    assert.equal((await poll('pc-key')).json.lease.agentSlug, 'codex');
+    assert.deepEqual(lines, [], 'nothing skipped yet');
+    await poll('pc-key');
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^\[sidecar\] unclaimed queued=2 reasons=\{wip_pc_global_limit:2\} activePc=1\/1$/);
+    await poll('pc-key');
+    await poll('pc-key');
+    assert.equal(lines.length, 1, 'rate limited inside the 60 s window');
+    clock.now += 61_000;
+    await poll('pc-key');
+    assert.equal(lines.length, 2, 'next window logs again');
+    assert.doesNotMatch(lines.join('\n'), /s-[123]|task-/, 'no run or task ids in the log');
+  });
+});
+
+test('queue budgets survive a restart on the same state file, and a corrupt file is tolerated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-qw-'));
+  const stateFile = join(dir, 'leases.json');
+  const waitsFile = `${stateFile}.queue-waits.json`;
+  try {
+    await harness({ stateFile }, async ({ register, poll, clock }) => {
+      for (let i = 1; i <= 4; i++) {
+        await register('codex', `r-${i}`, 'task-persist');
+        clock.now += 121_000;
+        await poll('cloud-key');
+      }
+    });
+    const saved = JSON.parse(readFileSync(waitsFile, 'utf8'));
+    assert.equal(saved.length, 1);
+    assert.ok(saved[0][1].queuedMs >= 8 * 60_000);
+    // Restart: the fifth attempt only has the remaining ~2 min, so it exceeds the cap rather than getting 30 fresh min.
+    await harness({ stateFile }, async ({ register, poll, status, clock }) => {
+      await register('codex', 'r-5', 'task-persist');
+      clock.now += 121_000;
+      await poll('cloud-key');
+      assert.equal((await status('codex', 'r-5')).json.reason, 'queue_wait_exceeded');
+    });
+    writeFileSync(waitsFile, '{not json');
+    const lines = [];
+    await harness({ stateFile, log: (l) => lines.push(l) }, async ({ register, status }) => {
+      assert.equal((await register('codex', 'c-1', 'task-persist')).status, 202);
+      assert.equal((await status('codex', 'c-1')).json.status, 'queued');
+    });
+    assert.equal(lines.filter((l) => /queue-waits file corrupt/.test(l)).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

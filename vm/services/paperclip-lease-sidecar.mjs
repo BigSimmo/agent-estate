@@ -528,6 +528,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // When on, the sidecar no longer self-claims todo issues (the server's run owns the checkout).
     remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
     verifyRunToken: userOptions.verifyRunToken ?? null,
+    log: userOptions.log ?? ((line) => console.log(line)),
+    skipLogIntervalMs: userOptions.skipLogIntervalMs ?? 60_000,
+    queueWaitsFlushMs: userOptions.queueWaitsFlushMs ?? 5000,
   };
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
   const preferRecovery = new Set();
@@ -538,6 +541,77 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // queuedMs is the time the task's runs spent *queued* (gaps between attempts do not count); alertedAt is set
   // only once Paperclip confirmed the alert task, alertPending/alertAmbiguous track an unconfirmed post.
   const queueWaits = new Map();
+  // Skip reasons for queued remote runs left unclaimed by a scan. Counts only (no ids); logged at most once per window.
+  let skipWindow = {};
+  let lastSkipLogAt = 0;
+  let lastSkipReasons = { at: null, counts: {} };
+  let scanSkips = {};
+  const noteSkip = (reason) => {
+    scanSkips[reason] = (scanSkips[reason] || 0) + 1;
+    skipWindow[reason] = (skipWindow[reason] || 0) + 1;
+  };
+  function emitSkipSummary(now = opts.nowFn()) {
+    if (Object.keys(scanSkips).length) lastSkipReasons = { at: now, counts: { ...scanSkips } };
+    scanSkips = {};
+    if (!Object.keys(skipWindow).length || now - lastSkipLogAt < opts.skipLogIntervalMs) return;
+    lastSkipLogAt = now;
+    const queued = [...remoteRuns.values()].filter((r) => r.status === 'queued').length;
+    const activePc = Object.values(store.state.activeLeases)
+      .filter((l) => (l.workerProfile || 'pc') === 'pc' && !opts.cloudAgents.has(l.agentSlug)).length;
+    const counts = skipWindow;
+    skipWindow = {};
+    try {
+      opts.log(`[sidecar] unclaimed queued=${queued} reasons=${JSON.stringify(counts).replace(/"/g, '')} activePc=${activePc}/${opts.maxPcGlobalWip}`);
+    } catch { /* logging must never break a scan */ }
+  }
+  // Queue budgets survive a restart: a small JSON file beside the state file, written at most every 5 s on change.
+  const queueWaitsFile = opts.stateFile?.trim() ? `${opts.stateFile}.queue-waits.json` : null;
+  let queueWaitsWritten = null;
+  let queueWaitsLastWriteAt = 0;
+  let queueWaitsTimer = null;
+  function flushQueueWaits() {
+    clearTimeout(queueWaitsTimer);
+    queueWaitsTimer = null;
+    if (!queueWaitsFile) return;
+    const body = JSON.stringify([...queueWaits]);
+    if (body === queueWaitsWritten) return;
+    try {
+      const tmp = `${queueWaitsFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, body);
+      renameSync(tmp, queueWaitsFile);
+      queueWaitsWritten = body;
+      queueWaitsLastWriteAt = Date.now();
+    } catch (err) {
+      opts.log(`[sidecar] queue-waits write failed: ${err.code || 'error'}`);
+    }
+  }
+  function persistQueueWaits() {
+    if (!queueWaitsFile || queueWaitsTimer) return;
+    const wait = opts.queueWaitsFlushMs - (Date.now() - queueWaitsLastWriteAt);
+    if (wait <= 0) return flushQueueWaits();
+    queueWaitsTimer = setTimeout(flushQueueWaits, wait);
+    queueWaitsTimer.unref?.();
+  }
+  function loadQueueWaits() {
+    if (!queueWaitsFile) return;
+    let raw;
+    try { raw = readFileSync(queueWaitsFile, 'utf8'); } catch (err) {
+      if (err.code !== 'ENOENT') opts.log('[sidecar] queue-waits file unreadable; starting empty');
+      return;
+    }
+    try {
+      const entries = JSON.parse(raw);
+      if (!Array.isArray(entries)) throw new Error('shape');
+      for (const [key, w] of entries) {
+        if (typeof key !== 'string' || !w || typeof w.firstQueuedAt !== 'number' || typeof w.queuedMs !== 'number') continue;
+        // An unconfirmed alert post did not survive the restart: let the next attempt reconcile and retry it.
+        queueWaits.set(key, { ...w, alertPending: false });
+      }
+      queueWaitsWritten = raw;
+    } catch {
+      opts.log('[sidecar] queue-waits file corrupt; starting empty');
+    }
+  }
   const shutdown = new AbortController();
   let pollFence = new AbortController();
   const terminalRunStatuses = new Set(['done', 'failed', 'cancelled']);
@@ -558,6 +632,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // When the allowance ran out: the fail-fast hold runs from here if the alert is never confirmed.
     if (rec.queueWait.queuedMs >= opts.maxQueueWaitMs) rec.queueWait.exhaustedAt ??= end;
     rec.queuedAt = null;
+    persistQueueWaits();
   }
 
   function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
@@ -576,7 +651,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const last = Math.max(w.alertedAt ?? 0, w.touchedAt ?? w.firstQueuedAt);
       if (now - last > opts.queueAlertHoldMs + opts.maxQueueWaitMs) queueWaits.delete(key);
     }
+    persistQueueWaits();
   }
+  loadQueueWaits();
+  pruneQueueWaits(opts.nowFn());
 
   // Raise exactly one task per held queue wait. The hold (alertedAt) starts only when Paperclip confirms the
   // task; a failed post leaves it unset so the next attempt retries, and an ambiguous outcome (timeout, reset,
@@ -599,7 +677,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       priority: 'high',
     };
     const base = `/api/companies/${encodeURIComponent(opts.companyId)}/issues`;
-    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; };
+    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; persistQueueWaits(); };
     (async () => {
       if (w.alertAmbiguous) {
         const found = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
@@ -614,10 +692,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
           { ...automationHeaders(), 'content-type': 'application/json' }, body);
       } catch (e) {
         w.alertAmbiguous = true; // the request may have been processed before the connection failed
+        persistQueueWaits();
         throw e;
       }
       if (r && r.statusCode < 300) return confirm();
-      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) w.alertAmbiguous = true;
+      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) { w.alertAmbiguous = true; persistQueueWaits(); }
       throw new Error(`HTTP ${r?.statusCode}`);
     })()
       .catch((e) => process.stderr.write(`[lease-sidecar] queue alert not confirmed, will retry on the next attempt (${e?.message || 'request failed'})\n`))
@@ -1102,17 +1181,19 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // One roster read per scan, not one per queued run (20 Dec: per-run re-reads of agents, runs and issues
       // multiplied Paperclip load ~15x while runs were queueing).
       let roster;
+      scanSkips = {};
       const projectReads = new Map(); // One project read per scan per project, not per queued run.
       for (const rec of [...remoteRuns.values()].sort((a,b) => rank(a) - rank(b))) {
         checkPoll();
         expireQueued(rec, opts.nowFn());
         if (rec.status !== 'queued') continue;
         // A run whose board state was not ready is re-read at most every candidateRecheckMs.
-        if (rec.notReadyUntil && opts.nowFn() < rec.notReadyUntil) continue;
+        if (rec.notReadyUntil && opts.nowFn() < rec.notReadyUntil) { noteSkip('board_not_ready'); continue; }
         if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
         if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
         if (rec.agentSlug === 'claude-desktop') continue;
-        if (!canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile).ok) continue;
+        const preWip = canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile);
+        if (!preWip.ok) { noteSkip(preWip.reason); continue; }
         const lookupSignal = AbortSignal.any([signal, rec.queueFence.signal]);
         if (roster === undefined) {
           const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`, signal);
@@ -1123,7 +1204,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         // 'error' is allowed: Paperclip marks an agent 'error' after one failed run but still queues its next
         // run, and refusing it here kept the agent stuck (each unclaimed run failed again). Paused, terminated
         // and pending-approval agents stay skipped.
-        if (!agent || !['running','idle','active','error'].includes(agent.status)) continue;
+        if (!agent || !['running','idle','active','error'].includes(agent.status)) { noteSkip('agent_not_ready'); continue; }
         checkPoll();
         if (rec.status !== 'queued') continue;
         const candidate = { ...rec, env: { ...rec.env } };
@@ -1131,6 +1212,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         checkPoll();
         if (!issue?.projectId) {
           rec.notReadyUntil = opts.nowFn() + opts.candidateRecheckMs;
+          noteSkip('board_not_ready');
           continue;
         }
         const projectId = issue.projectId;
@@ -1145,9 +1227,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         expireQueued(rec, claimedAt);
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
         const { resources, folderUnknown } = workspaceResources(project && typeof project === 'object' ? project : null, issue);
-        if (store.hasActiveIssueLease(issue.id, claimedAt) ||
-            !canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
-              agentFilterSlug, claimedAt, profile).ok) continue;
+        if (store.hasActiveIssueLease(issue.id, claimedAt)) { noteSkip('issue_lease_held'); continue; }
+        const fullWip = canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
+          agentFilterSlug, claimedAt, profile);
+        if (!fullWip.ok) { noteSkip(fullWip.reason); continue; }
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,
@@ -1160,14 +1243,17 @@ export function createLeaseSidecarServer(userOptions = {}) {
         store.addLease(lease);
         queueWaits.delete(queueKey(rec));
         if (rec.issueId !== issue.id) queueWaits.delete(issue.id);
+        persistQueueWaits();
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
         delete rec.env;
         candidate.env.PAPERCLIP_TASK_ID = issue.id;
+        emitSkipSummary();
         return { ok:true, lease:{...lease, runEnv:candidate.env}, issue };
       }
+      emitSkipSummary();
       // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
       if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
       // No PC slot free (and no cloud lane seat a PC scan could use): the todo/wakeup reads could not lead to a claim.
@@ -1409,6 +1495,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             if (!wait || (heldSince != null && queuedAt - heldSince >= opts.queueAlertHoldMs)) {
               wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, exhaustedAt: null, alertedAt: null, alertPending: false, alertAmbiguous: false };
               queueWaits.set(waitKey, wait);
+              persistQueueWaits();
             }
             const rec = {
               runId, agentId: ident.agentId, agentSlug,
@@ -1537,6 +1624,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         res.setHeader('Cache-Control', 'no-store');
         return sendJson(res, 200, {
           ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts,
+          lastSkipReasons: { ...lastSkipReasons, counts: { ...lastSkipReasons.counts } },
           sidecarIdle: inFlightAdmissions === 0 && !bootReconciliationPending && Object.values(counts).every((n) => n === 0),
         });
       }
@@ -1768,6 +1856,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     for (const rec of remoteRuns.values()) {
       if (rec.status === 'queued') stopRun(rec, 'failed', 1, null, 'sidecar shutting down before claim');
     }
+    flushQueueWaits();
     return close((err) => {
       store.runLedger?.db.close();
       store.runLedger = null;

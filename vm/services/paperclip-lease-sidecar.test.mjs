@@ -1025,7 +1025,7 @@ test('drain distinguishes queued, leased and terminal results before the shim re
       assert.deepEqual(json, {
         ok: true, admission: 'unknown', inFlightAdmissions: 0, bootReconciliationPending: false,
         queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0,
-        sidecarIdle: false, ...expected,
+        sidecarIdle: false, lastSkipReasons: { at: null, counts: {} }, ...expected,
       });
     };
     await snapshot({ sidecarIdle: true });
