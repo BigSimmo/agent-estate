@@ -2294,3 +2294,21 @@ test('spend meter fails closed when the hub lookup returns 404', async (t) => {
   assert.equal(report.spendError, 'Spend meter requires the verified Automation Hub issue');
   assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
 });
+
+test('self-polling agent (claude-duet) is never re-woken or reassigned while idle between polls; escalates at 24h', async () => {
+  const { classifyStaleIssue, SELF_POLLING_AGENT_NAMES } = await import('./paperclip-sweeper.mjs');
+  assert.equal(SELF_POLLING_AGENT_NAMES.has('claude-duet'), true);
+  const now = Date.parse('2026-12-20T07:00:00Z');
+  const agents = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'idle' }]);
+  const base = { id: 'd1', identifier: 'JOSA-901', status: 'todo', projectId: 'proj-1', assigneeAgentId: 'ag-duet' };
+  const at = (h) => new Date(now - h * 3600_000).toISOString();
+  const opts = { stuckReassignEnabled: true };
+  // Overnight gap (9h) with reassign writes enabled: no rewake, no reassign.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: at(2) }, agents, now, {}, new Map(), opts), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'in_progress', updatedAt: at(9) }, agents, now, {}, new Map(), opts), { action: null });
+  // 24h untouched: escalate to Josh, still no reassign.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: at(24) }, agents, now, {}, new Map(), opts), { action: 'escalate', reason: 'self_polling_owner_idle(claude-duet)' });
+  // Paused Duet falls back to the normal owner-cannot-run reassignment.
+  const paused = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'paused' }]);
+  assert.equal(classifyStaleIssue({ ...base, updatedAt: at(2) }, paused, now, {}, new Map(), opts).action, 'reassign');
+});

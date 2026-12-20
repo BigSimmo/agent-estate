@@ -227,6 +227,10 @@ export function countRecentIssueRuns(runs, issueId, windowMs = DEFAULT_CONTINUAT
 }
 // Interactive seats, agents that must be re-paired first, and paused agents are never auto-woken.
 export const NO_REWAKE_AGENT_NAMES = new Set(['claude-desktop', 'dot', 'grokbot']);
+// Agents that run in their own cloud and poll Paperclip for their assigned tasks (no Paperclip-started run).
+// Never re-woken (a wake starts nothing) and never reassigned for being idle between polls (Claude Duet polls
+// hourly 07:00-22:00 AWST, so an overnight gap is normal); escalated to Josh only after ownerCannotRun hours.
+export const SELF_POLLING_AGENT_NAMES = new Set(['claude-duet']);
 export const FALLBACK_LIVE_ROLES = ['codex', 'antigravity', 'claude-cli', 'hermes-local', 'hermes-cloud'];
 const FALLBACK_LIVE_ROLE_SET = new Set(FALLBACK_LIVE_ROLES);
 const FALLBACK_ELIGIBLE_STATUSES = new Set(['idle', 'running']);
@@ -249,6 +253,7 @@ const INFERRED_ROLE_BY_AGENT_NAME = {
   grokbot: 'researcher',
   'openclaw-cloud': 'general',
   dot: 'general',
+  'claude-duet': 'general',
 };
 export const STALE_HOURS = {
   rewakeAfter: 1, // todo/in_progress owned by a runnable agent, untouched this long -> re-wake
@@ -511,6 +516,10 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
 
   const name = String(agent?.name || '').trim().toLowerCase();
   const safeName = sanitizeAgentLabel(name, 'unknown');
+  if (agent && SELF_POLLING_AGENT_NAMES.has(name) && agent.status !== 'paused' && agent.status !== 'error') {
+    if (issue.visibility === 'private') return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: `private_task_agent_cannot_run(${safeName})` } : { action: null };
+    return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: `self_polling_owner_idle(${safeName})` } : { action: null };
+  }
   const ownerCannotRun = Boolean(agent && (agent.status === 'paused' || agent.status === 'error' || NO_REWAKE_AGENT_NAMES.has(name)));
   // Agents are never woken on private tasks (Paperclip skips those wakes), so such a task needs Josh.
   const runnable = agent && issue.visibility !== 'private' && ['idle', 'running', 'active'].includes(agent.status) && !NO_REWAKE_AGENT_NAMES.has(name);
