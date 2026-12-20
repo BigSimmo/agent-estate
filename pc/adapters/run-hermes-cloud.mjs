@@ -349,7 +349,16 @@ export async function reportCloudResult(brief, {
     (brief.issue && reported && (pending || disposition === "blocked")) ? 0 : 1;
   const outcome = scriptMissing ? "recheck_next_poll" : brief.issue && !reported ? "report_failed" : received && !pending ? "result_received" :
     res?.timedOut ? "timed_out" : "unverified";
-  return { note: published, transport, reported, exitCode, outcome };
+  return { note: published, transport, reported, exitCode, outcome, parked: Boolean(parked?.ok) };
+}
+
+// A run durably parked on a monitor is a success: the monitor wakes this seat to collect it, so a failed wait must not
+// override the reported exit (PR 265 review).
+export function finalCloudExit({ parked, reportExitCode, outcome, provedReceipt, receivedPending, res }) {
+  const transportFailed = !provedReceipt && (res?.exitCode !== 0 || res?.timedOut);
+  const recheckLater = outcome === "recheck_next_poll" && (!res || !transportFailed);
+  const failed = !parked && !recheckLater && (transportFailed || !(provedReceipt || receivedPending));
+  return { failed, exitCode: failed ? 1 : reportExitCode };
 }
 
 // Headers can block a new send across seats, but only the originating seat's
@@ -894,7 +903,7 @@ export async function runHermesCloud() {
       if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
-  const { note, transport, exitCode: reportExitCode, outcome, reported } = await reportCloudResult(brief, {
+  const { note, transport, exitCode: reportExitCode, outcome, reported, parked } = await reportCloudResult(brief, {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed,
     envelope: route.routePresent ? route.envelope : undefined,
   });
@@ -917,11 +926,8 @@ export async function runHermesCloud() {
     ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(receipt.status);
   // A successful, correlated terminal poll replaces the failed submit/wait transport.
   // So does a verified receipt that arrived before the launcher exited non-zero (JOSA-306).
-  const transportFailed = !provedReceipt && (res?.exitCode !== 0 || res?.timedOut);
   // A missing dispatch script is a retryable wait, not a failed run: keep its exit 0 (PR 62 review).
-  const recheckLater = outcome === "recheck_next_poll" && (!res || !transportFailed);
-  const failed = !recheckLater && (transportFailed || !(provedReceipt || receivedPending));
-  const exitCode = failed ? 1 : reportExitCode;
+  const { failed, exitCode } = finalCloudExit({ parked, reportExitCode, outcome, provedReceipt, receivedPending, res });
 
   recordBridgeTelemetry({
     adapter: "run-hermes-cloud",

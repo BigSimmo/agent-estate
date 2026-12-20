@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { CLOUD_MONITOR_NOTES, pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult } from "../run-hermes-cloud.mjs";
+import { CLOUD_MONITOR_NOTES, pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult, finalCloudExit } from "../run-hermes-cloud.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const ME = "agent-me";
@@ -195,5 +195,18 @@ test("a refused monitor write falls back to the blocked report", async () => {
     assert.ok(writes[0].body.executionPolicy);
     assert.equal(writes[1].body.status, "blocked");
     assert.equal(result.exitCode, 1);
+  });
+});
+
+test("a successfully parked run keeps exit 0 even though the dispatch wait failed", async () => {
+  await withBoard(ISSUE, 200, async () => {
+    const res = { exitCode: 1, timedOut: true };
+    const receipt = { run_id: RUN, plan_id: PLAN, status: "running" };
+    const reported = await reportCloudResult({ issue: ISSUE }, { useApi: true, acceptedRunId: RUN, planId: PLAN, res, receipt });
+    assert.equal(reported.parked, true);
+    const base = { reportExitCode: reported.exitCode, outcome: reported.outcome, provedReceipt: false, receivedPending: true, res };
+    assert.deepEqual(finalCloudExit({ ...base, parked: reported.parked }), { failed: false, exitCode: 0 });
+    // Without the park the same failed wait still fails the wrapper.
+    assert.equal(finalCloudExit({ ...base, parked: false, receivedPending: false }).exitCode, 1);
   });
 });

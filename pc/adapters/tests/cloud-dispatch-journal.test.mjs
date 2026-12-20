@@ -212,7 +212,8 @@ test("a correlated completed receipt releases the reservation after reporting", 
 for (const [scenario, status, samePlan, expected] of [
   ["a correlated success", "completed", true, 0],
   ["a correlated Cloud failure", "failed", true, 1],
-  ["a different plan's completion", "completed", false, 1],
+  // The submitted run is still running and is parked on a monitor, so the wrapper succeeds (PR 265 review).
+  ["a different plan's completion", "completed", false, 0],
 ]) {
   test(`failed submit followed by ${scenario} on status poll exits ${expected}`, { skip: process.platform === "win32" }, async t => {
     const f = await fixture(t);
@@ -227,7 +228,7 @@ for (const [scenario, status, samePlan, expected] of [
     assert.equal(result.code, expected, result.stderr);
     const recorded = f.latestTelemetry();
     assert.equal(recorded.exit_code, expected);
-    assert.equal(recorded.outcome, expected ? "transport_failed" : "result_received");
+    assert.equal(recorded.outcome, !samePlan ? "unverified" : expected ? "transport_failed" : "result_received");
     assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
     assert.equal(f.cloud.some(call => call.kind === "status"), true);
     assert.equal(f.cloud.some(call => call.kind === "fallback"), false);
