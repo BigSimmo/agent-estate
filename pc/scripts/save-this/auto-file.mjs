@@ -8,7 +8,7 @@
 // renames each source back:
 //   node auto-file.mjs --undo <journal.jsonl> --inbox <folder> --config <lanes.json> [--apply]
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
-import { appendFileSync, closeSync, existsSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, existsSync, fstatSync, openSync, renameSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -222,7 +222,18 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
       const pending = [];
       // A restore journalled by an earlier, interrupted run counts only if the inbox still holds those exact bytes;
       // otherwise restore again (or stay pending) before anything is removed.
-      const inboxHolds = sum => typeof sum === 'string' && hashFile(rec.from) === sum;
+      // Only a regular file directly at the inbox path counts (a link is never followed: O_NOFOLLOW where available,
+      // plus lstat), read through one handle.
+      const inboxHolds = sum => {
+        if (typeof sum !== 'string') return false;
+        try { if (!lstatSync(rec.from).isFile()) return false; } catch { return false; }
+        let fd;
+        try {
+          fd = openSync(rec.from, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+          if (!fstatSync(fd).isFile()) return false;
+          return sha(readFileSync(fd)) === sum;
+        } catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+      };
       if (typeof st.restoredSha === 'string' && !inboxHolds(st.restoredSha)) { st.restoredSha = undefined; st.restoredFrom = undefined; r.note = 'earlier restore no longer in the inbox: restoring again'; }
       // 1. Restore the source from one verified snapshot (archive first, else the lane copy).
       if (st.restoredSha === undefined) {

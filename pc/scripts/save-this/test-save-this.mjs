@@ -932,3 +932,20 @@ test('safe-write: a folder without hard links is refused, leaving no file and no
   assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink }), e => e.code === 'NO_HARDLINKS');
   assert.deepEqual(readdirSync(dir), []);
 });
+
+test('auto-file undo: an inbox link to the archive is not taken as a restore; both copies are kept and undo stays pending', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
+  symlinkSync(archived, ban.from);
+  const r = undoCli(s, `${s.plan}.undo.jsonl`);
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(JSON.parse(r.stdout).results.find(x => x.status === 'pending').status, 'pending');
+  assert.equal(readFileSync(archived, 'utf8'), 'AAA');
+  assert.equal(readFileSync(ban.to, 'utf8'), 'AAA');
+  const recs = readFileSync(`${s.plan}.undo.jsonl`, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const seq = recs.find(x => x.status === 'intent' && x.from === ban.from).seq;
+  assert.ok(!recs.some(x => x.seq === seq && x.status === 'undone'));
+});
