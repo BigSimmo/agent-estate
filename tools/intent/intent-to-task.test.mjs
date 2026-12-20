@@ -77,6 +77,8 @@ test('needsOwnerYes is true for money, secrets, deletion, deploys, mail and clin
     ['Delete the unused backup folder.', 'needsOwnerYes:deletion'],
     ['Deploy the guard proxy to the VM.', 'needsOwnerYes:deploy'],
     ['Send an email about the weekly summary.', 'needsOwnerYes:mail_sending'],
+    ['Send the email about the weekly backup.', 'needsOwnerYes:mail_sending'],
+    ['Email the weekly summary to the team.', 'needsOwnerYes:mail_sending'],
     ['Summarise the clinical guideline wording.', 'needsOwnerYes:clinical_content'],
   ];
   for (const [text, reason] of cases) {
@@ -90,6 +92,18 @@ test('mail wording routes to joshmail and still needs owner yes', () => {
   const draft = draftFromText('Send an email from the mailbox about the backup.', registry);
   assert.equal(draft.suggestedAgent, 'joshmail');
   assert.equal(draft.needsOwnerYes, true);
+});
+
+test('common mail-sending wording still needs owner yes', () => {
+  for (const text of [
+    'Send the email about the weekly backup.',
+    'Email the weekly summary to the team.',
+  ]) {
+    const draft = draftFromText(text, registry);
+    assert.equal(draft.needsOwnerYes, true, text);
+    assert.ok(draft.reasons.includes('needsOwnerYes:mail_sending'), text);
+    assert.equal(draft.suggestedAgent, 'joshmail', text);
+  }
 });
 
 test('paperclip body uses registry paperclip ids and never includes a send action', () => {

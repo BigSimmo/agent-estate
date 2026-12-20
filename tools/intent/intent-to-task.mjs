@@ -31,7 +31,7 @@ const OWNER_YES_RULES = [
   { id: 'keys_or_secrets', re: /\b(secret|secrets|api[- ]?keys?|tokens?|passwords?|credentials?|vault|1password|private key)\b/i },
   { id: 'deletion', re: /\b(delete|remove|destroy|wipe|purge|drop table|erase)\b/i },
   { id: 'deploy', re: /\b(deploy|deployment|roll[- ]?out|release to (?:live|production)|install (?:on|to) (?:the )?(?:vm|pc|production))\b/i },
-  { id: 'mail_sending', re: /\b(send (?:an? )?(?:e-?mail|mail|message)|reply to|forward (?:the )?(?:e-?mail|mail)|smtp)\b/i },
+  { id: 'mail_sending', re: /\b(?:send|email|e-mail)\b.{0,80}\b(?:e-?mails?|mail|message|inbox|mailbox)\b|\bemail\s+the\b|\breply to\b|\bforward\b.{0,40}\b(?:e-?mail|mail|message)\b|\bsmtp\b/i },
   { id: 'clinical_content', re: /\b(clinical|patient|diagnosis|medication|prescribe|discharge summary|ward round|mental state)\b/i },
 ];
 
