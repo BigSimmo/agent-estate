@@ -447,7 +447,8 @@ export function createGuardProxyServer(userOptions = {}) {
   const meCacheSweep = setInterval(() => meCache.sweep(), ME_CACHE_SWEEP_MS);
   meCacheSweep.unref();
 
-  async function resolveCaller(req, rawBody) {
+  // fresh: skip the identity cache, so a password change is checked against Paperclip's session right now.
+  async function resolveCaller(req, rawBody, { fresh = false } = {}) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
     if (verifyGithubWebhook(req, rawBody, opts.githubWebhookSecret)) {
       return { role: 'github-webhook', agentId: null, userId: 'github-webhook' };
@@ -468,7 +469,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const cookie = String(req.headers.cookie || '');
     const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
-      const cached = meCache.get(cacheKey);
+      const cached = fresh ? null : meCache.get(cacheKey);
       if (cached) {
         return cached;
       }
@@ -729,7 +730,7 @@ export function createGuardProxyServer(userOptions = {}) {
         ? await readBodyBuffer(req)
         : Buffer.alloc(0);
 
-      const caller = await resolveCaller(req, rawBody);
+      const caller = await resolveCaller(req, rawBody, { fresh: method === 'POST' && req.url === PASSWORD_CHANGE_URL });
 
       // Forged webhook-identity headers without a valid HMAC are rejected (403) BEFORE any upstream call.
       const claimsWebhook =

@@ -396,8 +396,7 @@ test('sign-in requests (OAuth token, renewal, revoke and board login) reach Pape
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const proxy = createGuardProxyServer({
-    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: 'board-key-made-up', automationKey: '',
-    githubWebhookSecret: '',
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: '', automationKey: '', githubWebhookSecret: '',
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -768,6 +767,7 @@ test('device sign-in and password change reach Paperclip with only their own fie
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-device-'));
+  let sessionLive = true;
   const stopFile = join(dir, 'ESTOP');
   const seen = [];
   const upstream = createServer(async (req, res) => {
@@ -775,7 +775,7 @@ test('device sign-in and password change reach Paperclip with only their own fie
     for await (const chunk of req) chunks.push(chunk);
     if (req.method === 'GET') {
       // A signed-in web session is the board user; an agent key is an agent; anything else is nobody.
-      if (req.url === '/api/auth/get-session' && req.headers.cookie === 'session=made-up') {
+      if (req.url === '/api/auth/get-session' && req.headers.cookie === 'session=made-up' && sessionLive) {
         return res.writeHead(200, { 'content-type': 'application/json' }).end('{"user":{"id":"user-made-up"}}');
       }
       if (req.url === '/api/agents/me' && req.headers.authorization === 'Bearer agent-made-up') {
@@ -794,7 +794,8 @@ test('device sign-in and password change reach Paperclip with only their own fie
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const proxy = createGuardProxyServer({
-    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: '', automationKey: '', githubWebhookSecret: '',
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: 'board-key-made-up', automationKey: '',
+    githubWebhookSecret: '',
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -879,6 +880,16 @@ test('device sign-in and password change reach Paperclip with only their own fie
     ['/api/auth/reset-password', { ['newPass' + 'word']: 'Made-Up-Value-67890', token: 'made-up' }, signedIn],
     ['/api/issues/../auth/change-password', change, signedIn],
   ]) await send(path, { type: json, body: JSON.stringify(body), headers });
+  // A session that was valid (and is in the proxy's identity cache) but is revoked: the password door re-checks it now.
+  seen.length = 0;
+  assert.equal(await send('/api/issues', { method: 'GET', headers: signedIn }) >= 0, true);
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 200);
+  assert.deepEqual(JSON.parse(seen.at(-1).body), change, 'live session: the door is used');
+  sessionLive = false;
+  seen.length = 0;
+  await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn });
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), 'revoked session: the cached identity is not reused');
+  sessionLive = true;
   const gzip = { ...signedIn, 'content-encoding': 'gzip' };
   assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: gzip }), 415);
   await send(changeUrl, {
