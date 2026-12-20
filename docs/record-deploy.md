@@ -17,7 +17,23 @@ ID=$(jq -n --arg ref "$SHA" --arg d "$WHAT" \
 gh api "repos/BigSimmo/$REPO/deployments/$ID/statuses" -f state=success -f environment=production
 ```
 
-On Windows PowerShell, write the same JSON body to a temp file and pass it with `--input <file>`; check the returned id is not empty before the status call. The body must send `required_contexts` as an empty JSON array, which `-f`/`-F` flags cannot do reliably.
+On the PC (Windows PowerShell):
+
+```powershell
+$Repo = 'agent-estate'                       # repository the installed files came from
+$Sha  = '<full commit sha>'                  # the exact commit you installed
+$What = 'installed on pc: <short what>'
+$Body = @{ ref = $Sha; environment = 'production'; auto_merge = $false; required_contexts = @(); description = $What } |
+  ConvertTo-Json -Compress
+$Tmp = New-TemporaryFile
+Set-Content -Path $Tmp -Value $Body -Encoding ascii
+$Id = gh api "repos/BigSimmo/$Repo/deployments" --input $Tmp --jq .id
+Remove-Item $Tmp
+if (-not $Id) { throw 'deployment create failed; no status sent' }
+gh api "repos/BigSimmo/$Repo/deployments/$Id/statuses" -f state=success -f environment=production
+```
+
+Both versions send `required_contexts` as an empty JSON array, which `-f`/`-F` flags cannot do reliably.
 
 ## Rules
 
