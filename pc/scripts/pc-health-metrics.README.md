@@ -43,7 +43,7 @@ Set `EDGE_HUB_TOKEN_FILE` machine-wide (or wrap the call in the existing secret 
 Unregister-ScheduledTask -TaskName 'PcHealthMetrics' -Confirm:$false
 ```
 
-That stops all sends. The hub tile goes back to "not reported" once the last numbers are 3 hours old. Nothing else on the PC is changed by the script.
+That stops all sends. The hub tile goes back to "not reported" once the last numbers are 3 hours old. Nothing else on the PC is changed by the script. The `pc-health-metrics` check-in itself shows as stale on the hub about 30 minutes after the last send; retire it on the hub (or ignore the one stale line) after an undo.
 
 ## Tests
 

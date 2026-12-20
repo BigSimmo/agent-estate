@@ -158,7 +158,7 @@ export async function sendBody(url, body, token, fetchImpl = fetch) {
   try {
     const r = await fetchImpl(url, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', authorization: ['Bearer', token].join(' ') }, body: JSON.stringify(body),
     });
     await r.body?.cancel?.();
     return { ok: r.ok, status: r.status };
