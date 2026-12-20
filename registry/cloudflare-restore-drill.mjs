@@ -59,10 +59,43 @@ export function parseKv(text) {
   });
   return { keys };
 }
+// SQL-aware statement splitter: ignores ";" inside quoted strings/identifiers and comments, and keeps
+// a CREATE TRIGGER body together until its matching END (BEGIN/CASE open a block, END closes one).
+export function splitSql(text) {
+  const out = [];
+  let cur = "", word = "", depth = 0, trigger = false, i = 0, lead = [];
+  const flushWord = () => {
+    if (!word) return;
+    const w = word.toUpperCase();
+    word = "";
+    if (lead.length < 3) {
+      lead.push(w);
+      if (lead[0] === "CREATE" && (lead[1] === "TRIGGER" || (/^TEMP(ORARY)?$/.test(lead[1] ?? "") && lead[2] === "TRIGGER"))) trigger = true;
+    }
+    if (trigger) { if (w === "BEGIN" || w === "CASE") depth++; else if (w === "END" && depth > 0) depth--; }
+  };
+  const end = () => { flushWord(); const t = cur.trim(); if (t) out.push(t); cur = ""; depth = 0; trigger = false; lead = []; };
+  while (i < text.length) {
+    const c = text[i], n = text[i + 1];
+    if (c === "-" && n === "-") { flushWord(); while (i < text.length && text[i] !== "\n") i++; cur += " "; continue; }
+    if (c === "/" && n === "*") { flushWord(); const j = text.indexOf("*/", i + 2); i = j < 0 ? text.length : j + 2; cur += " "; continue; }
+    if (c === "'" || c === '"' || c === "`") {
+      flushWord();
+      let j = i + 1;
+      while (j < text.length) { if (text[j] === c) { if (text[j + 1] === c) j += 2; else break; } else j++; }
+      cur += text.slice(i, j + 1); i = j + 1; continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(c)) { word += c; cur += c; i++; continue; }
+    flushWord();
+    if (c === ";" && depth === 0) { i++; end(); continue; }
+    cur += c; i++;
+  }
+  end();
+  return out;
+}
 export function parseD1(text) {
-  const body = text.split("\n").filter((l) => !l.startsWith("--")).join("\n");
-  const statements = body.split(/;\s*(?:\n|$)/).map((s) => s.trim()).filter(Boolean);
-  for (const s of statements) if (!/^CREATE\s+(TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER)\b/i.test(s)) throw new Error(`d1: only DDL allowed, got "${s.slice(0, 20)}"`);
+  const statements = splitSql(text);
+  for (const s of statements) if (!/^CREATE\s+(TEMP\s+|TEMPORARY\s+)?(TABLE|INDEX|UNIQUE INDEX|VIEW|TRIGGER)\b/i.test(s)) throw new Error(`d1: only DDL allowed, got "${s.slice(0, 20)}"`);
   return { statements };
 }
 export function parseR2(text) {

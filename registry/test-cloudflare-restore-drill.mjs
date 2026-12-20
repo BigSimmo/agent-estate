@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { restoreDrill, buildManifest, verifyChecksums, parseWorker, parseKv, parseD1, parseR2 } from "./cloudflare-restore-drill.mjs";
+import { restoreDrill, buildManifest, verifyChecksums, parseWorker, parseKv, parseD1, parseR2, splitSql } from "./cloudflare-restore-drill.mjs";
 
 // Synthetic fixtures only: no real accounts, tokens or data.
 const FIXTURES = {
@@ -86,4 +86,39 @@ test("drill makes no network calls", async () => {
   const orig = globalThis.fetch;
   globalThis.fetch = () => { throw new Error("network used"); };
   try { assert.equal(restoreDrill(makeExport()).ok, true); } finally { globalThis.fetch = orig; }
+});
+
+test("D1 parser keeps a multiline CREATE TRIGGER body together", () => {
+  const sql = [
+    "-- schema",
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT);",
+    "",
+    "CREATE TRIGGER t_ai AFTER INSERT ON t",
+    "BEGIN",
+    "  UPDATE t SET note = 'a;b' WHERE id = NEW.id;",
+    "  UPDATE t SET note = CASE WHEN note IS NULL THEN 'x' ELSE note END WHERE id = NEW.id;",
+    "END;",
+    "",
+    "CREATE INDEX t_id ON t (id);",
+    ""
+  ].join("\n");
+  const { statements } = parseD1(sql);
+  assert.equal(statements.length, 3);
+  assert.match(statements[1], /^CREATE TRIGGER t_ai[\s\S]*END$/);
+  assert.match(statements[1], /'a;b'/);
+  assert.match(statements[2], /^CREATE INDEX/);
+});
+
+test("splitSql ignores semicolons in strings, quoted identifiers and comments", () => {
+  const sql = "CREATE TABLE a (x TEXT DEFAULT 'it''s; ok'); /* ; */ CREATE TABLE \"b;c\" (y); -- tail; text\nCREATE VIEW v AS SELECT 1;";
+  const st = splitSql(sql);
+  assert.equal(st.length, 3);
+  assert.match(st[0], /'it''s; ok'/);
+  assert.match(st[1], /"b;c"/);
+  assert.match(st[2], /^CREATE VIEW v/);
+});
+
+test("splitSql handles statements without trailing semicolon and rejects DML after a trigger", () => {
+  assert.equal(splitSql("CREATE TABLE a (x)").length, 1);
+  assert.throws(() => parseD1("CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; END;\nINSERT INTO a VALUES (1);"), /DDL/);
 });
