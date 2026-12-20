@@ -38,19 +38,35 @@ export function snapshot(file) {
   finally { closeSync(fd); }
 }
 
-// Moves `file` to a random name only this call knows, then decides. `verify(path)` must return true for a file this
-// caller owns; anything else is put back (no-clobber link) or left under the random name, never deleted.
+// Moves `file` to a random name only this call knows, then decides. `verify(path, ctx)` must return true for a file
+// this caller owns; ctx = { before, after, idChanged } holds the file id just before and just after the move (some
+// cloud folders give a file a new id when it moves). Anything not verified is put back with a no-overwrite step (hard
+// link, or the Windows no-overwrite move) or left under the random name; it is never deleted or overwritten.
 // Returns 'removed' | 'gone' | 'kept' | 'kept-at:<name>'.
-export function removeOwned(file, verify) {
+export function removeOwned(file, verify, { link = linkSync, move = process.platform === 'win32' ? noReplaceMove : null } = {}) {
   const q = tmpName(path.dirname(file), 'remove');
+  let before = null; try { before = inoOf(file); } catch { /* gone or unreadable */ }
   try { renameSync(file, q); } catch (e) { if (e.code === 'ENOENT') return 'gone'; throw e; }
+  let after = null; try { after = inoOf(q); } catch { /* reported below */ }
+  const ctx = { before, after, idChanged: before !== null && after !== null && before !== after };
   let ok = false;
-  try { ok = verify(q) === true; } catch { ok = false; }
+  try { ok = verify(q, ctx) === true; } catch { ok = false; }
   if (ok) { unlinkSync(q); return 'removed'; }
-  try { linkSync(q, file); unlinkSync(q); return 'kept'; } catch { /* fall through */ }
-  if (!existsSync(file)) { try { renameSync(q, file); return 'kept'; } catch { /* fall through */ } }
+  try { link(q, file); unlinkSync(q); return 'kept'; }
+  catch (e) { if (!LINK_UNSUPPORTED.has(e.code)) return `kept-at:${path.basename(q)}`; }
+  if (typeof move === 'function') { try { move(q, file); return 'kept'; } catch { /* name taken or move failed */ } }
   return `kept-at:${path.basename(q)}`;
 }
+
+// Verifier for removeOwned: the file must be the one recorded (same id, or the recorded id right before a move that
+// changed it) AND hold exactly the recorded bytes. `seen` (optional object) gets sameContent so callers can tell
+// "changed by someone" (final) from "same bytes, identity not provable" (retry later).
+export const ownedBy = (ino, sum, seen) => (q, ctx) => {
+  const same = typeof sum === 'string' && hashFile(q) === sum;
+  if (seen) seen.sameContent = same;
+  const id = ctx.after === ino || (ctx.idChanged && ctx.before === ino);
+  return same && typeof ino === 'string' && id;
+};
 
 // Windows no-overwrite move: .NET File.Move(src, dst) calls MoveFile without MOVEFILE_REPLACE_EXISTING, so it is an
 // atomic rename on the same volume that fails if the destination exists (Node's fs.rename always replaces). Paths go
@@ -113,6 +129,6 @@ export function publishExclusive(target, data, { root, link = linkSync, move = p
   }
   // A folder swapped for a link or junction while writing: take back what this call made and refuse.
   let finalReal; try { finalReal = realpathSync(target); } catch { finalReal = null; }
-  if (!finalReal || !inside(rootReal, finalReal)) { try { removeOwned(target, q => inoOf(q) === ino); } catch { /* reported by caller */ } throw outside(); }
+  if (!finalReal || !inside(rootReal, finalReal)) { try { removeOwned(target, ownedBy(ino, dataSha)); } catch { /* reported by caller */ } throw outside(); }
   return { path: target, ino };
 }

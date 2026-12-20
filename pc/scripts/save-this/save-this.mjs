@@ -11,7 +11,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { LANES, SaveRefusal, planSave } from './save-lib.mjs';
-import { inoOf, publishExclusive, removeOwned } from './safe-write.mjs';
+import { ownedBy, publishExclusive, removeOwned, sha } from './safe-write.mjs';
 
 export function defaultConfigPath(env = process.env, platform = process.platform) {
   if (env.SAVE_THIS_CONFIG) return env.SAVE_THIS_CONFIG;
@@ -122,7 +122,7 @@ export function applySave(plan, { title, file, text, bytes, root }) {
         // Tags first, then the file: a saved file never exists without its sidecar (noIndex for work). If the file
         // cannot be published, the sidecar this call made (same inode) is taken back; anything else is kept.
         const side = publishExclusive(sidecarOf(target), sidecarContent(plan), { root });
-        try { publishExclusive(target, bytes, { root }); } catch (e) { removeOwned(side.path, q => inoOf(q) === side.ino); throw e; }
+        try { publishExclusive(target, bytes, { root }); } catch (e) { removeOwned(side.path, ownedBy(side.ino, sha(sidecarContent(plan)))); throw e; }
       } else {
         publishExclusive(target, `${frontMatter(plan, title, plan.name.slice(0, 10))}\n${text}\n`, { root });
       }

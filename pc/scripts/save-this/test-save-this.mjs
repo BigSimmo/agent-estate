@@ -984,3 +984,31 @@ test('safe-write: the real Windows no-overwrite move (Windows only)', { skip: pr
   assert.equal(readFileSync(join(dir, 'c d.txt'), 'utf8'), 'one');
   assert.equal(readFileSync(join(dir, 'b.txt'), 'utf8'), 'two');
 });
+
+test('safe-write: ownedBy accepts a file whose id changed during the cleanup move, only with the recorded bytes', async () => {
+  const { ownedBy, sha } = await import('./safe-write.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const q = join(dir, 'q'); writeFileSync(q, 'mine');
+  const seen = {};
+  assert.equal(ownedBy('5', sha('mine'), seen)(q, { before: '5', after: '9', idChanged: true }), true);
+  assert.equal(ownedBy('5', sha('mine'))(q, { before: '7', after: '9', idChanged: true }), false); // was not ours before the move
+  assert.equal(ownedBy('5', sha('other'), seen)(q, { before: '5', after: '5', idChanged: false }), false);
+  assert.equal(seen.sameContent, false);
+  assert.equal(ownedBy('9', sha('mine'))(q, { before: '9', after: '9', idChanged: false }), true);
+});
+
+test('safe-write: on a folder without hard links, a declined file is put back without overwriting a new file at its name', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const f = join(dir, 'x.txt'); writeFileSync(f, 'mine');
+  const noLink = () => { throw Object.assign(new Error('no'), { code: 'EPERM' }); };
+  const move = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); renameSync(a, b); };
+  // a sync client creates a new file at the name while the old one is set aside
+  const res = removeOwned(f, () => { writeFileSync(f, 'NEW FROM SYNC'); return false; }, { link: noLink, move });
+  assert.match(res, /^kept-at:/);
+  assert.equal(readFileSync(f, 'utf8'), 'NEW FROM SYNC');
+  assert.equal(readFileSync(join(dir, res.slice('kept-at:'.length)), 'utf8'), 'mine');
+  // with the name free, the declined file goes back
+  const g = join(dir, 'y.txt'); writeFileSync(g, 'keep me');
+  assert.equal(removeOwned(g, () => false, { link: noLink, move }), 'kept');
+  assert.equal(readFileSync(g, 'utf8'), 'keep me');
+});
