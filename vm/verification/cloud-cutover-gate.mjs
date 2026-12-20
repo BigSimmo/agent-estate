@@ -309,15 +309,26 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         }
         if (!isCloudOrigin(origin)) origin = isCloudOrigin(e.issueLabels?.["pc-task-origin"]) ? e.issueLabels["pc-task-origin"] : null;
         e.origin = origin;
-        e.checks.origin = Boolean(origin);
-        if (!origin) e.reasons.push("origin marking not observable");
-      } catch (err) { e.checks.origin = false; e.reasons.push(`origin marking not observable (${redact(err.message)})`); }
+      } catch (err) { e.origin = null; e.originError = redact(err.message); }
       // Location (see the JOSA-1258 note above originFromRun): the guard is pcClaimsCloudAgents === false on every
       // poll; on top of that a probe seen leased to a non-cloud profile fails. A fast probe may finish between polls,
       // so not seeing its lease is "not disproven", reported separately as locationObserved.
       e.checks.location = flags.sidecarUrl ? !e.ranOnPc : null;
       e.checks.locationObserved = Boolean(e.leaseProfiles?.includes("cloud"));
       if (e.ranOnPc) e.reasons.push("probe was leased to the PC worker profile");
+      // Cloud evidence. Paperclip 2026.1207.0 never stores the worker's child env, so on the live board the origin
+      // marking is absent (B6 gate run 21 Dec 02:30 AWST: both probes ran on the cloud yet failed only here). The
+      // sidecar's own record is the stronger proof: with --sidecar-status-url, a lease on the probe seen with
+      // workerProfile 'cloud' and none on any other profile, on top of pcClaimsCloudAgents === false on every poll,
+      // shows where the run happened. Without the sidecar, or if the lease was never seen, a cloud origin marking is
+      // still required; neither is ever inferred from the assignee.
+      const sidecarCloud = Boolean(flags.sidecarUrl) && e.checks.locationObserved && !e.ranOnPc;
+      e.checks.origin = Boolean(e.origin) || sidecarCloud;
+      e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : null;
+      if (!e.checks.origin) {
+        e.reasons.push(`origin marking not observable${e.originError ? ` (${e.originError})` : ""}` +
+          (flags.sidecarUrl ? " and no cloud lease seen on the probe" : ""));
+      }
       e.pass = e.checks.done && e.checks.gateOk && e.checks.origin && e.checks.location !== false;
     }
     for (const e of roundSeats) if (!e.pass && !e.reasons.length) e.reasons.push("probe did not pass");
@@ -398,7 +409,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
 export function proofLines(report) {
   return report.seats.map((s) =>
     `[PROOF] cloud_cutover_gate seat=${s.seat} status=${s.pass ? "PASS" : "FAIL"} issue=${s.issueId ?? "none"}` +
-    ` done=${Boolean(s.checks.done)} gateOk=${Boolean(s.checks.gateOk)} origin=${s.origin ?? "none"}` +
+    ` done=${Boolean(s.checks.done)} gateOk=${Boolean(s.checks.gateOk)} origin=${s.origin ?? (s.originSource ?? "none")}` +
     (s.reasons.length ? ` reason="${s.reasons.join("; ").replace(/"/g, "'")}"` : ""));
 }
 
@@ -412,7 +423,7 @@ async function main() {
       timeoutMin: flags.timeoutMin, pollSec: flags.pollSec, minDurationMin: flags.minDurationMin,
       probeIntervalMin: flags.probeIntervalMin, sidecarMaxAgeSec: flags.sidecarMaxAgeSec, httpTimeoutSec: flags.httpTimeoutSec, sidecar: Boolean(flags.sidecarUrl), pcCheckin: Boolean(flags.pcUrl),
       plan: ["look up agents", ...flags.seats.map((s) => `create probe issue for ${s}`), "poll until done/timeout",
-        "check done + GATE-OK comment + cloud origin marking", ...(flags.sidecarUrl ? ["check sidecar pcClaimsCloudAgents === false and fresh cloud lastPoll on every poll"] : []),
+        "check done + GATE-OK comment + cloud origin (marking, or a cloud lease seen by the sidecar)", ...(flags.sidecarUrl ? ["check sidecar pcClaimsCloudAgents === false and fresh cloud lastPoll on every poll"] : []),
         ...(flags.pcUrl ? ["check PC asleep proof"] : [])] }, null, 2));
     return;
   }

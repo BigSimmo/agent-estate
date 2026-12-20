@@ -385,6 +385,28 @@ test("a probe leased to the PC worker profile fails even with a cloud origin mar
   assert.ok(summary(r.stdout).seats.every((e) => e.checks.locationObserved === true));
 });
 
+test("no origin marking passes only when the sidecar saw a cloud lease on the probe (B6 21 Dec)", async () => {
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`, "--poll-sec", "1"];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  // Live board: no env in the run record, lease seen with profile cloud -> pass via the sidecar.
+  resetFixture({ exposeOrigin: false, leaseProfile: "cloud", doneAfterMs: 1500 });
+  let r = await run(args, env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.ok(summary(r.stdout).seats.every((e) => e.checks.origin === true && e.originSource === "sidecar-lease"));
+  // Lease never seen (finished between polls) and no marking -> still a fail.
+  resetFixture({ exposeOrigin: false, leaseProfile: "cloud", doneAfterMs: 0 });
+  activeLeaseOverride = () => null;
+  r = await run(args, env);
+  activeLeaseOverride = null;
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /origin marking not observable and no cloud lease seen/);
+  // Lease seen on the PC profile and no marking -> fail.
+  resetFixture({ exposeOrigin: false, leaseProfile: "pc", doneAfterMs: 1500 });
+  r = await run(args, env);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /leased to the PC worker profile/);
+});
+
 test("SIGTERM writes a partial report naming live probes", async () => {
   resetFixture({ doneAfterMs: 1e9 });
   const dir = mkdtempSync(join(tmpdir(), "gate-sig-"));
