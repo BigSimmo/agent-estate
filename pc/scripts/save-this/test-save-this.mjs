@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -926,10 +926,10 @@ test('auto-file undo resumes when interrupted after restoring but before journal
   assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(archived)); assert.ok(!existsSync(`${ban.to}.tags.json`));
 });
 
-test('safe-write: a folder without hard links is refused, leaving no file and no staging file', () => {
+test('safe-write: a folder without hard links and no safe move is refused, leaving no file and no staging file', () => {
   const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
   const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' }); };
-  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink }), e => e.code === 'NO_HARDLINKS');
+  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink, move: null }), e => e.code === 'NO_HARDLINKS');
   assert.deepEqual(readdirSync(dir), []);
 });
 
@@ -948,4 +948,146 @@ test('auto-file undo: an inbox link to the archive is not taken as a restore; bo
   const recs = readFileSync(`${s.plan}.undo.jsonl`, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
   const seq = recs.find(x => x.status === 'intent' && x.from === ban.from).seq;
   assert.ok(!recs.some(x => x.seq === seq && x.status === 'undone'));
+});
+
+test('safe-write: without hard links, a no-overwrite move publishes atomically; a taken name is EEXIST; no staging left', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'EPERM' }); };
+  // stand-in for the Windows move: refuses an existing destination, otherwise renames
+  const move = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); renameSync(a, b); };
+  const pub = publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink, move });
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'hello');
+  assert.equal(pub.ino, inoOfLink(join(dir, 'a.txt')));
+  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'other', { root: dir, link: noLink, move }), e => e.code === 'EEXIST');
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'hello');
+  // a move that fails outright leaves nothing behind
+  const broken = () => { throw Object.assign(new Error('boom'), { code: 'EMOVEFAILED' }); };
+  assert.throws(() => publishExclusive(join(dir, 'b.txt'), 'x', { root: dir, link: noLink, move: broken }), /publish-failed/);
+  // a move that landed but reported failure is recognised as published
+  const landedThenFailed = (a, b) => { renameSync(a, b); throw Object.assign(new Error('killed'), { code: 'EMOVEFAILED' }); };
+  publishExclusive(join(dir, 'c.txt'), 'late', { root: dir, link: noLink, move: landedThenFailed });
+  assert.equal(readFileSync(join(dir, 'c.txt'), 'utf8'), 'late');
+  assert.deepEqual(readdirSync(dir).sort(), ['a.txt', 'c.txt']);
+  // a folder that does not keep file ids across the move: accepted only with the exact staged bytes
+  const copyMove = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); writeFileSync(b, readFileSync(a), { flag: 'wx' }); unlinkSync(a); };
+  const p2 = publishExclusive(join(dir, 'd.txt'), 'new id', { root: dir, link: noLink, move: copyMove });
+  assert.equal(p2.ino, inoOfLink(join(dir, 'd.txt')));
+});
+
+test('safe-write: the real Windows no-overwrite move (Windows only)', { skip: process.platform !== 'win32' }, async () => {
+  const { noReplaceMove } = await import('./safe-write.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  writeFileSync(join(dir, "it's [a] $file.txt"), 'one'); writeFileSync(join(dir, 'b.txt'), 'two');
+  noReplaceMove(join(dir, "it's [a] $file.txt"), join(dir, 'c d.txt'));
+  assert.equal(readFileSync(join(dir, 'c d.txt'), 'utf8'), 'one');
+  assert.throws(() => noReplaceMove(join(dir, 'b.txt'), join(dir, 'c d.txt')), e => e.code === 'EEXIST');
+  assert.equal(readFileSync(join(dir, 'c d.txt'), 'utf8'), 'one');
+  assert.equal(readFileSync(join(dir, 'b.txt'), 'utf8'), 'two');
+});
+
+test('safe-write: ownedBy needs the set-aside file\'s own id and the recorded bytes; a changed id is never taken as ours', async () => {
+  const { ownedBy, sha } = await import('./safe-write.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const q = join(dir, 'q'); writeFileSync(q, 'mine');
+  const seen = {};
+  // a sync client may swap in a byte-identical replacement between the two id reads: keep it
+  assert.equal(ownedBy('5', sha('mine'), seen)(q, { before: '5', after: '9', idChanged: true }), false);
+  assert.equal(seen.sameContent, true);
+  assert.equal(ownedBy('5', sha('other'), seen)(q, { before: '5', after: '5', idChanged: false }), false);
+  assert.equal(seen.sameContent, false); assert.equal(seen.unreadable, false);
+  assert.equal(ownedBy('9', sha('mine'))(q, { before: '9', after: '9', idChanged: false }), true);
+  // unreadable is reported so callers keep the entry pending instead of calling it changed
+  assert.equal(ownedBy('9', sha('mine'), seen)(join(dir, 'missing'), { before: '9', after: '9', idChanged: false }), false);
+  assert.equal(seen.unreadable, true); assert.equal(seen.sameContent, false);
+});
+
+test('auto-file undo: a copy set aside under a random name is journalled; undo stays pending on retries and keeps its sidecar', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const seq = JSON.parse(readFileSync(j, 'utf8').split('\n').find(l => l.includes('banana bread recipe.txt') && l.includes('"intent"'))).seq;
+  // an earlier undo set the copy aside (fallback restore failed) and left the copy path vacant
+  const at = join(dirname(ban.to), '.save-this-0123456789abcdef.remove');
+  renameSync(ban.to, at);
+  writeFileSync(j, readFileSync(j, 'utf8') + JSON.stringify({ seq, status: 'undo-quarantined', kind: 'copy', at }) + '\n');
+  for (let i = 0; i < 2; i++) {
+    const r = undoCli(s, j);
+    assert.equal(r.status, 1, r.stderr); // pending, every time
+    assert.ok(existsSync(at)); assert.ok(existsSync(`${ban.to}.tags.json`));
+    assert.ok(!readFileSync(j, 'utf8').split('\n').some(l => l.includes(`"seq":${seq},"status":"undone"`)));
+  }
+  // once a person removes the set-aside copy, undo finishes
+  unlinkSync(at);
+  const r = undoCli(s, j);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!existsSync(`${ban.to}.tags.json`));
+});
+
+test('auto-file undo: a same-byte copy put back unverified (changed id) stays pending on retries until it is gone', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const lines = readFileSync(j, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const seq = lines.find(l => l.status === 'intent' && l.from === ban.from).seq;
+  // an earlier undo restored the source, then found the copy with the same bytes but a new id and put it back
+  const bytes = readFileSync(ban.to);
+  const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
+  writeFileSync(ban.from, readFileSync(archived)); unlinkSync(archived);
+  unlinkSync(ban.to); writeFileSync(ban.to, bytes); // new inode, same bytes
+  writeFileSync(j, readFileSync(j, 'utf8') + [
+    { seq, status: 'undo-restored', sha256: shaHex(readFileSync(ban.from)), from: 'archive' },
+    { seq, status: 'undo-archive-removed' },
+    { seq, status: 'undo-unverified', kind: 'copy', at: ban.to, sha256: shaHex(bytes) },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  for (let i = 0; i < 2; i++) {
+    const r = undoCli(s, j);
+    assert.equal(r.status, 1, r.stderr);
+    assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`));
+    assert.ok(!readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+  }
+  unlinkSync(ban.to); // the person removes the filed copy
+  const r = undoCli(s, j);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+});
+
+test('auto-file undo: a same-byte copy with a different id already there before the first undo keeps undo pending (no seeded undo events)', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const seq = readFileSync(j, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).find(l => l.status === 'intent' && l.from === ban.from).seq;
+  const aside = join(dirname(ban.to), 'moved aside.txt');
+  renameSync(ban.to, aside); writeFileSync(ban.to, readFileSync(aside)); // same bytes, new id
+  for (let i = 0; i < 2; i++) {
+    const r = undoCli(s, j);
+    assert.equal(r.status, 1, r.stderr);
+    assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`)); assert.ok(existsSync(ban.from));
+    assert.ok(!readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+  }
+  unlinkSync(ban.to);
+  const r = undoCli(s, j);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!existsSync(`${ban.to}.tags.json`));
+});
+
+test('safe-write: on a folder without hard links, a declined file is put back without overwriting a new file at its name', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const f = join(dir, 'x.txt'); writeFileSync(f, 'mine');
+  const noLink = () => { throw Object.assign(new Error('no'), { code: 'EPERM' }); };
+  const move = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); renameSync(a, b); };
+  // a sync client creates a new file at the name while the old one is set aside
+  const res = removeOwned(f, () => { writeFileSync(f, 'NEW FROM SYNC'); return false; }, { link: noLink, move });
+  assert.match(res, /^kept-at:/);
+  assert.equal(readFileSync(f, 'utf8'), 'NEW FROM SYNC');
+  assert.equal(readFileSync(join(dir, res.slice('kept-at:'.length)), 'utf8'), 'mine');
+  // with the name free, the declined file goes back
+  const g = join(dir, 'y.txt'); writeFileSync(g, 'keep me');
+  assert.equal(removeOwned(g, () => false, { link: noLink, move }), 'kept');
+  assert.equal(readFileSync(g, 'utf8'), 'keep me');
 });
