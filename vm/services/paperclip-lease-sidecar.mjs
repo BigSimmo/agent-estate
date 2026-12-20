@@ -1474,7 +1474,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           }
           requireDurableOutcome(rec);
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
-          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); if (!unservedTerminal.size) unservedOverflow = false; });
+          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); });
           return sendJson(res, 200, out);
         }
         return sendJson(res, 405, { error: 'method_not_allowed' });

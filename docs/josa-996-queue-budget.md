@@ -52,15 +52,16 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    refused/reset, request timeouts and HTTP 502/503/504 as transient, retrying register (connect failures only; a
    409 afterwards reads the existing run status, as before) and status polls with 1, 2, 4, 8 s (cap 15 s) backoff and
    jitter. The outage window is 90 s (`PAPERCLIP_REMOTE_RUN_OUTAGE_MS`, min 1000) before it counts as failure and
-   cancels. Stalled response bodies are still not retried.
+   cancels. Stalled response bodies are still not retried. A `TypeError` counts as transient only when it is a fetch connection
+   failure (a `cause.code` or `code` such as ECONNREFUSED/ECONNRESET/EPIPE/ETIMEDOUT/UND_ERR_*); a bare `TypeError`
+   is a programming error and is not retried. Worst-case outage tolerance is about 150 s: the 90 s window plus up to
+   3 failed polls at the 30 s request cap.
 9. **Orphaned remote leases settle (20 Dec 2026).** When a remote_run lease is revoked and the live run record is
    gone (restart), the sidecar now records the lost run in the ledger, so drain-readiness `unknownRuns` returns to 0.
    The run id stays fenced; nothing is replayed.
 10. **No board reads when no PC slot is free (20 Dec 2026).** Per-run issue/project reads were already skipped when
     the PC global limit is full; the PC scan now also skips the todo/wakeup candidate fetch in that case. Project
     reads are cached per scan by project id.
-11. **Overflow flag resets (20 Dec 2026).** `unservedOverflow` clears when the uncollected-terminal set drains to
-    empty, so drain-readiness no longer reports an unknown run forever after a burst.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`

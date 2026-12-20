@@ -47,7 +47,8 @@ function transientError(err, stopSignal) {
   // A stalled body means the request reached the sidecar; its outcome is unknown, so it is not retried.
   if (stopSignal?.aborted || err?.bodyStalled) return false;
   const codes = [err?.code, err?.cause?.code, err?.name, err?.cause?.name];
-  return err?.name === "TypeError" || codes.some((c) => ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET", "TimeoutError", "UND_ERR_CONNECT_TIMEOUT"].includes(c));
+  // A bare TypeError is a programming error; only fetch connection failures carry a code.
+  return codes.some((c) => ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET", "TimeoutError", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(c));
 }
 const transientStatus = (s) => [502, 503, 504].includes(s);
 const backoff = (attempt) => Math.round(Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt) * (0.5 + Math.random() / 2));

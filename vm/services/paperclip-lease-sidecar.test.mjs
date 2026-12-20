@@ -1604,18 +1604,3 @@ test('an orphaned remote lease settles its ledger row after a restart, and stays
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-
-test('unserved overflow clears once the terminal results are collected', async () => {
-  await withSidecar({ maxRemoteRuns: 1 }, async (call) => {
-    for (const id of ['of-1', 'of-2']) {
-      assert.equal((await register(call, 'codex', id)).status, 202);
-      const { lease } = (await poll(call, 'pc-key')).json;
-      await call('POST', `/worker-leases/${lease.leaseId}/complete`, { token: 'pc-key', body: { exitCode: 0 } });
-    }
-    assert.equal((await drain(call)).json.unknownRuns, 1, 'overflow cannot establish idle');
-    assert.equal((await runStatus(call, 'of-1')).status, 200); // collects the one tracked terminal run
-    const snapshot = (await drain(call)).json;
-    assert.equal(snapshot.terminalUncollected, 0);
-    assert.equal(snapshot.unknownRuns, 0);
-  });
-});

@@ -157,3 +157,10 @@ test('an outage longer than the window still fails and cancels', async () => {
   assert.equal(code, 4);
   assert.ok(cancels >= 1);
 });
+
+test('a plain TypeError (no connection code) is not retried', async () => {
+  const started = Date.now();
+  const code = await runShim(() => {}, undefined, 1000, { PAPERCLIP_REMOTE_RUN_SIDECAR: 'http://[bad', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '60000' });
+  assert.notEqual(code, 0);
+  assert.ok(Date.now() - started < 5000, 'must fail fast, not ride out the outage window');
+});
