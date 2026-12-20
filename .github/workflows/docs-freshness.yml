@@ -1,7 +1,7 @@
 name: Docs freshness
 # Warns (never fails) when a pull request changes code that a registered document describes
 # but leaves the document untouched. The register is registry/docs/; see registry/README.md.
-# Also runs daily: the full freshness report, with a counts-only hub check-in when EDGE_HUB_TOKEN is set.
+# Also runs daily: the full freshness report, with a counts-only hub check-in when HUB_CHECKIN_KEY_DOCS_REGISTER is set (check-in-only key).
 on:
   pull_request:
   schedule:
@@ -37,7 +37,7 @@ jobs:
       - name: Docs freshness report
         env:
           DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
-          EDGE_HUB_TOKEN: ${{ secrets.EDGE_HUB_TOKEN }}
+          HUB_CHECKIN_KEY: ${{ secrets.HUB_CHECKIN_KEY_DOCS_REGISTER }}
         run: bash registry/docs_run.sh docs-out && cat docs-out/summary.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
