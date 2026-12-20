@@ -2,11 +2,19 @@
 // B6 gate test: proof that the cloud agents finish work through the cloud worker, ideally while the PC is asleep.
 //
 // Usage:
-//   PAPERCLIP_API_URL=... PAPERCLIP_API_KEY=... node vm/verification/cloud-cutover-gate.mjs \
+//   PAPERCLIP_API_URL=... PAPERCLIP_API_KEY=... [PAPERCLIP_WORKER_TOKEN=...] [PAPERCLIP_PC_CHECKIN_TOKEN=...] \
+//   node vm/verification/cloud-cutover-gate.mjs \
 //     --company-id <uuid> [--seats hermes-cloud,openclaw-cloud] [--project-id <uuid>] [--timeout-min 240] \
-//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <url>] [--pc-checkin-url <url>] \
-//     [--out report.json] [--dry-run]
+//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <loopback url>] \
+//     [--pc-checkin-url <url>] [--min-duration-min 240] [--probe-interval-min 60] [--sidecar-max-age-sec 120] \
+//     [--http-timeout-sec 15] [--out report.json] [--dry-run]
 // Exit 0 = every check passed, 1 = a check failed, 2 = bad input.
+//
+// Soak mode (--min-duration-min N): the gate cannot PASS before N minutes of wall time. The full probe set is re-run
+// every --probe-interval-min (<= 60) and once more at the end, and on EVERY poll the sidecar must report
+// pcClaimsCloudAgents === false and a fresh cloud lastPoll entry. Any miss aborts the run at once with exit 1.
+// Tokens: the board key goes only to PAPERCLIP_API_URL, the worker token (PAPERCLIP_WORKER_TOKEN) only to the loopback
+// sidecar, and the hub check-in token (PAPERCLIP_PC_CHECKIN_TOKEN) only to --pc-checkin-url. None is ever printed.
 //
 // Board paths reused from the repo: GET /api/companies/:cid/agents (paperclip-lease-sidecar.mjs),
 // POST /api/companies/:cid/issues (paperclip-spend-meter.mjs), GET /api/issues/:id and /api/issues/:id/comments
@@ -15,15 +23,19 @@ import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_SEATS = ["hermes-cloud", "openclaw-cloud"];
-const SIDECAR_MAX_AGE_MS = 5 * 60 * 1000;
+const DEFAULT_SIDECAR_MAX_AGE_SEC = 120;
+const DEFAULT_HTTP_TIMEOUT_SEC = 15;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
 const TERMINAL_BAD = new Set(["cancelled", "canceled", "failed"]);
 
 class InputError extends Error {}
 
 export function parseArgs(argv, env) {
-  const f = { seats: DEFAULT_SEATS, timeoutMin: 240, pollSec: 60, dryRun: false };
+  const f = { seats: DEFAULT_SEATS, timeoutMin: 240, pollSec: 60, dryRun: false, minDurationMin: 0,
+    probeIntervalMin: 60, sidecarMaxAgeSec: DEFAULT_SIDECAR_MAX_AGE_SEC, httpTimeoutSec: DEFAULT_HTTP_TIMEOUT_SEC };
   const valued = new Set(["seats", "company-id", "project-id", "timeout-min", "poll-sec", "agent-ids",
-    "sidecar-status-url", "pc-checkin-url", "out"]);
+    "sidecar-status-url", "pc-checkin-url", "out", "min-duration-min", "probe-interval-min", "sidecar-max-age-sec",
+    "http-timeout-sec"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") { f.dryRun = true; continue; }
@@ -40,19 +52,40 @@ export function parseArgs(argv, env) {
     else if (k === "sidecar-status-url") f.sidecarUrl = v;
     else if (k === "pc-checkin-url") f.pcUrl = v;
     else if (k === "out") f.out = v;
+    else if (k === "min-duration-min") f.minDurationMin = Number(v);
+    else if (k === "probe-interval-min") f.probeIntervalMin = Number(v);
+    else if (k === "sidecar-max-age-sec") f.sidecarMaxAgeSec = Number(v);
+    else if (k === "http-timeout-sec") f.httpTimeoutSec = Number(v);
   }
   if (!f.companyId) throw new InputError("--company-id is required");
   if (!f.seats.length) throw new InputError("--seats is empty");
   for (const s of f.seats) if (!DEFAULT_SEATS.includes(s)) throw new InputError(`unknown seat: ${s}`);
   if (!(f.timeoutMin > 0)) throw new InputError("--timeout-min must be > 0");
   if (!(f.pollSec >= 0)) throw new InputError("--poll-sec must be >= 0");
+  if (!(f.minDurationMin >= 0)) throw new InputError("--min-duration-min must be >= 0");
+  if (!(f.probeIntervalMin > 0 && f.probeIntervalMin <= 60)) throw new InputError("--probe-interval-min must be > 0 and <= 60");
+  if (!(f.sidecarMaxAgeSec > 0)) throw new InputError("--sidecar-max-age-sec must be > 0");
+  if (!(f.httpTimeoutSec > 0)) throw new InputError("--http-timeout-sec must be > 0");
+  if (f.sidecarUrl) assertLoopbackUrl(f.sidecarUrl, "--sidecar-status-url");
+  if (f.minDurationMin > 0 && !f.sidecarUrl) throw new InputError("--min-duration-min needs --sidecar-status-url (per-poll sidecar checks)");
   f.apiUrl = (env.PAPERCLIP_API_URL || "").replace(/\/+$/, "");
   f.apiKey = env.PAPERCLIP_API_KEY || "";
   f.workerToken = env.PAPERCLIP_WORKER_TOKEN || "";
+  f.pcCheckinToken = env.PAPERCLIP_PC_CHECKIN_TOKEN || "";
   if (!f.apiUrl) throw new InputError("PAPERCLIP_API_URL is required");
   if (!f.apiKey) throw new InputError("PAPERCLIP_API_KEY is required");
-  if (f.sidecarUrl && !f.workerToken) throw new InputError("--sidecar-status-url needs PAPERCLIP_WORKER_TOKEN");
+  if (f.sidecarUrl && !f.workerToken) throw new InputError("--sidecar-status-url needs PAPERCLIP_WORKER_TOKEN (set it in the environment)");
+  if (f.pcUrl && !f.pcCheckinToken) throw new InputError("--pc-checkin-url needs PAPERCLIP_PC_CHECKIN_TOKEN (a hub token separate from the board key and worker token)");
+  if (f.pcUrl && [f.apiKey, f.workerToken].includes(f.pcCheckinToken)) throw new InputError("PAPERCLIP_PC_CHECKIN_TOKEN must differ from the board key and worker token");
   return f;
+}
+
+export function assertLoopbackUrl(raw, label) {
+  let u;
+  try { u = new URL(raw); } catch { throw new InputError(`${label} is not a valid URL`); }
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new InputError(`${label} must be http(s)`);
+  if (!LOOPBACK_HOSTS.has(u.hostname)) throw new InputError(`${label} must be loopback only (127.0.0.1, ::1 or localhost), got host ${u.hostname}`);
+  if (u.username || u.password) throw new InputError(`${label} must not contain credentials`);
 }
 
 export function makeRedactor(secrets) {
@@ -64,7 +97,14 @@ export function makeRedactor(secrets) {
   };
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Abortable sleep: resolves early (never rejects) when the signal aborts, and never leaves a live timer behind.
+const realSleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const t = setTimeout(done, ms);
+  function done() { clearTimeout(t); signal?.removeEventListener("abort", done); resolve(); }
+  signal?.addEventListener("abort", done, { once: true });
+});
+class GateAbort extends Error {}
 const toMs = (v) => {
   if (typeof v === "number") return v < 1e12 ? v * 1000 : v; // seconds or milliseconds
   if (typeof v === "string" && v) { const n = Date.parse(v); return Number.isNaN(n) ? null : n; }
@@ -88,128 +128,208 @@ export function originFromRun(run) {
 }
 const isCloudOrigin = (o) => typeof o === "string" && /cloud/i.test(o);
 
-export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now() } = {}) {
-  const redact = makeRedactor([flags.apiKey, flags.workerToken]);
+export function cloudLastPoll(status) {
+  // The sidecar keys lastPoll by `<profile>:cloud` (e.g. 'cloud:cloud'); accept a bare 'cloud' too. Freshest wins.
+  const lp = status?.lastPoll;
+  if (!lp || typeof lp !== "object") return null;
+  let best = null;
+  for (const [k, v] of Object.entries(lp)) {
+    if (k !== "cloud" && !k.endsWith(":cloud")) continue;
+    const at = toMs(v?.at);
+    if (at != null && (best == null || at > best)) best = at;
+  }
+  return best;
+}
+
+export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep } = {}) {
+  const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
+  const life = new AbortController(); // aborted on every exit path so no request or timer outlives the gate
+  const httpMs = (flags.httpTimeoutSec ?? DEFAULT_HTTP_TIMEOUT_SEC) * 1000;
+  const maxAgeMs = (flags.sidecarMaxAgeSec ?? DEFAULT_SIDECAR_MAX_AGE_SEC) * 1000;
+  const minMs = (flags.minDurationMin ?? 0) * 60 * 1000;
+  const intervalMs = (flags.probeIntervalMin ?? 60) * 60 * 1000;
+  const sleep = (ms) => sleepFn(ms, life.signal);
   const hdr = (token) => ({ authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" });
   async function call(method, url, body, token = flags.apiKey) {
     let res;
     try {
-      res = await fetchFn(url, { method, headers: hdr(token), body: body ? JSON.stringify(body) : undefined });
+      res = await fetchFn(url, {
+        method, headers: hdr(token), body: body ? JSON.stringify(body) : undefined, redirect: "error",
+        signal: AbortSignal.any([AbortSignal.timeout(httpMs), life.signal]),
+      });
     } catch (e) {
-      throw new Error(redact(`${method} ${url} failed: ${e.message}`));
+      const why = e?.name === "TimeoutError" ? `timed out after ${httpMs / 1000}s` : e?.name === "AbortError" ? "aborted" : e.message;
+      throw new Error(redact(`${method} ${url} failed: ${why}`));
     }
-    const text = await res.text();
+    let text;
+    try { text = await res.text(); } catch (e) { throw new Error(redact(`${method} ${url} failed reading body: ${e?.name === "TimeoutError" ? "timeout" : e.message}`)); }
     if (!res.ok) throw new Error(redact(`${method} ${url} -> HTTP ${res.status}: ${text.slice(0, 300)}`));
     try { return text ? JSON.parse(text) : null; } catch { throw new Error(redact(`${method} ${url}: non-JSON response`)); }
   }
   const api = (p) => `${flags.apiUrl}${p}`;
   const cid = encodeURIComponent(flags.companyId);
-  const report = { gate: "cloud_cutover_gate", startedAt: new Date(now()).toISOString(), seats: [], pass: false };
-  const finish = () => report;
+  const start = now();
+  const report = { gate: "cloud_cutover_gate", startedAt: new Date(start).toISOString(), seats: [], pass: false, rounds: 0 };
+  if (flags.sidecarUrl) report.sidecar = { pass: false, checks: 0 };
+  try {
+    return await body();
+  } catch (e) {
+    if (!(e instanceof GateAbort)) report.error = redact(e.message);
+    else report.abortReason = e.message;
+    for (const s of report.seats) if (!s.pass && !s.reasons.length) s.reasons.push(`aborted: ${e.message}`);
+    return finalize();
+  } finally {
+    life.abort(); // cancel unfinished probes/requests and wake any sleeper
+  }
+
+  // One sidecar observation. Any miss throws GateAbort so the whole run fails at once.
+  async function checkSidecar() {
+    if (!flags.sidecarUrl) return;
+    const s = report.sidecar;
+    s.checks++;
+    let j;
+    try { j = await call("GET", flags.sidecarUrl, null, flags.workerToken); }
+    catch (err) { s.reason = redact(err.message); throw new GateAbort(`sidecar unreachable: ${s.reason}`); }
+    const at = cloudLastPoll(j);
+    s.lastPollCloudAt = at ? new Date(at).toISOString() : null;
+    s.pcClaimsCloudAgents = j?.pcClaimsCloudAgents;
+    let reason = null;
+    if (j?.ok !== true) reason = "sidecar status not ok";
+    else if (j.pcClaimsCloudAgents !== false) reason = `pcClaimsCloudAgents is ${JSON.stringify(j.pcClaimsCloudAgents)}, expected false`;
+    else if (at == null) reason = "cloud lastPoll missing";
+    else if (now() - at > maxAgeMs) reason = `cloud lastPoll older than ${maxAgeMs / 1000}s`;
+    if (reason) { s.reason = reason; throw new GateAbort(reason); }
+  }
+
+  async function runRound(round) {
+    const roundSeats = [];
+    const probes = [];
+    for (const seat of flags.seats) {
+      const entry = { seat, round, pass: false, checks: {}, reasons: [] };
+      report.seats.push(entry);
+      roundSeats.push(entry);
+      const agentId = agentFor(seat);
+      if (!agentId) { entry.reasons.push("agent not found"); continue; }
+      const title = `[gate] cloud cutover probe ${seat} ${new Date(now()).toISOString()}`;
+      try {
+        const issue = await call("POST", api(`/api/companies/${cid}/issues`), {
+          title, assigneeAgentId: agentId, status: "todo", ...(flags.projectId ? { projectId: flags.projectId } : {}),
+          description: "Gate probe. Reply to this issue with a comment containing the exact text GATE-OK, then finish (mark done) this task. Do nothing else.",
+        });
+        entry.issueId = issue?.id;
+        if (!entry.issueId) throw new Error("create returned no id");
+        entry.createdAt = issue.createdAt || null;
+        probes.push(entry);
+      } catch (e) { entry.reasons.push(`create failed: ${redact(e.message)}`); }
+    }
+
+    const deadline = now() + flags.timeoutMin * 60 * 1000;
+    const pending = new Set(probes);
+    while (pending.size) {
+      await checkSidecar();
+      for (const e of [...pending]) {
+        try {
+          const issue = await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}`));
+          e.status = issue?.status;
+          if (e.status === "done") { e.completedAtMs = toMs(issue.completedAt) ?? now(); e.issueLabels = issue.kvLabels; pending.delete(e); }
+          else if (TERMINAL_BAD.has(e.status)) { e.reasons.push(`issue ended ${e.status}`); pending.delete(e); }
+        } catch (err) { e.lastError = redact(err.message); }
+      }
+      if (!pending.size) break;
+      if (now() >= deadline) {
+        for (const e of pending) e.reasons.push(`timeout after ${flags.timeoutMin} min (status ${e.status ?? "unknown"}${e.lastError ? `; ${e.lastError}` : ""})`);
+        break;
+      }
+      await sleep(Math.min(flags.pollSec * 1000, Math.max(0, deadline - now())) || 10);
+    }
+
+    for (const e of probes) {
+      e.checks.done = e.status === "done";
+      if (!e.checks.done) { if (!e.reasons.length) e.reasons.push(`not done (${e.status})`); continue; }
+      try {
+        const comments = rows(await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}/comments`)), "comments");
+        e.checks.gateOk = comments.some((c) => typeof c?.body === "string" && c.body.includes("GATE-OK"));
+        if (!e.checks.gateOk) e.reasons.push("no comment contains GATE-OK");
+      } catch (err) { e.checks.gateOk = false; e.reasons.push(`comments unreadable: ${redact(err.message)}`); }
+      try {
+        let runs = rows(await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}/runs`)), "runs");
+        let origin = runs.map(originFromRun).find(isCloudOrigin);
+        if (!origin) { // list rows may be summaries; read the full record of each run
+          for (const r of runs) {
+            const id = r?.id || r?.runId;
+            if (!id) continue;
+            try { origin = originFromRun(await call("GET", api(`/api/heartbeat-runs/${encodeURIComponent(id)}`))); } catch { /* try next */ }
+            if (isCloudOrigin(origin)) break;
+          }
+        }
+        if (!isCloudOrigin(origin)) origin = isCloudOrigin(e.issueLabels?.["pc-task-origin"]) ? e.issueLabels["pc-task-origin"] : null;
+        e.origin = origin;
+        e.checks.origin = Boolean(origin);
+        if (!origin) e.reasons.push("origin marking not observable");
+      } catch (err) { e.checks.origin = false; e.reasons.push(`origin marking not observable (${redact(err.message)})`); }
+      e.pass = e.checks.done && e.checks.gateOk && e.checks.origin;
+    }
+    for (const e of roundSeats) if (!e.pass && !e.reasons.length) e.reasons.push("probe did not pass");
+    report.rounds = round;
+    return roundSeats;
+  }
 
   // Agent ids: look up by name, else --agent-ids.
-  let roster = [];
-  try { roster = rows(await call("GET", api(`/api/companies/${cid}/agents`)), "agents"); }
-  catch (e) { if (!flags.agentIds) { report.error = e.message; return finish(); } }
-  const agentFor = (seat) => roster.find((a) => a?.name === seat || a?.slug === seat)?.id || flags.agentIds?.[seat];
+  var roster, agentFor, probeStart;
+  async function body() {
+    roster = [];
+    try { roster = rows(await call("GET", api(`/api/companies/${cid}/agents`)), "agents"); }
+    catch (e) { if (!flags.agentIds) { report.error = e.message; return finalize(); } }
+    agentFor = (seat) => roster.find((a) => a?.name === seat || a?.slug === seat)?.id || flags.agentIds?.[seat];
+    probeStart = now();
 
-  const probeStart = now();
-  const probes = [];
-  for (const seat of flags.seats) {
-    const entry = { seat, pass: false, checks: {}, reasons: [] };
-    report.seats.push(entry);
-    const agentId = agentFor(seat);
-    if (!agentId) { entry.reasons.push("agent not found"); continue; }
-    const title = `[gate] cloud cutover probe ${seat} ${new Date(now()).toISOString()}`;
-    try {
-      const issue = await call("POST", api(`/api/companies/${cid}/issues`), {
-        title, assigneeAgentId: agentId, status: "todo", ...(flags.projectId ? { projectId: flags.projectId } : {}),
-        description: "Gate probe. Reply to this issue with a comment containing the exact text GATE-OK, then finish (mark done) this task. Do nothing else.",
-      });
-      entry.issueId = issue?.id;
-      if (!entry.issueId) throw new Error("create returned no id");
-      entry.createdAt = issue.createdAt || null;
-      probes.push(entry);
-    } catch (e) { entry.reasons.push(`create failed: ${redact(e.message)}`); }
-  }
-
-  const deadline = now() + flags.timeoutMin * 60 * 1000;
-  const pending = new Set(probes);
-  while (pending.size) {
-    for (const e of [...pending]) {
-      try {
-        const issue = await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}`));
-        e.status = issue?.status;
-        if (e.status === "done") { e.completedAtMs = toMs(issue.completedAt) ?? now(); e.issueLabels = issue.kvLabels; pending.delete(e); }
-        else if (TERMINAL_BAD.has(e.status)) { e.reasons.push(`issue ended ${e.status}`); pending.delete(e); }
-      } catch (err) { e.lastError = redact(err.message); }
-    }
-    if (!pending.size) break;
-    if (now() >= deadline) {
-      for (const e of pending) e.reasons.push(`timeout after ${flags.timeoutMin} min (status ${e.status ?? "unknown"}${e.lastError ? `; ${e.lastError}` : ""})`);
-      break;
-    }
-    await sleep(Math.min(flags.pollSec * 1000, Math.max(0, deadline - now())) || 10);
-  }
-
-  for (const e of probes) {
-    e.checks.done = e.status === "done";
-    if (!e.checks.done) { if (!e.reasons.length) e.reasons.push(`not done (${e.status})`); continue; }
-    try {
-      const comments = rows(await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}/comments`)), "comments");
-      e.checks.gateOk = comments.some((c) => typeof c?.body === "string" && c.body.includes("GATE-OK"));
-      if (!e.checks.gateOk) e.reasons.push("no comment contains GATE-OK");
-    } catch (err) { e.checks.gateOk = false; e.reasons.push(`comments unreadable: ${redact(err.message)}`); }
-    try {
-      let runs = rows(await call("GET", api(`/api/issues/${encodeURIComponent(e.issueId)}/runs`)), "runs");
-      let origin = runs.map(originFromRun).find(isCloudOrigin);
-      if (!origin) { // list rows may be summaries; read the full record of each run
-        for (const r of runs) {
-          const id = r?.id || r?.runId;
-          if (!id) continue;
-          try { origin = originFromRun(await call("GET", api(`/api/heartbeat-runs/${encodeURIComponent(id)}`))); } catch { /* try next */ }
-          if (isCloudOrigin(origin)) break;
-        }
+    await checkSidecar();
+    const minEnd = start + minMs;
+    let round = 0;
+    for (;;) {
+      round++;
+      const startedAt = now();
+      const res = await runRound(round);
+      if (!res.every((e) => e.pass) || startedAt >= minEnd) break; // a failing round ends the soak at once
+      // Idle (polling the sidecar every poll) until the next hourly round, or until the minimum duration is reached.
+      const nextAt = Math.min(startedAt + intervalMs, minEnd);
+      while (now() < nextAt) {
+        await sleep(Math.max(10, Math.min(flags.pollSec * 1000, nextAt - now())));
+        if (life.signal.aborted) throw new GateAbort("aborted");
+        await checkSidecar();
       }
-      if (!isCloudOrigin(origin)) origin = isCloudOrigin(e.issueLabels?.["pc-task-origin"]) ? e.issueLabels["pc-task-origin"] : null;
-      e.origin = origin;
-      e.checks.origin = Boolean(origin);
-      if (!origin) e.reasons.push("origin marking not observable");
-    } catch (err) { e.checks.origin = false; e.reasons.push(`origin marking not observable (${redact(err.message)})`); }
-    e.pass = e.checks.done && e.checks.gateOk && e.checks.origin;
+    }
+    return finalize();
   }
 
-  if (flags.sidecarUrl) {
-    const s = { pass: false };
-    try {
-      const j = await call("GET", flags.sidecarUrl, null, flags.workerToken);
-      const at = toMs(j?.lastPoll?.cloud?.at);
-      s.lastPollCloudAt = at ? new Date(at).toISOString() : null;
-      if (at == null) s.reason = "lastPoll.cloud missing";
-      else if (now() - at > SIDECAR_MAX_AGE_MS) s.reason = "lastPoll.cloud older than 5 minutes";
-      else s.pass = true;
-    } catch (err) { s.reason = redact(err.message); }
-    report.sidecar = s;
+  function finalize() {
+    if (flags.sidecarUrl) report.sidecar.pass = report.sidecar.checks > 0 && !report.sidecar.reason;
+    if (flags.pcUrl) return finalizePc().then(done);
+    return done();
   }
-
-  if (flags.pcUrl) {
+  function done() {
+    const elapsedMs = now() - start;
+    report.elapsedMin = Math.round((elapsedMs / 60000) * 100) / 100;
+    report.minDurationMet = elapsedMs >= minMs;
+    for (const s of report.seats) { s.completedAt = s.completedAtMs ? new Date(s.completedAtMs).toISOString() : null; delete s.completedAtMs; delete s.issueLabels; delete s.lastError; }
+    report.pass = report.seats.length > 0 && report.seats.every((s) => s.pass) && report.minDurationMet &&
+      (!flags.sidecarUrl || report.sidecar.pass) && (!flags.pcUrl || report.pcAsleepProof === true) &&
+      !report.error && !report.abortReason;
+    report.finishedAt = new Date(now()).toISOString();
+    return report;
+  }
+  async function finalizePc() {
     let checkin = null;
     try {
-      const j = await call("GET", flags.pcUrl);
+      const j = await call("GET", flags.pcUrl, null, flags.pcCheckinToken);
       checkin = toMs(j?.lastSeen ?? j?.last_checkin_at ?? j?.lastCheckinAt);
     } catch (err) { report.pcError = redact(err.message); }
-    const starts = [probeStart, ...probes.map((p) => toMs(p.createdAt)).filter((v) => v != null)];
+    const starts = [probeStart ?? start, ...report.seats.map((p) => toMs(p.createdAt)).filter((v) => v != null)];
     const completions = report.seats.map((s) => s.completedAtMs);
     report.pcLastCheckin = checkin ? new Date(checkin).toISOString() : null;
     report.pcAsleepProof = checkin != null && checkin < Math.min(...starts) &&
       completions.length > 0 && completions.every((c) => c != null && checkin < c);
   }
-
-  for (const s of report.seats) { s.completedAt = s.completedAtMs ? new Date(s.completedAtMs).toISOString() : null; delete s.completedAtMs; delete s.issueLabels; delete s.lastError; }
-  report.pass = report.seats.length > 0 && report.seats.every((s) => s.pass) &&
-    (!flags.sidecarUrl || report.sidecar.pass) && (!flags.pcUrl || report.pcAsleepProof === true) && !report.error;
-  report.finishedAt = new Date(now()).toISOString();
-  return finish();
 }
 
 export function proofLines(report) {
@@ -223,15 +343,18 @@ async function main() {
   let flags;
   try { flags = parseArgs(process.argv.slice(2), process.env); }
   catch (e) { console.error(`input error: ${e.message}`); process.exit(2); }
-  const redact = makeRedactor([flags.apiKey, flags.workerToken]);
+  const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   if (flags.dryRun) {
     console.log(JSON.stringify({ dryRun: true, apiUrl: flags.apiUrl, companyId: flags.companyId, seats: flags.seats,
-      timeoutMin: flags.timeoutMin, pollSec: flags.pollSec, sidecar: Boolean(flags.sidecarUrl), pcCheckin: Boolean(flags.pcUrl),
+      timeoutMin: flags.timeoutMin, pollSec: flags.pollSec, minDurationMin: flags.minDurationMin,
+      probeIntervalMin: flags.probeIntervalMin, sidecarMaxAgeSec: flags.sidecarMaxAgeSec, httpTimeoutSec: flags.httpTimeoutSec, sidecar: Boolean(flags.sidecarUrl), pcCheckin: Boolean(flags.pcUrl),
       plan: ["look up agents", ...flags.seats.map((s) => `create probe issue for ${s}`), "poll until done/timeout",
-        "check done + GATE-OK comment + cloud origin marking", ...(flags.sidecarUrl ? ["check sidecar lastPoll.cloud"] : []),
+        "check done + GATE-OK comment + cloud origin marking", ...(flags.sidecarUrl ? ["check sidecar pcClaimsCloudAgents === false and fresh cloud lastPoll on every poll"] : []),
         ...(flags.pcUrl ? ["check PC asleep proof"] : [])] }, null, 2));
     return;
   }
+  // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
+  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => { console.error(`gate stopped by ${sig}`); process.exit(1); });
   let report;
   try { report = await runGate(flags); }
   catch (e) { report = { gate: "cloud_cutover_gate", pass: false, seats: [], error: redact(e.message) }; }

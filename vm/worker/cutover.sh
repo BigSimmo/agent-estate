@@ -73,41 +73,149 @@ newest_backup() {
     done
 }
 
+# Keeps the newest two of a glob's regular files; older ones are removed.
+prune_keep_two() {
+    local -a files
+    mapfile -t files < <(ls -1t -- "$@" 2>/dev/null || true)
+    local f
+    for f in "${files[@]:2}"; do
+        [[ -f $f && ! -L $f ]] && rm -f -- "$f"
+    done
+}
+
 make_scratch() {
     scratch=$(mktemp -d -- "$env_file.cutover.XXXXXXXX")
-    trap 'rm -f -- "$scratch/snapshot" "$scratch/restored" "$scratch/env"; rmdir -- "$scratch"' EXIT
+    trap 'rm -f -- "$scratch/snapshot" "$scratch/restored" "$scratch/env" "$scratch/preflip"; rmdir -- "$scratch"' EXIT
+}
+
+# Reads one env assignment's value from a file without printing it (quotes stripped).
+env_value() {
+    local name=$1 file=$2 line
+    value=
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:blank:]]*([a-zA-Z_][a-zA-Z0-9_]*)[[:blank:]]*=[[:blank:]]*(.*)$ && ${BASH_REMATCH[1]} == "$name" ]]; then
+            value=${BASH_REMATCH[2]}
+            value=${value%"${value##*[!$' \t']}"}
+            value=${value#\"}; value=${value%\"}; value=${value#\'}; value=${value%\'}
+        fi
+    done < "$file"
 }
 
 # Reads the sidecar's worker token from the env file (or CUTOVER_WORKER_TOKEN) without printing it.
 worker_token() {
     token=${CUTOVER_WORKER_TOKEN:-}
     [[ -n $token ]] && return 0
-    local line
-    while IFS= read -r line || [[ -n $line ]]; do
-        line=${line%$'\r'}
-        if [[ $line =~ ^[[:blank:]]*PAPERCLIP_WORKER_TOKEN[[:blank:]]*=[[:blank:]]*(.*)$ ]]; then
-            token=${BASH_REMATCH[1]}
-            token=${token%"${token##*[!$' \t']}"}
-            token=${token#\"}; token=${token%\"}; token=${token#\'}; token=${token%\'}
-        fi
-    done < "$env_file"
-    [[ -n $token ]] || fail 'no worker token for the drain check (set CUTOVER_WORKER_TOKEN)'
+    env_value PAPERCLIP_WORKER_TOKEN "$env_file"
+    token=$value
+    unset value
+    [[ -n $token ]] || fail 'no worker token for the sidecar checks (set CUTOVER_WORKER_TOKEN)'
+}
+
+loopback_url() {
+    [[ $1 =~ ^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]+)?/[^[:space:]@]*$ ]] || fail 'sidecar URLs must be loopback'
+}
+
+drain_url=${CUTOVER_DRAIN_URL:-http://127.0.0.1:3102/worker-leases/drain-readiness}
+status_url=${CUTOVER_STATUS_URL:-http://127.0.0.1:3102/worker-leases/status}
+verify_sec=${CUTOVER_VERIFY_SEC:-90}
+[[ $verify_sec =~ ^[0-9]+$ ]] || fail 'CUTOVER_VERIFY_SEC must be whole seconds'
+loopback_url "$drain_url"
+loopback_url "$status_url"
+
+sidecar_get() {
+    worker_token
+    body=$(printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 5 --noproxy '*' -H @- "$1" 2>/dev/null) || body=
+    unset token
 }
 
 # The runbook drain conditions, checked by the script itself rather than only asserted with --drain-ok.
 drain_check() {
-    worker_token
-    local body
-    body=$(printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 5 --noproxy '*' -H @- \
-        "${CUTOVER_DRAIN_URL:-http://127.0.0.1:3102/worker-leases/drain-readiness}" 2>/dev/null) \
-        || fail 'drain-readiness check failed or unreachable'
-    unset token
+    sidecar_get "$drain_url"
+    [[ -n $body ]] || fail 'drain-readiness check failed or unreachable'
     DRAIN_BODY=$body node -e '
         let j; try { j = JSON.parse(process.env.DRAIN_BODY); } catch { process.exit(1); }
         const zero = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns"];
         const ok = j && j.ok === true && j.sidecarIdle === true && j.bootReconciliationPending === false &&
             zero.every((k) => j[k] === 0);
         process.exit(ok ? 0 : 1);' || fail 'sidecar is not drained'
+}
+
+# Waits until the restarted sidecar reports the expected claim mode (and, for a flip, a fresh cloud poll).
+verify_mode() {
+    local want=$1 deadline=$(( $(date +%s) + verify_sec ))
+    while :; do
+        sidecar_get "$status_url"
+        if [[ -n $body ]] && STATUS_BODY=$body WANT=$want node -e '
+            let j; try { j = JSON.parse(process.env.STATUS_BODY); } catch { process.exit(1); }
+            const want = process.env.WANT === "true";
+            if (!j || j.ok !== true || j.pcClaimsCloudAgents !== want) process.exit(1);
+            if (want) process.exit(0);
+            const now = Date.now();
+            const fresh = Object.entries(j.lastPoll || {}).some(([k, v]) =>
+                (k === "cloud" || k.endsWith(":cloud")) && v && Number.isFinite(v.at) && now - v.at <= 120000 && now - v.at >= -5000);
+            process.exit(fresh ? 0 : 1);'; then
+            return 0
+        fi
+        (( $(date +%s) < deadline )) || return 1
+        sleep 3
+    done
+}
+
+# Restarting the sidecar must not take Paperclip down with it.
+dependency_check() {
+    local deps
+    deps=$(systemctl show -p RequiredBy,BoundBy,ConsistsOf --value paperclip-lease-sidecar 2>/dev/null) || fail 'cannot read sidecar dependencies'
+    [[ $deps != *paperclip.service* ]] || fail 'paperclip.service depends on the sidecar: a sidecar restart would restart it'
+}
+
+paperclip_pid() {
+    systemctl show -p MainPID --value paperclip 2>/dev/null || printf 'unknown'
+}
+
+restart_sidecar() {
+    local before after
+    before=$(paperclip_pid)
+    systemctl restart paperclip-lease-sidecar >/dev/null 2>&1 || return 1
+    after=$(paperclip_pid)
+    [[ $before == "$after" ]] || printf 'cutover: warning: paperclip.service MainPID changed during the sidecar restart\n' >&2
+    return 0
+}
+
+print_status() {
+    read_flag
+    newest_backup
+    printf '%s=%s\nbackup=%s\n' "$flag" "$state" "${backup:-none}"
+    if [[ -e $env_file.preflip || -L $env_file.preflip ]]; then printf 'preflip=%s\n' "$env_file.preflip"; fi
+}
+
+# Restores the pinned pre-flip env (or the newest drill), stops the cloud worker and proves the PC route is back.
+do_undo() {
+    local rc=0 pinned=
+    if [[ -e $env_file.preflip || -L $env_file.preflip ]]; then
+        [[ -f $env_file.preflip && ! -L $env_file.preflip ]] || fail 'pre-flip backup is not a regular file: restore by hand'
+        backup=$env_file.preflip
+        pinned=1
+    else
+        newest_backup
+    fi
+    [[ -n $backup ]] || fail 'no drill backup to restore'
+    local saved_env=$env_file
+    env_file=$backup read_flag
+    env_file=$saved_env
+    [[ $state != 0 ]] || fail 'the backup is itself cut over: restore by hand'
+    systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not stop the cloud worker\n' >&2; rc=1; }
+    [[ -n ${scratch:-} ]] || make_scratch
+    cp -p -- "$env_file" "$scratch/env"
+    cat -- "$backup" > "$scratch/env"
+    mv -T -- "$scratch/env" "$env_file"
+    restart_sidecar || fail 'env restored but sidecar restart failed'
+    verify_mode true || { printf 'cutover: env restored but the sidecar does not report the PC route\n' >&2; rc=1; }
+    if [[ -n $pinned && $rc == 0 ]]; then
+        mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)"
+    fi
+    print_status
+    return "$rc"
 }
 
 undo_command() {
@@ -119,15 +227,31 @@ case "$action" in
         # A drill only copies bytes, so an unparsable env still drills; flip will refuse it later.
         flipped=$( { read_flag; printf '%s' "$state"; } 2>/dev/null ) || true
         [[ $flipped != 0 ]] || fail 'already cut over: a drill now would back up the flipped env; undo first'
-        [[ ! -e $env_file.preflip ]] || fail 'a pre-flip backup is pinned: undo first'
+        [[ ! -e $env_file.preflip && ! -L $env_file.preflip ]] || fail 'a pre-flip backup is pinned: undo first'
+        dependency_check
+        unit=$(systemctl show -p FragmentPath --value paperclip-lease-sidecar 2>/dev/null) || unit=
+        [[ -n $unit && -f $unit ]] || fail 'cannot find the sidecar unit file'
+        systemd-analyze verify "$unit" >/dev/null 2>&1 || fail 'sidecar unit does not verify'
         make_scratch
-        backup="$env_file.drill.$(date -u +%Y%m%dT%H%M%S%NZ).${scratch##*.}"
+        stamp="$(date -u +%Y%m%dT%H%M%S%NZ).${scratch##*.}"
+        backup="$env_file.drill.$stamp"
         cp -- "$env_file" "$scratch/snapshot"
         chmod 0600 -- "$scratch/snapshot"
         cp -- "$scratch/snapshot" "$scratch/restored"
         diff -q -- "$env_file" "$scratch/restored" >/dev/null 2>&1 || fail 'drill restore diff failed'
+        # Sidecar state, run ledger and unit go into a root-only tarball beside the env backup.
+        env_value PAPERCLIP_SIDECAR_STATE_FILE "$env_file"
+        members=("$unit")
+        if [[ -n $value ]]; then
+            for f in "$value" "$value".runs.sqlite*; do [[ -f $f ]] && members+=("$f"); done
+        fi
+        unset value
+        tar -cf "$env_file.drillstate.$stamp.tar" --absolute-names -- "${members[@]}" 2>/dev/null || fail 'drill state backup failed'
+        chmod 0600 -- "$env_file.drillstate.$stamp.tar"
         # Only publish backups from successful drills.
         mv -T -- "$scratch/snapshot" "$backup"
+        prune_keep_two "$env_file".drill.*
+        prune_keep_two "$env_file".drillstate.*.tar
         printf '%s\n' "$backup"
         ;;
     flip)
@@ -138,12 +262,14 @@ case "$action" in
         cmp -s -- "$backup" "$env_file" || fail 'sidecar env changed after drill'
         read_flag
         [[ $state != 0 ]] || fail 'already cut over'
-        [[ ! -e $env_file.preflip ]] || fail 'a pre-flip backup is already pinned: undo first'
+        [[ ! -e $env_file.preflip && ! -L $env_file.preflip ]] || fail 'a pre-flip backup is already pinned: undo first'
+        systemctl is-enabled --quiet paperclip-cloud-worker 2>/dev/null || fail 'enable the cloud worker before flip'
+        systemctl is-active --quiet paperclip-cloud-worker 2>/dev/null || fail 'start the cloud worker before flip'
+        dependency_check
         drain_check
         make_scratch
-        # Pin the pre-flip env so undo always restores it, whatever drills run later.
-        cp -p -- "$backup" "$env_file.preflip"
-        chmod 0600 -- "$env_file.preflip"
+        cp -p -- "$backup" "$scratch/preflip"
+        chmod 0600 -- "$scratch/preflip"
         cp -p -- "$env_file" "$scratch/env"
         sed -E "/^[[:blank:]]*$flag[[:blank:]]*=/ {
             /\r$/ s/.*/$flag=0\r/
@@ -155,34 +281,25 @@ case "$action" in
             fi
             printf '%s=0\n' "$flag" >> "$scratch/env"
         fi
+        # Pin the pre-flip env atomically (a hard link never overwrites), then publish the flip.
+        ln -T -- "$scratch/preflip" "$env_file.preflip" || fail 'could not pin the pre-flip backup'
         mv -T -- "$scratch/env" "$env_file"
-        if ! systemctl restart paperclip-lease-sidecar >/dev/null 2>&1; then
+        if ! restart_sidecar; then
             printf 'cutover: sidecar restart failed. After checking drain, undo with:\n' >&2
             undo_command >&2
+            exit 1
+        fi
+        if ! verify_mode false; then
+            printf 'cutover: the sidecar did not confirm the cloud route; undoing\n' >&2
+            do_undo >&2 || true
             exit 1
         fi
         undo_command
         ;;
     undo)
-        if [[ -f $env_file.preflip && ! -L $env_file.preflip ]]; then
-            backup=$env_file.preflip
-        else
-            newest_backup
-        fi
-        [[ -n $backup ]] || fail 'no drill backup to restore'
-        make_scratch
-        cp -p -- "$env_file" "$scratch/env"
-        cat -- "$backup" > "$scratch/env"
-        mv -T -- "$scratch/env" "$env_file"
-        if [[ $backup == "$env_file.preflip" ]]; then
-            mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)"
-        fi
-        systemctl restart paperclip-lease-sidecar >/dev/null 2>&1 || fail 'env restored but sidecar restart failed'
+        do_undo
         ;;
     status)
-        read_flag
-        newest_backup
-        printf '%s=%s\nbackup=%s\n' "$flag" "$state" "${backup:-none}"
-        if [[ -e $env_file.preflip ]]; then printf 'preflip=%s\n' "$env_file.preflip"; fi
+        print_status
         ;;
 esac

@@ -45,26 +45,47 @@ class CutoverTests(unittest.TestCase):
         bin_dir.mkdir()
         stub = bin_dir / "systemctl"
         stub.write_text(
-            '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RESTART_LOG"\n'
+            '#!/bin/bash\n'
+            'case "$1" in is-enabled) exit "${WORKER_ENABLED:-0}";; is-active) exit "${WORKER_ACTIVE:-0}";;\n'
+            '  show) case "$*" in *FragmentPath*) printf "%s\\n" "$UNIT_FILE";; *MainPID*) printf "%s\\n" "${PAPERCLIP_PID:-42}";;\n'
+            '        *) printf "%s\\n" "${SIDECAR_DEPS:-}";; esac; exit 0;; esac\n'
+            'printf "%s\\n" "$*" >> "$RESTART_LOG"\n'
             'printf "%s\\n" fixture-restart-output >&2\n'
+            '[[ $1 == stop ]] && exit "${STOP_EXIT:-0}"\n'
             'exit "${RESTART_EXIT:-0}"\n'
         )
         stub.chmod(0o700)
         curl = bin_dir / "curl"
         curl.write_text(
             '#!/bin/bash\nheader=$(cat)\n'
-            '[[ $header == "Authorization: Bearer fixture-token" ]] && printf "auth-ok\\n" >> "$CURL_LOG"\n'
+            '[[ $header == "Authorization: Bearer fixture-token" ]] || exit 22\n'
+            'url=${!#}\n'
+            'if [[ $url == */worker-leases/status ]]; then\n'
+            '  [[ -n ${STATUS_JSON:-} ]] && { printf "%s" "$STATUS_JSON"; exit 0; }\n'
+            '  claims=true; grep -q "^PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0" "$ENV_FILE" && claims=false\n'
+            '  now=$(( $(date +%s%N) / 1000000 ))\n'
+            '  printf \'{"ok":true,"pcClaimsCloudAgents":%s,"lastPoll":{"cloud:cloud":{"at":%s}}}\' "$claims" "$now"; exit 0\n'
+            'fi\n'
+            'printf "auth-ok\\n" >> "$CURL_LOG"\n'
             '[[ ${CURL_EXIT:-0} == 0 ]] || exit "$CURL_EXIT"\n'
             'printf "%s" "$DRAIN_JSON"\n'
         )
         curl.chmod(0o700)
         self.curl_log = self.opt / "curl.log"
+        analyze = bin_dir / "systemd-analyze"
+        analyze.write_text('#!/bin/bash\nexit "${ANALYZE_EXIT:-0}"\n')
+        analyze.chmod(0o700)
+        self.unit_file = self.opt / "paperclip-lease-sidecar.service"
+        self.unit_file.write_text("[Service]\nExecStart=/bin/true\n")
         self.env = {
             "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
             "RESTART_LOG": str(self.restart_log),
             "CURL_LOG": str(self.curl_log),
             "CUTOVER_WORKER_TOKEN": "fixture-token",
             "DRAIN_JSON": DRAINED,
+            "ENV_FILE": str(self.env_file),
+            "UNIT_FILE": str(self.unit_file),
+            "CUTOVER_VERIFY_SEC": "0",
         }
 
     def run_cutover(self, *args, success=True):
@@ -124,9 +145,11 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL.replace(FLAG + b"=1", FLAG + b"=0"))
         self.assertEqual(self.env_file.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.restart_log.read_text(), "restart paperclip-lease-sidecar\n")
-        self.run_cutover("undo")
+        undo = self.run_cutover("undo")
+        self.assertIn(FLAG.decode() + "=1", undo.stdout)
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
-        self.assertEqual(self.restart_log.read_text(), "restart paperclip-lease-sidecar\n" * 2)
+        self.assertEqual(self.restart_log.read_text(),
+                         "restart paperclip-lease-sidecar\nstop paperclip-cloud-worker\nrestart paperclip-lease-sidecar\n")
 
     def test_flip_adds_unset_flag(self):
         unset = b"SETTING=value\n"
@@ -226,3 +249,125 @@ class CutoverTests(unittest.TestCase):
         self.drill()
         self.run_cutover("flip", "--drain-ok")
         self.run_cutover("flip", "--drain-ok", success=False)
+
+    def test_flip_refuses_unless_cloud_worker_enabled_and_active(self):
+        self.drill()
+        self.env["WORKER_ENABLED"] = "1"
+        self.assertIn("enable", self.run_cutover("flip", "--drain-ok", success=False).stderr)
+        self.env["WORKER_ENABLED"] = "0"
+        self.env["WORKER_ACTIVE"] = "3"
+        self.assertIn("start", self.run_cutover("flip", "--drain-ok", success=False).stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.restart_log.exists())
+
+    # Review fixes (Antigravity JOSA-1233, Duet JOSA-1172).
+    def preflip(self):
+        return Path(str(self.env_file) + ".preflip")
+
+    def test_worker_token_is_read_from_the_env_file(self):
+        self.env.pop("CUTOVER_WORKER_TOKEN")
+        data = ORIGINAL + b'\nPAPERCLIP_WORKER_TOKEN="fixture-token"\n'
+        self.env_file.write_bytes(data)
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.assertEqual(self.curl_log.read_text(), "auth-ok\n")
+
+    def test_missing_worker_token_refuses_flip(self):
+        self.env.pop("CUTOVER_WORKER_TOKEN")
+        self.drill()
+        self.assertIn("worker token", self.run_cutover("flip", "--drain-ok", success=False).stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.preflip().exists())
+
+    def test_non_loopback_sidecar_urls_are_refused(self):
+        for key in ("CUTOVER_DRAIN_URL", "CUTOVER_STATUS_URL"):
+            with self.subTest(key=key):
+                self.env[key] = "http://example.com/worker-leases/x"
+                self.assertIn("loopback", self.run_cutover("status", success=False).stderr)
+                self.env.pop(key)
+
+    def test_status_shows_the_pinned_preflip(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.assertIn(f"preflip={self.preflip()}", self.run_cutover("status").stdout)
+        self.assertEqual(self.preflip().read_bytes(), ORIGINAL)
+
+    def test_flip_auto_undoes_when_the_sidecar_does_not_confirm(self):
+        self.drill()
+        self.env["STATUS_JSON"] = '{"ok":true,"pcClaimsCloudAgents":true,"lastPoll":{}}'
+        self.assertIn("undoing", self.run_cutover("flip", "--drain-ok", success=False).stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.preflip().exists())
+        self.assertIn("stop paperclip-cloud-worker", self.restart_log.read_text())
+
+    def test_flip_needs_a_fresh_cloud_poll(self):
+        self.drill()
+        self.env["STATUS_JSON"] = '{"ok":true,"pcClaimsCloudAgents":false,"lastPoll":{"cloud:cloud":{"at":1}}}'
+        self.run_cutover("flip", "--drain-ok", success=False)
+
+    def test_undo_keeps_preflip_when_pc_route_not_confirmed(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.env["STATUS_JSON"] = '{"ok":true,"pcClaimsCloudAgents":false,"lastPoll":{}}'
+        self.run_cutover("undo", success=False)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertTrue(self.preflip().exists())
+
+    def test_undo_refuses_symlinked_preflip_without_fallback(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        flipped = self.env_file.read_bytes()
+        real = self.preflip()
+        moved = Path(str(real) + ".moved")
+        real.rename(moved)
+        real.symlink_to(moved)
+        self.assertIn("regular", self.run_cutover("undo", success=False).stderr)
+        self.assertEqual(self.env_file.read_bytes(), flipped)
+
+    def test_undo_refuses_a_backup_that_is_cut_over(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.preflip().write_bytes(self.env_file.read_bytes())
+        self.assertIn("cut over", self.run_cutover("undo", success=False).stderr)
+
+    def test_undo_reports_failure_to_stop_cloud_worker_but_restores(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.env["STOP_EXIT"] = "5"
+        self.assertIn("cloud worker", self.run_cutover("undo", success=False).stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+
+    def test_dependency_on_paperclip_blocks_drill_and_flip(self):
+        self.env["SIDECAR_DEPS"] = "paperclip.service"
+        self.assertIn("paperclip.service", self.run_cutover("drill", success=False).stderr)
+        self.env.pop("SIDECAR_DEPS")
+        self.drill()
+        self.env["SIDECAR_DEPS"] = "multi-user.target paperclip.service"
+        self.run_cutover("flip", "--drain-ok", success=False)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.restart_log.exists())
+
+    def test_drill_requires_a_verified_unit(self):
+        self.env["ANALYZE_EXIT"] = "1"
+        self.assertIn("verify", self.run_cutover("drill", success=False).stderr)
+        self.assertIn("backup=none", self.run_cutover("status").stdout)
+
+    def test_drill_tars_state_and_keeps_two_backups(self):
+        state = self.opt / "state.json"
+        state.write_text("{}")
+        (self.opt / "state.json.runs.sqlite").write_text("db")
+        self.env_file.write_bytes(ORIGINAL + f"\nPAPERCLIP_SIDECAR_STATE_FILE={state}\n".encode())
+        for i in range(3):
+            backup = self.drill()
+            past = time.time() - 60 * (3 - i)
+            os.utime(backup, (past, past))
+            for tar in self.env_file.parent.glob("*.drillstate.*.tar"):
+                if backup.name.split(".drill.")[1] in tar.name:
+                    os.utime(tar, (past, past))
+        self.assertEqual(len(list(self.env_file.parent.glob("*.drill.*"))), 2)
+        tars = list(self.env_file.parent.glob("*.drillstate.*.tar"))
+        self.assertEqual(len(tars), 2)
+        listing = subprocess.run(["tar", "-tf", str(tars[0])], capture_output=True, text=True).stdout
+        self.assertIn("state.json.runs.sqlite", listing)
+        self.assertIn("paperclip-lease-sidecar.service", listing)
+        self.assertEqual(tars[0].stat().st_mode & 0o777, 0o600)
