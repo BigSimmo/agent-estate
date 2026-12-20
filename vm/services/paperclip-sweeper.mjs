@@ -18,7 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, latestHumanStatusChange
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
-import { titleKey } from './paperclip-b10-gate.mjs';
+import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
@@ -2136,7 +2136,7 @@ export async function sweepOnce(options = {}) {
 
   // Report only. Use the original open snapshot so other sweep actions cannot hide a finding.
   if (options.taskHygieneCheck !== false && process.env.PAPERCLIP_TASK_HYGIENE_CHECK !== 'off') {
-    const openIds = open.filter(issue => !issue.projectId || (!issue.assigneeAgentId && !issue.assigneeUserId))
+    const openIds = open.filter(issue => !issue.projectId || missingReportOwner(issue))
       .map(issue => issue.id);
     const hygiene = report.taskHygiene = {
       openMissingProjectOrOwner: { count: openIds.length, ids: openIds },

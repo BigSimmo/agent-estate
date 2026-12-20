@@ -206,6 +206,19 @@ async function mockSweep(t, routes = {}) {
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
 
+test('Duet queue still needs a project and near matches still need an owner', async (t) => {
+  const queue = { status: 'backlog', projectId: 'p', kvLabels: { for: 'claude-duet' }, updatedAt: '2026-12-12T05:19:59Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [
+      { ...queue, id: 'queued' }, { ...queue, id: 'missing-project', projectId: null },
+      { ...queue, id: 'near', kvLabels: { for: 'Claude-Duet' } },
+    ],
+  });
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.deepEqual(report.taskHygiene.openMissingProjectOrOwner, { count: 2, ids: ['missing-project', 'near'] });
+  assert.deepEqual(writes(), []);
+});
+
 test('task hygiene reports IDs only and makes no task writes', async (t) => {
   const open = (id, fields) => ({ id, status: 'todo', title: 'Synthetic title', projectId: 'project',
     assigneeAgentId: 'agent', updatedAt: '2026-12-12T05:19:59Z', ...fields });
