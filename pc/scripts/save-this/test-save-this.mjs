@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -948,4 +948,39 @@ test('auto-file undo: an inbox link to the archive is not taken as a restore; bo
   const recs = readFileSync(`${s.plan}.undo.jsonl`, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
   const seq = recs.find(x => x.status === 'intent' && x.from === ban.from).seq;
   assert.ok(!recs.some(x => x.seq === seq && x.status === 'undone'));
+});
+
+test('safe-write: without hard links, a no-overwrite move publishes atomically; a taken name is EEXIST; no staging left', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'EPERM' }); };
+  // stand-in for the Windows move: refuses an existing destination, otherwise renames
+  const move = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); renameSync(a, b); };
+  const pub = publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink, move });
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'hello');
+  assert.equal(pub.ino, inoOfLink(join(dir, 'a.txt')));
+  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'other', { root: dir, link: noLink, move }), e => e.code === 'EEXIST');
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'hello');
+  // a move that fails outright leaves nothing behind
+  const broken = () => { throw Object.assign(new Error('boom'), { code: 'EMOVEFAILED' }); };
+  assert.throws(() => publishExclusive(join(dir, 'b.txt'), 'x', { root: dir, link: noLink, move: broken }), /publish-failed/);
+  // a move that landed but reported failure is recognised as published
+  const landedThenFailed = (a, b) => { renameSync(a, b); throw Object.assign(new Error('killed'), { code: 'EMOVEFAILED' }); };
+  publishExclusive(join(dir, 'c.txt'), 'late', { root: dir, link: noLink, move: landedThenFailed });
+  assert.equal(readFileSync(join(dir, 'c.txt'), 'utf8'), 'late');
+  assert.deepEqual(readdirSync(dir).sort(), ['a.txt', 'c.txt']);
+  // a folder that does not keep file ids across the move: accepted only with the exact staged bytes
+  const copyMove = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); writeFileSync(b, readFileSync(a), { flag: 'wx' }); unlinkSync(a); };
+  const p2 = publishExclusive(join(dir, 'd.txt'), 'new id', { root: dir, link: noLink, move: copyMove });
+  assert.equal(p2.ino, inoOfLink(join(dir, 'd.txt')));
+});
+
+test('safe-write: the real Windows no-overwrite move (Windows only)', { skip: process.platform !== 'win32' }, async () => {
+  const { noReplaceMove } = await import('./safe-write.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  writeFileSync(join(dir, "it's [a] $file.txt"), 'one'); writeFileSync(join(dir, 'b.txt'), 'two');
+  noReplaceMove(join(dir, "it's [a] $file.txt"), join(dir, 'c d.txt'));
+  assert.equal(readFileSync(join(dir, 'c d.txt'), 'utf8'), 'one');
+  assert.throws(() => noReplaceMove(join(dir, 'b.txt'), join(dir, 'c d.txt')), e => e.code === 'EEXIST');
+  assert.equal(readFileSync(join(dir, 'c d.txt'), 'utf8'), 'one');
+  assert.equal(readFileSync(join(dir, 'b.txt'), 'utf8'), 'two');
 });
