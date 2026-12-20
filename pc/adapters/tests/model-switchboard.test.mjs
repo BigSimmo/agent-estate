@@ -75,3 +75,19 @@ test("file may list a new adapter that built-ins lack", () => {
   const p = write("new.json", JSON.stringify({ adapters: { agy: { default: "gemini-x" } } }));
   assert.equal(switchboardModel("agy", "default", { env: { PAPERCLIP_MODEL_SWITCHBOARD: p }, warn: quiet }), "gemini-x");
 });
+
+test("light run keeps PAPERCLIP_CLAUDE_MODEL winning over the switchboard light model", () => {
+  // run-claude.mjs cannot be imported without starting the CLI, so check the guard in source and mirror its logic.
+  const src = readFileSync(new URL("../run-claude.mjs", import.meta.url), "utf8");
+  assert.match(src, /lightRun && !process\.env\.PAPERCLIP_CLAUDE_MODEL\?\.trim\(\)/, "light model only applies when env is unset");
+  const p = write("light.json", JSON.stringify({ adapters: { claude: { default: "opus", light: "file-light" } } }));
+  const resolve = (env, lightRun) => {
+    let model = env.PAPERCLIP_CLAUDE_MODEL?.trim() || switchboardModel("claude", "default", { env, warn: quiet });
+    if (lightRun && !env.PAPERCLIP_CLAUDE_MODEL?.trim()) model = switchboardModel("claude", "light", { env, warn: quiet });
+    return model;
+  };
+  const base = { PAPERCLIP_MODEL_SWITCHBOARD: p };
+  assert.equal(resolve({ ...base, PAPERCLIP_CLAUDE_MODEL: "env-model" }, true), "env-model");
+  assert.equal(resolve(base, true), "file-light");
+  assert.equal(resolve(base, false), "opus");
+});
