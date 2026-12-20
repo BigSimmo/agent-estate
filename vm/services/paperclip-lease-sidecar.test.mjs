@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore } from './paperclip-lease-sidecar.mjs';
+import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore, NO_PROJECT_BUCKET } from './paperclip-lease-sidecar.mjs';
 import { spawn } from 'node:child_process';
 
 test('saved lease state never treats corrupt, incomplete or unknown state as an empty startup', () => {
@@ -120,7 +120,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
           const proj = runProjects.get(runId);
-          body = { id: issueId, identifier: issueId, projectId: proj?.projectId ?? `project-${runId}`, status: 'in_progress',
+          body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
             assigneeAgentId: slug, executionRunId: runId,
             ...(proj?.repoUrl || proj?.cwd
               ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
@@ -1524,6 +1524,56 @@ test('an unreadable project runs only one job at a time', async () => {
       assert.equal((await register(call, 'codex', runId)).status, 202);
     }
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'u1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a queued task with projectId null is offered when slots are free', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np1', { projectId: null });
+    assert.equal((await register(call, 'codex', 'np1')).status, 202);
+    const lease = (await poll(call, 'agent-key')).json.lease;
+    assert.equal(lease.runId, 'np1');
+    assert.equal(lease.projectId, NO_PROJECT_BUCKET);
+  });
+});
+
+test('the per-project cap still applies to the no-project bucket', async () => {
+  await withSidecar({ maxPcGlobalWip: 5, maxProjectWip: 1 }, async (call) => {
+    for (const runId of ['np2', 'np3']) {
+      runProjects.set(runId, { projectId: null });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np2');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('the global PC cap still applies to no-project tasks', async () => {
+  await withSidecar({ maxPcGlobalWip: 1 }, async (call) => {
+    runProjects.set('np4', { projectId: null });
+    runProjects.set('np5', { projectId: 'agent-ops' });
+    for (const runId of ['np4', 'np5']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np4');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose issue has no projectId at all still fails closed', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np6', { projectId: undefined });
+    assert.equal((await register(call, 'codex', 'np6')).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose project cannot be read still fails closed to one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['pe1', 'pe2']) {
+      runProjects.set(runId, { projectId: 'broken-project', unreadable: true });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'pe1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
 });
