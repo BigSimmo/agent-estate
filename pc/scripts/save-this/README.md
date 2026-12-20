@@ -30,8 +30,8 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
   that does not parse is refused. YAML containing any backslash (escapes and escaped line joins) is refused.
   The tags sidecar is written before the file, and taken back (same inode only) if the file cannot be created, so no untagged copy is left.
   Every file is written to a hidden staging file, flushed, then hard-linked to its final name (atomic, never an
-  overwrite), so a failed write (full disk) never leaves a partial file under a real name. On a folder without hard links
-  it writes the file itself and removes only what it created. The destination folder is checked by real path against
+  overwrite), so a failed or interrupted write never leaves a partial file under a real name. A folder without hard links
+  (some cloud drives) is refused (`no-hardlinks`, exit 1): there is no safe no-clobber publish there, so save by hand. The destination folder is checked by real path against
   the lane root before and after writing: a linked or junctioned `Inbox` that resolves elsewhere is refused
   (`outside-lane-root`, exit 1).
   A larger text file is refused ("too large to check"). Any other type (pdf, docx, images, or text that cannot be read, e.g. NUL bytes without a byte-order mark) cannot be
@@ -61,7 +61,7 @@ Nothing is deleted, moved or overwritten. Tags go in the note's front matter (`.
 ## auto-file.mjs (F151)
 
 ```
-node auto-file.mjs --inbox <folder> --out plan.json            # step 1: write a plan, move nothing
+node auto-file.mjs --inbox <folder> --out plan.json            # step 1: write a plan (new file only), move nothing
 node auto-file.mjs --apply --plan plan.json --inbox <folder>   # step 2: move, with an undo log
 ```
 

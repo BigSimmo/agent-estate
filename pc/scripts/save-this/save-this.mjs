@@ -182,6 +182,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   if (v.apply) {
     if (!plan.targetPath) { err(`error: no folder for lane "${plan.lane}" in ${cfgPath}`); return 2; }
     try { result.created = applySave(plan, { title: v.title, file: v.file, text: v.text, bytes: fileBytes, root: config.lanes[plan.lane] }); } catch (e) {
+      if (e.code === 'NO_HARDLINKS') { err(`refused: ${e.message}`); out(JSON.stringify({ mode: 'refused', reason: 'no-hardlinks' })); return 1; }
       if (e.code === 'OUTSIDE_LANE_ROOT') { err('refused: the lane folder resolves outside its lane root (a link or junction?)'); out(JSON.stringify({ mode: 'refused', reason: 'outside-lane-root' })); return 1; }
       err(`error: ${e.code ?? e.message}`); return 2;
     }

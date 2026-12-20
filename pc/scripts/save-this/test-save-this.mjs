@@ -424,7 +424,7 @@ test('auto-file apply: an existing sidecar blocks the whole plan before any move
   for (const e of planned) assert.ok(existsSync(e.from) && !existsSync(e.to));
   assert.equal(readFileSync(`${wa.to}.tags.json`, 'utf8'), 'mine');
   // a fresh plan avoids the clash by choosing a " (2)" name
-  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  unlinkSync(s.plan); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env); // plans are create-only
   assert.match(JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(e => e.from.endsWith('WA Health roster.txt')).to, / \(2\)\.txt$/);
 });
 
@@ -534,7 +534,7 @@ test('auto-file apply: an existing journal is refused and the first apply stays 
   assert.equal(cli(AUTO, [...applyArgs(s), '--journal', journal], s.env).status, 0);
   const before = readFileSync(journal, 'utf8');
   writeFileSync(join(s.inbox, 'sourdough recipe.txt'), 'GGG');
-  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  unlinkSync(s.plan); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env); // plans are create-only
   const second = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
   assert.ok(second.length >= 1);
   refusedWith(cli(AUTO, [...applyArgs(s), '--journal', journal], s.env), /journal-exists/);
@@ -549,7 +549,7 @@ test('auto-file apply: a refused second apply with a fresh journal leaves the fi
   const first = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
   assert.equal(cli(AUTO, [...applyArgs(s), '--journal', join(s.root, 'a.jsonl')], s.env).status, 0);
   writeFileSync(join(s.inbox, 'sourdough recipe.txt'), 'GGG');
-  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  unlinkSync(s.plan); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env); // plans are create-only
   const plan = rewrite(s, p => { p.entries.find(e => e.action === 'move' && e.from.endsWith('sourdough recipe.txt')).lane = 'work'; });
   const src = plan.entries.find(e => e.from.endsWith('sourdough recipe.txt')).from;
   const r = cli(AUTO, [...applyArgs(s), '--journal', join(s.root, 'b.jsonl')], s.env);
@@ -899,4 +899,36 @@ test('auto-file undo: a retry after an interrupted undo re-checks the inbox befo
   assert.equal(r2.status, 0, r2.stderr);
   assert.equal(readFileSync(ban.from, 'utf8'), 'AAA');
   assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(archived));
+});
+
+test('auto-file plan never overwrites an existing file at --out (document or earlier plan)', () => {
+  const s = inboxSetup();
+  const doc = join(s.inbox, 'random thing.txt');
+  const r = cli(AUTO, ['--inbox', s.inbox, '--out', doc], s.env);
+  assert.equal(r.status, 2); assert.match(r.stderr, /already exists/);
+  assert.equal(readFileSync(doc, 'utf8'), 'EEE');
+  assert.equal(cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env).status, 0);
+  const first = readFileSync(s.plan, 'utf8');
+  assert.equal(cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env).status, 2);
+  assert.equal(readFileSync(s.plan, 'utf8'), first);
+});
+
+test('auto-file undo resumes when interrupted after restoring but before journalling the restore', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
+  writeFileSync(ban.from, 'AAA'); // the restore landed; the journal line did not
+  const r = undoCli(s, `${s.plan}.undo.jsonl`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(ban.from, 'utf8'), 'AAA');
+  assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(archived)); assert.ok(!existsSync(`${ban.to}.tags.json`));
+});
+
+test('safe-write: a folder without hard links is refused, leaving no file and no staging file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' }); };
+  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink }), e => e.code === 'NO_HARDLINKS');
+  assert.deepEqual(readdirSync(dir), []);
 });

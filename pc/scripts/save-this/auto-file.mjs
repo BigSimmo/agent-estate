@@ -232,7 +232,12 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
         r.action = snap ? `restore from ${from}` : 'nothing to restore';
         if (apply && snap) {
           try { publishExclusive(rec.from, snap.bytes, { root: resolvedInbox }); step({ status: 'undo-restored', sha256: snap.sha256, from }); st.restoredSha = snap.sha256; st.restoredFrom = from; }
-          catch (err) { if (err.code !== 'EEXIST') throw err; pending.push('inbox path occupied: clear it and run undo again'); }
+          catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            // An earlier run may have restored these exact bytes and stopped before journalling it: record the step.
+            if (inboxHolds(snap.sha256)) { step({ status: 'undo-restored', sha256: snap.sha256, from }); st.restoredSha = snap.sha256; st.restoredFrom = from; }
+            else pending.push('inbox path occupied: clear it and run undo again');
+          }
         } else if (apply && !snap) { step({ status: 'undo-restored', sha256: null, from: 'none' }); st.restoredSha = null; }
       } else r.action = 'already restored';
       r.restored = typeof st.restoredSha === 'string';
@@ -309,7 +314,12 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   }
   if (!v.inbox || !existsSync(v.inbox) || !statSync(v.inbox).isDirectory()) { err('error: --inbox must be an existing folder'); return 2; }
   const plan = buildPlan(path.resolve(v.inbox), lanes);
-  if (v.out) { mkdirSync(path.dirname(path.resolve(v.out)), { recursive: true }); writeFileSync(v.out, JSON.stringify(plan, null, 2) + '\n', { mode: 0o600 }); }
+  if (v.out) {
+    // Create-only: an existing file (a document, or a plan already reviewed) is never replaced.
+    mkdirSync(path.dirname(path.resolve(v.out)), { recursive: true });
+    try { writeFileSync(v.out, JSON.stringify(plan, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); }
+    catch (e) { err(e.code === 'EEXIST' ? `error: ${v.out} already exists; choose a new plan file` : `error: plan not written (${e.code ?? e.message})`); return 2; }
+  }
   const count = a => plan.entries.filter(e => e.action === a).length;
   if (v.json || !v.out) out(JSON.stringify(plan, null, 2));
   else out(`plan written: ${count('move')} to move, ${count('leave')} left in place, ${count('skip')} skipped. Nothing was moved.`);

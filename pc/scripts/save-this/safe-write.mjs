@@ -53,34 +53,27 @@ export function removeOwned(file, verify) {
 
 // Publishes `data` at `target` with exclusive create, inside `root` (both checked by real path, before and after).
 // The bytes are written and flushed to a hidden staging file first, then hard-linked to the final name (atomic,
-// no-clobber), so a failed write never leaves a partial file under the final name. On a folder without hard links
-// (some cloud drives) it writes the target itself with exclusive create and, on failure, removes only the file this
-// call created. Ownership (inode) comes from the create handle. Throws EEXIST if the name is taken.
-export function publishExclusive(target, data, { root }) {
+// no-clobber), so a failed or interrupted write never leaves a partial file under the final name. A folder that does
+// not support hard links (some cloud drives) is refused ('no-hardlinks'): there is no safe no-clobber publish there.
+// Ownership (inode) comes from the create handle. Throws EEXIST if the name is taken. `link` is injectable for tests.
+export function publishExclusive(target, data, { root, link = linkSync }) {
   if (typeof root !== 'string' || !root) throw new Error('lane-root-required');
   const dir = path.dirname(target);
   let rootReal; try { rootReal = realpathSync(root); } catch { throw outside(); }
   if (!inside(rootReal, realOf(dir))) throw outside();
   const stage = tmpName(dir, 'partial');
-  let fd = openSync(stage, 'wx');
+  const fd = openSync(stage, 'wx');
   let ino;
   try { writeFileSync(fd, data); fsyncSync(fd); ino = fstatSync(fd, { bigint: true }).ino.toString(); }
   catch (e) { closeSync(fd); try { unlinkSync(stage); } catch { /* random name, nothing else uses it */ } throw e; }
   closeSync(fd);
-  let viaLink = true;
-  try { linkSync(stage, target); }
+  try { link(stage, target); }
   catch (e) {
     try { unlinkSync(stage); } catch { /* random name */ }
-    if (!LINK_UNSUPPORTED.has(e.code)) throw e;
-    viaLink = false;
+    if (LINK_UNSUPPORTED.has(e.code)) throw Object.assign(new Error('no-hardlinks: this folder cannot publish files safely (no hard links); save by hand'), { code: 'NO_HARDLINKS' });
+    throw e;
   }
-  if (viaLink) { try { unlinkSync(stage); } catch { /* the published name holds the data */ } }
-  else {
-    fd = openSync(target, 'wx');
-    ino = fstatSync(fd, { bigint: true }).ino.toString();
-    try { writeFileSync(fd, data); fsyncSync(fd); closeSync(fd); }
-    catch (e) { closeSync(fd); removeOwned(target, q => inoOf(q) === ino); throw e; }
-  }
+  try { unlinkSync(stage); } catch { /* the published name holds the data */ }
   // A folder swapped for a link or junction while writing: take back what this call made and refuse.
   let finalReal; try { finalReal = realpathSync(target); } catch { finalReal = null; }
   if (!finalReal || !inside(rootReal, finalReal)) { try { removeOwned(target, q => inoOf(q) === ino); } catch { /* reported by caller */ } throw outside(); }
