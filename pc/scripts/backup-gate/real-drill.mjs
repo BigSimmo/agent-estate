@@ -26,6 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { safeEnv, rmTree } from './lib/kind-util.mjs';
 import { decryptOcenc } from './lib/ocenc-decrypt.mjs';
+import { restoreW5Envelope } from './lib/w5-envelope-decrypt.mjs';
 import { decryptL308 } from './kinds/browsernode.mjs';
 import { isSafeTarMember } from './kinds/paperclip-age.mjs';
 import { postJson, cutReason, isPostUrl } from './lib/post.mjs';
@@ -118,7 +119,7 @@ const RESTORE = {
   async ocenc({ file, tmp, key }) {
     if (!key) throw new DrillError('key unavailable');
     let m;
-    try { m = decryptOcenc(fs.readFileSync(file), key); } catch { throw new DrillError('decrypt failed'); }
+    try { const restored = restoreW5Envelope(file, path.join(tmp, 'f0'), key); if (restored) return restored; m = decryptOcenc(fs.readFileSync(file), key); } catch { throw new DrillError('decrypt failed'); }
     let i = 0;
     for (const data of m.values()) fs.writeFileSync(path.join(tmp, `f${i++}`), data); // indexed names, never backup paths
     if (!i) throw new DrillError('empty backup');

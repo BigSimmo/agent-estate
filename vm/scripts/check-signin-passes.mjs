@@ -7,10 +7,17 @@ import { pathToFileURL } from 'node:url';
 const PROXY_ERRORS = /json_required|json_object_required|invalid_json|_blocked|estop_active|guard_proxy_error|upstream_error/;
 const form = 'application/x-www-form-urlencoded';
 const token = 'grant_type=refresh_token&refresh_token=made-up&client_id=made-up';
+// A made-up resource, so Paperclip refuses the device request before it looks up the client or makes a code.
+const resource = 'resource=https%3A%2F%2Fexample.invalid%2Fmcp%2Fpaperclip';
+const device = `client_id=made-up&${resource}&scope=paperclip%3Aread`;
+const devicePoll = 'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=made-up' +
+  `&client_id=made-up&${resource}`;
 
 export const CHECKS = [
   ['claude renewal', '/mcp/oauth/token', form, token],
   ['dot renewal', '/mcp/runner/oauth/token', form, token],
+  ['device sign-in', '/mcp/oauth/device_authorization', form, device],
+  ['device sign-in poll', '/mcp/oauth/token', form, devicePoll],
   ['web login', '/api/auth/sign-in/email', 'application/json',
     JSON.stringify({ email: 'nobody@example.invalid', password: 'made-up-value' })],
 ];
