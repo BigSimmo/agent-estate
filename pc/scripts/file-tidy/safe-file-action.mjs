@@ -11,7 +11,7 @@
 //                        {"op":"sort","from":"C:\\a\\x.pdf","folder":"C:\\a\\Sorted"}]}
 // config: {"allowRoots":["C:\\Users\\me\\Downloads"],"protectedRoots":[...extra],"maxActions":50}
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, fsyncSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync, fsyncSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -63,10 +63,33 @@ export function resolveAction(a) {
   return { op: a.op, from: f.resolve(a.from), to: f.resolve(to) };
 }
 
+// Resolve symlinks/junctions in the deepest existing ancestor; a not-yet-existing tail is appended lexically.
+// Only meaningful when the path style matches the host OS; otherwise returns the lexical path.
+export function realResolve(p) {
+  const f = flavour(p);
+  if ((f === path.win32) !== (process.platform === 'win32')) return f.resolve(p);
+  let cur = f.resolve(p);
+  const tail = [];
+  for (;;) {
+    try { lstatSync(cur); break; } catch { /* missing: walk up */ }
+    const up = f.dirname(cur);
+    if (up === cur) return f.resolve(p);
+    tail.unshift(f.basename(cur)); cur = up;
+  }
+  try { cur = realpathSync(cur); } catch { throw new Error('unresolvable-path'); }
+  return tail.length ? f.join(cur, ...tail) : cur;
+}
+const realRoot = r => { try { return realResolve(r); } catch { return r; } };
+
 export function checkAction(act, cfg) {
   for (const p of [act.from, act.to]) {
-    if (cfg.protectedRoots.some(r => isInside(p, r))) return 'protected-root';
+    let real;
+    try { real = realResolve(p); } catch { return 'unresolvable-path'; }
+    for (const q of new Set([p, real])) {
+      if (cfg.protectedRoots.some(r => isInside(q, r) || isInside(q, realRoot(r)))) return 'protected-root';
+    }
     if (!cfg.allowRoots.some(r => isInside(p, r))) return 'outside-allow-list';
+    if (!cfg.allowRoots.some(r => isInside(real, realRoot(r)))) return 'outside-allow-list';
   }
   if (norm(act.from) === norm(act.to)) return 'same-path';
   return null;
@@ -97,11 +120,20 @@ export function runPlan(plan, cfg, { apply = false, journal = null, now = () => 
   }
   const results = [];
   let fd = null;
-  if (apply) { mkdirSync(path.dirname(journal), { recursive: true }); fd = openSync(journal, 'a', 0o600); }
+  // A reused journal keeps its earlier entries: continue numbering after the highest existing seq.
+  let seqBase = 0;
+  if (apply) {
+    mkdirSync(path.dirname(journal), { recursive: true });
+    if (existsSync(journal)) { const prior = readJournal(journal); if (prior.length) seqBase = prior[prior.length - 1].seq + 1; }
+    fd = openSync(journal, 'a', 0o600);
+  }
   try {
-  for (const [seq, act] of resolved.entries()) {
+  for (const [i, act] of resolved.entries()) {
+    const seq = seqBase + i;
     const r = { seq, op: act.op, from: act.from, to: act.to, status: 'planned' };
     try {
+      const bad = checkAction(act, cfg); // re-check right before acting: links may have changed since validation
+      if (bad) throw new Error(bad);
       if (!existsSync(act.from)) throw new Error('source-missing');
       const st = lstatSync(act.from);
       if (!st.isFile() || st.isSymbolicLink()) throw new Error('source-not-regular-file');
@@ -145,7 +177,12 @@ export function undoJournal(file, { apply = false, cfg = null } = {}) {
     const r = { seq: e.seq, from: e.to, to: e.from, status: 'planned' };
     try {
       if (cfg) { const bad = checkAction({ from: e.to, to: e.from }, cfg); if (bad) throw new Error(bad); }
-      if (!existsSync(e.to)) { if (e.status === 'intent' && existsSync(e.from)) { r.status = 'skipped'; r.reason = 'never-moved'; out.push(r); continue; } throw new Error('moved-file-missing'); }
+      if (!existsSync(e.to)) {
+        if (e.status === 'intent' && existsSync(e.from)) { r.status = 'skipped'; r.reason = 'never-moved'; out.push(r); continue; }
+        // Resumable: an earlier (partial) undo already restored this step if the original path holds the same content.
+        if (e.status === 'done' && existsSync(e.from) && sha256(e.from) === e.hash) { r.status = 'skipped'; r.reason = 'already-restored'; out.push(r); continue; }
+        throw new Error('moved-file-missing');
+      }
       if (existsSync(e.from)) throw new Error('original-path-occupied');
       if (sha256(e.to) !== e.hash) throw new Error('hash-changed-since-move');
       if (apply) {

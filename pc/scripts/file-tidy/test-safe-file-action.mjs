@@ -1,7 +1,7 @@
 // Tests for F173 safe-file-action. Temp dirs and made-up names only.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -127,4 +127,46 @@ test('CLI: dry-run default, apply writes journal, undo reverses', () => {
   assert.equal(readJournal(j).length, 1);
   r = run(planFile);
   assert.equal(r.status, 2);
+});
+
+test('symlinked ancestor inside allow root cannot reach a protected/outside dir', () => {
+  const { root, cfg } = setup();
+  const outside = mkdtempSync(join(tmpdir(), 'sfa-out-'));
+  writeFileSync(join(outside, 'secret.txt'), 'S');
+  symlinkSync(outside, join(root, 'link'), 'dir');
+  const protectedCfg = { ...cfg, protectedRoots: [...cfg.protectedRoots, outside] };
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'link', 'secret.txt'), to: join(root, 'out', 's.txt') }] }, protectedCfg, { apply: true, journal: join(root, 'j1.jsonl') }), /action-0:protected-root/);
+  // destination through a link to an outside dir that does not yet exist underneath
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'link', 'new', 'a.txt') }] }, cfg, { apply: true, journal: join(root, 'j2.jsonl') }), /action-0:outside-allow-list/);
+  assert.ok(existsSync(join(outside, 'secret.txt')));
+  assert.ok(existsSync(join(root, 'in', 'a.txt')));
+});
+
+test('reusing a journal keeps every run undoable (no seq collisions)', () => {
+  const { root, cfg, journal } = setup();
+  runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg, { apply: true, journal });
+  runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'b.txt'), to: join(root, 'out', 'b.txt') }] }, cfg, { apply: true, journal });
+  assert.equal(readJournal(journal).length, 2);
+  const u = undoJournal(journal, { apply: true, cfg });
+  assert.deepEqual(u.map(r => r.status), ['undone', 'undone']);
+  assert.ok(existsSync(join(root, 'in', 'a.txt')) && existsSync(join(root, 'in', 'b.txt')));
+});
+
+test('undo is resumable after a partial run', () => {
+  const { root, cfg, journal } = setup();
+  runPlan({ actions: [
+    { op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') },
+    { op: 'move', from: join(root, 'in', 'b.txt'), to: join(root, 'out', 'b.txt') },
+  ] }, cfg, { apply: true, journal });
+  writeFileSync(join(root, 'in', 'a.txt'), 'OBSTRUCTION'); // blocks undoing seq 0
+  const first = undoJournal(journal, { apply: true, cfg });
+  assert.deepEqual(first.map(r => r.status), ['undone', 'refused']);
+  mkdirSync(join(root, 'tmp'));
+  return import('node:fs').then(fs => {
+    fs.renameSync(join(root, 'in', 'a.txt'), join(root, 'tmp', 'obstruction.txt'));
+    const second = undoJournal(journal, { apply: true, cfg });
+    assert.deepEqual(second.map(r => [r.seq, r.status]), [[1, 'skipped'], [0, 'undone']]);
+    assert.equal(second[0].reason, 'already-restored');
+    assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'AAA');
+  });
 });
