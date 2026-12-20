@@ -88,12 +88,17 @@ const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'opencla
 const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
+let agentsMeDelayMs = 0;
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = null;
-    if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      await new Promise((r) => setTimeout(r, agentsMeDelayMs));
+      const slug = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
+      body = SEATS.includes(slug) ? { id: slug } : null;
+    } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
       body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
     } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
       const pid = decodeURIComponent(url.pathname.split('/').pop());
@@ -1487,22 +1492,22 @@ test('maxProjectWip 1 restores one job per project', async () => {
   });
 });
 
-test('a project workspace folder without a repo URL still allows one job at a time', async () => {
+test('a shared workspace folder without a repo URL does not serialise (two per project)', async () => {
   await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
-    runProjects.set('w1', { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
-    runProjects.set('w2', { projectId: 'agent-ops', cwd: '/srv/other', pcCwd: 'c:\\work\\ops\\' });
-    for (const runId of ['w1', 'w2']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    for (const runId of ['w1', 'w2']) {
+      runProjects.set(runId, { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w1');
-    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w2');
   });
 });
 
-test('a folder in a non-primary workspace is shared across projects and serialises', async () => {
+test('a repo in a non-primary workspace is shared across projects and serialises', async () => {
   await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
-    runProjects.set('x1', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
-    runProjects.set('x2', { projectId: 'other', pcCwd: 'd:/ops/' });
-    runProjects.set('x3', { projectId: 'agent-ops', cwd: '/vm/ops', workspaces: [{ metadata: { pcCwd: 'D:\\Ops' } }] });
-    for (const runId of ['x1', 'x2', 'x3']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    runProjects.set('x1', { projectId: 'agent-ops', workspaces: [{ repoUrl: 'https://github.com/example/ops.git' }] });
+    runProjects.set('x2', { projectId: 'other', repoUrl: 'https://GitHub.com/example/ops/' });
+    for (const runId of ['x1', 'x2']) assert.equal((await register(call, 'codex', runId)).status, 202);
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'x1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
@@ -1517,4 +1522,36 @@ test('an unreadable project runs only one job at a time', async () => {
     assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'u1');
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
   });
+});
+
+test('a slow token check gets the longer upstream timeout; claim reads keep the short one', async () => {
+  agentsMeDelayMs = 250;
+  try {
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 1000 }, async (call) => {
+      registeredRuns.set('slow-me', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'slow-me', env: { PAPERCLIP_TASK_ID: 'issue-slow-me' } } });
+      assert.equal(r.status, 202);
+    });
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 120 }, async (call) => {
+      registeredRuns.set('too-slow', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'too-slow', env: { PAPERCLIP_TASK_ID: 'issue-too-slow' } } });
+      assert.equal(r.status, 500);
+    });
+  } finally { agentsMeDelayMs = 0; }
+});
+
+test('a 5xx is logged with the route masked and secrets redacted', async () => {
+  const logged = [];
+  const orig = console.error;
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    await withSidecar({ verifyRunToken: async () => {
+      throw new Error('timed out Bearer secret-xyz PAPERCLIP_API_KEY=abc123 tok_0123456789abcdef0123456789abcdef');
+    } }, async (call) => {
+      assert.equal((await register(call, 'codex', 'fail-1')).status, 500);
+    });
+  } finally { console.error = orig; }
+  const line = logged.find((l) => l.includes('/remote-runs'));
+  assert.ok(line && line.includes('-> 500') && line.includes('timed out'), String(line));
+  for (const bad of ['secret-xyz', 'abc123', 'tok_0123456789abcdef']) assert.ok(!line.includes(bad), line);
 });

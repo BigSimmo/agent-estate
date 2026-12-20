@@ -29,6 +29,10 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 // Allow a second minute of polling on the same registration, never a second dispatch.
 const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+// The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
+// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
+// the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
@@ -129,7 +133,7 @@ function readJsonBody(req, timeoutMs, signal) {
   });
 }
 
-function requestJson(host, port, method, reqPath, headers, body, signal) {
+function requestJson(host, port, method, reqPath, headers, body, signal, socketTimeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const reqHeaders = { ...headers };
@@ -155,7 +159,7 @@ function requestJson(host, port, method, reqPath, headers, body, signal) {
         });
       },
     );
-    req.setTimeout(5000, () => req.destroy(new Error('board request timed out')));
+    req.setTimeout(socketTimeoutMs, () => req.destroy(new Error('board request timed out')));
     req.on('error', reject);
     if (payload !== null) req.write(payload);
     req.end();
@@ -437,26 +441,17 @@ export class LeaseStore {
   }
 }
 
-// Fingerprints of the repo and every folder the PC adapter may run a project's job in
-// (pc/adapters/paperclip-run-helper.mjs: primary pcCwd, each workspace's pcCwd, primary cwd, codebase folders).
-// Never stores a URL or path. folderUnknown when the project could not be read.
+// Fingerprints of the project's code repositories (primary and other workspaces). Jobs sharing a repo run one at
+// a time; a shared plain folder does not serialise (one per task and one per repo, as decided 20 Dec), as before
+// the first-time upgrade. Never stores a URL or path. folderUnknown when the project could not be read.
 export function workspaceResources(project, issue = null) {
   const src = project || issue?.project || null;
   if (!src || typeof src !== 'object') return { resources: [], folderUnknown: true };
-  const ws = src.primaryWorkspace;
   const out = new Set();
-  const repo = typeof ws?.repoUrl === 'string' ? ws.repoUrl.trim().replace(/\.git\/?$|\/+$/i, '').toLowerCase() : '';
-  if (repo) out.add(sha(repo));
-  const folders = [
-    ws?.metadata?.pcCwd,
-    ...(Array.isArray(src.workspaces) ? src.workspaces.flatMap((w) => [w?.metadata?.pcCwd, w?.cwd]) : []),
-    ws?.cwd,
-    src.codebase?.effectiveLocalFolder,
-    src.codebase?.localFolder,
-  ];
-  for (const f of folders) {
-    if (typeof f !== 'string' || !f.trim()) continue;
-    out.add(sha(`cwd:${f.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()}`));
+  const repos = [src.primaryWorkspace?.repoUrl, ...(Array.isArray(src.workspaces) ? src.workspaces.map((w) => w?.repoUrl) : [])];
+  for (const r of repos) {
+    const repo = typeof r === 'string' ? r.trim().replace(/\.git\/?$|\/+$/i, '').toLowerCase() : '';
+    if (repo) out.add(sha(repo));
   }
   return { resources: [...out], folderUnknown: !project };
 }
@@ -484,6 +479,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? Infinity),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
+      (Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) > 0
+        ? Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) : DEFAULT_UPSTREAM_TIMEOUT_MS),
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -682,9 +680,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
+  // Lock-held claim reads keep the short limit so one slow read cannot stall the claim loop; only the registration
+  // token check (outside the claim lock) passes the longer upstreamTimeoutMs.
+  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal,
+    timeoutMs = opts.requestTimeoutMs) {
     return requestJson(host, port, method, reqPath, headers, body,
-      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(opts.requestTimeoutMs)]));
+      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(timeoutMs)]), timeoutMs);
   }
 
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
@@ -1312,7 +1313,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const ident = await (opts.verifyRunToken
               ? opts.verifyRunToken(token, runId)
               : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
-                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
+                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
+                  opts.upstreamTimeoutMs).then((r) =>
                   r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
             if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
             await refreshAgentRoster().catch(() => {});
@@ -1696,7 +1698,20 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (shutdown.signal.aborted) res.setHeader('connection', 'close');
       if (err.name === 'AbortError' && readEstop(opts.estopFile).active) return sendJson(res, 503, { error: 'estop_active' });
       if (err.closeConnection) res.setHeader('connection', 'close');
-      return sendJson(res, err.statusCode || (shutdown.signal.aborted ? 503 : 500), {
+      const status = err.statusCode || (shutdown.signal.aborted ? 503 : 500);
+      if (status >= 500) {
+        // Log why a request failed (no query string, tokens or bodies) so a 500 can be diagnosed from the journal.
+        const parts = String(req.url || '').split('?')[0].split('/');
+        const route = parts.map((seg, i) => (i > 1 && (i < parts.length - 1 || /[^a-z-]/.test(seg)) ? ':id' : seg)).join('/');
+        const why = String(err?.message || err).slice(0, 1000)
+          .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+          .replace(/([A-Z_]{0,32}(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z_]{0,32}\s{0,4}[=:]\s{0,4})\S+/gi, '$1[redacted]')
+          .replace(/[A-Za-z0-9_\-.]{32,}/g, '[redacted]')
+          .slice(0, 160);
+        console.error(`[paperclip-lease-sidecar] ${req.method} ${route} -> ${status} ` +
+          `${err?.name || 'Error'}${err?.code ? ` ${err.code}` : ''}: ${why}`);
+      }
+      return sendJson(res, status, {
         error: err.code === 'remote_run_state_unavailable' ? err.code : 'sidecar_error',
         message: err.message,
       });
