@@ -1,0 +1,37 @@
+{
+ "name": "Edge Hub and dashboard",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The central hub: check-ins, health lights, Needs-you, inbox and the dashboard.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "cloudflare-edge-hub",
+   "path": "HUB.md",
+   "kind": "guide",
+   "watches": [
+    "src",
+    "schema.sql",
+    "migrations"
+   ]
+  },
+  {
+   "repo": "cloudflare-edge-hub",
+   "path": "CLOUD_MCP_SETUP.md",
+   "kind": "runbook",
+   "watches": [
+    "cloudflare.config.ts"
+   ]
+  },
+  {
+   "repo": "cloudflare-edge-hub",
+   "path": "AI_GATEWAY_ROUTING.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "cloudflare-edge-hub",
+   "path": "IPHONE_SHORTCUT.md",
+   "kind": "guide"
+  }
+ ]
+}

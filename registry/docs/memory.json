@@ -1,0 +1,40 @@
+{
+ "name": "Memory",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "What agents save to memory, the namespaces, core facts and the recall test.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "curated-supermemory-saving.md",
+   "kind": "rules",
+   "watches": [
+    "curated-memory/runtime"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "memory/README.md",
+   "kind": "guide",
+   "watches": [
+    "memory/recall-questions.json",
+    "scripts/memory_recall_test.py",
+    "scripts/memory_retire.py"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "curated-memory/README.md",
+   "kind": "guide",
+   "watches": [
+    "curated-memory/runtime"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "core-facts.md",
+   "kind": "rules"
+  }
+ ]
+}

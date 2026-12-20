@@ -1,0 +1,29 @@
+{
+ "name": "Approvals",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "How josh's approvals are given, recorded and checked (chat words, signed records, notary).",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "docs/approval-records.md",
+   "kind": "guide",
+   "watches": [
+    "approval_record.py",
+    "approval_provenance.py",
+    "channel_approval.py"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/remote-approval.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/routine-approvals.md",
+   "kind": "guide"
+  }
+ ]
+}

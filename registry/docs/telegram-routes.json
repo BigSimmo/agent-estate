@@ -1,0 +1,9 @@
+{
+ "name": "Telegram routes",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Every Telegram route that is kept, its daily test and health light.",
+ "maxAgeDays": 30,
+ "docs": [],
+ "gap": "No list of the kept Telegram routes exists (josh, 19 Dec: keep and repair every route). Owner: Hermes."
+}

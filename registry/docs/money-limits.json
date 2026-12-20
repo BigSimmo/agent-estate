@@ -1,0 +1,9 @@
+{
+ "name": "Money, usage and limits",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Spending caps, per-service allowances, job and concurrency limits and where each is enforced.",
+ "maxAgeDays": 30,
+ "docs": [],
+ "gap": "No single doc yet; caps and limits are spread across STANDING-DECISIONS, queue-budget and the B12 build notes. Owner: B12 money and token thrift."
+}

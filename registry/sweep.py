@@ -7,7 +7,7 @@ from pathlib import Path
 import build
 
 CATEGORIES = build.KINDS
-EXTRA_FOLDERS = ("retired-agents", "views", "fixtures", "incidents", "data-map")
+EXTRA_FOLDERS = ("retired-agents", "views", "fixtures", "incidents", "data-map", "docs")
 OWNED = ("connections", "credentials", "renewals")  # categories whose records carry an owner
 EXPIRING = ("connections", "renewals")
 TOP_LEVEL_FILES = {"README.md", "rules.json"}  # *.py at top level are generator files
