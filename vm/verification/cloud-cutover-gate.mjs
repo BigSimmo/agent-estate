@@ -157,6 +157,16 @@ export function cloudLeaseHeartbeat(status, seats) {
   return best;
 }
 
+// The adapters close a task only on a [PROOF] line, and this must read as one step: the proof validator takes
+// ", then" (or numbered lines) as several steps and refuses a single proof line, so the probe ends "blocked".
+export const PROBE_DESCRIPTION =
+  "Cutover gate probe: a routing check that changes nothing. Run the read-only command `date -u` once in your own shell. " +
+  "Your reply is the whole deliverable: the time it printed and the exact text GATE-OK. " +
+  "Paperclip's wrapper posts your reply and sets the task status, so post no comment and make no change to this task yourself. " +
+  "If the command exited 0, end the reply with this line on its own:\n" +
+  "[PROOF] command=\"date -u\" exit_code=0 scope=assignment\n" +
+  "If it did not run, say so and leave that line out.";
+
 export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep, onReport = () => {} } = {}) {
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   const life = new AbortController(); // aborted on every exit path so no request or timer outlives the gate
@@ -248,7 +258,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       try {
         const issue = await call("POST", api(`/api/companies/${cid}/issues`), {
           title, assigneeAgentId: agentId, status: "todo", ...(flags.projectId ? { projectId: flags.projectId } : {}),
-          description: "Gate probe. Reply to this issue with a comment containing the exact text GATE-OK, then finish (mark done) this task. Do nothing else.",
+          description: PROBE_DESCRIPTION,
         });
         entry.issueId = issue?.id;
         if (!entry.issueId) throw new Error("create returned no id");
