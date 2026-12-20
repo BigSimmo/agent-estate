@@ -89,7 +89,7 @@ def load_category(kind, category):
         if 'removeOn' in item:
             allowed.update(('owner', 'removeOn', 'deletion'))
         allowed |= {
-            "agents": {"paperclipId", "status", "recovery", "expectedVersion"},
+            "agents": {"paperclipId", "status", "recovery", "expectedVersion", "agentBrowser"},
             "projects": {"paperclipId"},
             "connections": {"owner", "signInMethod", "expiresOn", "clients", "testCall", "version"},
             "credentials": {"owner", "signInMethod", "expiresOn"},
@@ -105,6 +105,11 @@ def load_category(kind, category):
         for key in ("testCall", "version"):
             if key in item and (not isinstance(item[key], str) or not item[key].strip()):
                 raise ValueError(f"{path}: {key} must be a non-empty string")
+        if "agentBrowser" in item and (
+            not isinstance(item["agentBrowser"], str)
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", item["agentBrowser"])
+        ):
+            raise ValueError(f"{path}: agentBrowser must be a safe agent id (profile josh-agent-<id>)")
         if "expectedVersion" in item and (
             not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
         ):
@@ -303,7 +308,7 @@ def hub_checks(registry):
 def dashboard_item(kind, item):
     fields = ["id", "name"]
     if kind == "agents":
-        fields.append("status")
+        fields.extend(("status", "agentBrowser"))
     if kind == "connections":
         fields.extend(("signInMethod", "expiresOn"))
     if kind == "browser-routes":

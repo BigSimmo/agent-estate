@@ -57,7 +57,13 @@ else:
     CHILD_CMD = [REAL, "--cli-mcp"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 BU_SESSION = os.path.join(HERE, "bu_session.py")
-PROFILE = os.environ.get("BU_PROFILE_NAME", "josh-shared")
+import bu_agent_profiles as _bap
+try:  # F168: BU_AGENT_ID selects this agent's own profile; no id keeps the shared profile unless compat is switched off
+    PROFILE = _bap.cloud_profile_decision(None)[1]
+    if PROFILE == _bap.SHARED_PROFILE_NAME:
+        PROFILE = os.environ.get("BU_PROFILE_NAME", "josh-shared")
+except _bap.AgentProfileError as _e:
+    sys.exit(f"Refusing to start browser MCP: {_e}")
 DEFAULT_TIMEOUT = int(os.environ.get("BU_DEFAULT_TIMEOUT", "15"))
 CALL_TIMEOUT = float(os.environ.get("BU_WRAP_CALL_TIMEOUT", "150"))
 START_TIMEOUT = float(os.environ.get("BU_WRAP_START_TIMEOUT", "120"))
