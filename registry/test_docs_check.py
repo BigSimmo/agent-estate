@@ -175,6 +175,7 @@ class ReportTests(unittest.TestCase):
                          ("docs-register", "source", "abc1234", "warn", 1440))
         note = json.loads(body["note"])
         self.assertEqual(note["areas"], 1)
+        self.assertRegex(note["asOf"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(note["review-due"], 1)
         self.assertNotIn("HUB.md", json.dumps(body))
 
