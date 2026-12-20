@@ -35,6 +35,11 @@ Drain **every seat** before replacing any file, restarting the sidecar, cutting 
 
 If a run cannot finish, keep the operation on hold and follow incident reconciliation. Do not restart over it or automatically re-wake it.
 
+**Adopt on boot (20 Dec 2026).** A sidecar with adopt-on-boot persists a slim record for every leased remote run (lease id, run-token hash, deadline; never the token or the run's env) in the run ledger's `adoptable_runs` table. On restart it re-adopts each run whose lease is unexpired, inside its deadline and not terminal in the ledger, so a running PC job keeps heartbeating and completes; `adoptedRuns` in drain-readiness and `/worker-leases/status` shows how many it took back. Queued runs are not persisted and are still fenced by a restart. So:
+
+- **First install of this version:** keep the full drain hold above. The sidecar being replaced wrote no adoptable records, so any run it leased is still lost on restart.
+- **After that:** a restart (including a sidecar-only upgrade) no longer needs the long drain hold for running jobs. It still needs `queued: 0`, `inFlightAdmissions: 0` and `unknownRuns: 0` in drain-readiness immediately before the restart, because queued and in-flight registrations are not adopted. Rollback to an older sidecar stays safe for the ledger (the table is ignored), but that older binary fences every leased run again, so drain fully before rolling back.
+
 ## First-time upgrade from a sidecar without drain-readiness
 
 The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (HTTP 404 with valid worker auth), so step 2 of Drain cannot run before the first upgrade. Use this bootstrap once; every later change uses Drain as written.
