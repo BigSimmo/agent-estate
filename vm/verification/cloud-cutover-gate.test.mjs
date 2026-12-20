@@ -1,5 +1,6 @@
 import { test, before, after } from "node:test";
-import { runGate, parseArgs } from "./cloud-cutover-gate.mjs";
+import { runGate, parseArgs, PROBE_DESCRIPTION } from "./cloud-cutover-gate.mjs";
+import { assignmentEvidencePlan, assignmentCompletionEvidence } from "../services/paperclip-completion-evidence.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
@@ -399,4 +400,21 @@ test("SIGTERM writes a partial report naming live probes", async () => {
   assert.equal(rep.liveProbeIssues.length, 2);
   assert.ok(!readFileSync(out, "utf8").includes(KEY));
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("the probe closes on the one proof line it asks for", async () => {
+  resetFixture();
+  const r = await run();
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const proof = PROBE_DESCRIPTION.split("\n").find((l) => l.startsWith("[PROOF]"));
+  assert.equal(issues.size, 2);
+  for (const i of issues.values()) {
+    assert.equal(i.description, PROBE_DESCRIPTION);
+    const issue = { ...i, checkoutRunId: "run-1", startedAt: i.createdAt };
+    const plan = assignmentEvidencePlan(issue);
+    assert.equal(plan.criteria.length, 1);
+    assert.ok(!plan.ambiguous);
+    assert.equal(assignmentCompletionEvidence(`Sun Dec 20 13:59:13 UTC 2026\nGATE-OK\n${proof}`, issue), proof);
+    assert.equal(assignmentCompletionEvidence("GATE-OK", issue), undefined);
+  }
 });
