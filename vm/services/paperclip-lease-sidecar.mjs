@@ -1328,9 +1328,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (rec.issueId !== issue.id) queueWaits.delete(issue.id);
         persistQueueWaits();
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
-        // Slim restart record (no env, no raw token) so a sidecar restart adopts this run instead of failing it.
-        rec.adoptSaved = store.saveAdoptable(rec, lease);
-        if (!rec.adoptSaved) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run (counted in unadoptableRuns)');
+        // The slim restart record is saved on the worker's first heartbeat, not here: a heartbeat proves the worker
+        // holds the lease, so a crash between grant and hand-off never leaves an adopted run nobody is running.
+        // Until then the run counts in unadoptableRuns and a restart fences it (the pre-adoption behaviour).
+        rec.adoptSaved = false;
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
@@ -1820,6 +1821,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           const updated = store.touchLease(leaseId, opts.ttlMs, now);
+          if (existing.kind === 'remote_run') {
+            const run = remoteRuns.get(existing.runId);
+            // First heartbeat = confirmed hand-off: now save the slim restart record (no env, no raw token).
+            if (run && run.adoptSaved !== true) {
+              run.adoptSaved = store.saveAdoptable(run, updated);
+              if (!run.adoptSaved) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run (counted in unadoptableRuns)');
+            }
+          }
           return sendJson(res, 200, { ok: true, lease: updated });
         });
       }

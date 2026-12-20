@@ -1042,6 +1042,9 @@ test('drain distinguishes queued, leased and terminal results before the shim re
     await register(call, 'hermes-cloud', 'r-drain');
     await snapshot({ queued: 1 });
     const { json: { lease } } = await poll(call, 'cloud-key');
+    // Granted but not yet confirmed by a heartbeat: a restart would fence it (unadoptable).
+    await snapshot({ running: 1, activeLeases: 1, unadoptableRuns: 1 });
+    assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
     await snapshot({ running: 1, activeLeases: 1 });
     await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
       token: 'cloud-key', body: { exitCode: 0, summary: 'synthetic result' },
@@ -1746,6 +1749,7 @@ test('restart adopts a fresh leased run: heartbeat and completion succeed, the r
     await withSidecar(opts, async (call) => {
       assert.equal((await registerRaw(call)).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
       const rows = adoptableRows(stateFile);
       assert.equal(rows.length, 1);
       assert.equal(rows[0].id, runKey(runId));
@@ -1797,6 +1801,7 @@ test('restart past the lease expiry does not adopt; the run is refused and fence
     await withSidecar(opts, async (call) => {
       assert.equal((await register(call, 'codex', 'adopt-expired')).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
     });
     now += 60_001;
     await withSidecar(opts, async (call) => {
@@ -1819,6 +1824,7 @@ test('a saved record that no longer matches its lease is not adopted', async () 
     await withSidecar(opts, async (call) => {
       assert.equal((await register(call, 'codex', 'adopt-deadline')).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
     });
     // Corrupt only the saved deadline record so it no longer matches the lease: refused.
     const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
@@ -1860,6 +1866,7 @@ test('a run already terminal in the ledger is not adopted', async () => {
     await withSidecar({ stateFile }, async (call) => {
       assert.equal((await register(call, 'codex', runId)).status, 202);
       ({ leaseId } = (await poll(call, 'pc-key')).json.lease);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
     });
     // The ledger shows a terminal outcome while the lease and the adoptable row survived (an interrupted settle).
     const db = new DatabaseSync(`${stateFile}.runs.sqlite`);
@@ -1889,6 +1896,7 @@ test('cancel, force-release and lease loss remove the adoptable record', async (
       for (const id of ['rm-cancel', 'rm-force', 'rm-expire']) {
         assert.equal((await register(call, 'codex', id)).status, 202);
         leases[id] = (await poll(call, 'pc-key')).json.lease.leaseId;
+        assert.equal((await call('POST', `/worker-leases/${leases[id]}/heartbeat`, { token: 'pc-key' })).status, 200);
       }
       assert.equal(adoptableRows(stateFile).length, 3);
       assert.equal((await call('POST', '/remote-runs/rm-cancel/cancel', { token: 'codex' })).json.status, 'cancelled');
@@ -1911,10 +1919,31 @@ test('a leased run whose adoptable record could not be saved is reported in unad
     assert.equal((await call('POST', '/remote-runs', { token: RAW_RUN_TOKEN, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` } } })).status, 202);
     const breaker = new DatabaseSync(`${stateFile}.runs.sqlite`);
     try { breaker.exec('DROP TABLE adoptable_runs'); } finally { breaker.close(); }
-    assert.ok((await poll(call, 'pc-key')).json.lease);
+    const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+    assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 200);
     const readiness = (await drain(call)).json;
     assert.equal(readiness.running, 1);
     assert.equal(readiness.unadoptableRuns, 1, 'a run a restart would fence blocks the relaxed restart check');
     assert.equal(readiness.sidecarIdle, false);
   });
+});
+
+test('a run whose worker never heartbeated is not saved for adoption: counted in unadoptableRuns and fenced on restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-adopt-handoff-'));
+  const stateFile = join(dir, 'leases.json');
+  let now = 50_000;
+  const opts = { stateFile, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'adopt-no-handoff')).status, 202);
+      assert.ok((await poll(call, 'pc-key')).json.lease);
+      // Granted but never confirmed by a heartbeat (e.g. the sidecar died before the worker got the lease).
+      assert.deepEqual(adoptableRows(stateFile), []);
+      assert.equal((await drain(call)).json.unadoptableRuns, 1);
+    });
+    now += 1_000;
+    await withSidecar(opts, async (call) => {
+      assert.equal((await drain(call)).json.adoptedRuns, 0, 'nothing to adopt: no slot is held by a run nobody holds');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
