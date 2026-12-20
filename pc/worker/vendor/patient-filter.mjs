@@ -1,4 +1,5 @@
 // VENDORED from BigSimmo/ai-rules patient-filter.mjs at f8cacca30c1ffc8f71165d6f023498dfc6fde312 (ai-rules main 20 Dec 2026: PRs 681 and JOSA-1138 prose-secret fixes on top of PR 666). Do not edit; re-vendor from source.
+// LOCAL PATCH (pending upstream BigSimmo/ai-rules): PIN/passcode keys in serialised JSON (plain or escaped quotes) are detected in CORE_PASSCODE_PIN_RE and passcodePinSpans. Re-apply or drop when re-vendoring.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.
@@ -346,7 +347,7 @@ const CORE_ASSIGN_WORD_MAX = 17; // the longest secret word ("secret_access_key"
 const CORE_ASSIGN_NAME_RUN_RE = /[A-Za-z0-9_-]+/g;
 const CORE_ASSIGN_TAIL_RE = /["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
 const CORE_PROSE_PASSWORD_RE = /\b(?:password|pass[ _-]?phrase|passwd|pwd)[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!password\b|pass[ _-]?phrase\b|passwd\b|pwd\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
-const CORE_PASSCODE_PIN_RE = /(?<![A-Za-z0-9])(passcode|pin(?:[ \t]+(?:code|number|no\.?))?)(?:[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)|[ \t]*([:=])[ \t]*|[ \t]*#[ \t]*(?:([:=])[ \t]*)?)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!passcode\b|pin\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
+const CORE_PASSCODE_PIN_RE = /(?<![A-Za-z0-9])(passcode|pin(?:[ \t]+(?:code|number|no\.?))?)(?:[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)|(?:\\?["'])?[ \t]*([:=])[ \t]*|[ \t]*#[ \t]*(?:([:=])[ \t]*)?)(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!passcode\b|pin\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>}]+)/gi;
 const CORE_PASSCODE_PIN_PREFIX_RE = /\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}$/;
 const CORE_CLI_SECRET_RE = /--(?:password|pass[-_]?phrase|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
 // Common English predicate words that follow "password is ..." in ordinary prose without disclosing a secret.
@@ -530,7 +531,9 @@ function passcodePinSpans(text) {
   const out = [];
   CORE_PASSCODE_PIN_RE.lastIndex = 0;
   for (const m of text.matchAll(CORE_PASSCODE_PIN_RE)) {
-    if (!isPasscodePinValue(m[1], Boolean(m[2] || m[3] || m[4]), m[5])) continue;
+    // A value inside escaped JSON text (\"4821\") is read as the plain quoted value ("4821").
+    const rawVal = m[5].startsWith('\\"') ? `"${m[5].slice(2, -2)}"` : m[5];
+    if (!isPasscodePinValue(m[1], Boolean(m[2] || m[3] || m[4]), rawVal)) continue;
     let start = m.index;
     if (start > 0 && (text[start - 1] === '_' || text[start - 1] === '-')) {
       const windowStart = Math.max(0, start - 132);
