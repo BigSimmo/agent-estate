@@ -161,8 +161,15 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     }
     if (fileKind === 'too-large') { err('refused: too large to check for patient detail'); out(JSON.stringify({ mode: 'refused', reason: 'too large to check for patient detail' })); return 1; }
   }
+  // Inline text is published as a Markdown note, so it is screened as rendered Markdown too (emphasis, inline tags,
+  // character references); the original text is what gets written.
+  let inlineText;
+  if (!v.file && v.text !== undefined) {
+    inlineText = screenText('.md', v.text);
+    if (inlineText === null) { const reason = 'contents cannot be checked for patient detail; save it by hand'; err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1; }
+  }
   const item = {
-    title: v.title, text: v.file ? fileText : v.text, kind: v.kind, source: v.source, laneHint: v.lane?.trim(), file: v.file ? path.basename(v.file) : undefined,
+    title: v.title, text: v.file ? fileText : inlineText, kind: v.kind, source: v.source, laneHint: v.lane?.trim(), file: v.file ? path.basename(v.file) : undefined,
     tags: v.tags ? v.tags.split(',') : [], ext: v.file ? path.extname(v.file) : '.md',
   };
   let plan;

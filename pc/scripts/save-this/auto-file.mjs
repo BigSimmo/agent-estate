@@ -220,6 +220,10 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
       if (!st.copyDone && existsSync(rec.to) && st.copyIno && !copyOwned) note('copy', 'kept: not the file this apply created');
       const archiveOwned = !st.archiveDone && Boolean(st.archived) && owned(st.archived, st.archivedIno);
       const pending = [];
+      // A restore journalled by an earlier, interrupted run counts only if the inbox still holds those exact bytes;
+      // otherwise restore again (or stay pending) before anything is removed.
+      const inboxHolds = sum => typeof sum === 'string' && hashFile(rec.from) === sum;
+      if (typeof st.restoredSha === 'string' && !inboxHolds(st.restoredSha)) { st.restoredSha = undefined; st.restoredFrom = undefined; r.note = 'earlier restore no longer in the inbox: restoring again'; }
       // 1. Restore the source from one verified snapshot (archive first, else the lane copy).
       if (st.restoredSha === undefined) {
         let snap = null; let from = null;
@@ -232,7 +236,8 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
         } else if (apply && !snap) { step({ status: 'undo-restored', sha256: null, from: 'none' }); st.restoredSha = null; }
       } else r.action = 'already restored';
       r.restored = typeof st.restoredSha === 'string';
-      const restoredScreened = st.restoredSha === rec.sha256;
+      // Checked again right before any removal: the inbox must hold the restored bytes now.
+      const restoredScreened = st.restoredSha === rec.sha256 && inboxHolds(rec.sha256);
       if (apply) {
         // 2. The lane copy goes only once its exact screened revision is back in the inbox.
         if (copyOwned) {
@@ -245,7 +250,7 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
           else note('copy', 'kept until the source is restored');
         }
         // 3. The archive goes once its bytes are back in the inbox.
-        if (archiveOwned && typeof st.restoredSha === 'string' && (st.restoredFrom ?? 'archive') === 'archive') {
+        if (archiveOwned && typeof st.restoredSha === 'string' && (st.restoredFrom ?? 'archive') === 'archive' && inboxHolds(st.restoredSha)) {
           const res = removeOwned(st.archived, q => inoOf(q) === st.archivedIno && hashFile(q) === st.restoredSha);
           if (res === 'removed' || res === 'gone') { step({ status: 'undo-archive-removed' }); st.archiveDone = true; note('archive', 'removed'); }
           else note('archive', `kept (${res})`);

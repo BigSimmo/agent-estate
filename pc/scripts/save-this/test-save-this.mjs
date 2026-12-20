@@ -863,3 +863,40 @@ test('auto-file undo: a replaced archive is not restored or deleted; the verifie
   assert.equal(readFileSync(archived, 'utf8'), 'SOMEONE ELSE');
   assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(`${ban.to}.tags.json`));
 });
+
+test('save-this --text is screened as rendered Markdown (emphasis and character references cannot hide a marker)', () => {
+  const s = setup();
+  for (const t of ['M**R**N 123', 'list &#77;&#82;&#78; 123', 'odd &zzfake; ref']) {
+    const r = cli(SAVE, ['--title', 'recipe', '--text', t, '--apply'], s.env);
+    assert.equal(r.status, 1, `${t}: ${r.stderr}`);
+  }
+  for (const l of Object.values(s.lanes)) assert.equal(readdirSync(l).length, 0);
+  const ok = cli(SAVE, ['--title', 'Banana bread recipe', '--text', 'flour **and** sugar', '--apply', '--json'], s.env);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(readFileSync(JSON.parse(ok.stdout).created, 'utf8'), /flour \*\*and\*\* sugar/); // original text written
+});
+
+test('auto-file undo: a retry after an interrupted undo re-checks the inbox before removing any recovery copy', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
+  // simulate a crash right after the restore was journalled, then the restored file is edited away
+  writeFileSync(ban.from, 'AAA');
+  writeFileSync(j, readFileSync(j, 'utf8') + JSON.stringify({ seq: ban.seq ?? 0, status: 'undo-restored', sha256: shaHex('AAA'), from: 'archive' }) + '\n');
+  const seqOf = JSON.parse(readFileSync(j, 'utf8').split('\n')[0]).seq;
+  writeFileSync(j, readFileSync(j, 'utf8').replace(/"seq":\d+,"status":"undo-restored"/, `"seq":${seqOf},"status":"undo-restored"`));
+  writeFileSync(ban.from, 'EDITED BY SOMEONE');
+  const r = undoCli(s, j);
+  assert.equal(r.status, 1, r.stderr); // pending: inbox occupied by the edit, nothing removed
+  assert.equal(readFileSync(ban.from, 'utf8'), 'EDITED BY SOMEONE');
+  assert.ok(existsSync(ban.to)); assert.ok(existsSync(archived));
+  // the file is removed instead: the retry restores again, then cleans up
+  unlinkSync(ban.from);
+  const r2 = undoCli(s, j);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(readFileSync(ban.from, 'utf8'), 'AAA');
+  assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(archived));
+});
