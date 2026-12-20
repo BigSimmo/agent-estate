@@ -89,6 +89,7 @@ const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
 let agentsMeDelayMs = 0;
+const boardHits = { agents: 0, runs: 0 };
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
@@ -99,6 +100,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
       const slug = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
       body = SEATS.includes(slug) ? { id: slug } : null;
     } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
+      boardHits.agents++;
       body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
     } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
       const pid = decodeURIComponent(url.pathname.split('/').pop());
@@ -113,6 +115,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
       for (const [runId, slug] of registeredRuns) {
         const issueId = `issue-${runId}`;
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
+          boardHits.runs++;
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
           const proj = runProjects.get(runId);
@@ -1554,4 +1557,27 @@ test('a 5xx is logged with the route masked and secrets redacted', async () => {
   const line = logged.find((l) => l.includes('/remote-runs'));
   assert.ok(line && line.includes('-> 500') && line.includes('timed out'), String(line));
   for (const bad of ['secret-xyz', 'abc123', 'tok_0123456789abcdef']) assert.ok(!line.includes(bad), line);
+});
+
+test('one roster read per scan, and a not-ready run is not re-read within the recheck window', async () => {
+  await withSidecar({}, async (call) => {
+    for (const runId of ['c1', 'c2']) {
+      registeredRuns.set(runId, 'codex');
+      assert.equal((await call('POST', '/remote-runs', { token: 'codex', body: { runId, env: { PAPERCLIP_TASK_ID: 'issue-mismatch' } } })).status, 202);
+    }
+    assert.equal((await register(call, 'codex', 'c3')).status, 202);
+    boardHits.agents = 0;
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'c3');
+    assert.equal(boardHits.agents, 1);
+  });
+  await withSidecar({ candidateRecheckMs: 60_000 }, async (call) => {
+    registeredRuns.set('nr', 'codex');
+    assert.equal((await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'nr', env: { PAPERCLIP_TASK_ID: 'issue-other' } } })).status, 202);
+    boardHits.runs = 0;
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    const afterFirst = boardHits.runs;
+    assert.ok(afterFirst >= 1);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    assert.equal(boardHits.runs, afterFirst);
+  });
 });
