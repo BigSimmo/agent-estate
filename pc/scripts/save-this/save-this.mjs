@@ -97,6 +97,10 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     let insp;
     try { insp = inspectFile(v.file); } catch { err('error: --file is not a readable file'); return 2; }
     fileKind = insp.kind; fileText = insp.text;
+    if (fileKind === 'opaque' || fileKind === 'unreadable-text') {
+      const reason = 'contents cannot be checked for patient detail; save it by hand';
+      err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1;
+    }
     if (fileKind === 'too-large') { err('refused: too large to check for patient detail'); out(JSON.stringify({ mode: 'refused', reason: 'too large to check for patient detail' })); return 1; }
   }
   const item = {
@@ -109,10 +113,6 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     err(`error: ${e.message}`); return 2;
   }
   if (plan.refused) { err(`refused: ${plan.reason}`); out(JSON.stringify({ mode: 'refused', reason: plan.reason })); return 1; }
-  if ((fileKind === 'opaque' || fileKind === 'unreadable-text') && plan.lane !== 'work') {
-    const reason = 'contents cannot be checked for patient detail; save it by hand';
-    err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1;
-  }
   const result = { mode: v.apply ? 'apply' : 'dry-run', ...plan };
   if (v.apply) {
     if (!plan.targetPath) { err(`error: no folder for lane "${plan.lane}" in ${cfgPath}`); return 2; }

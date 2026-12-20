@@ -26,10 +26,10 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
 - **File contents are checked too (`--file`).** Text-like files (`.txt .md .markdown .csv .tsv .json .html .htm .xml .yaml .yml
   .log .rtf`, up to 5 MB, UTF-8 or UTF-16 with a byte-order mark) are read and checked for the same markers as if the text had been typed; a hit is refused.
   A larger text file is refused ("too large to check"). Any other type (pdf, docx, images, or text that cannot be read, e.g. NUL bytes without a byte-order mark) cannot be
-  checked, so it is refused with "contents cannot be checked for patient detail; save it by hand" unless the lane is
-  `work` (the work lane is never searched, indexed or remembered). There is no bypass flag. Contents are never printed.
-  `auto-file.mjs` checks text-type files the same way and skips any it cannot read; other types are decided by file name
-  (they only move inside the owner's own Drive). Its undo removes sidecars only after every move undo succeeded.
+  checked, so it is refused in every lane, work included, with "contents cannot be checked for patient detail; save it
+  by hand". There is no bypass flag. Contents are never printed.
+  `auto-file.mjs` checks text-type files the same way and skips everything else (other types, unreadable or too-large
+  text); nothing is ever filed by name alone. Its undo removes sidecars only after every move undo succeeded.
 
 ## Config (outside git)
 
@@ -40,7 +40,7 @@ else `~/.config/save-this/lanes.json`. Copy `lanes.example.json` and edit the pa
 
 ```
 node save-this.mjs --title "Banana bread recipe" --text "..." [--lane x] [--tags a,b] [--kind k] [--source s] [--json]
-node save-this.mjs --title "Trip PDF" --file <path> --apply
+node save-this.mjs --title "Trip notes" --file <path-to-text-file> --apply
 ```
 
 `--apply` only **creates**: it copies the file, or writes a `.md` note. If the target exists it adds ` (2)`, ` (3)`...
@@ -55,7 +55,9 @@ node auto-file.mjs --apply --plan plan.json --inbox <folder>   # step 2: move, w
 ```
 
 The plan (mode 600, it holds file names) lists from, to, lane, name, tags, reason, size and mtime for the top level of the
-folder only. Work files go only to the work lane. Patient-marker files are skipped, unclear files are left in place.
+folder only. Work files go only to the work lane. Patient-marker files are skipped, unclear files are left in place. Only readable
+text files are filed: PDF, Office, images and unreadable or too-large text are skipped ("file it by hand"), never
+decided by name.
 Apply takes a stored plan and the **same `--inbox` again** (it must equal the plan's inbox, and the inbox must not be
 inside or equal to any lane root). It re-checks every source (sits directly in the inbox, is a regular file not a symlink
 or folder, same size and mtime), refuses existing targets, re-decides each lane from the file name, and requires `to` to

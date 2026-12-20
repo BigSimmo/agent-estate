@@ -104,12 +104,12 @@ test('apply is create-only: note with front matter, existing target gets a suffi
 
 test('apply copies a file with a sidecar tags file, never overwrites, work sidecar has noIndex', () => {
   const { root, lanes, env } = setup();
-  const src = join(root, 'src.pdf'); writeFileSync(src, 'PDFDATA');
+  const src = join(root, 'src.txt'); writeFileSync(src, 'PDFDATA');
   const args = ['--title', 'Roster', '--file', src, '--lane', 'work', '--tags', 'rota', '--apply', '--json'];
   const a = JSON.parse(cli(SAVE, args, env).stdout);
   const b = JSON.parse(cli(SAVE, args, env).stdout);
-  assert.ok(a.created.startsWith(lanes.work) && a.created.endsWith('.pdf'));
-  assert.match(b.created, / \(2\)\.pdf$/);
+  assert.ok(a.created.startsWith(lanes.work) && a.created.endsWith('.txt'));
+  assert.match(b.created, / \(2\)\.txt$/);
   assert.equal(readFileSync(a.created, 'utf8'), 'PDFDATA');
   const side = JSON.parse(readFileSync(`${a.created}.tags.json`, 'utf8'));
   assert.deepEqual(side, { tags: ['work', 'rota'], lane: 'work', noIndex: true });
@@ -137,11 +137,11 @@ test('missing config with --apply exits 2 with a clear message', () => {
 function inboxSetup() {
   const s = setup();
   s.inbox = join(s.root, 'inbox'); mkdirSync(s.inbox);
-  writeFileSync(join(s.inbox, 'banana bread recipe.pdf'), 'AAA');
-  writeFileSync(join(s.inbox, 'WA Health roster.pdf'), 'BBB');
+  writeFileSync(join(s.inbox, 'banana bread recipe.txt'), 'AAA');
+  writeFileSync(join(s.inbox, 'WA Health roster.txt'), 'BBB');
   writeFileSync(join(s.inbox, 'patient: someone.txt'.replace(':', '')), 'CCC'); // name has no marker once ':' is removed
   writeFileSync(join(s.inbox, 'MRN list.txt'), 'DDD');
-  writeFileSync(join(s.inbox, 'random thing.bin'), 'EEE');
+  writeFileSync(join(s.inbox, 'random thing.txt'), 'EEE');
   writeFileSync(join(s.inbox, 'estate agent hook notes.md'), 'FFF');
   s.plan = join(s.root, 'plan.json');
   return s;
@@ -153,12 +153,12 @@ test('auto-file plan: lanes, work routed to work lane, patient skipped, unclear 
   assert.equal(r.status, 0, r.stderr);
   const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
   const by = n => plan.entries.find(e => e.from.endsWith(n));
-  assert.equal(by('banana bread recipe.pdf').action, 'move');
-  assert.equal(by('banana bread recipe.pdf').lane, 'personal');
+  assert.equal(by('banana bread recipe.txt').action, 'move');
+  assert.equal(by('banana bread recipe.txt').lane, 'personal');
   assert.equal(by('estate agent hook notes.md').lane, 'system');
   assert.equal(by('MRN list.txt').action, 'skip'); assert.equal(by('MRN list.txt').reason, 'possible patient detail');
-  assert.equal(by('random thing.bin').action, 'leave');
-  const wa = by('WA Health roster.pdf'); assert.equal(wa.action, 'move'); assert.equal(wa.lane, 'work'); assert.equal(wa.noIndex, true);
+  assert.equal(by('random thing.txt').action, 'leave');
+  const wa = by('WA Health roster.txt'); assert.equal(wa.action, 'move'); assert.equal(wa.lane, 'work'); assert.equal(wa.noIndex, true);
   assert.ok(wa.to.startsWith(s.lanes.work));
   assert.equal(readdirSync(s.inbox).length, 6);
   for (const e of plan.entries) assert.ok('size' in e && 'mtimeMs' in e);
@@ -171,8 +171,8 @@ test('auto-file apply needs a plan only, moves with an undo journal, and undo re
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   const r = cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env);
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(!existsSync(join(s.inbox, 'banana bread recipe.pdf')));
-  assert.ok(existsSync(join(s.inbox, 'random thing.bin')) && existsSync(join(s.inbox, 'MRN list.txt')));
+  assert.ok(!existsSync(join(s.inbox, 'banana bread recipe.txt')));
+  assert.ok(existsSync(join(s.inbox, 'random thing.txt')) && existsSync(join(s.inbox, 'MRN list.txt')));
   const journal = `${s.plan}.undo.jsonl`;
   assert.match(readFileSync(journal, 'utf8'), /"status":"intent"/);
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
@@ -180,25 +180,25 @@ test('auto-file apply needs a plan only, moves with an undo journal, and undo re
   assert.equal(cli(AUTO, ['--undo', journal, '--config', s.cfg, '--apply'], s.env).status, 2); // --inbox required for undo
   const u = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
   assert.equal(u.status, 0, u.stdout + u.stderr);
-  assert.ok(existsSync(join(s.inbox, 'banana bread recipe.pdf')));
+  assert.ok(existsSync(join(s.inbox, 'banana bread recipe.txt')));
   for (const e of planned) assert.ok(!existsSync(e.to));
 });
 
 test('auto-file apply refuses a changed or missing source and moves nothing', () => {
   const s = inboxSetup();
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  writeFileSync(join(s.inbox, 'banana bread recipe.pdf'), 'AAA-changed');
+  writeFileSync(join(s.inbox, 'banana bread recipe.txt'), 'AAA-changed');
   const r = cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env);
   assert.equal(r.status, 1); assert.match(r.stderr, /source-changed/);
   assert.equal(readdirSync(join(s.lanes.personal)).length, 0);
   assert.ok(existsSync(join(s.inbox, 'estate agent hook notes.md')));
   // same size but different mtime also counts as changed
-  writeFileSync(join(s.inbox, 'banana bread recipe.pdf'), 'AAA');
-  utimesSync(join(s.inbox, 'banana bread recipe.pdf'), new Date(2020, 0, 1), new Date(2020, 0, 1));
+  writeFileSync(join(s.inbox, 'banana bread recipe.txt'), 'AAA');
+  utimesSync(join(s.inbox, 'banana bread recipe.txt'), new Date(2020, 0, 1), new Date(2020, 0, 1));
   assert.equal(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env).status, 1);
   // missing
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  const plan = JSON.parse(readFileSync(s.plan, 'utf8')); plan.entries.find(e => e.action === 'move').from = join(s.inbox, 'nope.pdf'); writeFileSync(s.plan, JSON.stringify(plan));
+  const plan = JSON.parse(readFileSync(s.plan, 'utf8')); plan.entries.find(e => e.action === 'move').from = join(s.inbox, 'nope.txt'); writeFileSync(s.plan, JSON.stringify(plan));
   const m = cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env);
   assert.equal(m.status, 1); assert.match(m.stderr, /source-missing/);
 });
@@ -207,13 +207,13 @@ test('auto-file apply refuses an existing target and a hand-edited lane', () => 
   const s = inboxSetup();
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
-  const mv = plan.entries.find(e => e.from.endsWith('banana bread recipe.pdf'));
+  const mv = plan.entries.find(e => e.from.endsWith('banana bread recipe.txt'));
   mkdirSync(dirname(mv.to), { recursive: true }); writeFileSync(mv.to, 'already here');
   assert.match(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env).stderr, /target-exists/);
   assert.equal(readFileSync(mv.to, 'utf8'), 'already here');
   // tamper: send the WA Health file to the personal lane
-  const wa = plan.entries.find(e => e.from.endsWith('WA Health roster.pdf'));
-  wa.lane = 'personal'; wa.to = join(s.lanes.personal, 'Inbox', 'x.pdf'); 
+  const wa = plan.entries.find(e => e.from.endsWith('WA Health roster.txt'));
+  wa.lane = 'personal'; wa.to = join(s.lanes.personal, 'Inbox', 'x.txt'); 
   plan.entries = [wa]; writeFileSync(s.plan, JSON.stringify(plan));
   assert.match(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', s.inbox], s.env).stderr, /lane-changed-on-recheck/);
   assert.ok(existsSync(wa.from));
@@ -225,39 +225,39 @@ const refusedWith = (r, re) => { assert.equal(r.status, 1, r.stdout + r.stderr);
 
 test('auto-file apply: from inside a lane root with an innocent name is refused', () => {
   const s = inboxSetup(); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  const sneaky = join(s.lanes.work, 'Inbox', 'holiday.pdf'); mkdirSync(dirname(sneaky), { recursive: true }); writeFileSync(sneaky, 'W');
+  const sneaky = join(s.lanes.work, 'Inbox', 'holiday.txt'); mkdirSync(dirname(sneaky), { recursive: true }); writeFileSync(sneaky, 'W');
   const st = JSON.parse(cli(AUTO, ['--inbox', s.inbox], s.env).stdout);
-  rewrite(s, p => { const e = p.entries.find(x => x.action === 'move'); Object.assign(e, { from: sneaky, to: join(s.lanes.personal, 'Inbox', '2026-03-05 holiday.pdf'), lane: 'personal', size: 1, mtimeMs: statSync(sneaky).mtimeMs }); p.entries = [e]; });
+  rewrite(s, p => { const e = p.entries.find(x => x.action === 'move'); Object.assign(e, { from: sneaky, to: join(s.lanes.personal, 'Inbox', '2026-03-05 holiday.txt'), lane: 'personal', size: 1, mtimeMs: statSync(sneaky).mtimeMs }); p.entries = [e]; });
   refusedWith(cli(AUTO, applyArgs(s), s.env), /source-not-in-inbox/);
   assert.ok(existsSync(sneaky)); assert.ok(st.entries.length);
 });
 
 test('auto-file apply: from outside the inbox, inbox mismatch and inbox inside a lane root are refused', () => {
   const s = inboxSetup(); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  const other = join(s.root, 'elsewhere'); mkdirSync(other); writeFileSync(join(other, 'banana bread recipe.pdf'), 'AAA');
+  const other = join(s.root, 'elsewhere'); mkdirSync(other); writeFileSync(join(other, 'banana bread recipe.txt'), 'AAA');
   const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
-  rewrite(s, p => { const e = p.entries.find(x => x.action === 'move'); e.from = join(other, 'banana bread recipe.pdf'); });
+  rewrite(s, p => { const e = p.entries.find(x => x.action === 'move'); e.from = join(other, 'banana bread recipe.txt'); });
   refusedWith(cli(AUTO, applyArgs(s), s.env), /source-not-in-inbox/);
   writeFileSync(s.plan, JSON.stringify(plan));
   refusedWith(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', other], s.env), /inbox-mismatch/);
   // inbox inside (and equal to) a lane root
-  const inLane = join(s.lanes.work, 'Inbox'); mkdirSync(inLane, { recursive: true }); writeFileSync(join(inLane, 'banana bread recipe.pdf'), 'AAA');
-  const st = statSync(join(inLane, 'banana bread recipe.pdf'));
+  const inLane = join(s.lanes.work, 'Inbox'); mkdirSync(inLane, { recursive: true }); writeFileSync(join(inLane, 'banana bread recipe.txt'), 'AAA');
+  const st = statSync(join(inLane, 'banana bread recipe.txt'));
   const e0 = plan.entries.find(x => x.action === 'move');
   for (const box of [inLane, s.lanes.work]) {
-    writeFileSync(s.plan, JSON.stringify({ ...plan, inbox: box, entries: [{ ...e0, from: join(box, 'banana bread recipe.pdf'), size: st.size, mtimeMs: st.mtimeMs }] }));
-    if (box === s.lanes.work) { mkdirSync(box, { recursive: true }); writeFileSync(join(box, 'banana bread recipe.pdf'), 'AAA'); }
+    writeFileSync(s.plan, JSON.stringify({ ...plan, inbox: box, entries: [{ ...e0, from: join(box, 'banana bread recipe.txt'), size: st.size, mtimeMs: st.mtimeMs }] }));
+    if (box === s.lanes.work) { mkdirSync(box, { recursive: true }); writeFileSync(join(box, 'banana bread recipe.txt'), 'AAA'); }
     refusedWith(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', box], s.env), /inbox-inside-lane-root/);
   }
 });
 
 test('auto-file apply: a symlink or directory in place of a file is refused', () => {
   const s = inboxSetup(); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  const real = join(s.root, 'real.pdf'); writeFileSync(real, 'AAA');
-  const link = join(s.inbox, 'link.pdf'); symlinkSync(real, link);
+  const real = join(s.root, 'real.txt'); writeFileSync(real, 'AAA');
+  const link = join(s.inbox, 'link.txt'); symlinkSync(real, link);
   const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
   const e0 = plan.entries.find(x => x.action === 'move' && x.lane === 'personal');
-  writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, from: link, to: join(s.lanes.personal, 'Inbox', '2026-03-05 link.pdf'), size: 3, mtimeMs: statSync(link).mtimeMs }] }));
+  writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, from: link, to: join(s.lanes.personal, 'Inbox', '2026-03-05 link.txt'), size: 3, mtimeMs: statSync(link).mtimeMs }] }));
   refusedWith(cli(AUTO, applyArgs(s), s.env), /source-not-regular-file/);
   const dir = join(s.inbox, 'adir'); mkdirSync(dir);
   writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, from: dir, to: join(s.lanes.personal, 'Inbox', '2026-03-05 adir'), size: statSync(dir).size, mtimeMs: statSync(dir).mtimeMs }] }));
@@ -268,18 +268,18 @@ test('auto-file apply: a symlink or directory in place of a file is refused', ()
 test('auto-file apply: a tampered target is refused, a collision suffix is allowed', () => {
   const s = inboxSetup(); cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
-  const e0 = plan.entries.find(x => x.from.endsWith('banana bread recipe.pdf'));
-  for (const to of [join(s.lanes.personal, 'Inbox', 'renamed.pdf'), join(s.lanes.personal, 'Other', e0.name), join(s.lanes.work, 'Inbox', e0.name)]) {
+  const e0 = plan.entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  for (const to of [join(s.lanes.personal, 'Inbox', 'renamed.txt'), join(s.lanes.personal, 'Other', e0.name), join(s.lanes.work, 'Inbox', e0.name)]) {
     writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, to }] }));
     refusedWith(cli(AUTO, applyArgs(s), s.env), /target-mismatch|target-outside-lane-root/);
   }
-  writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, to: e0.to.replace('.pdf', ' (2).pdf') }] }));
+  writeFileSync(s.plan, JSON.stringify({ ...plan, entries: [{ ...e0, to: e0.to.replace('.txt', ' (2).txt') }] }));
   assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
-  assert.ok(existsSync(e0.to.replace('.pdf', ' (2).pdf')));
+  assert.ok(existsSync(e0.to.replace('.txt', ' (2).txt')));
 });
 
 test('work detection is separator tolerant and fails closed', () => {
-  for (const item of [{ title: 'WA-Health roster travel' }, { title: 'WA_Health recipe' }, { title: 'x', source: 'WA-Health' }, { title: 'x', tags: ['wa health'] }, { title: 'x', text: 'from my WA Health email' }, { title: 'x', file: 'WA-Health roster travel.pdf' }, { title: 'x', source: 'DoHWA' }]) {
+  for (const item of [{ title: 'WA-Health roster travel' }, { title: 'WA_Health recipe' }, { title: 'x', source: 'WA-Health' }, { title: 'x', tags: ['wa health'] }, { title: 'x', text: 'from my WA Health email' }, { title: 'x', file: 'WA-Health roster travel.txt' }, { title: 'x', source: 'DoHWA' }]) {
     assert.equal(decideLane(item).lane, 'work', JSON.stringify(item));
   }
   for (const item of [{ title: 'x', tags: ['wa health'] }, { title: 'x', text: 'from my WA Health email' }, { title: 'WA-Health trip', source: 'WAHealth' }]) {
@@ -288,9 +288,9 @@ test('work detection is separator tolerant and fails closed', () => {
   assert.equal(decideLane({ title: 'Banana bread recipe' }).lane, 'personal');
 });
 
-test('auto-file: a file named WA-Health roster travel.pdf goes to the work lane, never personal', () => {
+test('auto-file: a text file named WA-Health roster travel.txt goes to the work lane, never personal', () => {
   const s = setup(); s.inbox = join(s.root, 'inbox'); mkdirSync(s.inbox); s.plan = join(s.root, 'plan.json');
-  writeFileSync(join(s.inbox, 'WA-Health roster travel.pdf'), 'X');
+  writeFileSync(join(s.inbox, 'WA-Health roster travel.txt'), 'X');
   assert.equal(cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env).status, 0);
   const e = JSON.parse(readFileSync(s.plan, 'utf8')).entries[0];
   assert.deepEqual([e.action, e.lane], ['move', 'work']); assert.ok(e.to.startsWith(s.lanes.work));
@@ -300,7 +300,7 @@ test('auto-file: a file named WA-Health roster travel.pdf goes to the work lane,
 });
 
 test('patient markers: underscore forms refuse, look-alikes do not', () => {
-  for (const item of [{ title: 'DOB_list travel' }, { title: 'mrn_123 travel' }, { title: 'x', file: 'patient_notes.pdf' }, { title: 'x', tags: ['UMRN'] }, { title: 'x', source: 'patient: made up' }, { title: 'x', text: 'patient record' }, { title: 'date_of_birth list' }, { title: 'date-of-birth list' }, { title: 'MRN123456 scan' }, { title: 'UMRN123' }, { title: 'DOB19900101' }, { title: 'D.O.B list' }, { title: 'x', file: 'M.R.N.pdf' }]) {
+  for (const item of [{ title: 'DOB_list travel' }, { title: 'mrn_123 travel' }, { title: 'x', file: 'patient_notes.txt' }, { title: 'x', tags: ['UMRN'] }, { title: 'x', source: 'patient: made up' }, { title: 'x', text: 'patient record' }, { title: 'date_of_birth list' }, { title: 'date-of-birth list' }, { title: 'MRN123456 scan' }, { title: 'UMRN123' }, { title: 'DOB19900101' }, { title: 'D.O.B list' }, { title: 'x', file: 'M.R.N.txt' }]) {
     assert.equal(planSave(item, null, clock).refused, true, JSON.stringify(item));
   }
   for (const t of ['dobson recipe', 'admiration', 'Banana bread recipe', 'wardrobe dobby', 'random notes']) assert.equal(planSave({ title: t }, null, clock).refused, false, t);
@@ -317,11 +317,11 @@ test('laneHint is trimmed before lowercasing (lib and CLI)', () => {
 
 test('auto-file apply: a symlinked inbox pointing into a lane root is refused', () => {
   const s = inboxSetup();
-  const realBox = join(s.lanes.work, 'Inbox'); mkdirSync(realBox, { recursive: true }); writeFileSync(join(realBox, 'banana bread recipe.pdf'), 'AAA');
+  const realBox = join(s.lanes.work, 'Inbox'); mkdirSync(realBox, { recursive: true }); writeFileSync(join(realBox, 'banana bread recipe.txt'), 'AAA');
   const linked = join(s.root, 'linked-inbox'); symlinkSync(realBox, linked);
   cli(AUTO, ['--inbox', linked, '--out', s.plan], s.env);
   refusedWith(cli(AUTO, ['--apply', '--plan', s.plan, '--inbox', linked], s.env), /inbox-inside-lane-root/);
-  assert.ok(existsSync(join(realBox, 'banana bread recipe.pdf')));
+  assert.ok(existsSync(join(realBox, 'banana bread recipe.txt')));
 });
 
 test('auto-file apply: a target folder that links outside the lane root is refused', () => {
@@ -349,7 +349,7 @@ test('save-this --file: text content with a patient marker is refused even with 
   for (const l of Object.values(lanes)) assert.equal(files(l).length, 0);
 });
 
-test('save-this --file: clean text saves; uncheckable types refused unless the lane is work; too-large text refused', () => {
+test('save-this --file: clean text saves; uncheckable types refused in every lane, work included; too-large text refused', () => {
   const { root, lanes, env } = setup();
   const ok = join(root, 'ok.txt'); writeFileSync(ok, 'banana bread notes');
   const a = cli(SAVE, ['--title', 'Banana bread recipe', '--file', ok, '--apply', '--json'], env);
@@ -361,8 +361,8 @@ test('save-this --file: clean text saves; uncheckable types refused unless the l
   assert.equal(p.status, 1); assert.match(p.stderr, /contents cannot be checked for patient detail; save it by hand/);
   assert.equal(files(lanes.personal).length, before);
   const w = cli(SAVE, ['--title', 'Roster', '--file', pdf, '--lane', 'work', '--apply', '--json'], env);
-  assert.equal(w.status, 0, w.stderr);
-  assert.ok(JSON.parse(w.stdout).created.startsWith(lanes.work));
+  assert.equal(w.status, 1); assert.match(w.stderr, /contents cannot be checked for patient detail; save it by hand/);
+  assert.equal(files(lanes.work).length, 0);
   const big = join(root, 'big.csv'); writeFileSync(big, Buffer.alloc(5 * 1024 * 1024 + 1, 97));
   const b = cli(SAVE, ['--title', 'Big', '--file', big, '--lane', 'work', '--apply'], env);
   assert.equal(b.status, 1); assert.match(b.stderr, /too large/);
@@ -376,7 +376,7 @@ test('auto-file: a text file whose content has a patient marker is skipped at pl
   const e = plan.entries.find(x => x.from.endsWith('lunch ideas recipe.txt'));
   assert.deepEqual([e.action, e.reason], ['skip', 'possible patient detail']);
   // hand-edit the plan to move it anyway: the apply-time content check refuses everything
-  const ban = plan.entries.find(x => x.from.endsWith('banana bread recipe.pdf'));
+  const ban = plan.entries.find(x => x.from.endsWith('banana bread recipe.txt'));
   const st = statSync(e.from);
   plan.entries = [{ ...ban, from: e.from, size: st.size, mtimeMs: st.mtimeMs, to: join(dirname(ban.to), '2026-03-05 lunch ideas recipe.txt') }];
   writeFileSync(s.plan, JSON.stringify(plan));
@@ -390,9 +390,9 @@ test('auto-file apply writes tags sidecars (noIndex true for WA Health); undo re
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
   const r = cli(AUTO, applyArgs(s), s.env);
   assert.equal(r.status, 0, r.stderr);
-  const wa = planned.find(e => e.from.endsWith('WA Health roster.pdf'));
+  const wa = planned.find(e => e.from.endsWith('WA Health roster.txt'));
   assert.deepEqual(JSON.parse(readFileSync(`${wa.to}.tags.json`, 'utf8')), { tags: wa.tags, lane: 'work', noIndex: true });
-  const ban = planned.find(e => e.from.endsWith('banana bread recipe.pdf'));
+  const ban = planned.find(e => e.from.endsWith('banana bread recipe.txt'));
   assert.equal(JSON.parse(readFileSync(`${ban.to}.tags.json`, 'utf8')).noIndex, false);
   const journal = `${s.plan}.undo.jsonl`;
   assert.ok(existsSync(`${journal}.sidecars.json`));
@@ -413,14 +413,14 @@ test('auto-file apply: an existing sidecar blocks the whole plan before any move
   const s = inboxSetup();
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
-  const wa = planned.find(e => e.from.endsWith('WA Health roster.pdf'));
+  const wa = planned.find(e => e.from.endsWith('WA Health roster.txt'));
   mkdirSync(dirname(wa.to), { recursive: true }); writeFileSync(`${wa.to}.tags.json`, 'mine');
   refusedWith(cli(AUTO, applyArgs(s), s.env), /sidecar-exists/);
   for (const e of planned) assert.ok(existsSync(e.from) && !existsSync(e.to));
   assert.equal(readFileSync(`${wa.to}.tags.json`, 'utf8'), 'mine');
   // a fresh plan avoids the clash by choosing a " (2)" name
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
-  assert.match(JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(e => e.from.endsWith('WA Health roster.pdf')).to, / \(2\)\.pdf$/);
+  assert.match(JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(e => e.from.endsWith('WA Health roster.txt')).to, / \(2\)\.txt$/);
 });
 
 test('UTF-16 text (with byte-order mark) is decoded and checked; unreadable text is never filed by name', () => {
@@ -456,7 +456,7 @@ test('auto-file undo: a refused move undo keeps the sidecars; a malformed sideca
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
   assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
   const journal = `${s.plan}.undo.jsonl`;
-  const ban = planned.find(e => e.from.endsWith('banana bread recipe.pdf'));
+  const ban = planned.find(e => e.from.endsWith('banana bread recipe.txt'));
   writeFileSync(ban.to, 'changed since move');
   cli(AUTO, ['--undo', journal, '--apply', '--config', s.cfg, '--inbox', s.inbox], s.env);
   for (const e of planned) assert.ok(existsSync(`${e.to}.tags.json`) || !existsSync(e.to), e.to);
@@ -476,4 +476,32 @@ test('auto-file undo: a lanes config changed since apply is refused and nothing 
   writeFileSync(s.cfg, JSON.stringify(cfg));
   refusedWith(cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env), /config-changed-since-journal/);
   for (const e of planned) assert.ok(existsSync(e.to));
+});
+
+test('auto-file plan skips a benign-named opaque file; apply refuses a hand-edited plan that moves it', () => {
+  const s = setup(); s.inbox = join(s.root, 'inbox'); mkdirSync(s.inbox); s.plan = join(s.root, 'plan.json');
+  const f = join(s.inbox, 'holiday photos.pdf');
+  writeFileSync(f, Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe, 0x01, 0x02]));
+  writeFileSync(join(s.inbox, 'banana bread recipe.txt'), 'AAA');
+  assert.equal(cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env).status, 0);
+  const plan = JSON.parse(readFileSync(s.plan, 'utf8'));
+  const e = plan.entries.find(x => x.from.endsWith('holiday photos.pdf'));
+  assert.deepEqual([e.action, e.reason], ['skip', 'contents cannot be checked for patient detail; file it by hand']);
+  const ok = plan.entries.find(x => x.from.endsWith('banana bread recipe.txt')); assert.equal(ok.action, 'move');
+  // hand-edit the plan to mark the opaque file 'move'
+  const st = statSync(f);
+  plan.entries = [{ ...ok, from: f, size: st.size, mtimeMs: st.mtimeMs, name: '2026-03-05 holiday photos.pdf', to: join(dirname(ok.to), '2026-03-05 holiday photos.pdf') }];
+  writeFileSync(s.plan, JSON.stringify(plan));
+  refusedWith(cli(AUTO, applyArgs(s), s.env), /contents-not-checkable/);
+  assert.ok(existsSync(f)); assert.equal(files(s.lanes.personal, s.lanes.work, s.lanes.projects, s.lanes.system).length, 0);
+});
+
+test('save-this --file: an opaque file with --lane work is refused and nothing is written', () => {
+  const { root, lanes, env } = setup();
+  const img = join(root, 'scan.png'); writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+  for (const extra of [[], ['--apply']]) {
+    const r = cli(SAVE, ['--title', 'Roster', '--file', img, '--lane', 'work', ...extra], env);
+    assert.equal(r.status, 1); assert.match(r.stderr, /contents cannot be checked for patient detail; save it by hand/);
+  }
+  for (const l of Object.values(lanes)) assert.equal(files(l).length, 0);
 });

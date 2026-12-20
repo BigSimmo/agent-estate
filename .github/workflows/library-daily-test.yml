@@ -2,7 +2,8 @@ name: Library daily test
 # F70: one read-only search of the clinical library, daily at 06:47 AWST. The gate is counts-only: it prints
 # check ids, PASS/FAIL and a rank, never result text or token values. See vm/verification/b16-library-gate.mjs.
 # Signs in with one gateway bearer key (the gateway's tool routes take only bearer/OAuth, not a Cloudflare Access pair).
-# Dormant until the three secrets below exist: without them the run reports NOT_CONFIGURED (exit 0, no pass claimed).
+# Until the three secrets below exist the run reports NOT_CONFIGURED and FAILS (exit 1), so the run list never shows a
+# green run without a real search.
 on:
   schedule:
     - cron: '47 22 * * *' # 06:47 AWST
@@ -32,7 +33,8 @@ jobs:
             echo "$msg"
             echo "$msg (no search was made; this is not a pass)" >> "$GITHUB_STEP_SUMMARY"
             printf '{"gate":"b16_library_gate","status":"NOT_CONFIGURED","detail":"secrets missing; no search made"}\n' > library-daily-out/report.json
-            exit 0
+            echo "::error::NOT_CONFIGURED: no search was made"
+            exit 1
           fi
           rc=0
           node vm/verification/b16-library-gate.mjs --only library-daily-test --json > library-daily-out/report.json || rc=$?

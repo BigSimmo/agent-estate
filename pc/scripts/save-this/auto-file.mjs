@@ -18,15 +18,15 @@ import { defaultConfigPath, inspectFile, loadLanesConfig, sidecarContent, sideca
 const sha = text => createHash('sha256').update(text).digest('hex');
 const sidecarsFile = journal => `${journal}.sidecars.json`;
 
-// Same item for plan and apply. Text-like files are checked by content (patient markers); other types are decided by
-// file name only (they stay inside the owner's own Drive). A text-type file that cannot be read as text (NUL bytes,
-// unknown encoding) is never decided by name: `check` is 'ok' | 'too-large' | 'unreadable-text'.
+// Same item for plan and apply. Only files whose contents can be read and checked (source and patient markers) are
+// ever filed. Anything else (PDF, Office, images, unreadable or too-large text) is skipped and never decided by name:
+// `check` is 'ok' | 'too-large' | 'unreadable-text' | 'opaque'.
 function itemFor(from, f) {
   const ext = path.extname(f);
   const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f };
   let check = 'ok';
   const insp = inspectFile(from);
-  if (insp.kind === 'text') item.text = insp.text; else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text') check = insp.kind;
+  if (insp.kind === 'text') item.text = insp.text; else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text' || insp.kind === 'opaque') check = insp.kind;
   return { item, check };
 }
 
@@ -41,6 +41,7 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
     const { item, check } = itemFor(from, f);
     if (check === 'too-large') { entries.push({ ...base, action: 'skip', reason: 'too large to check for patient detail' }); continue; }
     if (check === 'unreadable-text') { entries.push({ ...base, action: 'skip', reason: 'text could not be read to check for patient detail' }); continue; }
+    if (check === 'opaque') { entries.push({ ...base, action: 'skip', reason: 'contents cannot be checked for patient detail; file it by hand' }); continue; }
     let p;
     try { p = planSave(item, lanesConfig, now); } catch (e) {
       if (e instanceof SaveRefusal) { entries.push({ ...base, action: 'skip', reason: e.code }); continue; }
@@ -90,6 +91,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     try { sc = itemFor(e.from, f); } catch { throw bad('source-unreadable'); }
     if (sc.check === 'too-large') throw bad('too-large-to-check');
     if (sc.check === 'unreadable-text') throw bad('unreadable-text');
+    if (sc.check === 'opaque') throw bad('contents-not-checkable');
     let p;
     try { p = planSave(sc.item, lanesConfig, now ?? (() => new Date(plan.createdAt))); } catch { throw bad('refused-on-recheck'); }
     if (p.refused) throw bad('patient-detail-on-recheck');
