@@ -75,7 +75,7 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     try { config = loadLanesConfig(cfgPath); } catch (e) { if (v.apply || v.config) { err(`error: ${e.message}. Copy lanes.example.json to ${cfgPath} and edit it.`); return 2; } }
   }
   const item = {
-    title: v.title, text: v.text, kind: v.kind, source: v.source, laneHint: v.lane,
+    title: v.title, text: v.text, kind: v.kind, source: v.source, laneHint: v.lane?.trim(), file: v.file ? path.basename(v.file) : undefined,
     tags: v.tags ? v.tags.split(',') : [], ext: v.file ? path.extname(v.file) : '.md',
   };
   let plan;

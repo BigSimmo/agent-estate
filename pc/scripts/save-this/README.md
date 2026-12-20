@@ -15,11 +15,13 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
 
 ## Hard refusals
 
-- **Work stays work.** Anything marked work (`--lane work`, source WA Health or `health.wa.gov.au`, kind `work-mail` or
-  `work-attachment`) can only be saved to the work lane. Asking for another lane is refused (exit 1). Work results carry
+- **Work stays work.** Anything marked work (`--lane work` (whitespace and case ignored), kind `work-mail` or `work-attachment`, or a marker such
+  as "WA Health", "WA-Health", "WA_Health", `wahealth`, `health.wa.gov.au` or `DoHWA` anywhere in the title, source, tags,
+  text or file name) can only be saved to the work lane. Asking for another lane is refused (exit 1). Work results carry
   `noIndex: true` (front matter `no_index: true`, or `"noIndex": true` in the sidecar): never send them to search, library or
   memory (plan items F228, F150).
-- **Possible patient detail.** If the title or text contains MRN, UMRN, DOB, "date of birth" or "patient:", nothing is saved
+- **Possible patient detail.** If the title, text, tags, source or file name contains MRN, UMRN, DOB (also as `DOB_list`, `mrn_123`), "date of birth",
+  "patient:" or "patient_notes"/"patient name/record/id/details", nothing is saved
   and no lane is chosen (exit 1). The refusal message never repeats the text.
 
 ## Config (outside git)
@@ -42,13 +44,15 @@ Nothing is deleted, moved or overwritten. Tags go in the note's front matter (`.
 
 ```
 node auto-file.mjs --inbox <folder> --out plan.json            # step 1: write a plan, move nothing
-node auto-file.mjs --apply --plan plan.json                    # step 2: move, with an undo log
+node auto-file.mjs --apply --plan plan.json --inbox <folder>   # step 2: move, with an undo log
 ```
 
 The plan (mode 600, it holds file names) lists from, to, lane, name, tags, reason, size and mtime for the top level of the
 folder only. Work files go only to the work lane. Patient-marker files are skipped, unclear files are left in place.
-Apply takes a stored plan only. It re-checks every source (exists, same size and mtime), refuses existing targets, and
-re-decides each lane from the file name so an edited plan cannot move a work file elsewhere. One bad entry refuses the
+Apply takes a stored plan and the **same `--inbox` again** (it must equal the plan's inbox, and the inbox must not be
+inside or equal to any lane root). It re-checks every source (sits directly in the inbox, is a regular file not a symlink
+or folder, same size and mtime), refuses existing targets, re-decides each lane from the file name, and requires `to` to
+match the recomputed target apart from a ` (n)` suffix, so an edited plan cannot move a work file elsewhere. One bad entry refuses the
 whole plan. Moves use `../file-tidy/safe-file-action.mjs` (same volume only, never overwrites, journal written first).
 
 **Undo:** `node ../file-tidy/safe-file-action.mjs undo plan.json.undo.jsonl --apply`

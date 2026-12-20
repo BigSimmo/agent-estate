@@ -16,6 +16,10 @@ $ErrorActionPreference = 'Stop'
 $TaskName = 'File-tidy weekly sync check'
 
 if ($Uninstall) {
+  if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+    Write-Output "Scheduled task '$TaskName' is not installed; nothing to remove."
+    exit 0
+  }
   if ($PSCmdlet.ShouldProcess($TaskName, 'Unregister scheduled task')) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     Write-Output "Removed scheduled task '$TaskName'."

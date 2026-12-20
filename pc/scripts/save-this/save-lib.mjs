@@ -15,10 +15,13 @@ export const PROJECT_FOLDERS = [
 ];
 const DEFAULT_FOLDER = { personal: 'Inbox', work: 'Inbox', projects: 'General', system: 'Agent-Ops' };
 
-const WORK_SOURCE = /wa\s*health|health\.wa\.gov\.au|\bwahealth\b/i;
+// Separator-tolerant and fail closed: "WA Health", "WA-Health", "WA_Health", "wahealth", "health.wa.gov.au", "DoHWA".
+const WORK_MARKER = /wa[\s._-]*health|health\.wa\.gov\.au|\bdohwa\b/i;
 const WORK_KINDS = new Set(['work-mail', 'work-attachment']);
+// `\b` treats "_" as a word character, so the id markers use explicit non-alphanumeric edges.
 const PATIENT = [
-  /\bUMRN\b/i, /\bMRN\b/i, /\bDOB\b/i, /date\s+of\s+birth/i, /\bpatient\s*:/i,
+  /(^|[^a-z0-9])(umrn|mrn|dob)([^a-z0-9]|$)/i, /date\s+of\s+birth/i,
+  /patient\s*:/i, /patient[\s_-]*(name|notes?|record|id|details?)s?/i,
 ];
 const SYSTEM_KINDS = new Set(['agent', 'rule', 'tooling', 'runbook']);
 const PERSONAL_KINDS = new Set(['personal', 'recipe', 'receipt', 'travel']);
@@ -31,20 +34,21 @@ export class SaveRefusal extends Error {
 }
 
 const clean = v => (typeof v === 'string' ? v : '');
-const haystack = item => [item.title, item.text, ...(Array.isArray(item.tags) ? item.tags : [])].map(clean).join('\n');
+const fields = item => [item.title, item.text, item.source, item.file, ...(Array.isArray(item.tags) ? item.tags : [])].map(clean);
+const haystack = item => fields(item).join('\n');
+const normHint = item => clean(item.laneHint).trim().toLowerCase();
 
 export const isWorkItem = item =>
-  clean(item.laneHint).toLowerCase() === 'work'
-  || WORK_KINDS.has(clean(item.kind).toLowerCase())
-  || WORK_SOURCE.test(clean(item.source))
-  || WORK_SOURCE.test(clean(item.title));
+  normHint(item) === 'work'
+  || WORK_KINDS.has(clean(item.kind).trim().toLowerCase())
+  || fields(item).some(f => WORK_MARKER.test(f));
 
-export const hasPatientMarker = item => { const h = haystack(item); return PATIENT.some(re => re.test(h)); };
+export const hasPatientMarker = item => fields(item).some(f => PATIENT.some(re => re.test(f)));
 
 export function decideLane(item) {
   if (!item || typeof item !== 'object') throw new SaveRefusal('bad-item', 'item must be an object');
   if (hasPatientMarker(item)) return { lane: null, folder: null, reason: 'possible patient detail', refused: true };
-  const hint = clean(item.laneHint).toLowerCase();
+  const hint = normHint(item);
   if (hint && !LANES.includes(hint)) throw new SaveRefusal('bad-lane', `unknown lane: ${hint}`);
   if (isWorkItem(item)) {
     if (hint && hint !== 'work') throw new SaveRefusal('work-to-non-work-lane', 'a work item can only be saved to the work lane');

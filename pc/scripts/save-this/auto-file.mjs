@@ -1,6 +1,6 @@
 // Auto-filing (plan item F151). Two separate steps, never combined:
 //   1. node auto-file.mjs --inbox <folder> --config <lanes.json> [--out plan.json] [--json]       (writes a plan, moves nothing)
-//   2. node auto-file.mjs --apply --plan plan.json --config <lanes.json> [--journal <file.jsonl>]  (moves, with undo log)
+//   2. node auto-file.mjs --apply --plan plan.json --inbox <folder> --config <lanes.json> [--journal <file.jsonl>]  (moves, with undo log)
 // Moves go through ../file-tidy/safe-file-action.mjs (journal, hash check, never overwrites). Undo:
 //   node ../file-tidy/safe-file-action.mjs undo <journal.jsonl> --apply
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
@@ -20,7 +20,7 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
     const st = lstatSync(from);
     if (!st.isFile() || f.startsWith('.')) continue;
     const ext = path.extname(f);
-    const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext };
+    const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f };
     const base = { from, size: st.size, mtimeMs: st.mtimeMs };
     let p;
     try { p = planSave(item, lanesConfig, now); } catch (e) {
@@ -39,25 +39,38 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
 }
 
 // Re-checks everything about a stored plan before any move. One bad entry refuses the whole plan.
-export function applyPlan(plan, lanesConfig, { journal, cfgFile, now } = {}) {
+// `inbox` must be passed again by the caller and equal the plan's inbox: the plan file alone is not trusted.
+export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = {}) {
   if (!plan || plan.version !== 1 || !Array.isArray(plan.entries) || typeof plan.inbox !== 'string') throw new Error('plan-invalid');
+  if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
+  const resolvedInbox = path.resolve(inbox);
+  if (path.resolve(plan.inbox) !== resolvedInbox) throw new Error('inbox-mismatch');
+  const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => path.resolve(r));
+  const inside = (root, p) => { const rel = path.relative(root, p); return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)); };
+  if (roots.some(r => inside(r, resolvedInbox))) throw new Error('inbox-inside-lane-root');
   const moves = plan.entries.filter(e => e.action === 'move');
   if (!moves.length) throw new Error('nothing-to-move');
   for (const [i, e] of moves.entries()) {
     const bad = r => new Error(`entry-${i}:${r}`);
     if (typeof e.from !== 'string' || typeof e.to !== 'string') throw bad('bad-entry');
-    if (!existsSync(e.from)) throw bad('source-missing');
-    const st = statSync(e.from);
+    if (path.resolve(path.dirname(e.from)) !== resolvedInbox) throw bad('source-not-in-inbox');
+    let st;
+    try { st = lstatSync(e.from); } catch { throw bad('source-missing'); }
+    if (!st.isFile()) throw bad('source-not-regular-file');
     if (st.size !== e.size || st.mtimeMs !== e.mtimeMs) throw bad('source-changed');
     if (existsSync(e.to)) throw bad('target-exists');
     // Re-decide from the file name: a hand-edited plan cannot move a work or patient file somewhere else.
-    const ext = path.extname(e.from);
+    const f = path.basename(e.from);
+    const ext = path.extname(f);
     let p;
-    try { p = planSave({ title: path.basename(e.from, ext), kind: ext.slice(1).toLowerCase(), ext }, lanesConfig); } catch { throw bad('refused-on-recheck'); }
-    if (p.refused || p.lane !== e.lane || p.reason === 'unclear') throw bad('lane-changed-on-recheck');
-    const root = lanesConfig.lanes[e.lane];
-    const rel = path.relative(root, e.to);
-    if (!root || rel.startsWith('..') || path.isAbsolute(rel)) throw bad('target-outside-lane-root');
+    try { p = planSave({ title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f }, lanesConfig, now ?? (() => new Date(plan.createdAt))); } catch { throw bad('refused-on-recheck'); }
+    if (p.refused || p.lane !== e.lane || p.reason === 'unclear' || !p.targetPath) throw bad('lane-changed-on-recheck');
+    // `to` must be the recomputed target, allowing only the " (n)" collision suffix.
+    const want = path.resolve(p.targetPath); const got = path.resolve(e.to);
+    const ex = path.extname(want); const stem = want.slice(0, want.length - ex.length);
+    const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (got !== want && !new RegExp(`^${escaped} \\(\\d+\\)${ex.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`).test(got)) throw bad('target-mismatch');
+    if (!inside(path.resolve(lanesConfig.lanes[e.lane]), got)) throw bad('target-outside-lane-root');
   }
   const allowRoots = [plan.inbox, ...Object.values(lanesConfig.lanes)];
   writeFileSync(cfgFile, JSON.stringify({ allowRoots, maxActions: 50 }, null, 2) + '\n');
@@ -75,12 +88,12 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   let lanes;
   try { lanes = loadLanesConfig(cfgPath); } catch (e) { err(`error: ${e.message}`); return 2; }
   if (v.apply) {
-    if (!v.plan || v.inbox) { err('error: --apply takes --plan <file> only (a plan is written first, never planned and moved together)'); return 2; }
+    if (!v.plan || !v.inbox) { err('error: --apply takes --plan <file> and --inbox <folder> (the same inbox the plan was made from; a plan is written first, never planned and moved together)'); return 2; }
     let plan;
     try { plan = JSON.parse(readFileSync(v.plan, 'utf8')); } catch { err('error: plan file unreadable'); return 2; }
     const journal = v.journal ?? `${v.plan}.undo.jsonl`;
     try {
-      const res = applyPlan(plan, lanes, { journal, cfgFile: `${v.plan}.sfa-config.json` });
+      const res = applyPlan(plan, lanes, { inbox: v.inbox, journal, cfgFile: `${v.plan}.sfa-config.json` });
       out(JSON.stringify({ mode: 'apply', journal, results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
       out(`Undo: node ../file-tidy/safe-file-action.mjs undo ${journal} --apply`);
       return res.some(r => r.status === 'refused') ? 1 : 0;
