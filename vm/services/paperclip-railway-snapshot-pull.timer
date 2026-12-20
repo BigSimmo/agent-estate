@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull the Railway billing snapshot before the 07:00 AWST spend meter, then hourly
+
+[Timer]
+OnCalendar=*-*-* 06:45:00 Australia/Perth
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
