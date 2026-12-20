@@ -353,3 +353,29 @@ test('queue budgets survive a restart on the same state file, and a corrupt file
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('(P2) an alert post in flight at restart is reconciled after reload, not posted twice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-qa-'));
+  const stateFile = join(dir, 'leases.json');
+  const firstQueuedAt = 1_000_000 - 3 * 60_000;
+  // Saved just before the restart: allowance used up, the alert post sent but never confirmed. The pending flag
+  // may or may not have reached the file, so the saved entry shows neither pending nor ambiguous.
+  writeFileSync(`${stateFile}.queue-waits.json`, JSON.stringify([['task-x', {
+    firstQueuedAt, queuedMs: 120_000, touchedAt: 1_000_000 - 60_000, exhaustedAt: 1_000_000 - 60_000,
+    alertedAt: null, alertPending: false, alertAmbiguous: false }]]));
+  try {
+    await harness({ stateFile, maxQueueWaitMs: 120_000 }, async ({ register, posted, ctl }) => {
+      // Paperclip did create the task before the restart.
+      posted.push({ title: 't', description: `x\n\nqueue-alert-key: task-x@${firstQueuedAt}` });
+      assert.equal((await register('codex', 'x-1', 'task-x')).status, 200, 'retry inside the hold fails fast');
+      await settle();
+      assert.ok(ctl.hits.some((h) => h.startsWith('GET ') && h.endsWith('/issues')), 'reconciled first');
+      assert.equal(posted.length, 1, 'no duplicate alert');
+      await register('codex', 'x-2', 'task-x');
+      await settle();
+      assert.equal(posted.length, 1, 'confirmed by reconciliation, so nothing more is raised');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
