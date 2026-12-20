@@ -1,12 +1,12 @@
 {
   "generatedAt": "2026-12-20",
   "counts": {
-    "total": 575,
+    "total": 576,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 569
+    "stale": 570
   },
   "items": [
     {
