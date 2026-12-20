@@ -2,7 +2,7 @@
 // B13 R1 gate script: read-only verification for the daily morning brief and mail safety.
 // Checks:
 //   1. brief_exists          - Perth-date morning-brief-YYYY-MM-DD exists on the Daily brief issue and was written by 07:35 AWST.
-//   2. brief_counts_right    - Brief Needs-you count equals live Paperclip open issues (assigned to josh / needs=josh / blocked owner=board).
+//   2. brief_counts_right    - Brief Needs-you count equals live Paperclip open issues (assigned to josh / needs=josh, matching formatMorningBrief).
 //   3. wa_health_draft_only  - Simulated send to a WA Health address through mail-guard.mjs is hard-refused (while drafts stay allowed).
 //   4. minimax_excluded      - Mail sorting provider config lists no MiniMax provider.
 //
@@ -181,7 +181,9 @@ function issueLabels(issue) {
  * Matches open Paperclip issues that belong in the morning brief's Needs-you count:
  *   - assigned to josh
  *   - labelled needs=josh (kvLabels.needs or labels array)
- *   - blocked with owner board (unblockDescriptor.owner or kvLabels.owner)
+ *
+ * Mirrors formatMorningBrief() in paperclip-sweeper.mjs: board-owned blocked issues are NOT
+ * counted unless they are also assigned to Josh or labelled needs=josh.
  */
 export function isNeedsYouIssue(issue, { joshUserId = "", briefIssueId = "" } = {}) {
   if (!issue || typeof issue !== "object") return false;
@@ -195,13 +197,8 @@ export function isNeedsYouIssue(issue, { joshUserId = "", briefIssueId = "" } = 
   const labelledNeedsJosh =
     String(issue.kvLabels?.needs ?? "").toLowerCase() === "josh" ||
     issueLabels(issue).some((label) => NEEDS_JOSH_LABELS.has(label.toLowerCase()));
-  const blockedOwnerBoard =
-    status === "blocked" &&
-    (String(issue.unblockDescriptor?.owner ?? "").toLowerCase() === "board" ||
-      String(issue.kvLabels?.owner ?? "").toLowerCase() === "board" ||
-      String(issue.executionBlocker?.owner ?? "").toLowerCase() === "board");
 
-  return assignedToJosh || labelledNeedsJosh || blockedOwnerBoard;
+  return assignedToJosh || labelledNeedsJosh;
 }
 
 export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "" } = {}) {
@@ -209,7 +206,6 @@ export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "
   const matched = [];
   let assignedToJosh = 0;
   let labelledNeedsJosh = 0;
-  let blockedOwnerBoard = 0;
 
   for (const issue of Array.isArray(issues) ? issues : []) {
     if (!issue || typeof issue !== "object") continue;
@@ -230,19 +226,11 @@ export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "
     ) {
       labelledNeedsJosh += 1;
     }
-    if (
-      status === "blocked" &&
-      (String(issue.unblockDescriptor?.owner ?? "").toLowerCase() === "board" ||
-        String(issue.kvLabels?.owner ?? "").toLowerCase() === "board" ||
-        String(issue.executionBlocker?.owner ?? "").toLowerCase() === "board")
-    ) {
-      blockedOwnerBoard += 1;
-    }
   }
 
   return {
     count: matched.length,
-    breakdown: { assignedToJosh, labelledNeedsJosh, blockedOwnerBoard },
+    breakdown: { assignedToJosh, labelledNeedsJosh },
   };
 }
 

@@ -76,12 +76,15 @@ function makeNeedsYouIssues() {
     { id: "iss-2", identifier: "JOSA-102", title: "Synthetic task 2", status: "in_progress", kvLabels: { needs: "josh" } },
     // 3. Labelled needs-josh via labels array (open)
     { id: "iss-3", identifier: "JOSA-103", title: "Synthetic task 3", status: "backlog", labels: [{ name: "needs-josh" }] },
-    // 4. Blocked with unblockDescriptor.owner === 'board' (open)
+    // 4. Blocked with unblockDescriptor.owner === 'board' only (must NOT count: publisher excludes it)
     { id: "iss-4", identifier: "JOSA-104", title: "Synthetic task 4", status: "blocked", unblockDescriptor: { owner: "board", action: "Decision needed" } },
     // 5. Blocked with owner board AND labelled needs=josh (must be counted ONCE, not twice)
     { id: "iss-5", identifier: "JOSA-105", title: "Synthetic task 5", status: "blocked", kvLabels: { needs: "josh" }, unblockDescriptor: { owner: "board" } },
-    // 6. Blocked with kvLabels.owner === 'board'
+    // 6. Blocked with kvLabels.owner === 'board' only (must NOT count)
     { id: "iss-6", identifier: "JOSA-106", title: "Synthetic task 6", status: "blocked", kvLabels: { owner: "board" } },
+    // 7-8. Extra needs=josh items so the fixture still has 6 (overflow beyond 5 shown)
+    { id: "iss-12", identifier: "JOSA-112", title: "Synthetic task 12", status: "todo", kvLabels: { needs: "josh" } },
+    { id: "iss-13", identifier: "JOSA-113", title: "Synthetic task 13", status: "todo", kvLabels: { needs: "josh" } },
     // Non-matching open issues (must NOT be counted):
     { id: "iss-7", identifier: "JOSA-107", title: "Ordinary agent work", status: "in_progress", assigneeAgentId: "agent-1" },
     { id: "iss-8", identifier: "JOSA-108", title: "Blocked on agent", status: "blocked", unblockDescriptor: { owner: "agent" } },
@@ -399,7 +402,7 @@ test("Check 2 pages through >200 Paperclip issues so large boards cannot hide Ne
     many.push({ id: `pad-${i}`, identifier: `JOSA-${300 + i}`, title: `Pad ${i}`, status: "todo", assigneeAgentId: "agent-1" });
   }
   // Put two Needs-you issues on page 2 (after index 200).
-  many.push({ id: "page2-a", identifier: "JOSA-901", title: "Late item A", status: "blocked", unblockDescriptor: { owner: "board" } });
+  many.push({ id: "page2-a", identifier: "JOSA-901", title: "Late item A", status: "blocked", kvLabels: { needs: "josh" }, unblockDescriptor: { owner: "board" } });
   many.push({ id: "page2-b", identifier: "JOSA-902", title: "Late item B", status: "todo", kvLabels: { needs: "josh" } });
 
   resetFixture({
@@ -566,4 +569,23 @@ test("real ai-rules mail-guard.mjs refuses simulated WA Health send and allows d
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const data = JSON.parse(r.stdout);
   assert.equal(data.checks.wa_health_draft_only.status, "PASS");
+});
+
+test("Check 2 does not count board-owned blocked issues the publisher excludes (formatMorningBrief parity)", async () => {
+  resetFixture({
+    doc: {
+      key: `morning-brief-${TARGET_DATE}`,
+      body: makeBriefBody(0),
+      createdAt: "2026-12-19T23:10:00.000Z",
+    },
+    issues: [
+      { id: "board-a", identifier: "JOSA-700", title: "Board blocked A", status: "blocked", unblockDescriptor: { owner: "board" } },
+      { id: "board-b", identifier: "JOSA-701", title: "Board blocked B", status: "blocked", kvLabels: { owner: "board" } },
+    ],
+  });
+  const r = await runCli(["--date", TARGET_DATE, "--json"]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const data = JSON.parse(r.stdout);
+  assert.equal(data.checks.brief_counts_right.status, "PASS");
+  assert.equal(data.checks.brief_counts_right.liveCount, 0);
 });
