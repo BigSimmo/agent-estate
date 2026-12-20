@@ -1,23 +1,23 @@
 // Auto-filing (plan item F151). Two separate steps, never combined:
 //   1. node auto-file.mjs --inbox <folder> --config <lanes.json> [--out plan.json] [--json]       (writes a plan, moves nothing)
 //   2. node auto-file.mjs --apply --plan plan.json --inbox <folder> --config <lanes.json> [--journal <file.jsonl>]  (moves, with undo log)
-// Moves go through ../file-tidy/safe-file-action.mjs (journal, hash check, never overwrites). After the moves a
-// "<name>.tags.json" sidecar ({tags, lane, noIndex}) is created next to each moved file (create-only) and recorded in
-// "<journal>.sidecars.json". Undo (dry run unless --apply) removes only those unchanged sidecars, then reverses the moves:
+// Each file is published from the exact bytes that were screened, with exclusive create (never a rename of the live
+// source, never an overwrite), then a "<name>.tags.json" sidecar ({tags, lane, noIndex}) is created next to it. The
+// source is removed only if it still hashes to the screened digest; otherwise it is kept in the inbox. Every step is
+// written to a fresh journal (one per apply; an existing journal is refused). Undo (dry run unless --apply) puts each
+// file back from its published copy and removes only unchanged sidecars:
 //   node auto-file.mjs --undo <journal.jsonl> --inbox <folder> --config <lanes.json> [--apply]
 // Exit codes: 0 ok, 1 refused, 2 usage or config error.
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { loadConfig as loadSafeConfig, runPlan, undoJournal } from '../file-tidy/safe-file-action.mjs';
 import { SaveRefusal, planSave } from './save-lib.mjs';
 import { defaultConfigPath, inspectFile, loadLanesConfig, sidecarContent, sidecarOf } from './save-this.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
 const hashFile = file => { try { return sha(readFileSync(file)); } catch { return null; } };
-const sidecarsFile = journal => `${journal}.sidecars.json`;
 
 // Same item for plan and apply. Only files whose contents can be read and checked (source and patient markers) are
 // ever filed. Anything else (PDF, Office, images, unreadable or too-large text) is skipped and never decided by name:
@@ -27,7 +27,7 @@ function itemFor(from, f) {
   const item = { title: path.basename(f, ext), kind: ext.slice(1).toLowerCase(), ext, file: f };
   let check = 'ok';
   const insp = inspectFile(from);
-  if (insp.kind === 'text') { item.text = insp.text; item.sha256 = insp.sha256; } else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text' || insp.kind === 'opaque') check = insp.kind;
+  if (insp.kind === 'text') { item.text = insp.text; item.sha256 = insp.sha256; Object.defineProperty(item, 'bytes', { value: insp.bytes, enumerable: false }); } else if (insp.kind === 'too-large' || insp.kind === 'unreadable-text' || insp.kind === 'opaque') check = insp.kind;
   return { item, check };
 }
 
@@ -61,9 +61,11 @@ export function buildPlan(inbox, lanesConfig, now = () => new Date()) {
 
 // Re-checks everything about a stored plan before any move. One bad entry refuses the whole plan.
 // `inbox` must be passed again by the caller and equal the plan's inbox: the plan file alone is not trusted.
-export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = {}) {
+export function applyPlan(plan, lanesConfig, { inbox, journal, now } = {}) {
   if (!plan || plan.version !== 1 || !Array.isArray(plan.entries) || typeof plan.inbox !== 'string') throw new Error('plan-invalid');
   if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
+  if (typeof journal !== 'string' || !journal) throw new Error('journal-required');
+  if (existsSync(journal)) throw new Error('journal-exists: use a fresh journal for each apply');
   // Compare real paths (symlinks resolved) so a linked inbox or lane root cannot bypass the checks.
   const real = p => { const abs = path.resolve(p); try { return realpathSync(abs); } catch { return abs; } };
   // Real path of the nearest existing ancestor, with the missing tail re-attached (for targets not yet created).
@@ -75,6 +77,7 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
   if (roots.some(r => inside(r, resolvedInbox))) throw new Error('inbox-inside-lane-root');
   const moves = plan.entries.filter(e => e.action === 'move');
   if (!moves.length) throw new Error('nothing-to-move');
+  if (moves.length > 50) throw new Error('too-many-moves: at most 50 per apply');
   const sidecars = [];
   for (const [i, e] of moves.entries()) {
     const bad = r => new Error(`entry-${i}:${r}`);
@@ -108,69 +111,66 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, cfgFile, now } = 
     // The tags sidecar is create-only: an existing one blocks the whole plan before any move.
     try { lstatSync(sidecarOf(got)); throw bad('sidecar-exists'); } catch (x) { if (x.message.endsWith('sidecar-exists')) throw x; }
     const content = sidecarContent(p);
-    sidecars.push({ to: got, sidecar: sidecarOf(got), content, sha256: sha(content) });
+    sidecars.push({ to: got, sidecar: sidecarOf(got), content, sha256: sha(content), bytes: sc.item.bytes });
   }
-  writeFileSync(cfgFile, safeConfigText(plan.inbox, lanesConfig));
-  const safeCfg = loadSafeConfig(cfgFile);
-  // Companion record written BEFORE the moves, so undo can find the sidecars even after a crash.
-  const companion = sidecarsFile(journal);
-  let prior = [];
-  if (existsSync(companion)) { try { prior = JSON.parse(readFileSync(companion, 'utf8')).sidecars ?? []; } catch { throw new Error('sidecars-record-unreadable'); } }
-  const record = s => ({ path: s.sidecar, sha256: s.sha256 });
-  writeFileSync(companion, JSON.stringify({ version: 1, sidecars: [...prior, ...sidecars.map(record)] }, null, 2) + '\n', { mode: 0o600 });
-  const results = runPlan({ actions: moves.map(e => ({ op: 'move', from: e.from, to: e.to })) }, safeCfg, { apply: true, journal, configPath: cfgFile, ...(now ? { now } : {}) });
-  // Bind what was published to what was screened: a source changed between the check and the move is caught here,
-  // and the whole batch is undone before any sidecar is written.
-  const changed = results.some((r, i) => r.status === 'done' && hashFile(moves[i].to) !== moves[i].sha256);
-  if (changed) {
-    const undo = undoJournal(journal, { apply: true, cfg: safeCfg, configPath: cfgFile });
-    const err = new Error(undo.some(u => u.status === 'refused') ? 'source-changed-during-move:undo-incomplete' : 'source-changed-during-move:undone');
-    err.results = results; throw err;
-  }
-  results.forEach((r, i) => {
-    if (r.status !== 'done') return;
-    try { writeFileSync(sidecars[i].sidecar, sidecars[i].content, { flag: 'wx' }); } catch (err) { r.status = 'refused'; r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; }
+  // Publish from the screened snapshot only. Nothing else is read from the source before it lands in a lane.
+  const log = rec => appendFileSync(journal, JSON.stringify(rec) + '\n', { mode: 0o600 });
+  return moves.map((e, i) => {
+    const sc = sidecars[i];
+    const r = { seq: i, status: 'refused' };
+    log({ seq: i, status: 'intent', from: path.resolve(e.from), to: sc.to, sha256: e.sha256, sidecar: sc.sidecar, sidecarSha256: sc.sha256 });
+    try {
+      mkdirSync(path.dirname(sc.to), { recursive: true });
+      writeFileSync(sc.to, sc.bytes, { flag: 'wx' });
+    } catch (err) { r.reason = `publish-failed:${err.code ?? 'error'}`; log({ seq: i, status: 'refused', reason: r.reason }); return r; }
+    try { writeFileSync(sc.sidecar, sc.content, { flag: 'wx' }); } catch (err) { r.reason = `sidecar-write-failed:${err.code ?? 'error'}`; }
+    // The source leaves the inbox only if it still holds exactly the screened bytes.
+    if (hashFile(e.from) === e.sha256) { unlinkSync(e.from); r.sourceRemoved = true; } else { r.sourceRemoved = false; r.reason = r.reason ?? 'source-changed-after-screen: kept in inbox'; }
+    r.status = r.reason?.startsWith('sidecar-write-failed') ? 'refused' : 'done';
+    log({ seq: i, status: r.status, sourceRemoved: r.sourceRemoved, ...(r.reason ? { reason: r.reason } : {}) });
+    return r;
   });
-  return results;
 }
 
-// The move helper's allow-list is derived only from the inbox and the lanes config the caller passes, never from the
-// journal. Apply and undo build it the same way, so undo's config hash matches the one recorded at apply time.
-export function safeConfigText(inbox, lanesConfig) {
-  const allowRoots = [path.resolve(inbox), ...Object.values(lanesConfig.lanes)];
-  return JSON.stringify({ allowRoots, maxActions: 50 }, null, 2) + '\n';
-}
-
-// Deletes only the sidecars recorded by apply, and only if they still hold exactly what was written, then undoes the moves.
+// Puts files back from their published copies, newest first. Works from the journal of one apply only. A published copy
+// that no longer matches its recorded digest is refused; a source path that is occupied is never overwritten.
 export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
   if (typeof inbox !== 'string' || !inbox) throw new Error('inbox-required');
-  const cfgFile = `${journal}.sfa-config.json`;
-  writeFileSync(cfgFile, safeConfigText(inbox, lanesConfig));
-  const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(r => { const a = path.resolve(r); try { return realpathSync(a); } catch { return a; } });
+  const real = p => { const abs = path.resolve(p); try { return realpathSync(abs); } catch { return abs; } };
+  const roots = Object.values(lanesConfig.lanes).filter(r => typeof r === 'string' && r).map(real);
+  const inside = (root, p) => { const rel = path.relative(root, p); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); };
+  let lines;
+  try { lines = readFileSync(journal, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { throw new Error('journal-unreadable'); }
+  const intents = new Map();
+  for (const l of lines) if (l && l.status === 'intent' && Number.isInteger(l.seq)) intents.set(l.seq, l);
+  const resolvedInbox = real(inbox);
   const out = [];
-  // Undo the moves first; sidecars are removed only if every move undo went through, so a refused undo keeps them.
-  const moves = undoJournal(journal, { apply, cfg: loadSafeConfig(cfgFile), configPath: cfgFile });
-  const movesOk = !moves.some(m => m.status === 'refused');
-  const companion = sidecarsFile(journal);
-  if (existsSync(companion)) {
-    let list;
-    try { list = JSON.parse(readFileSync(companion, 'utf8')).sidecars; if (!Array.isArray(list)) throw new Error(); } catch { throw new Error('sidecars-record-unreadable'); }
-    for (const s of list) {
-      const r = { sidecar: typeof s?.path === 'string' ? s.path : null, status: 'planned' };
-      if (!movesOk) { r.status = 'skipped'; r.reason = 'move-undo-incomplete'; out.push(r); continue; }
-      try {
-        if (!s || typeof s.path !== 'string' || !s.path.endsWith('.tags.json')) throw new Error('not-a-sidecar');
-        let st; try { st = lstatSync(s.path); } catch { r.status = 'skipped'; r.reason = 'already-gone'; out.push(r); continue; }
-        if (!st.isFile()) throw new Error('not-a-regular-file');
-        const real = realpathSync(s.path);
-        if (!roots.some(root => { const rel = path.relative(root, real); return rel && !rel.startsWith('..') && !path.isAbsolute(rel); })) throw new Error('outside-lane-roots');
-        if (sha(readFileSync(s.path, 'utf8')) !== s.sha256) { r.status = 'skipped'; r.reason = 'sidecar-changed'; out.push(r); continue; }
-        if (apply) { unlinkSync(s.path); r.status = 'removed'; }
-      } catch (e) { r.status = 'refused'; r.reason = e.message; }
-      out.push(r);
-    }
+  for (const rec of [...intents.values()].sort((x, y) => y.seq - x.seq)) {
+    const r = { seq: rec.seq, status: 'planned' };
+    try {
+      if (typeof rec.from !== 'string' || typeof rec.to !== 'string' || typeof rec.sha256 !== 'string') throw new Error('bad-entry');
+      if (real(path.dirname(rec.from)) !== resolvedInbox) throw new Error('source-not-in-inbox');
+      if (!roots.some(root => inside(root, real(rec.to)))) throw new Error('target-outside-lane-roots');
+      if (rec.sidecar !== sidecarOf(rec.to)) throw new Error('bad-sidecar-path');
+      let st; try { st = lstatSync(rec.to); } catch { r.status = 'skipped'; r.reason = 'already-gone'; out.push(r); continue; }
+      if (!st.isFile()) throw new Error('target-not-regular-file');
+      const bytes = readFileSync(rec.to);
+      if (sha(bytes) !== rec.sha256) throw new Error('target-changed');
+      const restore = !existsSync(rec.from);
+      r.action = restore ? 'restore' : 'remove-copy (source still in inbox)';
+      if (apply) {
+        if (restore) writeFileSync(rec.from, bytes, { flag: 'wx' });
+        unlinkSync(rec.to);
+        r.status = 'undone';
+      }
+      if (typeof rec.sidecar === 'string' && existsSync(rec.sidecar)) {
+        if (sha(readFileSync(rec.sidecar, 'utf8')) !== rec.sidecarSha256) r.sidecar = 'kept: changed';
+        else if (apply) { unlinkSync(rec.sidecar); r.sidecar = 'removed'; } else r.sidecar = 'would remove';
+      }
+    } catch (e) { r.status = 'refused'; r.reason = e.message; }
+    out.push(r);
   }
-  return { sidecars: out, moves };
+  return out;
 }
 
 export function run(argv, env = process.env, out = console.log, err = console.error) {
@@ -186,8 +186,8 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     if (!v.inbox || !v.config) { err('error: --undo takes --inbox <folder> (the same inbox the plan was made from) and --config <lanes.json>'); return 2; }
     try {
       const res = undoApply(v.undo, lanes, { apply: !!v.apply, inbox: v.inbox });
-      out(JSON.stringify({ mode: v.apply ? 'undo' : 'undo-dry-run', sidecars: res.sidecars, moves: res.moves.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
-      return [...res.sidecars, ...res.moves].some(r => r.status === 'refused') ? 1 : 0;
+      out(JSON.stringify({ mode: v.apply ? 'undo' : 'undo-dry-run', results: res }));
+      return res.some(r => r.status === 'refused') ? 1 : 0;
     } catch (e) { err(`refused: ${e.message}`); return 1; }
   }
   if (v.apply) {
@@ -196,8 +196,8 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     try { plan = JSON.parse(readFileSync(v.plan, 'utf8')); } catch { err('error: plan file unreadable'); return 2; }
     const journal = v.journal ?? `${v.plan}.undo.jsonl`;
     try {
-      const res = applyPlan(plan, lanes, { inbox: v.inbox, journal, cfgFile: `${v.plan}.sfa-config.json` });
-      out(JSON.stringify({ mode: 'apply', journal, results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
+      const res = applyPlan(plan, lanes, { inbox: v.inbox, journal });
+      out(JSON.stringify({ mode: 'apply', journal, results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason, sourceRemoved: r.sourceRemoved })) }));
       out(`Undo: node auto-file.mjs --undo ${journal} --inbox <same inbox> --config <lanes.json> --apply`);
       return res.some(r => r.status === 'refused') ? 1 : 0;
     } catch (e) { err(`refused: ${e.message}`); return 1; }

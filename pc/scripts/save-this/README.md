@@ -30,8 +30,8 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
   by hand". There is no bypass flag. Contents are never printed.
   `auto-file.mjs` checks text-type files the same way and skips everything else (other types, unreadable or too-large
   text); nothing is ever filed by name alone. save-this writes the exact bytes it checked (never a fresh copy of the
-  path), and auto-file records each file's sha256 in the plan, refuses a changed hash at apply, and re-hashes after the
-  moves: if any file changed in between, the whole batch is undone before any sidecar is written. Its undo removes sidecars only after every move undo succeeded.
+  path), and auto-file records each file's sha256 in the plan, refuses a changed hash at apply, and publishes each file
+  from the screened snapshot (never by renaming the live source).
 
 ## Config (outside git)
 
@@ -64,22 +64,27 @@ Apply takes a stored plan and the **same `--inbox` again** (it must equal the pl
 inside or equal to any lane root). It re-checks every source (sits directly in the inbox, is a regular file not a symlink
 or folder, same size and mtime), refuses existing targets, re-decides each lane from the file name, and requires `to` to
 match the recomputed target apart from a ` (n)` suffix, so an edited plan cannot move a work file elsewhere. One bad entry refuses the
-whole plan. Moves use `../file-tidy/safe-file-action.mjs` (same volume only, never overwrites, journal written first).
+whole plan, and at most 50 files go per apply. Each file is then **published from the exact screened bytes** with
+exclusive create (never an overwrite, never a rename of the live source), its sidecar is written, and the source is
+removed only if it still hashes to the screened digest (otherwise it stays in the inbox, reported as
+`source-changed-after-screen`). Every step is logged to a **fresh journal** (default `plan.json.undo.jsonl`; an
+existing journal is refused, so one undo never touches another apply's files).
 
 **Content check:** for text-like files in the inbox (same extension list and 5 MB limit as above) the plan reads the content
 and skips the file with reason `possible patient detail` on a marker (or `too large to check for patient detail`). Other
-file types are still decided by file name only, because they stay inside your own Drive. Apply re-reads and re-checks the
-content the same way before any move (`patient-detail-on-recheck`).
+file types are skipped. Apply re-reads and re-checks the content the same way before any move
+(`patient-detail-on-recheck`) and refuses a changed sha256 (`source-content-changed`).
 
-**Sidecars:** after the moves, apply writes `<moved name>.tags.json` (`{"tags":[...],"lane":"...","noIndex":true|false}`,
+**Sidecars:** after each file is published, apply writes `<moved name>.tags.json` (`{"tags":[...],"lane":"...","noIndex":true|false}`,
 so WA Health files carry `noIndex: true`) next to every moved file. It is create-only: if one already exists apply refuses
-the whole plan before moving anything (`sidecar-exists`), and plan avoids names whose sidecar exists. The sidecar paths
-and content hashes are recorded in `<journal>.sidecars.json` before the moves start.
+the whole plan before moving anything (`sidecar-exists`), and plan avoids names whose sidecar exists. The sidecar path
+and its hash are recorded in the journal.
 
 **Undo** (a dry run unless `--apply` is given):
-`node auto-file.mjs --undo plan.json.undo.jsonl --inbox <same inbox> --config <lanes.json> --apply` (the move allow-list is rebuilt from the inbox and lanes config you pass, never read from the journal; a changed lanes config is refused)
-It deletes only the recorded sidecars that still hold exactly what was written (an edited one is left alone and reported as
-`sidecar-changed`), then reverses the moves with the same journal logic as `safe-file-action.mjs undo`.
+`node auto-file.mjs --undo plan.json.undo.jsonl --inbox <same inbox> --config <lanes.json> --apply` (`--config` is required)
+Newest first, it checks each source path is directly in the inbox and each published copy is inside a lane root and
+still matches its recorded sha256 (else `target-changed`, left alone). It writes the copy back to the source path if
+that path is free (never overwriting), removes the copy, and removes the sidecar only if unchanged (an edited one is kept).
 
 ## Cloud agents with only a Drive connector
 

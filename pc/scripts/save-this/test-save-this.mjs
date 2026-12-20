@@ -399,7 +399,8 @@ test('auto-file apply writes tags sidecars (noIndex true for WA Health); undo re
   const ban = planned.find(e => e.from.endsWith('banana bread recipe.txt'));
   assert.equal(JSON.parse(readFileSync(`${ban.to}.tags.json`, 'utf8')).noIndex, false);
   const journal = `${s.plan}.undo.jsonl`;
-  assert.ok(existsSync(`${journal}.sidecars.json`));
+  assert.ok(!existsSync(`${journal}.sidecars.json`)); // sidecar digests live in the journal itself now
+  assert.match(readFileSync(journal, 'utf8'), /"sidecarSha256":"[0-9a-f]{64}"/);
   // a sidecar edited since apply is left alone
   writeFileSync(`${ban.to}.tags.json`, '{"edited":true}');
   const cfgArg = ['--config', s.cfg, '--inbox', s.inbox];
@@ -454,7 +455,7 @@ test('UTF-16 text (with byte-order mark) is decoded and checked; unreadable text
   assert.equal(nul.action, 'skip'); assert.match(nul.reason, /could not be read/);
 });
 
-test('auto-file undo: a refused move undo keeps the sidecars; a malformed sidecar record entry is refused, not thrown', () => {
+test('auto-file undo: a published copy edited since apply is refused on undo and its sidecar kept; a malformed journal is refused, not thrown', () => {
   const s = inboxSetup();
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
@@ -462,24 +463,99 @@ test('auto-file undo: a refused move undo keeps the sidecars; a malformed sideca
   const journal = `${s.plan}.undo.jsonl`;
   const ban = planned.find(e => e.from.endsWith('banana bread recipe.txt'));
   writeFileSync(ban.to, 'changed since move');
-  cli(AUTO, ['--undo', journal, '--apply', '--config', s.cfg, '--inbox', s.inbox], s.env);
-  for (const e of planned) assert.ok(existsSync(`${e.to}.tags.json`) || !existsSync(e.to), e.to);
-  assert.ok(existsSync(`${ban.to}.tags.json`));
-  const rec = JSON.parse(readFileSync(`${journal}.sidecars.json`, 'utf8')); rec.sidecars.unshift(null);
-  writeFileSync(`${journal}.sidecars.json`, JSON.stringify(rec));
-  const r = cli(AUTO, ['--undo', journal, '--config', s.cfg, '--inbox', s.inbox, '--json'], s.env);
-  assert.ok(!/TypeError/.test(r.stderr), r.stderr);
+  const cfgArg = ['--config', s.cfg, '--inbox', s.inbox];
+  const u = cli(AUTO, ['--undo', journal, '--apply', ...cfgArg], s.env);
+  assert.equal(u.status, 1, u.stdout + u.stderr);
+  const out = JSON.parse(u.stdout.split('\n')[0]);
+  const refused = out.results.filter(r => r.status === 'refused');
+  assert.equal(refused.length, 1); assert.equal(refused[0].reason, 'target-changed');
+  assert.equal(readFileSync(ban.to, 'utf8'), 'changed since move');
+  assert.ok(existsSync(`${ban.to}.tags.json`)); assert.ok(!existsSync(ban.from));
+  for (const e of planned.filter(x => x !== ban)) { assert.ok(!existsSync(e.to)); assert.ok(existsSync(e.from)); }
+  // malformed journal records: refused (exit 1), never a crash
+  const lines = readFileSync(journal, 'utf8').split('\n').filter(Boolean);
+  const bad = join(s.root, 'bad.jsonl');
+  writeFileSync(bad, [...lines, 'null', JSON.stringify({ seq: 99, status: 'intent', from: ban.from, to: 5, sha256: 'x' })].join('\n') + '\n');
+  const r = cli(AUTO, ['--undo', bad, ...cfgArg], s.env);
+  assert.ok(!/TypeError|at .*\.mjs/.test(r.stderr), r.stderr);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const res = JSON.parse(r.stdout.split('\n')[0]).results;
+  assert.equal(res.find(x => x.seq === 99).reason, 'bad-entry');
+  assert.equal(res.find(x => x.seq === 99).status, 'refused');
+  // an unparseable journal is refused outright
+  const junk = join(s.root, 'junk.jsonl'); writeFileSync(junk, '{not json\n');
+  refusedWith(cli(AUTO, ['--undo', junk, ...cfgArg], s.env), /journal-unreadable/);
 });
 
-test('auto-file undo: a lanes config changed since apply is refused and nothing moves back', () => {
+test('auto-file undo: a lanes config whose roots do not contain the target is refused and nothing moves back', () => {
   const s = inboxSetup();
   cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
   assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
   const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
-  const cfg = JSON.parse(readFileSync(s.cfg, 'utf8')); cfg.lanes.system = join(s.root, 'somewhere-else');
+  const cfg = JSON.parse(readFileSync(s.cfg, 'utf8'));
+  for (const l of Object.keys(cfg.lanes)) cfg.lanes[l] = join(s.root, 'somewhere-else', l);
   writeFileSync(s.cfg, JSON.stringify(cfg));
-  refusedWith(cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env), /config-changed-since-journal/);
-  for (const e of planned) assert.ok(existsSync(e.to));
+  const r = cli(AUTO, ['--undo', `${s.plan}.undo.jsonl`, '--config', s.cfg, '--inbox', s.inbox, '--apply'], s.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const res = JSON.parse(r.stdout.split('\n')[0]).results;
+  assert.equal(res.length, planned.length);
+  for (const x of res) { assert.equal(x.status, 'refused'); assert.equal(x.reason, 'target-outside-lane-roots'); }
+  for (const e of planned) { assert.ok(existsSync(e.to)); assert.ok(!existsSync(e.from)); }
+});
+
+test('auto-file apply: published bytes equal the screened bytes; a source changed after planning is refused before anything is published', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const planned = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  const hashes = planned.map(e => [e.to, e.sha256]);
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  for (const [to, h] of hashes) assert.equal(createHash('sha256').update(readFileSync(to)).digest('hex'), h);
+  // second case: fresh inbox, one source rewritten (different size) after planning
+  const t = inboxSetup();
+  cli(AUTO, ['--inbox', t.inbox, '--out', t.plan], t.env);
+  const tp = JSON.parse(readFileSync(t.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  const ban = tp.find(e => e.from.endsWith('banana bread recipe.txt'));
+  writeFileSync(ban.from, 'something else entirely');
+  const plan = JSON.parse(readFileSync(t.plan, 'utf8'));
+  for (const x of plan.entries) if (x.from === ban.from) { x.size = statSync(ban.from).size; x.mtimeMs = statSync(ban.from).mtimeMs; }
+  writeFileSync(t.plan, JSON.stringify(plan));
+  refusedWith(cli(AUTO, applyArgs(t), t.env), /source-content-changed/);
+  for (const e of tp) assert.ok(!existsSync(e.to) && existsSync(e.from));
+  assert.deepEqual(files(...Object.values(t.lanes)), []);
+  const j = `${t.plan}.undo.jsonl`;
+  assert.ok(!existsSync(j) || !/"status":"done"/.test(readFileSync(j, 'utf8')));
+});
+
+test('auto-file apply: an existing journal is refused and the first apply stays in place', () => {
+  const s = inboxSetup();
+  const journal = join(s.root, 'one.jsonl');
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const first = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  assert.equal(cli(AUTO, [...applyArgs(s), '--journal', journal], s.env).status, 0);
+  const before = readFileSync(journal, 'utf8');
+  writeFileSync(join(s.inbox, 'sourdough recipe.txt'), 'GGG');
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const second = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  assert.ok(second.length >= 1);
+  refusedWith(cli(AUTO, [...applyArgs(s), '--journal', journal], s.env), /journal-exists/);
+  assert.equal(readFileSync(journal, 'utf8'), before);
+  for (const e of first) assert.ok(existsSync(e.to) && existsSync(`${e.to}.tags.json`) && !existsSync(e.from));
+  for (const e of second) assert.ok(existsSync(e.from) && !existsSync(e.to));
+});
+
+test('auto-file apply: a refused second apply with a fresh journal leaves the first apply in place', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const first = JSON.parse(readFileSync(s.plan, 'utf8')).entries.filter(e => e.action === 'move');
+  assert.equal(cli(AUTO, [...applyArgs(s), '--journal', join(s.root, 'a.jsonl')], s.env).status, 0);
+  writeFileSync(join(s.inbox, 'sourdough recipe.txt'), 'GGG');
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const plan = rewrite(s, p => { p.entries.find(e => e.action === 'move' && e.from.endsWith('sourdough recipe.txt')).lane = 'work'; });
+  const src = plan.entries.find(e => e.from.endsWith('sourdough recipe.txt')).from;
+  const r = cli(AUTO, [...applyArgs(s), '--journal', join(s.root, 'b.jsonl')], s.env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(existsSync(src));
+  for (const e of first) assert.ok(existsSync(e.to) && existsSync(`${e.to}.tags.json`) && !existsSync(e.from));
 });
 
 test('auto-file plan skips a benign-named opaque file; apply refuses a hand-edited plan that moves it', () => {
