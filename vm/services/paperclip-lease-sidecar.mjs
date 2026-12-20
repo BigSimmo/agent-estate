@@ -512,7 +512,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
     maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
-    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
+    // openclaw-local jobs at once. Env PAPERCLIP_OPENCLAW_LOCAL_WIP (whole number >= 1) overrides the default of 1.
+    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ??
+      (Number.isInteger(Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP)) && Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) >= 1
+        ? Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) : 1),
     maxRepoWip: userOptions.maxRepoWip ?? 1,
     candidateRecheckMs: userOptions.candidateRecheckMs ?? 5000,
     // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
