@@ -13,6 +13,7 @@ Credentials and renewals are shown as counts only.
 | Claude.ai | - | not checked |
 | claude-cli | - | not checked |
 | claude-desktop | - | not checked |
+| claude-duet | - | not checked |
 | codex | - | not checked |
 | Codex Cloud | - | not checked |
 | Command Code CLI | - | not checked |
