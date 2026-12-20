@@ -39,6 +39,14 @@
    "repo": "ai-rules",
    "path": "remote-copies.md",
    "kind": "guide"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/rules-digest.md",
+   "kind": "runbook",
+   "watches": [
+    "vm/services/paperclip-rules-digest.mjs"
+   ]
   }
  ]
 }
