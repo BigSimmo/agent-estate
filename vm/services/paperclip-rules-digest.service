@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish the current shared rules to the Paperclip shared-rules document
+# Runs after the rules pull so it publishes what was just installed.
+After=network-online.target ai-rules-cloud-pull.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-rules-digest.mjs
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

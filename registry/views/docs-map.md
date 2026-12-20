@@ -222,6 +222,7 @@ How a rule change reaches every installed copy (PC sync, cloud pull, SOUL.md, ca
 - [ai-rules/docs/cloud-rules-sync.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/cloud-rules-sync.md) - runbook (describes: `cloud`, `scripts/cloud-rules-pull.sh`)
 - [ai-rules/MAINTENANCE.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/MAINTENANCE.md) - runbook (describes: `check-rules-freshness.py`, `daily-rules-check.ps1`, `adapter-manifest.json`)
 - [ai-rules/remote-copies.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/remote-copies.md) - guide
+- [agent-estate/docs/rules-digest.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/rules-digest.md) - runbook (describes: `vm/services/paperclip-rules-digest.mjs`)
 
 ## Shared skills
 <a id="skills"></a>
