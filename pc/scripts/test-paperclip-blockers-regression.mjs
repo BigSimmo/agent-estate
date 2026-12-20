@@ -27,7 +27,21 @@ test("run-claude-desktop.mjs --check and --dry-run return valid JSON", () => {
   assert.equal(dryJson.mode, "interactive_mcp");
 });
 
+function snapshotActiveRuns() {
+  const out = new Set();
+  if (!existsSync(ACTIVE_RUNS_ROOT)) return out;
+  for (const entry of readdirSync(ACTIVE_RUNS_ROOT)) {
+    const sub = path.join(ACTIVE_RUNS_ROOT, entry);
+    if (!existsSync(sub)) continue;
+    for (const f of readdirSync(sub)) {
+      if (f.endsWith(".json")) out.add(path.join(sub, f));
+    }
+  }
+  return out;
+}
+
 test("run-hermes-local.mjs --dry-run returns expected config and leaves no active-runs files", () => {
+  const before = snapshotActiveRuns();
   const dryOut = execFileSync(process.execPath, [HERMES_LOCAL_ADAPTER, "--dry-run", "--prompt", "test"], {
     encoding: "utf8",
   }).trim();
@@ -37,16 +51,9 @@ test("run-hermes-local.mjs --dry-run returns expected config and leaves no activ
   assert.equal(dryJson.shell, false);
   assert.equal(dryJson.windowsHide, true);
 
-  if (existsSync(ACTIVE_RUNS_ROOT)) {
-    const entries = readdirSync(ACTIVE_RUNS_ROOT);
-    for (const entry of entries) {
-      const sub = path.join(ACTIVE_RUNS_ROOT, entry);
-      if (existsSync(sub)) {
-        const files = readdirSync(sub).filter((f) => f.endsWith(".json"));
-        assert.equal(files.length, 0, `Expected no leftover active-run files in ${sub}`);
-      }
-    }
-  }
+  const after = snapshotActiveRuns();
+  const created = [...after].filter((p) => !before.has(p));
+  assert.equal(created.length, 0, `Expected --dry-run to create no active-run files, found: ${created.join(", ")}`);
 });
 
 test("launch-paperclip-mcp.mjs dynamic runId resolves newest live PID, prunes dead PIDs, and respects static override", () => {

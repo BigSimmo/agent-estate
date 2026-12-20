@@ -5,6 +5,7 @@ import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -76,6 +77,7 @@ function resolveClaudeExe() {
 const DEFAULT_CLAUDE_MODEL = "sonnet";
 // Preserve JOSA-636 installed routing for review and read-only tasks.
 const LIGHT_CLAUDE_MODEL = "haiku";
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -163,7 +165,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: claudeExe,
       args: buildClaudeArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-claude",
@@ -271,13 +273,25 @@ if (!isPaperclipMode) {
   const sessionId = selectsSession ? undefined : randomUUID();
   const cliArgs = sessionId ? ["--session-id", sessionId, ...forwardedArgs] : forwardedArgs;
   const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
-  const res = await execChecked({
-    executable: claudeExe,
-    args: buildClaudeArgs(prompt, cliArgs),
-    env: childEnv,
-    cwd: brief.projectCwd,
-    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
+    runStartedAtMs: brief.runStartedAtMs,
   });
+  const res = timeoutBudget.preExpired
+    ? {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-claude] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      }
+    : await execChecked({
+        executable: claudeExe,
+        args: buildClaudeArgs(prompt, cliArgs),
+        env: childEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: timeoutBudget.timeoutMs,
+        allowEnvTimeoutOverride: false,
+      });
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,

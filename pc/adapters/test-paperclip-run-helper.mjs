@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import { computeRemainingRunTimeoutMs, execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
 const RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
 const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
-import { evaluateOpenClawOutput } from "./run-openclaw.mjs";
+import { evaluateOpenClawOutput, resolveOpenClawRunBudgets } from "./run-openclaw.mjs";
 const STEP = "[PROOF] command=node --test fixture.mjs exit_code=0";
 const PROOF = `${STEP} scope=assignment`;
 const partial = "Dry run passed. Production rollout remains outstanding.";
@@ -1107,3 +1107,191 @@ for (const status of [403, 409, 500, 502]) {
     }
   });
 }
+
+async function withRunBudgetMock(handler, fn) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const parsedBody = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, body: parsedBody });
+      const reply = handler(req.method, req.url, parsedBody);
+      res.statusCode = reply.status ?? 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(reply.body ?? null));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseEnv = {
+    PAPERCLIP_API_URL: `http://127.0.0.1:${addr.port}`,
+    PAPERCLIP_API_KEY: "mock-key",
+    PAPERCLIP_COMPANY_ID: "comp-w2",
+    PAPERCLIP_AGENT_ID: "ag-w2",
+    PAPERCLIP_RUN_ID: "run-w2",
+    PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+  };
+  const prevEnv = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    prevEnv[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    await fn(requests, baseEnv);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("computeRemainingRunTimeoutMs clamps env inflation and subtracts server queue delay", () => {
+  const nowMs = Date.parse("2026-12-16T05:00:00.000Z");
+
+  // pc-worker sets 1740s for 1800s agents; must never stretch an 850s adapter cap.
+  const unqueuedCloud = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 850_000,
+    runStartedAtMs: nowMs - 5_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(unqueuedCloud.preExpired, false);
+  assert.equal(unqueuedCloud.timeoutMs, 850_000);
+
+  // Queue delay 685s on 3600s run (0bfb231c shape) leaves 3600 - 685 - 120 = 2795s.
+  const queuedClaude = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 3_480_000,
+    runStartedAtMs: nowMs - 685_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "3540000" },
+    nowMs,
+  });
+  assert.equal(queuedClaude.preExpired, false);
+  assert.equal(queuedClaude.timeoutMs, 2_795_000);
+
+  // Queue delay leaving < minTimeoutMs before server ceiling - 120s margin marks preExpired.
+  const exhausted = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 3_480_000,
+    runStartedAtMs: nowMs - 3_500_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "3540000" },
+    nowMs,
+  });
+  assert.equal(exhausted.preExpired, true);
+  assert.equal(exhausted.timeoutMs, 0);
+});
+
+test("resolvePaperclipTaskBrief fetches runStartedAtMs even when PAPERCLIP_ISSUE_ID and PAPERCLIP_WAKE_REASON are set", async () => {
+  const issueId = "iss-w2-brief";
+  const startedAtIso = "2026-12-16T04:50:00.000Z";
+  const issue = {
+    id: issueId,
+    identifier: "JOSA-799",
+    companyId: "comp-w2",
+    assigneeAgentId: "ag-w2",
+    status: "in_progress",
+    executionRunId: "run-w2",
+    title: "Check timings",
+    description: "Do check",
+  };
+  await withRunBudgetMock((method, url) => {
+    if (method === "GET" && url === "/api/heartbeat-runs/run-w2") {
+      return { body: { id: "run-w2", startedAt: startedAtIso, contextSnapshot: { issueId, wakeReason: "issue_assigned" } } };
+    }
+    if (method === "GET" && url === `/api/issues/${issueId}`) return { body: issue };
+    if (url.includes("/comments?")) return { body: [] };
+    if (url.includes("/documents")) return { body: [] };
+    return { status: 404, body: {} };
+  }, async () => {
+    const prevIssue = process.env.PAPERCLIP_ISSUE_ID;
+    const prevWake = process.env.PAPERCLIP_WAKE_REASON;
+    const prevPrompt = process.env.PAPERCLIP_PROMPT;
+    process.env.PAPERCLIP_ISSUE_ID = issueId;
+    process.env.PAPERCLIP_WAKE_REASON = "issue_assigned";
+    delete process.env.PAPERCLIP_PROMPT;
+    try {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+      assert.equal(brief.runStartedAtMs, Date.parse(startedAtIso));
+    } finally {
+      if (prevIssue === undefined) delete process.env.PAPERCLIP_ISSUE_ID;
+      else process.env.PAPERCLIP_ISSUE_ID = prevIssue;
+      if (prevWake === undefined) delete process.env.PAPERCLIP_WAKE_REASON;
+      else process.env.PAPERCLIP_WAKE_REASON = prevWake;
+      if (prevPrompt !== undefined) process.env.PAPERCLIP_PROMPT = prevPrompt;
+    }
+  });
+});
+
+test("execChecked clamps PAPERCLIP_WRAPPER_TIMEOUT_MS above default and settles promptly on timeout with grandchild", async () => {
+  const prevTimeout = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+  process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = "5000";
+  const started = Date.now();
+  try {
+    const res = await execChecked({
+      executable: process.execPath,
+      args: [
+        "-e",
+        "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'inherit' }); setTimeout(() => {}, 30000);",
+      ],
+      defaultTimeoutMs: 150,
+      graceMs: 100,
+      streamOutput: false,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.timedOut, true);
+    assert.equal(res.exitCode, 124);
+    assert.ok(elapsed < 6_000, `Expected fast timeout settle, took ${elapsed}ms`);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+    else process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = prevTimeout;
+  }
+});
+
+test("resolveOpenClawRunBudgets enforces the 840s cap and shrinks the wait under queue delay", () => {
+  const nowMs = Date.parse("2026-12-16T05:30:00.000Z");
+
+  // Unqueued with the 1740s lease env override stays at 840s / 780s.
+  const ocNormal = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocNormal.preExpired, false);
+  assert.equal(ocNormal.wrapperTimeoutMs, 840_000);
+  assert.equal(ocNormal.waitSeconds, 780);
+
+  // 6ed7e91b shape: 1188s queue wait on 1800s run -> 492s timeout, 432s wait.
+  const ocQueued = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 1_188_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocQueued.preExpired, false);
+  assert.equal(ocQueued.wrapperTimeoutMs, 492_000);
+  assert.equal(ocQueued.waitSeconds, 432);
+
+  // Queued past the safety margin: nothing is dispatched.
+  const ocExpired = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 1_790_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocExpired.preExpired, true);
+  assert.equal(ocExpired.waitSeconds, 0);
+});
+
+test("a queued run with a fresh lease keeps its budget (JOSA-996)", () => {
+  const nowMs = Date.parse("2026-12-16T05:30:00.000Z");
+  const budget = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 800_000,
+    env: { PAPERCLIP_LEASE_STARTED_AT: new Date(nowMs - 5_000).toISOString() },
+    nowMs,
+  });
+  assert.equal(budget.preExpired, false);
+  assert.ok(budget.wrapperTimeoutMs > 700_000);
+});

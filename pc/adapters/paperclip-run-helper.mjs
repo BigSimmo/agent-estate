@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { computeRemainingRunTimeoutMs, resolveTimeoutMs } from "./run-budget.mjs";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -664,13 +665,8 @@ export function parseWrapperArgs(argv = process.argv.slice(2)) {
   return out;
 }
 
-function resolveTimeoutMs(defaultTimeoutMs, allowEnvTimeoutOverride = true) {
-  if (!allowEnvTimeoutOverride) return defaultTimeoutMs;
-  const raw = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
-  if (!raw) return defaultTimeoutMs;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultTimeoutMs;
-}
+// JOSA-996: one shared budget clock that starts at the lease grant.
+export { computeRemainingRunTimeoutMs };
 
 function resolveExecutablePath(executable, env = process.env) {
   const candidate = String(executable || "").trim();
@@ -703,7 +699,10 @@ function resolveExecutablePath(executable, env = process.env) {
 function forceKillWindowsTree(pid) {
   if (process.platform !== "win32" || !pid || pid <= 0) return;
   try {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    const sysRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+    const fullTaskkill = path.join(sysRoot, "System32", "taskkill.exe");
+    const cmd = existsSync(fullTaskkill) ? fullTaskkill : "taskkill.exe";
+    execFile(cmd, ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
   } catch {
     // Best-effort cleanup.
   }
@@ -759,6 +758,7 @@ export async function execChecked({
     let timedOut = false;
     let settled = false;
     let forceKillTimer = null;
+    let hardSettleTimer = null;
     let postExitTimer = null;
 
     child.stdout?.on("data", (chunk) => {
@@ -799,12 +799,22 @@ export async function execChecked({
         }
       }, graceMs);
       forceKillTimer.unref?.();
+      hardSettleTimer = setTimeout(() => {
+        if (settled) return;
+        if (process.platform === "win32") {
+          forceKillWindowsTree(child.pid);
+        }
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish(buildResult(child.exitCode, child.signalCode));
+      }, graceMs + 3000);
     }, timeoutMs);
     timeoutTimer.unref?.();
 
     const clearTimers = () => {
       clearTimeout(timeoutTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
       if (postExitTimer) clearTimeout(postExitTimer);
     };
 
@@ -1079,23 +1089,33 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
   let wakeReason = envWakeReason;
   let wakeCommentId = "";
   let retryOfRunId = "";
+  const envRunStartedAt = Date.parse(String(process.env.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
+  let runStartedAtMs = Number.isFinite(envRunStartedAt) ? envRunStartedAt : null;
 
-  if (runId && (!targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE)) {
+  const needsRunContext = !targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE;
+  const needsRunStart = runStartedAtMs === null && !process.env.PAPERCLIP_LEASE_STARTED_AT;
+  if (runId && (needsRunContext || needsRunStart)) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
-      const snap =
-        runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
-          ? runRes.body.contextSnapshot
-          : {};
-      if (!targetIssueId) {
-        targetIssueId = String(snap.issueId || snap.taskId || "").trim();
+      const parsedRunStart = Date.parse(String(runRes.body.startedAt || runRes.body.createdAt || "").trim());
+      if (Number.isFinite(parsedRunStart)) {
+        runStartedAtMs = parsedRunStart;
       }
-      if (!wakeReason) {
-        wakeReason = String(snap.wakeReason || "").trim();
-      }
-      retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
-      if (!wakeCommentId) {
-        wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+      if (needsRunContext) {
+        const snap =
+          runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
+            ? runRes.body.contextSnapshot
+            : {};
+        if (!targetIssueId) {
+          targetIssueId = String(snap.issueId || snap.taskId || "").trim();
+        }
+        if (!wakeReason) {
+          wakeReason = String(snap.wakeReason || "").trim();
+        }
+        retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
+        if (!wakeCommentId) {
+          wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+        }
       }
     }
   }
@@ -1303,6 +1323,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     projectCwd,
     projectName,
     wakeReason,
+    runStartedAtMs,
   };
 }
 
