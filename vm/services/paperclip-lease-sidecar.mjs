@@ -482,6 +482,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
     maxRepoWip: userOptions.maxRepoWip ?? 1,
+    // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
+    // independent tasks, so allow two at once by default. Repo (one per checkout) and issue (one per task)
+    // limits still apply on their own.
+    maxProjectWip: userOptions.maxProjectWip ?? (Number(process.env.PAPERCLIP_PROJECT_WIP) > 0 ? Number(process.env.PAPERCLIP_PROJECT_WIP) : 2),
     nowFn: userOptions.nowFn ?? (() => Date.now()),
     // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
     // shim), the shim registers it here, and the PC worker executes it with that run's identity.
@@ -869,6 +873,20 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return { ok: false, reason: 'wip_openclaw_local_limit' };
       }
     }
+    if (candidate.workspaceKnown) {
+      // Remote runs read the project's workspace, so `repo` is the real repo or folder fingerprint (or null when
+      // the project has neither). Same-resource jobs still run one at a time, and so does a job beside an older
+      // todo/wakeup/reconciled lease in the same project, whose folder is unknown. Otherwise up to
+      // maxProjectWip jobs from one project may run at once (Agent Ops holds many independent tasks).
+      const sameProject = candidate.projectId ? active.filter((l) => l.projectId === candidate.projectId) : [];
+      if (sameProject.some((l) => l.kind !== 'remote_run')) return { ok: false, reason: 'wip_repo_limit' };
+      if (candidate.repo) {
+        const repoCount = active.filter((l) => l.repo === candidate.repo).length;
+        if (repoCount >= opts.maxRepoWip) return { ok: false, reason: 'wip_repo_limit' };
+      }
+      if (sameProject.length >= opts.maxProjectWip) return { ok: false, reason: 'wip_project_limit' };
+      return { ok: true };
+    }
     const repoKey = candidate.repo || candidate.projectId || null;
     if (repoKey) {
       const repoCount = active.filter((l) => (l.repo || l.projectId) === repoKey).length;
@@ -1054,12 +1072,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
         expireQueued(rec, claimedAt);
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
         const projectId = issue.projectId;
-        const repo = issue.project?.primaryWorkspace?.repoUrl?.replace(/\.git\/?$|\/$/i, '').toLowerCase();
-        // Store a stable resource fingerprint, never a remote URL or environment.
-        const resource = repo ? sha(repo) : null;
+        const ws = issue.project?.primaryWorkspace;
+        const repo = ws?.repoUrl?.replace(/\.git\/?$|\/$/i, '').toLowerCase();
+        // A project with a workspace folder but no repo URL still shares one folder, so the folder is
+        // the resource (one job at a time), just like a repo.
+        const folder = [ws?.metadata?.pcCwd, ws?.cwd].find((v) => typeof v === 'string' && v.trim());
+        // Store a stable resource fingerprint, never a remote URL, path or environment.
+        const resource = repo ? sha(repo) : folder ? sha(`cwd:${folder.trim().replace(/[\\/]+$/, '').toLowerCase()}`) : null;
         if (store.hasActiveIssueLease(issue.id, claimedAt) ||
-            store.getActiveLeases(claimedAt).some(l => l.projectId === projectId) ||
-            !canClaimUnderWip({projectId, repo:resource, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt, profile).ok) continue;
+            !canClaimUnderWip({projectId, repo:resource, workspaceKnown:true, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt, profile).ok) continue;
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,

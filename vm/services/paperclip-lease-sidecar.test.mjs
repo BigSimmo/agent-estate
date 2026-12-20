@@ -86,6 +86,8 @@ const workerKeys = {
 // Agent ids are the slugs, so the roster maps each id to itself.
 const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
 const registeredRuns = new Map();
+// Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
+const runProjects = new Map();
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
@@ -100,8 +102,12 @@ async function withFakePaperclip(fn, beforeIssueReply) {
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
-          body = { id: issueId, identifier: issueId, projectId: `project-${runId}`, status: 'in_progress',
-            assigneeAgentId: slug, executionRunId: runId };
+          const proj = runProjects.get(runId);
+          body = { id: issueId, identifier: issueId, projectId: proj?.projectId ?? `project-${runId}`, status: 'in_progress',
+            assigneeAgentId: slug, executionRunId: runId,
+            ...(proj?.repoUrl || proj?.cwd
+              ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
+              : {}) };
           if (beforeIssueReply) body = await beforeIssueReply(body, runId);
         }
       }
@@ -119,6 +125,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
 
 async function withSidecar(options, fn) {
   registeredRuns.clear();
+  runProjects.clear();
   return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
 }
 
@@ -1434,4 +1441,50 @@ test('legacy consume hold survives a restart without recording consumption', asy
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('one project runs two PC jobs at once by default; the third waits on the project limit', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['p1', 'p2', 'p3']) {
+      runProjects.set(runId, { projectId: 'agent-ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'p1');
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'p2');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('the repo limit still allows one job per repo inside a project', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('q1', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/one.git' });
+    runProjects.set('q2', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/one' });
+    runProjects.set('q3', { projectId: 'agent-ops', repoUrl: 'https://github.com/example/two' });
+    for (const runId of ['q1', 'q2', 'q3']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    const first = (await poll(call, 'agent-key')).json.lease;
+    const second = (await poll(call, 'agent-key')).json.lease;
+    assert.deepEqual([first.runId, second.runId], ['q1', 'q3']);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('maxProjectWip 1 restores one job per project', async () => {
+  await withSidecar({ maxPcGlobalWip: 5, maxProjectWip: 1 }, async (call) => {
+    for (const runId of ['s1', 's2']) {
+      runProjects.set(runId, { projectId: 'agent-ops' });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 's1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a project workspace folder without a repo URL still allows one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('w1', { projectId: 'agent-ops', cwd: '/srv/ws', pcCwd: 'C:\\Work\\Ops' });
+    runProjects.set('w2', { projectId: 'agent-ops', cwd: '/srv/other', pcCwd: 'c:\\work\\ops\\' });
+    for (const runId of ['w1', 'w2']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'w1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
 });
