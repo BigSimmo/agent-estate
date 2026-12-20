@@ -1,0 +1,26 @@
+{
+  "workRoot": "X:\\RestoreDrills",
+  "vault": {
+    "hubUrl": "http://127.0.0.1:9999/agentvault",
+    "hubHealthUrl": "http://127.0.0.1:9999/health",
+    "launcher": "X:\\example\\launch-agentvault.mjs",
+    "launcherEnv": { "AGENTVAULT_AUTH": "service", "AGENTVAULT_OP_PATH": "X:\\example\\op.exe" }
+  },
+  "r2Env": {
+    "R2_ENDPOINT_URL": { "item": "example-r2-item", "field": "hostname", "vault": "example-vault" },
+    "AWS_ACCESS_KEY_ID": { "item": "example-r2-item", "field": "username", "vault": "example-vault" },
+    "AWS_SECRET_ACCESS_KEY": { "item": "example-r2-item", "field": "credential", "vault": "example-vault" }
+  },
+  "keys": {
+    "DRILL_AGE_IDENTITY": { "item": "example-age-item", "vault": "example-vault" },
+    "DRILL_OCENC_PRIVATE_KEY": { "item": "example-rsa-item", "vault": "example-vault" },
+    "DRILL_BROWSERNODE_PASSPHRASE": { "item": "example-passphrase-item", "vault": "example-vault" }
+  },
+  "sources": {
+    "paperclip": { "type": "r2", "bucket": "example-bucket", "prefix": "daily/", "offPc": true },
+    "hermes": { "type": "r2", "bucket": "example-bucket", "prefix": "hermes/", "offPc": true },
+    "openclaw": { "type": "dated-folders", "dir": "X:\\Drive\\Backups", "offPc": true },
+    "wardflow": { "type": "folder", "dir": "X:\\Drive\\Backups\\Ward Flow", "offPc": true },
+    "browsernode": { "type": "folder", "dir": "X:\\Backups\\browser-node", "offPc": false }
+  }
+}
