@@ -62,6 +62,34 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(out, [])
 
 
+    def test_fork_pr_with_same_branch_name_is_ignored(self):
+        fork_open = pr("feat-a", 20, state="open", merged=None)
+        fork_open["head"]["repo"] = {"full_name": "someone/agent-estate"}
+        ours = pr("feat-a", 7)
+        ours["head"]["repo"] = {"full_name": "BigSimmo/agent-estate"}
+        out, _ = ac.branch_candidates([{"name": "feat-a"}], [fork_open, ours], AS_OF, repo="BigSimmo/agent-estate")
+        self.assertEqual([b["pr"] for b in out], [7])
+        # a fork-only PR means no PR of ours for that branch
+        out, skipped = ac.branch_candidates([{"name": "feat-a"}], [fork_open], AS_OF, repo="BigSimmo/agent-estate")
+        self.assertEqual(out, [])
+        self.assertEqual(skipped[0]["reason"], "no pull request")
+
+    def test_deleted_fork_head_repo_is_ignored(self):
+        gone = pr("b", 3)
+        gone["head"]["repo"] = None
+        out, _ = ac.branch_candidates([{"name": "b"}], [gone], AS_OF, repo="BigSimmo/agent-estate")
+        self.assertEqual(out, [])
+
+    def test_unreadable_tip_date_blocks_when_field_present(self):
+        out, skipped = ac.branch_candidates([{"name": "b", "lastCommitDate": None}], [pr("b", 1)], AS_OF)
+        self.assertEqual(out, [])
+        self.assertEqual(skipped[0]["reason"], "no usable tip commit date")
+
+    def test_old_tip_commit_still_listed(self):
+        out, _ = ac.branch_candidates([{"name": "b", "lastCommitDate": "2026-10-01T00:00:00Z"}], [pr("b", 1)], AS_OF)
+        self.assertEqual(len(out), 1)
+
+
 class TaskTests(unittest.TestCase):
     def test_done_and_cancelled_idle_listed(self):
         tasks = [
@@ -96,8 +124,22 @@ class CliTests(unittest.TestCase):
         report = json.loads(self.run_cli("--apply"))
         self.assertEqual(report["mode"], "apply-print-only")
         self.assertEqual(report["commands"][0],
-                         "gh api -X DELETE 'repos/BigSimmo/agent-estate/git/refs/heads/feat; rm -rf x'")
+                         "gh api -X DELETE repos/BigSimmo/agent-estate/git/refs/heads/feat%3B%20rm%20-rf%20x")
         self.assertTrue(report["commands"][1].startswith("# Paperclip task 1"))
+
+    def test_apply_percent_encodes_and_strips_control_chars(self):
+        report = {"branches": [{"branch": "a b%c?d/e"}], "tasks": [{"identifier": "T-1\nrm -rf x", "id": "1"}]}
+        cmds = ac.apply_commands(report, "BigSimmo/agent-estate")
+        self.assertEqual(cmds[0], "gh api -X DELETE repos/BigSimmo/agent-estate/git/refs/heads/a%20b%25c%3Fd/e")
+        self.assertNotIn("\n", cmds[1])
+
+    def test_markdown_escapes_backticks(self):
+        report = {"asOf": "2026-12-20", "ageDays": 14,
+                  "branches": [{"branch": "a`b", "pr": 1, "outcome": "merged", "lastActivity": "2026-01-01T00:00:00"}],
+                  "tasks": [{"identifier": "T`1\n", "status": "done", "lastTouched": "2026-01-01T00:00:00"}]}
+        md = ac.to_markdown(report)
+        self.assertIn("`` a`b ``", md)
+        self.assertIn("T\\`1", md)
 
     def test_markdown(self):
         out = self.run_cli("--format", "markdown")

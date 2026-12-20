@@ -6,8 +6,10 @@ would run; this script never runs them.
 """
 import argparse
 import json
+import re
 import shlex
 import sys
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 
 AGE_DAYS = 14
@@ -37,14 +39,31 @@ def _label_names(item):
             for label in item.get("labels") or []}
 
 
-def branch_candidates(branches, prs, as_of, default_branch=None):
-    """Branches whose PRs are all closed or merged, none held, last activity older than 14 days."""
+def _is_ours(pr, repo):
+    """A PR counts for a branch only if its head lives in this repository (fork PRs share names)."""
+    if not repo:
+        return True
+    head = pr.get("head") or {}
+    if not isinstance(head, dict) or "repo" not in head:
+        return True  # export without repo info: keep (older shape)
+    head_repo = head.get("repo")
+    full = head_repo.get("full_name") if isinstance(head_repo, dict) else head_repo
+    return isinstance(full, str) and full.lower() == repo.lower()
+
+
+def branch_candidates(branches, prs, as_of, default_branch=None, repo=None):
+    """Branches whose PRs are all closed or merged, none held, last activity older than 14 days.
+
+    With `repo` set, pull requests whose head repository differs (forks) are ignored.
+    """
     cutoff = cutoff_for(as_of)
     never = set(NEVER_ARCHIVE)
     if default_branch:
         never.add(default_branch)
     by_branch = {}
     for pr in prs:
+        if not _is_ours(pr, repo):
+            continue
         head = pr.get("head") or {}
         ref = head.get("ref") if isinstance(head, dict) else None
         if ref:
@@ -70,6 +89,9 @@ def branch_candidates(branches, prs, as_of, default_branch=None):
         times = [parse_time(pr.get("merged_at") or pr.get("closed_at")) for pr in group]
         times = [t for t in times if t]
         last_commit = parse_time(branch.get("lastCommitDate"))
+        if "lastCommitDate" in branch and not last_commit:
+            skipped.append({"branch": name, "reason": "no usable tip commit date"})
+            continue
         if last_commit:
             times.append(last_commit)
         if not times:
@@ -111,20 +133,36 @@ def task_candidates(tasks, as_of):
     return out
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _clean(value):
+    return _CONTROL.sub(" ", str(value))
+
+
+def _md_text(value):
+    return _clean(value).replace("`", "\\`")
+
+
+def _md_code(value):
+    value = _clean(value)
+    return f"`` {value} ``" if "`" in value else f"`{value}`"
+
+
 def apply_commands(report, repo):
     """The exact commands an operator would run. Printed only, never executed here."""
     lines = []
     for item in report["branches"]:
-        ref = f"repos/{repo}/git/refs/heads/{item['branch']}"
+        ref = f"repos/{repo}/git/refs/heads/{urllib.parse.quote(item['branch'], safe='/')}"
         lines.append("gh api -X DELETE " + shlex.quote(ref))
     for item in report["tasks"]:
-        label = item.get("identifier") or item.get("id")
+        label = _clean(item.get("identifier") or item.get("id"))
         lines.append(f"# Paperclip task {label}: archive it in Paperclip (no command is generated for tasks)")
     return lines
 
 
-def build_report(branches, prs, tasks, as_of, default_branch=None):
-    branch_list, skipped = branch_candidates(branches, prs, as_of, default_branch)
+def build_report(branches, prs, tasks, as_of, default_branch=None, repo=None):
+    branch_list, skipped = branch_candidates(branches, prs, as_of, default_branch, repo)
     return {
         "asOf": as_of.isoformat(),
         "ageDays": AGE_DAYS,
@@ -139,10 +177,10 @@ def to_markdown(report):
     lines = [f"## Archive candidates (as of {report['asOf']}, idle {report['ageDays']}+ days)", "",
              "Report only: nothing was deleted or archived.", ""]
     lines.append(f"### Branches ({len(report['branches'])})")
-    lines += [f"- `{b['branch']}` (PR #{b['pr']}, {b['outcome']}, last activity {b['lastActivity'][:10]})"
+    lines += [f"- {_md_code(b['branch'])} (PR #{b['pr']}, {b['outcome']}, last activity {b['lastActivity'][:10]})"
               for b in report["branches"]] or ["- none"]
     lines += ["", f"### Paperclip tasks ({len(report['tasks'])})"]
-    lines += [f"- {t.get('identifier') or t.get('id')} ({t['status']}, last touched {t['lastTouched'][:10]})"
+    lines += [f"- {_md_text(t.get('identifier') or t.get('id'))} ({t['status']}, last touched {t['lastTouched'][:10]})"
               for t in report["tasks"]] or ["- none"]
     return "\n".join(lines) + "\n"
 
@@ -160,7 +198,7 @@ def _load(path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--branches", help="JSON list of branches: {name, protected?, lastCommitDate?}")
-    parser.add_argument("--prs", help="JSON list of pull requests in GitHub REST shape (head.ref, state, merged_at, closed_at, labels)")
+    parser.add_argument("--prs", help="JSON list of pull requests in GitHub REST shape (head.ref, head.repo.full_name, state, merged_at, closed_at, labels)")
     parser.add_argument("--tasks", help="JSON Paperclip tasks export: {id, identifier, status, updatedAt, completedAt, labels?}")
     parser.add_argument("--as-of", default=None, help="YYYY-MM-DD (default: today, UTC)")
     parser.add_argument("--default-branch", default=None)
@@ -169,7 +207,7 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="print the commands an operator would run; never runs them")
     args = parser.parse_args(argv)
     as_of = date.fromisoformat(args.as_of) if args.as_of else datetime.now(timezone.utc).date()
-    report = build_report(_load(args.branches), _load(args.prs), _load(args.tasks), as_of, args.default_branch)
+    report = build_report(_load(args.branches), _load(args.prs), _load(args.tasks), as_of, args.default_branch, args.repo)
     if args.apply:
         report["mode"] = "apply-print-only"
         report["commands"] = apply_commands(report, args.repo)
