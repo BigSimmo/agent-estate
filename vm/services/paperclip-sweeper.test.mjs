@@ -2801,6 +2801,30 @@ test('F111: a repair with no follow-through is marked unproven and escalated onc
   assert.equal(mock.commentsPosted.length, commentsAfter);
 });
 
+test('F111: a failed needs=josh flag keeps the escalation and does not repeat the comment; a later sweep completes it', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  let failFlag = false;
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS],
+    patchFn: (id, body, current) => { if (failFlag && body.kvLabels) return { statusCode: 500 }; current[id] = { ...current[id], ...body }; return current[id]; } });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  failFlag = true;
+  const failed = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(failed.repairSelfcheck.escalated, []);
+  assert.ok(failed.repairSelfcheck.failures.some((f) => /flag HTTP 500/.test(f.reason)));
+  const unproven = () => mock.commentsPosted.filter((c) => /unproven/.test(c.body)).length;
+  assert.equal(unproven(), 1);
+  failFlag = false;
+  const retry = await sweepOnce({ ...opts, nowMs: now + 60 * 60_000 });
+  assert.deepEqual(retry.repairSelfcheck.escalated, ['JOSA-10540']);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, 'josh');
+  assert.equal(unproven(), 1); // the comment was not duplicated
+  const done = await sweepOnce({ ...opts, nowMs: now + 90 * 60_000 });
+  assert.deepEqual(done.repairSelfcheck.checked, []);
+});
+
 test('F111: a repair followed by a started run is proven and not escalated', async (t) => {
   const now = at('06:00:00');
   const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
@@ -2810,6 +2834,21 @@ test('F111: a repair followed by a started run is proven and not escalated', asy
   const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
   await sweepOnce({ ...opts, nowMs: now });
   runs.push({ id: 'run-new', issueId: 'stuck-1', agentId: 'ag-codex', status: 'running', startedAt: new Date(now + 2 * 60_000).toISOString(), createdAt: new Date(now + 2 * 60_000).toISOString() });
+  const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
+  assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
+  assert.deepEqual(later.repairSelfcheck.escalated, []);
+  assert.equal(mock.current['stuck-1'].kvLabels?.needs, undefined);
+});
+
+test('F111: a repair followed by a run that already failed is proven and not escalated', async (t) => {
+  const now = at('06:00:00');
+  const stuck = { id: 'stuck-1', identifier: 'JOSA-10540', title: 'x', status: 'in_progress', projectId: 'proj-ops', assigneeAgentId: 'ag-claude',
+    assigneeUserId: null, createdAt: new Date(now - 5 * 3600_000).toISOString(), updatedAt: new Date(now - 3 * 3600_000).toISOString() };
+  const runs = [];
+  const mock = await reassignSweep(t, { issues: [stuck], agents: [...LIVE_AGENTS], runs });
+  const opts = { ...mock.options, pcHealth: null, stuckReassignApply: true, repairSelfcheck: 'on' };
+  await sweepOnce({ ...opts, nowMs: now });
+  runs.push({ id: 'run-new', issueId: 'stuck-1', agentId: 'ag-codex', status: 'failed', startedAt: new Date(now + 2 * 60_000).toISOString(), createdAt: new Date(now + 2 * 60_000).toISOString() });
   const later = await sweepOnce({ ...opts, nowMs: now + 45 * 60_000 });
   assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
   assert.deepEqual(later.repairSelfcheck.escalated, []);

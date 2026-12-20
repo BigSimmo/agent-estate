@@ -21,8 +21,7 @@ import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDo
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
-import { pcRouteState } from './paperclip-freshness.mjs';
-import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
 
@@ -2168,7 +2167,7 @@ export async function sweepOnce(options = {}) {
     for (const [key, entry] of Object.entries(state.repairChecks)) {
       if (entry.at >= nowMs) continue; // recorded this sweep or in the future: check on the next one
       const open = openIds.has(entry.issueId) ? issueById.get(entry.issueId) : null;
-      const verdict = evaluateRepair(entry, { issue: open, nowMs, leasedIds, liveRunsByIssue, graceMs });
+      const verdict = evaluateRepair(entry, { issue: open, nowMs, leasedIds, liveRunsByIssue, allRunsByIssue: runHistoryByIssue, graceMs });
       if (verdict.outcome === 'pending') continue;
       rs.checked.push({ issue: entry.identifier, kind: entry.kind, outcome: verdict.outcome, evidence: verdict.evidence });
       if (dryRun) continue;
@@ -2176,15 +2175,19 @@ export async function sweepOnce(options = {}) {
         if (!writerKey) { rs.failures.push({ issue: entry.identifier, reason: 'writer credential required' }); continue; }
         if (readEstop(options.estopFile).active) { rs.failures.push({ issue: entry.identifier, reason: 'estop_active' }); continue; }
         const route = `/api/issues/${encodeURIComponent(entry.issueId)}`;
-        const posted = await call('POST', `${route}/comments`, { body: unprovenRepairComment(entry, verdict.evidence) }).catch(() => null);
-        if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
-          rs.failures.push({ issue: entry.identifier, reason: posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed' });
-          continue; // keep the entry: retry the escalation next sweep rather than lose it
+        if (!entry.escalationCommented) {
+          const posted = await call('POST', `${route}/comments`, { body: unprovenRepairComment(entry, verdict.evidence) }).catch(() => null);
+          if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
+            rs.failures.push({ issue: entry.identifier, reason: posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed' });
+            continue; // keep the entry: retry the escalation next sweep rather than lose it
+          }
+          entry.escalationCommented = true; // the comment is posted once; a retry of the flag must not duplicate it
         }
         const kv = open?.kvLabels && typeof open.kvLabels === 'object' ? open.kvLabels : {};
         const flagged = await call('PATCH', route, { kvLabels: { ...kv, needs: 'josh' } }).catch(() => null);
         if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
           rs.failures.push({ issue: entry.identifier, reason: flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed' });
+          continue; // keep the entry until the needs=josh flag lands
         }
         rs.escalated.push(entry.identifier);
       }
@@ -2224,7 +2227,7 @@ export async function sweepOnce(options = {}) {
       const pcUnavailable = pcRouteState([...agentsById.values()], pcHealth, nowMs) === 'down';
       const candidates = issues.filter((i) => openIds.has(i.id) && !held.has(i.id) && !issueReplayHold(i) && !leasedIds.has(i.id));
       const plan = planSelfAssign({ issues: candidates, agents: eligible, activeByAgent, max: selfAssignMax(options), pcUnavailable,
-        nowMs, nightShift: nightOn ? { window: nightWin } : null });
+        allAgents: [...agentsById.values()], nowMs, nightShift: nightOn ? { window: nightWin } : null });
       sa.skipped = plan.skipped;
       if (nightOn) report.nightShift.selfAssignHeld = plan.skipped.filter((x) => x.reason === 'night_shift_hold').map((x) => x.identifier);
       for (const pick of plan.picks) {

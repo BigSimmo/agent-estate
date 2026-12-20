@@ -265,6 +265,31 @@ test('evaluateRepair proves on a started run, a held lease or progress; unproven
   assert.equal(evaluateRepair(lock, { issue: { ...issue, executionRunId: 'run-old' }, nowMs: t0 + 1000, graceMs: grace }).outcome, 'pending');
 });
 
+test('evaluateRepair counts a terminal (failed/completed) run that started after the repair as proof', () => {
+  const t0 = Date.parse('2026-12-15T00:00:00Z');
+  const entry = { kind: 'reassign', issueId: 'i1', at: t0, status: 'todo', assigneeAgentId: 'a-codex', lockRunId: null };
+  const issue = { id: 'i1', status: 'todo', assigneeAgentId: 'a-codex' };
+  const grace = 30 * 60_000;
+  for (const status of ['failed', 'completed']) {
+    const allRunsByIssue = new Map([['i1', [{ status, startedAt: new Date(t0 + 60_000).toISOString() }]]]);
+    assert.deepEqual(evaluateRepair(entry, { issue, nowMs: t0 + grace, graceMs: grace, allRunsByIssue }), { outcome: 'proven', evidence: 'run_started' });
+  }
+  const before = new Map([['i1', [{ status: 'failed', startedAt: new Date(t0 - 1000).toISOString() }]]]);
+  assert.equal(evaluateRepair(entry, { issue, nowMs: t0 + grace, graceMs: grace, allRunsByIssue: before }).outcome, 'unproven');
+});
+
+test('planSelfAssign enforces the shared PC job cap using all PC agents, including ones outside the assignment pool', () => {
+  const all = [...SA_AGENTS, { id: 'a-open', name: 'openclaw-local', status: 'running' }];
+  const activeByAgent = new Map([['a-open', 4]]);
+  const issue = saIssue(1, { labels: ['skill:pc-ops'] });
+  const pool = SA_AGENTS.filter((a) => a.name === 'hermes-local');
+  const without = planSelfAssign({ issues: [issue], agents: pool, activeByAgent, nowMs: perth('12:00') });
+  assert.equal(without.pcOverloaded, false); // pool alone cannot see openclaw-local's jobs
+  const withAll = planSelfAssign({ issues: [issue], agents: pool, allAgents: all, activeByAgent, nowMs: perth('12:00') });
+  assert.equal(withAll.pcOverloaded, true);
+  assert.equal(withAll.picks.length, 0);
+});
+
 test('recordRepair stores one entry per issue and kind; unprovenRepairComment is short and PHI-redacted', () => {
   const state = {};
   assert.equal(recordRepair(state, { kind: 'reassign', issueId: 'i1', identifier: 'JOSA-1', nowMs: 5 }), 'i1:reassign');

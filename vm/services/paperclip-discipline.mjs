@@ -248,11 +248,12 @@ export function agentMaxConcurrent(agent) {
 // pcUnavailable: true when the PC route is down (the caller's own pcRouteState). PC agents are skipped when the
 // PC is at its job cap or unavailable, so work goes to cloud agents. Returns { picks, skipped }.
 export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max = SELF_ASSIGN_DEFAULT_MAX, pcUnavailable = false,
-  pcCap = PC_JOB_CAP, nowMs = Date.now(), nightShift = null } = {}) {
+  pcCap = PC_JOB_CAP, nowMs = Date.now(), nightShift = null, allAgents = null } = {}) {
   const picks = [];
   const skipped = [];
   const used = new Set();
-  const pcActive = [...(agents || [])].filter((a) => PC_AGENT_NAMES.has(String(a?.name ?? '').toLowerCase()))
+  // PC occupancy comes from every PC agent (incl. ones never assigned to, e.g. openclaw-local), not only the assignment pool.
+  const pcActive = [...(allAgents || agents || [])].filter((a) => PC_AGENT_NAMES.has(String(a?.name ?? '').toLowerCase()))
     .reduce((n, a) => n + (activeByAgent.get(a.id) || 0), 0);
   const pcOverloaded = pcUnavailable || pcActive >= pcCap;
   const candidates = [];
@@ -303,13 +304,14 @@ export function recordRepair(state, { kind, issueId, identifier, status = null, 
 // ctx: { issue (open issue or null), nowMs, leasedIds:Set, liveRunsByIssue:Map issueId -> [run], graceMs }
 // Returns { outcome: 'proven'|'pending'|'unproven', evidence }.
 export function evaluateRepair(entry, ctx) {
-  const { issue, nowMs, leasedIds = new Set(), liveRunsByIssue = new Map(), graceMs = REPAIR_GRACE_MS } = ctx;
+  const { issue, nowMs, leasedIds = new Set(), liveRunsByIssue = new Map(), allRunsByIssue = new Map(), graceMs = REPAIR_GRACE_MS } = ctx;
   if (!issue) return { outcome: 'proven', evidence: 'no_longer_open' };
   const lockNow = issue.executionRunId ?? issue.checkoutRunId ?? null;
   if (entry.lockRunId && lockNow && lockNow === entry.lockRunId) {
     return nowMs - entry.at >= graceMs ? { outcome: 'unproven', evidence: 'same_lock_back' } : { outcome: 'pending', evidence: 'same_lock_back' };
   }
-  const startedAfter = (liveRunsByIssue.get(issue.id) || []).some((r) => {
+  // Terminal (completed/failed) runs that started after the repair count too: the run happened, even if it already ended.
+  const startedAfter = [...(liveRunsByIssue.get(issue.id) || []), ...(allRunsByIssue.get(issue.id) || [])].some((r) => {
     const t = Date.parse(r?.startedAt ?? r?.createdAt);
     return Number.isFinite(t) && t > entry.at;
   });
