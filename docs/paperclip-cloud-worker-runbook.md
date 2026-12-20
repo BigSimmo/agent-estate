@@ -112,7 +112,7 @@ Order, with no step skipped: hold intake (task drain, see "First-time upgrade") 
 5a. **4-hour PC-asleep gate, run on the VM, with automatic undo.** Nothing in the gate or its undo may depend on the PC. Put the keys in a root-only file (`/root/b6-gate.env`, 0600) with `PAPERCLIP_API_URL`, `PAPERCLIP_API_KEY`, `PAPERCLIP_WORKER_TOKEN` and, if the hub check is used, `PAPERCLIP_PC_CHECKIN_TOKEN`. Then start the gate as a transient VM unit that undoes the cutover by itself if the gate fails, and still ends failed so the failure is visible:
 
    ```bash
-   sudo systemd-run --unit=b6-cutover-gate --property=EnvironmentFile=/root/b6-gate.env \
+   sudo systemd-run --unit=b6-cutover-gate --property=EnvironmentFile=/root/b6-gate.env --property=TimeoutStopSec=300 \
      --property='ExecStopPost=/usr/bin/bash -c "case $$SERVICE_RESULT:$$EXIT_STATUS in success:*|exit-code:2|exit-code:127) exit 0;; esac; exec /usr/bin/bash <checkout>/vm/worker/cutover.sh --env-file /etc/paperclip/paperclip.env undo"' \
      /usr/bin/node <checkout>/vm/verification/cloud-cutover-gate.mjs --company-id <uuid> \
        --min-duration-min 240 --probe-interval-min 60 --timeout-min 45 \
@@ -120,7 +120,7 @@ Order, with no step skipped: hold intake (task drain, see "First-time upgrade") 
        --out /root/b6-gate.json
    ```
 
-   The undo lives in `ExecStopPost`, so it runs however the gate ends except a pass (exit 0) or an input error (exit 2, or 127 if node is missing; fix the command and start again). A real gate failure (exit 1), a kill, an out-of-memory kill, `systemctl stop b6-cutover-gate` or a VM shutdown during the gate all undo the cutover. `cutover.sh` takes the worker token from `PAPERCLIP_WORKER_TOKEN` in the gate env when the sidecar env has none. This automatic undo runs with intake open and no drain; that is the one exception to rollback gate 3 below, and it changes only the flag line.
+   The undo lives in `ExecStopPost`, so it runs however the gate ends except a pass (exit 0) or an input error (exit 2; fix the command and start again). `TimeoutStopSec=300` gives the undo time to stop the cloud worker (up to 30 s), restart the sidecar and wait out `CUTOVER_VERIFY_SEC` (90 s) without systemd killing it. Check `command -v node` matches `/usr/bin/node` on the VM first; a wrong path fails to start (exit 203) and also runs the undo, which is harmless before the flip. A real gate failure (exit 1), a kill, an out-of-memory kill, `systemctl stop b6-cutover-gate` or a VM shutdown during the gate all undo the cutover. `cutover.sh` takes the worker token from `PAPERCLIP_WORKER_TOKEN` in the gate env when the sidecar env has none. This automatic undo runs with intake open and no drain; that is the one exception to rollback gate 3 below, and it changes only the flag line.
 
    The gate cannot pass before 240 minutes. It re-runs the per-seat probes every hour and on every poll checks `pcClaimsCloudAgents: false` and a fresh cloud poll (`--sidecar-max-age-sec`, default 120); any miss fails it at once. `--timeout-min` is per probe round. Watch with `systemctl status b6-cutover-gate` and `journalctl -u b6-cutover-gate`. Exit 0 = gate passed. On failure the unit has already run `undo` (which stops the cloud worker and waits until the sidecar reports PC claim mode); post the journal tail and `/root/b6-gate.json` on the cutover task, then verify the PC route. Remove `/root/b6-gate.env` when done.
 6. Record the cutover date, test issue IDs and backup path in the ledger, then update the status line above.
