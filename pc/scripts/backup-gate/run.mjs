@@ -20,6 +20,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rmTree } from './lib/kind-util.mjs';
+import { hubBody, postReport } from './lib/post.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WIN = process.platform === 'win32';
@@ -102,21 +103,7 @@ function parseArgs(a) {
   return o;
 }
 
-// Body for the hub's POST /api/backup-gate: same shape as the report, reasons cut to 160 chars.
-export function hubBody(report) {
-  const cut = (r) => (r === undefined ? undefined : String(r).slice(0, 160));
-  return { ...report, reason: cut(report.reason), kinds: report.kinds.slice(0, 20).map((k) => ({ ...k, reason: cut(k.reason) })) };
-}
-
-// POST the report; token from env EDGE_HUB_TOKEN (never printed). Returns { ok, status }.
-export async function postReport(url, report, { token = process.env.EDGE_HUB_TOKEN, fetchImpl = fetch } = {}) {
-  if (!token) return { ok: false, status: 0, error: 'EDGE_HUB_TOKEN not set' };
-  try {
-    const r = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify(hubBody(report)), signal: AbortSignal.timeout(30000) });
-    return { ok: r.ok, status: r.status };
-  } catch (e) { return { ok: false, status: 0, error: e.name }; }
-}
+export { hubBody, postReport };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const { out, post, ...opts } = parseArgs(process.argv.slice(2));

@@ -41,3 +41,21 @@ Dry run by default: lists the newest real backup per kind (Paperclip `.age`, Her
 node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; {"paperclip":DIR,"ocenc":DIR,"browsernode":DIR,"wardflow":DIR}
 agentvault run -- node pc/scripts/backup-gate/real-drill.mjs --config drill.json --apply
 ```
+
+### Posting the result: `--post`
+
+`real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc`, `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
+**Caveat:** the hub keeps one latest result (`backup-gate:latest`), so a real-drill post overwrites the synthetic gate's result and vice versa. A separate "real drill" tile needs a hub change (second KV key chosen by the `real-` kind prefix or the body's `source: "real-drill"` field, which the hub currently drops).
+
+### Monthly real drill (`install-monthly-drill.ps1`)
+
+```
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1                    # same as -WhatIf: prints what it would register
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Install           # registers "Estate monthly real restore drill"
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo              # removes only that task
+```
+Options: `-ConfigPath` (drill.json, default `%LOCALAPPDATA%\estate-drill\drill.json`), `-ReceiptDir` (default `%LOCALAPPDATA%\estate-drill\receipts`), `-RepoPath`. Runs day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 30 minute limit. `monthly-drill-wrapper.ps1` runs `agentvault run -- node real-drill.mjs --config ... --apply --post ... --out <receipts>\real-drill-<time>-<guid>.json` and exits with its code (0 ok, 1 restore failed, 3 post failed, 127 tool missing). `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
+
+### Sandbox kit (`sandbox-drill/`)
+
+A Windows Sandbox config plus script for a clean-machine drill with typed-in keys. See `sandbox-drill/README.md`. Its download fingerprints for MinGit and age are `FILL-ME` until pinned, and the script refuses to run until they are.

@@ -216,3 +216,84 @@ test('symlink in restored paperclip archive is an integrity failure', { skip: !H
   const r = await runDrill({ locations: { paperclip: loc }, apply: true, tmpRoot, keyProvider: async () => key });
   assert.equal(r.kinds[0].ok, false); assert.equal(r.kinds[0].reason, 'integrity check failed'); tmpClean(tmpRoot);
 });
+
+// ---- --post to the hub (local http server stands in for edge.joshsimpson.me) ----
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { realHubBody } from './real-drill.mjs';
+
+// Same rules as cloudflare-edge-hub src/backupGate.ts validateBackupGate (shape only).
+function hubAccepts(b) {
+  const int = (v) => Number.isInteger(v) && v >= 0 && v <= 1e9;
+  assert.match(b.checkedAt, /^\d{4}-\d\d-\d\dT/); assert.equal(typeof b.ok, 'boolean');
+  for (const f of ['passed', 'failed', 'skipped']) assert.ok(int(b[f]), f);
+  assert.ok(Array.isArray(b.kinds) && b.kinds.length <= 20);
+  for (const k of b.kinds) {
+    assert.match(k.kind, /^[a-z0-9][a-z0-9-]{0,39}$/); assert.equal(typeof k.ok, 'boolean');
+    assert.ok(int(k.files) && int(k.msElapsed)); assert.equal(typeof k.skipped, 'boolean');
+    if (k.reason !== undefined) assert.ok(typeof k.reason === 'string' && k.reason.length <= 160);
+  }
+}
+async function hub(status = 200) {
+  const got = [];
+  const srv = http.createServer((req, res) => {
+    let b = ''; req.on('data', (d) => { b += d; });
+    req.on('end', () => { got.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: b }); res.statusCode = status; res.end('{}'); });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { got, url: `http://127.0.0.1:${srv.address().port}/api/backup-gate`, close: () => new Promise((r) => srv.close(r)) };
+}
+const cli = (args, env) => new Promise((resolve) => {
+  const c = spawn(process.execPath, [path.join(HERE, 'real-drill.mjs'), ...args], { env: { PATH: process.env.PATH, ...env } });
+  let out = '', err = ''; c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { err += d; });
+  c.on('close', (status) => resolve({ status, out, err }));
+});
+const KEYENV = { DRILL_OCENC_PRIVATE_KEY: PEM, DRILL_BROWSERNODE_PASSPHRASE: PASS };
+const cfgFor = (t, loc) => { const p = path.join(mk(t), 'c.json'); fs.writeFileSync(p, JSON.stringify({ ocenc: loc.ocenc, browsernode: loc.browsernode })); return p; };
+
+test('--post sends a hub-valid, counts-only body with the bearer token; --out written first', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const outFile = path.join(mk(t), 'r.json');
+  const r = await cli(['--config', cfgFor(t, loc), '--apply', '--out', outFile, '--post', h.url], { ...KEYENV, EDGE_HUB_TOKEN: 'tok-123' });
+  assert.equal(r.status, 0, r.err);
+  assert.equal(h.got.length, 1); assert.equal(h.got[0].method, 'POST'); assert.equal(h.got[0].auth, 'Bearer tok-123');
+  const b = JSON.parse(h.got[0].body); hubAccepts(b);
+  assert.deepEqual(b.kinds.map((k) => k.kind).sort(), ['real-browsernode', 'real-ocenc', 'real-paperclip', 'real-wardflow-bundle']);
+  assert.equal(b.kinds.find((k) => k.kind === 'real-ocenc').files, 3);
+  const raw = h.got[0].body; for (const n of ['new.enc', 'old.enc', 'a.ocbackup', 'newest', 'ageHours', 'tok-123', 'PRIVATE KEY', PASS, ...SECRET_NAMES.map((x) => x.replace('.txt', ''))]) assert.ok(!raw.includes(n), n);
+  assert.ok(!r.out.includes('tok-123') && !r.err.includes('tok-123'));
+  assert.equal(JSON.parse(fs.readFileSync(outFile, 'utf8')).kinds.length, 4);
+});
+
+test('--post failure (hub 500, no token, unreachable) exits 3 after writing --out and printing JSON', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false });
+  const cfg = cfgFor(t, loc);
+  const bad = await hub(500); t.after(bad.close);
+  for (const [url, env] of [[bad.url, { EDGE_HUB_TOKEN: 'x' }], [bad.url, {}], ['http://127.0.0.1:1/x', { EDGE_HUB_TOKEN: 'x' }]]) {
+    const outFile = path.join(mk(t), 'r.json');
+    const r = await cli(['--config', cfg, '--apply', '--out', outFile, '--post', url], { ...KEYENV, ...env });
+    assert.equal(r.status, 3, r.err); assert.match(r.err, /post FAILED/);
+    assert.equal(JSON.parse(r.out).kinds.length, 4); assert.ok(fs.existsSync(outFile));
+  }
+});
+
+test('--post is refused without --apply or with a non-https remote URL; dry run never posts', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const cfg = cfgFor(t, loc);
+  assert.equal((await cli(['--config', cfg, '--post', h.url], { EDGE_HUB_TOKEN: 'x' })).status, 2);
+  assert.equal((await cli(['--config', cfg, '--apply', '--post', 'http://example.com/x'], { EDGE_HUB_TOKEN: 'x' })).status, 2);
+  assert.equal(h.got.length, 0);
+});
+
+test('a failed drill is still posted (red tile), with generic reasons only', async (t) => {
+  const { loc } = fixtures(t, { age: false, git: false }); const h = await hub(); t.after(h.close);
+  const r = await cli(['--config', cfgFor(t, loc), '--apply', '--post', h.url], { EDGE_HUB_TOKEN: 'x' }); // no keys
+  assert.equal(r.status, 1);
+  const b = JSON.parse(h.got[0].body); hubAccepts(b); assert.equal(b.ok, false);
+  assert.equal(b.kinds.find((k) => k.kind === 'real-ocenc').reason, 'key unavailable');
+});
+
+test('realHubBody drops newest/extra fields and cuts reasons', () => {
+  const b = realHubBody({ checkedAt: new Date().toISOString(), ok: true, passed: 1, failed: 0, skipped: 0, kinds: [{ kind: 'ocenc', ok: true, files: 1, msElapsed: 2, newest: { name: 'secret.enc' }, reason: 'r'.repeat(300) }] });
+  hubAccepts(b); assert.ok(!JSON.stringify(b).includes('secret.enc'));
+});
