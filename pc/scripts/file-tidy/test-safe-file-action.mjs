@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PROTECTED, isInside, norm, readJournal, resolveAction, runPlan, undoJournal } from './safe-file-action.mjs';
+import { DEFAULT_PROTECTED, isInside, norm, readJournal, resolveAction, runPlan, sha256, undoJournal } from './safe-file-action.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 function setup() {
@@ -173,7 +173,7 @@ test('undo is resumable after a partial run', () => {
   });
 });
 
-test('undo always applies the allow-list: refuses without a config, uses the journal header config, rejects tampered paths', () => {
+test('undo always applies the allow-list: refuses without a config, never trusts the journal header, rejects tampered paths', () => {
   const { root, cfg, journal } = setup();
   const cfgFile = join(root, 'cfg.json');
   writeFileSync(cfgFile, JSON.stringify({ allowRoots: [root] }));
@@ -201,6 +201,41 @@ test('undo always applies the allow-list: refuses without a config, uses the jou
   assert.equal(r[0].status, 'refused');
   assert.equal(r[0].reason, 'outside-allow-list');
   assert.ok(existsSync(join(outside, 'x.txt')) && !existsSync(join(outside, 'y.txt')));
+});
+
+test('JOSA-1365: a tampered journal header naming a permissive config cannot widen undo or move files outside the real allow-root', () => {
+  const { root, cfg } = setup();
+  const realCfg = join(root, 'real-cfg.json');
+  const permissiveCfg = join(root, 'permissive-cfg.json');
+  writeFileSync(realCfg, JSON.stringify({ allowRoots: [root] }));
+  writeFileSync(permissiveCfg, JSON.stringify({ allowRoots: [tmpdir()] }));
+  const outside = mkdtempSync(join(tmpdir(), 'sfa-josa1365-'));
+  writeFileSync(join(outside, 'x.txt'), 'X');
+  const journal = join(root, 'tampered.jsonl');
+  const hash = sha256(join(outside, 'x.txt'));
+  writeFileSync(journal, JSON.stringify({ header: true, config: permissiveCfg }) + '\n' + JSON.stringify({ seq: 0, status: 'done', op: 'move', from: join(outside, 'y.txt'), to: join(outside, 'x.txt'), hash }) + '\n');
+  const stayedPut = () => existsSync(join(outside, 'x.txt')) && !existsSync(join(outside, 'y.txt'));
+
+  // Library: no cfg, even with a permissive header, must refuse and leave the outside file unmoved.
+  assert.throws(() => undoJournal(journal, { apply: true }), /config-required-for-undo/);
+  assert.ok(stayedPut());
+  // Library: the trusted in-memory allow-list still refuses the outside paths.
+  const lib = undoJournal(journal, { apply: true, cfg });
+  assert.equal(lib[0].status, 'refused');
+  assert.equal(lib[0].reason, 'outside-allow-list');
+  assert.ok(stayedPut());
+
+  const run = (...a) => spawnSync(process.execPath, [join(here, 'safe-file-action.mjs'), ...a], { encoding: 'utf8' });
+  // CLI probe from the #274 review: undo --apply without --config must not follow the journal header.
+  let r = run('undo', journal, '--apply');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /config-required-for-undo/);
+  assert.ok(stayedPut());
+  // CLI with the real trusted --config refuses the outside move.
+  r = run('undo', journal, '--config', realCfg, '--apply');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /outside-allow-list/);
+  assert.ok(stayedPut());
 });
 
 test('symlink/junction pointing out of the allow-root cannot be used to move files out or in (Linux stand-in for a Windows junction)', () => {
