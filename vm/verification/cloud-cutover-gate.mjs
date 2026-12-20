@@ -348,8 +348,14 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       const sidecarCloud = Boolean(flags.sidecarUrl) && e.checks.locationObserved && !e.ranOnPc;
       let telemetryCloud = false;
       if (!e.origin && !sidecarCloud && flags.telemetryFile && flags.sidecarUrl && !e.ranOnPc) {
-        try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); }
-        catch (err) { e.telemetryError = redact(err.message); }
+        // The adapter writes its log line after it marks the issue done (and after a completion readback), so a
+        // missing line is retried until the probe deadline before it counts as a fail.
+        for (;;) {
+          try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); e.telemetryError = undefined; }
+          catch (err) { e.telemetryError = redact(err.message); }
+          if (telemetryCloud || now() >= deadline) break;
+          await sleep(Math.min(5000, Math.max(0, deadline - now())) || 10);
+        }
       }
       e.checks.origin = Boolean(e.origin) || sidecarCloud || telemetryCloud;
       e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : telemetryCloud ? "cloud-worker-log" : null;

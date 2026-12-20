@@ -422,9 +422,14 @@ test("a fast probe with no lease seen passes only on a matching cloud worker log
   let r = await run(args, env);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.ok(summary(r.stdout).seats.every((e) => e.originSource === "cloud-worker-log"));
-  // Missing file fails closed.
-  rmSync(tel, { force: true }); cfg.onCreate = orig;
+  // A log line written after the issue shows done (adapter order) is still picked up by the retry.
+  rmSync(tel, { force: true });
+  cfg.onCreate = () => setTimeout(write, 2500);
   r = await run(args, env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  // Missing file fails closed (short deadline so the retry ends).
+  rmSync(tel, { force: true }); cfg.onCreate = orig;
+  r = await run([...args, "--timeout-min", "0.1"], env);
   activeLeaseOverride = null;
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stdout, /no matching cloud worker log line/);
