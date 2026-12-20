@@ -193,7 +193,9 @@ function applyStop(file, reason, expiresAt) {
 
 function failClosedDecision(marker) {
   if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
-  if (marker?.exists && marker.active && marker.by === RELAY_BY) return { action: 'none', reason: 'already_mirrored' };
+  // Only a permanent relay stop is already fail-closed. A temporary hub-mirrored stop would expire during the
+  // outage and let VM work resume, so upgrade it to a permanent stop (applyStop handles relay-owned markers).
+  if (marker?.exists && marker.active && marker.by === RELAY_BY && marker.expiresMs == null) return { action: 'none', reason: 'already_mirrored' };
   return { action: 'stop', reason: HUB_UNREACHABLE_REASON, expiresAt: null };
 }
 

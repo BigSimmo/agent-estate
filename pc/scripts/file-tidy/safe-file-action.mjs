@@ -145,7 +145,13 @@ export function runPlan(plan, cfg, { apply = false, journal = null, configPath =
         journalWrite(fd, { seq, status: 'intent', op: act.op, from: act.from, to: act.to, hash: r.hash, at: now() });
         mkdirSync(flavour(act.to).dirname(act.to), { recursive: true });
         renameSync(act.from, act.to); // same-volume rename only: never copy-then-delete
-        if (sha256(act.to) !== r.hash) throw new Error('hash-mismatch-after');
+        if (sha256(act.to) !== r.hash) {
+          // The file has moved: journal it as done (with the mismatch) so undo still reverses it, then stop.
+          journalWrite(fd, { seq, status: 'done', verify: 'mismatch', at: now() });
+          r.status = 'done'; r.verify = 'mismatch'; r.reason = 'hash-mismatch-after';
+          results.push(r);
+          break;
+        }
         journalWrite(fd, { seq, status: 'done', at: now() });
         r.status = 'done';
       }

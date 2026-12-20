@@ -364,3 +364,29 @@ test('relay script logs HUB_UNREACHABLE once after the default five failed polls
   assert.match(outputs[4], /WARNING HUB_UNREACHABLE/);
   assert.equal(existsSync(file), false);
 });
+
+test('run: fail-closed upgrades a temporary hub-relay stop to permanent', async (t) => {
+  const { file } = tmp(t);
+  const temp = JSON.stringify({ reason: 'hub stop', by: 'hub-relay', since: '2026-12-19T00:00:00Z', expires_at: '2099-01-01T00:00:00Z' }) + '\n';
+  writeFileSync(file, temp);
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '1' };
+  const down = async () => { throw new Error('down'); };
+  await relayOnce({ env, file, nowMs: NOW, fetchImpl: down });
+  const r = await relayOnce({ env, file, nowMs: NOW + 60_000, fetchImpl: down });
+  assert.deepEqual([r.action, r.reason, r.applied], ['stop', 'hub-unreachable', true]);
+  const marker = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(marker.by, 'hub-relay');
+  assert.equal(marker.expires_at ?? null, null);
+});
+
+test('run: fail-closed leaves a permanent hub-relay stop alone', async (t) => {
+  const { file } = tmp(t);
+  const perm = JSON.stringify({ reason: 'hub stop', by: 'hub-relay', since: '2026-12-19T00:00:00Z' }) + '\n';
+  writeFileSync(file, perm);
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '1' };
+  const down = async () => { throw new Error('down'); };
+  await relayOnce({ env, file, nowMs: NOW, fetchImpl: down });
+  const r = await relayOnce({ env, file, nowMs: NOW + 60_000, fetchImpl: down });
+  assert.deepEqual([r.action, r.reason], ['none', 'already_mirrored']);
+  assert.equal(readFileSync(file, 'utf8'), perm);
+});
