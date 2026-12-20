@@ -198,6 +198,27 @@ function ownerIsUser(issue) {
   return Boolean(owner && typeof owner === 'object' && owner.userId);
 }
 
+// Lists can carry only a blocker count. Zero permits planning, never a write without detail.
+function resumeDependencies(issue, allowSummary = false) {
+  const count = issue.blockerAttention?.unresolvedBlockerCount;
+  if (count !== undefined && count !== 0) return null;
+  const ids = new Set();
+  let explicit = false;
+  for (const key of ['blockedByIssueIds', 'blockedBy']) {
+    if (!Object.hasOwn(issue, key)) continue;
+    const rows = issue[key];
+    if (!Array.isArray(rows)) return null;
+    explicit = true;
+    for (const row of rows) {
+      const id = key === 'blockedBy' ? row?.id : row;
+      if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id) || id === issue.id) return null;
+      if (key === 'blockedBy' && row.status !== undefined && !CLOSED.has(row.status)) return null;
+      ids.add(id);
+    }
+  }
+  return explicit || (allowSummary && count === 0) ? [...ids] : null;
+}
+
 /** Fingerprint of the fields a planned write depends on; the write is skipped if any of them moved. */
 export function snapshotOf(issue) {
   return JSON.stringify({
@@ -205,7 +226,7 @@ export function snapshotOf(issue) {
     assigneeAgentId: issue?.assigneeAgentId ?? null,
     assigneeUserId: issue?.assigneeUserId ?? null,
     unblockDescriptor: issue?.unblockDescriptor ?? null,
-    blockedByIssueIds: issue?.blockedByIssueIds ?? null,
+    dependencies: resumeDependencies(issue),
     executionPolicy: issue?.executionPolicy ?? null,
     kvLabels: issue?.kvLabels ?? null,
     executionRunId: issue?.executionRunId ?? null,
@@ -276,11 +297,12 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     if (issue.status === 'blocked') {
       // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled. A PC-waiting task
       // also needs the PC route healthy, so it is left to the PC branch below.
-      const deps = Array.isArray(issue.blockedByIssueIds) ? issue.blockedByIssueIds : [];
+      const deps = resumeDependencies(issue, true);
       // The requires=pc label alone gates every automatic resume on PC health, whatever the blocker text says.
       const pcWait = String(kv.requires) === 'pc' || PC_WAIT.test(text);
-      if (deps.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
-      if (deps.length && !pcWait) {
+      if (pcWait && !deps) continue;
+      if (deps?.some((d) => openIds.has(d))) continue; // a blocker is still open: no resume of any kind
+      if (deps?.length && !pcWait) {
         if (!recently(id, 'deps_resume', limits.resumeEveryMs)) {
           push('deps_resume', { status: 'todo', unblockDescriptor: null,
             comment: 'Sweeper: every blocking task reads done or cancelled, so this task is resumed.' },
@@ -425,10 +447,17 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
         continue;
       }
       if (todo.verify?.depsClosed) {
+        const freshDeps = resumeDependencies(current.json);
+        if (!freshDeps) {
+          report.skipped.push(`${action.identifier}:${action.kind}:dependencies_unconfirmed`);
+          continue;
+        }
+        // A detail re-plan may omit blockers seen on the list. Verify the union.
+        const deps = new Set([...action.verify.depsClosed, ...todo.verify.depsClosed, ...freshDeps]);
         let allClosed = true;
-        for (const dep of todo.verify.depsClosed) {
+        for (const dep of deps) {
           const d = await call('GET', `/api/issues/${encodeURIComponent(dep)}`);
-          if (d.statusCode !== 200 || !CLOSED.has(d.json?.status)) { allClosed = false; break; }
+          if (d.statusCode !== 200 || d.json?.id !== dep || !CLOSED.has(d.json.status)) { allClosed = false; break; }
         }
         if (!allClosed) { report.skipped.push(`${action.identifier}:${action.kind}:dependency_not_closed`); continue; }
       }

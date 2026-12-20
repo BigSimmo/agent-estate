@@ -22,8 +22,10 @@ const issue = (over) => ({ id: 'i1', identifier: 'JOSA-1', status: 'todo', assig
   createdAt: ago(30), updatedAt: ago(3), kvLabels: {}, executionPolicy: REVIEWED, ...over });
 const plan = (issues, { agents = AGENTS, state = {}, pcHealth = PC_OK } = {}) =>
   planFreshness({ issues, agents, nowMs: NOW, state, pcHealth });
-const pcBlock = (over = {}) => issue({ status: 'blocked',
+const pcRow = (over = {}) => issue({ status: 'blocked',
   unblockDescriptor: { owner: 'board', action: "Waiting on Josh's PC online for codex to finish." }, ...over });
+
+const pcBlock = (over = {}) => pcRow({ blockedBy: [], ...over });
 
 test('off switch', () => {
   assert.equal(freshnessEnabled({ PAPERCLIP_FRESHNESS: 'off' }), false);
@@ -348,4 +350,40 @@ test('round 4: trackers and future revisit= backlog are exempt from backlog esca
   assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2027-01-15' } }), NOW), true);
   assert.equal(backlogExempt(issue({ status: 'backlog', kvLabels: { revisit: '2026-12-01' } }), NOW), false);
   assert.equal(backlogExempt(issue({ status: 'backlog' }), NOW), false);
+});
+test('resume rejects unknown, malformed and unresolved dependency evidence', () => {
+  for (const shape of [{}, { blockedBy: null }, { blockedBy: [{}] }, { blockedByIssueIds: [''] },
+    { blockedBy: [{ id: 'd1', status: 'blocked' }], blockedByIssueIds: [] },
+    { blockerAttention: { unresolvedBlockerCount: 2 } },
+    { blockedBy: [], blockerAttention: { unresolvedBlockerCount: 1 } }]) {
+    assert.deepEqual(plan([pcRow(shape)]), [], JSON.stringify(shape));
+  }
+});
+
+test('detail relations are checked even outside the open list', () => {
+  const [a] = plan([pcRow({ blockedBy: [{ id: 'd1', status: 'done' }] })]);
+  assert.deepEqual(a.verify.depsClosed, ['d1']);
+});
+
+test('list summary cannot authorise a resume without fresh explicit dependency evidence', async () => {
+  const summary = { blockerAttention: { unresolvedBlockerCount: 0 } };
+  const actions = plan([pcRow(summary)]);
+  assert.equal(actions[0].kind, 'pc_resume');
+  for (const [shape, writes] of [[summary, 0], [{ blockedBy: [{ id: 'd1', status: 'blocked' }] }, 0],
+    [{ blockedBy: [] }, 1]]) {
+    const api = fakeApi({ i1: pcRow(shape) });
+    await applyFreshness({ actions, call: api.call, state: {}, nowMs: NOW, dryRun: false,
+      replan: fresh => plan([fresh])[0] });
+    assert.equal(api.calls.filter(([method]) => method === 'PATCH').length, writes);
+  }
+});
+
+test('replanning cannot discard list dependencies or accept a different closed issue', async () => {
+  const actions = plan([pcRow({ blockedByIssueIds: ['d1'] })]);
+  for (const dep of [{ id: 'd1', status: 'blocked' }, { id: 'other', status: 'done' }]) {
+    const api = fakeApi({ i1: pcRow({ blockedBy: [] }), d1: dep });
+    await applyFreshness({ actions, call: api.call, state: {}, nowMs: NOW, dryRun: false,
+      replan: fresh => plan([fresh])[0] });
+    assert.ok(!api.calls.some(([method]) => method === 'PATCH'));
+  }
 });
