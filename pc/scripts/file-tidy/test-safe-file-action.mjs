@@ -1,0 +1,130 @@
+// Tests for F173 safe-file-action. Temp dirs and made-up names only.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_PROTECTED, isInside, norm, readJournal, resolveAction, runPlan, undoJournal } from './safe-file-action.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), 'sfa-'));
+  mkdirSync(join(root, 'in')); mkdirSync(join(root, 'out'));
+  writeFileSync(join(root, 'in', 'a.txt'), 'AAA'); writeFileSync(join(root, 'in', 'b.txt'), 'BBB');
+  const cfg = { allowRoots: [root], protectedRoots: DEFAULT_PROTECTED, maxActions: 50 };
+  return { root, cfg, journal: join(root, 'j', 'undo.jsonl') };
+}
+
+test('dry run is default behaviour: nothing moves, no journal', () => {
+  const { root, cfg } = setup();
+  const res = runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg);
+  assert.equal(res[0].status, 'planned');
+  assert.ok(existsSync(join(root, 'in', 'a.txt')));
+  assert.ok(!existsSync(join(root, 'out', 'a.txt')));
+});
+
+test('apply moves, journals intent before done, then undo restores in reverse', () => {
+  const { root, cfg, journal } = setup();
+  const plan = { actions: [
+    { op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') },
+    { op: 'rename', from: join(root, 'in', 'b.txt'), to: 'c.txt' },
+    { op: 'sort', from: join(root, 'out', 'a.txt'), folder: join(root, 'out', 'sorted') },
+  ] };
+  // third action depends on the first, so only the first two run here
+  const r1 = runPlan({ actions: plan.actions.slice(0, 2) }, cfg, { apply: true, journal });
+  assert.deepEqual(r1.map(r => r.status), ['done', 'done']);
+  const lines = readFileSync(journal, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(lines.map(l => l.status), ['intent', 'done', 'intent', 'done']);
+  assert.ok(lines[0].hash && lines[0].from && lines[0].to);
+  assert.equal(readFileSync(join(root, 'out', 'a.txt'), 'utf8'), 'AAA');
+  assert.ok(existsSync(join(root, 'in', 'c.txt')));
+  const dry = undoJournal(journal, { apply: false });
+  assert.ok(existsSync(join(root, 'out', 'a.txt')));
+  assert.deepEqual(dry.map(r => r.status), ['planned', 'planned']);
+  const u = undoJournal(journal, { apply: true, cfg });
+  assert.deepEqual(u.map(r => r.seq), [1, 0]);
+  assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'AAA');
+  assert.ok(existsSync(join(root, 'in', 'b.txt')));
+});
+
+test('sort puts file into folder', () => {
+  const { root, cfg, journal } = setup();
+  const r = runPlan({ actions: [{ op: 'sort', from: join(root, 'in', 'a.txt'), folder: join(root, 'out', 'docs') }] }, cfg, { apply: true, journal });
+  assert.equal(r[0].status, 'done');
+  assert.ok(existsSync(join(root, 'out', 'docs', 'a.txt')));
+});
+
+test('refuses overwrite and stops, leaving earlier steps undoable', () => {
+  const { root, cfg, journal } = setup();
+  writeFileSync(join(root, 'out', 'b.txt'), 'existing');
+  const r = runPlan({ actions: [
+    { op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') },
+    { op: 'move', from: join(root, 'in', 'b.txt'), to: join(root, 'out', 'b.txt') },
+  ] }, cfg, { apply: true, journal });
+  assert.deepEqual(r.map(x => x.status), ['done', 'refused']);
+  assert.equal(r[1].reason, 'target-exists');
+  assert.equal(readFileSync(join(root, 'out', 'b.txt'), 'utf8'), 'existing');
+  assert.ok(existsSync(join(root, 'in', 'b.txt')));
+});
+
+test('refuses outside allow-list and protected roots before any step', () => {
+  const { root, cfg } = setup();
+  const other = mkdtempSync(join(tmpdir(), 'sfa-other-'));
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(other, 'a.txt') }] }, cfg), /outside-allow-list/);
+  const wide = { ...cfg, allowRoots: ['G:\\'] };
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: 'G:\\My Drive\\RAG\\x.pdf', to: 'G:\\Inbox\\x.pdf' }] }, wide), /protected-root/);
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: 'g:/my drive/rag/sub/x.pdf', to: 'G:\\Inbox\\x.pdf' }] }, wide), /protected-root/);
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: 'G:\\Inbox\\x.pdf', to: 'C:\\Windows\\System32\\x.pdf' }] }, { ...wide, allowRoots: ['G:\\', 'C:\\'] }), /protected-root/);
+  assert.ok(!existsSync(join(other, 'a.txt')));
+});
+
+test('caps actions per run and requires journal for apply', () => {
+  const { root, cfg } = setup();
+  const many = Array.from({ length: 51 }, (_, i) => ({ op: 'move', from: join(root, 'in', `f${i}`), to: join(root, 'out', `f${i}`) }));
+  assert.throws(() => runPlan({ actions: many }, cfg), /too-many-actions/);
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg, { apply: true }), /journal-required/);
+});
+
+test('undo refuses when the moved file changed or original path is taken', () => {
+  const { root, cfg, journal } = setup();
+  runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg, { apply: true, journal });
+  writeFileSync(join(root, 'out', 'a.txt'), 'edited');
+  assert.equal(undoJournal(journal, { apply: true })[0].reason, 'hash-changed-since-move');
+  writeFileSync(join(root, 'out', 'a.txt'), 'AAA'); writeFileSync(join(root, 'in', 'a.txt'), 'new');
+  assert.equal(undoJournal(journal, { apply: true })[0].reason, 'original-path-occupied');
+  assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'new');
+});
+
+test('Windows path handling: case-insensitive, slashes, bare-name rename, no cross-style match', () => {
+  assert.equal(norm('C:/Users/Me/Docs/'), 'c:\\users\\me\\docs');
+  assert.ok(isInside('c:\\USERS\\me\\docs\\x.pdf', 'C:\\Users\\Me'));
+  assert.ok(!isInside('C:\\Users\\Mention\\x', 'C:\\Users\\Me'));
+  assert.ok(!isInside('/home/x', 'C:\\Users'));
+  assert.deepEqual(resolveAction({ op: 'rename', from: 'C:\\a\\x.pdf', to: 'y.pdf' }), { op: 'rename', from: 'C:\\a\\x.pdf', to: 'C:\\a\\y.pdf' });
+  assert.deepEqual(resolveAction({ op: 'sort', from: 'C:\\a\\x.pdf', folder: 'C:\\a\\S' }), { op: 'sort', from: 'C:\\a\\x.pdf', to: 'C:\\a\\S\\x.pdf' });
+  assert.throws(() => resolveAction({ op: 'rename', from: 'C:\\a\\x.pdf', to: '..\\evil.pdf' }), /rename-needs-bare-name/);
+  assert.throws(() => resolveAction({ op: 'delete', from: 'C:\\a\\x.pdf' }), /unknown-op/);
+  assert.throws(() => norm('relative/path'), /not-absolute/);
+});
+
+test('CLI: dry-run default, apply writes journal, undo reverses', () => {
+  const { root } = setup();
+  const cfgFile = join(root, 'cfg.json'); writeFileSync(cfgFile, JSON.stringify({ allowRoots: [root] }));
+  const planFile = join(root, 'plan.json');
+  writeFileSync(planFile, JSON.stringify({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }));
+  const run = (...a) => spawnSync(process.execPath, [join(here, 'safe-file-action.mjs'), ...a], { encoding: 'utf8' });
+  let r = run(planFile, '--config', cfgFile);
+  assert.equal(r.status, 0); assert.match(r.stdout, /"dry-run"/); assert.ok(existsSync(join(root, 'in', 'a.txt')));
+  const j = join(root, 'cli.jsonl');
+  r = run(planFile, '--config', cfgFile, '--apply', '--journal', j);
+  assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'out', 'a.txt'))); assert.match(r.stdout, /Undo:/);
+  r = run('undo', j);
+  assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'out', 'a.txt')));
+  r = run('undo', j, '--apply');
+  assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'in', 'a.txt')));
+  assert.equal(readJournal(j).length, 1);
+  r = run(planFile);
+  assert.equal(r.status, 2);
+});
