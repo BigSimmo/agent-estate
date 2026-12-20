@@ -1284,3 +1284,14 @@ test("resolveOpenClawRunBudgets enforces the 840s cap and shrinks the wait under
   assert.equal(ocExpired.preExpired, true);
   assert.equal(ocExpired.waitSeconds, 0);
 });
+
+test("a queued run with a fresh lease keeps its budget (JOSA-996)", () => {
+  const nowMs = Date.parse("2026-12-16T05:30:00.000Z");
+  const budget = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 800_000,
+    env: { PAPERCLIP_LEASE_STARTED_AT: new Date(nowMs - 5_000).toISOString() },
+    nowMs,
+  });
+  assert.equal(budget.preExpired, false);
+  assert.ok(budget.wrapperTimeoutMs > 700_000);
+});

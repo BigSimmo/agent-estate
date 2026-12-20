@@ -306,8 +306,8 @@ if (!isPaperclipMode) {
     adapter: "run-claude",
     model: modelLabel,
     transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : quotaReset !== null ? "quota_exhausted" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: quotaReset !== null ? CLAUDE_QUOTA_EXIT : effectiveExitCode,
+    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
+    exitCode: effectiveExitCode,
     durationMs: Date.now() - startedAt,
     issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
     worker: "claude-cli",
@@ -315,44 +315,27 @@ if (!isPaperclipMode) {
   });
 
   let reported = true;
-  let reportedQuotaBlock = false;
   if (brief.issue?.id) {
-    let summary;
-    let disposition = effectiveExitCode === 0 && !res.timedOut ? "done" : undefined;
-    let reportOpts = { wakeReason: brief.wakeReason };
-    if (quotaReset !== null) {
-      const resetLabel = quotaReset || "after cooldown";
-      const rawSnippet = (res.stderr || res.stdout || "(no output)").trim().slice(0, 1000);
-      summary =
-        `[claude-cli] Usage limit reached (resets ${resetLabel}); pausing task until reset:\n` +
-        `${rawSnippet}\n\n[claude-cli cooldown] ${quotaReset || "unknown"}`;
-      disposition = "blocked";
-      reportOpts = {
-        wakeReason: brief.wakeReason,
-        agentName: "claude-cli",
-        unblockAction: `Claude CLI usage limit reached (resets ${resetLabel}). Retry after quota reset.`,
-      };
-      if (hasSensitiveContent(summary).blocked) {
-        summary = `[claude-cli] Usage limit reached (resets ${resetLabel}); output redacted by secret/PHI guard.\n\n[claude-cli cooldown] ${quotaReset || "unknown"}`;
-      }
-    } else {
-      summary = effectiveExitCode === 0
-        ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
-        : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
-      if (hasSensitiveContent(summary).blocked) {
-        summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
-      }
+    let summary = effectiveExitCode === 0
+      ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
+      : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    if (hasSensitiveContent(summary).blocked) {
+      summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
     }
-    reported = await reportRunResult(brief.issue, summary, disposition, reportOpts);
-    if (quotaReset !== null) reportedQuotaBlock = Boolean(reported);
+    reported = await reportRunResult(
+      brief.issue,
+      summary,
+      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      { wakeReason: brief.wakeReason },
+    );
   }
 
   if (quotaReset !== null) {
     // The PC worker forwards the tail of stdout through the remote-run shim.
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
-  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : (reportedQuotaBlock ? 0 : CLAUDE_QUOTA_EXIT);
+  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : CLAUDE_QUOTA_EXIT;
 }

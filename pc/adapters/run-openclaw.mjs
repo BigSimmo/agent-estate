@@ -79,14 +79,8 @@ const NON_CLOSING_STATUSES = new Set([
 ]);
 const DONE_STATUSES = new Set(["done", "completed", "complete", "succeeded", "success"]);
 
-const EXPLICIT_BLOCKED_STATUS_RE =
-  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:blocked|error|failed|refused|denied)\b/i;
-const EXPLICIT_NON_CLOSING_STATUS_RE =
-  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(pending|queued|working|in[_ ]progress|started|incomplete|partial|needs[_ ]input|needs[_ ]clarification|clarification|question|uncertain|waiting|comment[_ ]only|timed[_ ]?out|timeout)\b/i;
-const EXPLICIT_DONE_MARKER_RE =
-  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*|[.;!]*)?\s*(?:\n|$)|(?:^|\.\s+)\s*(?:status|state)\s*[:=]\s*(?:\*\*)?(?:done|completed?|succeeded|success)\b(?:\*\*)?[.!]?\s*$|^\s*\[PROOF\]\s+\S+/im;
-const PROSE_BLOCKED_RE =
-  /\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b/i;
+const EXPLICIT_BLOCKED_RE =
+  /(?:^|\n)\s*(?:\*\*|[-*]\s*)?(?:status|state)\s*[:=]\s*(?:blocked|error|failed|refused|denied)\b|\b(?:is\s+blocked|currently\s+blocked|blocked\s+(?:by|on|due\s+to|waiting\s+for))\b/i;
 const REFUSAL_OR_INABILITY_RE =
   /\b(?:i\s+(?:cannot|can't|couldn't|am\s+unable\s+to|will\s+not|won't|must\s+decline|have\s+to\s+decline|refuse\s+to)|i(?:'m|\s+am)\s+sorry,?\s+(?:but\s+)?i\s+(?:cannot|can't|couldn't|won't|am\s+unable)|sorry,?\s+i\s+(?:cannot|can't|couldn't|am\s+unable)|i\s+(?:cannot|can't)\s+help|(?:unable|cannot|can't)\s+(?:to\s+)?(?:complete|finish|proceed|verify|access|connect|run|execute|read|write|find|locate|resolve|open|send|save|deploy|check|help)|not\s+possible\s+(?:to|without)|permission\s+denied|access\s+denied|unauthorized)\b/i;
 const ERROR_OR_MISSING_RE =
@@ -147,20 +141,7 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
     }
   }
 
-  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_STATUS_RE.test(text)) {
-    return "blocked";
-  }
-  const nonClosingMatch = text.match(EXPLICIT_NON_CLOSING_STATUS_RE);
-  if (nonClosingMatch) {
-    const norm = nonClosingMatch[1].toLowerCase().replace(/\s+/g, "_");
-    if (NON_CLOSING_STATUSES.has(norm)) return norm;
-  }
-  // Completed reports with an explicit STATUS: done or [PROOF] line can mention recovered
-  // sub-step diagnostics (e.g. "nodes unable to run; used node_exec") without being blocked.
-  if (EXPLICIT_DONE_MARKER_RE.test(text)) {
-    return "done";
-  }
-  if (PROSE_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
+  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
     return "blocked";
   }
   const cleaned = stripBenignNegations(text);

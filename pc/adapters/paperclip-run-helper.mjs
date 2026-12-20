@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { computeRemainingRunTimeoutMs, resolveTimeoutMs } from "./run-budget.mjs";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -664,68 +665,8 @@ export function parseWrapperArgs(argv = process.argv.slice(2)) {
   return out;
 }
 
-function resolveTimeoutMs(defaultTimeoutMs, allowEnvTimeoutOverride = true, env = process.env) {
-  if (!allowEnvTimeoutOverride) return defaultTimeoutMs;
-  const raw = env?.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
-  if (!raw) return defaultTimeoutMs;
-  const parsed = Number(raw);
-  // Env overrides from pc-worker (lease.timeoutMs - 60s) may tighten a wrapper's timeout
-  // under a shorter lease, but must never stretch an adapter's own tighter ceiling.
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(defaultTimeoutMs, parsed) : defaultTimeoutMs;
-}
-
-export function computeRemainingRunTimeoutMs({
-  defaultTimeoutMs,
-  runStartedAtMs = null,
-  env = process.env,
-  nowMs = Date.now(),
-  serverMarginMs = 120_000,
-  minTimeoutMs = 15_000,
-  defaultServerMarginMs = 60_000,
-} = {}) {
-  const baseTimeoutMs = resolveTimeoutMs(defaultTimeoutMs, true, env);
-  const rawEnvTimeout = env?.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
-  const parsedEnvTimeout = rawEnvTimeout ? Number(rawEnvTimeout) : NaN;
-  const envTimeoutMs = Number.isFinite(parsedEnvTimeout) && parsedEnvTimeout > 0 ? parsedEnvTimeout : null;
-  const serverCeilingMs = (envTimeoutMs !== null ? envTimeoutMs : defaultTimeoutMs) + defaultServerMarginMs;
-
-  const parsedEnvStart = Date.parse(String(env?.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
-  const effectiveStartMs = Number.isFinite(runStartedAtMs)
-    ? runStartedAtMs
-    : Number.isFinite(parsedEnvStart)
-      ? parsedEnvStart
-      : null;
-
-  if (effectiveStartMs !== null && effectiveStartMs <= nowMs) {
-    const elapsedQueueMs = nowMs - effectiveStartMs;
-    const remainingServerMs = serverCeilingMs - elapsedQueueMs;
-    const remainingSafeMs = remainingServerMs - serverMarginMs;
-    if (remainingSafeMs < minTimeoutMs) {
-      return {
-        timeoutMs: 0,
-        preExpired: true,
-        elapsedQueueMs,
-        remainingServerMs: Math.max(0, remainingServerMs),
-        serverCeilingMs,
-      };
-    }
-    return {
-      timeoutMs: Math.min(baseTimeoutMs, remainingSafeMs),
-      preExpired: false,
-      elapsedQueueMs,
-      remainingServerMs,
-      serverCeilingMs,
-    };
-  }
-
-  return {
-    timeoutMs: baseTimeoutMs,
-    preExpired: false,
-    elapsedQueueMs: 0,
-    remainingServerMs: serverCeilingMs,
-    serverCeilingMs,
-  };
-}
+// JOSA-996: one shared budget clock that starts at the lease grant.
+export { computeRemainingRunTimeoutMs };
 
 function resolveExecutablePath(executable, env = process.env) {
   const candidate = String(executable || "").trim();
@@ -1151,26 +1092,30 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
   const envRunStartedAt = Date.parse(String(process.env.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
   let runStartedAtMs = Number.isFinite(envRunStartedAt) ? envRunStartedAt : null;
 
-  if (runId) {
+  const needsRunContext = !targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE;
+  const needsRunStart = runStartedAtMs === null && !process.env.PAPERCLIP_LEASE_STARTED_AT;
+  if (runId && (needsRunContext || needsRunStart)) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
       const parsedRunStart = Date.parse(String(runRes.body.startedAt || runRes.body.createdAt || "").trim());
       if (Number.isFinite(parsedRunStart)) {
         runStartedAtMs = parsedRunStart;
       }
-      const snap =
-        runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
-          ? runRes.body.contextSnapshot
-          : {};
-      if (!targetIssueId) {
-        targetIssueId = String(snap.issueId || snap.taskId || "").trim();
-      }
-      if (!wakeReason) {
-        wakeReason = String(snap.wakeReason || "").trim();
-      }
-      retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
-      if (!wakeCommentId) {
-        wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+      if (needsRunContext) {
+        const snap =
+          runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
+            ? runRes.body.contextSnapshot
+            : {};
+        if (!targetIssueId) {
+          targetIssueId = String(snap.issueId || snap.taskId || "").trim();
+        }
+        if (!wakeReason) {
+          wakeReason = String(snap.wakeReason || "").trim();
+        }
+        retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
+        if (!wakeCommentId) {
+          wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+        }
       }
     }
   }
