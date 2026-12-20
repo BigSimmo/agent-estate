@@ -30,7 +30,7 @@ The sweeper imports the modules below (full import closure of `paperclip-sweeper
 | `paperclip-shadow.mjs` | `2e645c6a62f85ff3989e0b74a4747e0c6e5c15281ae8527d51baa0393f3e6ca1` |
 | `paperclip-spend-meter.mjs` | `ce9f6a08efd2db531be0b24f9b9dccd2c4089e3131baa5ef6be137846efa337d` |
 | `paperclip-spend-readers.mjs` | `cd2a3d02a69f9471880b3468a3d4fb4d491205b6716336961b88a005a782c174` |
-| `paperclip-sweeper.mjs` | `f651433d6e2ee75ef89c94a07ade329005dd9ec16e1fe25bf98223235c52e200` |
+| `paperclip-sweeper.mjs` | `5f7be4bc422c33148d89a6b242cd267fee9d17113be724a78e1068fac237aae3` |
 
 The hashes are of the files at the commit that merges this document; confirm with `sha256sum vm/services/<file>` in the repo checkout you copy from. On the VM, list the files that differ:
 

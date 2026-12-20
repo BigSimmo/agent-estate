@@ -2761,7 +2761,7 @@ export function parseSweeperArgs(argv) {
   if (argv.includes('--retry-cap-undo')) {
     // Undo is its own one-shot: dry run unless --apply, and --apply never enables the normal proven-close writes.
     return { dryRun: true, defaultedToPreview: false, forceDigest: false, applyUsageRetry: false, applyProvenClose: false,
-      closeOnly: false, retryCapUndo: true, retryCapUndoApply: apply };
+      closeOnly: false, retryCapUndo: true, retryCapUndoApply: apply && !explicitDry };
   }
   return {
     dryRun,

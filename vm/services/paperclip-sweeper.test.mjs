@@ -2756,6 +2756,8 @@ test('retry cap undo: parseSweeperArgs keeps --apply from enabling normal writes
   assert.equal(live.retryCapUndoApply, true);
   assert.equal(live.applyProvenClose, false);
   assert.equal(live.closeOnly, false);
+  const preview = parseSweeperArgs(['node', 's', '--retry-cap-undo', '--apply', '--dry-run']);
+  assert.equal(preview.retryCapUndoApply, false);
 });
 
 test('retry cap: deleted notices and a deleted marker are ignored', async (t) => {
