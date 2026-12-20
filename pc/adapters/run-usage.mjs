@@ -267,7 +267,8 @@ const tsMs = (row, field = "timestamp") => {
 };
 
 // Claude Code: assistant lines carry message.id, message.model, message.usage. A message id can repeat (streamed
-// partial lines): count it once, keeping the per-field maximum. Lines stamped before the run start are skipped, and
+// partial lines): count it once, keeping the per-field maximum. Lines stamped before the run start, or without a valid
+// timestamp, are skipped, and
 // only the selected session and its subagent transcripts (projects/<p>/<id>/subagents/*.jsonl) are read.
 export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), cwd, sessionId, platform = process.platform } = {}) {
   if (!cwd?.trim() || !validSessionId(sessionId)) return [];
@@ -294,7 +295,8 @@ export function readClaudeUsage({ sinceMs, env = process.env, home = homedir(), 
       const usage = msg?.usage;
       if (!usage || typeof msg.id !== "string" || typeof msg.model !== "string") continue;
       const ts = tsMs(row);
-      if (ts !== null && ts < sinceMs) continue;
+      // A row without a valid timestamp cannot be shown to belong to this run (a resumed session carries older rows).
+      if (ts === null || ts < sinceMs) continue;
       const cur = byId.get(msg.id) || { model: msg.model, input: 0, create: 0, read: 0, output: 0 };
       cur.input = Math.max(cur.input, num(usage.input_tokens));
       cur.create = Math.max(cur.create, num(usage.cache_creation_input_tokens));
@@ -389,7 +391,7 @@ export function readAgyUsage({ sinceMs, home = homedir(), sessionId, subagentSes
         !Number.isFinite(row.output_tokens)
       ) continue;
       const ts = tsMs(row, "created_at");
-      if (ts !== null && ts < sinceSecMs) continue;
+      if (ts === null || ts < sinceSecMs) continue;
       const key = Number.isInteger(row.step_index) && row.step_index >= 0 ? `s:${row.step_index}` : `l:${fallbackIdx++}`;
       const cur = byStep.get(key) || { model, input: 0, read: 0, output: 0 };
       cur.model = model;
