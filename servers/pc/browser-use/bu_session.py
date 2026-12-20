@@ -661,9 +661,36 @@ def stop_idle(idle_minutes=45, owner=None, dry_run=False, now=None, pid_alive_fn
     return out
 
 
+def _agent_cloud_profile_id(name, dry_run=False):
+    """Find (or create, once) the per-agent cloud profile by name. No sign-in data is touched."""
+    if dry_run:
+        return f"(per-agent profile {name}; resolved at start)"
+    page, found = 1, []
+    while True:
+        r = call("GET", f"/api/v4/profiles?pageSize=100&pageNumber={page}")
+        found += [p for p in r.get("items", []) if p.get("name") == name]
+        if page * r.get("pageSize", 100) >= r.get("totalItems", 0): break
+        page += 1
+    if len(found) > 1: sys.exit(f"{len(found)} profiles named {name}; Josh must pick one (do not delete).")
+    return (found[0] if found else call("POST", "/api/v4/profiles", {"name": name}))["id"]
+
+
 def _profile_id_for(a):
-    """--profile (josh-shared | ephemeral-clean) wins; else BU_PROFILE_ID env; else josh-shared."""
+    """F168. An agent id (--agent-id / BU_AGENT_ID) selects that agent's own profile; it cannot be combined with --profile.
+    Else --profile (josh-shared | ephemeral-clean) wins; else BU_PROFILE_ID env; else josh-shared.
+    No agent id with BU_AGENT_PROFILE_COMPAT_SHARED=0 refuses (default is 1: old shared behaviour)."""
+    import bu_agent_profiles as bap
     name = getattr(a, "profile", None)
+    try:
+        kind, pname, aid = bap.cloud_profile_decision(getattr(a, "agent_id", None))
+    except bap.AgentProfileError as e:
+        if name == "ephemeral-clean":  # no sign-ins involved; always allowed
+            return PROFILE_CHOICES[name]
+        sys.exit(f"Refusing: {e}")
+    if kind == "agent":
+        if name:
+            sys.exit("Refusing: --profile cannot be combined with an agent id (each agent keeps its own profile).")
+        return _agent_cloud_profile_id(pname, bool(getattr(a, "dry_run", False)))
     if name:
         return PROFILE_CHOICES[name]
     return os.environ.get("BU_PROFILE_ID") or PROFILE_ID
@@ -1947,6 +1974,8 @@ def build_parser():
     s = sp.add_parser("start")
     s.add_argument("--timeout", "--minutes", dest="minutes", type=int, default=15, help="browser timeout in minutes")
     s.add_argument("--agent", help="non-sensitive agent label (defaults to BU_OWNER)")
+    s.add_argument("--agent-id", dest="agent_id", default=None,
+                   help="F168: agent id; uses this agent's own profile josh-agent-<id> (defaults to BU_AGENT_ID)")
     s.add_argument("--task-label", "--task", dest="task_label",
                    help="non-sensitive task label (defaults to BU_TASK_LABEL or unspecified)")
     s.add_argument("--dry-run", action="store_true", help="show launch settings without contacting Browser Use")
@@ -2005,6 +2034,7 @@ def build_parser():
     vr.add_argument("--model", default=None)
     vr.add_argument("--proxy", default="none")
     vr.add_argument("--profile", choices=sorted(PROFILE_CHOICES), default=None, help="josh-shared (default) or ephemeral-clean")
+    vr.add_argument("--agent-id", dest="agent_id", default=None, help="F168: agent id; uses profile josh-agent-<id> (defaults to BU_AGENT_ID)")
     vr.add_argument("--agentmail", action="store_true")
     vr.add_argument("--output-schema", default=None)
     vr.add_argument("--max-cost", type=float, default=None)
