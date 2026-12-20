@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult } from "../run-hermes-cloud.mjs";
+import { CLOUD_MONITOR_NOTES, pendingCloudDispatchFromComments, pendingCloudRunFromComments, reportCloudResult, finalCloudExit } from "../run-hermes-cloud.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const ME = "agent-me";
@@ -146,5 +146,67 @@ test("a failed diagnostic report propagates a nonzero exit and does not post a f
     assert.equal(result.exitCode, 1);
     assert.equal(result.outcome, "report_failed");
     assert.deepEqual(writes.map(({ method }) => method), ["POST"]);
+  });
+});
+
+test("a run still going is parked on a monitor, not blocked, and its later proof still counts as work evidence", async () => {
+  await withBoard(ISSUE, 200, async (writes) => {
+    const parked = await reportCloudResult({ issue: ISSUE }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1, timedOut: true },
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" },
+    });
+    assert.equal(parked.exitCode, 0);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].method, "PATCH");
+    assert.equal(writes[0].body.status, undefined);
+    assert.equal(writes[0].body.executionPolicy.monitor.notes, CLOUD_MONITOR_NOTES);
+    assert.ok(Date.parse(writes[0].body.executionPolicy.monitor.nextCheckAt) > Date.now());
+    const pendingDispatch = pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME);
+    assert.deepEqual(pendingDispatch, { runId: RUN, planId: PLAN, statusVersion: ISSUE.statusVersion });
+    await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, pendingDispatch, res: { exitCode: 0 },
+      receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` },
+    });
+    const closing = writes.slice(1).filter(({ method }) => method === "PATCH");
+    assert.equal(closing.length, 1);
+    // This board fixture has no blocker list, so verified work goes to in_review; a stale result would only be a comment.
+    assert.equal(closing[0].body.status, "in_review");
+    assert.match(closing[0].body.comment, /returned work evidence/);
+  });
+});
+
+test("a running cloud run on a changed task falls back to blocked without a monitor", async () => {
+  await withBoard({ ...ISSUE, statusVersion: 10 }, 200, async (writes) => {
+    const result = await reportCloudResult({ issue: ISSUE }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1 },
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" },
+    });
+    assert.ok(writes.every(({ body }) => !body.executionPolicy));
+    assert.match(result.note, /is still running on Hermes Cloud/);
+  });
+});
+
+test("a refused monitor write falls back to the blocked report", async () => {
+  await withBoard(ISSUE, 403, async (writes) => {
+    const result = await reportCloudResult({ issue: ISSUE }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1 },
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" },
+    });
+    assert.ok(writes[0].body.executionPolicy);
+    assert.equal(writes[1].body.status, "blocked");
+    assert.equal(result.exitCode, 1);
+  });
+});
+
+test("a successfully parked run keeps exit 0 even though the dispatch wait failed", async () => {
+  await withBoard(ISSUE, 200, async () => {
+    const res = { exitCode: 1, timedOut: true };
+    const receipt = { run_id: RUN, plan_id: PLAN, status: "running" };
+    const reported = await reportCloudResult({ issue: ISSUE }, { useApi: true, acceptedRunId: RUN, planId: PLAN, res, receipt });
+    assert.equal(reported.parked, true);
+    const base = { reportExitCode: reported.exitCode, outcome: reported.outcome, provedReceipt: false, receivedPending: true, res };
+    assert.deepEqual(finalCloudExit({ ...base, parked: reported.parked }), { failed: false, exitCode: 0 });
+    // Without the park the same failed wait still fails the wrapper.
+    assert.equal(finalCloudExit({ ...base, parked: false, receivedPending: false }).exitCode, 1);
   });
 });
