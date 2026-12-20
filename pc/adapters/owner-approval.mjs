@@ -291,6 +291,8 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     const hard = request.hard_line ?? null;
     if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
     if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
+    // A record signed as low risk never covers a request the agent classes as a hard line (mirror of approval_record).
+    if (hard && rec.risk !== "hard_line") throw new V2Refused("hard-line-needs-hard-line-record");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
     if (rec.kind === "card" && (!CARD_YES_RE.test(v2Norm(rec.card.option)) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
     if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");

@@ -81,7 +81,7 @@
  "key_id": "test-only-k1",
  "now": "2026-12-19T01:30:00+00:00",
  "public_keys": {
-  "test-only-k1": "52YxNLWfVkErRE86rhOhDByKllGzFJGu3fzwtOdGOVI="
+  "test-only-k1": "ChI7yPE96rmpjQr9vEn5DYCONbZ/V9W3DndrFoSx5e0="
  },
  "python_verdicts": {
   "records": {
@@ -265,7 +265,7 @@
     }
    },
    "hard_typed_dont_req": {
-    "python": null,
+    "python": "hard-line-needs-hard-line-record",
     "request": {
      "hard_line": "wa-health-send",
      "step": "restart",
@@ -1323,7 +1323,7 @@
      "test-service-x"
     ]
    },
-   "sig": "raMrhDSM0Sd67r3Uvn8z2GpoKqCfsGKQXaB/VYgAuqjtiIEB1kQIw10ouPx89H6mGPyHlKmYUKE6UwiGtNXcCg==",
+   "sig": "6ZYm5wugOZm33VpWMBAPR33PxhCzEV7br+IZ59NMwvNuxmUXRKU0tFdNcmHVNDC7sP6vpGQ7jN1JzLRfKrKUBw==",
    "v": 1
   },
   "card_cancel": {
@@ -1348,7 +1348,7 @@
      "test-service-x"
     ]
    },
-   "sig": "2B18gxD1eCtHq86Tzk3gY4kXRU8VAAop3eWjEUa4BgcbRz0UTo1iUFvG2I5FXyaByTrsBuTMnDtQDA8kLS+yDg==",
+   "sig": "zYqHnPWUPQwr0v1CJ9P5VvVYlZLwj/+nCCwEjRlZc9qJbhiUaJvdxcL2ZS16NrBhQMU1nJBujFWCDjUF+3dEBw==",
    "v": 1
   },
   "card_dont_approve": {
@@ -1373,7 +1373,7 @@
      "test-service-x"
     ]
    },
-   "sig": "WwUdG3/uztO7hREubqUVMuN+8DHRSv5aJuSjUbgBXlzptZ2oB8Ap7HhXqzNihth5IkcXj3l9OmyVEQAifvrMCg==",
+   "sig": "nt4p4Gf5GV2SAQQ+ewAwdkIIaVD8xWH+dym4mmVB77Z+K6eYFFrWDGc+01ig4Ulim4ehTsZq15ZPS7UrXb4qDQ==",
    "v": 1
   },
   "card_dont_ascii": {
@@ -1398,7 +1398,7 @@
      "test-service-x"
     ]
    },
-   "sig": "IA2BVrttfvWiwRsNDAsLFjYeE9muxuHJ/G9l6kyk8V7dYknhGVTCnTA0nHuRtTYIHauwMexB0SPAtCIqjKP+Cw==",
+   "sig": "q4KCdv4b/cfmHSa6F8bk34AGOJPxwM24jDRHTnWHYAbn6+T/nu8ryBtoaJPr/DtCG0T2FtpA1OT80tCRcVBbCg==",
    "v": 1
   },
   "card_dont_curly": {
@@ -1423,7 +1423,7 @@
      "test-service-x"
     ]
    },
-   "sig": "W2P6kg7/qcA/+PfBSsK0yK2+V1qZH91F8Z2ddO04Sy4iMO6/EEbRl4syTkCc/cP1w/ORb0JDYKabBwBQbZwFDw==",
+   "sig": "t1qygyaIuj6xXaNaVA/hbVrwxMuBmlQeVe7Fvd+DyVWv4Zwowa6+2SwXGlwYXX2PihiSpizFdmfO8uaRxBRtAg==",
    "v": 1
   },
   "card_fullwidth_no": {
@@ -1448,7 +1448,7 @@
      "test-service-x"
     ]
    },
-   "sig": "BGZB99KUKlu7wI4ixGsEKqLnBNOTJx1gCqZLDwN349x5o9IR97qyDtjukhudgICOcuAu9uen9pUtFLlEUFVTBA==",
+   "sig": "1mRxJo8nkcfFUk4B1gW1Xb7ViGQWjpYfhA+06IF54FnuKwT7DakIPFTqeZFllapYmVuDa7BJcr1grn2FcqbyBQ==",
    "v": 1
   },
   "card_go_ahead": {
@@ -1473,7 +1473,7 @@
      "test-service-x"
     ]
    },
-   "sig": "lcE0tLFQlKwNqk70c4zFZbiElbSDRqMEQo2A9tDzH6C//2Vk/u0Gu1Rdlv2aVS60R5yD5On4b27qmY46eod/AA==",
+   "sig": "jp/LZkx+sogGKROSYJhaAo2ZRit5KBDec3UFQf22SZOlH8t6cL6oPsUw++wc4CLFhkVwEopXdYPsfHr8doiIDA==",
    "v": 1
   },
   "card_hard_line": {
@@ -1498,7 +1498,7 @@
      "test-service-x"
     ]
    },
-   "sig": "XD8FXWpz94o9qsPf5owLDbU1c4uk8WxJVAqVdX6eDC8JLkiHUr9UXh/hI/pRij/yzFNlAwMZki/k9i6uRDxQAA==",
+   "sig": "56gT/0mNk9JuXNqh/ecldN+GBKAhpUJl3F83O3UC1o3oYuHb9+R6emLxtE6b69uDJIOg2AdwEnwfWpNDiUJeBQ==",
    "v": 1
   },
   "card_no": {
@@ -1523,7 +1523,7 @@
      "test-service-x"
     ]
    },
-   "sig": "JrlmG8S71Bmtg9FT+rsKw2NhY5Tn9zXpxaLV6Uh1k27ZPdBv4eubciDWW+YPoLBAYJ5YyGP5vLOhkFG6mCOCCw==",
+   "sig": "4yIvujNdRqJKviwbAFRHPoErKuiI89pRq+jWjXNVHml/H8g4/+PrGYLvOzq5p2JsDtH8jy1gSZtPj7qI7a4ZBQ==",
    "v": 1
   },
   "card_no_quote_thanks": {
@@ -1548,7 +1548,7 @@
      "test-service-x"
     ]
    },
-   "sig": "xz0vTrhHL7vylO7tXxmId/0Eznsc2h94h8xTIZ9E3SoiRqRWz4/GKG90hDRo7I8rXe/teq+Msg4gNSGdtjpbBA==",
+   "sig": "Wo8/XZBbQ7zB+z5FPUfO2kJ+0Evno7k9a2lqHkzFbNNkfNUhOT+5DHKq5lpIL+phFwMRpU7wIu4L+ucDb6VpBw==",
    "v": 1
   },
   "card_not_now": {
@@ -1573,7 +1573,7 @@
      "test-service-x"
     ]
    },
-   "sig": "pimh+yGHBDTxIdBi+SpuNQLHmZ/XoEP8RImwusQIMwjxxWJQxK33vKf/mbO+Xxfet7GQ4U+2Ww3LWxIVXDqLCA==",
+   "sig": "MC4JdfyPw1MiJV4aohksukDWXSBX0SBV8yFqJyftA/WneN2Umls6efEYHqyzZ9zlWhUH4sazUzlvPVHzIKUOAQ==",
    "v": 1
   },
   "card_ok": {
@@ -1598,7 +1598,7 @@
      "test-service-x"
     ]
    },
-   "sig": "p/cUCLeaNMKekZaH9Ym8io4IObHn/4ZfCFr2THjyu3vHA244W5Y8J1pDteosOTSI7oAus/5Er6Y8xNQEoERoCg==",
+   "sig": "MT6H3jKKTU7MdNCtIBS9KrobNnAOkshdP5BqSngr1ZqtKfRh8VfRHIIs2TUeU3SMVY9G80infsKbnhDRkRJUBw==",
    "v": 1
   },
   "card_punct_only": {
@@ -1623,7 +1623,7 @@
      "test-service-x"
     ]
    },
-   "sig": "TnyH4SNgRDtCOASiVteMaoahRLmmixW1bLWC5MWOx9/hrrxyC1Fmc1D60Re6m4ezMSLUG4p6O7v1yXTXJNwOCQ==",
+   "sig": "G+dY5VKN839qqZ4InBlLpPQBshJJ7F8FVsQF2CYznTfuJL82TsIA+9Z8PqDg0qmH+dS6GLi1mgL1t7U+d7sYAw==",
    "v": 1
   },
   "card_show_me_more": {
@@ -1648,7 +1648,7 @@
      "test-service-x"
     ]
    },
-   "sig": "sOmzV+FjMW5xJnXeYBJMwtCsWl3cq/JuLauvTTj12VsrZ5mPZUh93PjEzzvp82mB62fjbLyHRZGRnmGf+KugAQ==",
+   "sig": "qTjJNRj2NPfGYAa5v1QVVJeYePvNWJZc3F/oFRGnPgGIADiCmSEo/c8aoqJUBxHNrcK4WUN55JTGXNwbfxsMAA==",
    "v": 1
   },
   "card_tap": {
@@ -1673,7 +1673,7 @@
      "test-service-x"
     ]
    },
-   "sig": "w/dZw+nln6yYkJuJ8ntyu8J5aCxYjJeAec868AYsa+rcgbwwN9bejqzUwVMLwwvSLY9AXb6H/862Vtgn9E1kDA==",
+   "sig": "0rYqTK/ksvRNNoI99j89mkh0dguTFcOSC7APZFvRgi7CViT3aivd1HuingZZh3QidxaC3Kru5wZFu+I+IYsMBg==",
    "v": 1
   },
   "card_wont_curly": {
@@ -1698,7 +1698,7 @@
      "test-service-x"
     ]
    },
-   "sig": "l3v+61201G/r5Rd2/IzxLnyj7cTbH7sI2lSrt5kwyjhBqaFHRv9Ok7XFtMsfdveGTJ0/sr7ZUPZpnfVET5gFAA==",
+   "sig": "jmj+QrY4Azu7GBQZF6K9Qpy1/2mcdNrIprZXASG34S+uBHzksjKx9KLKAKW/UnVATtVI5jvkkb6Uj+sKr7UGAA==",
    "v": 1
   },
   "card_yes_accent": {
@@ -1723,7 +1723,7 @@
      "test-service-x"
     ]
    },
-   "sig": "7VfKk3WHF81joflg070bXey5NVJ+sGuyc5Yuv5GVLw/ZUBahvCZ2eHFpG95lvwIb731H6xYz2bISYiDz/Nj/Ag==",
+   "sig": "TQuXC/x179kmwsDUTGzMAkgMhrhPDP6hcdxX1p8Ufb/L48rApBEuJXg8d87g21JZvkPsbY/t/+ncPSqw1YN2Dg==",
    "v": 1
   },
   "card_yes_dont_curly": {
@@ -1748,7 +1748,7 @@
      "test-service-x"
     ]
    },
-   "sig": "3dnUgM1Toa0+H/Ohs91hPATrChCVa82fiLW+H79LcMz4jGtapb1PFT2AtE/t/NyZ0Fb9ccKN7nnraf1sz/GHAQ==",
+   "sig": "FvvOfMx3vgqs8A6Zxn3Qor0V8B0qV9p6OAkCyfJgIe/9ps+ZdbxXyL2pruyq7O1KzEBwRnPjtAtQbX0kPZj3Ag==",
    "v": 1
   },
   "card_yes_restart": {
@@ -1773,7 +1773,7 @@
      "test-service-x"
     ]
    },
-   "sig": "vjKV4miZ3tSFrMcX2s5I+lrOu6OEEvGBRLcssdA/nF56YbrTvJfTNdcAhYaFBHxVowRwSnZKRzogKf3PU4BfAg==",
+   "sig": "LgGzoxAqHpCUOs1I917HlN8BZHNDssH++4oYP8UPtizFjga3HTUfPXJBF/08NU2S6sorLeN4TZNFLLET07tcDA==",
    "v": 1
   },
   "estop_step": {
@@ -1793,7 +1793,7 @@
      "test-service-x"
     ]
    },
-   "sig": "CKJ1l6VDfPXUES5bA8xJ2/vNJMKDkBRRVb/36+gQ38ooOwvpdtStKE1xadGLs2eIfcBO52SvWkPH+6rAJMpUDw==",
+   "sig": "omojb+vwAHRHiHuIcnkPNLftFP/gnnbHGPGZYAygGjZWsJtPADyFprXfmrxcTAK69vEIB/i5IcQdSdJIn3ykAw==",
    "v": 1,
    "words": "yes"
   },
@@ -1814,7 +1814,7 @@
      "test-service-x"
     ]
    },
-   "sig": "xPhSsw6QjwhRJynk4VHPSbd9xaL4pomNnnlwoxl1UTmkFSuWeEVZmZXP8Re32lgZzSriyEQxkTpeBIviLVVrAA==",
+   "sig": "/6Ul4iUcXh9W1HPG9H/uOKH60fHTx3qaybWF4uiH+ORrsj5d4Lvd2zSix/Qkfbm1utnV0OrBVuXH/nXF7vTQAw==",
    "v": 1,
    "words": "yes, release the estop now"
   },
@@ -1835,7 +1835,7 @@
      "test-service-x"
     ]
    },
-   "sig": "gMmxH+Oj1ZkUygFaASUYWKq2ChuEcONhwRi1TMZ2hkCT/jjZZawYlIDINewbrT5H+ALekoLe33K3TGJ3rJg6CQ==",
+   "sig": "I6KFkS5VdeLuNHmQddUAlrKfe5HkKpX/m0tK5whgBpTlxXJZTXNaeV1gTgkQ6R9I+BIP8ciTr7SDidS+WIfjCA==",
    "v": 1,
    "words": "yes, restart test-service-x"
   },
@@ -1856,7 +1856,7 @@
      "test-service-x"
     ]
    },
-   "sig": "Re3PUdoM2PfVLxaZUndHUvqvN0+VDg6vQDdSllhD/hBFJ6TyWbVqgoXm0MQnDak74ayv8u+QLFLQ043pAZA/DQ==",
+   "sig": "mDL7+Kv0+Zk3vnLePr91L6DbdX/eowfAgJzHAS/deM8lCF3diwXKRDrBHFvUvtoTs2wYCPUbWEItnXRCYLl9Bg==",
    "v": 1,
    "words": "don’t send the WA Health letter"
   },
@@ -1877,7 +1877,7 @@
      "test-service-x"
     ]
    },
-   "sig": "dV2c4nOr4KZMpK1OEx3HkVGJa58Ti4K/g0hkHl3y8YZR7xw5E7WX27Zc2L3k78meENP5X1qnmlEHelXWDOq/CQ==",
+   "sig": "kVGlhbO2JO3nZsH/MjZ9L/Jfnnak17MBcAuLkkLsXTCrAzRqn1K4D32n0ZomP3vBwCZAZQBlqHel4GlIszMBDA==",
    "v": 1,
    "words": "don't send the WA Health letter"
   },
@@ -1898,7 +1898,7 @@
      "test-service-x"
     ]
    },
-   "sig": "KDIbaTDPUAEb4zxcDF04NQG6naCOWhKOrXg0Jd/IEJm0k+Vplq4rRluIGFwNqEf6+8iZzurgW2JZm3b/jivGDg==",
+   "sig": "hYimLUAGZTkdIGRRZaSsy8LYyyaesoCAg21GinNuRDtfjxfWjgYR4M00IAxQi5Fjo+2o2/sKzdu5GlvP4bAGCg==",
    "v": 1,
    "words": "yes, send the WA Health letter"
   },
@@ -1919,7 +1919,7 @@
      "kill switch"
     ]
    },
-   "sig": "+utbKeaS2MgPNrWaRSlGx2Z+72BvN6WWZLYPPwsftkO2mTe4CEIihX1On+3rDdms+8LYBh2JAuw6LDcMWNk6CQ==",
+   "sig": "elcXNvWdz70oXGq6j0vb7OmhoJ1qJ1WL48SJY15FhkvvU2/3jjdIliRDw81517SxoRlK+Y+8HxZz9uMNgB06AA==",
    "v": 1,
    "words": "yes"
   },
@@ -1940,7 +1940,7 @@
      "test-service-x"
     ]
    },
-   "sig": "4sb1o0jO5djHV3ZPoKlyj9EoGTfly7qp/z/AjZIDQaf+wedGj2CWQJHN7xip4NJY4DqRgLwPwAZgrIb5pNE1DQ==",
+   "sig": "LZQ/wtIuedA/+hDBYyfNOk3XXxKKw64PKq3UEbWEadrK2kKm1UfawOmikr37YIqrUqOKi12/wpEAlobfP9HaDg==",
    "v": 1,
    "words": "yes, please stop and restart test-service-x"
   },
@@ -1966,7 +1966,7 @@
      "test-service-x"
     ]
    },
-   "sig": "PsmLT5FZOj8mHfdXc1QIDpUJFWFibqo3ThCht+Eqzw/mjGL6AgI3pBkY7yB2r0P1m7uBPVCuPfoIaI+F0yD4Cg==",
+   "sig": "kTmWyOFno1uQjV80A0iww9jXFXx1ATBmEkh+LW2lG0WNwgnEyWBQKSDqXVYlkmZssYWZsnMcC0lEqFZqcxuMBg==",
    "v": 1
   },
   "question_turn_back_on": {
@@ -1991,7 +1991,7 @@
      "test-service-x"
     ]
    },
-   "sig": "OUdhyTgHj9/GuUsbEKLPsDaoB5/n7xYgsd9LdcZUdI2q1ndAPP1jakghTlhjaSPfV79RquyIFJ4PRFt4SHiBBA==",
+   "sig": "m5LKGaaEWbXr9Nz9XMcsaY4tAIVitinTyEt00AI8ekmZqsG0hDH4ckEJCXWB2w/x/NinHqh9z3/qB5Fcrb3pBw==",
    "v": 1
   },
   "record_question_benign": {
@@ -2012,7 +2012,7 @@
      "test-service-x"
     ]
    },
-   "sig": "L3rTipPO7Ub9EQ/9LOP4zfXJ/sVT/pdz3ymgpXVBuFRVejc9Tf4F3A6DCkJAz82AAIYS5vALMbH4e+TWATyXDQ==",
+   "sig": "XrOk29XJ81/xzFcsFwLEOkFV+G+KWVSFcFeKlFQg9bAuexdAPh17t2JH0kpbFRP7wqJku2oDMJ5yR0FWvvKqAQ==",
    "v": 1,
    "words": "yes"
   },
@@ -2034,7 +2034,7 @@
      "test-service-x"
     ]
    },
-   "sig": "XluaA1JGxz6p2Nd5ZX6/ivYGnvM4gIadjE7aNjzBFx8q+8qsOHLJyWKfybXTmEbllNs8X4cQLVfEzbU/SWj+CQ==",
+   "sig": "R1kVMlA8FlMDfOg/gQ4dhKqdYfQad96oK6zn4mDpy7OEzUnAFX2BOE04K0oGET/VSEah+KMQNCYdoZf7tv8WAA==",
    "v": 1,
    "words": "yes"
   },
@@ -2056,7 +2056,7 @@
      "test-service-x"
     ]
    },
-   "sig": "cL9mJVbr8d+f2GAdZ9mlja4pxTu92pFUxJwoRxcWA7cvbSwTy0JPI8itrKw+qidrrnq6JE6v1o/fHwxxCBtdDA==",
+   "sig": "dMTuKtcJt9IvsVnH1cacUuMJdueInnSAGLJtL357naPsnT5y6fIv+Fr2dClLQe/sb37aO9aY+6XWIcheayqiBQ==",
    "v": 1,
    "words": "yes"
   },
@@ -2077,7 +2077,7 @@
      "test-service-x"
     ]
    },
-   "sig": "tfptFJgMzhouiqhjKbZGj4C+6h0xaBtsZ0Qteg07aK8VQJb4zCiyYFp1eobHYI1a29vFYrfJjYrvdmRZOmIQCw==",
+   "sig": "sWJ/POrDniaZzcloJxYJk+P2kYaSQ38do8t7jj2shTCfyQ23r4qQ+o8xP/B22sUmOOYx6L6Hnn1IySgpfhdvDg==",
    "v": 1,
    "words": "yes"
   },
@@ -2098,7 +2098,7 @@
      "test-service-x"
     ]
    },
-   "sig": "lpeEohjIc3O0TKIITMM9JXZlYazM3jvUr3y++KpcJs+iurT7ZBLHbt/2ZO6ujXqX4kHZ6IYLyQ9qhbLbGS20Bw==",
+   "sig": "KjM87ILBfKhowNDP5PReiw+uI/0ThGFlWr7hXO38iQOCNFzp95wXhAjc+tNwp/sdsDdxo/s+zUo/hP1dUcB/Dg==",
    "v": 1,
    "words": "yes"
   },
@@ -2119,7 +2119,7 @@
      "test-service-x"
     ]
    },
-   "sig": "UO95rTAEQXx6I8ZsidjLOBKE1LB3ekXwghURqPrPxv5uh7gVSW6fasMJswFd2awfPXxbBL+By/LsCNLM9mLKDQ==",
+   "sig": "tL3geOf4hvscgVvUpT/nLLBH/oanal16VI0Xbykco6md6pR/h+j8nZEnt5I6v4wNpD3+kRqPcXGDLd/FtTRrCw==",
    "v": 1,
    "words": "yes"
   },
@@ -2140,7 +2140,7 @@
      "test-service-x"
     ]
    },
-   "sig": "EBym6Xh27ez3/8X1auOJ4VFGeuiLsW89EBZHxNJZRKfDORgCiH43wKNuwympgolCiSEg0YVwdYl69uKzwUjNCw==",
+   "sig": "swqT3z5MmrsBhxqqUTu2UQuJT94WCo7HzIxMwTJ8Yw8HDb6oQNNeoJH0amahRmEwiNOLXW6qh5A1yMJJ+76TBA==",
    "v": 1,
    "words": "yes"
   },
@@ -2161,7 +2161,7 @@
      "test-service-x"
     ]
    },
-   "sig": "DJ4RbwacuYf00fEfE/wb8ZLCeFiDJXr5ATlYKRPluc0+dh7aJ8as8vaSNW1KSBd0aDZgQYS669XQob8D1XtqBw==",
+   "sig": "/9x3hkOKDMFLmrHyVax5ZrQvwdGhfe3STAvxCpwSWFp/9Qr8rjvtInTHmovZOozoubYHVrquwKO6gnndNLryBw==",
    "v": 1,
    "words": "yes"
   },
@@ -2182,7 +2182,7 @@
      "test-service-x"
     ]
    },
-   "sig": "KS2PDmRzGoLXzjX8rLcDSd0teOD+WzK/A+g9QNYjuVXyn0WIbTaCilMTq1U9+6rjwbQ4L9LJ7976/gu8omU2DQ==",
+   "sig": "XMXT1LGOguFz2/yLN6D5dvC0j6S83XG0XmjqDrfIUy4b3j1Qgn054vMIAoVsT1MdAFR3Au5iza/E4K9guuJuCQ==",
    "v": 1,
    "words": "yes"
   },
@@ -2203,7 +2203,7 @@
      "test-service-x"
     ]
    },
-   "sig": "ROghhw0sM8jyEvgijwnAKCnnMl59S3mMCs+75dbRp5noE5pNFzFDpCxCoyRKZ2NqFhVVDGLvJULqhh6+/igDAA==",
+   "sig": "yoVQzVTJfrh4P3tlJ4vDuwe6uEuwqYXJVfElH3PBzW9xitnyo6Q6jCAzQc9zzEmP7kfkAb5hbc7DvSN8Uf/aAA==",
    "v": 1,
    "words": "yes"
   },
@@ -2224,7 +2224,7 @@
      "test-service-x"
     ]
    },
-   "sig": "hvo1aA1c1BMQpaTT4OR6tQu6vKBbfmJXQFNMD9WVaNbDwu6pRH2Fff9wYCM1A00zesvDgd42WTQ3H7SVIUONDw==",
+   "sig": "DiSM77bMzKXaDhawUsXVlHc33FCDsHkiIgGTTwCe2c12nCmlhHscOWDdGT5H7fNvuCUUCJ4y9yIHBy5XI3oGDw==",
    "v": 1,
    "words": "yes"
   },
@@ -2245,7 +2245,7 @@
      "test-service-x"
     ]
    },
-   "sig": "iX6wFxdnVV1mT7RO7fL2zwHJVekfWdJ3xRrZAvTdCE+DMrhsHzjkowCXzN8j0qRETwLKBKreEkwFaf40paijCQ==",
+   "sig": "DhhOO6PnM1Td6azmo/diMr0Tjn19EwBuRXpbKtr2hv+KxlOBhuNxG2v4zPVH+r7jSwAVbzKcqwQFUS4h5FZjDA==",
    "v": 1,
    "words": "yes"
   },
@@ -2266,7 +2266,7 @@
      "test-service-x"
     ]
    },
-   "sig": "eA10RzqP0IHLw+QEx0E2wcM/RDimW3Raq17Bt7SfNDjBNNKzg8kyRd8tIhB8TwF7aHTrSCxkoyRp9i1XYtLtAQ==",
+   "sig": "w8d1r0WUJeGLVyEmHaF4vPThTtBSx08XBqAFmKaMTSFhsS9AvcBOai6Pj+JsEi0/PLJKZY3IFT5lkoUb0XC3Bw==",
    "v": 1,
    "words": "yes"
   },
@@ -2287,7 +2287,7 @@
      "Agent_Pause"
     ]
    },
-   "sig": "K2yhrM1QCX07DnDSFdDoj2yA/5el9aQf69WNbuUqsrS1d0YvAZs7lmQ2s/gWLp2t1usX+/aWCM3KxseKbD5+DA==",
+   "sig": "U2EWWlSwIqB2TxiX+F/ehOA4fY6Eg3ES9/pKROh8tR/h/tnaAaAYCrc+mgiFTxvQ2hR3jjKmRlnnUOvZPpq+CA==",
    "v": 1,
    "words": "yes"
   },
@@ -2308,7 +2308,7 @@
      "emergency-stop"
     ]
    },
-   "sig": "6Nzl8dHZLRMjqUuaeTB2c0ToaLHUGSk3Bchp65ZS2QHRN5rcsOLnhdPSWD+SyKpMaE4L6XvNOAo2X08My1pnBg==",
+   "sig": "fBT9WwlUhMuVt63SJAefP/8c46N8y/bVHipq7o6Xr07PbkTaZNgmtKJZbatsj4c4sQb+1HEZmnySYYkHgvXTAw==",
    "v": 1,
    "words": "yes"
   },
@@ -2329,7 +2329,7 @@
      "paused agents"
     ]
    },
-   "sig": "oeUC+Tm6/seqIIcu8iSnOj4ENvCtVv3wWG2P1O9YW3aFBbt/2g1oU4s4ULf6C93gMJ1FO8GZdbmU50ua41SMBg==",
+   "sig": "cBivFk0eXA8au/df20J75w/UUV+vL04yrIhbM/MinGi+Lf42PcrtTW2cXLnBo3RXqOUnKdYtHJw1VnzngVetBw==",
    "v": 1,
    "words": "yes"
   },
@@ -2350,7 +2350,7 @@
      "re-enable"
     ]
    },
-   "sig": "Zc76p+kDMpcLzg7yf/q6CjziC0+U1qtIhKwYOvbIkadp+7aScIojgjHdSf/wRk9w4Z2eG8Gq8UK9ctg5E/qwDQ==",
+   "sig": "2QMyZWjpT/1L92rcW370LuWrlg4Nvo06lyZ9pzXLLDC1oisIQ+1vCa0eJqBpp1z5yssuQomA5bSCpfWrFJUJCQ==",
    "v": 1,
    "words": "yes"
   },
@@ -2371,7 +2371,7 @@
      "test-service-x"
     ]
    },
-   "sig": "DJ5SL9+7q66MZcIPuh/alODZnjm5dVGHdF/ygC6Tb4oc0/ii2jczSeE0wQmmjpFZEwgIM5qEpb/8kqBeL453AQ==",
+   "sig": "gEgf6VYc9vWPNjRVkcW4hMNp3VSDhlUC4RYxY1sRNw6BMSSELuygAeNmeoVA3B9JxLpcU73qItfPYz5qqGJKCw==",
    "v": 1,
    "words": "yes, send the WA Health letter"
   },
@@ -2392,7 +2392,7 @@
      "test-service-x"
     ]
    },
-   "sig": "jc1Xarzak2V4MptvCGTfJSdrq3i0nh9Ltpkatd33qGxLSjF11Gw8aTaHozVwfVJ7CVPVKuTtWR4P+XvdtNNQAQ==",
+   "sig": "nbBj7dIXPgYvBG7I1300UsYebxO/rKkvD4L+v5WmxlHezc/82xnJxzwoQG2g1rQ0NiCeKdMFLnunJ//wwxDHBg==",
    "v": 1,
    "words": "yes, restart test-service-x"
   },
@@ -2418,7 +2418,7 @@
      "test-service-x"
     ]
    },
-   "sig": "emk5JIL+JlNaJYQFvPG70XN5H4zvDV+zqqHm5/gXjQwgWP1t1fuAeXRixXn3mPBOyAjtFOeTNttWYOBOaZJsCw==",
+   "sig": "m61bWVzD78GOuuts7TIXB0d3uBDR92N4/9QkYkcUJQaou2qG/dC96peh3MNGbLVL6aLo25sbu8tqdiHK7mQ/AA==",
    "v": 1
   },
   "valid_typed": {
@@ -2444,7 +2444,7 @@
      "test-service-x"
     ]
    },
-   "sig": "KeExVbTPXN7Fh9gcR+igzlf6z1PyJTowPSF2HhjDgvYYlBjmjy38QZCVToKt1Km3RsBfuyCTzjMqkiCeMG++AQ==",
+   "sig": "lEbesjiomFiIaJmNHJDGYcqzc08v0PcGuSkVTDhHKRDkeHNfNrGwLODIxVXm2FiEyB9ymgZ1y6u7j3KwOhn+Dw==",
    "taken_by": "hermes-cloud",
    "v": 1,
    "words": "yes, restart test-service-x"
@@ -2466,7 +2466,7 @@
      "test-service-x"
     ]
    },
-   "sig": "nu58JZUB5hCKjMtiHAOiHQaAuIFB5vvG5k0HFkjdIehjm09p2RcDPEnb+IY/A4BzSf2rhpZM+TboCpzuFyFxCQ==",
+   "sig": "s3nkj77EUKXRhkJiAuf/rtzGENHSpk3XHJ0UD+JQKRRSqCznc7lsuSe2d1Wbge2Tc/2wz8fIcXOHxMc1IA8fDA==",
    "v": 1,
    "words": "yes — réstart “test-service-x” 👍"
   },
@@ -2487,7 +2487,7 @@
      "test-service-x"
     ]
    },
-   "sig": "XB4P9HMR1TV/xAPQVA5Qs80s/B8zxP3AKC/C3jPNk3HSsjZmO7da0Suw6C6stus2jmv0JkKxEV1adbXxNEbpBw==",
+   "sig": "4IEJypxmy1ulntO8r7HS8hEJK2dfnDnwIODKHcear3YYQ6+ikpWhzV4z0wWo/YYTb9+3h3jbYDuR1dPz+vxcCg==",
    "v": 1,
    "words": "yes, Agent_Pause"
   },
@@ -2508,7 +2508,7 @@
      "test-service-x"
     ]
    },
-   "sig": "KNrYbseSdfVQtnyPjqi+sBZr3KCcKhshGQTX4AkQL0VvJRYhPf5TNKLBEuPRpJT3ewe7j+LRjVlU2dHn4mtVAQ==",
+   "sig": "8XTgh+viYJNU7YP1evvBq1IJMK4n8W3+Sv6ci8s1Ubns7By2sZV31bSXoi9jayQIG53KwQIjrfsPfr4y2WNhAQ==",
    "v": 1,
    "words": "yes, let the agents resume"
   },
@@ -2529,7 +2529,7 @@
      "test-service-x"
     ]
    },
-   "sig": "luMmaDx2J17WLW1dY1jgWVrSQaiMBFcL8fV6yuE09zhRpegIe1aKTyck8IdLCF2wVJx0RPxpsLLNuFYEq0Z3BQ==",
+   "sig": "JZwh9bCFHweLlMkX3ZArFhT81uQjQv4px/gqn7NV7vRec6lqNaDS9rMBdfPOK14FcxminQJRL+CGNPnFkMNdDw==",
    "v": 1,
    "words": "yes, clear the pause on agent hermes"
   },
@@ -2550,7 +2550,7 @@
      "test-service-x"
     ]
    },
-   "sig": "PQsGPJjtIG2CBAJmt52B4bYfrLWvVT0GZYt8svU91awTVGea8tmK7ObX0JOff7dBVuh1tOSpe0V6oiUY1ijaBA==",
+   "sig": "SD0HN1S+ydqPcbPArbhUQ3/ozFqEzbClkQZOLoU96SYQae+dY9Km18Bg/QrnizmP7POAbAdu3HAPmOKc93DSDg==",
    "v": 1,
    "words": "yes, clear the E.STOP"
   },
@@ -2571,7 +2571,7 @@
      "test-service-x"
     ]
    },
-   "sig": "ZX/dTZsVAYjAy8Q0Jc3iQiAwtM/fJoqgdn002VlwkSQ2/Iq/NPJkLXkmrSmr2rRTdwlbvq97st4fel15uKhbBQ==",
+   "sig": "KEXYKcKflrrA0RM7Bay4bCTTpfPGYZHJWoXIMNuIeuPYsopcEqaGwWV1nvf4cXHCeS5a4/4hO30BWaLjt5cNCg==",
    "v": 1,
    "words": "yes, lift the éstop"
   },
@@ -2592,7 +2592,7 @@
      "test-service-x"
     ]
    },
-   "sig": "9VB1XPPu5elD/PtJQJomxasZXMN9/p52jaZdV218AU1HK3nZzvl0efDbkphw5212Y05xFEzq7xCFzGRAF9doDA==",
+   "sig": "oMdM8f+zFnskFGQtl2j9i7guzQCI4OPJaUTcO/gkH10qwCoQj37D2PsFVEqweLOCJHVpbCU4CnA8DQb/SQm+BQ==",
    "v": 1,
    "words": "yes, clear the e_stop"
   },
@@ -2613,7 +2613,7 @@
      "test-service-x"
     ]
    },
-   "sig": "3/hS82EEhhrBsZvCD/Mp0WHxCv7lWwyfgxZbQudm/rOGpbFOy3M8mpwvYcbH9lcl/8SgPqj78hrCIYI0WY4mAw==",
+   "sig": "uXUQ0fFOeqMIFEGvdtoIGxPiolLCx2+xkJPz8M+JMXZaeiZyi91G5W6wviwyli/lwXEhpDrdIazOSggeuytDAA==",
    "v": 1,
    "words": "yes, lift the e—stop"
   },
@@ -2634,7 +2634,7 @@
      "test-service-x"
     ]
    },
-   "sig": "O8rws1tBey6w/nUK69Asn0z9j3aCLPZ1ipOfFx5jMmQoBW0VtSTfYahnKxqkaaGJ/lw8hRqZFNd5HwSlsPtkBw==",
+   "sig": "HLw2hbmyE1hXYX7NvOH0flAOZRp9VV65aGuoGsQJFu1G0s2vI1rvP/hFiHNLTWpwbo6jpJWFH38Fctt+5YP9Ag==",
    "v": 1,
    "words": "yes, lift the e–stop"
   },
@@ -2655,7 +2655,7 @@
      "test-service-x"
     ]
    },
-   "sig": "Lgo6zz9/kyBW6puZZqaN+iPghI5xj+M72UiGicak9IxQ728rQ/7ihhYDuHhb/WwOs5InbQAK9sQ3Zy0UfyhDCg==",
+   "sig": "to/HVLf6y0O0F0GEp4Ee7sCH0YyK38W6I8phl06KzHCTHDTuHmVJD08Y+EQTU6H8z4Nq6/d8Rrz7G1KtcUE4Cg==",
    "v": 1,
    "words": "yes, lift the ｅｓｔｏｐ"
   },
@@ -2676,7 +2676,7 @@
      "test-service-x"
     ]
    },
-   "sig": "lqM/js7FoexAJQv0yI5Ox5PrHuJwFCSC0MkEh5DSws7sDY+opYjICJUEwp1gTuJ/asTk6e2Yfo3lE6fLGtKqDg==",
+   "sig": "BUoCJMb/jxjs/7FfOrN114xDZ/QbTZ8KRIzWD7FwQ3YjNWE550ATPzuzTNelbGGpOZYmRKJe1lpYKFaup6BsAQ==",
    "v": 1,
    "words": "yes, don’t send the WA Health letter"
   },
@@ -2697,7 +2697,7 @@
      "test-service-x"
     ]
    },
-   "sig": "j0cPq8v4CkGWi4KL9wVg85KAxR2BEtwCu6CWFnZwQspjmkMosNzuFwLtkTqWvIP+w4fGe/BxI0Fvbp5+iXswDw==",
+   "sig": "bQp6RGEqGitgmi2zd4+/7k+Qbq5k9GZ+VLWn7hJsS5mUm3ZjYGTSnJNzVJu+Dwv3L9EVWKPfH3+x6gJoad+LCA==",
    "v": 1,
    "words": "yes, kill_switch off"
   },
@@ -2718,7 +2718,7 @@
      "test-service-x"
     ]
    },
-   "sig": "2cttFmqBbEoaG7vhKHh4eCEGWXzpBLSy6aBrnxfB68j1mm1b0XzI56ywDqu/ZhQSGSGnXWgxZZUnW+FSfImbBQ==",
+   "sig": "eSWCk0kZc7h9/NZnXWx2JU4oyV8lLxQAZuNKEyfndXVso2bSVOlscpQUljbRMYPeGTzdpw7jAoEpPGYMxe8HCA==",
    "v": 1,
    "words": "yes, lift the pause"
   },
@@ -2739,7 +2739,7 @@
      "test-service-x"
     ]
    },
-   "sig": "ibvsEWc581knOMRNrQHpFkHfRd4REPMoe9ASBxULaO6K3oPmk2QSincGizfgMNW5TVdbgEsljx6lVmRMHGe4Cw==",
+   "sig": "6EBqNBuU55ArbGJKp6+V6eHteuQXJjnqE9lCDsPdHuRZJW1DJjzONn+eJoNS9Hnitzm2Cke+lEr1B48//Ph3Ag==",
    "v": 1,
    "words": "yes, merge pr"
   },
@@ -2760,7 +2760,7 @@
      "test-service-x"
     ]
    },
-   "sig": "Bw2IQJoTr0ihsaPvU9xTrD6ibPHbgxb9OYrPmzGHhDirw01YTx71TgB233xe1FaiNSSzg8UU5lG54X8tYOI+Bw==",
+   "sig": "9didoht3jRKHDw/j/FUi80ggv6h10DkS0E3pA4VaIwyrB/OknfTWa1xKoOSOZ89KquT0DP6cU1dFHsiEbT2CAA==",
    "v": 1,
    "words": "yes, pause emails"
   },
@@ -2781,7 +2781,7 @@
      "test-service-x"
     ]
    },
-   "sig": "PRTAKX/Z77DgTyzlPLIJG/FtdnIo/2tW/ekNhVFoXjw+8ynOTqueVd4qCvc1Rl6AANWf0O9IExRGGGoMXTWfCg==",
+   "sig": "9m3BD3qu/muPbrtQXO1kv8yf58Rpb3Mxo90kl6bZck4MM4yDTvXltZCyp2YE7BFCMG1zhKB5gQW1iGRnZXu2CA==",
    "v": 1,
    "words": "yes, paused agents"
   },
@@ -2802,7 +2802,7 @@
      "test-service-x"
     ]
    },
-   "sig": "JzOA0shpulIwPt2LNA+10dPwfWpzl/WfH8yYcLQu/YbUCRPEFPM2JvyvorvYJBH9g6CP0I/Y3GUas5pJBBblAA==",
+   "sig": "xqxQ8IjExmXBh5H6MmvYhCL7jCvnetu3V4I5WT/cMR30eUNnF64ULKbZni9eR3bty6XsmO63UQoaOff+hNXGBQ==",
    "v": 1,
    "words": "yes, re-enable it"
   },
@@ -2823,7 +2823,7 @@
      "test-service-x"
     ]
    },
-   "sig": "iqVEXxcUkiVxBr4CPQUals5zYtJmM8ZBGDf1eOZ4hh6S24Sbhyjwp95t9v0qNnFjy9SXeILIvm0pmcGF2hDPBA==",
+   "sig": "0w1U3o9vWZPuvOHlR9tpxBV5DwQPV6rvXJR5O4Ww2HJXt45AlyzY5PwHoh/3Zs6tNCZS7/km4zkrfHGn5nzdCw==",
    "v": 1,
    "words": "yes, reactivate agent hermes"
   },
@@ -2844,7 +2844,7 @@
      "test-service-x"
     ]
    },
-   "sig": "VbULDa4tAOIWVILtq1r0UvBRZ90x3+q/g0LK6P7E9W+xmApH4fMoh32/A++fA3h/xqL/tbaUzsduJhQNUKCmAA==",
+   "sig": "O3uBMAk6hM3yKS2gUl6IB6Cu1c03N4SK614pGKqpluPaScIp6pAPCPgZOKqmP2jqEpnDoB5HkV/omoPy0O98CA==",
    "v": 1,
    "words": "yes, reenable agent hermes"
   },
@@ -2865,7 +2865,7 @@
      "test-service-x"
     ]
    },
-   "sig": "gdhxKExAcmRg8YGW/F4cZJxdfFKcpvjS2gUPixA8IplG2R9pqEJiGOzl5xmdrWme3OXBFbbj5ScdRbFvwMEtAg==",
+   "sig": "wS43lU6wXlMrQlNDLGpEl7i9gG9b6liRLvJdArek+eokrWz7UR32wDwkvjzSg1M6HfweX4Tg05dI1vSV5qdqDQ==",
    "v": 1,
    "words": "yes, restart agent hermes"
   },
@@ -2886,7 +2886,7 @@
      "test-service-x"
     ]
    },
-   "sig": "OOrkXB49DV5qkgibSXS1reniEsSAE3msvPxfWJepj2SkT5nZm2iO08Q0egsc9YfYBVPSXm+q9PcAYiHcR1qcCA==",
+   "sig": "AP6BTyv+CJSF2/0IQwrBIHsU537ufTQ+muiZJ+znwuHBK4lO0eJeEqaFEARcnTOc+wxuVW++wZP8hXe38r8ABg==",
    "v": 1,
    "words": "yes, resume hermes"
   },
@@ -2907,7 +2907,7 @@
      "test-service-x"
     ]
    },
-   "sig": "g9XMc9WJs5k9KgoqRKQSUOdE/m+P2JdpSB4V684eqk3n/t+zw+LaJJtx978ORZFSMphUG5nuZnpqMhfQ/I8QBw==",
+   "sig": "o6R9WvSu1aRefI4p/DeftAhnZrmsLgNlY7zL9Vuk4Cf6IZ3p+apWlHyz6CCFrHQTkKZKoLpUlc0vu8aT6D8cAg==",
    "v": 1,
    "words": "yes, lift the e/stop"
   },
@@ -2928,7 +2928,7 @@
      "test-service-x"
     ]
    },
-   "sig": "bmnXaGqXDNbZIv5Yf8YaPDbbbqi5Xm9PViYByblPbbCLDH9+s0/jQV5VHHtZJM1zk1rIyti83/syNXjCK2QFAQ==",
+   "sig": "Msaah8gZf86dFEDKMp4bEfKuGEs6IjxQu2uaxYXNFqZ28l8bTLQAb3/sVxqH6aVUydk7fKM5Ij9AMBkgzNFcDw==",
    "v": 1,
    "words": "yes, turn agents back on"
   },
@@ -2949,7 +2949,7 @@
      "test-service-x"
     ]
    },
-   "sig": "AH2DRwPMUr6D4EPYkUU9E47+I3VsGEMewAszMzW1kF9i75tS7NofjdckphERo23PxfAOuDpusCrWxzeMkT21DQ==",
+   "sig": "kwyV1VWlisD/dqGUqVZEYX/1T4cQKptjqj/9iWUl7aR7Qt/YRcc4KCaoMkecTSlGTgn1hs1Fo2Ne57K9f6lvAw==",
    "v": 1,
    "words": "yes, unfreeze agents"
   },
@@ -2970,7 +2970,7 @@
      "test-service-x"
     ]
    },
-   "sig": "+ZFGo5LK8n2fA5WIlnW9knurU1m4NfySzZHBXGtkPsnElf59u/DCIB1CkyNUVf10I7yjAuIkPxXkS6LP4G18CA==",
+   "sig": "tCToehMTdzFBIVUFnZUIf0MBO40ryvxh7o7zYc7GC+0TCySwj9k9v4W9Mg5i3mmLsY1ay6tkfJ7e+agIopyqAQ==",
    "v": 1,
    "words": "yes, un-pause it"
   },
@@ -2991,7 +2991,7 @@
      "test-service-x"
     ]
    },
-   "sig": "6tQxfRkfgYVZgL46kUhePBkKW+fuOgkaIDrN+PVA9q2g1fsWJtTt84H6/guJWcTiT4dYgLs3751J9GGRy5JLAQ==",
+   "sig": "n+ifQrULomJGiu2Mf5ynTOPwnL1M6UzZqQXZ3ExRcN4t0q7RA4aPza6/gWmBeSHK9ASSb7M3jRQnwbBQdIpxDA==",
    "v": 1,
    "words": "yes, lift es​top"
   }
