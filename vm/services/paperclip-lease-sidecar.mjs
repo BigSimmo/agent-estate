@@ -28,7 +28,10 @@ const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 // How long one registration may wait for a PC slot (never a second dispatch). 20 Dec: 2 min was shorter than a
 // typical job, so with both PC slots busy most waiting runs expired and retried (11 in 3 min). Capped by maxQueueMs.
-const envMs = (name, fallback) => (Number(process.env[name]) > 0 ? Number(process.env[name]) : fallback);
+const envMs = (name, fallback) => {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v >= 1000 ? v : fallback;
+};
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
