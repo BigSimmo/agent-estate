@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { switchboardModel } from "./model-switchboard.mjs";
 import {
   checkAndAdvanceRoute,
   execChecked,
@@ -13,7 +14,7 @@ import {
 } from "./paperclip-run-helper.mjs";
 
 const GROK_EXE = "C:\\Users\\joshs\\.grok\\bin\\grok.exe";
-const DEFAULT_GROK_MODEL = "grok-4.7-build-fast";
+const DEFAULT_GROK_MODEL = switchboardModel("grok", "default");
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>

@@ -4,6 +4,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 
 | Repository path | Deployed path |
 | --- | --- |
+| `pc/adapters/model-switchboard.json` | `C:\Users\joshs\.paperclip\adapters\model-switchboard.json` |
+| `pc/adapters/model-switchboard.mjs` | `C:\Users\joshs\.paperclip\adapters\model-switchboard.mjs` |
 | `pc/adapters/openclaw-dpapi-task.py` | `C:\Users\joshs\.paperclip\adapters\openclaw-dpapi-task.py` |
 | `pc/adapters/paperclip-run-helper.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-run-helper.mjs` |
 | `pc/adapters/run-agy.mjs` | `C:\Users\joshs\.paperclip\adapters\run-agy.mjs` |
@@ -164,3 +166,7 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 ## Retired components
 
 Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+
+## Model switchboard (F201)
+
+To change which model does which job, edit `pc/adapters/model-switchboard.json`. It lists, per adapter (`claude`, `codex`, `grok`), the `default` model, the `light` model used for review and read-only runs, and for `claude` the `subagent` model. The change takes effect on the next run after the PC copy is updated (copy `model-switchboard.json` and `model-switchboard.mjs` next to the `run-*.mjs` files). Order of precedence: an explicit `--model` flag, then the existing env overrides (for example `PAPERCLIP_CLAUDE_MODEL`), then the file, then the built-in defaults. If the file is missing or invalid the adapters log one warning and use the built-in defaults, so a bad edit never stops a run. Set `PAPERCLIP_MODEL_SWITCHBOARD` to use a file at another path.
