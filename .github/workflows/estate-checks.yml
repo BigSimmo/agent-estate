@@ -26,6 +26,8 @@ jobs:
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: B16 library gate (fake local server, made-up data)
         run: node --test vm/verification/b16-library-gate.test.mjs
+      - name: Intent draft tool (synthetic requests, no network)
+        run: node --test tools/intent/intent-to-task.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
