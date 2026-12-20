@@ -1,12 +1,12 @@
 {
   "generatedAt": "2026-12-20",
   "counts": {
-    "total": 572,
+    "total": 573,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 566
+    "stale": 567
   },
   "items": [
     {
@@ -49,6 +49,15 @@
       "id": "automations:crosswalk-relay",
       "kind": "automations",
       "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:paperclip-morning-brief",
+      "kind": "automations",
+      "owner": "paperclip-ops",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,

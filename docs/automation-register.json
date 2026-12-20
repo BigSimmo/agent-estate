@@ -264,11 +264,11 @@
         "cron": "0 7 * * *",
         "tz": "Australia/Perth"
       },
-      "purpose": "Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up)",
+      "purpose": "Retired 20 Dec 2026: superseded by the codex 'Agent Ops \u00b7 Daily brief' Paperclip routine (JOSA-840/856/1248), which writes morning-brief-<YYYY-MM-DD> on JOSA-839. Josh approved moving this job over (JOSA-1231).",
       "maxGapMinutes": 1560,
       "evidence": "Daily brief issue document morning-brief-<YYYY-MM-DD>",
-      "status": "active",
-      "undo": "Unset PAPERCLIP_DAILY_BRIEF_ISSUE_ID for the sweeper",
+      "status": "retired",
+      "undo": "Set status back to active and set PAPERCLIP_DAILY_BRIEF_ISSUE_ID for the sweeper",
       "source": "vm/services/paperclip-sweeper.mjs"
     },
     {
@@ -409,7 +409,10 @@
     },
     {
       "id": "pc-leak-alarm",
-      "aliases": ["5469e6e920660e81", "Josh leak alarm"],
+      "aliases": [
+        "5469e6e920660e81",
+        "Josh leak alarm"
+      ],
       "owner": "hermes",
       "host": "pc",
       "schedule": {
