@@ -605,8 +605,14 @@ function hasLikelyName(text) {
   return false;
 }
 
+const UUID_SHAPED_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
+
 export function umrnNearName(text) {
-  const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
+  const input = String(text ?? "")
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "")
+    .replace(UUID_SHAPED_RE, " ")
+    .replace(JOSA_ID_RE, " ");
   for (const m of input.matchAll(UMRN_RE)) {
     const start = Math.max(0, m.index - UMRN_NAME_WINDOW);
     const end = Math.min(input.length, m.index + m[0].length + UMRN_NAME_WINDOW);
