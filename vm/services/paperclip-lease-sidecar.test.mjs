@@ -84,7 +84,7 @@ const workerKeys = {
 // Synthetic Paperclip: a queued run is admitted only after the sidecar proves the current assignment
 // (JOSA-543), so each registered run gets a running heartbeat run and an in-progress issue it owns.
 // Agent ids are the slugs, so the roster maps each id to itself.
-const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
+const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud', 'openclaw-local'];
 const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
@@ -1640,4 +1640,23 @@ test('an agent marked error after a failed run is still claimed; a paused agent 
       assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
     });
   } finally { agentStatus.clear(); }
+});
+
+test('PAPERCLIP_OPENCLAW_LOCAL_WIP raises the openclaw-local limit; bad values keep 1', async () => {
+  const prev = process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 1], ['x', 1]]) {
+      process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = value;
+      await withSidecar({ maxPcGlobalWip: 10, maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['o1', 'o2', 'o3', 'o4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `oc-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'openclaw-local', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'pc-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_OPENCLAW_LOCAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP; else process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = prev;
+  }
 });
