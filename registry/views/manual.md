@@ -12,6 +12,7 @@ Credentials and renewals are shown as counts only.
 | ChatGPT Work | - | not checked |
 | Claude.ai | - | not checked |
 | claude-cli | - | not checked |
+| Claude Code cloud threads | - | not checked |
 | claude-desktop | - | not checked |
 | claude-duet | - | not checked |
 | codex | - | not checked |

@@ -152,3 +152,27 @@ Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `r
 Findings: `conflict` (a non-owner file states a different value), `unpointed` (same value, but the file never names the owner), `owner-unresolved` (the owner file no longer states the fact; fix the config or the doc). It is report-only: exit code 0 unless `--strict` is passed. `weekly.sh` runs it and writes `fact_check.json`. Add a fact only after checking the owner file states it; change a value in the owner file, then fix every conflict it reports.
 
 Tests: `python3 -B -m unittest registry/test_fact_check.py` (synthetic docs, plus a check that this repo has no conflicts).
+
+## System ledger
+
+One source of truth for every agent and every piece of work done on the system (asked for by Josh, 20 Dec 2026).
+
+- **Agents** come from this registry (`agents/`, `retired-agents/`). The ledger lists each one with its status, whether it is in Paperclip, its last recorded work and how much it did in the last 7 and 30 days. A name that did work but has no record is flagged under "Work by agents missing from the roster".
+- **Work** is collected automatically, so nothing depends on an agent remembering to log it:
+  - every change that landed on the main branch of each repository in `ledger/sources.json` (merged pull requests and direct pushes; backup pushes are counted, not listed). Only the first-parent line is walked, so each landed change counts once;
+  - the ai-rules estate edit ledger (live PC, VM, cloud and Cloudflare changes);
+  - finished Paperclip tasks, from a Paperclip export written by a Paperclip-side job into `ledger/tasks.jsonl` (`python3 -B registry/ledger.py import-tasks EXPORT.json`). Until that job runs, task-only work shows as "none recorded".
+- **Who did it** is read from, in order: an `AUTHOR-AGENT:` line, the branch prefix (`duet/`, `codex/`, `antigravity/`, `claude/` ...), a `Claude-Session:` or `Co-Authored-By:` trailer, then the commit author name. Anything else is `unattributed`; dependabot, GitHub Actions and backup pushes are `automation`. Older agent work made under Josh's own account often shows as `unattributed`.
+- **Stored**: `ledger/work.jsonl` (one line per item: date, kind, place, title, agent, task ids). Titles only: no diffs, bodies, mail, people or patient detail; addresses, long numbers and token-like strings are removed and `check` refuses them.
+- **Views**: `views/ledger.md` for people, `views/ledger.json` (compact) for the Hub.
+- **Kept current** by `.github/workflows/system-ledger.yml` every day at 07:00 AWST, which commits only to the `ledger` branch (never `review-base`). The `ledger` branch is the live copy; the copy on `review-base` is the first fill. It reads private repos with `LEDGER_READ_TOKEN`, else `DOCS_READ_TOKEN` (Contents: read on every watched repo).
+
+| Command | Does |
+| --- | --- |
+| `python3 -B registry/ledger.py harvest [--since YYYY-MM-DD] [--repo NAME] [--via gh]` | Adds new main-branch work (from the last record minus 3 days, or `start` in `sources.json`). |
+| `python3 -B registry/ledger.py import-edits github:BigSimmo/ai-rules/ledger/estate-edits.jsonl` | Adds live edits (rolled-back and superseded ones are skipped). |
+| `python3 -B registry/ledger.py import-tasks EXPORT.json` | Adds finished Paperclip tasks, matched to agents by `paperclipId` or the `for` label. |
+| `python3 -B registry/ledger.py view [--as-of YYYY-MM-DD]` | Rebuilds both views. |
+| `python3 -B registry/ledger.py check` | Validates records and the agent maps. |
+
+Undo: delete `registry/ledger.py`, `registry/ledger/`, `registry/views/ledger.*`, `registry/test_ledger.py`, the workflow and the `ledger` branch. Nothing else reads them.

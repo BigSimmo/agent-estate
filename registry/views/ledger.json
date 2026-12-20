@@ -1,0 +1,478 @@
+{
+ "agents": [
+  {
+   "id": "antigravity",
+   "lastWork": "2026-12-20",
+   "n30": 155,
+   "n7": 152,
+   "status": "active"
+  },
+  {
+   "id": "chatgpt-work",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "claude-ai",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "claude-cli",
+   "lastWork": "2026-12-20",
+   "n30": 243,
+   "n7": 121,
+   "status": "active"
+  },
+  {
+   "id": "claude-code-cloud",
+   "lastWork": "2026-12-20",
+   "n30": 693,
+   "n7": 511,
+   "status": "active"
+  },
+  {
+   "id": "claude-desktop",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "claude-duet",
+   "lastWork": "2026-12-20",
+   "n30": 15,
+   "n7": 15,
+   "status": "active"
+  },
+  {
+   "id": "codex",
+   "lastWork": "2026-12-20",
+   "n30": 345,
+   "n7": 314,
+   "status": "active"
+  },
+  {
+   "id": "codex-cloud",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "command-code-cli",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "copilot-cli",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "retired"
+  },
+  {
+   "id": "cursor",
+   "lastWork": "2026-12-18",
+   "n30": 6,
+   "n7": 6,
+   "status": "active"
+  },
+  {
+   "id": "dot",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "gemini-cli",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "retired"
+  },
+  {
+   "id": "grok-cli",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "grokbot",
+   "lastWork": "2026-12-09",
+   "n30": 12,
+   "n7": 0,
+   "status": "paused"
+  },
+  {
+   "id": "hermes-cloud",
+   "lastWork": "2026-12-18",
+   "n30": 56,
+   "n7": 51,
+   "status": "active"
+  },
+  {
+   "id": "hermes-local",
+   "lastWork": "2026-12-18",
+   "n30": 9,
+   "n7": 7,
+   "status": "active"
+  },
+  {
+   "id": "joshmail",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "notion-agent",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "openchamber",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "openclaw-cloud",
+   "lastWork": "2026-12-06",
+   "n30": 1,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "openclaw-local",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "opencode",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "traecode",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  },
+  {
+   "id": "vscode",
+   "lastWork": null,
+   "n30": 0,
+   "n7": 0,
+   "status": "active"
+  }
+ ],
+ "counts": {
+  "backup": 17,
+  "edit": 585,
+  "pr": 1850,
+  "push": 13,
+  "task": 0,
+  "total": 2465
+ },
+ "generatedAt": "2026-12-20",
+ "recent": [
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:56:19+08:00",
+   "ref": "#36",
+   "title": "change in a private repository",
+   "where": "clinical-rag-mcp"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:51:33+08:00",
+   "ref": "#292",
+   "title": "guard proxy allows device sign-in and the board user's password change",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:51:22+08:00",
+   "ref": "#7",
+   "title": "change in a private repository",
+   "where": "mcp-servers"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:48:37+08:00",
+   "ref": "#38",
+   "title": "change in a private repository",
+   "where": "josh-mcp-gateway"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:47:30+08:00",
+   "ref": "#729",
+   "title": "docs: cloud rules conf wins over the environment; fix drill command",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:46:32+08:00",
+   "ref": "#306",
+   "title": "docs: rules digest dry run via systemd-run; record JOSA-1361",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:45:01+08:00",
+   "ref": "#1",
+   "title": "change in a private repository",
+   "where": "mcp-servers"
+  },
+  {
+   "agent": "unattributed",
+   "date": "2026-12-20T21:43:56+08:00",
+   "ref": "#300",
+   "title": "JOSA-1354 Restore W5 backup envelopes in real drills",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:42:09+08:00",
+   "ref": "#305",
+   "title": "docs: record a GitHub deployment after every install",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:41:06+08:00",
+   "ref": "#725",
+   "title": "Repo renames approved by Josh 20 Dec. Independent review APPROVE at c35a904 (comment [number]).",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:41:03+08:00",
+   "ref": "#719",
+   "title": "F92 second-opinion gate (warn mode",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:40:04+08:00",
+   "ref": "#144",
+   "title": "hub: track renamed repo edge-platform (old-name rows still count)",
+   "where": "edge-platform"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:40:03+08:00",
+   "ref": "#726",
+   "title": "agent-approved, REVIEW: APPROVE b6975c5a0103",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "claude-cli",
+   "date": "2026-12-20T21:39:53+08:00",
+   "ref": "#303",
+   "title": "B16 save-this and auto-filing",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:33:16+08:00",
+   "ref": "#290",
+   "title": "guard-review scope 'all' (every PR needs an independent approval",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:31:21+08:00",
+   "ref": "#302",
+   "title": "Update references for repo renames (edge-platform, agent-backups) and mcp-servers plan",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:30:52+08:00",
+   "ref": "#4",
+   "title": "change in a private repository",
+   "where": "agent-backups"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:27:36+08:00",
+   "ref": "#34",
+   "title": "change in a private repository",
+   "where": "clinical-rag-mcp"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:23:41+08:00",
+   "ref": "#288",
+   "title": "lease sidecar re-adopts live leased runs after a restart",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:23:38+08:00",
+   "ref": "#301",
+   "title": "PHI check no longer exempts UUID-shaped tokens that hide a record number",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "unattributed",
+   "date": "2026-12-20T21:13:27+08:00",
+   "ref": "06bb86f6e7de",
+   "title": "change in a private repository",
+   "where": "mcp-servers"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:13:06+08:00",
+   "ref": "#36",
+   "title": "change in a private repository",
+   "where": "josh-mcp-gateway"
+  },
+  {
+   "agent": "claude-cli",
+   "date": "2026-12-20T21:12:13+08:00",
+   "ref": "#281",
+   "title": "B16 library daily test and weekly PC vs cloud sync check",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T21:07:50+08:00",
+   "ref": "#33",
+   "title": "change in a private repository",
+   "where": "clinical-rag-mcp"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:59:44+08:00",
+   "ref": "#32",
+   "title": "change in a private repository",
+   "where": "clinical-rag-mcp"
+  },
+  {
+   "agent": "claude-duet",
+   "date": "2026-12-20T20:48:47+08:00",
+   "ref": "#287",
+   "title": "Deployment layout: list every module the sweeper loads",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-duet",
+   "date": "2026-12-20T20:48:44+08:00",
+   "ref": "#139",
+   "title": "Hub: say when the outside watch is not set up (display only)",
+   "where": "edge-platform"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:47:47+08:00",
+   "ref": "#289",
+   "title": "Merge pull request #289 from BigSimmo/claude/audit-pc-worker-log",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:47:38+08:00",
+   "ref": "#720",
+   "title": "Merge pull request #720 from BigSimmo/claude/audit-build-problems-playbook",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:47:30+08:00",
+   "ref": "#140",
+   "title": "Merge pull request #140 from BigSimmo/claude/project-thread-kqt9zw",
+   "where": "edge-platform"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:47:18+08:00",
+   "ref": "#723",
+   "title": "Merge pull request #723 from BigSimmo/claude/project-thread-czboew-sync-ceiling",
+   "where": "ai-rules"
+  },
+  {
+   "agent": "unattributed",
+   "date": "2026-12-20T20:47:05+08:00",
+   "ref": "#295",
+   "title": "Merge pull request #295 from BigSimmo/fix/josa-1345-openclaw-drive",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-duet",
+   "date": "2026-12-20T20:44:06+08:00",
+   "ref": "#33",
+   "title": "change in a private repository",
+   "where": "josh-mcp-gateway"
+  },
+  {
+   "agent": "claude-duet",
+   "date": "2026-12-20T20:44:03+08:00",
+   "ref": "#138",
+   "title": "Tests: sync B3 safety-gate cases to ai-rules 660f32a (skip clinical_path)",
+   "where": "edge-platform"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:31:30+08:00",
+   "ref": "#296",
+   "title": "guard-review: strict approval format, CHANGES cancels, fail closed",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "unattributed",
+   "date": "2026-12-20T20:31:09+08:00",
+   "ref": "#141",
+   "title": "guard-review: strict approval format, missed guard paths, pinned checkout",
+   "where": "edge-platform"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:24:30+08:00",
+   "ref": "#31",
+   "title": "change in a private repository",
+   "where": "clinical-rag-mcp"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:20:47+08:00",
+   "ref": "#299",
+   "title": "Cloud worker tests: stop echoing secret-named env to stdout",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:13:48+08:00",
+   "ref": "#297",
+   "title": "B6: wait for slow Paperclip saves and confirm before failing; installer adds hub-checkin.mjs",
+   "where": "agent-estate"
+  },
+  {
+   "agent": "claude-code-cloud",
+   "date": "2026-12-20T20:11:28+08:00",
+   "ref": "#298",
+   "title": "relay uses /api/estop/state; retry cap report-first, capped, with undo",
+   "where": "agent-estate"
+  }
+ ],
+ "unregistered": []
+}

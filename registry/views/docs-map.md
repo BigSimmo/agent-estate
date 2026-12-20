@@ -55,6 +55,7 @@ Which agents exist, where they run, how they wake and what each is for.
 
 - [ai-rules/docs/AGENT-HANDBOOK.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/AGENT-HANDBOOK.md) - guide (describes: `scripts/handbook-drift.mjs`)
 - [agent-estate/registry/views/manual.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/registry/views/manual.md) - generated (describes: `registry/agents`, `registry/build.py`)
+- [agent-estate/registry/views/ledger.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/registry/views/ledger.md) - generated (describes: `registry/ledger.py`, `registry/ledger/sources.json`, `registry/agents`)
 
 ## Approvals
 <a id="approvals"></a>
