@@ -48,7 +48,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $producer = Join-Path $env:RUNNER_TEMP 'openclaw-backup.mjs'
-          $uri = 'https://api.github.com/repos/BigSimmo/openclaw-backups-enc/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
+          $uri = 'https://api.github.com/repos/BigSimmo/agent-backups/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw+json' }
           $response = Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $producer -PassThru -SkipHttpErrorCheck
           Remove-Item Env:GH_TOKEN
