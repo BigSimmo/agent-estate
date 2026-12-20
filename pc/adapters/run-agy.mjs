@@ -185,7 +185,8 @@ if (!isPaperclipMode) {
   }
 
   // B12: agy has no documented local usage format yet, so this reports nothing (see TODO in run-usage.mjs).
-  await reportRunUsage({ kind: "agy", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id });
+  await reportRunUsage({ kind: "agy", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
+    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd() });
 
   const trimmedStdout = (res.stdout || "").trim();
   const trimmedStderr = (res.stderr || "").trim();

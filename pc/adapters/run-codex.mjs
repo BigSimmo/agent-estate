@@ -16,7 +16,7 @@ import {
   resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { reportRunUsage } from "./run-usage.mjs";
+import { codexSessionId, reportRunUsage } from "./run-usage.mjs";
 
 const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
 const CODEX_JS =
@@ -205,8 +205,10 @@ if (!isPaperclipMode) {
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
   });
 
-  // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
-  await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active, issueId: brief.issue?.id, cwd: brief.projectCwd });
+  // B12: report the launched session's token use, with a 5 s timeout on posting.
+  await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active,
+    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd(),
+    sessionId: codexSessionId(res, { json: forwardedArgs.includes("--json") }) });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
