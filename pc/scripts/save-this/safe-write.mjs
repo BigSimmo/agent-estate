@@ -28,7 +28,8 @@ export function realOf(p) {
 }
 
 const tmpName = (dir, kind) => path.join(dir, `.save-this-${randomBytes(8).toString('hex')}.${kind}`);
-const LINK_UNSUPPORTED = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV', 'EINVAL']);
+// EISDIR: what Windows reports for a hard link on the Google Drive G: drive (seen on the PC, 20 Dec 2026).
+const LINK_UNSUPPORTED = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV', 'EINVAL', 'EISDIR']);
 const outside = () => Object.assign(new Error('outside-lane-root'), { code: 'OUTSIDE_LANE_ROOT' });
 
 // Reads a file once through one handle: the bytes, their sha256 and the inode they came from belong together.

@@ -950,6 +950,19 @@ test('auto-file undo: an inbox link to the archive is not taken as a restore; bo
   assert.ok(!recs.some(x => x.seq === seq && x.status === 'undone'));
 });
 
+test('safe-write: a hard link refused with EISDIR (Google Drive G: on Windows) falls back to the no-overwrite move', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
+  const eisdir = () => { throw Object.assign(new Error('illegal operation on a directory'), { code: 'EISDIR' }); };
+  const move = (a, b) => { if (existsSync(b)) throw Object.assign(new Error('exists'), { code: 'EEXIST' }); renameSync(a, b); };
+  const t = join(dir, 'note.md');
+  const r = publishExclusive(t, 'drive note', { root: dir, link: eisdir, move });
+  assert.equal(r.path, t);
+  assert.equal(readFileSync(t, 'utf8'), 'drive note');
+  assert.deepEqual(readdirSync(dir), ['note.md']);
+  assert.throws(() => publishExclusive(t, 'other', { root: dir, link: eisdir, move }), e => e.code === 'EEXIST');
+  assert.equal(readFileSync(t, 'utf8'), 'drive note');
+});
+
 test('safe-write: without hard links, a no-overwrite move publishes atomically; a taken name is EEXIST; no staging left', () => {
   const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
   const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'EPERM' }); };
