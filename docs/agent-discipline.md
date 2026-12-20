@@ -37,3 +37,15 @@ Josh gives an outcome. The agent plans it, does it and proves it. For work over 
 ## Install
 
 Not installed by merging. To turn on later (Josh approves): back up `/opt/paperclip/services`, copy `paperclip-discipline.mjs` and the updated sweeper, add the switches to `/etc/paperclip/paperclip.env`, restart the sweeper. One-step undo: remove the switches (or restore the backup) and restart.
+
+## Sweeper autonomy (F91, F111, F106)
+
+All three are off unless their switch is `on`/`1`/`true`/`yes`. With the switches unset the sweeper makes no extra API calls and its report has no new keys (`selfAssign`, `repairSelfcheck`, `nightShift`). Code: `vm/services/paperclip-discipline.mjs` (pure functions) and `vm/services/paperclip-sweeper.mjs`.
+
+| Feature | Switch (default off) | Other settings | What it does |
+| --- | --- | --- | --- |
+| F91 self-assigning work | `PAPERCLIP_SELF_ASSIGN=on` | `PAPERCLIP_SELF_ASSIGN_MAX` (default 3 per sweep) | Idle agents (no active run or lease, under their concurrency limit) pick up open unassigned `todo`/`backlog` tasks whose `skill:` labels or `metadata.skills` they have (the F105 matching). Skips tasks with no project, a `hold` label, waiting-on-owner (`waiting-on-owner`, `needs-josh`, `needs=josh`) or clinical lane (`clinical` label or `lane=clinical`). PC agents (`hermes-local`, `openclaw-local`) are skipped when 4 or more PC jobs are active or the PC route is down, so cloud agents take the work. Needs the writer key; dry runs only plan. Each assignment gets a comment `Self-assigned (sweeper): self-assign chose <agent>: has <skills>`. Report key `selfAssign`. |
+| F111 self-check after repair | `PAPERCLIP_REPAIR_SELFCHECK=on` | `PAPERCLIP_REPAIR_SELFCHECK_GRACE_MIN` (default 30) | Records each sweeper repair (reassign, stale-lock release, queued-hold release). On a later sweep it is proven by a run started since, a held lease, or status progress. With none of those after the grace it is marked unproven and escalated once: one comment plus the `needs=josh` flag, then the entry is dropped (never repeated silently). Report key `repairSelfcheck` lists recorded, checked (with outcome and evidence) and escalated. The orphan reconciler and recovery boundary run outside the sweeper and are not wired in; `recordRepair`/`evaluateRepair` are exported for them. |
+| F106 night shift | `PAPERCLIP_NIGHT_SHIFT=on` | `PAPERCLIP_NIGHT_START` / `PAPERCLIP_NIGHT_END` (HH:MM Perth, default 22:00 / 06:00) | Tasks labelled `heavy`, `non-urgent` or `night` (not `urgent` priority) are only started inside the window, and go first inside it. Outside it they stay queued, not failed: self-assign skips them and the sweeper does not re-wake them. Perth is UTC+8 with no daylight saving. Report key `nightShift`. |
+
+Undo: remove the switch from `/etc/paperclip/paperclip.env` and restart the sweeper. Nothing persists except `repairChecks` in the sweeper state file, which is ignored when the switch is off and expires after 7 days.

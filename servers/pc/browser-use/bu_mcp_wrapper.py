@@ -113,7 +113,7 @@ if "_bu_wrap_orig_srd" not in globals():
         _bu_wrap_after_start(_b)
         return _b
     def use_my_chrome(*a, **k):
-        raise RuntimeError("use_my_chrome() is disabled here: agents use the Browser Use Cloud browser on josh-shared only.")
+        raise RuntimeError("use_my_chrome() is disabled here: agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
 '''
 AUTO_START_CELL = PATCH_CELL + f'''
 _bu_auto = start_remote_daemon()
@@ -252,7 +252,7 @@ class Wrapper:
             if name == "browser_exec":
                 code = str(args.get("code") or "")
                 if "use_my_chrome(" in code:
-                    return err_result(rid, "Refused: use_my_chrome() is disabled. Agents use the Browser Use Cloud browser on josh-shared only (local Chrome/Chromium is never driven).")
+                    return err_result(rid, "Refused: use_my_chrome() is disabled. Agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
                 calls_start = "start_remote_daemon(" in code
                 calls_stop = "stop_remote_daemon(" in code
                 note = None
@@ -293,7 +293,7 @@ class Wrapper:
                     resp["result"].setdefault("content", []).insert(0, {"type": "text", "text": note + "\n"})
                 return write_client(resp)
             if name == "browser_screenshot" and not self.cloud_active:
-                return err_result(rid, "No cloud browser is running in this server yet. Run browser_exec first (it auto-starts the josh-shared cloud browser); local Chrome is never used.")
+                return err_result(rid, "No cloud browser is running in this server yet. Run browser_exec first (it auto-starts your cloud browser); local Chrome is never used.")
             resp = self.call_child("tools/call", params, rid=rid)
             if resp is None:
                 return err_result(rid, "%s got no reply in %ds." % (name, CALL_TIMEOUT))

@@ -100,14 +100,14 @@ test('windows: other .cmd shims go through cmd.exe /d /s /c with quoted argv; ba
   assert.equal(findWindowsShim('claude', { env: { PATH: 'C:\\x;C:\\bin' }, exists }), 'C:\\bin\\claude.cmd');
   const inv = buildInvocation(['claude', '--version'], { platform: 'win32', env: { PATH: 'C:\\bin', ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, exists });
   assert.equal(inv.file, 'C:\\Windows\\System32\\cmd.exe');
-  assert.deepEqual(inv.args, ['/d', '/s', '/c', '"C:\\bin\\claude.cmd --version"']);
+  assert.deepEqual(inv.args, ['/d', '/v:off', '/s', '/c', '"C:\\bin\\claude.cmd --version"']);
   assert.equal(inv.options.windowsVerbatimArguments, true);
   const spaced = buildInvocation(['C:\\Program Files\\x\\tool.cmd', 'a b'], { platform: 'win32', env: {}, exists: () => false });
-  assert.equal(spaced.args[3], '""C:\\Program Files\\x\\tool.cmd" "a b""');
+  assert.equal(spaced.args[4], '""C:\\Program Files\\x\\tool.cmd" "a b""');
 });
 
 test('windows: cmd metacharacters in a shimmed command are refused, never escaped', () => {
-  for (const bad of ['a&b', 'a|b', 'a<b', 'a>b', 'a^b', '%PATH%', 'a"b', 'a\nb']) {
+  for (const bad of ['a!b', 'a&b', 'a|b', 'a<b', 'a>b', 'a^b', '%PATH%', 'a"b', 'a\nb']) {
     assert.throws(() => buildInvocation(['tool.cmd', bad], { platform: 'win32', env: {}, exists: () => false }), /cmd-metacharacter/, bad);
   }
   const r = realRunnerForShims(['tool.cmd', 'x & calc'], { platform: 'win32', env: {}, exists: () => false, spawn: () => { throw new Error('must not spawn'); } });
@@ -121,4 +121,21 @@ test('non-windows and .exe commands are spawned directly with shell:false (stub 
   assert.deepEqual([seen.f, seen.a, seen.o.shell], ['npm', ['view', 'x'], false]);
   realRunnerForShims(['git.exe', 'status'], { platform: 'win32', env: { PATH: '' }, exists: () => false, spawn });
   assert.deepEqual([seen.f, seen.a], ['git.exe', ['status']]);
+});
+
+test('windows: arguments ending in a backslash are refused; delayed-expansion "!" is refused', () => {
+  const exists = p => p === 'C:\\bin\\claude.cmd';
+  const env = { PATH: 'C:\\bin' };
+  assert.throws(() => buildInvocation(['claude', 'C:\\dir\\'], { platform: 'win32', env, exists }), /trailing-backslash/);
+  assert.throws(() => buildInvocation(['claude', 'hi!'], { platform: 'win32', env, exists }), /cmd-metacharacter/);
+  assert.doesNotThrow(() => buildInvocation(['claude', 'C:\\dir\\file'], { platform: 'win32', env, exists }));
+});
+
+test('windows: a bare .cmd/.bat name resolves to an absolute PATH entry, never the current directory', () => {
+  const exists = p => p === 'C:\\bin\\tool.cmd';
+  assert.equal(findWindowsShim('tool.cmd', { env: { PATH: '.;C:\\bin' }, exists }), 'C:\\bin\\tool.cmd'); // "." is relative: skipped
+  const inv = buildInvocation(['tool.cmd', 'x'], { platform: 'win32', env: { PATH: 'C:\\bin' }, exists });
+  assert.equal(inv.args[4], '"C:\\bin\\tool.cmd x"');
+  assert.throws(() => findWindowsShim('tool.cmd', { env: { PATH: '.;C:\\other' }, exists: p => p === 'tool.cmd' || p === '.\\tool.cmd' }), /shim-not-found-on-path/);
+  assert.equal(findWindowsShim('C:\\explicit\\tool.cmd', { env: {}, exists: () => false }), 'C:\\explicit\\tool.cmd');
 });

@@ -33,6 +33,19 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
+def check_label(path, key, value):
+    # Coarse labels only: a connection id or service label. No digit runs, "@", URLs or vault references.
+    if not isinstance(value, str) or not ITEM_ID.fullmatch(value) or DIGIT_RUN.search(value):
+        raise ValueError(f"{path}: {key} must be a lowercase service label or connection id without long numbers")
+
+
+def check_label_list(path, key, values):
+    if not isinstance(values, list) or len(set(map(str, values))) != len(values):
+        raise ValueError(f"{path}: {key} must be a list of distinct labels")
+    for value in values:
+        check_label(path, key, value)
+
+
 def check_incident(path, item):
     if not isinstance(item.get("owner"), str) or not item["owner"].strip():
         raise ValueError(f"{path}: incident needs an owner")
@@ -89,10 +102,10 @@ def load_category(kind, category):
         if 'removeOn' in item:
             allowed.update(('owner', 'removeOn', 'deletion'))
         allowed |= {
-            "agents": {"paperclipId", "status", "recovery", "expectedVersion", "agentBrowser"},
+            "agents": {"paperclipId", "status", "recovery", "expectedVersion", "agentBrowser", "allowedServices"},
             "projects": {"paperclipId"},
             "connections": {"owner", "signInMethod", "expiresOn", "clients", "testCall", "version"},
-            "credentials": {"owner", "signInMethod", "expiresOn"},
+            "credentials": {"owner", "signInMethod", "expiresOn", "service"},
             "renewals": {"kind", "owner", "expiresOn"},
             "incidents": {"owner", "openedOn", "status", "closedOn"},
             "data-map": {"location", "infoKind", "privacyClass", "owner"},
@@ -114,6 +127,10 @@ def load_category(kind, category):
             not isinstance(item["expectedVersion"], str) or not EXPECTED_VERSION.fullmatch(item["expectedVersion"])
         ):
             raise ValueError(f"{path}: invalid expected version")
+        if "allowedServices" in item:
+            check_label_list(path, "allowedServices", item["allowedServices"])
+        if "service" in item:
+            check_label(path, "service", item["service"])
         if kind == "renewals":
             if item.get("kind") not in RENEWAL_KIND or not item.get("owner") or "expiresOn" not in item:
                 raise ValueError(f"{path}: missing renewal metadata")
@@ -218,6 +235,57 @@ def rehearse(kind, item):
         if bindings[target] != (twin if expected else current):
             return False
     return True
+
+
+def load_holdings(registry):
+    """Optional registry/holdings/<agent-id>.json: which credentials an agent actually holds.
+
+    Only pseudonymous credential IDs already in registry/credentials. Absent folder or agent means unknown.
+    """
+    folder = REGISTRY / "holdings"
+    holdings = {}
+    if not folder.exists():
+        return holdings
+    agents = {item["id"] for item in registry["agents"]}
+    credentials = {item["id"] for item in registry["credentials"]}
+    for path in sorted(folder.iterdir()):
+        if path.name == ".gitkeep":
+            continue
+        if path.suffix != ".json" or path.stem not in agents:
+            raise ValueError(f"{path}: expected a JSON file named for an agent ID")
+        item = read_json(path)
+        if not isinstance(item, dict) or item.keys() - {"name", "source", "checkedOn", "holds"}:
+            raise ValueError(f"{path}: unknown fields")
+        if not all(isinstance(item.get(key), str) and item[key].strip() for key in ("name", "source")):
+            raise ValueError(f"{path}: missing name or source")
+        holds = item.get("holds")
+        if not isinstance(holds, list) or len(set(map(str, holds))) != len(holds):
+            raise ValueError(f"{path}: holds must be a list of distinct credential IDs")
+        unknown = [value for value in holds if value not in credentials]
+        if unknown:
+            raise ValueError(f"{path}: holds names a credential that is not in registry/credentials")
+        holdings[path.stem] = list(holds)
+    return holdings
+
+
+def least_access_view(registry, holdings):
+    """Per agent: credentials held vs services its job needs. Missing data is "unknown", never a guess."""
+    services = {item["id"]: item.get("service") for item in registry["credentials"]}
+    rows = []
+    for agent in sorted(registry["agents"], key=lambda item: item["id"]):
+        allowed = agent.get("allowedServices")
+        held = holdings.get(agent["id"])
+        row = {"id": agent["id"], "allowed": allowed if allowed is not None else "unknown",
+               "held": held if held is not None else "unknown", "extra": [], "unclassified": []}
+        if held is None or allowed is None:
+            row["status"] = "unknown"
+        else:
+            row["extra"] = [key for key in held if services.get(key) and services[key] not in allowed]
+            row["unclassified"] = [key for key in held if not services.get(key)]
+            row["status"] = "extra" if row["extra"] else "ok"
+        rows.append(row)
+    counts = {status: sum(row["status"] == status for row in rows) for status in ("ok", "extra", "unknown")}
+    return {"agents": rows, "summary": {**counts, "extraKeys": sum(len(row["extra"]) for row in rows)}}
 
 
 def lifecycle(registry):
@@ -404,6 +472,8 @@ def perth_today():
 
 
 def build(view, registry, rules_root=None, as_of=None):
+    if view == "least-access":
+        return least_access_view(registry, load_holdings(registry))
     if view in ('check-keys', 'check-retirements'):
         report = lifecycle(registry)
         fields = (('keys', 'dryRuns', 'invalidKeys') if view == 'check-keys'
@@ -449,10 +519,11 @@ def build(view, registry, rules_root=None, as_of=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", choices=("check-keys", "check-retirements", "dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual"))
+    parser.add_argument("view", choices=("check-keys", "check-retirements", "dashboard", "paperclip", "fingerprints", "automation-register", "credential-expiries", "hub-checks", "status", "incidents", "data-map", "connection-tests", "manual", "least-access"))
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
+    parser.add_argument("--strict", action="store_true", help="least-access: exit 1 if any agent holds an extra key")
     args = parser.parse_args()
     if args.view == "fingerprints" and args.rules_root is None:
         parser.error("fingerprints requires --rules-root pointing at ai-rules")
@@ -465,6 +536,8 @@ def main():
             args.output.write_bytes(content.encode("utf-8"))
         else:
             print(content, end="")
+        if args.view == "least-access" and args.strict and payload["summary"]["extra"]:
+            parser.exit(1)
         if args.view.startswith('check-') and (payload.get('invalidKeys') or payload.get('invalidRetirements')):
             parser.exit(1)
     except (OSError, ValueError, KeyError, TypeError) as exc:

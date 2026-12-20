@@ -18,11 +18,20 @@ import { fileURLToPath } from 'node:url';
 export const MAX_AGENTS = 6;
 export const KNOWN_AGENTS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'openclaw', 'hermes'];
 
-const CMD_META = /[&|<>^%"\r\n\0]/;
+const CMD_META = /[&|<>^%"!\r\n\0]/; // "!" is refused because delayed expansion must never see it
 
 // Find a .cmd/.bat shim for a bare command name on Windows (PATH + PATHEXT-style lookup). Injectable for tests.
 export function findWindowsShim(cmd, { env = process.env, exists = existsSync } = {}) {
-  if (/\.(?:cmd|bat)$/i.test(cmd)) return cmd;
+  if (/\.(?:cmd|bat)$/i.test(cmd)) {
+    if (/[\\/:]/.test(cmd)) return cmd; // explicit path
+    // A bare shim name is resolved on PATH only (never the current directory, which cmd.exe would search first).
+    for (const dir of String(env.PATH ?? env.Path ?? '').split(';').filter(Boolean)) {
+      if (!path.win32.isAbsolute(dir)) continue;
+      const p = path.win32.join(dir, cmd);
+      if (exists(p)) return p;
+    }
+    throw new Error('shim-not-found-on-path');
+  }
   if (/\.[a-z0-9]+$/i.test(path.win32.basename(cmd)) || /[\\/]/.test(cmd)) return null; // explicit .exe/path: run directly
   for (const dir of String(env.PATH ?? env.Path ?? '').split(';').filter(Boolean)) {
     for (const ext of ['.exe', '.cmd', '.bat']) {
@@ -35,7 +44,7 @@ export function findWindowsShim(cmd, { env = process.env, exists = existsSync } 
 
 // Turn an argv array into a spawn plan that works with shell:false. On Windows a .cmd/.bat shim (npm.cmd, claude.cmd)
 // cannot be spawned directly, so: npm runs as node + npm-cli.js when that file exists; any other shim runs through
-// cmd.exe /d /s /c with each argument quoted individually. Arguments with cmd metacharacters are refused, never escaped.
+// cmd.exe /d /v:off /s /c with each argument quoted individually. Arguments with cmd metacharacters are refused, never escaped.
 export function buildInvocation(argv, { platform = process.platform, env = process.env, exists = existsSync, execPath = process.execPath } = {}) {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some(x => typeof x !== 'string')) throw new Error('bad-argv');
   if (platform !== 'win32') return { file: argv[0], args: argv.slice(1), options: {} };
@@ -44,12 +53,17 @@ export function buildInvocation(argv, { platform = process.platform, env = proce
     const cli = path.win32.join(path.win32.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
     if (exists(cli)) return { file: execPath, args: [cli, ...argv.slice(1)], options: {} };
   }
+  const checkArg = x => {
+    if (CMD_META.test(x)) throw new Error('cmd-metacharacter-in-argument');
+    if (x.endsWith('\\')) throw new Error('trailing-backslash-in-argument'); // would escape the closing quote
+  };
+  if (/\.(?:cmd|bat)$/i.test(argv[0])) argv.slice(1).forEach(checkArg); // refuse bad arguments before any PATH lookup
   const shim = findWindowsShim(argv[0], { env, exists });
   if (!shim) return { file: argv[0], args: argv.slice(1), options: {} };
-  for (const x of [shim, ...argv.slice(1)]) if (CMD_META.test(x)) throw new Error('cmd-metacharacter-in-argument');
+  [shim, ...argv.slice(1)].forEach(checkArg);
   const quote = x => (x === '' || /[\s()!,;=]/.test(x) ? `"${x}"` : x);
   const line = [shim, ...argv.slice(1)].map(quote).join(' ');
-  return { file: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], options: { windowsVerbatimArguments: true } };
+  return { file: env.ComSpec || 'cmd.exe', args: ['/d', '/v:off', '/s', '/c', `"${line}"`], options: { windowsVerbatimArguments: true } };
 }
 
 export function realRunner(argv, { timeoutMs = 120000, spawn = spawnSync, ...plan } = {}) {
