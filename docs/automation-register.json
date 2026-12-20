@@ -505,7 +505,7 @@
         "tz": "local"
       },
       "purpose": "Library cloud sync (task 'Library cloud sync')",
-      "maxGapMinutes": 10200,
+      "maxGapMinutes": 11640,
       "evidence": "unknown",
       "status": "active",
       "undo": "Unregister-ScheduledTask 'Library cloud sync'",
