@@ -8,6 +8,8 @@
 
 How to approve: the PR body declares `AUTHOR-AGENT: <name>`. A different agent comments `REVIEW: APPROVE <head sha>` and, on its own line, `REVIEWER: <name>` (must differ from the author agent). The comment author must be OWNER, MEMBER or COLLABORATOR. A formal GitHub review in state APPROVED on the exact head sha from a different login also counts. A comment from a different GitHub login than the PR author needs no declarations.
 
+Strict format (20 Dec 2026): the approval line must be exactly `REVIEW: APPROVE <full 40-character head sha>`, starting at the first column, with nothing after the sha. Short shas, indented or quoted lines and conditional text ("if tests pass") do not count. A later trusted comment with a line starting `REVIEW: CHANGES` cancels every approval posted before it; a fresh approval after it counts again. A PR with no author login needs the declarations even from another login, and an API listing over 3,000 items fails closed.
+
 Triggers: `pull_request_target` (push/open/edit), `issue_comment` (created, edited, deleted, so removing an approval re-evaluates) and a 15-minute `schedule` that re-scans every open PR. There is deliberately no `pull_request_review` trigger: that event runs the workflow file from the PR head, so a PR could rewrite the workflow and post its own success. Formal APPROVED reviews still count; they are picked up at the next comment, push or scheduled scan. Each evaluation first posts `pending`, then success/failure; if the evaluation errors it posts `failure` so a stale success cannot survive.
 
 Limit: any workflow in a same-repo PR can post a status with the same name, so this is an accident guard (like ai-rules' honour names), not a forgery guard; the schedule re-posts the real result.

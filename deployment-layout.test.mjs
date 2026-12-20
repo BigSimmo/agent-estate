@@ -81,3 +81,12 @@ test('every local module the installed cloud adapters import is in the install l
     }
   }
 });
+
+test('every local module the installed cloud worker imports is copied beside it', () => {
+  const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
+  const beside = new Set([...script.matchAll(/^run install .*"\$W\/"$/gm)].flatMap(([line]) => line.match(/[\w.-]+\.mjs/g) ?? []));
+  const text = readFileSync(new URL('./vm/worker/paperclip-cloud-worker.mjs', import.meta.url), 'utf8');
+  const deps = [...text.matchAll(/^import\b[^;]*?from "\.\/([\w.-]+\.mjs)"/gm)].map(([, dep]) => dep);
+  assert.ok(deps.includes('hub-checkin.mjs'));
+  for (const dep of deps) assert.ok(beside.has(dep), `paperclip-cloud-worker.mjs imports ${dep}, which install-worker.sh does not copy`);
+});

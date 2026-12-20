@@ -12,7 +12,7 @@ run install -d -m 0755 "$W" "$W/adapters" /var/lib/paperclip-worker/runs /var/lo
 id paperclip-worker >/dev/null 2>&1 || run useradd --system --home /var/lib/paperclip-worker --shell /usr/sbin/nologin paperclip-worker
 run chown -R paperclip-worker:paperclip-worker /var/lib/paperclip-worker /var/log/paperclip-worker
 
-run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$W/"
+run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$W/"
 run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$W/adapters/"
 # The shared PC adapters run unchanged on Linux (platform branches inside them).

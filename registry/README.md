@@ -44,6 +44,16 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
   configurations are outside this move. Grok Bot stays listed as paused
   with its documented recovery path under JOSA-932. Antigravity stays active.
 
+## Least access (F129)
+
+Each agent should hold only the keys its job needs. Everything here is optional, report-only data; nothing is invented, so most agents show `unknown` until someone records it.
+
+- Agent records may carry `allowedServices`: a list of distinct lowercase labels (connection IDs or coarse service labels) the agent's job needs. `[]` means it needs no keys; leaving it out means unknown. No digit runs of six or more, `@`, URLs or vault references.
+- Credential records may carry a coarse `service` label, in the same style, so a held key can be matched to a service.
+- `registry/holdings/<agent-id>.json` (optional folder) records which credentials an agent actually holds: `name`, `source`, optional `checkedOn` and `holds`, a list of pseudonymous IDs that exist in `registry/credentials/`. Only add a holding you can source from a file or check; otherwise leave it out. Holdings are not part of the `dashboard`, `paperclip`, `status` or `manual` views.
+- `python registry/build.py least-access [--strict]` lists, per agent, `allowed`, `held`, `extra` (held, service known, not in `allowedServices`), `unclassified` (held, credential has no `service`) and a `status` of `ok`, `extra` or `unknown` (allowed or held not recorded). It exits 0 by default; `--strict` exits 1 if any agent has an extra key. The weekly run (`weekly.sh`) writes it to `least_access.json` in report-only mode and never fails on it.
+- Undo: delete the `holdings/` folder and the new optional fields; the view then reports every agent as `unknown`.
+
 ## Incidents
 
 `registry/incidents/` holds one JSON record per incident: `name`, `source`, `owner`, `openedOn`, `status` (`open` or `closed`) and, for closed incidents, `closedOn`. A missing owner, other status, or a closed record without `closedOn` fails to load. The folder may be empty or absent. Incidents are a separate register: they are excluded from the `status`, `dashboard` and `paperclip` views. Keep patient detail and credentials out of incident records. Synthetic examples for tests live in `registry/fixtures/incidents/`.
@@ -123,3 +133,22 @@ How it stays current:
 Note: editing an area record in a pull request silences that area's PR warning on purpose (it is the explicit "I checked this" signal); reviewers should see `checkedOn` move in the diff.
 
 Notion pages can be listed with `"repo": "notion"`, the 32-character page id as `path` and an optional `title`. They are outside Git, so their freshness rests on the area's `checkedOn` alone (doc status `external`). The Notion guides are copies: where they differ from the GitHub docs, GitHub wins, and the weekly Atlas review (Codex, Monday 08:00 AWST) refreshes them from `registry/views/docs-map.md` and the docs it lists, then sets `checkedOn`.
+
+## Archive candidates (plan F114)
+
+`python3 registry/archive_candidates.py --branches B.json --prs P.json --tasks T.json [--as-of YYYY-MM-DD] [--format json|markdown]` lists what is safe to archive after 14 days. It reads three JSON files by path and makes no network calls. (`pc/scripts/archive-proposals.mjs` is the older proposal-only script with the same 14-day rule; this one works from files.)
+
+- **Branches:** every pull request for the branch is closed or merged, none is labelled `hold`, the latest close or merge (and `lastCommitDate`, if given) is more than 14 days old. `main`, `master`, `review-base`, `phaseA-estop`, `live`, `--default-branch` and protected branches are never listed. Branches with no pull request are left alone.
+- **Tasks:** Paperclip tasks with status `done` or `cancelled`, not labelled `hold`, whose `updatedAt` (else `completedAt`) is more than 14 days old.
+- **Default is a dry run.** `--apply` only prints the commands an operator would run (`gh api -X DELETE .../git/refs/heads/<branch>`, and a note for each task); the script never runs them.
+- **Weekly:** `registry-weekly.yml` fetches this repo's branches and PRs read-only with the default `GITHUB_TOKEN` (`pull-requests: read`), writes `archive_candidates.json` into the weekly artifact and posts the list as the job summary. It deletes nothing and adds no secrets. To switch it off, remove the "Archive candidates report" step.
+
+Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
+
+## One source of truth checker (plan F87)
+
+`python3 registry/fact_check.py [--root DIR] [--config registry/facts.json] [--strict]` checks that a changeable fact is stated in one owning file and that other docs agree with it. `facts.json` lists each fact: `id`, `owner` (the file that owns it), `regexes` (capture group 1 is the value) and optional `owner_regexes` when the owner words it differently. Seeded facts: morning brief time, quiet hours, agent-estate default branch, PC global job limit default.
+
+Findings: `conflict` (a non-owner file states a different value), `unpointed` (same value, but the file never names the owner), `owner-unresolved` (the owner file no longer states the fact; fix the config or the doc). It is report-only: exit code 0 unless `--strict` is passed. `weekly.sh` runs it and writes `fact_check.json`. Add a fact only after checking the owner file states it; change a value in the owner file, then fix every conflict it reports.
+
+Tests: `python3 -B -m unittest registry/test_fact_check.py` (synthetic docs, plus a check that this repo has no conflicts).

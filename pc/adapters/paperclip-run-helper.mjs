@@ -564,7 +564,8 @@ const HARD_SENSITIVE_PATTERNS = [
 // refused (same idea as vm/services/paperclip-phi.mjs, which is not deployed beside this file on the PC).
 // WA Health text and health.wa.gov.au mentions no longer block dispatch; WA Health mail stays draft-only
 // in the mail tools themselves.
-const UMRN_RE = /\b(?:umrn|mrn|urn)\s*(?:number|no\.?|id|#|:)?\s*(?:#|:)?\s*[a-z]?\d{5,}\b|(?:^|[^a-z0-9])[a-z]\d{7}(?=$|[^a-z0-9])/gi;
+const LABELLED_UMRN_RE = /\b(?:umrn|mrn|urn)\s*(?:number|no\.?|id|#|:)?\s*(?:#|:)?\s*[a-z]?\d{5,}\b/gi;
+const BARE_UMRN_RE = /(?:^|[^a-z0-9])[a-z]\d{7}(?=$|[^a-z0-9])/gi;
 const UMRN_NAME_WINDOW = 120;
 const NON_NAME_WORDS = new Set([
   "WA", "Health", "Paperclip", "Cloud", "Josh", "Perth", "Western", "Australia", "North", "South", "East", "West",
@@ -605,15 +606,26 @@ function hasLikelyName(text) {
   return false;
 }
 
-export function umrnNearName(text) {
-  const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
-  for (const m of input.matchAll(UMRN_RE)) {
+const UUID_SHAPED_RE = /(?<![a-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![a-z0-9])/gi;
+const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
+
+function umrnMatchNearName(scanText, re) {
+  for (const m of scanText.matchAll(re)) {
     const start = Math.max(0, m.index - UMRN_NAME_WINDOW);
-    const end = Math.min(input.length, m.index + m[0].length + UMRN_NAME_WINDOW);
-    const near = input.slice(start, m.index) + " " + input.slice(m.index + m[0].length, end);
-    if (hasLikelyName(near) || LIKELY_NAME_RES[3].test(input.slice(start, end))) return true;
+    const end = Math.min(scanText.length, m.index + m[0].length + UMRN_NAME_WINDOW);
+    const near = scanText.slice(start, m.index) + " " + scanText.slice(m.index + m[0].length, end);
+    if (hasLikelyName(near) || LIKELY_NAME_RES[3].test(scanText.slice(start, end))) return true;
   }
   return false;
+}
+
+export function umrnNearName(text) {
+  const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
+  // Labelled UMRN/MRN stays visible even when the value is UUID-shaped. UUID and JOSA
+  // exemptions apply only to the bare letter+7-digit check, matching paperclip-phi.mjs.
+  if (umrnMatchNearName(input, LABELLED_UMRN_RE)) return true;
+  const bareText = input.replace(UUID_SHAPED_RE, " ").replace(JOSA_ID_RE, " ");
+  return umrnMatchNearName(bareText, BARE_UMRN_RE);
 }
 
 /**
@@ -929,6 +941,14 @@ function keepRefusedResult(runId, route, body, status) {
   }
 }
 
+// A run-linked write runs Paperclip's completion checks before it answers. On 20 Dec 2026 the median took 14 s and the
+// slowest 40 s, so the 12 s read limit reported saved results as failed (JOSA-1175). Writes are never retried.
+const RUN_WRITE_TIMEOUT_MS = 60_000;
+function runWriteTimeoutMs(env = process.env) {
+  const ms = Number(env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 120_000) : RUN_WRITE_TIMEOUT_MS;
+}
+
 export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false, signal } = {}) {
   const base = normalizedApiBase();
   const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
@@ -959,7 +979,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         method: normalizedMethod,
         headers,
         bodyText,
-        timeoutMs: 12_000,
+        timeoutMs: includeRunId && normalizedMethod !== "GET" ? runWriteTimeoutMs() : 12_000,
         signal,
       });
       let parsed = null;
@@ -1760,18 +1780,32 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     if (!options.suppressFallbackComment && isValidationRejection(result) && await stillOwns()) await post();
   };
 
+  // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
+  // requested status, on the same assignee, and this run's own comment with this exact text is there. Never writes.
+  const patchStatus = async (body) => {
+    const result = await paperclipFetch(route, { method: "PATCH", includeRunId: true, body });
+    if (result.status !== 0) return result;
+    const [latest, comments] = await Promise.all([
+      paperclipFetch(route), paperclipFetch(`${route}/comments?order=desc&limit=5`)]);
+    const runId = process.env.PAPERCLIP_RUN_ID?.trim();
+    const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
+    const rows = Array.isArray(comments.body) ? comments.body : comments.body?.comments;
+    const landed = latest.ok && comments.ok && latest.body?.id === issue.id && latest.body.status === body.status &&
+      latest.body.assigneeAgentId === current.body.assigneeAgentId &&
+      Number.isSafeInteger(current.body.statusVersion) && latest.body.statusVersion === current.body.statusVersion + 1 &&
+      Array.isArray(rows) && rows.some((c) => isResultFromRun(c, agentId, runId) && c.body === body.comment);
+    if (landed) process.stderr.write(`[paperclip-wrapper] No answer to the ${body.status} write, but the readback shows it was saved.\n`);
+    return landed ? { ok: true, status: 200, body: latest.body } : result;
+  };
+
   const recordBlocked = async (owner, unblockAction) => {
     if (!await stillOwns()) return false;
-    const result = await paperclipFetch(route, {
-      method: "PATCH",
-      includeRunId: true,
-      body: {
-        status: "blocked",
-        comment,
-        unblockDescriptor: {
-          owner,
-          action: unblockAction,
-        },
+    const result = await patchStatus({
+      status: "blocked",
+      comment,
+      unblockDescriptor: {
+        owner,
+        action: unblockAction,
       },
     });
     if (!result.ok) {
@@ -1801,11 +1835,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
 
   if (disposition === "done" || disposition === "in_review") {
     const pendingReview = await hasPendingHumanReview(issue.id);
-    const moveToReview = async (reviewComment) => (await stillOwns()) ? paperclipFetch(route, {
-      method: "PATCH",
-      includeRunId: true,
-      body: { status: "in_review", comment: reviewComment },
-    }) : { ok: false, status: 409 };
+    const moveToReview = async (reviewComment) => (await stillOwns())
+      ? patchStatus({ status: "in_review", comment: reviewComment }) : { ok: false, status: 409 };
     if (pendingReview || disposition === "in_review") {
       const result = await moveToReview(comment);
       if (isInvalidDisposition(result)) return blockForReviewer();
@@ -1860,11 +1891,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       if (!Number.isSafeInteger(statusVersion) || statusVersion < 0) return false;
       const runId = current.body.executionRunId ?? current.body.checkoutRunId;
       const expectedAssignment = { companyId, issueId, agentId, runId, statusVersion };
-      const doneRes = await paperclipFetch(route, {
-        method: "PATCH",
-        includeRunId: true,
-        body: { status: "done", comment: doneComment, expectedAssignment },
-      });
+      const doneRes = await patchStatus({ status: "done", comment: doneComment, expectedAssignment });
       if (doneRes.ok) {
         // Acknowledgement is not proof of the terminal transition or run-lock release.
         // Verify the board snapshot with the bounded GET policy; never write again here.
