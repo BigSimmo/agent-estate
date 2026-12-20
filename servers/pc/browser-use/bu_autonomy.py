@@ -771,7 +771,7 @@ def _act_type(args):
         reason = _is_blocked_type_target(meta)
         if reason:
             sys.exit(
-                f"Refusing act type on {reason}: use `fill-login` for passwords or `handover` for OTP/2FA."
+                f"Refusing act type on {reason}: use `fill-login` for passwords, `fill-code` for an agent-vault authenticator code on ordinary sites, or `handover`."
             )
         type_payload = {"selector": args.selector, "text": args.text, "clear": bool(args.clear)}
         res = bu_session._eval_ws(s, 2, resolved_id, f"{_TYPE_VALUE_JS}({json.dumps(type_payload)})")

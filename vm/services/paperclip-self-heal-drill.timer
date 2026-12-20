@@ -1,0 +1,10 @@
+# EXAMPLE ONLY. Not installed. Merging this file changes nothing live.
+[Unit]
+Description=Monthly Paperclip self-healing drills (first Monday, 10:00 AWST)
+
+[Timer]
+OnCalendar=Mon *-*-01..07 10:00:00 Australia/Perth
+Persistent=true
+
+[Install]
+WantedBy=timers.target

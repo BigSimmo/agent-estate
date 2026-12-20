@@ -33,7 +33,10 @@ fi
 step nudge nudge.json python3 -B "$HERE/nudge.py" --as-of "$TODAY" --state "$STATE" --write-state
 step retire_proposals retire_proposals.json python3 -B "$HERE/retire_proposals.py" --last-seen "$LAST_SEEN" --as-of "$TODAY"
 step exists_check exists_check.json python3 -B "$HERE/exists_check.py"
+step fact_check fact_check.json python3 -B "$HERE/fact_check.py" --root "$HERE/.."
 step build_status build_status.json python3 -B "$HERE/build.py" status --as-of "$TODAY"
+# Least access (F129): report-only, never fails the run. Use `build.py least-access --strict` to gate.
+step least_access least_access.json python3 -B "$HERE/build.py" least-access
 rm -f "$LAST_SEEN"
 
 step docs_run docs_run.txt bash "$HERE/docs_run.sh" "$OUT"

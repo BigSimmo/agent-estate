@@ -10,6 +10,18 @@ import build
 
 
 class RegistryTests(unittest.TestCase):
+    def test_agent_browser_field_must_be_a_safe_agent_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp)
+            good = {"name": "synthetic-agent", "source": "test", "agentBrowser": "synthetic-agent"}
+            (cat / "synthetic-agent.json").write_text(json.dumps(good), encoding="utf-8")
+            items = build.load_category("agents", cat)
+            self.assertEqual(build.dashboard_item("agents", items[0])["agentBrowser"], "synthetic-agent")
+            for bad in ("../x", "Has Space", 5, ""):
+                (cat / "synthetic-agent.json").write_text(json.dumps({**good, "agentBrowser": bad}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("agents", cat)
+
     def test_automation_projection_matches_checked_in_artifact(self):
         generated = build.build("automation-register", build.load_registry())
         self.assertEqual(generated, build.read_json(build.ROOT / "docs/automation-register.json"))
