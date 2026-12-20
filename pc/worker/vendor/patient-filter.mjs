@@ -1,5 +1,4 @@
-// VENDORED from BigSimmo/ai-rules patient-filter.mjs at f8cacca30c1ffc8f71165d6f023498dfc6fde312 (ai-rules main 20 Dec 2026: PRs 681 and JOSA-1138 prose-secret fixes on top of PR 666). Do not edit; re-vendor from source.
-// LOCAL PATCH (pending upstream BigSimmo/ai-rules): PIN/passcode keys in serialised JSON (plain or escaped quotes) are detected in CORE_PASSCODE_PIN_RE and passcodePinSpans. Password and other secret keys (CORE_ASSIGN_TAIL_RE) also accept escaped-quote JSON. Re-apply or drop when re-vendoring.
+// VENDORED from BigSimmo/ai-rules patient-filter.mjs at cdb5dd92d46a7a012e19262c14712fa5c03bc5b1 (ai-rules main 20 Dec 2026: PR 731 PIN/passcode and escaped-quote JSON secrets on top of f8cacca). Do not edit; re-vendor from source.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.

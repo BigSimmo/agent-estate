@@ -104,12 +104,20 @@ function persistCompletion(issue, handler) {
   };
 }
 
+// The live board answers 404 to GET /issues/:id/children; open children come from the company list.
+function isOpenChildList(url, parentId) {
+  const u = new URL(url, "http://mock");
+  return /^\/api\/companies\/[^/]+\/issues$/.test(u.pathname) && u.searchParams.get("view") === "rows" &&
+    u.searchParams.get("status") === "backlog,todo,in_progress,in_review,blocked" &&
+    (parentId ? u.searchParams.get("parentIds") === parentId : Boolean(u.searchParams.get("parentIds")));
+}
+
 function completionHandler(issue, { children = { body: [] }, latest = issue, comments = [], blocker, write = { body: {} } } = {}) {
   let reads = 0;
   return persistCompletion(latest, (method, url) => {
     const route = `/api/issues/${ISSUE_ID}`;
     if (method === "GET" && url === route) return { body: ++reads === 1 ? issue : latest };
-    if (url === `${route}/children`) return children;
+    if (isOpenChildList(url, issue.id)) return children;
     if (url === `${route}/interactions` || url === `${route}/approvals`) return { body: [] };
     if (url.startsWith(`${route}/comments?`)) return { body: comments };
     if (method === "GET" && url === "/api/issues/dependency" && blocker) return { body: blocker };
@@ -197,6 +205,12 @@ test("explicit proof does not bypass open, missing or ambiguous dependency data"
     [makeBaseIssue(), { children: { body: { children: [], hasMore: true } } }],
     [makeBaseIssue(), { children: { body: { children: [], nextPage: 2 } } }],
     [makeBaseIssue(), { children: { body: [{ id: "child" }] } }],
+    // The open-only query should never return a closed or malformed row; if it does, hold.
+    [makeBaseIssue(), { children: { body: [{ id: "child", status: "cancelled" }] } }],
+    [makeBaseIssue(), { children: { body: [{ id: "x y", status: "done" }] } }],
+    [makeBaseIssue(), { children: { body: [null] } }],
+    [makeBaseIssue(), { children: { status: 404 } }],
+    [makeBaseIssue(), { children: { body: null } }],
     [makeBaseIssue({ blockedBy: undefined }), {}],
     [makeBaseIssue({ blockedBy: [{}] }), {}],
     [makeBaseIssue({ blockedBy: ["dependency"] }), { blocker: { id: "dependency", companyId: COMPANY_ID, status: "blocked" } }],
@@ -236,17 +250,17 @@ test("OpenClaw and Codex summaries need assignment proof, not gateway or exit su
   }
 });
 
-test("terminal children and blockers preserve a legitimate linked close", async () => {
+test("no open children and terminal blockers preserve a legitimate linked close", async () => {
   const issue = makeBaseIssue({ blockedBy: ["dependency"] });
   await withMockPaperclip(completionHandler(issue, {
-    children: { body: { children: [{ id: "child", status: "cancelled" }] } },
+    children: { body: [] },
     blocker: { id: "dependency", companyId: COMPANY_ID, status: "done" },
   }), async (requests) => {
     await reportRunResult(issue, PROOF, "done");
     assert.deepEqual(statuses(requests), ["done"]);
     assert.equal(writes(requests)[0].body.comment, PROOF);
     assert.equal(writes(requests)[0].runId, RUN_ID);
-    assert.ok(requests.some(({ url }) => url.endsWith("/children")));
+    assert.ok(requests.some(({ url }) => isOpenChildList(url)));
     assert.ok(requests.some(({ url }) => url.endsWith("/dependency")));
   });
 });
@@ -308,7 +322,7 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
       });
       assert.deepEqual(writes(requests).map(r => r.method), [parent === issue ? "PATCH" : "POST"]);
       assert.deepEqual(statuses(requests), parent === issue ? ["in_review"] : []);
-      if (parent === issue) assert.ok(requests.some(r => r.url.endsWith("/children")));
+      if (parent === issue) assert.ok(requests.some(r => isOpenChildList(r.url)));
     });
   }
   await withMockPaperclip(completionHandler(ackOnly, {
@@ -382,7 +396,7 @@ for (const [reason, postWrite, readAttempts = 1] of [
     let patched = false;
     await withMockPaperclip((method, url) => {
       if (method === "GET" && url === route) return patched ? postWrite(done) : { body: issue };
-      if (method === "GET" && ["interactions", "approvals", "children"].some((name) => url === `${route}/${name}`)) return { body: [] };
+      if (method === "GET" && (isOpenChildList(url) || ["interactions", "approvals"].some((name) => url === `${route}/${name}`))) return { body: [] };
       if (method === "PATCH" && url === route) {
         patched = true;
         return { body: done }; // Even a complete success response cannot stand in for readback.
@@ -432,7 +446,7 @@ test("pending agent-created interaction routes to in_review without creating dup
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
       return { body: [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -470,7 +484,7 @@ test("HTTP 422 on PATCH status=done falls back to comment without calling /relea
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 422, body: { error: "quality review required" } };
     if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-2" } };
     return { status: 404, body: { error: "unexpected" } };
@@ -566,7 +580,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: {} };
     return { status: 404, body: { error: "unexpected" } };
   }), async (requests) => {
@@ -591,7 +605,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -813,7 +827,7 @@ for (const [wakeReason, proof, expectedStatus] of [
             createdAt: "2026-12-12T01:01:00Z", body: result },
         ] };
       }
-      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (method === "PATCH") return { body: {} };
       return { status: 404 };
     }), async (requests) => {
@@ -890,7 +904,7 @@ for (const pending of [false, true]) {
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url, body) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if ((url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if ((url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (url.endsWith("/interactions")) return { body: pending
         ? [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] : [] };
       if (body?.status === "done") return { status: 422, body: { error: "quality_review_required" } };
@@ -916,7 +930,7 @@ test("strips control characters from both posted comments and inline disposition
   const raw = "check\u0000ed\u001b[32m\r\n\tpass\u001b[0m\u007f\u0085";
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
     if (method === "POST" || method === "PATCH") return { body: {} };
     return { status: 404 };
   }, async (requests) => {
@@ -952,7 +966,7 @@ test("only the review decision writes, even if a returned issue looks executor-o
     await withMockPaperclip((method, url, body) => {
       if (url === `/api/heartbeat-runs/${RUN_ID}`) return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: REVIEW_WAKE } } };
       if (url.includes("/comments?") || url.endsWith("/documents")) return { body: [] };
-      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || isOpenChildList(url)) return { body: [] };
       if (method === "POST" && url.endsWith("/comments")) return { body: {} };
       if (method === "GET" && url === route) return { body: current };
       if (method === "PATCH" && url === route) {
@@ -1031,7 +1045,7 @@ for (const [label, comments, expected] of [
   test(`repair receipt: ${label}`, async () => {
     const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
     await withMockPaperclip(persistCompletion(issue, repairHandler(issue, () => ({ body: comments }), (method, url) => {
-      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || isOpenChildList(url)) return { body: [] };
       if (method === "PATCH" || method === "POST") return { body: {} };
     })), async (requests) => {
       const brief = await resolvePaperclipTaskBrief({ parsedArgs: {}, isLegacyResult: (body) => body.startsWith("[legacy-fixture] Finished:") });
@@ -1067,7 +1081,7 @@ test("a repair wake finds a receipt older than the newest five comments", async 
       createdAt: "2026-12-12T01:01:00Z", body: result }];
     return { body: all.slice(0, limit) };
   }, (method, url) => {
-    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
     if (method === "PATCH") return { body: {} };
   })), async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
@@ -1087,7 +1101,7 @@ for (const proof of [
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (url.includes("/comments?")) return { body: [] };
       if (method === "PATCH") return { body: {} };
       return { status: 404 };
@@ -1105,7 +1119,7 @@ for (const status of [403, 409, 500, 502]) {
     for (const disposition of ["done", "blocked"]) {
       await withMockPaperclip((method, url) => {
         if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-        if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+        if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
         if (method === "PATCH") return { status, body: { error: "refused" } };
         if (method === "POST") return { body: { id: "c" } };
         return { status: 404 };
