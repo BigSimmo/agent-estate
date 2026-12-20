@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { countBySource, mcpSession, resultData } from "./doors-gate.mjs";
 import { createRedactor } from "./mcp-portal-proof.mjs";
 
-const USAGE = `Usage: node vm/verification/b16-library-gate.mjs [--json] [--dry-run]
+const USAGE = `Usage: node vm/verification/b16-library-gate.mjs [--json] [--dry-run] [--only <check-id>[,<check-id>...]]
+  --only runs just the named checks (ids: search-reach, work-attachment-privacy, library-daily-test, save-round-trip);
+  the other checks are not run and need no env. An unknown id exits 2.
 Env (names only): B16_SEARCH_URL, GATEWAY_CF_ACCESS_CLIENT_ID, GATEWAY_CF_ACCESS_CLIENT_SECRET,
   B16_CANARY_TITLE, B16_ATTACH_CANARY_NAME, B16_LIBRARY_TITLE,
   B16_SEARCH_TOOL (search_everywhere), B16_LIBRARY_TOOL (library_search), B16_MEMORY_TOOL (memory_search),
@@ -107,23 +109,41 @@ function saveRoundTrip(cfg) {
   return fail("save-round-trip", "save entry point configured but read-only round-trip verification is not implemented");
 }
 
-export async function runGate(cfg, { dryRun = false } = {}) {
+export async function runGate(cfg, { dryRun = false, only = null } = {}) {
+  const selected = only ? CHECKS.filter((c) => only.includes(c)) : CHECKS;
   if (dryRun) {
-    const checks = CHECKS.map((check) => ({ check, status: "DRY-RUN", detail: "no request made" }));
+    const checks = selected.map((check) => ({ check, status: "DRY-RUN", detail: "no request made" }));
     return { exitCode: 0, report: { gate: "b16_library_gate", dryRun: true, status: "DRY-RUN", checks } };
   }
   const redact = createRedactor([cfg.id, cfg.secret]);
-  const checks = [await searchReach(cfg, redact), await attachmentPrivacy(cfg, redact), await libraryDaily(cfg, redact), saveRoundTrip(cfg)];
+  const runners = {
+    "search-reach": () => searchReach(cfg, redact),
+    "work-attachment-privacy": () => attachmentPrivacy(cfg, redact),
+    "library-daily-test": () => libraryDaily(cfg, redact),
+    "save-round-trip": () => saveRoundTrip(cfg)
+  };
+  const checks = [];
+  for (const id of selected) checks.push(await runners[id]());
   const bad = checks.some((c) => c.status === "FAIL");
   return { exitCode: bad ? 1 : 0, report: { gate: "b16_library_gate", dryRun: false, status: bad ? "FAIL" : "PASS", checks } };
 }
 
 async function main() {
-  const flags = new Set(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  let only = null;
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--only") {
+      const v = argv[++i];
+      only = (v ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+      if (!only.length || only.some((x) => !CHECKS.includes(x))) { console.error(`[PROOF] b16_library_gate status=REFUSED reason="unknown check id"`); process.exit(2); }
+    } else rest.push(argv[i]);
+  }
+  const flags = new Set(rest);
   const unknown = [...flags].filter((f) => !["--json", "--dry-run", "--help"].includes(f));
   if (unknown.length) { console.error(`[PROOF] b16_library_gate status=REFUSED reason="unknown flag"`); process.exit(2); }
   if (flags.has("--help")) { process.stdout.write(USAGE); process.exit(0); }
-  const { exitCode, report } = await runGate(loadConfig(process.env), { dryRun: flags.has("--dry-run") });
+  const { exitCode, report } = await runGate(loadConfig(process.env), { dryRun: flags.has("--dry-run"), only });
   if (flags.has("--json")) console.log(JSON.stringify(report, null, 2));
   else {
     for (const c of report.checks) console.log(`[PROOF] b16_library_gate check=${c.check} status=${c.status} ${JSON.stringify(c.detail)}${c.counts ? ` counts=${JSON.stringify(c.counts)}` : ""}`);

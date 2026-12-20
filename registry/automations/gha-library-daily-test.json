@@ -1,0 +1,20 @@
+{
+  "name": "Clinical library daily test search (GitHub Actions, counts only)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/.github/workflows/library-daily-test.yml",
+  "checker": {
+    "id": "gha-library-daily-test",
+    "owner": "github-actions",
+    "host": "github-actions",
+    "schedule": {
+      "cron": "47 22 * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Clinical library daily test search: one read-only library_search for a known title (F70)",
+    "maxGapMinutes": 2880,
+    "evidence": "GitHub Actions run list for library-daily-test.yml; no hub check-in yet",
+    "status": "paused",
+    "undo": "Disable the workflow or revert the schedule line",
+    "source": "Dormant until the secrets B16_SEARCH_URL, GATEWAY_CF_ACCESS_CLIENT_ID, GATEWAY_CF_ACCESS_CLIENT_SECRET and B16_LIBRARY_TITLE are added; until then each run reports NOT_CONFIGURED"
+  },
+  "checkerOrder": 35
+}

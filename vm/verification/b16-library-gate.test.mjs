@@ -204,3 +204,43 @@ test("unrecognised response shape fails closed instead of PASS", async () => {
     });
   }
 });
+
+test("--only library-daily-test runs one check and needs no other env", async () => {
+  await withServer({}, ["--only", "library-daily-test", "--json"], { B16_CANARY_TITLE: "", B16_ATTACH_CANARY_NAME: "" }, (r, s) => {
+    assert.equal(r.code, 0, r.stderr);
+    const rep = JSON.parse(r.stdout);
+    assert.deepEqual(rep.checks.map((c) => c.check), ["library-daily-test"]);
+    assert.equal(rep.status, "PASS");
+    assert.deepEqual([...new Set(s.seen.map((x) => x.name))], ["library_search"]);
+  });
+});
+
+test("--only with several ids runs just those, in gate order", async () => {
+  await withServer({}, ["--only", "save-round-trip,library-daily-test", "--json"], {}, (r) => {
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).checks.map((c) => c.check), ["library-daily-test", "save-round-trip"]);
+  });
+});
+
+test("--only still FAILs (exit 1) when the selected check fails", async () => {
+  await withServer({ libraryTop: ["a"] }, ["--only", "library-daily-test", "--json"], {}, (r) => {
+    assert.equal(r.code, 1);
+  });
+});
+
+test("--only with an unknown id exits 2 and makes no request", async () => {
+  await withServer({}, ["--only", "nope"], {}, (r, s) => {
+    assert.equal(r.code, 2);
+    assert.equal(s.seen.length, 0);
+  });
+  const r2 = await run(["--only"], { PATH: process.env.PATH });
+  assert.equal(r2.code, 2);
+});
+
+test("--only with --dry-run lists only the selected check", async () => {
+  await withServer({}, ["--only", "library-daily-test", "--dry-run", "--json"], {}, (r, s) => {
+    assert.equal(r.code, 0);
+    assert.equal(s.seen.length, 0);
+    assert.deepEqual(JSON.parse(r.stdout).checks.map((c) => c.check), ["library-daily-test"]);
+  });
+});
