@@ -121,8 +121,10 @@ test('CLI: dry-run default, apply writes journal, undo reverses', () => {
   r = run(planFile, '--config', cfgFile, '--apply', '--journal', j);
   assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'out', 'a.txt'))); assert.match(r.stdout, /Undo:/);
   r = run('undo', j);
+  assert.equal(r.status, 2); assert.match(r.stderr, /config-required-for-undo/); assert.ok(existsSync(join(root, 'out', 'a.txt')));
+  r = run('undo', j, '--config', cfgFile);
   assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'out', 'a.txt')));
-  r = run('undo', j, '--apply');
+  r = run('undo', j, '--config', cfgFile, '--apply');
   assert.equal(r.status, 0); assert.ok(existsSync(join(root, 'in', 'a.txt')));
   assert.equal(readJournal(j).length, 1);
   r = run(planFile);
@@ -180,15 +182,22 @@ test('undo always applies the allow-list: refuses without a config, uses the jou
   const bare = join(root, 'bare.jsonl');
   writeFileSync(bare, readFileSync(journal, 'utf8').split('\n').filter(l => l && !l.includes('"header"')).join('\n') + '\n');
   assert.throws(() => undoJournal(bare, { apply: true }), /config-required-for-undo/);
-  // header config is picked up when no cfg is passed
-  assert.equal(undoJournal(journal, { apply: false })[0].status, 'planned');
+  // the journal header no longer chooses the config: undo without an explicit cfg is refused even with a header present
+  assert.throws(() => undoJournal(journal, { apply: false }), /config-required-for-undo/);
+  assert.equal(undoJournal(journal, { apply: false, cfg })[0].status, 'planned');
+  // the recorded config hash is checked when the caller passes the config path
+  assert.equal(undoJournal(journal, { apply: false, cfg, configPath: cfgFile })[0].status, 'planned');
+  writeFileSync(cfgFile, JSON.stringify({ allowRoots: [root, tmpdir()] }));
+  assert.throws(() => undoJournal(journal, { apply: false, cfg, configPath: cfgFile }), /config-changed-since-journal/);
+  writeFileSync(cfgFile, JSON.stringify({ allowRoots: [root] }));
   // a tampered journal pointing outside the allow-list is refused even though it is "just an undo"
   const outside = mkdtempSync(join(tmpdir(), 'sfa-out-'));
   writeFileSync(join(outside, 'x.txt'), 'X');
   const evil = join(root, 'evil.jsonl');
   const hash = readJournal(journal)[0].hash;
   writeFileSync(evil, JSON.stringify({ header: true, config: cfgFile }) + '\n' + JSON.stringify({ seq: 0, status: 'done', op: 'move', from: join(outside, 'y.txt'), to: join(outside, 'x.txt'), hash }) + '\n');
-  const r = undoJournal(evil, { apply: true });
+  assert.throws(() => undoJournal(evil, { apply: true }), /config-required-for-undo/); // header cannot supply the config
+  const r = undoJournal(evil, { apply: true, cfg });
   assert.equal(r[0].status, 'refused');
   assert.equal(r[0].reason, 'outside-allow-list');
   assert.ok(existsSync(join(outside, 'x.txt')) && !existsSync(join(outside, 'y.txt')));

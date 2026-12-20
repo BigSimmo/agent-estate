@@ -30,7 +30,7 @@ def _cloud_only_attach(self):
 
 _m.CLIMCPServer._attach = _cloud_only_attach
 _m.CLIMCPServer._use_my_chrome = lambda self: (_ for _ in ()).throw(
-    RuntimeError("use_my_chrome() is disabled: Josh's agents use the Browser Use Cloud browser on josh-shared only."))
+    RuntimeError("use_my_chrome() is disabled: agents use the Browser Use Cloud browser with their own profile."))
 
 if __name__ == "__main__":
     from browser_use.cli import main

@@ -17,6 +17,8 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 
 > **Hard lines:** Public/non-sensitive sites and synthetic data only (never WA Health, banks, `my.gov.au`, webmail, `1password.com`, or patient data; `start`, `title`, and `act goto` fail closed on sensitive origins and non-`http(s)` URLs). Never attach to personal Chrome/Edge or port `9222`. Never print, log, or save `liveUrl`, `live_url_phone`, `phone_card`, `cdpUrl`, API keys, cookies, or passwords.
 
+> **Per-agent profiles (F168):** set `BU_AGENT_ID` (or `--agent-id`) to use your own `josh-agent-<id>` profile instead of `josh-shared`. See [agent-browser-profiles.md](agent-browser-profiles.md); the shared fallback stays ON by default (`BU_AGENT_PROFILE_COMPAT_SHARED`).
+
 > **Multi-agent safety rule:** Sibling agents share `josh-shared` concurrently. **NEVER run `bu-session stop-all`** when sibling agents may be active on `josh-shared` — track and stop ONLY your own `browser_id` (`bu-session stop <id>` or `stop_remote_daemon()`). Use `bu-session stop-mine` only to clean up sessions started on this PC.
 
 ## Fleet Coverage Matrix

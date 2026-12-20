@@ -1,0 +1,33 @@
+{
+  "_comment": "One source of truth (plan F114/F87 checker). Each fact has one owning file. regexes: capture group 1 is the value as stated in prose. owner_regexes (optional) reads the value in the owner file when it is worded differently. Only facts verified in this repository belong here.",
+  "facts": [
+    {
+      "id": "morning-brief-time",
+      "description": "Time of the one morning brief",
+      "owner": "docs/daily-rhythm.md",
+      "regexes": [
+        "(?i)morning brief[^\\n|.]{0,30}?\\b(\\d{1,2}:\\d{2})\\b",
+        "\\b(\\d{1,2}:\\d{2})\\s+(?:morning )?brief\\b"
+      ]
+    },
+    {
+      "id": "quiet-hours",
+      "description": "Quiet hours window (AWST)",
+      "owner": "docs/daily-rhythm.md",
+      "owner_regexes": ["(?i)contract:\\s*(\\d{1,2}:\\d{2}\\s*(?:to|-|\\u2013)\\s*\\d{1,2}:\\d{2})"],
+      "regexes": ["(?i)quiet (?:moment|hours?)[^\\n]{0,60}?(\\d{1,2}:\\d{2}\\s*(?:to|-|\\u2013)\\s*\\d{1,2}:\\d{2})"]
+    },
+    {
+      "id": "agent-estate-default-branch",
+      "description": "Default branch of BigSimmo/agent-estate",
+      "owner": "AGENTS.md",
+      "regexes": ["(?i)default branch:?\\*{0,2}\\s*`([A-Za-z0-9._/-]+)`"]
+    },
+    {
+      "id": "pc-global-job-limit",
+      "description": "Code default for PC jobs at once, all PC agents (maxPcGlobalWip)",
+      "owner": "docs/money-and-limits.md",
+      "regexes": ["maxPcGlobalWip`\\)?\\s*\\|\\s*(\\d+)"]
+    }
+  ]
+}

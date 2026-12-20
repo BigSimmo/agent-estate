@@ -57,7 +57,14 @@ else:
     CHILD_CMD = [REAL, "--cli-mcp"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 BU_SESSION = os.path.join(HERE, "bu_session.py")
-PROFILE = os.environ.get("BU_PROFILE_NAME", "josh-shared")
+import bu_agent_profiles as _bap
+try:  # F168: BU_AGENT_ID selects this agent's own profile; no id keeps the shared profile unless compat is switched off
+    PROFILE = _bap.cloud_profile_decision(None)[1]
+    if PROFILE == _bap.SHARED_PROFILE_NAME:
+        PROFILE = os.environ.get("BU_PROFILE_NAME", "josh-shared")
+except _bap.AgentProfileError as _e:
+    sys.exit(f"Refusing to start browser MCP: {_e}")
+AGENT_ID = _bap.resolve_agent_id(None)  # None keeps the unchanged shared-profile behaviour
 DEFAULT_TIMEOUT = int(os.environ.get("BU_DEFAULT_TIMEOUT", "15"))
 CALL_TIMEOUT = float(os.environ.get("BU_WRAP_CALL_TIMEOUT", "150"))
 START_TIMEOUT = float(os.environ.get("BU_WRAP_START_TIMEOUT", "120"))
@@ -91,6 +98,9 @@ if "_bu_wrap_orig_srd" not in globals():
         except Exception:
             pass
     def start_remote_daemon(name="remote", profileName=None, **kw):
+        if {AGENT_ID!r} is not None:
+            if kw.get("profileId") or (profileName is not None and profileName != "{PROFILE}"):
+                raise RuntimeError("Refusing: this agent may only use its own profile {PROFILE}; explicit profileName/profileId is not allowed when an agent id is set.")
         if profileName is None and not kw.get("profileId"):
             profileName = "{PROFILE}"
         kw.setdefault("timeout", {DEFAULT_TIMEOUT})
@@ -107,7 +117,7 @@ if "_bu_wrap_orig_srd" not in globals():
         _bu_wrap_after_start(_b)
         return _b
     def use_my_chrome(*a, **k):
-        raise RuntimeError("use_my_chrome() is disabled here: agents use the Browser Use Cloud browser on josh-shared only.")
+        raise RuntimeError("use_my_chrome() is disabled here: agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
 '''
 AUTO_START_CELL = PATCH_CELL + f'''
 _bu_auto = start_remote_daemon()
@@ -246,7 +256,7 @@ class Wrapper:
             if name == "browser_exec":
                 code = str(args.get("code") or "")
                 if "use_my_chrome(" in code:
-                    return err_result(rid, "Refused: use_my_chrome() is disabled. Agents use the Browser Use Cloud browser on josh-shared only (local Chrome/Chromium is never driven).")
+                    return err_result(rid, "Refused: use_my_chrome() is disabled. Agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
                 calls_start = "start_remote_daemon(" in code
                 calls_stop = "stop_remote_daemon(" in code
                 note = None
@@ -287,7 +297,7 @@ class Wrapper:
                     resp["result"].setdefault("content", []).insert(0, {"type": "text", "text": note + "\n"})
                 return write_client(resp)
             if name == "browser_screenshot" and not self.cloud_active:
-                return err_result(rid, "No cloud browser is running in this server yet. Run browser_exec first (it auto-starts the josh-shared cloud browser); local Chrome is never used.")
+                return err_result(rid, "No cloud browser is running in this server yet. Run browser_exec first (it auto-starts your cloud browser); local Chrome is never used.")
             resp = self.call_child("tools/call", params, rid=rid)
             if resp is None:
                 return err_result(rid, "%s got no reply in %ds." % (name, CALL_TIMEOUT))
