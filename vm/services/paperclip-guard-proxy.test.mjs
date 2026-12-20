@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createServer, request } from 'node:http';
+import { createMeCache } from './paperclip-me-cache.mjs';
 import {
   findStoredAssigneeProof, isCompletionProof, latestHumanStatusChange, storedAssigneeProofRefusal, terminalStatusRefusal,
   textHasValidProof,
@@ -646,4 +647,26 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
   assert.equal((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 423);
   // The operator key itself is never a board caller at the proxy, so ESTOP blocks it too.
   assert.equal((await send(proxy, 'w'.repeat(32), '/api/heartbeat-runs/run-1/cancel')).status, 423);
+});
+
+test('identity cache removes an expired entry on read', () => {
+  let t = 1000;
+  const c = createMeCache({ ttlMs: 10, now: () => t });
+  c.set('a', { role: 'board' });
+  assert.deepEqual(c.get('a'), { role: 'board' });
+  t += 11;
+  assert.equal(c.get('a'), undefined);
+  assert.equal(c.size, 0);
+});
+
+test('identity cache never exceeds its cap and evicts the oldest; sweep drops expired', () => {
+  let t = 0;
+  const c = createMeCache({ ttlMs: 10, maxEntries: 3, now: () => t });
+  for (let i = 0; i < 10; i++) { c.set(`k${i}`, { i }); assert.ok(c.size <= 3); }
+  assert.equal(c.size, 3);
+  assert.equal(c.get('k0'), undefined);
+  assert.deepEqual(c.get('k9'), { i: 9 });
+  t += 11;
+  c.sweep();
+  assert.equal(c.size, 0);
 });
