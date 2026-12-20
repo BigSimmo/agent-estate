@@ -23,6 +23,11 @@ Tags are lowercase, de-duplicated, at most 8, and always start with the lane.
 - **Possible patient detail.** If the title, text, tags, source or file name contains MRN, UMRN, DOB (also as `DOB_list`, `mrn_123`), "date of birth",
   "patient:" or "patient_notes"/"patient name/record/id/details", nothing is saved
   and no lane is chosen (exit 1). The refusal message never repeats the text.
+- **File contents are checked too (`--file`).** Text-like files (`.txt .md .markdown .csv .tsv .json .html .htm .xml .yaml .yml
+  .log .rtf`, up to 5 MB, UTF-8) are read and checked for the same markers as if the text had been typed; a hit is refused.
+  A larger text file is refused ("too large to check"). Any other type (pdf, docx, images, UTF-16 text...) cannot be
+  checked, so it is refused with "contents cannot be checked for patient detail; save it by hand" unless the lane is
+  `work` (the work lane is never searched, indexed or remembered). There is no bypass flag. Contents are never printed.
 
 ## Config (outside git)
 
@@ -55,7 +60,20 @@ or folder, same size and mtime), refuses existing targets, re-decides each lane 
 match the recomputed target apart from a ` (n)` suffix, so an edited plan cannot move a work file elsewhere. One bad entry refuses the
 whole plan. Moves use `../file-tidy/safe-file-action.mjs` (same volume only, never overwrites, journal written first).
 
-**Undo:** `node ../file-tidy/safe-file-action.mjs undo plan.json.undo.jsonl --apply`
+**Content check:** for text-like files in the inbox (same extension list and 5 MB limit as above) the plan reads the content
+and skips the file with reason `possible patient detail` on a marker (or `too large to check for patient detail`). Other
+file types are still decided by file name only, because they stay inside your own Drive. Apply re-reads and re-checks the
+content the same way before any move (`patient-detail-on-recheck`).
+
+**Sidecars:** after the moves, apply writes `<moved name>.tags.json` (`{"tags":[...],"lane":"...","noIndex":true|false}`,
+so WA Health files carry `noIndex: true`) next to every moved file. It is create-only: if one already exists apply refuses
+the whole plan before moving anything (`sidecar-exists`), and plan avoids names whose sidecar exists. The sidecar paths
+and content hashes are recorded in `<journal>.sidecars.json` before the moves start.
+
+**Undo** (a dry run unless `--apply` is given):
+`node auto-file.mjs --undo plan.json.undo.jsonl --apply --config <lanes.json>`
+It deletes only the recorded sidecars that still hold exactly what was written (an edited one is left alone and reported as
+`sidecar-changed`), then reverses the moves with the same journal logic as `safe-file-action.mjs undo`.
 
 ## Cloud agents with only a Drive connector
 

@@ -29,7 +29,20 @@ export function loadLanesConfig(file) {
 }
 
 const withSuffix = (name, n) => { const e = path.extname(name); return n === 1 ? name : `${name.slice(0, name.length - e.length)} (${n})${e}`; };
-const sidecarOf = file => `${file}.tags.json`;
+export const sidecarOf = file => `${file}.tags.json`;
+export const sidecarContent = ({ tags, lane, noIndex }) => JSON.stringify({ tags, lane, noIndex }, null, 2) + '\n';
+
+// Patient-detail checking needs the file's words. Text-like files up to 5 MB are read as UTF-8; larger text files cannot
+// be checked; every other type (pdf, docx, images, UTF-16 text with NUL bytes...) is opaque. Never log the content.
+export const TEXT_EXTS = new Set(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.html', '.htm', '.xml', '.yaml', '.yml', '.log', '.rtf']);
+export const MAX_CHECK_BYTES = 5 * 1024 * 1024;
+export function inspectFile(file) {
+  if (!TEXT_EXTS.has(path.extname(file).toLowerCase())) return { kind: 'opaque' };
+  if (statSync(file).size > MAX_CHECK_BYTES) return { kind: 'too-large' };
+  const buf = readFileSync(file);
+  if (buf.includes(0)) return { kind: 'opaque' };
+  return { kind: 'text', text: buf.toString('utf8') };
+}
 
 export function frontMatter(plan, title, date) {
   const lines = ['---', `title: ${JSON.stringify(title)}`, `saved: ${date}`, `lane: ${plan.lane}`, `tags: [${plan.tags.join(', ')}]`];
@@ -47,7 +60,7 @@ export function applySave(plan, { title, file, text }) {
     try {
       if (file) {
         copyFileSync(file, target, constants.COPYFILE_EXCL);
-        writeFileSync(sidecarOf(target), JSON.stringify({ tags: plan.tags, lane: plan.lane, noIndex: plan.noIndex }, null, 2) + '\n', { flag: 'wx' });
+        writeFileSync(sidecarOf(target), sidecarContent(plan), { flag: 'wx' });
       } else {
         writeFileSync(target, `${frontMatter(plan, title, plan.name.slice(0, 10))}\n${text}\n`, { flag: 'wx' });
       }
@@ -74,8 +87,16 @@ export function run(argv, env = process.env, out = console.log, err = console.er
   if (existsSync(cfgPath) || v.apply) {
     try { config = loadLanesConfig(cfgPath); } catch (e) { if (v.apply || v.config) { err(`error: ${e.message}. Copy lanes.example.json to ${cfgPath} and edit it.`); return 2; } }
   }
+  let fileText;
+  let fileKind = null;
+  if (v.file) {
+    let insp;
+    try { insp = inspectFile(v.file); } catch { err('error: --file is not a readable file'); return 2; }
+    fileKind = insp.kind; fileText = insp.text;
+    if (fileKind === 'too-large') { err('refused: too large to check for patient detail'); out(JSON.stringify({ mode: 'refused', reason: 'too large to check for patient detail' })); return 1; }
+  }
   const item = {
-    title: v.title, text: v.text, kind: v.kind, source: v.source, laneHint: v.lane?.trim(), file: v.file ? path.basename(v.file) : undefined,
+    title: v.title, text: v.file ? fileText : v.text, kind: v.kind, source: v.source, laneHint: v.lane?.trim(), file: v.file ? path.basename(v.file) : undefined,
     tags: v.tags ? v.tags.split(',') : [], ext: v.file ? path.extname(v.file) : '.md',
   };
   let plan;
@@ -84,6 +105,10 @@ export function run(argv, env = process.env, out = console.log, err = console.er
     err(`error: ${e.message}`); return 2;
   }
   if (plan.refused) { err(`refused: ${plan.reason}`); out(JSON.stringify({ mode: 'refused', reason: plan.reason })); return 1; }
+  if (fileKind === 'opaque' && plan.lane !== 'work') {
+    const reason = 'contents cannot be checked for patient detail; save it by hand';
+    err(`refused: ${reason}`); out(JSON.stringify({ mode: 'refused', reason })); return 1;
+  }
   const result = { mode: v.apply ? 'apply' : 'dry-run', ...plan };
   if (v.apply) {
     if (!plan.targetPath) { err(`error: no folder for lane "${plan.lane}" in ${cfgPath}`); return 2; }
