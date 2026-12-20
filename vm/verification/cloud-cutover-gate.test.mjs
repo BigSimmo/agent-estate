@@ -346,3 +346,11 @@ test("cloudLastPoll ignores the PC worker's cloud-lane poll", async () => {
   assert.equal(cloudLastPoll({ lastPoll: { "pc:cloud": { at: 1766190000000 } } }), null);
   assert.equal(cloudLastPoll({ lastPoll: { "pc:cloud": { at: 1766190009000 }, "cloud:cloud": { at: 1766190000000 } } }), 1766190000000);
 });
+
+test("cloudLeaseHeartbeat counts only cloud seats' leases", async () => {
+  const { cloudLeaseHeartbeat } = await import("./cloud-cutover-gate.mjs");
+  const t = 1766190000000;
+  const st = { activeLeases: [{ agentSlug: "codex", lastHeartbeatAt: t + 9000 }, { agentSlug: "hermes-cloud", lastHeartbeatAt: t }] };
+  assert.equal(cloudLeaseHeartbeat(st, ["hermes-cloud", "openclaw-cloud"]), t);
+  assert.equal(cloudLeaseHeartbeat({ activeLeases: [{ agentSlug: "codex", lastHeartbeatAt: t }] }, ["hermes-cloud"]), null);
+});

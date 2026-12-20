@@ -222,22 +222,24 @@ do_undo() {
     env_file=$backup read_flag
     env_file=$saved_env
     [[ $state != 0 ]] || fail 'the backup is itself cut over: restore by hand'
-    if [[ $current != 0 ]]; then
+    if [[ $current != 0 && -z $pinned ]]; then
         printf 'cutover: not cut over; nothing to undo\n' >&2
-        if [[ -n $pinned ]]; then
-            mv -T -- "$backup" "$env_file.preflip.restored.$(date -u +%Y%m%dT%H%M%SZ)" || fail 'could not retire the pre-flip pin'
-        fi
         print_status
         return 0
     fi
     systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not stop the cloud worker\n' >&2; rc=1; }
-    [[ -n ${scratch:-} ]] || make_scratch
-    cp -p -- "$env_file" "$scratch/env" || fail 'could not stage the restored env'
-    write_flag "$state"
-    local check
-    check=$( { env_file=$scratch/env read_flag; printf '%s' "$state"; } ) || fail 'restored env does not parse'
-    [[ $check == "$state" ]] || fail 'restored env has the wrong flag'
-    mv -T -- "$scratch/env" "$env_file" || fail 'could not publish the restored env'
+    # With the flag already restored (a retry after a failed restart or check), only redo the runtime steps.
+    if [[ $current == 0 ]]; then
+        [[ -n ${scratch:-} ]] || make_scratch
+        cp -p -- "$env_file" "$scratch/env" || fail 'could not stage the restored env'
+        write_flag "$state"
+        local check
+        check=$( { env_file=$scratch/env read_flag; printf '%s' "$state"; } ) || fail 'restored env does not parse'
+        [[ $check == "$state" ]] || fail 'restored env has the wrong flag'
+        mv -T -- "$scratch/env" "$env_file" || fail 'could not publish the restored env'
+    else
+        printf 'cutover: flag already restored; retrying the restart and check\n' >&2
+    fi
     restart_sidecar || fail 'env restored but sidecar restart failed'
     if ! verify_mode true; then
         printf 'cutover: env restored but the sidecar does not report PC claim mode\n' >&2

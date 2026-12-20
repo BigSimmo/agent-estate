@@ -409,3 +409,16 @@ class CutoverTests(unittest.TestCase):
         self.env["RESTART_EXIT"] = "1"
         err = self.run_cutover("flip", "--drain-ok", success=False).stderr
         self.assertLess(err.index("if this session drops"), err.index("restart failed"))
+
+    def test_undo_retry_redoes_restart_while_pin_remains(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        self.env["RESTART_EXIT"] = "1"
+        self.run_cutover("undo", success=False)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertTrue(self.preflip().exists())
+        self.env.pop("RESTART_EXIT")
+        before = self.restart_log.read_text().count("restart paperclip-lease-sidecar")
+        self.assertIn("retrying", self.run_cutover("undo").stderr)
+        self.assertEqual(self.restart_log.read_text().count("restart paperclip-lease-sidecar"), before + 1)
+        self.assertFalse(self.preflip().exists())

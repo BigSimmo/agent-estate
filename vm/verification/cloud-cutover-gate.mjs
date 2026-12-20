@@ -142,6 +142,17 @@ export function cloudLastPoll(status) {
   return best;
 }
 
+export function cloudLeaseHeartbeat(status, seats) {
+  const leases = Array.isArray(status?.activeLeases) ? status.activeLeases : [];
+  let best = null;
+  for (const l of leases) {
+    if (!seats.includes(l?.agentSlug)) continue;
+    const at = toMs(l?.lastHeartbeatAt);
+    if (at != null && (best == null || at > best)) best = at;
+  }
+  return best;
+}
+
 export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep } = {}) {
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   const life = new AbortController(); // aborted on every exit path so no request or timer outlives the gate
@@ -197,8 +208,16 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     let reason = null;
     if (j?.ok !== true) reason = "sidecar status not ok";
     else if (j.pcClaimsCloudAgents !== false) reason = `pcClaimsCloudAgents is ${JSON.stringify(j.pcClaimsCloudAgents)}, expected false`;
-    else if (at == null) reason = "cloud lastPoll missing";
-    else if (now() - at > maxAgeMs) reason = `cloud lastPoll older than ${maxAgeMs / 1000}s`;
+    else {
+      // A busy cloud worker stops polling while every slot runs a task, so a fresh heartbeat on a
+      // cloud seat's lease also proves it is alive (only the cloud worker holds those once flipped).
+      const beat = cloudLeaseHeartbeat(j, flags.seats);
+      s.cloudLeaseHeartbeatAt = beat ? new Date(beat).toISOString() : null;
+      const fresh = (t) => t != null && now() - t <= maxAgeMs;
+      if (!fresh(at) && !fresh(beat)) reason = at == null && beat == null
+        ? "cloud lastPoll missing and no cloud-seat lease heartbeat"
+        : `cloud lastPoll older than ${maxAgeMs / 1000}s and no fresh cloud-seat lease heartbeat`;
+    }
     if (reason) { s.reason = reason; throw new GateAbort(reason); }
   }
 
