@@ -82,6 +82,12 @@ creating an unassigned `needs=josh` task once per threshold and month.
   `month`, `asOf`, `bill` (get-bill) and `usage` (get-usage for the Perth
   calendar range). The collector that refreshes this file must have Railway
   billing connector access. A one-off snapshot expires after 24 hours.
+  Daily refresh (B12, 20 Dec 2026): a scheduled Claude task with the Railway
+  connector writes the JSON to the JOSA-770 document `railway-spend-snapshot`
+  at 06:30 AWST; the `paperclip-railway-snapshot-pull` timer (06:45 AWST, then
+  hourly) copies it to `/var/lib/paperclip-spend/railway.json`. Set
+  `PAPERCLIP_SPEND_RAILWAY_FILE` to that path. Undo: disable the timer and
+  remove the setting.
 - `PAPERCLIP_VM_COST_FILE` is the existing optional GCP VM export reading.
   The meter requires a same-month, verified-complete, recent reading.
 - Cloudflare posted charges, OpenAI organization costs, Composio organization

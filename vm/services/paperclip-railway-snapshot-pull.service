@@ -1,0 +1,13 @@
+[Unit]
+Description=Copy the daily Railway billing snapshot for the spend meter
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-railway-snapshot-pull.mjs
+User=paperclip-auto
+StateDirectory=paperclip-spend
+StateDirectoryMode=0755
+NoNewPrivileges=true
+ProtectSystem=strict
