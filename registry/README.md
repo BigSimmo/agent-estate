@@ -44,6 +44,16 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
   configurations are outside this move. Grok Bot stays listed as paused
   with its documented recovery path under JOSA-932. Antigravity stays active.
 
+## Least access (F129)
+
+Each agent should hold only the keys its job needs. Everything here is optional, report-only data; nothing is invented, so most agents show `unknown` until someone records it.
+
+- Agent records may carry `allowedServices`: a list of distinct lowercase labels (connection IDs or coarse service labels) the agent's job needs. `[]` means it needs no keys; leaving it out means unknown. No digit runs of six or more, `@`, URLs or vault references.
+- Credential records may carry a coarse `service` label, in the same style, so a held key can be matched to a service.
+- `registry/holdings/<agent-id>.json` (optional folder) records which credentials an agent actually holds: `name`, `source`, optional `checkedOn` and `holds`, a list of pseudonymous IDs that exist in `registry/credentials/`. Only add a holding you can source from a file or check; otherwise leave it out. Holdings are not part of the `dashboard`, `paperclip`, `status` or `manual` views.
+- `python registry/build.py least-access [--strict]` lists, per agent, `allowed`, `held`, `extra` (held, service known, not in `allowedServices`), `unclassified` (held, credential has no `service`) and a `status` of `ok`, `extra` or `unknown` (allowed or held not recorded). It exits 0 by default; `--strict` exits 1 if any agent has an extra key. The weekly run (`weekly.sh`) writes it to `least_access.json` in report-only mode and never fails on it.
+- Undo: delete the `holdings/` folder and the new optional fields; the view then reports every agent as `unknown`.
+
 ## Incidents
 
 `registry/incidents/` holds one JSON record per incident: `name`, `source`, `owner`, `openedOn`, `status` (`open` or `closed`) and, for closed incidents, `closedOn`. A missing owner, other status, or a closed record without `closedOn` fails to load. The folder may be empty or absent. Incidents are a separate register: they are excluded from the `status`, `dashboard` and `paperclip` views. Keep patient detail and credentials out of incident records. Synthetic examples for tests live in `registry/fixtures/incidents/`.
