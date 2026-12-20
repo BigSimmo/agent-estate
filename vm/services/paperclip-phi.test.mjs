@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
-import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import {
+  checkPaperclipPhi,
+  checkSecrets,
+  checkStoreSendEgress,
+  redactForStoreSend,
+  STORE_SEND_REDACTION_STUB,
+} from './paperclip-phi.mjs';
 
 const fictionalReference = 'Q7654321';
 const toolList = 'Re: Check connectors (Lumen, Ripple, orbit-agent)';
@@ -14,10 +21,16 @@ test('a UUID segment does not supply a record number for an agent instruction up
     `${content}\nTask reference: \`${requestId}\``,
     `${content}\nFilename: instruction_${requestId}_draft.md`,
     { content: 'Patient name: tavi marnell', requestId },
-    { content: agentConfig, reference: fictionalReference },
+    { content: 'status: ok', reference: fictionalReference },
   ]) {
     assert.equal(checkPaperclipPhi(payload).blocked, false);
   }
+  // Under the canonical ai-rules filter (JOSA-1092), capitalised bigrams beside a bare UMRN are tightened to block.
+  assert.deepEqual(checkPaperclipPhi({ content: agentConfig, reference: fictionalReference }), {
+    blocked: true,
+    tier: 'paperclip',
+    reasons: ['paperclip_umrn_and_name'],
+  });
 });
 
 test('a UUID beside a genuine record number does not suppress the patient check', () => {
@@ -34,13 +47,16 @@ test('a UUID beside a genuine record number does not suppress the patient check'
   }
 });
 
-test('Paperclip accepts a bracketed tool list alongside a task ID or standalone reference', () => {
-  for (const payload of [
-    { description: toolList, taskId: 'a7654321-1234-4321-8abc-123456789abc' },
-    { description: 'Re: List agents [Lumen, Ripple]', reference: fictionalReference },
-  ]) {
-    assert.deepEqual(checkPaperclipPhi(payload), { blocked: false, tier: 'paperclip', reasons: [] });
-  }
+test('Paperclip accepts a bracketed tool list alongside a task ID; canonical filter blocks it beside a UMRN', () => {
+  assert.deepEqual(
+    checkPaperclipPhi({ description: toolList, taskId: 'a7654321-1234-4321-8abc-123456789abc' }),
+    { blocked: false, tier: 'paperclip', reasons: [] },
+  );
+  // Under the canonical ai-rules filter (JOSA-1092), "Re: List" / "Lumen, Ripple" beside a UMRN is tightened to block.
+  assert.deepEqual(
+    checkPaperclipPhi({ description: 'Re: List agents [Lumen, Ripple]', reference: fictionalReference }),
+    { blocked: true, tier: 'paperclip', reasons: ['paperclip_umrn_and_name'] },
+  );
 });
 
 test('Paperclip still blocks a fictional patient name and reference', () => {
@@ -179,4 +195,95 @@ test('checkSecrets secret_assignment is linear-time and ignores plain-word value
   assert.equal(checkSecrets(`${longName}=${['Hunter2', 'Example!'].join('-')}`).blocked, true);
   assert.equal(checkSecrets(`${pwLabel}: ${passphrase}`).blocked, true);
   assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
+});
+
+// JOSA-1092: shared B3 case file (ai-rules main fccb28f, fixtures/safety-gate-cases.json). Synthetic data only.
+const b3Cases = JSON.parse(
+  fs.readFileSync(new URL('../../pc/worker/fixtures/safety-gate-cases.json', import.meta.url), 'utf8'),
+);
+assert.ok(b3Cases.length >= 7, 'expected shared B3 case file to contain at least 7 cases');
+
+for (const c of b3Cases) {
+  const payload = c.kind === 'secret' ? c.secret_parts.join('') : (c.payload ?? c.text);
+  test(`B3 shared case ${c.id} (${c.kind}, ${c.expect})`, () => {
+    const res = checkPaperclipPhi(payload);
+    assert.equal(res.tier, 'paperclip');
+    if (c.expect === 'must_block') {
+      assert.equal(res.blocked, true, `${c.id} must be blocked`);
+      assert.ok(res.reasons.length > 0, `${c.id} must report at least one reason`);
+    } else if (c.expect === 'must_pass' || c.expect === 'bare_id') {
+      assert.equal(res.blocked, false, `${c.id} (${c.expect}) must pass on internal class`);
+      assert.deepEqual(res.reasons, []);
+    } else {
+      assert.fail(`unexpected B3 case expectation: ${c.expect}`);
+    }
+  });
+}
+
+test('checkPaperclipPhi routes through canonical core filter and fails closed (JOSA-1092)', () => {
+  // Canonical-only non-patient core block (made-up bank code)
+  const bank = checkPaperclipPhi('Transfer details: BSB 012-345');
+  assert.equal(bank.blocked, true);
+  assert.equal(bank.tier, 'paperclip');
+  assert.ok(bank.reasons.includes('bank_account'), JSON.stringify(bank));
+
+  // Canonical-only secret block combined with local UMRN+name preserves both signals
+  const secretCase = b3Cases.find((c) => c.kind === 'secret');
+  const secretText = secretCase.secret_parts.join('');
+  const combined = checkPaperclipPhi(`Patient: Avery Example | UMRN: A1234567 | ${secretText}`);
+  assert.equal(combined.blocked, true);
+  assert.ok(combined.reasons.includes('umrn_and_labelled_name'), JSON.stringify(combined));
+  assert.ok(combined.reasons.includes('secret'), JSON.stringify(combined));
+
+  // Fail closed when canonical filter throws or returns malformed output
+  const errRes = checkPaperclipPhi('harmless text', {
+    canonicalCheck: () => { throw new Error('boom'); },
+  });
+  assert.deepEqual(errRes, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_error'] });
+
+  for (const bad of [null, undefined, {}, { blocked: 'yes' }, { blocked: 1 }, 'blocked']) {
+    const res = checkPaperclipPhi('harmless text', { canonicalCheck: () => bad });
+    assert.deepEqual(res, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_malformed'] });
+  }
+
+  // Canonical block with empty reasons list still reports a non-empty reason
+  const emptyReasons = checkPaperclipPhi('harmless text', {
+    canonicalCheck: () => ({ blocked: true, reasons: [] }),
+  });
+  assert.deepEqual(emptyReasons, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_blocked'] });
+});
+
+test('checkPaperclipPhi is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', () => {
+  for (const text of [`UMRN:${' '.repeat(100 * 1024)}`, 'a-b-'.repeat(25 * 1024)]) {
+    const t0 = performance.now();
+    checkPaperclipPhi(text);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
+  }
+});
+
+test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-1092)', () => {
+  const secretCase = b3Cases.find((c) => c.kind === 'secret');
+  const secretText = secretCase.secret_parts.join('');
+  for (const blockedText of [
+    'UMRN: A1234567',
+    'Patient: Avery Example | UMRN: A1234567',
+    'Patient: Avery Example DOB 01/02/1990',
+    'Clozapine clinic follow-up note',
+    'See https://health.wa.gov.au/example',
+    'Medicare: 2123 45678 1',
+    'IHI 800360 1234 5678 90',
+    'NDIS participant no: 123456789',
+    'DVA file no: WX123456',
+    'MHA order ref: MHA-2026-01',
+    'Transfer details: BSB 012-345',
+    secretText,
+  ]) {
+    const egress = checkStoreSendEgress(blockedText);
+    assert.equal(egress.blocked, true, blockedText);
+    assert.ok(egress.reasons.length > 0, blockedText);
+    assert.equal(redactForStoreSend(blockedText), STORE_SEND_REDACTION_STUB, blockedText);
+  }
+  assert.deepEqual(checkStoreSendEgress('Routine status update: all green.'), { blocked: false, reasons: [] });
+  assert.equal(redactForStoreSend('Routine status update: all green.'), 'Routine status update: all green.');
 });
