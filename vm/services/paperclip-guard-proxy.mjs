@@ -57,6 +57,28 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
 
+// Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause/resume an agent,
+// nothing else. Core makes these board-only, so the proxy re-sends just that call with the board key,
+// with no body and no client headers, and logs who did what. Off unless PAPERCLIP_OPERATOR_AGENT_IDS lists
+// agent ids AND a board key is configured. ESTOP still freezes it like any other non-board write.
+const OPERATOR_ROUTES = [
+  { re: /^\/api\/heartbeat-runs\/([A-Za-z0-9_-]{1,128})\/cancel\/?$/, action: 'cancel_run' },
+  { re: /^\/api\/agents\/([A-Za-z0-9_-]{1,128})\/(pause|resume)\/?$/, action: null },
+];
+
+export function matchOperatorRoute(method, pathname) {
+  if (method !== 'POST' || typeof pathname !== 'string') return null;
+  for (const { re, action } of OPERATOR_ROUTES) {
+    const m = pathname.match(re);
+    if (m) return { action: action || `${m[2]}_agent`, targetId: m[1] };
+  }
+  return null;
+}
+
+export function parseOperatorAgentIds(value) {
+  return new Set(String(value || '').split(',').map((v) => v.trim()).filter((v) => /^[A-Za-z0-9_-]{8,128}$/.test(v)));
+}
+
 const ATTACHMENT_PATH_RE =
   /^\/(?:api\/)?(?:(?:companies\/[^/]+\/)?(?:issues\/[^/]+\/)?attachments|cases\/[^/]+\/attachments|assets)(?:\/|$)/i;
 
@@ -315,6 +337,9 @@ export function createGuardProxyServer(userOptions = {}) {
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+    operatorAgentIds: parseOperatorAgentIds(
+      userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
+    ),
   };
 
   if (!opts.boardUserId) {
@@ -620,6 +645,20 @@ export function createGuardProxyServer(userOptions = {}) {
             return sendJson(res, 423, { error: 'estop_active', reason: estop.reason, since: estop.since });
           }
         }
+      }
+
+      // Operator door: an allowed agent's run cancel or agent pause/resume goes upstream with the board key.
+      const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
+      if (operatorRoute && opts.boardKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
+        const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
+          authorization: `Bearer ${opts.boardKey}`,
+          'content-type': 'application/json',
+          'content-length': '2',
+        }, '{}');
+        console.log(`[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} ` +
+          `by agent ${caller.agentId}: upstream ${up.statusCode}`);
+        res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
+        return res.end(up.text);
       }
 
       let parsedBody = null;
