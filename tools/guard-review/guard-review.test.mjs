@@ -32,9 +32,21 @@ test('scope all: approval on an older sha -> failure', () => {
   assert.equal(r.state, 'failure');
 });
 test('scope all: exempt bot author passes plain PR but not a guard PR', () => {
-  const bot = { head: { sha: HEAD }, user: { login: 'dependabot[bot]' }, body: '' };
+  const bot = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'Bot' }, body: '' };
   assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config }).state, 'success');
   assert.equal(evaluate({ pr: bot, files: GUARD, comments: [], reviews: [], config }).state, 'failure');
+});
+test('scope all: a User account with an exempt-looking login is not exempt', () => {
+  const fake = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'User' }, body: '' };
+  assert.equal(evaluate({ pr: fake, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  const noType = { head: { sha: HEAD }, user: { login: 'dependabot[bot]' }, body: '' };
+  assert.equal(evaluate({ pr: noType, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+});
+test('unknown scope fails closed, even with no guard files', () => {
+  for (const scope of ['ALL', 'everything', '', null]) {
+    const r = evaluate({ pr: { head: { sha: HEAD }, user: { login: 'someone' }, body: '' }, files: PLAIN, comments: [], reviews: [], config: { ...config, scope } });
+    assert.equal(r.state, 'failure', String(scope));
+  }
 });
 test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
 test('approval for an older sha -> failure', () => {

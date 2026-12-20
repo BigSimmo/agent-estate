@@ -145,9 +145,15 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   const guards = guardPaths(files, config);
   // scope "all": every PR needs an independent approval on its exact head (josh's standing merge rule,
   // 19 Dec 2026: merge once checks pass and an independent reviewer approves). Default scope is guard files only.
+  // Unknown scope fails closed: anything but an explicit "guard" (or no scope at all) means every PR.
+  if (config.scope !== undefined && config.scope !== 'guard' && config.scope !== 'all') {
+    return { state: 'failure', description: clip(`guard-review config scope "${config.scope}" is not "guard" or "all"`) };
+  }
   const all = config.scope === 'all';
   const authorLogin = pr.user?.login || '';
-  const exempt = (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
+  // Exempt only a real GitHub bot account (type Bot) whose login is listed; a user named like a bot is not exempt.
+  const exempt = pr.user?.type === 'Bot'
+    && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
   if (!guards.length && (!all || exempt)) {
     return { state: 'success', description: exempt ? `author ${authorLogin} exempt; no guard files changed` : 'no guard files changed' };
   }
