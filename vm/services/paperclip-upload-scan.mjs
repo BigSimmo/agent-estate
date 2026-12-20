@@ -1,0 +1,198 @@
+// Attachment upload scanner for the Paperclip guard proxy (G32, josh 19 Dec 2026).
+// Pulls the readable text out of an upload (multipart form, PDF, plain text) and runs the proxy's shared secret and
+// patient checks over it. Fails closed: content that cannot be read, or that holds patient details (a binary
+// cannot be masked, so a mask would not help), is refused. Zero dependencies (node:zlib only).
+
+import { inflateSync } from 'node:zlib';
+
+const MAX_SCAN_BYTES = 2 * 1024 * 1024; // total extracted text the filters will be asked to read
+const MAX_INFLATE_BYTES = 8 * 1024 * 1024;
+const TEXT_TYPE_RE = /^(?:text\/|application\/(?:json|xml|x-ndjson|csv|markdown|yaml|x-yaml)|[a-z]+\/[a-z.+-]*(?:json|xml|csv|markdown|yaml)$)/i;
+const TEXT_EXT_RE = /\.(?:txt|md|markdown|csv|tsv|json|ndjson|xml|yaml|yml|log|html?)$/i;
+
+function looksLikeText(buf) {
+  const sample = buf.subarray(0, 8192);
+  for (const byte of sample) if (byte === 0) return false;
+  return true;
+}
+
+function parseDisposition(value) {
+  const out = {};
+  for (const m of String(value || '').matchAll(/(\w+\*?)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/g)) {
+    out[m[1].toLowerCase()] = (m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1');
+  }
+  return out;
+}
+
+/** Split a multipart/form-data body into { headers, filename, name, contentType, body } parts. */
+export function parseMultipart(buf, boundary) {
+  const parts = [];
+  const delim = Buffer.from(`--${boundary}`);
+  let pos = buf.indexOf(delim);
+  while (pos !== -1) {
+    const start = pos + delim.length;
+    if (buf.subarray(start, start + 2).toString('latin1') === '--') break;
+    const next = buf.indexOf(delim, start);
+    if (next === -1) return null; // no closing boundary: malformed, cannot be scanned
+    let chunk = buf.subarray(start, next);
+    if (chunk.subarray(0, 2).toString('latin1') === '\r\n') chunk = chunk.subarray(2);
+    const headEnd = chunk.indexOf('\r\n\r\n');
+    if (headEnd === -1) return null;
+    const headText = chunk.subarray(0, headEnd).toString('utf8');
+    let body = chunk.subarray(headEnd + 4);
+    if (body.subarray(body.length - 2).toString('latin1') === '\r\n') body = body.subarray(0, body.length - 2);
+    const headers = {};
+    for (const line of headText.split('\r\n')) {
+      const i = line.indexOf(':');
+      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    const disp = parseDisposition(headers['content-disposition']);
+    parts.push({
+      headers, name: disp.name || '', filename: disp['filename'] || '', contentType: (headers['content-type'] || '').toLowerCase(), body,
+    });
+    pos = next;
+  }
+  return parts.length ? parts : null;
+}
+
+function unescapePdfLiteral(raw) {
+  return raw
+    .replace(/\\([nrtbf])/g, (_, c) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }[c]))
+    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8) & 255))
+    .replace(/\\\r?\n/g, '')
+    .replace(/\\(.)/gs, '$1');
+}
+
+function pdfStrings(text) {
+  const out = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '(') {
+      let depth = 1; let j = i + 1;
+      while (j < text.length && depth > 0) {
+        if (text[j] === '\\') j += 1;
+        else if (text[j] === '(') depth += 1;
+        else if (text[j] === ')') depth -= 1;
+        j += 1;
+      }
+      out.push(unescapePdfLiteral(text.slice(i + 1, j - 1)));
+      i = j;
+    } else i += 1;
+  }
+  return out;
+}
+
+/**
+ * Readable text of a PDF. Returns { texts, opaque, reason }. opaque=true when some content cannot be read
+ * (encrypted, image-only filters, compressed with an unsupported filter, or CID/Type0 fonts whose strings are glyph ids).
+ */
+export function extractPdfText(buf) {
+  const raw = buf.toString('latin1');
+  const texts = [];
+  let opaque = false; let reason = '';
+  const flag = (why) => { if (!opaque) { opaque = true; reason = why; } };
+  if (/\/Encrypt\b/.test(raw)) flag('pdf_encrypted');
+  if (/\/(?:Identity-H|Identity-V|Type0|CIDFontType)/.test(raw)) flag('pdf_glyph_encoded_fonts');
+  const streamRe = /<<((?:(?!stream\r?\n)[\s\S])*?)>>\s*stream\r?\n/g;
+  const outside = [];
+  let last = 0; let m;
+  while ((m = streamRe.exec(raw)) !== null) {
+    const dataStart = streamRe.lastIndex;
+    const end = raw.indexOf('endstream', dataStart);
+    if (end === -1) { flag('pdf_truncated_stream'); break; }
+    outside.push(raw.slice(last, m.index + m[0].length - 1));
+    last = end;
+    streamRe.lastIndex = end;
+    const dict = m[1];
+    const filters = [...dict.matchAll(/\/(FlateDecode|Fl|LZWDecode|ASCII85Decode|ASCIIHexDecode|RunLengthDecode|DCTDecode|JPXDecode|CCITTFaxDecode|JBIG2Decode|Crypt)\b/g)].map((x) => x[1]);
+    if (/\/Subtype\s*\/Image/.test(dict)) { flag('pdf_contains_images'); continue; }
+    let data = Buffer.from(raw.slice(dataStart, end), 'latin1');
+    if (filters.length > 1 || (filters.length === 1 && !['FlateDecode', 'Fl'].includes(filters[0]))) {
+      flag('pdf_unsupported_stream_filter'); continue;
+    }
+    if (filters.length === 1) {
+      try { data = inflateSync(data, { maxOutputLength: MAX_INFLATE_BYTES }); } catch {
+        try { data = inflateSync(data.subarray(0, Math.max(0, data.length - 1)), { maxOutputLength: MAX_INFLATE_BYTES }); } catch {
+          flag('pdf_stream_not_decodable'); continue;
+        }
+      }
+    }
+    const text = data.toString('latin1');
+    // Strings joined as written (TJ arrays split words with kerning) and spaced, plus the stream itself.
+    const strings = pdfStrings(text);
+    texts.push(text, strings.join(''), strings.join(' '));
+  }
+  outside.push(raw.slice(last));
+  const rest = outside.join('\n');
+  texts.push(rest, pdfStrings(rest).join(' '));
+  return { texts, opaque, reason };
+}
+
+function classifyFile({ filename, contentType, body }) {
+  if (body.subarray(0, 5).toString('latin1') === '%PDF-') return 'pdf';
+  if (TEXT_TYPE_RE.test(contentType) && looksLikeText(body)) return 'text';
+  if ((!contentType || contentType.startsWith('application/octet-stream')) && TEXT_EXT_RE.test(filename) && looksLikeText(body)) return 'text';
+  return 'opaque';
+}
+
+/**
+ * Decide whether an upload may be forwarded.
+ * @returns {{ok: true, scanned: string} | {ok: false, error: string, message: string, reasons?: string[]}}
+ */
+export function scanUploadBody({
+  rawBody, contentType, contentEncoding, pathname, urlFilename, disposition, metadataOnly, checkers,
+}) {
+  const refuse = (error, message, reasons) => ({ ok: false, error, message, reasons });
+  if (contentEncoding && String(contentEncoding).toLowerCase() !== 'identity') {
+    return refuse('attachment_unscannable', 'Compressed upload bodies cannot be scanned', ['content_encoding']);
+  }
+  const ct = String(contentType || '').toLowerCase();
+  const meta = [String(pathname || ''), String(urlFilename || ''), String(parseDisposition(disposition).filename || '')];
+  const texts = [];
+  const reasons = [];
+  const files = [];
+
+  if (ct.startsWith('multipart/form-data')) {
+    const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType || ""))?.slice(1).find(Boolean);
+    const parts = boundary ? parseMultipart(rawBody, boundary) : null;
+    if (!parts) return refuse('attachment_unscannable', 'Multipart upload could not be parsed', ['multipart_malformed']);
+    for (const p of parts) {
+      meta.push(p.name, p.filename, ...Object.entries(p.headers).filter(([k]) => k !== 'content-disposition').map(([k, v]) => `${k}: ${v}`));
+      if (p.filename || p.contentType.startsWith('application/') || (p.contentType && !p.contentType.startsWith('text/'))) {
+        files.push({ filename: p.filename, contentType: p.contentType, body: p.body });
+      } else {
+        texts.push(p.body.toString('utf8')); // an ordinary form field
+      }
+    }
+  } else {
+    files.push({ filename: meta[2] || meta[1], contentType: ct.split(';')[0].trim(), body: rawBody });
+  }
+
+  for (const file of files) {
+    const kind = classifyFile(file);
+    if (kind === 'text') texts.push(file.body.toString('utf8'));
+    else if (kind === 'pdf') {
+      const pdf = extractPdfText(file.body);
+      texts.push(...pdf.texts);
+      if (pdf.opaque) reasons.push(pdf.reason);
+    } else reasons.push('content_not_readable');
+  }
+  if (reasons.length && !metadataOnly) {
+    return refuse('attachment_unscannable', 'The upload holds content the filter cannot read, so it is refused', [...new Set(reasons)]);
+  }
+
+  const all = [...meta.filter(Boolean), ...texts];
+  if (all.reduce((n, t) => n + t.length, 0) > MAX_SCAN_BYTES) {
+    return refuse('attachment_unscannable', 'The upload holds more text than the filter will scan', ['too_large_to_scan']);
+  }
+  const payload = { upload: all };
+  const secrets = checkers.checkSecrets(payload);
+  if (secrets.blocked) return refuse('secret_blocked', 'The upload appears to contain a secret', secrets.reasons);
+  const masked = checkers.redactObjectPatientData(payload);
+  if (masked.blocked || masked.changed) {
+    return refuse('phi_blocked', 'The upload appears to contain patient details and a file cannot be masked', masked.reasons || []);
+  }
+  const phi = checkers.checkPaperclipPhi(payload);
+  if (phi.blocked) return refuse('phi_blocked', 'The upload appears to contain patient details', phi.reasons);
+  return { ok: true, scanned: reasons.length ? 'metadata-only' : 'content' };
+}

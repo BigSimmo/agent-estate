@@ -12,6 +12,7 @@ import {
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 import { createMeCache } from './paperclip-me-cache.mjs';
+import { scanUploadBody } from './paperclip-upload-scan.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -86,6 +87,23 @@ export function parseOperatorAgentIds(value) {
 
 const ATTACHMENT_PATH_RE =
   /^\/(?:api\/)?(?:(?:companies\/[^/]+\/)?(?:issues\/[^/]+\/)?attachments|cases\/[^/]+\/attachments|assets)(?:\/|$)/i;
+
+// Off-switches for the 20 Dec 2026 loosenings (G31, G32). Each is on unless its variable is 0/off/false/no.
+function switchOn(value) {
+  return !['0', 'off', 'false', 'no'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+// G31 (josh, 19 Dec 2026): an agent may reopen a cancelled/done issue when the request carries a reason.
+// Only explicit fields count: a run report's ordinary `comment` must not reopen an issue (JOSA-804).
+const REOPEN_REASON_FIELDS = ['reason', 'reopenReason'];
+const REOPEN_TARGET_STATUSES = new Set(['backlog', 'todo', 'in_progress', 'in_review']);
+export function reopenReason(body) {
+  if (!body || typeof body !== 'object') return '';
+  for (const key of REOPEN_REASON_FIELDS) {
+    if (typeof body[key] === 'string' && body[key].trim()) return body[key].trim();
+  }
+  return '';
+}
 
 const AUTOMATION_ALLOWED_FIELDS = new Set(['assigneeAgentId', 'assigneeUserId', 'status']);
 
@@ -395,6 +413,13 @@ export function createGuardProxyServer(userOptions = {}) {
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+    // PAPERCLIP_GUARD_AGENT_REOPEN=0 restores board-only reopening of cancelled/done issues.
+    agentReopen: userOptions.agentReopen ?? switchOn(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
+    // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
+    uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
+    // PAPERCLIP_GUARD_UPLOAD_METADATA_ONLY=1 also lets through files whose content cannot be read (images, archives,
+    // encrypted or font-encoded PDFs) after scanning only their names and form fields. Off by default.
+    uploadMetadataOnly: userOptions.uploadMetadataOnly ?? (process.env.PAPERCLIP_GUARD_UPLOAD_METADATA_ONLY === '1'),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
@@ -490,15 +515,25 @@ export function createGuardProxyServer(userOptions = {}) {
     console.warn(`[paperclip-guard-proxy] refused ${who} status change on issue ${issueId}: ${reason} ` +
       `(current=${currentStatus ?? 'unknown'}, requested=${requested})`);
     const messages = {
-      issue_terminal_status: 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
+      issue_terminal_status: opts.agentReopen
+        ? 'This issue is cancelled or done. To reopen it, include a non-empty `reason` field with the status change.'
+        : 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
       human_terminal_status: 'A board user last set this issue to cancelled or done. Only a board user can change its status now; post a comment instead.',
       issue_status_unverified: 'The issue status could not be verified, so the status change was not applied. Retry or post a comment instead.',
     };
     return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
   }
 
-  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller) {
+  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller, body) {
     let reason = terminalStatusRefusal(issue, requestedStatus);
+    // G31: an agent (never automation) may move a cancelled/done issue back to an open status, with a reason.
+    // Closing it again still needs the [PROOF] checks above; a human's later status decision is checked as before.
+    if (reason === 'issue_terminal_status' && opts.agentReopen && caller.role === 'agent' &&
+        REOPEN_TARGET_STATUSES.has(String(requestedStatus ?? '').toLowerCase()) && reopenReason(body)) {
+      console.log(`[paperclip-guard-proxy] agent ${caller.agentId} reopened issue ${issueId} ` +
+        `(${issue?.status} -> ${requestedStatus}) with a reason`);
+      return null;
+    }
     if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
       // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
       const fwd = {};
@@ -609,7 +644,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
       if (caller.role !== 'board' && Object.hasOwn(bodyObj, 'status')) {
-        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
       }
     }
@@ -670,6 +705,9 @@ export function createGuardProxyServer(userOptions = {}) {
         return forwardToUpstream(req, Buffer.alloc(0), res, opts);
       }
 
+      // G32 (josh, 19 Dec 2026): PDF and file uploads go through once the shared filter has scanned them (below).
+      // PAPERCLIP_GUARD_UPLOADS=0 restores the old blanket refusal.
+      let isUpload = false;
       if (['POST', 'PUT'].includes(method) && ATTACHMENT_PATH_RE.test(pathname)) {
         const ct = String(req.headers['content-type'] || '').toLowerCase();
         if (
@@ -678,11 +716,14 @@ export function createGuardProxyServer(userOptions = {}) {
           ct.includes('application/octet-stream') ||
           !ct.includes('application/json')
         ) {
-          req.resume();
-          return sendJson(res, 422, {
-            error: 'attachment_upload_blocked',
-            message: 'Unvetted binary/PDF attachment uploads are blocked at :3101',
-          });
+          if (!opts.uploads) {
+            req.resume();
+            return sendJson(res, 422, {
+              error: 'attachment_upload_blocked',
+              message: 'Unvetted binary/PDF attachment uploads are blocked at :3101',
+            });
+          }
+          isUpload = true;
         }
       }
 
@@ -731,13 +772,13 @@ export function createGuardProxyServer(userOptions = {}) {
         return res.end(up.text);
       }
 
-      const signIn = signInBody(method, req, rawBody);
+      const signIn = isUpload ? null : signInBody(method, req, rawBody);
       if (signIn) return forwardToUpstream(req, signIn, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
-      if (rawBody.length > 0) {
+      if (rawBody.length > 0 && !isUpload) {
         if (contentType.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) {
           return sendJson(res, 415, { error: 'json_required' });
         }
@@ -769,6 +810,24 @@ export function createGuardProxyServer(userOptions = {}) {
             message: 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
           });
         }
+      }
+
+      // 2b. Attachment upload: scan the extractable text with the shared secret and patient filters, refuse if it
+      // cannot be scanned or holds patient details (a binary cannot be masked), otherwise forward the bytes untouched.
+      if (isUpload) {
+        const verdict = scanUploadBody({
+          rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'], pathname,
+          urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '',
+          disposition: String(req.headers['content-disposition'] || ''),
+          metadataOnly: opts.uploadMetadataOnly,
+          checkers: { checkSecrets, redactObjectPatientData, checkPaperclipPhi },
+        });
+        if (!verdict.ok) {
+          console.warn(`[paperclip-guard-proxy] refused attachment upload on ${pathname}: ${verdict.error}`);
+          return sendJson(res, 422, { error: verdict.error, message: verdict.message, reasons: verdict.reasons || [] });
+        }
+        res.setHeader('x-paperclip-upload-scanned', verdict.scanned);
+        return forwardToUpstream(req, rawBody, res, opts);
       }
 
       // 3. /mcp JSON-RPC inspection (PHI, secrets, route 403s, and [PROOF] 422s)
