@@ -162,7 +162,9 @@ test("a run still going is parked on a monitor, not blocked, and its later proof
     assert.equal(writes[0].body.executionPolicy.monitor.notes, CLOUD_MONITOR_NOTES);
     assert.ok(Date.parse(writes[0].body.executionPolicy.monitor.nextCheckAt) > Date.now());
     const pendingDispatch = pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME);
-    assert.deepEqual(pendingDispatch, { runId: RUN, planId: PLAN, statusVersion: ISSUE.statusVersion });
+    const { parkedSince, ...identity } = pendingDispatch;
+    assert.deepEqual(identity, { runId: RUN, planId: PLAN, statusVersion: ISSUE.statusVersion });
+    assert.ok(Math.abs(Date.now() - Date.parse(parkedSince)) < 60_000);
     await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, {
       useApi: true, acceptedRunId: RUN, planId: PLAN, pendingDispatch, res: { exitCode: 0 },
       receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` },
@@ -209,4 +211,35 @@ test("a successfully parked run keeps exit 0 even though the dispatch wait faile
     // Without the park the same failed wait still fails the wrapper.
     assert.equal(finalCloudExit({ ...base, parked: false, receivedPending: false }).exitCode, 1);
   });
+});
+
+test("re-parking keeps the first park time and stops as blocked after the limit", async () => {
+  const run = (hours) => {
+    const parkedSince = new Date(Date.now() - hours * 3_600_000).toISOString();
+    return [parkedSince, { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 },
+      pendingDispatch: { runId: RUN, planId: PLAN, statusVersion: ISSUE.statusVersion, parkedSince },
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" } }];
+  };
+  await withBoard(ISSUE, 200, async (writes) => {
+    const [parkedSince, young] = run(47);
+    assert.equal((await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, young)).parked, true);
+    assert.equal(pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME).parkedSince, parkedSince);
+    const expired = await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, run(49)[1]);
+    assert.equal(expired.parked, false);
+    assert.equal(writes[1].body.status, "blocked");
+    assert.equal(writes[1].body.executionPolicy, undefined);
+    assert.match(writes[1].body.comment, /automatic checks have stopped/);
+  });
+});
+
+test("a mention wake or a task without a version never writes a monitor", async () => {
+  const { statusVersion: _v, ...unversioned } = ISSUE;
+  for (const brief of [{ issue: ISSUE, wakeReason: "issue_comment_mentioned" }, { issue: unversioned }]) {
+    await withBoard(brief.issue, 200, async (writes) => {
+      const result = await reportCloudResult(brief, { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1 },
+        receipt: { run_id: RUN, plan_id: PLAN, status: "running" } });
+      assert.equal(result.parked, false);
+      assert.ok(writes.length && writes.every(({ body }) => !body.executionPolicy));
+    });
+  }
 });
