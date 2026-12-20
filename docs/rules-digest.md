@@ -19,13 +19,13 @@ Do this only when Josh approves. Back up first.
 1. Back up: `sudo cp -a /opt/paperclip/services /opt/paperclip/services.bak-$(date +%F)`.
 2. Copy `paperclip-rules-digest.mjs`, `.service` and `.timer` into `/opt/paperclip/services/` and `/etc/systemd/system/`.
 3. Add `PAPERCLIP_RULES_ISSUE_ID=<JOSA-id>` to `/etc/paperclip/paperclip.env`. Optional: `PAPERCLIP_RULES_WRITER_KEY` (otherwise `PAPERCLIP_SWEEPER_WRITER_KEY` is used), `RULES_DIR`, `RULES_RECEIPT`, `PAPERCLIP_RULES_BASE_URL` (default `http://127.0.0.1:3101`, loopback).
-4. Test with the service's own environment (the env file is only loaded by systemd): `sudo -u paperclip-auto bash -c 'set -a; . /etc/paperclip/paperclip.env; set +a; node /opt/paperclip/services/paperclip-rules-digest.mjs --dry-run'`, then enable: `sudo systemctl daemon-reload && sudo systemctl enable --now paperclip-rules-digest.timer`.
+4. Test with the service's own user and environment. The env file is readable only by root and is loaded by systemd, so `sudo -u paperclip-auto` can't source it; run the dry run as a temporary unit instead: `sudo systemd-run --pipe --wait --collect -p User=paperclip-auto -p EnvironmentFile=/etc/paperclip/paperclip.env /usr/bin/node /opt/paperclip/services/paperclip-rules-digest.mjs --dry-run`. Then enable: `sudo systemctl daemon-reload && sudo systemctl enable --now paperclip-rules-digest.timer`.
 
 **One-step undo:** `sudo systemctl disable --now paperclip-rules-digest.timer`. The document stays as it was; nothing else depends on it.
 
 ## Create the standing issue
 
-In Paperclip, create an issue titled **Shared rules (read every run)** in project **Agent Ops**. Put its id (for example `JOSA-123`) in `PAPERCLIP_RULES_ISSUE_ID`. The service creates the `shared-rules` document on its first run.
+In Paperclip, create an issue titled **Shared rules (read every run)** in project **Agent Ops**. Put its id (for example `JOSA-123`) in `PAPERCLIP_RULES_ISSUE_ID`. Live: JOSA-1361, installed 20 Dec 2026. The service creates the `shared-rules` document on its first run.
 
 ## Tell the agents
 
