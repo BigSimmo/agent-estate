@@ -247,3 +247,19 @@ test('unreadable or malformed config replaces an earlier success with failure (e
   assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
   assert.match(sc.posts[0].description, /evaluation error/);
 }));
+test('structurally invalid config fails closed (empty object, wrong types) in event and scan mode', quiet(async () => {
+  const { validateConfig } = await import('./guard-review.mjs');
+  for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
+    { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
+    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
+  }
+  assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
+  const empty = () => validateConfig({});
+  const ev = fakeApi();
+  await assert.rejects(main({ ...env, PR_NUMBER: '7' }, [], ev.api, empty), /guard-review config/);
+  assert.deepEqual(ev.posts.map((p) => p.state), ['pending', 'failure']);
+  const sc = fakeApi({ current: { [HEAD]: { state: 'success', description: 'no guard files changed' } } });
+  assert.equal(await main(env, ['--scan'], sc.api, empty), 1);
+  assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
+}));

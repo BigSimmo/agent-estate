@@ -23,8 +23,10 @@ function fixture() {
   };
   return { home, put, done: () => rmSync(home, { recursive: true, force: true }) };
 }
-const asst = (id, model, u, text = "SECRET-PROMPT-TEXT") => ({ type: "assistant", message: { id, model, content: [{ type: "text", text }], usage: u } });
 const after = START + 60_000;
+const asst = (id, model, u, text = "SECRET-PROMPT-TEXT", timestamp = new Date(after).toISOString()) => ({
+  type: "assistant", timestamp, message: { id, model, content: [{ type: "text", text }], usage: u },
+});
 const SESSION = "019bc0e0-0000-7000-8000-000000000001";
 const PEER_SESSION = "019bc0e0-0000-7000-8000-000000000002";
 const SUBAGENT_SESSION = "019bc0e0-0000-7000-8000-000000000003";
@@ -562,4 +564,37 @@ test("reportRunUsage stops posting remaining models after the timeout aborts", a
   });
   assert.equal(r.sent, 0);
   assert.equal(calls, 1);
+});
+
+test("Claude: resumed session excludes pre-start rows and rows with a missing or invalid timestamp", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const u = (n) => ({ input_tokens: n, output_tokens: n });
+  const noTs = asst("old-none", "model-a", u(1000));
+  delete noTs.timestamp;
+  f.put(CLAUDE + "/" + SESSION + ".jsonl", [
+    asst("old-before", "model-a", u(500), "x", before),
+    noTs,
+    asst("old-bad", "model-a", u(2000), "x", "not-a-date"),
+    asst("old-num", "model-a", u(4000), "x", 12345),
+    asst("new-1", "model-a", u(7)),
+  ], after);
+  assert.deepEqual(readClaudeUsage({ sinceMs: START, env: {}, ...scoped(f) }), [
+    { provider: "anthropic", model: "model-a", inputTokens: 7, cachedInputTokens: 0, outputTokens: 7 },
+  ]);
+});
+
+test("Antigravity: rows with a missing or invalid created_at are excluded", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const missing = agyStep(1, "gemini-4-neon-high", { i: 900, c: 0, o: 900 });
+  delete missing.created_at;
+  f.put(agyPath(SESSION), [
+    missing,
+    agyStep(2, "gemini-4-neon-high", { i: 800, c: 0, o: 800 }, "garbage"),
+    agyStep(3, "gemini-4-neon-high", { i: 5, c: 1, o: 2 }, later),
+  ], after);
+  assert.deepEqual(readAgyUsage({ sinceMs: START, home: f.home, sessionId: SESSION }), [
+    { provider: "google", model: "gemini-4-neon-high", inputTokens: 5, cachedInputTokens: 1, outputTokens: 2 },
+  ]);
 });

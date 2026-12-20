@@ -14,7 +14,7 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { SaveRefusal, planSave } from './save-lib.mjs';
 import { defaultConfigPath, inspectFile, loadLanesConfig, sidecarContent, sidecarOf } from './save-this.mjs';
-import { hashFile, inoOf, inside as within, publishExclusive, removeOwned, sha, snapshot } from './safe-write.mjs';
+import { hashFile, inoOf, inside as within, ownedBy, publishExclusive, removeOwned, sha, snapshot } from './safe-write.mjs';
 
 // Same item for plan and apply. Only files whose contents can be read and checked (source and patient markers) are
 // ever filed. Anything else (PDF, Office, images, unreadable or too-large text) is skipped and never decided by name:
@@ -148,8 +148,9 @@ export function applyPlan(plan, lanesConfig, { inbox, journal, now } = {}) {
       } catch (err) {
         r.reason = `publish-failed:${err.code ?? 'error'}`;
         let res = 'error';
-        try { res = removeOwned(sc.sidecar, q => inoOf(q) === side.ino && hashFile(q) === sc.sha256); } catch { /* kept */ }
+        try { res = removeOwned(sc.sidecar, ownedBy(side.ino, sc.sha256)); } catch { /* kept */ }
         if (res === 'removed' || res === 'gone') log({ seq: i, status: 'sidecar-removed' });
+        else r.reason += `; tags sidecar kept (${res}), check it by hand`;
         log({ seq: i, status: 'refused', reason: r.reason }); return r;
       }
       try {
@@ -196,6 +197,8 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
     if (l.status === 'undo-copy-removed') st.copyDone = true;
     if (l.status === 'undo-archive-removed') st.archiveDone = true;
     if (l.status === 'undo-sidecar-removed') st.sidecarDone = true;
+    if (l.status === 'undo-quarantined' && typeof l.at === 'string') (st.quarantined ??= []).push({ kind: l.kind, at: l.at });
+    if (l.status === 'undo-unverified' && typeof l.at === 'string') (st.unverified ??= []).push({ kind: l.kind, at: l.at, sha256: l.sha256 });
     if (l.status === 'undone') st.undone = true;
   }
   const resolvedInbox = real(inbox);
@@ -220,6 +223,34 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
       if (!st.copyDone && existsSync(rec.to) && st.copyIno && !copyOwned) note('copy', 'kept: not the file this apply created');
       const archiveOwned = !st.archiveDone && Boolean(st.archived) && owned(st.archived, st.archivedIno);
       const pending = [];
+      // A file this undo set aside under a random name (it could not be verified and could not be put back without
+      // overwriting) is journalled, and keeps the entry pending on every run until a person moves or removes it.
+      const setAside = kind => (st.quarantined ?? []).filter(x => x.kind === kind && existsSync(x.at));
+      // Same for a file put back because its bytes matched but its identity could not be proved (or it could not be
+      // read): journalled, and pending on every run while that path still holds those bytes or cannot be read.
+      const unproven = () => (st.unverified ?? []).filter(x => { if (!existsSync(x.at)) return false; const h = hashFile(x.at); return h === null || h === x.sha256; });
+      const settle = (kind, file, res, seen, doneStatus, done, sum) => {
+        if (res === 'removed' || res === 'gone') { step({ status: doneStatus }); done(); note(kind, 'removed'); return; }
+        if (res.startsWith('kept-at:')) {
+          const at = path.join(path.dirname(file), res.slice('kept-at:'.length));
+          step({ status: 'undo-quarantined', kind, at }); (st.quarantined ??= []).push({ kind, at });
+          note(kind, `kept: set aside at ${at}`); return;
+        }
+        if (seen.sameContent || seen.unreadable) {
+          step({ status: 'undo-unverified', kind, at: file, sha256: sum }); (st.unverified ??= []).push({ kind, at: file, sha256: sum });
+          note(kind, `kept: could not be verified as this apply's file (${res})`); return;
+        }
+        note(kind, `kept: changed or replaced (${res})`);
+      };
+      // A file at the copy path that is not provably this apply's copy (different id) but holds its bytes, or cannot be
+      // read, may still be the filed copy: journal it and stay pending (never 'undone' while it is there).
+      if (!st.copyDone && st.copyIno && !copyOwned && existsSync(rec.to)) {
+        const h = hashFile(rec.to);
+        if (h === null || h === rec.sha256) {
+          note('copy', 'kept: same bytes (or unreadable) but not provably this apply\'s file');
+          if (apply && !(st.unverified ?? []).some(x => x.at === rec.to)) { step({ status: 'undo-unverified', kind: 'copy', at: rec.to, sha256: rec.sha256 }); (st.unverified ??= []).push({ kind: 'copy', at: rec.to, sha256: rec.sha256 }); }
+        }
+      }
       // A restore journalled by an earlier, interrupted run counts only if the inbox still holds those exact bytes;
       // otherwise restore again (or stay pending) before anything is removed.
       // Only a regular file directly at the inbox path counts (a link is never followed: O_NOFOLLOW where available,
@@ -258,30 +289,35 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
         // 2. The lane copy goes only once its exact screened revision is back in the inbox.
         if (copyOwned) {
           if (restoredScreened) {
-            const res = removeOwned(rec.to, q => inoOf(q) === st.copyIno && hashFile(q) === rec.sha256);
-            if (res === 'removed' || res === 'gone') { step({ status: 'undo-copy-removed' }); st.copyDone = true; note('copy', 'removed'); }
-            else note('copy', `kept: changed or replaced (${res})`);
+            const seen = {};
+            const res = removeOwned(rec.to, ownedBy(st.copyIno, rec.sha256, seen));
+            settle('copy', rec.to, res, seen, 'undo-copy-removed', () => { st.copyDone = true; }, rec.sha256);
           } else if (r.restored) note('copy', 'kept: only copy of the screened revision (inbox now holds a newer one)');
           else if (!pending.length) note('copy', 'kept: nothing could be restored to the inbox');
           else note('copy', 'kept until the source is restored');
         }
         // 3. The archive goes once its bytes are back in the inbox.
         if (archiveOwned && typeof st.restoredSha === 'string' && (st.restoredFrom ?? 'archive') === 'archive' && inboxHolds(st.restoredSha)) {
-          const res = removeOwned(st.archived, q => inoOf(q) === st.archivedIno && hashFile(q) === st.restoredSha);
-          if (res === 'removed' || res === 'gone') { step({ status: 'undo-archive-removed' }); st.archiveDone = true; note('archive', 'removed'); }
-          else note('archive', `kept (${res})`);
+          const seen = {};
+          const res = removeOwned(st.archived, ownedBy(st.archivedIno, st.restoredSha, seen));
+          settle('archive', st.archived, res, seen, 'undo-archive-removed', () => { st.archiveDone = true; }, st.restoredSha);
         }
         // 4. The sidecar goes with its copy.
         if (st.sidecarIno && !st.sidecarDone) {
           // Gone = removed by this undo, never published, or already deleted. A different file at the copy's path keeps
           // the sidecar (it may need noIndex).
-          const copyGone = st.copyDone || !st.copyIno || !existsSync(rec.to);
+          // A copy set aside under a random name still exists, so its sidecar stays too.
+          const copyGone = st.copyDone || !st.copyIno || (!existsSync(rec.to) && !setAside('copy').length);
           if (copyGone) {
-            const res = removeOwned(rec.sidecar, q => inoOf(q) === st.sidecarIno && hashFile(q) === rec.sidecarSha256);
-            if (res === 'removed' || res === 'gone') { step({ status: 'undo-sidecar-removed' }); st.sidecarDone = true; note('sidecar', 'removed'); }
-            else note('sidecar', `kept: changed or replaced (${res})`);
-          } else note('sidecar', 'kept: a file is still at the copy path');
+            const seen = {};
+            const res = removeOwned(rec.sidecar, ownedBy(st.sidecarIno, rec.sidecarSha256, seen));
+            settle('sidecar', rec.sidecar, res, seen, 'undo-sidecar-removed', () => { st.sidecarDone = true; }, rec.sidecarSha256);
+          } else note('sidecar', 'kept: the copy is still there');
         }
+        for (const x of [...setAside('copy'), ...setAside('archive'), ...setAside('sidecar')]) {
+          pending.push(`${x.kind} set aside at ${x.at}: move it back or remove it by hand, then run undo again`);
+        }
+        for (const x of unproven()) pending.push(`${x.kind} at ${x.at} could not be verified as this apply's file: kept; check it, remove it if it is the filed copy, then run undo again`);
         r.status = pending.length ? 'pending' : 'undone';
         if (pending.length) r.reason = pending.join('; ');
         else step({ status: 'undone' });

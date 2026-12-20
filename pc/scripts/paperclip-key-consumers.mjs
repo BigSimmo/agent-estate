@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { parseEnv } from 'node:util';
 
 const sourceTypes = {
   'edge-hub': ['worker', 'names'],
@@ -9,22 +8,40 @@ const sourceTypes = {
   'pc-agent': ['json-env', 'env', 'names'],
   'vm-env': ['env', 'names'],
 };
-const envName = /^[A-Z_][A-Z0-9_]*$/;
-const paperclipBinding = /^PAPERCLIP_(?:(?:[A-Z0-9]+_)*(?:KEY|TOKEN)(?:_[A-Z0-9_]+)?)$/;
-const nonCredentialSuffix = /_(?:FILE|EXPIRES_AT|DISABLED|RE)$/;
+const envName = /^[A-Z_][A-Z0-9_]*$/i;
+const paperclipBinding = /^(?:[A-Z0-9_]+_)?PAPERCLIP_(?:(?:[A-Z0-9]+_)*(?:KEY|TOKEN)(?:_[A-Z0-9_]+)?)$/i;
+const nonCredentialSuffix = /_(?:EXPIRES_AT|DISABLED|RE)$/i;
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function readEnvNames(file) {
-  return Object.keys(parseEnv(readFileSync(file, 'utf8')));
+  const input = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  // Consume entire records, including quoted multiline values. Unsupported syntax blocks clearance.
+  const record = /[\t ]*(?:(?:export[\t ]+)?([A-Z_][A-Z0-9_]*)[\t ]*=[\t ]*(?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|(?![\t =])[^\r\n"'#]*?)[\t ]*)?(?:#[^\r\n]*)?(?:\r?\n|$)/iy;
+  const names = [];
+  let offset = 0;
+  while (offset < input.length) {
+    record.lastIndex = offset;
+    const match = record.exec(input);
+    if (!match || record.lastIndex === offset || /\\[\t ]*(?:\r?\n)?$/.test(match[0])) throw new Error();
+    offset = record.lastIndex;
+    if (match[1]) names.push(match[1]);
+  }
+  return names;
 }
 
 function readNames(source, root) {
+  const fields = ['type', 'keys'];
+  if (source.type !== 'process-env') fields.push('file');
+  if (source.type === 'json-env') fields.push('path');
+  if (Object.keys(source).some(field => !fields.includes(field))) throw new Error();
+
   if (source.type === 'process-env') return Object.keys(process.env).map(name =>
     process.platform === 'win32' ? name.toUpperCase() : name);
 
+  if (typeof source.file !== 'string' || !source.file.trim()) throw new Error();
   const file = resolve(root, source.file);
   if (source.type === 'env') return readEnvNames(file);
 
@@ -46,7 +63,7 @@ function readNames(source, root) {
 
 function isCredentialBinding(name) {
   return typeof name === 'string' && paperclipBinding.test(name) &&
-    !nonCredentialSuffix.test(name) && name !== 'PAPERCLIP_NOTIFY_TELEGRAM_TOKEN';
+    !nonCredentialSuffix.test(name) && name.toUpperCase() !== 'PAPERCLIP_NOTIFY_TELEGRAM_TOKEN';
 }
 
 function isKeyReference(reference) {
@@ -81,9 +98,9 @@ function checkConsumers(selector, manifestFile) {
         for (const name of [...new Set([...names].filter(isCredentialBinding).concat(aliases))].sort()) {
           const reference = Object.hasOwn(source.keys, name) ? source.keys[name] : undefined;
           if (!names.has(name) || !isKeyReference(reference)) {
-            console.error(`${label} ${name}: unverified binding`);
+            console.error(`${label}: unverified binding`);
             incomplete = true;
-          } else if (reference.id === selector || reference.name === selector) {
+          } else if (reference.id.trim() === selector || reference.name.trim() === selector) {
             console.log(`${label} ${name}`);
             found = true;
           }
@@ -99,13 +116,10 @@ function checkConsumers(selector, manifestFile) {
 
 const args = process.argv.slice(2);
 try {
-  if (args[0] === '--env-names' && args.length === 2) {
-    console.log(JSON.stringify(readEnvNames(args[1]).filter(name => envName.test(name)).sort()));
-  } else if (args.length === 2 && args[0].trim() && !args[0].startsWith('--')) {
-    process.exitCode = checkConsumers(args[0], args[1]);
+  if (args.length === 2 && args[0].trim() && !args[0].trim().startsWith('--')) {
+    process.exitCode = checkConsumers(args[0].trim(), args[1]);
   } else {
     console.error('Usage: node paperclip-key-consumers.mjs <key-id-or-name> <inventory.json>');
-    console.error('       node paperclip-key-consumers.mjs --env-names <env-file>');
     process.exitCode = 2;
   }
 } catch {

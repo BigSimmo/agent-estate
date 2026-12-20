@@ -26,7 +26,23 @@ const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
 const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
 
 export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
-  return JSON.parse(readFileSync(path, 'utf8'));
+  return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
+}
+
+// A structurally wrong config must fail closed, never read as "no guard files" (an empty object would otherwise
+// match nothing and pass every PR). The guard list needs at least one path and one word; every list is strings.
+export function validateConfig(config) {
+  const strings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string' && x.trim() !== '');
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('guard-review config is not an object');
+  for (const key of ['paths', 'words']) {
+    if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
+  }
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors']) {
+    if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
+  }
+  if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
+  if (config.scope !== undefined && config.scope !== 'guard' && config.scope !== 'all') throw new Error(`guard-review config scope "${config.scope}" is not "guard" or "all"`);
+  return config;
 }
 
 export function guardPaths(files, config) {

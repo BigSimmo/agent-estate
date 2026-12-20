@@ -1640,13 +1640,14 @@ function blockerIds(issue) {
 }
 
 async function dependencyHold(route, issue, ids) {
-  const result = await paperclipFetch(`${route}/children`);
-  const body = result.body;
-  const children = Array.isArray(body) ? body : body?.children;
-  if (!result.ok || !Array.isArray(children) || body.hasMore || body.nextCursor || body.pagination ||
-      body.nextPage || body.hasNextPage || (body.totalCount != null && body.totalCount !== children.length) ||
-      (body.total != null && body.total !== children.length)) return "Could not verify all child issues.";
-  if (children.some((item) => !item?.id || !closedDependency(item))) return "A child issue is outstanding or unverified.";
+  // Paperclip has no GET /issues/:id/children (404 on 2026.1207.0). List the open children through the company,
+  // the same query the guard proxy uses. Only open ones are asked for, so a page limit cannot hide one.
+  const result = issue.companyId ? await paperclipFetch(`/companies/${encodeURIComponent(issue.companyId)}/issues` +
+    `?view=rows&parentIds=${encodeURIComponent(issue.id)}&status=backlog,todo,in_progress,in_review,blocked`) : { ok: false };
+  const children = result.body;
+  if (!result.ok || !Array.isArray(children)) return "Could not verify all child issues.";
+  // The query asks for open children only, so any row at all (even one shown as closed or malformed) holds the close.
+  if (children.length) return "A child issue is outstanding or unverified.";
   if (!ids) return "Could not verify the blocker list.";
   const blockers = await Promise.all(ids.map((id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`)));
   if (blockers.some(({ ok, body: item }, i) => !ok || item?.id !== ids[i] || item.companyId !== issue.companyId ||

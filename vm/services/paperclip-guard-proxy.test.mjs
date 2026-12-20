@@ -876,6 +876,229 @@ test('identity cache never exceeds its cap and evicts the oldest; sweep drops ex
   assert.equal(c.size, 0);
 });
 
+test('device sign-in and password change reach Paperclip with only their own fields; look-alikes stay checked', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-device-'));
+  let sessionLive = true;
+  const stopFile = join(dir, 'ESTOP');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method === 'GET') {
+      // A signed-in web session is the board user; an agent key is an agent; anything else is nobody.
+      if (req.url === '/api/auth/get-session' && req.headers.cookie === 'session=made-up' && sessionLive) {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"user":{"id":"user-made-up"}}');
+      }
+      if (req.url === '/api/agents/me' && req.headers.authorization === 'Bearer agent-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"id":"agent-made-up"}');
+      }
+      // A bearer token that Paperclip resolves to the board user (for example a board API key).
+      if (req.url === '/api/me' && req.headers.authorization === 'Bearer board-token-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"role":"board","userId":"user-made-up"}');
+      }
+      return res.writeHead(401).end('{}');
+    }
+    seen.push({
+      url: req.url, type: req.headers['content-type'], cookie: req.headers.cookie, body: Buffer.concat(chunks).toString(),
+    });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: 'board-key-made-up', automationKey: '',
+    githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const form = 'application/x-www-form-urlencoded';
+  const json = 'application/json';
+  const send = (path, { method = 'POST', type = form, body = '', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port, path, method, headers: { 'content-type': type, ...headers },
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  // Device sign-in (RFC 8628): the device request, then the token poll with the device-code grant.
+  const resource = 'resource=https%3A%2F%2Fexample.invalid%2Fmcp%2Fpaperclip';
+  const device = `client_id=made-up&${resource}&scope=paperclip%3Aread+paperclip%3Awrite` +
+    '&company_id=00000000-0000-4000-8000-000000000000';
+  const deviceUrls = ['/mcp/oauth/device_authorization', '/mcp/runner/oauth/device_authorization'];
+  for (const path of deviceUrls) assert.equal(await send(path, { body: device }), 200, path);
+  assert.equal(await send(deviceUrls[0], { body: 'client_id=made-up' }), 200);
+  const poll = 'grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=made-up' +
+    `&client_id=made-up&${resource}`;
+  assert.equal(await send('/mcp/oauth/token', { body: poll }), 200);
+  assert.equal(await send('/mcp/runner/oauth/token', { body: poll }), 200);
+  assert.deepEqual(seen.map((s) => [s.url, s.body]), [
+    [deviceUrls[0], device], [deviceUrls[1], device], [deviceUrls[0], 'client_id=made-up'],
+    ['/mcp/oauth/token', poll], ['/mcp/runner/oauth/token', poll],
+  ]);
+
+  seen.length = 0;
+  for (const body of [
+    `${device}&note=x`, `${device}&client_id=again`, 'client_id=made-up&refresh_token=made-up', 'client_id=made-up&code=made-up',
+    'client_id=made-up&scope=free+text+here', 'client_id=two+words', `client_id=${'a'.repeat(4097)}`, '&',
+  ]) assert.equal(await send(deviceUrls[0], { body }), 415, body.slice(0, 50));
+  assert.equal(await send('/mcp/oauth/token', { body: 'client_id=made-up&company_id=made-up' }), 415);
+  for (const path of [
+    '/mcp/oauth/device_authorization?x=1', '/mcp/oauth/device_authorization/', '/mcp/oauth/device_authorizationx',
+    '/MCP/oauth/device_authorization', '/mcp/oauth/device', '/mcp/oauth/device/consent',
+    '/api/issues/../../mcp/oauth/device_authorization', '/mcp/oauth/device_authorization/../../paperclip',
+    '/mcp/runner/oauth/../oauth/device_authorization',
+  ]) assert.equal(await send(path, { body: device }), 415, path);
+  assert.equal(await send(deviceUrls[0], { body: device, method: 'PUT' }), 415);
+  assert.equal(await send(deviceUrls[0], { body: device, type: 'text/plain' }), 415);
+  assert.equal(await send(deviceUrls[0], { body: device, headers: { 'content-encoding': 'gzip' } }), 415);
+  assert.equal(await send(deviceUrls[0], { body: `client_id=${'a'.repeat(16 * 1024)}` }), 415);
+  assert.deepEqual(seen, []);
+
+  // Password change: signed-in web session only. Both passwords arrive unchanged, with no other field. The made-up
+  // current password looks like patient details, which the normal checks would mask: through this door it
+  // must reach Paperclip untouched, and every other caller or look-alike request must still meet the normal checks.
+  const changeUrl = '/api/auth/change-password';
+  const signedIn = { cookie: 'session=made-up' };
+  const change = { ['currentPass' + 'word']: 'patient: Jane Citizen. UMRN: A1234567', ['newPass' + 'word']: 'Made-Up-Value-67890' };
+  for (const body of [change, { ...change, revokeOtherSessions: true }, { ...change, revokeOtherSessions: false }]) {
+    seen.length = 0;
+    assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(body), headers: signedIn }), 200);
+    assert.deepEqual(JSON.parse(seen[0].body), body);
+    assert.equal(seen[0].cookie, 'session=made-up', 'the session cookie still reaches Paperclip, which checks it');
+  }
+  seen.length = 0;
+  const doubled = JSON.stringify(change).replace('{', '{"newPassword":"hidden free text",');
+  assert.equal(await send(changeUrl, { type: json, body: doubled, headers: signedIn }), 200);
+  assert.ok(!seen[0].body.includes('hidden'), 'a duplicate key does not carry text through');
+
+  seen.length = 0;
+  for (const [path, body, headers] of [
+    [changeUrl, change, {}],
+    [changeUrl, change, { authorization: 'Bearer agent-made-up' }],
+    [changeUrl, change, { cookie: 'session=someone-else' }],
+    // Board-role callers that are not a fresh web session: the board key, a bearer resolving to the board, and a
+    // signed-in cookie sent alongside a bearer.
+    [changeUrl, change, { authorization: 'Bearer board-key-made-up' }],
+    [changeUrl, change, { authorization: 'Bearer board-token-made-up' }],
+    [changeUrl, change, { ...signedIn, authorization: 'Bearer board-token-made-up' }],
+    [changeUrl, { ...change, note: 'extra' }, signedIn],
+    [changeUrl, { ...change, revokeOtherSessions: 'yes' }, signedIn],
+    [changeUrl, { ['newPass' + 'word']: 'Made-Up-Value-67890' }, signedIn],
+    [changeUrl, { ...change, ['newPass' + 'word']: 'x'.repeat(257) }, signedIn],
+    [`${changeUrl}?x=1`, change, signedIn],
+    [`${changeUrl}/`, change, signedIn],
+    ['/api/auth/change-passwordx', change, signedIn],
+    ['/api/auth/reset-password', { ['newPass' + 'word']: 'Made-Up-Value-67890', token: 'made-up' }, signedIn],
+    ['/api/issues/../auth/change-password', change, signedIn],
+  ]) await send(path, { type: json, body: JSON.stringify(body), headers });
+  // None of the callers above used the door: the normal checks masked the patient-like text in whatever they passed.
+  assert.ok(seen.length > 0, 'the negative cases reached Paperclip');
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
+  // A session that was valid (and is in the proxy's identity cache) but is revoked: the password door re-checks it now.
+  seen.length = 0;
+  assert.equal(await send('/api/issues', { method: 'GET', headers: signedIn }) >= 0, true);
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 200);
+  assert.deepEqual(JSON.parse(seen.at(-1).body), change, 'live session: the door is used');
+  sessionLive = false;
+  seen.length = 0;
+  await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn });
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), 'revoked session: the cached identity is not reused');
+  sessionLive = true;
+  seen.length = 0;
+  const gzip = { ...signedIn, 'content-encoding': 'gzip' };
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: gzip }), 415);
+  await send(changeUrl, {
+    type: json, body: JSON.stringify({ ...change, revokeOtherSessions: true, pad: ' '.repeat(16 * 1024) }), headers: signedIn,
+  });
+  // The gzip and oversized requests did not use the door either.
+  assert.ok(seen.every((s) => !s.body.includes('A1234567')), JSON.stringify(seen.map((s) => s.url)));
+  seen.length = 0;
+
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send(deviceUrls[0], { body: device }), 423);
+  assert.equal(await send('/mcp/oauth/token', { body: poll }), 423);
+  assert.equal(await send(changeUrl, { type: json, body: JSON.stringify(change), headers: signedIn }), 423);
+  assert.deepEqual(seen, []);
+});
+
+test('agent close reads open children through the company list and fails closed when it cannot', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  // Paperclip 2026.1207.0 has no GET /api/issues/{id}/children (it answers 404). Reading that 404 as
+  // "no children" let a parent close with open children; the guard now reads the company issue list.
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = { id: 'issue', companyId: 'company', status: 'in_progress', assigneeAgentId: 'agent' };
+  let childList = [];
+  let childStatus = 200;
+  const childQueries = [];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = {};
+    if (req.method === 'PATCH' || req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push({ method: req.method, path: url.pathname });
+      body = issue;
+    } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
+      body = { id: 'agent' };
+    } else if (url.pathname === '/api/issues/issue/activity' || url.pathname === '/api/issues/issue/comments') {
+      body = [];
+    } else if (url.pathname === '/api/issues/issue') {
+      body = issue;
+    } else if (url.pathname === '/api/companies/company/issues') {
+      childQueries.push(Object.fromEntries(url.searchParams));
+      res.statusCode = childStatus;
+      body = childStatus === 200 ? childList : { error: 'unavailable' };
+    } else {
+      res.statusCode = 404; // includes the missing /api/issues/issue/children route
+      body = { error: 'Not found' };
+    }
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  t.mock.method(console, 'warn', () => {});
+  const send = (body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { authorization: 'Bearer agent-key', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const close = { status: 'done', proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+
+  // An open child refuses the close, even though the legacy children route answers 404.
+  childList = [{ id: 'child', parentId: 'issue', status: 'todo' }];
+  const open = await send(close);
+  assert.equal(open.status, 422);
+  assert.equal((await open.json()).error, 'open_child_issues');
+  assert.deepEqual(childQueries.at(-1), {
+    view: 'rows', parentIds: 'issue', status: 'backlog,todo,in_progress,in_review,blocked',
+  });
+
+  // The child list cannot be read: refused, never read as "no children".
+  childStatus = 500;
+  const unreadable = await send(close);
+  assert.equal(unreadable.status, 422);
+  assert.equal((await unreadable.json()).error, 'issue_children_unavailable');
+  const recovery = await send({ outcome: 'resolved', proof: close.proof }, '/api/issues/issue/recovery-actions/resolve', 'POST');
+  assert.equal(recovery.status, 422);
+  assert.equal((await recovery.json()).error, 'issue_children_unavailable');
+
+  // A non-list answer is refused too.
+  childStatus = 200;
+  childList = { rows: [] };
+  assert.equal((await send(close)).status, 422);
+
+  // No open children: the close goes through.
+  childList = [];
+  assert.equal((await send(close)).status, 200);
+  assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
+});
+
 test('G31: an agent may reopen a cancelled/done issue with a reason; closing still needs proof; off-switch restores board-only', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
