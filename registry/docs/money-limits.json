@@ -4,6 +4,15 @@
  "owner": "claude-duet",
  "purpose": "Spending caps, per-service allowances, job and concurrency limits and where each is enforced.",
  "maxAgeDays": 30,
- "docs": [],
- "gap": "No single doc yet; caps and limits are spread across STANDING-DECISIONS, queue-budget and the B12 build notes. Owner: B12 money and token thrift."
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "docs/money-and-limits.md",
+   "kind": "guide",
+   "watches": [
+    "vm/services/paperclip-lease-sidecar.mjs",
+    "docs/josa-996-queue-budget.md"
+   ]
+  }
+ ]
 }

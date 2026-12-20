@@ -89,7 +89,7 @@ Where every backup lives, how long it is kept, the restore drill and rollbacks.
 
 The 07:30 brief, its sources, the weekly review and quiet hours.
 
-**Gap:** Only fragments (handbook section 5, routine files). Owner: B13 daily rhythm.
+- [agent-estate/docs/daily-rhythm.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/daily-rhythm.md) - guide (describes: `vm/services/paperclip-sweeper.mjs`, `docs/automation-register.json`)
 
 ## Guards and the patient filter
 <a id="guards-privacy"></a>
@@ -153,7 +153,7 @@ What agents save to memory, the namespaces, core facts and the recall test.
 
 Spending caps, per-service allowances, job and concurrency limits and where each is enforced.
 
-**Gap:** No single doc yet; caps and limits are spread across STANDING-DECISIONS, queue-budget and the B12 build notes. Owner: B12 money and token thrift.
+- [agent-estate/docs/money-and-limits.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/money-and-limits.md) - guide (describes: `vm/services/paperclip-lease-sidecar.mjs`, `docs/josa-996-queue-budget.md`)
 
 ## Approval relay and Telegram notary
 <a id="notary-relay"></a>
@@ -236,7 +236,7 @@ The one skill source, how skills install on each agent and the skill ledger.
 
 Every Telegram route that is kept, its daily test and health light.
 
-**Gap:** No list of the kept Telegram routes exists (josh, 19 Dec: keep and repair every route). Owner: Hermes.
+- [agent-estate/docs/telegram-routes.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/telegram-routes.md) - guide (describes: `vm/services/paperclip-sweeper.mjs`, `pc/bridges/openclaw-health-probe.py`)
 
 ## Tool servers (MCP)
 <a id="tool-servers"></a>

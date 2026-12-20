@@ -4,6 +4,15 @@
  "owner": "claude-duet",
  "purpose": "The 07:30 brief, its sources, the weekly review and quiet hours.",
  "maxAgeDays": 30,
- "docs": [],
- "gap": "Only fragments (handbook section 5, routine files). Owner: B13 daily rhythm."
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "docs/daily-rhythm.md",
+   "kind": "guide",
+   "watches": [
+    "vm/services/paperclip-sweeper.mjs",
+    "docs/automation-register.json"
+   ]
+  }
+ ]
 }
