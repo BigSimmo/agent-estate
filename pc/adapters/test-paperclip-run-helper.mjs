@@ -1309,11 +1309,13 @@ for (const [label, saved, expected] of [
   ["reassigned", { assigneeAgentId: "another-agent" }, false],
   ["saved by another run", { run: "another-run" }, false],
   ["saved with other text", { text: "Something else" }, false],
+  ["saved, run shown only as derived provenance", { derived: true }, true],
+  ["saved by another agent", { agent: "another-agent" }, false],
 ]) {
   for (const disposition of ["blocked", "in_review"]) {
     test(`an unanswered ${disposition} write is read back once and never resent: ${label}`, async () => {
       const issue = makeBaseIssue();
-      const { run = RUN_ID, text, ...change } = saved;
+      const { run = RUN_ID, text, derived, agent = AGENT_ID, ...change } = saved;
       const route = `/api/issues/${ISSUE_ID}`;
       let sent;
       process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS = "150";
@@ -1324,7 +1326,8 @@ for (const [label, saved, expected] of [
             return { body: sent ? { ...issue, status: disposition, statusVersion: 8, ...change } : issue };
           }
           if (url.startsWith(`${route}/comments`)) {
-            return { body: sent ? [{ id: "c1", authorAgentId: AGENT_ID, createdByRunId: run, body: text ?? sent.comment }] : [] };
+            const provenance = derived ? { derivedAuthorAgentId: agent, derivedCreatedByRunId: run } : { authorAgentId: agent, createdByRunId: run };
+            return { body: sent ? [{ id: "c1", ...provenance, body: text ?? sent.comment }] : [] };
           }
           return { body: [] };
         }, async (requests) => {

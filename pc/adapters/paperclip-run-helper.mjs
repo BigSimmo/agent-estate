@@ -1788,11 +1788,12 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const [latest, comments] = await Promise.all([
       paperclipFetch(route), paperclipFetch(`${route}/comments?order=desc&limit=5`)]);
     const runId = process.env.PAPERCLIP_RUN_ID?.trim();
+    const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
     const rows = Array.isArray(comments.body) ? comments.body : comments.body?.comments;
     const landed = latest.ok && comments.ok && latest.body?.id === issue.id && latest.body.status === body.status &&
       latest.body.assigneeAgentId === current.body.assigneeAgentId &&
       Number.isSafeInteger(current.body.statusVersion) && latest.body.statusVersion === current.body.statusVersion + 1 &&
-      Array.isArray(rows) && rows.some((c) => c?.createdByRunId === runId && c.body === body.comment);
+      Array.isArray(rows) && rows.some((c) => isResultFromRun(c, agentId, runId) && c.body === body.comment);
     if (landed) process.stderr.write(`[paperclip-wrapper] No answer to the ${body.status} write, but the readback shows it was saved.\n`);
     return landed ? { ok: true, status: 200, body: latest.body } : result;
   };
