@@ -118,10 +118,16 @@ try {
   Write-Host "    $Drop" -ForegroundColor Green
   Write-Host "  Kinds: Paperclip .age, Hermes/OpenClaw .enc, BrowserNode .ocbackup, Ward Flow .bundle"
   Read-Host '  Press Enter when the files are there' | Out-Null
-  $cfgPath = Join-Path $env:TEMP 'drill.json'
-  (@{ paperclip = $Drop; ocenc = $Drop; browsernode = $Drop; wardflow = $Drop } | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding ASCII
   $found = @{}
   foreach ($k in $KeyExt.Keys) { $found[$k] = [bool](Get-ChildItem -LiteralPath $Drop -Filter $KeyExt[$k] -File -ErrorAction SilentlyContinue) }
+  $hasBundle = [bool](Get-ChildItem -LiteralPath $Drop -Filter '*.bundle' -File -ErrorAction SilentlyContinue)
+  # Configure only the kinds that have a file, so absent kinds are skipped rather than failed.
+  $cfg = @{}
+  foreach ($k in $KeyExt.Keys) { if ($found[$k]) { $cfg[$k] = $Drop } }
+  if ($hasBundle) { $cfg['wardflow'] = $Drop }
+  if ($cfg.Count -eq 0) { throw "No backup files found in $Drop." }
+  $cfgPath = Join-Path $env:TEMP 'drill.json'
+  ($cfg | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding ASCII
 
   # 4. Keys (only for kinds that have a file), then run
   Say 'Step 3 of 3: keys. Only asked for the kinds you downloaded.'
