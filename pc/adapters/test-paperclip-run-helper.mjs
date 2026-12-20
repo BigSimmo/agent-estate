@@ -685,8 +685,12 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
   assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
   assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
   assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson a1234567-0000-0000-0000-000000000000").blocked, false);
   // A UMRN/MRN next to a likely patient name stays refused.
   for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+    "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
+    "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
     "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
     // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
