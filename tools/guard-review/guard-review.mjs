@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // guard-review: commit status `guard-review` on a PR head sha.
-//   success: no guard files changed, or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   success: no guard files changed (scope "guard", the default), or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   With config scope "all", every PR needs that approval except authors listed in exemptAuthors (bots), unless guard files changed.
 //   failure: guard files changed and no valid independent approval for the current head.
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
@@ -142,7 +143,20 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   if (!head) return { state: 'failure', description: 'no head sha' };
   if (!files.length || files.length >= 3000) return { state: 'failure', description: 'file list empty or truncated; cannot classify' };
   const guards = guardPaths(files, config);
-  if (!guards.length) return { state: 'success', description: 'no guard files changed' };
+  // scope "all": every PR needs an independent approval on its exact head (josh's standing merge rule,
+  // 19 Dec 2026: merge once checks pass and an independent reviewer approves). Default scope is guard files only.
+  // Unknown scope fails closed: anything but an explicit "guard" (or no scope at all) means every PR.
+  if (config.scope !== undefined && config.scope !== 'guard' && config.scope !== 'all') {
+    return { state: 'failure', description: clip(`guard-review config scope "${config.scope}" is not "guard" or "all"`) };
+  }
+  const all = config.scope === 'all';
+  const authorLogin = pr.user?.login || '';
+  // Exempt only a real GitHub bot account (type Bot) whose login is listed; a user named like a bot is not exempt.
+  const exempt = pr.user?.type === 'Bot'
+    && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
+  if (!guards.length && (!all || exempt)) {
+    return { state: 'success', description: exempt ? `author ${authorLogin} exempt; no guard files changed` : 'no guard files changed' };
+  }
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
   const cutoff = changesCutoff(comments, reviews);
@@ -151,7 +165,8 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
-  return { state: 'failure', description: clip(`${guards.length} guard file(s) changed (${guards[0]}); ${why}`) };
+  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : 'every PR needs review';
+  return { state: 'failure', description: clip(`${what}; ${why}`) };
 }
 
 // ---- GitHub I/O ----
@@ -187,6 +202,8 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // stale success cannot survive a failed re-evaluation; on any later API error it tries to post `failure` and rethrows.
 // Scheduled scans (onlyIfChanged) skip `pending` and post only when the result differs from the current status:
 // GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
+// `config` may be a loader function: it runs inside the per-head error handling, so an unreadable or malformed
+// config replaces any earlier success with `failure` instead of leaving a stale green status.
 export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
@@ -208,7 +225,8 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     }
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
-    const result = evaluate({ pr, files, comments, reviews, config });
+    const cfg = typeof config === 'function' ? config() : config;
+    const result = evaluate({ pr, files, comments, reviews, config: cfg });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     await post(head, result.state, result.description);
@@ -219,11 +237,11 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
   }
 }
 
-export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }) {
+export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }, load = loadConfig) {
   const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
   const scan = argv.includes('--scan');
   if (!token || !repo || !(number || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan; refusing'); return 1; }
-  const config = loadConfig();
+  const config = () => load();
   if (!scan) {
     await processPr({ repo, number, token, config, api });
     return 0;

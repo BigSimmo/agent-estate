@@ -1,5 +1,8 @@
 {
   "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "scope": "all",
+  "_scope": "all = every PR needs an independent REVIEW: APPROVE <head sha> (josh's standing rule); guard = guard files only.",
+  "exemptAuthors": ["dependabot[bot]", "github-actions[bot]"],
   "words": ["estop", "vital", "hardstop", "guard", "yolo"],
   "phiBasenameWord": true,
   "prefixes": [".github/workflows/"],
