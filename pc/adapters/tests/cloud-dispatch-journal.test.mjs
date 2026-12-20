@@ -233,7 +233,8 @@ for (const [scenario, status, samePlan, expected] of [
     assert.equal(f.cloud.some(call => call.kind === "status"), true);
     assert.equal(f.cloud.some(call => call.kind === "fallback"), false);
     assert.equal(f.writes.length, 1);
-    if (!expected) {
+    if (!samePlan) assert.match(f.comments[0].body, /still running on Hermes Cloud/);
+    else if (!expected) {
       assert.match(f.comments[0].body, /diagnostic receipt/);
       assert.deepEqual(readdirSync(f.journal), []);
     }
