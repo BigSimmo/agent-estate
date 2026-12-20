@@ -57,22 +57,23 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
 
-// Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause/resume an agent,
-// nothing else. Core makes these board-only, so the proxy re-sends just that call with the sweeper's existing
+// Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
+// Resume is never offered: ai-rules hard lines say agent resume never relays, and a resume could undo a pause
+// Josh chose (budget, quota or his own). Core makes these board-only, so the proxy re-sends just that call with the sweeper's existing
 // writer key (PAPERCLIP_SWEEPER_WRITER_KEY, a board key the sweeper already uses for run cancels), with no body
 // and no client headers, and logs who did what. That key is never treated as a board caller here. Off unless
 // PAPERCLIP_OPERATOR_AGENT_IDS lists agent ids AND that key is set. ESTOP still freezes it like any other
 // non-board write.
 const OPERATOR_ROUTES = [
   { re: /^\/api\/heartbeat-runs\/([A-Za-z0-9_-]{1,128})\/cancel\/?$/, action: 'cancel_run' },
-  { re: /^\/api\/agents\/([A-Za-z0-9_-]{1,128})\/(pause|resume)\/?$/, action: null },
+  { re: /^\/api\/agents\/([A-Za-z0-9_-]{1,128})\/pause\/?$/, action: 'pause_agent' },
 ];
 
 export function matchOperatorRoute(method, pathname) {
   if (method !== 'POST' || typeof pathname !== 'string') return null;
   for (const { re, action } of OPERATOR_ROUTES) {
     const m = pathname.match(re);
-    if (m) return { action: action || `${m[2]}_agent`, targetId: m[1] };
+    if (m) return { action, targetId: m[1] };
   }
   return null;
 }
@@ -650,7 +651,7 @@ export function createGuardProxyServer(userOptions = {}) {
         }
       }
 
-      // Operator door: an allowed agent's run cancel or agent pause/resume goes upstream with the operator key.
+      // Operator door: an allowed agent's run cancel or agent pause goes upstream with the operator key.
       const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
       if (operatorRoute && opts.operatorKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
         const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {

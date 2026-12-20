@@ -546,7 +546,7 @@ test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 10
   }
 });
 
-test('operator door: only listed agents may cancel a run or pause/resume an agent, sent with the operator key', {
+test('operator door: only listed agents may cancel a run or pause an agent (never resume), sent with the operator key', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
@@ -591,11 +591,12 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
   assert.deepEqual(matchOperatorRoute('POST', '/api/agents/a-1/pause'), { action: 'pause_agent', targetId: 'a-1' });
   assert.equal(matchOperatorRoute('GET', '/api/heartbeat-runs/run-1/cancel'), null);
   assert.equal(matchOperatorRoute('POST', '/api/agents/a-1/terminate'), null);
+  assert.equal(matchOperatorRoute('POST', '/api/agents/a-1/resume'), null);
   assert.equal(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel/../x'), null);
   assert.deepEqual([...parseOperatorAgentIds(' agent-allowed-1,,bad id,x')], ['agent-allowed-1']);
 
-  // Listed agent: cancel, pause and resume reach core with the operator key, an empty body and no client headers.
-  for (const path of ['/api/heartbeat-runs/run-1/cancel', '/api/agents/agent-x-123/pause', '/api/agents/agent-x-123/resume']) {
+  // Listed agent: cancel and pause reach core with the operator key, an empty body and no client headers.
+  for (const path of ['/api/heartbeat-runs/run-1/cancel', '/api/agents/agent-x-123/pause']) {
     const r = await send(proxy, 'allowed-key', path);
     assert.equal(r.status, 200, path);
     assert.equal(r.headers.get('x-paperclip-operator-door'), '1');
@@ -603,7 +604,6 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
   assert.deepEqual(seen.map(({ url, body, extra }) => ({ url, body, extra })), [
     { url: '/api/heartbeat-runs/run-1/cancel', body: '{}', extra: undefined },
     { url: '/api/agents/agent-x-123/pause', body: '{}', extra: undefined },
-    { url: '/api/agents/agent-x-123/resume', body: '{}', extra: undefined },
   ]);
   assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
 
@@ -612,6 +612,10 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
   assert.equal((await send(proxy, 'other-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
   assert.equal((await send(proxy, 'nobody', '/api/heartbeat-runs/run-1/cancel')).status, 403);
   assert.equal((await send(proxy, 'allowed-key', '/api/agents/agent-x-123/terminate')).status, 403);
+  // Resume is refused through the door even for a listed agent: it passes through with the agent's own key.
+  const resume = await send(proxy, 'allowed-key', '/api/agents/agent-x-123/resume');
+  assert.equal(resume.status, 403);
+  assert.equal(resume.headers.get('x-paperclip-operator-door'), null);
   assert.equal((await send(proxyNoBoard, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
   assert.ok(seen.every((s) => s.auth !== `Bearer ${'w'.repeat(32)}` && s.auth !== `Bearer ${'b'.repeat(32)}`), 'operator key never used outside the door');
 

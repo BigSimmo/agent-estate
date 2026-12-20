@@ -1,4 +1,4 @@
-# Operator door: agents cancel runs and pause agents
+# Operator door: agents cancel runs and pause agents (never resume)
 
 Josh asked on 20 Dec 2026 (14:32 AWST) that agents be able to cancel Paperclip runs without his sign-in. He picked
 the narrow option: no new key, two powers only.
@@ -9,7 +9,10 @@ the narrow option: no new key, two powers only.
 calls, which Paperclip core otherwise keeps for board users:
 
 - `POST /api/heartbeat-runs/:runId/cancel`
-- `POST /api/agents/:agentId/pause` and `POST /api/agents/:agentId/resume`
+- `POST /api/agents/:agentId/pause`
+
+Resume is deliberately not offered. ai-rules hard lines say agent resume never relays, and a resume could undo
+a pause Josh chose (budget, quota or his own). Resuming stays with Josh in the Paperclip UI.
 
 The proxy checks the caller's identity with core (`/api/agents/me`), then sends just that call upstream with the
 sweeper's existing writer key (`PAPERCLIP_SWEEPER_WRITER_KEY`, already in `/etc/paperclip/paperclip.env`; the
