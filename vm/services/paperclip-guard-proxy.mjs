@@ -11,6 +11,7 @@ import {
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { createMeCache } from './paperclip-me-cache.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -21,6 +22,7 @@ const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
+const ME_CACHE_SWEEP_MS = 60_000;
 
 // Constant-time key comparison (JOSA-1037, from PR 54). Length is not secret; the content is.
 function matchesKey(token, key) {
@@ -351,7 +353,9 @@ export function createGuardProxyServer(userOptions = {}) {
   }
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
-  const meCache = new Map();
+  const meCache = createMeCache({ ttlMs: ME_CACHE_TTL_MS });
+  const meCacheSweep = setInterval(() => meCache.sweep(), ME_CACHE_SWEEP_MS);
+  meCacheSweep.unref();
 
   async function resolveCaller(req, rawBody) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
@@ -375,8 +379,8 @@ export function createGuardProxyServer(userOptions = {}) {
     const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
       const cached = meCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        return cached.caller;
+      if (cached) {
+        return cached;
       }
       try {
         const fwd = {};
@@ -416,7 +420,7 @@ export function createGuardProxyServer(userOptions = {}) {
           } else {
             caller = { role: 'unknown', agentId: null, userId: null };
           }
-          meCache.set(cacheKey, { caller, expiresAt: Date.now() + ME_CACHE_TTL_MS });
+          meCache.set(cacheKey, caller);
           return caller;
         }
       } catch {
