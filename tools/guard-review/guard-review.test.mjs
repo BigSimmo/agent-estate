@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
+import { evaluate, evaluatePr, main, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -75,4 +75,65 @@ test('guard list catches the real guard files', () => {
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
+});
+
+// ---- GitHub I/O (mocked fetch) ----
+function mockGithub({ failFiles = false, prs = [] } = {}) {
+  const posts = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    const method = init.method || 'GET';
+    const ok = (data) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+    if (method === 'POST') { posts.push({ path, body: JSON.parse(init.body) }); return ok({}); }
+    if (path.endsWith('/files')) return failFiles ? { ok: false, status: 503, text: async () => '' } : ok([{ filename: GUARD[0] }]);
+    if (path.endsWith('/comments') || path.endsWith('/reviews')) return ok([]);
+    if (path.endsWith('/pulls')) return ok(prs);
+    if (path.includes('/pulls/')) return ok(pr());
+    throw new Error(`unexpected ${method} ${path}`);
+  };
+  return { posts, restore: () => { globalThis.fetch = real; } };
+}
+
+test('status goes pending before inputs are fetched, so a failed fetch cannot leave a stale success', async () => {
+  const m = mockGithub({ failFiles: true });
+  try {
+    await assert.rejects(evaluatePr({ repo: 'o/r', number: 1, token: 't', config }), /503/);
+    assert.equal(m.posts.length, 1);
+    assert.equal(m.posts[0].body.state, 'pending');
+    assert.equal(m.posts[0].body.context, 'guard-review');
+    assert.ok(m.posts[0].path.endsWith(`/statuses/${HEAD}`));
+  } finally { m.restore(); }
+});
+
+test('successful evaluation posts pending then the result', async () => {
+  const m = mockGithub();
+  try {
+    await evaluatePr({ repo: 'o/r', number: 1, token: 't', config });
+    assert.deepEqual(m.posts.map((p) => p.body.state), ['pending', 'failure']);
+  } finally { m.restore(); }
+});
+
+test('workflow_run path resolves the PR from the head sha (fork PRs) and ignores stale heads', async () => {
+  const m = mockGithub({ prs: [{ number: 1, state: 'open', head: { sha: HEAD } }, { number: 2, state: 'open', head: { sha: OLD } }, { number: 3, state: 'closed', head: { sha: HEAD } }] });
+  try {
+    const code = await main({ GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', HEAD_SHA: HEAD });
+    assert.equal(code, 0);
+    assert.deepEqual(m.posts.map((p) => p.body.state), ['pending', 'failure']);
+  } finally { m.restore(); }
+});
+
+test('main refuses without a PR number or head sha', async () => {
+  assert.equal(await main({ GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r' }), 1);
+});
+
+test('workflow triggers: comment deletion and review events routed through workflow_run', async () => {
+  const { readFileSync } = await import('node:fs');
+  const wf = readFileSync(new URL('../../.github/workflows/guard-review.yml', import.meta.url), 'utf8');
+  assert.match(wf, /issue_comment:\n\s+types: \[created, edited, deleted\]/);
+  assert.match(wf, /workflow_run:\n\s+workflows: \[guard-review-review-events\]/);
+  assert.doesNotMatch(wf, /^\s{2}pull_request_review:/m);
+  const rv = readFileSync(new URL('../../.github/workflows/guard-review-review-events.yml', import.meta.url), 'utf8');
+  assert.match(rv, /pull_request_review:\n\s+types: \[submitted, dismissed\]/);
+  assert.doesNotMatch(rv, /checkout|secrets\./);
 });

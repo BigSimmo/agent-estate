@@ -141,11 +141,12 @@ async function paged(path, token) {
   return out;
 }
 
-export async function main(env = process.env) {
-  const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
-  if (!token || !repo || !number) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER; refusing'); return 1; }
-  const config = loadConfig();
-  const pr = await call('GET', `/repos/${repo}/pulls/${number}`, token);
+// Evaluates one PR. A pending status is posted as soon as the head is known, BEFORE the evaluation
+// inputs are fetched, so a failed re-evaluation can never leave a stale success on that head.
+export async function evaluatePr({ repo, number, token, config, fetchPr = null }) {
+  const pr = fetchPr || (await call('GET', `/repos/${repo}/pulls/${number}`, token));
+  const statusPath = `/repos/${repo}/statuses/${pr.head.sha}`;
+  await call('POST', statusPath, token, { state: 'pending', context: CONTEXT, description: 'guard-review re-evaluating' });
   const files = [];
   for (const f of await paged(`/repos/${repo}/pulls/${number}/files`, token)) {
     files.push(f.filename);
@@ -155,7 +156,24 @@ export async function main(env = process.env) {
   const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`, token);
   const result = evaluate({ pr, files, comments, reviews, config });
   console.log(`PR #${number} head ${pr.head.sha}: ${result.state} (${result.description})`);
-  await call('POST', `/repos/${repo}/statuses/${pr.head.sha}`, token, { state: result.state, context: CONTEXT, description: result.description });
+  await call('POST', statusPath, token, { state: result.state, context: CONTEXT, description: result.description });
+  return result;
+}
+
+// Open PRs whose head is exactly `sha` (workflow_run events carry the sha; fork PRs have no pull_requests entry).
+export async function prsForHead(repo, sha, token) {
+  const prs = await call('GET', `/repos/${repo}/commits/${sha}/pulls?per_page=100`, token);
+  return prs.filter((p) => p.state === 'open' && (p.head?.sha || '').toLowerCase() === sha.toLowerCase());
+}
+
+export async function main(env = process.env) {
+  const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER), headSha = env.HEAD_SHA;
+  if (!token || !repo || (!number && !headSha)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/HEAD_SHA; refusing'); return 1; }
+  const config = loadConfig();
+  if (number) { await evaluatePr({ repo, number, token, config }); return 0; }
+  const prs = await prsForHead(repo, headSha, token);
+  if (!prs.length) { console.log(`no open PR with head ${headSha}; nothing to evaluate`); return 0; }
+  for (const p of prs) await evaluatePr({ repo, number: p.number, token, config });
   return 0;
 }
 

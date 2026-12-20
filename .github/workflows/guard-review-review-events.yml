@@ -1,0 +1,15 @@
+name: guard-review-review-events
+# Trigger only: formal PR reviews (submitted/dismissed) re-run guard-review.yml through workflow_run, because a
+# pull_request_review run on a fork PR has a read-only token and could not post the guard-review status itself.
+# No PR code is checked out or executed and no secrets are used here.
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+permissions:
+  contents: read
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "review event for ${{ github.event.pull_request.head.sha }}"

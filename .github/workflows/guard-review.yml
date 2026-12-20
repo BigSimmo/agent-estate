@@ -7,9 +7,13 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
   issue_comment:
-    types: [created, edited]
-  pull_request_review:
-    types: [submitted, dismissed]
+    types: [created, edited, deleted]
+  # Review events are routed through guard-review-review-events.yml: on fork PRs a pull_request_review run gets a
+  # read-only GITHUB_TOKEN, so it cannot post the status. workflow_run always runs in the default-branch context
+  # with this file's write permissions.
+  workflow_run:
+    workflows: [guard-review-review-events]
+    types: [completed]
 permissions:
   statuses: write
   pull-requests: read
@@ -17,11 +21,13 @@ permissions:
   issues: read
 jobs:
   guard-review:
-    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    if: >-
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request_review')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: guard-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: guard-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -32,4 +38,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: node tools/guard-review/guard-review.mjs

@@ -12,3 +12,5 @@ The guard-file list lives in `tools/guard-review/guard-review.config.json`. The 
 Tests: `node --test tools/guard-review/guard-review.test.mjs`.
 
 Making `guard-review` a required status check is a ruleset change for the owner.
+
+Re-evaluation triggers: PR opened/synchronized/reopened/edited, approval comments created, edited or **deleted**, and formal reviews submitted or dismissed. Review events run through `guard-review-review-events.yml` and then `workflow_run`, because a `pull_request_review` run on a fork PR has a read-only token. Each evaluation first posts `pending` for the head, so a failed re-evaluation never leaves an old `success` standing. Workflow trigger changes only take effect once on the default branch.
