@@ -40,7 +40,7 @@ test('apply moves, journals intent before done, then undo restores in reverse', 
   assert.ok(lines[0].hash && lines[0].from && lines[0].to);
   assert.equal(readFileSync(join(root, 'out', 'a.txt'), 'utf8'), 'AAA');
   assert.ok(existsSync(join(root, 'in', 'c.txt')));
-  const dry = undoJournal(journal, { apply: false });
+  const dry = undoJournal(journal, { apply: false, cfg });
   assert.ok(existsSync(join(root, 'out', 'a.txt')));
   assert.deepEqual(dry.map(r => r.status), ['planned', 'planned']);
   const u = undoJournal(journal, { apply: true, cfg });
@@ -91,9 +91,9 @@ test('undo refuses when the moved file changed or original path is taken', () =>
   const { root, cfg, journal } = setup();
   runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg, { apply: true, journal });
   writeFileSync(join(root, 'out', 'a.txt'), 'edited');
-  assert.equal(undoJournal(journal, { apply: true })[0].reason, 'hash-changed-since-move');
+  assert.equal(undoJournal(journal, { apply: true, cfg })[0].reason, 'hash-changed-since-move');
   writeFileSync(join(root, 'out', 'a.txt'), 'AAA'); writeFileSync(join(root, 'in', 'a.txt'), 'new');
-  assert.equal(undoJournal(journal, { apply: true })[0].reason, 'original-path-occupied');
+  assert.equal(undoJournal(journal, { apply: true, cfg })[0].reason, 'original-path-occupied');
   assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'new');
 });
 
@@ -169,4 +169,41 @@ test('undo is resumable after a partial run', () => {
     assert.equal(second[0].reason, 'already-restored');
     assert.equal(readFileSync(join(root, 'in', 'a.txt'), 'utf8'), 'AAA');
   });
+});
+
+test('undo always applies the allow-list: refuses without a config, uses the journal header config, rejects tampered paths', () => {
+  const { root, cfg, journal } = setup();
+  const cfgFile = join(root, 'cfg.json');
+  writeFileSync(cfgFile, JSON.stringify({ allowRoots: [root] }));
+  runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'out', 'a.txt') }] }, cfg, { apply: true, journal, configPath: cfgFile });
+  // no cfg and no recorded header -> refuse outright
+  const bare = join(root, 'bare.jsonl');
+  writeFileSync(bare, readFileSync(journal, 'utf8').split('\n').filter(l => l && !l.includes('"header"')).join('\n') + '\n');
+  assert.throws(() => undoJournal(bare, { apply: true }), /config-required-for-undo/);
+  // header config is picked up when no cfg is passed
+  assert.equal(undoJournal(journal, { apply: false })[0].status, 'planned');
+  // a tampered journal pointing outside the allow-list is refused even though it is "just an undo"
+  const outside = mkdtempSync(join(tmpdir(), 'sfa-out-'));
+  writeFileSync(join(outside, 'x.txt'), 'X');
+  const evil = join(root, 'evil.jsonl');
+  const hash = readJournal(journal)[0].hash;
+  writeFileSync(evil, JSON.stringify({ header: true, config: cfgFile }) + '\n' + JSON.stringify({ seq: 0, status: 'done', op: 'move', from: join(outside, 'y.txt'), to: join(outside, 'x.txt'), hash }) + '\n');
+  const r = undoJournal(evil, { apply: true });
+  assert.equal(r[0].status, 'refused');
+  assert.equal(r[0].reason, 'outside-allow-list');
+  assert.ok(existsSync(join(outside, 'x.txt')) && !existsSync(join(outside, 'y.txt')));
+});
+
+test('symlink/junction pointing out of the allow-root cannot be used to move files out or in (Linux stand-in for a Windows junction)', () => {
+  const { root, cfg } = setup();
+  const outside = mkdtempSync(join(tmpdir(), 'sfa-escape-'));
+  writeFileSync(join(outside, 'secret.txt'), 'S');
+  symlinkSync(outside, join(root, 'junction'), 'dir');
+  const journal = join(root, 'jj.jsonl');
+  // lexically inside the allow root, really outside it: source side
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'junction', 'secret.txt'), to: join(root, 'out', 's.txt') }] }, cfg, { apply: true, journal }), /action-0:outside-allow-list/);
+  // target side, via a not-yet-existing subfolder under the link
+  assert.throws(() => runPlan({ actions: [{ op: 'move', from: join(root, 'in', 'a.txt'), to: join(root, 'junction', 'new', 'a.txt') }] }, cfg, { apply: true, journal: join(root, 'jk.jsonl') }), /action-0:outside-allow-list/);
+  assert.ok(existsSync(join(outside, 'secret.txt')) && existsSync(join(root, 'in', 'a.txt')));
+  assert.ok(!existsSync(join(outside, 'new')));
 });
