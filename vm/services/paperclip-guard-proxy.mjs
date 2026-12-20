@@ -533,7 +533,12 @@ export function createGuardProxyServer(userOptions = {}) {
     if (bodyObj.assigneeUserId || bodyObj.assigneeAgentId) return false;
     const userId = boardUserIdForAssign(caller);
     if (!userId) return false;
-    const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+    let ctx;
+    try {
+      ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+    } catch {
+      return false;
+    }
     const issue = ctx.issue;
     if (!issue) return false;
     if (issue.assigneeUserId || issue.assigneeAgentId) return false;
