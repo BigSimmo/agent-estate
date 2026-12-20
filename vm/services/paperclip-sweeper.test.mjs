@@ -2357,3 +2357,43 @@ test('a sweep reads status=done once and bounds parallel hygiene and queued-hold
   assert.equal(report.taskHygiene.commentChecksOverCap, 10);
   assert.equal(report.taskHygiene.recentDoneWithoutProof.count, 150);
 });
+
+test('a done issue reopened by the no-proof pass leaves the cached done list for the spot audit', async (t) => {
+  const mk = (id) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' });
+  const nop = mk('nop');
+  const ok = Array.from({ length: 20 }, (_, i) => mk(`ok${i}`));
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [nop, ...ok] : [],
+    '/api/issues/nop/comments': [{ id: '99999999-2222-3333-4444-555555555555', authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: 'all done' }],
+    '/api/issues/nop': { ...nop, status: 'todo' },
+  };
+  for (const issue of ok) routes[`/api/issues/${issue.id}/comments`] = [{ id: "11111111-2222-3333-4444-555555555555", authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }];
+  const { options, writes } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, writerKey: 'synthetic', automationCheck: false, forceSpotAudit: true });
+  assert.deepEqual(report.doneWithoutProof, ['nop']);
+  assert.equal(writes().length, 1);
+  assert.ok(!report.spotAuditIds.includes('nop'), 'reopened issue must not be spot-audited');
+  assert.ok(report.spotAuditIds.length > 0);
+});
+
+test('blocked-proof prefetch keeps individual endpoint reads within the concurrency cap', async (t) => {
+  const blocked = Array.from({ length: 12 }, (_, i) => ({ ...blockedIssue, id: `b${i}`, identifier: `JOSA-b${i}`, assigneeAgentId: `agent-${i}` }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 10);
+    return undefined;
+  };
+  const routes = { '/api/companies/company/issues': blocked };
+  for (const issue of blocked) {
+    routes[`/api/issues/${issue.id}/activity`] = slow([]);
+    routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  }
+  const { options, requests } = await mockSweep(t, routes);
+  await sweepOnce({ ...options, automationCheck: false, dryRun: true });
+  const reads = requests.filter(([, route]) => /^\/api\/issues\/b\d+\/(activity|comments)$/.test(route));
+  assert.ok(reads.length >= 24, `expected prefetch reads, got ${reads.length}`);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
+});

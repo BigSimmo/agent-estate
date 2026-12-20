@@ -1304,9 +1304,10 @@ export async function sweepOnce(options = {}) {
       pending.catch(() => { if (issueReads.get(status) === pending) issueReads.delete(status); });
       issueReads.set(status, pending);
     }
-    return issueReads.get(status);
+    // Done issues this sweep reopened: the memoized list is older than the write, so every consumer
+    // (hygiene, morning brief, spot audit) gets it with those issues removed.
+    return issueReads.get(status).then((list) => (status === 'done' ? list.filter((issue) => !reopenedThisSweep.has(issue.id)) : list));
   };
-  // Done issues this sweep reopened: the memoized done list is older than the write, so hygiene skips them.
   const reopenedThisSweep = new Set();
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
   report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
@@ -1689,14 +1690,15 @@ export async function sweepOnce(options = {}) {
   const blockedToRead = issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
     !held.has(issue.id) && !alertClosed.has(issue.id) &&
     !(issue.id === briefIssueId || (staleCanaryIds.has(issue.id) && !isB10StuckCanary(issue))));
-  const blockedProofReads = new Map(await mapLimit(blockedToRead, READ_CONCURRENCY, async (issue) => {
+  const proofEndpoints = ['activity', 'comments'];
+  const proofReadJobs = blockedToRead.flatMap((issue) => proofEndpoints.map((endpoint) => ({ issue, endpoint })));
+  const proofReadResults = await mapLimit(proofReadJobs, READ_CONCURRENCY, async ({ issue, endpoint }) => {
     const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-    const pair = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
-      const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
-      return completeProofList(response, endpoint);
-    }));
-    return [issue.id, pair];
-  }));
+    const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
+    return completeProofList(response, endpoint);
+  });
+  const blockedProofReads = new Map(blockedToRead.map((issue, i) =>
+    [issue.id, proofEndpoints.map((_, j) => proofReadResults[i * proofEndpoints.length + j])]));
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
