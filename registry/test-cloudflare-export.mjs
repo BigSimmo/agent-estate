@@ -317,3 +317,15 @@ test("same Worker name in two accounts yields two files; empty/odd names get saf
   assert.ok(all.some((f) => f.includes("Acct_Two-") && f.endsWith("same.js")));
   assert.equal(r.summary.extras, 6);
 });
+
+test("D1_SCHEMA_SQL replays cleanly: tables, then indexes, views, then triggers (INSTEAD OF trigger sorting before its view)", async (t) => {
+  let sqlite;
+  try { sqlite = await import("node:sqlite"); } catch { t.skip("node:sqlite not available"); return; }
+  const src = new sqlite.DatabaseSync(":memory:");
+  src.exec("CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE INDEX a_idx ON t(id); CREATE VIEW z_view AS SELECT id FROM t; CREATE TRIGGER a_trigger INSTEAD OF INSERT ON z_view BEGIN INSERT INTO t(id) VALUES (NEW.id); END;");
+  const rows = src.prepare(D1_SCHEMA_SQL).all();
+  assert.deepEqual(rows.map((r) => r.type), ["table", "index", "view", "trigger"]);
+  const dst = new sqlite.DatabaseSync(":memory:");
+  for (const r of rows) dst.exec(r.sql);
+  assert.equal(dst.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type IN ('table','index','view','trigger')").get().n, 4);
+});

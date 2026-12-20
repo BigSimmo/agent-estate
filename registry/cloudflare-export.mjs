@@ -146,7 +146,7 @@ export function assertSelectOnly(sql) {
 
 // Fixed schema query: table/index/view/trigger DDL only, tables first so replaying the file works. No user tables are read, so no data rows can be returned.
 export const D1_SCHEMA_SQL =
-  "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table','index','view','trigger') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name";
+  "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table','index','view','trigger') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 WHEN 'trigger' THEN 3 ELSE 4 END, name";
 
 const shortHash = (n) => createHash("sha256").update(String(n)).digest("hex").slice(0, 8);
 // Collision-safe path segment: never traversal, never empty; a hash of the raw name is added whenever sanitising changed it.
