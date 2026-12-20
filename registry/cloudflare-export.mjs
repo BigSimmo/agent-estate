@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BASE = "https://api.cloudflare.com/client/v4";
+export const PAGES_PER_PAGE = 10; // Cloudflare Pages list projects: per_page max 10
 const SECRET_KEY = /secret|token|key|password|value/i;
 
 export function stripSecrets(v) {
@@ -65,10 +66,11 @@ export function createClient({ fetch: fetchImpl = globalThis.fetch, token, timeo
     }
     return body;
   }
-  async function list(p, params = {}, pick = (r) => r) {
+  // perPage: most list endpoints accept 50, but Pages projects rejects anything above 10.
+  async function list(p, params = {}, pick = (r) => r, perPage = 50) {
     const all = [];
     for (let page = 1; page <= 1000; page++) {
-      const body = await request("GET", p, { ...params, page, per_page: 50 });
+      const body = await request("GET", p, { ...params, page, per_page: perPage });
       all.push(...(pick(body.result) || []));
       const total = body.result_info?.total_pages ?? 1;
       if (page >= total) break;
@@ -138,7 +140,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       const name = s.id || s.name;
       workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
     }
-    for (const p of await c.list(`/accounts/${a.id}/pages/projects`)) {
+    for (const p of await c.list(`/accounts/${a.id}/pages/projects`, {}, (r) => r, PAGES_PER_PAGE)) {
       const cfg = p.source?.config;
       pages.push({ account: a.name, name: p.name, repo: cfg?.owner && cfg?.repo_name ? `${cfg.owner}/${cfg.repo_name}` : null });
     }
