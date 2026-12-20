@@ -1,8 +1,9 @@
 import { stripVTControlCharacters } from "node:util";
+import { computeRemainingRunTimeoutMs, resolveTimeoutMs } from "./run-budget.mjs";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { appendFileSync, existsSync, lstatSync, writeFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, renameSync, existsSync, lstatSync, writeFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -18,6 +19,56 @@ const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence
 const IS_WINDOWS = process.platform === "win32";
 const BRIDGE_TELEMETRY_LOG = process.env.PAPERCLIP_BRIDGE_TELEMETRY_LOG ||
   (IS_WINDOWS ? "C:\\Users\\joshs\\.paperclip\\logs\\bridge-telemetry.jsonl" : "/var/log/paperclip-worker/bridge-telemetry.jsonl");
+const OUTPUT_HEAD_BYTES = 16 * 1024;
+const OUTPUT_TAIL_BYTES = 512 * 1024;
+export const TELEMETRY_ROTATE_BYTES = 20 * 1024 * 1024;
+
+/** Keeps the first and last part of a stream; the middle is dropped and counted. */
+export function createBoundedOutput({ headBytes = OUTPUT_HEAD_BYTES, tailBytes = OUTPUT_TAIL_BYTES } = {}) {
+  let head = "";
+  let headFull = false;
+  let tail = "";
+  let dropped = 0;
+  const trim = () => {
+    if (tail.length <= tailBytes) return;
+    const cut = tail.length - tailBytes;
+    dropped += Buffer.byteLength(tail.slice(0, cut));
+    tail = tail.slice(cut);
+  };
+  return {
+    append(text) {
+      let s = String(text);
+      if (!headFull) {
+        const room = headBytes - head.length;
+        head += s.slice(0, room);
+        s = s.slice(room);
+        if (head.length >= headBytes) headFull = true;
+      }
+      if (!s) return;
+      tail += s;
+      if (tail.length > tailBytes + 64 * 1024) trim();
+    },
+    toString() {
+      trim();
+      return dropped ? `${head}\n[truncated ${dropped} bytes]\n${tail}` : head + tail;
+    },
+  };
+}
+
+/** Keeps one rotated copy (.1) once the log passes maxBytes. Never throws. */
+export function rotateTelemetryIfNeeded(file, maxBytes = TELEMETRY_ROTATE_BYTES) {
+  try {
+    if (statSync(file).size > maxBytes) renameSync(file, `${file}.1`);
+  } catch {
+    // Missing file or failed rotation must not break the run.
+  }
+}
+
+/** Exponential backoff (base 400 ms, doubling) plus 0-200 ms jitter. attempt is 1-based. */
+export function retryDelayMs(attempt, random = Math.random) {
+  return 400 * 2 ** Math.max(0, attempt - 1) + Math.floor(random() * 200);
+}
+
 const DEFAULT_HERMES_FREEZE_DIR = IS_WINDOWS ? "C:\\Users\\joshs\\AppData\\Local\\hermes" : "/var/lib/paperclip-control";
 const ESTOP_CLI = "C:\\Users\\joshs\\ai-rules\\scripts\\estop.mjs";
 const ESTOP_CHECK_TIMEOUT_MS = 10_000;
@@ -488,6 +539,7 @@ export function recordBridgeTelemetry({
       ...(correlationId ? { correlation_id: String(correlationId).slice(0, 128) } : {}),
       ...(typeof routeHops === "number" ? { route_hops: routeHops } : {}),
     };
+    rotateTelemetryIfNeeded(BRIDGE_TELEMETRY_LOG);
     appendFileSync(BRIDGE_TELEMETRY_LOG, `${JSON.stringify(entry)}\n`, "utf8");
   } catch {
     // Telemetry is best-effort and must never break adapter execution.
@@ -613,13 +665,8 @@ export function parseWrapperArgs(argv = process.argv.slice(2)) {
   return out;
 }
 
-function resolveTimeoutMs(defaultTimeoutMs, allowEnvTimeoutOverride = true) {
-  if (!allowEnvTimeoutOverride) return defaultTimeoutMs;
-  const raw = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS?.trim();
-  if (!raw) return defaultTimeoutMs;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultTimeoutMs;
-}
+// JOSA-996: one shared budget clock that starts at the lease grant.
+export { computeRemainingRunTimeoutMs };
 
 function resolveExecutablePath(executable, env = process.env) {
   const candidate = String(executable || "").trim();
@@ -652,7 +699,10 @@ function resolveExecutablePath(executable, env = process.env) {
 function forceKillWindowsTree(pid) {
   if (process.platform !== "win32" || !pid || pid <= 0) return;
   try {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    const sysRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+    const fullTaskkill = path.join(sysRoot, "System32", "taskkill.exe");
+    const cmd = existsSync(fullTaskkill) ? fullTaskkill : "taskkill.exe";
+    execFile(cmd, ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
   } catch {
     // Best-effort cleanup.
   }
@@ -703,21 +753,22 @@ export async function execChecked({
 
   return await new Promise((resolve) => {
     const child = spawn(resolvedExecutable, args, spawnOptions);
-    let stdout = "";
-    let stderr = "";
+    const stdoutBuf = createBoundedOutput();
+    const stderrBuf = createBoundedOutput();
     let timedOut = false;
     let settled = false;
     let forceKillTimer = null;
+    let hardSettleTimer = null;
     let postExitTimer = null;
 
     child.stdout?.on("data", (chunk) => {
       const s = chunk.toString("utf8");
-      stdout += s;
+      stdoutBuf.append(s);
       if (streamOutput) process.stdout.write(s);
     });
     child.stderr?.on("data", (chunk) => {
       const s = chunk.toString("utf8");
-      stderr += s;
+      stderrBuf.append(s);
       if (streamOutput) process.stderr.write(s);
     });
 
@@ -748,12 +799,22 @@ export async function execChecked({
         }
       }, graceMs);
       forceKillTimer.unref?.();
+      hardSettleTimer = setTimeout(() => {
+        if (settled) return;
+        if (process.platform === "win32") {
+          forceKillWindowsTree(child.pid);
+        }
+        try { child.stdout?.destroy(); } catch {}
+        try { child.stderr?.destroy(); } catch {}
+        finish(buildResult(child.exitCode, child.signalCode));
+      }, graceMs + 3000);
     }, timeoutMs);
     timeoutTimer.unref?.();
 
     const clearTimers = () => {
       clearTimeout(timeoutTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
       if (postExitTimer) clearTimeout(postExitTimer);
     };
 
@@ -766,20 +827,20 @@ export async function execChecked({
 
     const buildResult = (code, signal) => {
       if (timedOut) {
-        return { exitCode: 124, stdout, stderr, timedOut: true };
+        return { exitCode: 124, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), timedOut: true };
       }
       if (typeof code === "number") {
-        return { exitCode: code, stdout, stderr, timedOut: false };
+        return { exitCode: code, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString(), timedOut: false };
       }
       const msg = `[paperclip-wrapper] ${executable} terminated by signal ${signal ?? "unknown"}\n`;
       if (streamOutput) process.stderr.write(msg);
-      return { exitCode: 1, stdout, stderr: stderr + msg, timedOut: false };
+      return { exitCode: 1, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString() + msg, timedOut: false };
     };
 
     child.on("error", (err) => {
       const msg = `[paperclip-wrapper] Failed to spawn ${executable}: ${err.message}\n`;
       if (streamOutput) process.stderr.write(msg);
-      finish({ exitCode: 1, stdout, stderr: stderr + msg, timedOut, spawnFailed: child.pid == null });
+      finish({ exitCode: 1, stdout: stdoutBuf.toString(), stderr: stderrBuf.toString() + msg, timedOut, spawnFailed: child.pid == null });
     });
 
     child.on("exit", (code, signal) => {
@@ -908,7 +969,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         parsed = res.text;
       }
       if (attempt < maxAttempts && (res.status === 502 || res.status === 503) && !signal?.aborted) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)));
         continue;
       }
       if (normalizedMethod === "PATCH" && includeRunId && runId && (res.status === 403 || res.status === 409)) {
@@ -918,7 +979,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
     } catch (err) {
       if (signal?.aborted || err?.name === "AbortError") return { ok: false, status: 0, body: null };
       if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)));
         continue;
       }
       return { ok: false, status: 0, body: { error: err instanceof Error ? err.message : String(err) } };
@@ -1028,23 +1089,33 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
   let wakeReason = envWakeReason;
   let wakeCommentId = "";
   let retryOfRunId = "";
+  const envRunStartedAt = Date.parse(String(process.env.PAPERCLIP_RUN_STARTED_AT ?? "").trim());
+  let runStartedAtMs = Number.isFinite(envRunStartedAt) ? envRunStartedAt : null;
 
-  if (runId && (!targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE)) {
+  const needsRunContext = !targetIssueId || !wakeReason || wakeReason === DISPOSITION_REPAIR_WAKE;
+  const needsRunStart = runStartedAtMs === null && !process.env.PAPERCLIP_LEASE_STARTED_AT;
+  if (runId && (needsRunContext || needsRunStart)) {
     const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
     if (runRes.ok && runRes.body && typeof runRes.body === "object") {
-      const snap =
-        runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
-          ? runRes.body.contextSnapshot
-          : {};
-      if (!targetIssueId) {
-        targetIssueId = String(snap.issueId || snap.taskId || "").trim();
+      const parsedRunStart = Date.parse(String(runRes.body.startedAt || runRes.body.createdAt || "").trim());
+      if (Number.isFinite(parsedRunStart)) {
+        runStartedAtMs = parsedRunStart;
       }
-      if (!wakeReason) {
-        wakeReason = String(snap.wakeReason || "").trim();
-      }
-      retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
-      if (!wakeCommentId) {
-        wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+      if (needsRunContext) {
+        const snap =
+          runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
+            ? runRes.body.contextSnapshot
+            : {};
+        if (!targetIssueId) {
+          targetIssueId = String(snap.issueId || snap.taskId || "").trim();
+        }
+        if (!wakeReason) {
+          wakeReason = String(snap.wakeReason || "").trim();
+        }
+        retryOfRunId = String(snap.retryOfRunId || runRes.body.retryOfRunId || "").trim();
+        if (!wakeCommentId) {
+          wakeCommentId = String(snap.wakeCommentId || snap.commentId || "").trim();
+        }
       }
     }
   }
@@ -1252,6 +1323,7 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     projectCwd,
     projectName,
     wakeReason,
+    runStartedAtMs,
   };
 }
 
@@ -1273,6 +1345,40 @@ export async function postRunComment(issueId, body) {
   });
 }
 
+
+/**
+ * Park a long remote run with a Paperclip issue monitor instead of a self-owned block.
+ * Paperclip reverses a self-owned "blocked" while a follow-on run is queued
+ * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
+ * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
+ * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
+ * "issue_monitor_due"). Existing executionPolicy fields are kept.
+ */
+export async function setIssueMonitor(
+  issueId,
+  summary,
+  delaySec,
+  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), notes, stillCurrent } = {},
+) {
+  if (!issueId) return { ok: false, reason: "no_issue" };
+  const route = `/issues/${encodeURIComponent(issueId)}`;
+  const current = await fetchImpl(route);
+  if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
+  // Only the current assignee of an active task may replace its monitor: a mention run on
+  // someone else's task, or a task reassigned mid-run, must not get our re-attach wake.
+  if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
+    return { ok: false, reason: "not_owner" };
+  }
+  if (stillCurrent && !stillCurrent(current.body)) return { ok: false, reason: "stale_dispatch" };
+  const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
+    ? current.body.executionPolicy
+    : {};
+  const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
+  const body = { executionPolicy: { ...policy, monitor: { nextCheckAt, notes, scheduledBy: "assignee" } } };
+  if (summary) body.comment = String(summary).slice(0, 4000);
+  const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
+  return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
+}
 
 // 14 Dec 2026 (Josh: agents, not Josh, clear routine review gates). A review wake sends
 // the stage's agent participant to an in_review task it does not execute. Run it only when

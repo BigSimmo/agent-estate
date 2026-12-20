@@ -10,10 +10,17 @@ import { stripVTControlCharacters } from "node:util";
 
 export const MAX_FILES = 20;
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_LOG_BYTES = 2 * 1024 * 1024;
 export const POST_TIMEOUT_MS = 5000;
 
 const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 const validSessionId = (id) => typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
+const UUID_RE = "([\\da-f]{8}(?:-[\\da-f]{4}){3}-[\\da-f]{12})";
+const GLOG_PREFIX = "^[IWEF]\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d+\\s+\\d+\\s+[^\\]\\r\\n]+\\]\\s+";
+const AGY_PRINT_CONV_RE = new RegExp(`${GLOG_PREFIX}Print mode:\\s+conversation=${UUID_RE}(?:,|\\s|$)`, "i");
+const AGY_CREATED_CONV_RE = new RegExp(`${GLOG_PREFIX}Created conversation ${UUID_RE}(?:\\s|$)`, "i");
+const AGY_RESUMED_CONV_RE = new RegExp(`${GLOG_PREFIX}Print mode:\\s+resuming conversation ${UUID_RE}(?:\\s|$)`, "i");
+const AGY_STREAM_CONV_RE = new RegExp(`${GLOG_PREFIX}Starting conversation update stream for ${UUID_RE}(?:\\s|$)`, "i");
 
 function listJsonl(root, { match = () => true, maxDepth = 4 } = {}) {
   const found = [];
@@ -78,6 +85,144 @@ function parse(line) {
   }
 }
 
+export function readAgyLogText(file, opts = MAX_LOG_BYTES) {
+  if (!file) return "";
+  const maxBytes = typeof opts === "number" ? opts : (opts?.maxBytes ?? MAX_LOG_BYTES);
+  const startOffset = typeof opts === "object" && opts && Number.isFinite(opts.startOffset) && opts.startOffset > 0
+    ? Math.floor(opts.startOffset) : 0;
+  let fd;
+  try {
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    // If agy truncated/recreated the log file, read from the start; otherwise read only bytes appended since startOffset.
+    const offset = size < startOffset ? 0 : startOffset;
+    const remaining = size - offset;
+    if (remaining <= 0 || maxBytes <= 0) return "";
+    if (remaining <= maxBytes) {
+      const buf = Buffer.alloc(remaining);
+      readSync(fd, buf, 0, remaining, offset);
+      return buf.toString("utf8");
+    }
+    // Oversized log: scan in chunks up to MAX_FILE_BYTES and retain only glog session/stream metadata lines.
+    const end = Math.min(size, offset + MAX_FILE_BYTES);
+    const chunkSize = 64 * 1024;
+    const buf = Buffer.alloc(chunkSize);
+    const kept = [];
+    let keptBytes = 0;
+    let carry = "";
+    const keepLine = (line) => {
+      if (
+        !AGY_PRINT_CONV_RE.test(line) &&
+        !AGY_CREATED_CONV_RE.test(line) &&
+        !AGY_RESUMED_CONV_RE.test(line) &&
+        !AGY_STREAM_CONV_RE.test(line)
+      ) return;
+      const bytes = Buffer.byteLength(line, "utf8") + 1;
+      if (keptBytes + bytes > maxBytes) return;
+      kept.push(line);
+      keptBytes += bytes;
+    };
+    for (let pos = offset; pos < end; ) {
+      const toRead = Math.min(chunkSize, end - pos);
+      const n = readSync(fd, buf, 0, toRead, pos);
+      if (n <= 0) break;
+      pos += n;
+      const parts = (carry + buf.toString("utf8", 0, n)).split(/\r?\n/);
+      carry = parts.pop() ?? "";
+      for (const line of parts) keepLine(line);
+    }
+    if (carry) keepLine(carry);
+    return kept.join("\n");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function lastFlagValue(args = [], names = []) {
+  let found;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = String(args[i]);
+    if (a === "--") break;
+    for (const name of names) {
+      if (a === name) {
+        if (i + 1 < args.length) {
+          found = String(args[i + 1]);
+          i += 1;
+        }
+        break;
+      }
+      if (a.startsWith(`${name}=`)) {
+        found = a.slice(name.length + 1);
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+function hasAnyFlag(args = [], names = []) {
+  for (const raw of args) {
+    const a = String(raw);
+    if (a === "--") break;
+    if (names.some((name) => a === name || a.startsWith(`${name}=`))) return true;
+  }
+  return false;
+}
+
+export function agySessionFromArgs(args = []) {
+  const explicit = lastFlagValue(args, ["--conversation", "--resume", "-r"]);
+  if (explicit !== undefined) return validSessionId(explicit) ? explicit : undefined;
+  if (hasAnyFlag(args, ["--continue", "-c"])) return undefined;
+  return undefined;
+}
+
+// Antigravity CLI (agy) writes glog metadata to --log-file (no prompt or answer text).
+// Match only glog-prefixed startup lines; refuse if multiple distinct primary sessions appear.
+// When ownLogFile is true (a fresh per-attempt temp file created by run-agy.mjs), subagent streams
+// started after the primary session line belong exclusively to this agy process.
+export function agySessionFromRun({ logText = "", stdout = "", args = [], ownLogFile = false } = {}) {
+  const lines = String(logText || "").split(/\r?\n/);
+  const primaryMatches = [];
+  const fallbackMatches = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const pm = AGY_PRINT_CONV_RE.exec(line);
+    if (pm) {
+      primaryMatches.push({ id: pm[1], lineIndex: i });
+      continue;
+    }
+    const fb = AGY_CREATED_CONV_RE.exec(line) || AGY_RESUMED_CONV_RE.exec(line);
+    if (fb) fallbackMatches.push({ id: fb[1], lineIndex: i });
+  }
+  const chosen = primaryMatches.length > 0 ? primaryMatches : fallbackMatches;
+  if (chosen.length > 0) {
+    const unique = new Set(chosen.map((m) => m.id.toLowerCase()));
+    if (unique.size !== 1) return { sessionId: undefined, subagentSessionIds: [] };
+    const sessionId = chosen[0].id;
+    const subagentSessionIds = [];
+    if (ownLogFile) {
+      const seen = new Set([sessionId.toLowerCase()]);
+      for (let i = chosen[0].lineIndex + 1; i < lines.length; i += 1) {
+        const sm = AGY_STREAM_CONV_RE.exec(lines[i]);
+        if (sm && !seen.has(sm[1].toLowerCase())) {
+          seen.add(sm[1].toLowerCase());
+          subagentSessionIds.push(sm[1]);
+        }
+      }
+    }
+    return { sessionId, subagentSessionIds };
+  }
+  if (lastFlagValue(args, ["--output-format"]) === "json") {
+    const parsed = parse(String(stdout || "").trim());
+    if (validSessionId(parsed?.conversation_id)) {
+      return { sessionId: parsed.conversation_id, subagentSessionIds: [] };
+    }
+  }
+  return { sessionId: agySessionFromArgs(args), subagentSessionIds: [] };
+}
+
 export function codexSessionId({ stdout = "", stderr = "" }, { json = false } = {}) {
   // Keep the CLI's existing output mode. Read only startup metadata, before the prompt and transcript.
   if (json) {
@@ -116,8 +261,8 @@ export function claudeSessionFromArgs(args = []) {
 // Claude Code names a project folder after the working directory with every non-alphanumeric character as "-".
 export const claudeProjectSlug = (cwd) => String(cwd).replace(/[^A-Za-z0-9]/g, "-");
 
-const tsMs = (row) => {
-  const t = typeof row?.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+const tsMs = (row, field = "timestamp") => {
+  const t = typeof row?.[field] === "string" ? Date.parse(row[field]) : NaN;
   return Number.isFinite(t) ? t : null;
 };
 
@@ -210,6 +355,60 @@ export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), c
   }];
 }
 
+// Antigravity CLI (agy): each conversation writes per-step usage rows to
+// <home>/.gemini/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl.
+// PLANNER_RESPONSE lines carry created_at (whole-second ISO UTC), model, input_tokens (non-cached),
+// cache_read_tokens and output_tokens (which already includes thinking tokens). Deduplicate by step_index
+// per file (keeping per-field max) and skip rows stamped before the run start (floored to whole seconds to
+// match created_at precision). Only the launched session and any subagents verified from its own log are read.
+export function readAgyUsage({ sinceMs, home = homedir(), sessionId, subagentSessionIds = [] } = {}) {
+  if (!validSessionId(sessionId)) return [];
+  const brain = path.join(home, ".gemini", "antigravity-cli", "brain");
+  const ids = [];
+  const seenIds = new Set();
+  for (const id of [sessionId, ...subagentSessionIds]) {
+    if (validSessionId(id) && !seenIds.has(id.toLowerCase())) {
+      seenIds.add(id.toLowerCase());
+      ids.push(id);
+    }
+  }
+  const files = ids.map((id) => path.join(brain, id, ".system_generated", "logs", "transcript.jsonl"));
+  const sinceSecMs = Number.isFinite(sinceMs) ? Math.floor(sinceMs / 1000) * 1000 : sinceMs;
+  const byModel = new Map();
+  for (const file of recentFiles(files, sinceSecMs)) {
+    const byStep = new Map();
+    let fallbackIdx = 0;
+    for (const line of readLines(file)) {
+      const row = parse(line);
+      if (row?.type !== "PLANNER_RESPONSE" || typeof row.model !== "string") continue;
+      const model = row.model.trim();
+      if (!model) continue;
+      if (
+        !Number.isFinite(row.input_tokens) &&
+        !Number.isFinite(row.cache_read_tokens) &&
+        !Number.isFinite(row.output_tokens)
+      ) continue;
+      const ts = tsMs(row, "created_at");
+      if (ts !== null && ts < sinceSecMs) continue;
+      const key = Number.isInteger(row.step_index) && row.step_index >= 0 ? `s:${row.step_index}` : `l:${fallbackIdx++}`;
+      const cur = byStep.get(key) || { model, input: 0, read: 0, output: 0 };
+      cur.model = model;
+      cur.input = Math.max(cur.input, num(row.input_tokens));
+      cur.read = Math.max(cur.read, num(row.cache_read_tokens));
+      cur.output = Math.max(cur.output, num(row.output_tokens));
+      byStep.set(key, cur);
+    }
+    for (const s of byStep.values()) {
+      const t = byModel.get(s.model) || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+      t.inputTokens += s.input;
+      t.cachedInputTokens += s.read;
+      t.outputTokens += s.output;
+      byModel.set(s.model, t);
+    }
+  }
+  return [...byModel].map(([model, t]) => ({ provider: "google", model, ...t }));
+}
+
 /**
  * @param {object} o
  * @param {"claude"|"codex"|"agy"} o.kind
@@ -217,12 +416,13 @@ export function readCodexUsage({ sinceMs, env = process.env, home = homedir(), c
  * @param {(route:string, opts:object)=>Promise<{ok:boolean,status:number}>} o.post paperclipFetch-compatible
  * @param {boolean} [o.apiLane] codex ran on the API lane (metered)
  * @param {string} [o.issueId]
- * @param {string} [o.cwd] the run's working directory, required for attribution
+ * @param {string} [o.cwd] the run's working directory, required for claude/codex attribution
  * @param {string} [o.sessionId] the launched CLI session ID, required for attribution
+ * @param {string[]} [o.subagentSessionIds] optional child conversation IDs launched by an agy run
  */
 export async function reportRunUsage({
   kind, startedAtMs, post, env = process.env, home = homedir(), apiLane = false, issueId, cwd, nowMs = Date.now(),
-  sessionId, timeoutMs = POST_TIMEOUT_MS,
+  sessionId, subagentSessionIds = [], timeoutMs = POST_TIMEOUT_MS,
 }) {
   try {
     if (String(env.PAPERCLIP_USAGE_REPORT ?? "").trim() === "0") return { sent: 0, skipped: "disabled" };
@@ -232,21 +432,19 @@ export async function reportRunUsage({
     if (!companyId || !agentId || !runId || !env.PAPERCLIP_API_KEY?.trim() || !env.PAPERCLIP_API_URL?.trim()) {
       return { sent: 0, skipped: "missing_ids" };
     }
-    if (kind === "agy") {
-      // TODO(B12): Antigravity has no documented local usage-file format in this repo. Report nothing rather than guess.
-      return { sent: 0, skipped: "agy_unsupported" };
-    }
-    const reader = kind === "claude" ? readClaudeUsage : kind === "codex" ? readCodexUsage : null;
+    const reader =
+      kind === "claude" ? readClaudeUsage : kind === "codex" ? readCodexUsage : kind === "agy" ? readAgyUsage : null;
     if (!reader) return { sent: 0, skipped: "unknown_kind" };
-    if (!cwd?.trim()) return { sent: 0, skipped: "missing_cwd" };
+    if (kind !== "agy" && !cwd?.trim()) return { sent: 0, skipped: "missing_cwd" };
     if (!validSessionId(sessionId)) return { sent: 0, skipped: "missing_session" };
-    const rows = reader({ sinceMs: startedAtMs, env, home, cwd, sessionId });
+    const rows = reader({ sinceMs: startedAtMs, env, home, cwd, sessionId, subagentSessionIds });
     const billingType = kind === "codex" && apiLane ? "metered_api" : "subscription_included";
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let sent = 0;
     try {
       for (const row of rows) {
+        if (controller.signal.aborted) break;
         if (!row.inputTokens && !row.cachedInputTokens && !row.outputTokens) continue;
         const body = {
           agentId, provider: row.provider, model: row.model, costCents: "0", occurredAt: new Date(nowMs).toISOString(),

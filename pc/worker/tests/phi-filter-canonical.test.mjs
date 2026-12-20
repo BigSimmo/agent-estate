@@ -1,4 +1,4 @@
-// JOSA-1095: shared B3 case file (ai-rules fccb28f) verdicts on the Paperclip write tier. Synthetic data only.
+// JOSA-1095: shared B3 case file (ai-rules f8cacca) verdicts on the Paperclip write tier. Synthetic data only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,6 +11,16 @@ assert.ok(internal.length >= 6);
 for (const c of internal) {
   const payload = c.payload ?? c.text;
   test(`B3 ${c.id} (${c.expect})`, () => {
+    const r = checkPaperclipPhiTier(payload);
+    assert.equal(r.allowed, c.expect !== "must_block");
+    if (c.expect === "must_block") assert.equal(r.canonicalBlocked, true, "canonical filter must itself block");
+  });
+}
+
+// Shared secret cases (ai-rules f8cacca): must_block ones are split into parts; must_pass ones are plain text.
+for (const c of cases.filter((x) => x.kind === "secret")) {
+  const payload = Array.isArray(c.secret_parts) ? c.secret_parts.join("") : c.text;
+  test(`B3 ${c.id} (${c.expect}) on the Paperclip write tier`, () => {
     const r = checkPaperclipPhiTier(payload);
     assert.equal(r.allowed, c.expect !== "must_block");
     if (c.expect === "must_block") assert.equal(r.canonicalBlocked, true, "canonical filter must itself block");

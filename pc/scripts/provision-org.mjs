@@ -149,7 +149,7 @@ function buildAgentSpecs(ceoId) {
         command: "C:\\Program Files\\nodejs\\node.exe",
         args: ["C:\\Users\\joshs\\.paperclip\\adapters\\run-codex.mjs"],
         cwd: "D:\\Worktrees\\Database",
-        timeoutSec: 600,
+        timeoutSec: 1800,
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },

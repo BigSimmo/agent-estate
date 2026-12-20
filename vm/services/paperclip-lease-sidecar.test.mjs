@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore } from './paperclip-lease-sidecar.mjs';
+import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore, NO_PROJECT_BUCKET } from './paperclip-lease-sidecar.mjs';
 import { spawn } from 'node:child_process';
 
 test('saved lease state never treats corrupt, incomplete or unknown state as an empty startup', () => {
@@ -84,11 +84,12 @@ const workerKeys = {
 // Synthetic Paperclip: a queued run is admitted only after the sidecar proves the current assignment
 // (JOSA-543), so each registered run gets a running heartbeat run and an in-progress issue it owns.
 // Agent ids are the slugs, so the roster maps each id to itself.
-const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud'];
+const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'openclaw-cloud', 'openclaw-local'];
 const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
 let agentsMeDelayMs = 0;
+const agentStatus = new Map();
 const boardHits = { agents: 0, runs: 0 };
 
 async function withFakePaperclip(fn, beforeIssueReply) {
@@ -101,7 +102,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
       body = SEATS.includes(slug) ? { id: slug } : null;
     } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
       boardHits.agents++;
-      body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
+      body = SEATS.map((slug) => ({ id: slug, name: slug, status: agentStatus.get(slug) || 'idle' }));
     } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
       const pid = decodeURIComponent(url.pathname.split('/').pop());
       for (const [runId] of registeredRuns) {
@@ -119,7 +120,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
           const proj = runProjects.get(runId);
-          body = { id: issueId, identifier: issueId, projectId: proj?.projectId ?? `project-${runId}`, status: 'in_progress',
+          body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
             assigneeAgentId: slug, executionRunId: runId,
             ...(proj?.repoUrl || proj?.cwd
               ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
@@ -1024,7 +1025,7 @@ test('drain distinguishes queued, leased and terminal results before the shim re
       assert.deepEqual(json, {
         ok: true, admission: 'unknown', inFlightAdmissions: 0, bootReconciliationPending: false,
         queued: 0, running: 0, terminalUncollected: 0, activeLeases: 0, unknownRuns: 0,
-        sidecarIdle: false, ...expected,
+        sidecarIdle: false, lastSkipReasons: { at: null, counts: {} }, ...expected,
       });
     };
     await snapshot({ sidecarIdle: true });
@@ -1527,6 +1528,56 @@ test('an unreadable project runs only one job at a time', async () => {
   });
 });
 
+test('a queued task with projectId null is offered when slots are free', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np1', { projectId: null });
+    assert.equal((await register(call, 'codex', 'np1')).status, 202);
+    const lease = (await poll(call, 'agent-key')).json.lease;
+    assert.equal(lease.runId, 'np1');
+    assert.equal(lease.projectId, NO_PROJECT_BUCKET);
+  });
+});
+
+test('the per-project cap still applies to the no-project bucket', async () => {
+  await withSidecar({ maxPcGlobalWip: 5, maxProjectWip: 1 }, async (call) => {
+    for (const runId of ['np2', 'np3']) {
+      runProjects.set(runId, { projectId: null });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np2');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('the global PC cap still applies to no-project tasks', async () => {
+  await withSidecar({ maxPcGlobalWip: 1 }, async (call) => {
+    runProjects.set('np4', { projectId: null });
+    runProjects.set('np5', { projectId: 'agent-ops' });
+    for (const runId of ['np4', 'np5']) assert.equal((await register(call, 'codex', runId)).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'np4');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose issue has no projectId at all still fails closed', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    runProjects.set('np6', { projectId: undefined });
+    assert.equal((await register(call, 'codex', 'np6')).status, 202);
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
+test('a task whose project cannot be read still fails closed to one job at a time', async () => {
+  await withSidecar({ maxPcGlobalWip: 5 }, async (call) => {
+    for (const runId of ['pe1', 'pe2']) {
+      runProjects.set(runId, { projectId: 'broken-project', unreadable: true });
+      assert.equal((await register(call, 'codex', runId)).status, 202);
+    }
+    assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'pe1');
+    assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+  });
+});
+
 test('a slow token check gets the longer upstream timeout; claim reads keep the short one', async () => {
   agentsMeDelayMs = 250;
   try {
@@ -1580,4 +1631,82 @@ test('one roster read per scan, and a not-ready run is not re-read within the re
     assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
     assert.equal(boardHits.runs, afterFirst);
   });
+});
+
+test('an orphaned remote lease settles its ledger row after a restart, and stays fenced', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), nowFn: () => now };
+  try {
+    let leaseId;
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', 'orphan');
+      leaseId = (await poll(call, 'pc-key')).json.lease.leaseId;
+    });
+    await withSidecar(opts, async (call) => {
+      assert.ok((await drain(call)).json.unknownRuns > 0, 'the restart leaves an unsettled run');
+      now += 24 * 60 * 60 * 1000; // past the lease TTL
+      await poll(call, 'pc-key'); // any claim scan expires the lease
+      const snapshot = (await drain(call)).json;
+      assert.equal(snapshot.unknownRuns, 0);
+      assert.equal(snapshot.activeLeases, 0);
+      assert.equal((await call('POST', `/worker-leases/${leaseId}/heartbeat`, { token: 'pc-key' })).status, 409);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409, 'the run id stays fenced');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PAPERCLIP_PC_GLOBAL_WIP raises the PC job limit; bad values keep the default of 2', async () => {
+  const prev = process.env.PAPERCLIP_PC_GLOBAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 2], ['abc', 2], ['2.5', 2]]) {
+      process.env.PAPERCLIP_PC_GLOBAL_WIP = value;
+      await withSidecar({ maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['g1', 'g2', 'g3', 'g4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `proj-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'codex', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'agent-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_PC_GLOBAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_PC_GLOBAL_WIP; else process.env.PAPERCLIP_PC_GLOBAL_WIP = prev;
+  }
+});
+
+test('an agent marked error after a failed run is still claimed; a paused agent is not', async () => {
+  try {
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'error');
+      runProjects.set('err-1', { projectId: 'proj-err-1' });
+      assert.equal((await register(call, 'codex', 'err-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease.runId, 'err-1');
+    });
+    await withSidecar({}, async (call) => {
+      agentStatus.set('codex', 'paused');
+      runProjects.set('pause-1', { projectId: 'proj-pause-1' });
+      assert.equal((await register(call, 'codex', 'pause-1')).status, 202);
+      assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null);
+    });
+  } finally { agentStatus.clear(); }
+});
+
+test('PAPERCLIP_OPENCLAW_LOCAL_WIP raises the openclaw-local limit; bad values keep 1', async () => {
+  const prev = process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP;
+  try {
+    for (const [value, expected] of [['3', 3], ['0', 1], ['x', 1]]) {
+      process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = value;
+      await withSidecar({ maxPcGlobalWip: 10, maxProjectWip: 10, maxRepoWip: 10 }, async (call) => {
+        const ids = ['o1', 'o2', 'o3', 'o4'].map((id) => `${id}-${value}`);
+        ids.forEach((runId, i) => runProjects.set(runId, { projectId: `oc-${value}-${i}` }));
+        for (const runId of ids) assert.equal((await register(call, 'openclaw-local', runId)).status, 202);
+        let claimed = 0;
+        for (let i = 0; i < 4; i++) if ((await poll(call, 'pc-key')).json.lease) claimed++;
+        assert.equal(claimed, expected, `PAPERCLIP_OPENCLAW_LOCAL_WIP=${value}`);
+      });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP; else process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP = prev;
+  }
 });

@@ -1,0 +1,15 @@
+{
+  "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "words": ["estop", "vital", "hardstop", "guard", "yolo"],
+  "phiBasenameWord": true,
+  "prefixes": [".github/workflows/"],
+  "paths": [
+    "vm/services/paperclip-phi.mjs",
+    "vm/services/paperclip-guard-proxy.mjs",
+    "pc/adapters/owner-approval.mjs",
+    "pc/worker/phi-filter.mjs",
+    ".github/codeowners",
+    "agents.md"
+  ],
+  "basenames": ["sensitive-patterns.json"]
+}

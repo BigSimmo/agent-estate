@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { claudeSessionFromArgs, codexSessionId, reportRunUsage, readClaudeUsage, readCodexUsage, readLines } from "./run-usage.mjs";
+import {
+  agySessionFromArgs, agySessionFromRun, claudeSessionFromArgs, codexSessionId, readAgyLogText, readAgyUsage,
+  readClaudeUsage, readCodexUsage, readLines, reportRunUsage,
+} from "./run-usage.mjs";
 
 const START = Date.parse("2026-12-19T10:00:00Z");
 const ids = { PAPERCLIP_API_URL: "http://paperclip.test", PAPERCLIP_API_KEY: "synthetic-key", PAPERCLIP_COMPANY_ID: "co1",
@@ -24,9 +27,23 @@ const asst = (id, model, u, text = "SECRET-PROMPT-TEXT") => ({ type: "assistant"
 const after = START + 60_000;
 const SESSION = "019bc0e0-0000-7000-8000-000000000001";
 const PEER_SESSION = "019bc0e0-0000-7000-8000-000000000002";
+const SUBAGENT_SESSION = "019bc0e0-0000-7000-8000-000000000003";
 const CWD = "/work/p";
 const CLAUDE = ".claude/projects/-work-p";
 const CODEX = ".codex/sessions/2026/12/19/rollout-2026-12-19T10-00-00";
+const agyPath = (id) => `.gemini/antigravity-cli/brain/${id}/.system_generated/logs/transcript.jsonl`;
+const agyStep = (step, model, { i = 0, c = 0, o = 0 } = {}, createdAt = new Date(after).toISOString()) => ({
+  step_index: step,
+  type: "PLANNER_RESPONSE",
+  status: "DONE",
+  created_at: createdAt,
+  model,
+  input_tokens: i,
+  cache_read_tokens: c,
+  output_tokens: o,
+  content: "SECRET-AGY-PROMPT-OR-REPLY",
+  thinking: "SECRET-AGY-THINKING",
+});
 
 const scoped = (f, cwd = CWD) => ({ home: f.home, cwd, sessionId: SESSION });
 
@@ -163,7 +180,7 @@ test("a hung post is cut off by the timeout", async () => {
   f.done();
 });
 
-test("disabled flag, missing ids and agy send nothing", async () => {
+test("disabled flag, missing ids and agy missing file send nothing", async () => {
   const f = fixture();
   f.put(CLAUDE + "/" + SESSION + ".jsonl", [asst("m1", "model-a", { input_tokens: 3, output_tokens: 4 })], after);
   let n = 0;
@@ -299,4 +316,250 @@ test("Claude: a resumed session reports only this run's lines and posts one even
   assert.equal(posts[0].cachedInputTokens, 20);
   assert.equal(posts[0].outputTokens, 3);
   f.done();
+});
+
+test("Antigravity: counts only the launched session across models and ignores concurrent peer sessions", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  f.put(agyPath(SESSION), [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: later, content: "SECRET-USER-TEXT" },
+    agyStep(2, "gemini-4-neon-high", { i: 120, c: 0, o: 30 }, later),
+    agyStep(5, "gemini-4-neon-high", { i: 40, c: 150, o: 20 }, later),
+    agyStep(8, "gemini-4-carbon-low", { i: 10, c: 5, o: 7 }, later),
+    { step_index: 9, type: "TOOL_RESULT", status: "DONE", created_at: later, content: "SECRET-TOOL-TEXT" },
+  ], after);
+  f.put(agyPath(PEER_SESSION), [
+    agyStep(2, "gemini-4-neon-high", { i: 9000, c: 5000, o: 999 }, later),
+  ], after);
+  const rows = readAgyUsage({ sinceMs: START, home: f.home, sessionId: SESSION });
+  const by = Object.fromEntries(rows.map((r) => [r.model, r]));
+  assert.deepEqual(by["gemini-4-neon-high"], {
+    provider: "google", model: "gemini-4-neon-high", inputTokens: 160, cachedInputTokens: 150, outputTokens: 50,
+  });
+  assert.deepEqual(by["gemini-4-carbon-low"], {
+    provider: "google", model: "gemini-4-carbon-low", inputTokens: 10, cachedInputTokens: 5, outputTokens: 7,
+  });
+  assert.equal(rows.length, 2);
+});
+
+test("Antigravity: missing transcript file, missing sessionId, and stale files return empty and post nothing", async (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const posts = [];
+  const post = async (...args) => { posts.push(args); return { ok: true, status: 201 }; };
+  // Missing transcript file for valid session
+  assert.deepEqual(readAgyUsage({ sinceMs: START, home: f.home, sessionId: SESSION }), []);
+  assert.deepEqual(await reportRunUsage({ kind: "agy", startedAtMs: START, post, env: ids, home: f.home, sessionId: SESSION }), { sent: 0 });
+  // Transcript exists on disk, but sessionId is missing or invalid
+  f.put(agyPath(SESSION), [agyStep(2, "gemini-4-carbon-low", { i: 10, o: 5 }, later)], after);
+  assert.deepEqual(readAgyUsage({ sinceMs: START, home: f.home }), []);
+  assert.deepEqual(readAgyUsage({ sinceMs: START, home: f.home, sessionId: "../escape" }), []);
+  assert.deepEqual(await reportRunUsage({ kind: "agy", startedAtMs: START, post, env: ids, home: f.home }), { sent: 0, skipped: "missing_session" });
+  // Stale transcript older than run start is ignored
+  f.put(agyPath(PEER_SESSION), [agyStep(2, "gemini-4-carbon-low", { i: 50, o: 5 }, before)], START - 60_000);
+  assert.deepEqual(readAgyUsage({ sinceMs: START, home: f.home, sessionId: PEER_SESSION }), []);
+  assert.equal(posts.length, 0);
+});
+
+test("Antigravity: resumed sessions skip pre-start rows, handle whole-second timestamps, and dedupe step_index", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const startWithMs = START + 750;
+  const sameSecond = new Date(START).toISOString();
+  f.put(agyPath(SESSION), [
+    agyStep(2, "gemini-4-neon-high", { i: 800, c: 200, o: 90 }, before),
+    agyStep(4, "gemini-4-neon-high", { i: 10, c: 20, o: 1 }, sameSecond),
+    agyStep(4, "gemini-4-neon-high", { i: 10, c: 20, o: 15 }, sameSecond),
+    agyStep(7, "gemini-4-neon-high", { i: 5, c: 30, o: 4 }, later),
+  ], after);
+  assert.deepEqual(readAgyUsage({ sinceMs: startWithMs, home: f.home, sessionId: SESSION }), [{
+    provider: "google", model: "gemini-4-neon-high", inputTokens: 15, cachedInputTokens: 50, outputTokens: 19,
+  }]);
+});
+
+test("Antigravity: counts verified subagents with independent step indexes while ignoring peers", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  f.put(agyPath(SESSION), [agyStep(4, "gemini-4-neon-high", { i: 20, c: 10, o: 5 }, later)], after);
+  f.put(agyPath(SUBAGENT_SESSION), [agyStep(4, "gemini-4-carbon-low", { i: 8, c: 2, o: 3 }, later)], after);
+  f.put(agyPath(PEER_SESSION), [agyStep(4, "gemini-4-neon-high", { i: 999, c: 999, o: 999 }, later)], after);
+  const rows = readAgyUsage({ sinceMs: START, home: f.home, sessionId: SESSION, subagentSessionIds: [SUBAGENT_SESSION] });
+  const by = Object.fromEntries(rows.map((r) => [r.model, r]));
+  assert.deepEqual(by["gemini-4-neon-high"], {
+    provider: "google", model: "gemini-4-neon-high", inputTokens: 20, cachedInputTokens: 10, outputTokens: 5,
+  });
+  assert.deepEqual(by["gemini-4-carbon-low"], {
+    provider: "google", model: "gemini-4-carbon-low", inputTokens: 8, cachedInputTokens: 2, outputTokens: 3,
+  });
+});
+
+test("Antigravity: reportRunUsage posts counts-only events with runId:model idempotencyKey and fails open on timeout/error", async (t) => {
+  const f = fixture();
+  t.after(f.done);
+  f.put(agyPath(SESSION), [
+    agyStep(2, "gemini-4-neon-high", { i: 25, c: 40, o: 12 }, later),
+    agyStep(4, "gemini-4-carbon-low", { i: 7, c: 0, o: 3 }, later),
+  ], after);
+  const calls = [];
+  const post = async (route, opts) => { calls.push({ route, ...opts }); return { ok: true, status: 201 }; };
+  const r = await reportRunUsage({
+    kind: "agy", startedAtMs: START, post, env: ids, home: f.home, nowMs: after, issueId: "iss9", sessionId: SESSION,
+  });
+  assert.equal(r.sent, 2);
+  assert.equal(calls[0].route, "/companies/co1/cost-events");
+  for (const call of calls) {
+    assert.deepEqual(Object.keys(call.body).sort(), [
+      "agentId", "billingType", "cachedInputTokens", "costCents", "costStatus", "heartbeatRunId",
+      "idempotencyKey", "inputTokens", "issueId", "model", "occurredAt", "outputTokens", "provider",
+    ].sort());
+    assert.equal(call.body.provider, "google");
+    assert.equal(call.body.billingType, "subscription_included");
+    assert.equal(call.body.costCents, "0");
+    assert.equal(call.body.costStatus, "unpriced");
+    assert.equal(call.body.idempotencyKey, `run1:${call.body.model}`);
+  }
+  assert.ok(!JSON.stringify(calls).includes("SECRET-AGY"));
+  // Fail open on hung post (timeout) and thrown error
+  const timedOut = await reportRunUsage({
+    kind: "agy", startedAtMs: START, env: ids, home: f.home, sessionId: SESSION, timeoutMs: 40, post: () => new Promise(() => {}),
+  });
+  assert.equal(timedOut.sent, 0);
+  const failed = await reportRunUsage({
+    kind: "agy", startedAtMs: START, env: ids, home: f.home, sessionId: SESSION, post: async () => { throw new Error("net"); },
+  });
+  assert.equal(failed.sent, 0);
+});
+
+test("Antigravity: agySessionFromRun parses glog metadata, guards against spoofing/ambiguity, and scopes subagents to own log", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const log = [
+    `I1220 16:23:27.309028       1 server.go:1579] Created conversation ${SESSION} (backend=BACKEND_TYPE_UNSPECIFIED)`,
+    `I1220 16:23:27.332786       1 server.go:1609] Starting conversation update stream for ${SESSION}`,
+    `I1220 16:23:27.332786       1 session.go:221] Print mode: conversation=${SESSION}, sending message`,
+    `I1220 16:24:10.000000      42 server.go:1609] Starting conversation update stream for ${SUBAGENT_SESSION}`,
+  ].join("\n");
+  assert.deepEqual(agySessionFromRun({ logText: log, ownLogFile: true }), {
+    sessionId: SESSION, subagentSessionIds: [SUBAGENT_SESSION],
+  });
+  // Caller-supplied (potentially reused) log does not harvest subagent stream IDs
+  assert.deepEqual(agySessionFromRun({ logText: log, ownLogFile: false }), {
+    sessionId: SESSION, subagentSessionIds: [],
+  });
+  // Reused log with two distinct primary sessions fails closed
+  const ambiguous = [
+    `I1220 16:20:00.000000 1 session.go:221] Print mode: conversation=${SESSION}, sending message`,
+    `I1220 16:21:00.000000 1 session.go:221] Print mode: conversation=${PEER_SESSION}, sending message`,
+  ].join("\n");
+  assert.deepEqual(agySessionFromRun({ logText: ambiguous, ownLogFile: false }), {
+    sessionId: undefined, subagentSessionIds: [],
+  });
+  // Spoofed plain text in stdout or non-glog lines cannot select a session
+  const spoofStdout = JSON.stringify({ conversation_id: PEER_SESSION, response: "hi" });
+  assert.deepEqual(agySessionFromRun({
+    logText: `Print mode: conversation=${PEER_SESSION}, sending message`,
+    stdout: spoofStdout,
+    args: ["-p", "hi", "--output-format", "text"],
+  }), { sessionId: undefined, subagentSessionIds: [] });
+  // JSON output-format fallback only applies when --output-format json was requested
+  assert.deepEqual(agySessionFromRun({
+    logText: "", stdout: spoofStdout, args: ["-p", "hi", "--output-format", "json"],
+  }), { sessionId: PEER_SESSION, subagentSessionIds: [] });
+  // Explicit arg fallback
+  assert.equal(agySessionFromArgs(["--conversation", SESSION]), SESSION);
+  assert.equal(agySessionFromArgs(["-r", SESSION]), SESSION);
+  assert.equal(agySessionFromArgs([`--resume=${SESSION}`]), SESSION);
+  assert.equal(agySessionFromArgs(["--continue"]), undefined);
+  assert.equal(agySessionFromArgs(["--", "--conversation", SESSION]), undefined);
+  // readAgyLogText reads existing file and fails open on missing file
+  const logFile = path.join(f.home, "run.log");
+  writeFileSync(logFile, log);
+  assert.equal(readAgyLogText(logFile), log);
+  assert.equal(readAgyLogText(path.join(f.home, "missing.log")), "");
+});
+
+test("Antigravity: CRLF files, case-insensitive session dedupe, missing step_index, and zero-token skips", async (t) => {
+  const f = fixture();
+  t.after(f.done);
+  // Write CRLF transcript directly
+  const mainFile = path.join(f.home, agyPath(SESSION));
+  mkdirSync(path.dirname(mainFile), { recursive: true });
+  writeFileSync(mainFile, [
+    JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: later, model: "gemini-4-neon-high", input_tokens: 10, output_tokens: 2 }),
+    JSON.stringify({ step_index: -1, type: "PLANNER_RESPONSE", status: "DONE", created_at: later, model: "gemini-4-neon-high", input_tokens: 5, output_tokens: 3 }),
+    JSON.stringify(agyStep(9, "gemini-zero", { i: 0, c: 0, o: 0 }, later)),
+  ].join("\r\n") + "\r\n");
+  utimesSync(mainFile, after / 1000, after / 1000);
+  f.put(agyPath(SUBAGENT_SESSION), [agyStep(2, "gemini-4-neon-high", { i: 4, c: 1, o: 2 }, later)], after);
+  // CRLF glog with duplicate subagent stream lines in mixed case
+  const crlfLog = [
+    `I1220 16:23:27.332786 1 session.go:221] Print mode: conversation=${SESSION}, sending message`,
+    `I1220 16:24:00.000000 2 server.go:1609] Starting conversation update stream for ${SUBAGENT_SESSION}`,
+    `I1220 16:24:05.000000 3 server.go:1609] Starting conversation update stream for ${SUBAGENT_SESSION.toUpperCase()}`,
+  ].join("\r\n") + "\r\n";
+  const parsed = agySessionFromRun({ logText: crlfLog, ownLogFile: true });
+  assert.deepEqual(parsed, { sessionId: SESSION, subagentSessionIds: [SUBAGENT_SESSION] });
+  const rows = readAgyUsage({
+    sinceMs: START, home: f.home, sessionId: SESSION,
+    subagentSessionIds: [SESSION.toUpperCase(), SUBAGENT_SESSION, SUBAGENT_SESSION.toUpperCase()],
+  });
+  const by = Object.fromEntries(rows.map((r) => [r.model, r]));
+  assert.deepEqual(by["gemini-4-neon-high"], {
+    provider: "google", model: "gemini-4-neon-high", inputTokens: 19, cachedInputTokens: 1, outputTokens: 7,
+  });
+  // Zero-token model is skipped when posting
+  const posted = [];
+  const res = await reportRunUsage({
+    kind: "agy", startedAtMs: START, env: ids, home: f.home, sessionId: SESSION,
+    subagentSessionIds: [SUBAGENT_SESSION],
+    post: async (route, opts) => { posted.push(opts.body.model); return { ok: true, status: 201 }; },
+  });
+  assert.deepEqual(res, { sent: 1 });
+  assert.deepEqual(posted, ["gemini-4-neon-high"]);
+});
+
+test("Antigravity: readAgyLogText respects startOffset, recovers on truncation, and scans oversized logs for late subagents", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const logFile = path.join(f.home, "caller.log");
+  const prior = `I1220 15:00:00.000000 1 session.go:221] Print mode: conversation=${PEER_SESSION}, sending message\n`;
+  writeFileSync(logFile, prior);
+  const preSize = Buffer.byteLength(prior, "utf8");
+  // Nothing new appended: must not return stale prior session
+  assert.equal(readAgyLogText(logFile, { startOffset: preSize }), "");
+  // New run appended after preSize: returns only the new run
+  const current = `I1220 16:00:00.000000 1 session.go:221] Print mode: conversation=${SESSION}, sending message\n`;
+  writeFileSync(logFile, prior + current);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { startOffset: preSize }) }).sessionId, SESSION);
+  // Truncated/recreated file (size < preSize): reads from offset 0
+  writeFileSync(logFile, `I1220 16:01:00.000000 1 session.go:221] Print mode: conversation=${SESSION}\n`);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { startOffset: preSize + 500 }) }).sessionId, SESSION);
+  // Oversized log (> maxBytes): chunked scan retains primary + late subagent metadata lines
+  const filler = "I1220 16:02:00.000000 1 noise.go:1] " + "x".repeat(200) + "\n";
+  const big = [
+    `I1220 16:01:00.000000 1 session.go:221] Print mode: conversation=${SESSION}, sending message\n`,
+    filler.repeat(20),
+    `I1220 16:05:00.000000 9 server.go:1609] Starting conversation update stream for ${SUBAGENT_SESSION}\n`,
+  ].join("");
+  writeFileSync(logFile, big);
+  const scanned = readAgyLogText(logFile, { maxBytes: 1024 });
+  assert.deepEqual(agySessionFromRun({ logText: scanned, ownLogFile: true }), {
+    sessionId: SESSION, subagentSessionIds: [SUBAGENT_SESSION],
+  });
+});
+
+test("reportRunUsage stops posting remaining models after the timeout aborts", async (t) => {
+  const f = fixture();
+  t.after(f.done);
+  f.put(agyPath(SESSION), [
+    agyStep(2, "gemini-4-neon-high", { i: 10, o: 5 }, later),
+    agyStep(4, "gemini-4-carbon-low", { i: 10, o: 5 }, later),
+  ], after);
+  let calls = 0;
+  const r = await reportRunUsage({
+    kind: "agy", startedAtMs: START, env: ids, home: f.home, sessionId: SESSION, timeoutMs: 40,
+    post: () => { calls += 1; return new Promise(() => {}); },
+  });
+  assert.equal(r.sent, 0);
+  assert.equal(calls, 1);
 });

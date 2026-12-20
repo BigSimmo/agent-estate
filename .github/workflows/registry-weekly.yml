@@ -5,17 +5,32 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read # read last week's artifact for the nudge state (B7 F80)
 jobs:
   weekly:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Fetch last week's nudge state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow registry-weekly.yml --branch review-base \
+            --status completed --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+          if [ -n "$run_id" ] && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name registry-weekly \
+            --dir "$RUNNER_TEMP/last-weekly" && [ -s "$RUNNER_TEMP/last-weekly/nudge-state.json" ]; then
+            echo "NUDGE_STATE_FROM=$RUNNER_TEMP/last-weekly/nudge-state.json" >> "$GITHUB_ENV"
+            echo "Using nudge state from run $run_id."
+          else
+            echo "No earlier nudge state; starting fresh."
+          fi
       - name: Run registry checks
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
         run: bash registry/weekly.sh registry-weekly-out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

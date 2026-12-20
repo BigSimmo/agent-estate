@@ -22,15 +22,17 @@ jobs:
           python-version: '3.12'
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: File-tidy tools (B13/B16, made-up files)
+        run: node --test pc/scripts/file-tidy/test-file-tidy.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5b6036b3327035b2a0037909eb2d8e9d1a6669a9
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/f8cacca30c1ffc8f71165d6f023498dfc6fde312
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
-          node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs
+          node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py

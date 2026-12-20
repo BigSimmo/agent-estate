@@ -1,0 +1,81 @@
+"""weekly.sh carries nudge state between runs so the 7-day reassign rule can fire (B7 F80, JOSA-1287).
+
+A stand-in python3 on PATH records each call, so these tests run no real registry step.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+WEEKLY = Path(__file__).resolve().parent / "weekly.sh"
+FAKE_PYTHON = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CALLS"
+exit 0
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class WeeklyNudgeStateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "python3"
+        fake.write_text(FAKE_PYTHON, encoding="utf-8")
+        fake.chmod(0o755)
+        self.calls = self.tmp / "calls.txt"
+        self.out = self.tmp / "out"
+        self.env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "CALLS": str(self.calls)}
+        self.env.pop("NUDGE_STATE_FROM", None)
+
+    def run_weekly(self, **extra):
+        env = {**self.env, **extra}
+        result = subprocess.run(["bash", str(WEEKLY), str(self.out)], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def nudge_call(self):
+        calls = [line for line in self.calls.read_text(encoding="utf-8").splitlines() if "nudge.py" in line]
+        self.assertEqual(len(calls), 1, calls)
+        return calls[0].split()
+
+    def test_nudge_reads_and_writes_state_under_out(self):
+        self.run_weekly()
+        args = self.nudge_call()
+        state = str(self.out / "nudge-state.json")
+        self.assertEqual(args[args.index("--state") + 1], state)
+        self.assertIn("--write-state", args)
+        self.assertIn("nudge: exit 0", (self.out / "summary.txt").read_text(encoding="utf-8"))
+
+    def test_previous_state_is_carried_forward(self):
+        previous = self.tmp / "last-week.json"
+        raised = {"raised": {"credentials:x:30-day:2027-01-10": {"owner": "alice-example", "raisedOn": "2026-12-07"}}}
+        previous.write_text(json.dumps(raised), encoding="utf-8")
+        self.run_weekly(NUDGE_STATE_FROM=str(previous))
+        self.assertEqual(json.loads((self.out / "nudge-state.json").read_text(encoding="utf-8")), raised)
+
+    def test_missing_or_empty_previous_state_starts_fresh(self):
+        empty = self.tmp / "empty.json"
+        empty.write_text("", encoding="utf-8")
+        for source in (str(self.tmp / "absent.json"), str(empty)):
+            with self.subTest(source=source):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.calls.unlink(missing_ok=True)
+                self.run_weekly(NUDGE_STATE_FROM=source)
+                self.assertFalse((self.out / "nudge-state.json").exists())
+                self.assertIn("--write-state", self.nudge_call())
+
+    def test_previous_state_already_in_out_is_left_in_place(self):
+        self.out.mkdir()
+        state = self.out / "nudge-state.json"
+        state.write_text('{"raised": {}}', encoding="utf-8")
+        self.run_weekly(NUDGE_STATE_FROM=str(state))
+        self.assertEqual(state.read_text(encoding="utf-8"), '{"raised": {}}')
+
+
+if __name__ == "__main__":
+    unittest.main()

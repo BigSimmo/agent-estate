@@ -48,6 +48,29 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    30 min, up from 10. With two PC slots and jobs longer than 2 min, most waiting runs used to expire and retry
    (11 in 3 min on 20 Dec), which added load and burned the allowance. Paperclip's own run timeout for the VM launcher
    must be longer than 5 min plus the job; check the agents' `timeoutSec` before deploying.
+8. **Launcher rides through sidecar restarts (20 Dec 2026).** `paperclip-remote-run.mjs` treats connection
+   refused/reset, request timeouts and HTTP 502/503/504 as transient, retrying register (connect failures only; a
+   409 afterwards reads the existing run status, as before) and status polls with 1, 2, 4, 8 s (cap 15 s) backoff and
+   jitter. The outage window is 90 s (`PAPERCLIP_REMOTE_RUN_OUTAGE_MS`, min 1000) before it counts as failure and
+   cancels. Stalled response bodies are still not retried. A `TypeError` counts as transient only when it is a fetch connection
+   failure (a `cause.code` or `code` such as ECONNREFUSED/ECONNRESET/EPIPE/ETIMEDOUT/UND_ERR_*); a bare `TypeError`
+   is a programming error and is not retried. Worst-case outage tolerance is about 150 s: the 90 s window plus up to
+   3 failed polls at the 30 s request cap.
+9. **Orphaned remote leases settle (20 Dec 2026).** When a remote_run lease is revoked and the live run record is
+   gone (restart), the sidecar now records the lost run in the ledger, so drain-readiness `unknownRuns` returns to 0.
+   The run id stays fenced; nothing is replayed.
+10. **No board reads when no PC slot is free (20 Dec 2026).** Per-run issue/project reads were already skipped when
+    the PC global limit is full; the PC scan now also skips the todo/wakeup candidate fetch in that case. Project
+    reads are cached per scan by project id.
+11. **Skip-reason summary (20 Dec 2026).** When a scan leaves queued remote runs unclaimed, the sidecar counts why
+    (`wip_pc_global_limit`, `wip_project_limit`, `wip_repo_limit`, `wip_cloud_lane_limit`, `wip_openclaw_local_limit`,
+    `agent_not_ready`, `board_not_ready`, `issue_lease_held`) and logs one line at most every 60 s:
+    `[sidecar] unclaimed queued=N reasons={...} activePc=X/Y`. Counts only, no ids. The latest scan's counts are also
+    in `/worker-leases/drain-readiness` as `lastSkipReasons`.
+12. **Queue budgets survive a restart (20 Dec 2026).** The per-task wait map is saved beside the state file as
+    `<state>.queue-waits.json` (atomic temp+rename, at most every 5 s on change, flushed at shutdown), loaded at boot
+    and pruned like the in-memory map. A missing file starts empty; a corrupt one starts empty and logs once. A
+    restart therefore no longer gives a retrying job a fresh 30-min budget or a duplicate alert.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`

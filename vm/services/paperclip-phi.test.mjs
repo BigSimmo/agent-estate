@@ -164,18 +164,47 @@ test('checkSecrets allows placeholders, secret-store references, non-secret toke
   }
 });
 
+// Timing helper: asserts near-linear scaling instead of a fixed wall-clock budget, so a slow
+// shared CI runner cannot flake it while catastrophic regex backtracking (quadratic or worse)
+// still fails. `build(scale)` returns the payload for the given size multiplier.
+function bestOfMs(fn, runs = 5) {
+  let best = Infinity;
+  for (let i = 0; i < runs; i += 1) {
+    const t0 = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - t0);
+  }
+  return best;
+}
+
+function assertLinearTime(label, run, small, large, { factor = 4, maxRatio = 12, ceilingMs = 2000 } = {}) {
+  run(small); // warm up JIT and regex compilation
+  run(large);
+  const tSmall = Math.max(bestOfMs(() => run(small)), 1); // floor at 1 ms: below that is timer noise
+  const tLarge = bestOfMs(() => run(large));
+  const ratio = tLarge / tSmall;
+  assert.ok(
+    ratio < maxRatio,
+    `${label}: ${factor}x input took ${ratio.toFixed(1)}x longer (${tSmall.toFixed(1)} ms -> ${tLarge.toFixed(1)} ms); expected < ${maxRatio}x`,
+  );
+  assert.ok(tLarge < ceilingMs, `${label}: took ${tLarge.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
+}
+
 test('checkSecrets secret_assignment is linear-time and ignores plain-word values (JOSA-1053)', () => {
   const pwLabel = 'pass' + 'word';
   const tokLabel = 'tok' + 'en';
   const secLabel = 'sec' + 'ret';
-  const big = 'word-'.repeat(20000);
-  const aUnder = 'a_'.repeat(50000);
-  const abUnder = 'A_B_'.repeat(25000);
-  for (const payload of [big, `${big}${tokLabel}`, `${big}${pwLabel}: x`, aUnder, `${aUnder}${pwLabel}: x`, abUnder, `${abUnder}${tokLabel}`]) {
-    const t0 = performance.now();
-    checkSecrets(payload);
-    const ms = performance.now() - t0;
-    assert.ok(ms < 50, `took ${ms.toFixed(1)} ms for ${payload.length} chars`);
+  const builders = {
+    big: (n) => 'word-'.repeat(n * 5000),
+    bigToken: (n) => `${'word-'.repeat(n * 5000)}${tokLabel}`,
+    bigPw: (n) => `${'word-'.repeat(n * 5000)}${pwLabel}: x`,
+    aUnder: (n) => 'a_'.repeat(n * 12500),
+    aUnderPw: (n) => `${'a_'.repeat(n * 12500)}${pwLabel}: x`,
+    abUnder: (n) => 'A_B_'.repeat(n * 6250),
+    abUnderToken: (n) => `${'A_B_'.repeat(n * 6250)}${tokLabel}`,
+  };
+  for (const [name, build] of Object.entries(builders)) {
+    assertLinearTime(name, (n) => checkSecrets(build(n)), 1, 4);
   }
   for (const payload of [
     `Tok` + `en: refreshed`,
@@ -197,14 +226,23 @@ test('checkSecrets secret_assignment is linear-time and ignores plain-word value
   assert.equal(checkSecrets(`a-b-c-d-${pwLabel}: Hunter2-Example!`).blocked, true);
 });
 
-// JOSA-1092: shared B3 case file (ai-rules main fccb28f, fixtures/safety-gate-cases.json). Synthetic data only.
-const b3Cases = JSON.parse(
+// JOSA-1092: shared B3 case file (ai-rules main f8cacca, fixtures/safety-gate-cases.json). Synthetic data only.
+const b3AllCases = JSON.parse(
   fs.readFileSync(new URL('../../pc/worker/fixtures/safety-gate-cases.json', import.meta.url), 'utf8'),
 );
-assert.ok(b3Cases.length >= 7, 'expected shared B3 case file to contain at least 7 cases');
+// clinical_path cases (renamed clinical folder) carry no text: they test the PC door's path check,
+// not this text filter, and the ai-rules safety gate runs them against the door. Every other case runs here.
+const b3Cases = b3AllCases.filter((c) => c.kind !== 'clinical_path');
+assert.ok(b3Cases.length >= 7, 'expected shared B3 case file to contain at least 7 text cases');
+// Secret cases that must block are split into parts so no scanner sees a whole secret; must_pass ones are plain text.
+const b3Payload = (c) => (Array.isArray(c.secret_parts) ? c.secret_parts.join('') : (c.payload ?? c.text));
+assert.ok(
+  b3Cases.every((c) => b3Payload(c) !== undefined && b3Payload(c) !== null),
+  'every shared B3 text case must have a payload',
+);
 
 for (const c of b3Cases) {
-  const payload = c.kind === 'secret' ? c.secret_parts.join('') : (c.payload ?? c.text);
+  const payload = b3Payload(c);
   test(`B3 shared case ${c.id} (${c.kind}, ${c.expect})`, () => {
     const res = checkPaperclipPhi(payload);
     assert.equal(res.tier, 'paperclip');
@@ -254,11 +292,12 @@ test('checkPaperclipPhi routes through canonical core filter and fails closed (J
 });
 
 test('checkPaperclipPhi is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', () => {
-  for (const text of [`UMRN:${' '.repeat(100 * 1024)}`, 'a-b-'.repeat(25 * 1024)]) {
-    const t0 = performance.now();
-    checkPaperclipPhi(text);
-    const ms = performance.now() - t0;
-    assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
+  const builders = {
+    umrnWhitespace: (n) => `UMRN:${' '.repeat(n * 25 * 1024)}`,
+    aDashB: (n) => 'a-b-'.repeat(n * 6 * 1024),
+  };
+  for (const [name, build] of Object.entries(builders)) {
+    assertLinearTime(name, (n) => checkPaperclipPhi(build(n)), 1, 4);
   }
 });
 

@@ -14,6 +14,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 - **Never commit secrets, keys, tokens, runtime state, logs, databases, backups, or patient-identifiable data (PHI).**
 - Respect the private-infrastructure import exclusions listed in `README.md`; do not import excluded host-specific scripts unless explicitly approved.
 - `vm/services/paperclip-guard-proxy.mjs`, `vm/services/paperclip-phi.mjs` and other guard or hardstop files (Lane 2) merge like any other PR once checks pass and an independent reviewer approves (josh, 19 Dec 2026 09:55 AWST: "agents can merge any PR and deploy without asking me. Keep main pushes blocked."). Never weaken the patient-detail (PHI) checks.
+- After installing any guard proxy change, run the sign-in check in `docs/guard-proxy-install.md`; undo the install if it fails.
 
 ## Git and verification
 

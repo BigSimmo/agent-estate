@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the Paperclip shared-rules document every 30 minutes
+
+[Timer]
+OnCalendar=*:0/30
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

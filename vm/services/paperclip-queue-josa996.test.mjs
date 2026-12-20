@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLeaseSidecarServer } from './paperclip-lease-sidecar.mjs';
@@ -16,9 +16,10 @@ const workerKeys = { hasKeys: () => true, match: (t) => keys[t] || { ok: false, 
 async function harness(options, fn) {
   const runs = new Map(); // runId -> { slug, taskId }
   const posted = [];
-  const ctl = { failPosts: 0, dropAfterCreate: 0 }; // 503 the next N alert posts / create then reset the connection
+  const ctl = { failPosts: 0, dropAfterCreate: 0, hits: [] }; // 503 the next N alert posts / create then reset the connection
   const paperclip = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
+    ctl.hits.push(`${req.method} ${url.pathname}`);
     let body = null;
     if (req.method === 'GET' && url.pathname.endsWith('/issues')) {
       const q = url.searchParams.get('q') || '';
@@ -278,4 +279,103 @@ test('default limits: a registration waits 5 min for a slot and the task allowan
     const s = (await status('codex', 'long-wait')).json;
     assert.equal(s.reason, 'queue_unclaimed'); // not yet over the 30-min task allowance
   });
+});
+
+test('an env queue TTL above 5 min is still capped at 5 min', async () => {
+  await harness({ queueTtlMs: 600_000, maxQueueMs: undefined, maxQueueWaitMs: undefined }, async ({ register, poll, status, clock }) => {
+    assert.equal((await register('codex', 'cap', 'task-cap')).status, 202);
+    clock.now += 5 * 60_000 + 1_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'cap')).json.reason, 'queue_unclaimed');
+  });
+});
+
+test('with every PC slot busy, a scan makes no board reads', async () => {
+  await harness({ maxPcGlobalWip: 2 }, async ({ register, poll, ctl }) => {
+    for (let i = 1; i <= 5; i++) await register('codex', `w-${i}`);
+    assert.ok((await poll('pc-key')).json.lease);
+    assert.ok((await poll('pc-key')).json.lease);
+    ctl.hits.length = 0;
+    assert.equal((await poll('pc-key')).json.lease, null);
+    assert.deepEqual(ctl.hits, []);
+  });
+});
+
+test('unclaimed queued runs log one skip summary per window, with counts only', async () => {
+  const lines = [];
+  await harness({ maxPcGlobalWip: 1, log: (l) => lines.push(l) }, async ({ register, poll, clock }) => {
+    for (const id of ['s-1', 's-2', 's-3']) await register('codex', id);
+    assert.equal((await poll('pc-key')).json.lease.agentSlug, 'codex');
+    assert.deepEqual(lines, [], 'nothing skipped yet');
+    await poll('pc-key');
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^\[sidecar\] unclaimed queued=2 reasons=\{wip_pc_global_limit:2\} activePc=1\/1$/);
+    await poll('pc-key');
+    await poll('pc-key');
+    assert.equal(lines.length, 1, 'rate limited inside the 60 s window');
+    clock.now += 61_000;
+    await poll('pc-key');
+    assert.equal(lines.length, 2, 'next window logs again');
+    assert.doesNotMatch(lines.join('\n'), /s-[123]|task-/, 'no run or task ids in the log');
+  });
+});
+
+test('queue budgets survive a restart on the same state file, and a corrupt file is tolerated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-qw-'));
+  const stateFile = join(dir, 'leases.json');
+  const waitsFile = `${stateFile}.queue-waits.json`;
+  try {
+    await harness({ stateFile }, async ({ register, poll, clock }) => {
+      for (let i = 1; i <= 4; i++) {
+        await register('codex', `r-${i}`, 'task-persist');
+        clock.now += 121_000;
+        await poll('cloud-key');
+      }
+    });
+    const saved = JSON.parse(readFileSync(waitsFile, 'utf8'));
+    assert.equal(saved.length, 1);
+    assert.ok(saved[0][1].queuedMs >= 8 * 60_000);
+    // Restart: the fifth attempt only has the remaining ~2 min, so it exceeds the cap rather than getting 30 fresh min.
+    await harness({ stateFile }, async ({ register, poll, status, clock }) => {
+      await register('codex', 'r-5', 'task-persist');
+      clock.now += 121_000;
+      await poll('cloud-key');
+      assert.equal((await status('codex', 'r-5')).json.reason, 'queue_wait_exceeded');
+    });
+    writeFileSync(waitsFile, '{not json');
+    const lines = [];
+    await harness({ stateFile, log: (l) => lines.push(l) }, async ({ register, status }) => {
+      assert.equal((await register('codex', 'c-1', 'task-persist')).status, 202);
+      assert.equal((await status('codex', 'c-1')).json.status, 'queued');
+    });
+    assert.equal(lines.filter((l) => /queue-waits file corrupt/.test(l)).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('(P2) an alert post in flight at restart is reconciled after reload, not posted twice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-qa-'));
+  const stateFile = join(dir, 'leases.json');
+  const firstQueuedAt = 1_000_000 - 3 * 60_000;
+  // Saved just before the restart: allowance used up, the alert post sent but never confirmed. The pending flag
+  // may or may not have reached the file, so the saved entry shows neither pending nor ambiguous.
+  writeFileSync(`${stateFile}.queue-waits.json`, JSON.stringify([['task-x', {
+    firstQueuedAt, queuedMs: 120_000, touchedAt: 1_000_000 - 60_000, exhaustedAt: 1_000_000 - 60_000,
+    alertedAt: null, alertPending: false, alertAmbiguous: false }]]));
+  try {
+    await harness({ stateFile, maxQueueWaitMs: 120_000 }, async ({ register, posted, ctl }) => {
+      // Paperclip did create the task before the restart.
+      posted.push({ title: 't', description: `x\n\nqueue-alert-key: task-x@${firstQueuedAt}` });
+      assert.equal((await register('codex', 'x-1', 'task-x')).status, 200, 'retry inside the hold fails fast');
+      await settle();
+      assert.ok(ctl.hits.some((h) => h.startsWith('GET ') && h.endsWith('/issues')), 'reconciled first');
+      assert.equal(posted.length, 1, 'no duplicate alert');
+      await register('codex', 'x-2', 'task-x');
+      await settle();
+      assert.equal(posted.length, 1, 'confirmed by reconciliation, so nothing more is raised');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
