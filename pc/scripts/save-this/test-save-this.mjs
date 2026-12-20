@@ -926,10 +926,10 @@ test('auto-file undo resumes when interrupted after restoring but before journal
   assert.ok(!existsSync(ban.to)); assert.ok(!existsSync(archived)); assert.ok(!existsSync(`${ban.to}.tags.json`));
 });
 
-test('safe-write: a folder without hard links is refused, leaving no file and no staging file', () => {
+test('safe-write: a folder without hard links and no safe move is refused, leaving no file and no staging file', () => {
   const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
   const noLink = () => { throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' }); };
-  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink }), e => e.code === 'NO_HARDLINKS');
+  assert.throws(() => publishExclusive(join(dir, 'a.txt'), 'hello', { root: dir, link: noLink, move: null }), e => e.code === 'NO_HARDLINKS');
   assert.deepEqual(readdirSync(dir), []);
 });
 
