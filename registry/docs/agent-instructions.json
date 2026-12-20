@@ -1,0 +1,64 @@
+{
+ "name": "Per-repository agent instructions",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Each system repository's AGENTS.md, which every coding agent reads first.",
+ "maxAgeDays": 60,
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "cloudflare-edge-hub",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "josh-mcp-gateway",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "clinical-rag-mcp",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "outlook-local-mcp",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "zotero-local-mcp",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "cloud-docling-mcp",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "openclaw-pc-integrations",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "openclaw-backups-enc",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "openclaw-hermes-config-backups",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  },
+  {
+   "repo": "hermes-agent",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions"
+  }
+ ]
+}

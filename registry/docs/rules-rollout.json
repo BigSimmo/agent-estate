@@ -1,0 +1,44 @@
+{
+ "name": "Rules rollout to every agent",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "How a rule change reaches every installed copy (PC sync, cloud pull, SOUL.md, canary).",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "RULES-ROLLOUT.md",
+   "kind": "runbook",
+   "watches": [
+    "sync.sh",
+    "rules-rollout.py",
+    "sync-contract.json",
+    "sync_delivery.py"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/cloud-rules-sync.md",
+   "kind": "runbook",
+   "watches": [
+    "cloud",
+    "scripts/cloud-rules-pull.sh"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "MAINTENANCE.md",
+   "kind": "runbook",
+   "watches": [
+    "check-rules-freshness.py",
+    "daily-rules-check.ps1",
+    "adapter-manifest.json"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "remote-copies.md",
+   "kind": "guide"
+  }
+ ]
+}

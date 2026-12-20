@@ -1,0 +1,9 @@
+{
+ "name": "Daily brief and weekly review",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The 07:30 brief, its sources, the weekly review and quiet hours.",
+ "maxAgeDays": 30,
+ "docs": [],
+ "gap": "Only fragments (handbook section 5, routine files). Owner: B13 daily rhythm."
+}

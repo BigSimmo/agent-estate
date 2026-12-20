@@ -1,0 +1,38 @@
+{
+ "name": "Guards and the patient filter",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "What is guarded, the shared patient-detail filter, hooks, pause and emergency stop.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "HOOKS.md",
+   "kind": "guide",
+   "watches": [
+    "hooks-src"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/privacy-tripwire.md",
+   "kind": "runbook",
+   "watches": [
+    "guard-tripwire.ps1"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/agent-pause.md",
+   "kind": "runbook",
+   "watches": [
+    "scripts/agent-pause.mjs"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/public-pr-check.md",
+   "kind": "runbook"
+  }
+ ]
+}

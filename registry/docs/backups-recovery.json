@@ -1,0 +1,42 @@
+{
+ "name": "Backups and recovery",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Where every backup lives, how long it is kept, the restore drill and rollbacks.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "agent-estate",
+   "path": "docs/backup-retention.md",
+   "kind": "guide"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/recovery-runbook.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/w5-monthly-restore-drill.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "pc/scripts/backup-gate/README.md",
+   "kind": "runbook",
+   "watches": [
+    "pc/scripts/backup-gate"
+   ]
+  },
+  {
+   "repo": "clinical-rag-mcp",
+   "path": "ROLLBACK.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "ward-flow-backup",
+   "path": "README.md",
+   "kind": "guide"
+  }
+ ]
+}
