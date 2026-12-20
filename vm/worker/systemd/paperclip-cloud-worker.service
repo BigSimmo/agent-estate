@@ -1,7 +1,9 @@
 [Unit]
 Description=Paperclip cloud worker (hermes-cloud + openclaw-cloud seats only; JOSA-560)
 After=network-online.target paperclip-lease-sidecar.service tailscaled.service
-Wants=network-online.target
+Wants=network-online.target tailscaled.service
+# Never give up restarting: after cutover nothing else claims the cloud seats.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -12,7 +14,7 @@ ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 EnvironmentFile=/etc/paperclip/cloud-worker.env
 ExecStart=/usr/bin/node /opt/paperclip/worker/paperclip-cloud-worker.mjs
 Restart=always
-RestartSec=5
+RestartSec=15
 # Give a running agent time to hand its lease back on stop (the worker releases it on SIGTERM).
 TimeoutStopSec=30
 NoNewPrivileges=true

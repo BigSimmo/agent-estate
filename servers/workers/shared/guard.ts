@@ -213,25 +213,99 @@ export function isToolAllowedForClient(
   return allowed.includes("*") || allowed.includes(tool);
 }
 
-function resolveClientIdentity(
+/**
+ * Maps an authenticated Cloudflare Access identity (service-token `common_name`,
+ * i.e. "<client_id>.access", or a human email) to the ONE client profile it may use.
+ * Keys are lower-case. Unmapped service-token identities are rejected (fail closed).
+ *
+ * TODO(owner): populate with the real Access service-token client ids once the owner
+ * supplies them (deploying this guard without the real map makes every service token
+ * return 403). Do not invent names. Example shape only:
+ *   "<service-token-client-id>.access": "hermes-cloud",
+ */
+export const SERVICE_TOKEN_PROFILES: Readonly<Record<string, string>> = {};
+
+export type ClientResolution =
+  | { ok: true; profile: string }
+  | { ok: false; error: string; client?: string };
+
+function allowedSet(
+  profile: string,
+  allowlists: Record<string, readonly string[]>,
+): readonly string[] {
+  return allowlists[profile] ?? [];
+}
+
+/** True when every tool `candidate` may call is also callable by `required`. */
+function isEqualOrLowerProfile(
+  candidate: string,
+  required: string,
+  allowlists: Record<string, readonly string[]>,
+): boolean {
+  if (candidate === required) {
+    return true;
+  }
+  const req = allowedSet(required, allowlists);
+  if (req.includes("*")) {
+    return true;
+  }
+  const cand = allowedSet(candidate, allowlists);
+  return !cand.includes("*") && cand.every((tool) => req.includes(tool));
+}
+
+/**
+ * The required profile comes ONLY from the authenticated Access claims. The
+ * caller-supplied X-Portal-Client / X-Edge-Client-Id header may only narrow it
+ * to an equal-or-lower profile; it can never raise privileges.
+ */
+export function resolveClientProfile(
   request: Request,
   claims: AccessJwtClaims,
-): string | null {
-  const headerClient =
+  allowlists: Record<string, readonly string[]> = CLIENT_ALLOWLISTS,
+  identityProfiles: Readonly<Record<string, string>> = SERVICE_TOKEN_PROFILES,
+): ClientResolution {
+  const identities = [claims.common_name, claims.email]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+
+  let required: string | null = null;
+  for (const id of identities) {
+    if (Object.hasOwn(identityProfiles, id)) {
+      required = identityProfiles[id].trim().toLowerCase();
+      break;
+    }
+  }
+  if (required === null) {
+    const cn =
+      typeof claims.common_name === "string"
+        ? claims.common_name.trim().toLowerCase()
+        : "";
+    // Service tokens ("<client_id>.access") must be explicitly mapped.
+    if (cn && !cn.endsWith(".access")) {
+      required = cn.startsWith("mcp-portal-") ? cn.slice("mcp-portal-".length) : cn;
+    }
+  }
+  if (required === null) {
+    return { ok: false, error: "unmapped_access_identity" };
+  }
+  if (!Object.hasOwn(allowlists, required)) {
+    return { ok: false, error: "unknown_client_profile", client: required };
+  }
+
+  const headerRaw =
     request.headers.get("X-Portal-Client") ??
     request.headers.get("X-Edge-Client-Id");
-  if (headerClient !== null) {
-    return headerClient.trim().toLowerCase();
+  if (headerRaw === null) {
+    return { ok: true, profile: required };
   }
-  if (typeof claims.common_name === "string" && claims.common_name.trim()) {
-    const cn = claims.common_name.trim().toLowerCase();
-    // Cloudflare Access service tokens populate common_name with "<client_id>.access"
-    if (cn.endsWith(".access")) {
-      return null;
-    }
-    return cn.startsWith("mcp-portal-") ? cn.slice("mcp-portal-".length) : cn;
+  const header = headerRaw.trim().toLowerCase();
+  if (!Object.hasOwn(allowlists, header)) {
+    return { ok: false, error: "unknown_client_profile", client: header };
   }
-  return null;
+  if (!isEqualOrLowerProfile(header, required, allowlists)) {
+    return { ok: false, error: "client_profile_escalation", client: header };
+  }
+  return { ok: true, profile: header };
 }
 
 export async function guardMcpRequest(
@@ -241,6 +315,7 @@ export async function guardMcpRequest(
     serviceName: string;
     registeredTools: readonly string[];
     allowlists?: Record<string, readonly string[]>;
+    identityProfiles?: Readonly<Record<string, string>>;
   },
 ): Promise<Response | null> {
   const url = new URL(request.url);
@@ -262,16 +337,19 @@ export async function guardMcpRequest(
 
   if (request.method === "POST") {
     const allowlists = options.allowlists ?? CLIENT_ALLOWLISTS;
-    const clientIdentity = resolveClientIdentity(request, access.claims);
-    if (
-      clientIdentity !== null &&
-      !Object.hasOwn(allowlists, clientIdentity)
-    ) {
+    const resolved = resolveClientProfile(
+      request,
+      access.claims,
+      allowlists,
+      options.identityProfiles,
+    );
+    if (!resolved.ok) {
       return Response.json(
-        { error: "unknown_client_profile", client: clientIdentity },
+        { error: resolved.error, client: resolved.client },
         { status: 403 },
       );
     }
+    const clientIdentity = resolved.profile;
 
     let body: unknown = null;
     try {
@@ -320,7 +398,6 @@ export async function guardMcpRequest(
         );
       }
       if (
-        clientIdentity !== null &&
         !isToolAllowedForClient(
           clientIdentity,
           toolName,

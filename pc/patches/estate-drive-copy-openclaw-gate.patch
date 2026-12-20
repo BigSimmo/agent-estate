@@ -1,0 +1,16 @@
+--- a/estate-drive-copy.sh
++++ b/estate-drive-copy.sh
+@@ -124 +124,5 @@
++source "$(dirname -- "${BASH_SOURCE[0]}")/openclaw-drive-gate.sh" || fail "OpenClaw Cloud Drive gate is unavailable"
++OCE="$(openclaw_weekly_archive /d/Standalone/openclaw-cloud-backup "$(date +%s)")" ||
++  fail "current weekly OpenClaw Cloud archive or checksum is missing"
++
+ # --- pick sources (newest of each) ---
+@@ -133,3 +137,2 @@
+ PCDB="$(ls -1t /c/Users/joshs/.paperclip/instances/default/data/backups/paperclip-*.sql.gz 2>/dev/null | head -1 || true)"
+-OCE="$(ls -1t /d/Standalone/openclaw-cloud-backup/openclaw-cloud-*.enc 2>/dev/null | head -1 || true)"
+ KITDIR=/d/Temp/estate-drive-kit; mkdir -p "$KITDIR"; KIT="$KITDIR/estate-backup-kit-$DAY.tar.gz"
+@@ -340,2 +343,3 @@
+   fi
++  require_openclaw_drive_verification "$remote_verified"
+   log "PASS files=$ok dest=$OUT remote_cloud_verified=$remote_verified"

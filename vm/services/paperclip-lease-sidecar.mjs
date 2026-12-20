@@ -26,21 +26,32 @@ const DEFAULT_PAPERCLIP_HOST = '127.0.0.1';
 const DEFAULT_PAPERCLIP_PORT = 3101;
 const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
-// Allow a second minute of polling on the same registration, never a second dispatch.
-const DEFAULT_QUEUE_TTL_MS = 120_000;
+// How long one registration may wait for a PC slot (never a second dispatch). 20 Dec: 2 min was shorter than a
+// typical job, so with both PC slots busy most waiting runs expired and retried (11 in 3 min). Capped by maxQueueMs.
+const envMs = (name, fallback) => {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v >= 1000 ? v : fallback;
+};
+const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+// The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
+// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
+// the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const adoptBinding = (lease) => sha(JSON.stringify(['adopt-v1', lease.runId, lease.agentId, lease.agentSlug, lease.issueId]));
 const QUEUE_UNCLAIMED = {
   status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
   summary: 'queue_unclaimed: worker unavailable before claim',
 };
 // JOSA-996: a task whose runs have waited this long in total for a worker raises one Paperclip task and its
 // further runs fail fast for QUEUE_ALERT_HOLD_MS instead of queueing again.
-const DEFAULT_MAX_QUEUE_WAIT_MS = 10 * 60_000;
+// Total queued time per task across retries before the one alert and the fail-fast hold (was 10 min).
+const DEFAULT_MAX_QUEUE_WAIT_MS = envMs('PAPERCLIP_MAX_QUEUE_WAIT_MS', 30 * 60_000);
 const DEFAULT_QUEUE_ALERT_HOLD_MS = 30 * 60_000;
 const QUEUE_WAIT_EXCEEDED = {
   status: 'failed', exitCode: 75, reason: 'queue_wait_exceeded',
@@ -129,7 +140,7 @@ function readJsonBody(req, timeoutMs, signal) {
   });
 }
 
-function requestJson(host, port, method, reqPath, headers, body, signal) {
+function requestJson(host, port, method, reqPath, headers, body, signal, socketTimeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
     const reqHeaders = { ...headers };
@@ -155,7 +166,7 @@ function requestJson(host, port, method, reqPath, headers, body, signal) {
         });
       },
     );
-    req.setTimeout(5000, () => req.destroy(new Error('board request timed out')));
+    req.setTimeout(socketTimeoutMs, () => req.destroy(new Error('board request timed out')));
     req.on('error', reject);
     if (payload !== null) req.write(payload);
     req.end();
@@ -301,6 +312,13 @@ export class LeaseStore {
       } else if (version !== 1) throw new Error('invalid remote run ledger version');
       const identity = db.prepare('SELECT id FROM ledger_identity').get()?.id;
       if (!isDigest(identity) || (marked && marked !== identity)) throw new Error('remote run ledger mismatch');
+      // Adoptable leased runs (restart without killing running jobs). Added without a user_version bump so an
+      // older binary still opens the ledger and simply ignores this table (it then fences the leases, as before).
+      // Keyed by sha256(runId); holds the run-token hash only, never the token or the run's env. Agent and issue
+      // identity stay in the JSON lease; the row keeps only a digest binding them, so no raw text enters SQLite.
+      db.exec(`CREATE TABLE IF NOT EXISTS adoptable_runs (id TEXT PRIMARY KEY, leaseId TEXT NOT NULL,
+        tokenHash TEXT NOT NULL, binding TEXT NOT NULL, timeoutMs INTEGER NOT NULL, deadlineAt INTEGER NOT NULL)
+        WITHOUT ROWID, STRICT`);
       const lookup = db.prepare('SELECT tokenHash, status, exitCode, outcomeKind FROM runs WHERE id = ?');
       if (legacyFences.size) {
         const migrate = db.prepare('INSERT OR IGNORE INTO runs VALUES (?, ?, ?, ?, ?)');
@@ -320,6 +338,9 @@ export class LeaseStore {
           SELECT ? WHERE (SELECT count(*) FROM runs) < ? ON CONFLICT(id) DO NOTHING`),
         finish: db.prepare(`UPDATE runs SET tokenHash = ?, status = ?, exitCode = ?, outcomeKind = ?
           WHERE id = ? AND status IS NULL`),
+        saveAdopt: db.prepare('INSERT OR REPLACE INTO adoptable_runs VALUES (?, ?, ?, ?, ?, ?)'),
+        dropAdopt: db.prepare('DELETE FROM adoptable_runs WHERE id = ?'),
+        listAdopt: db.prepare('SELECT * FROM adoptable_runs'),
       };
       return this.runLedger;
     } catch {
@@ -349,10 +370,32 @@ export class LeaseStore {
 
   finishRemoteRun(rec, status, exitCode, outcomeKind) {
     try {
-      return this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
+      const done = this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
+      if (done) this.dropAdoptable(sha(rec.runId));
+      return done;
     } catch {
       return false;
     }
+  }
+
+  // A leased remote run a restarted sidecar may adopt. Best effort: a missing row only means the run is fenced
+  // on restart (the pre-adoption behaviour). Boot re-validates every row against the lease and the ledger.
+  saveAdoptable(rec, lease) {
+    try {
+      this.openRunLedger().saveAdopt.run(sha(rec.runId), lease.leaseId, rec.tokenHash, adoptBinding(lease),
+        lease.timeoutMs, lease.deadlineAt);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  dropAdoptable(key) {
+    try { this.runLedger?.dropAdopt.run(key); } catch { /* boot validation still refuses a stale row */ }
+  }
+
+  listAdoptable() {
+    try { return this.runLedger?.listAdopt.all() ?? []; } catch { return []; }
   }
 
   getActiveLeases(now = Date.now()) {
@@ -405,6 +448,7 @@ export class LeaseStore {
         this.state.activeLeases[leaseId] = existing;
         throw err;
       }
+      if (stateId(existing.runId)) this.dropAdoptable(sha(existing.runId));
       this.recentRemoteRevocations.set(leaseId, revocation);
       if (this.recentRemoteRevocations.size > MAX_REMOTE_RUNS) {
         this.recentRemoteRevocations.delete(this.recentRemoteRevocations.keys().next().value);
@@ -421,6 +465,7 @@ export class LeaseStore {
     if (existing) {
       delete this.state.activeLeases[leaseId];
       this.persist();
+      if (existing.kind === 'remote_run' && stateId(existing.runId)) this.dropAdoptable(sha(existing.runId));
     }
     return existing || null;
   }
@@ -435,6 +480,25 @@ export class LeaseStore {
     this.persist();
     return lease;
   }
+}
+
+// Fingerprints of the project's code repositories (primary and other workspaces). Jobs sharing a repo run one at
+// a time; a shared plain folder does not serialise (one per task and one per repo, as decided 20 Dec), as before
+// the first-time upgrade. Never stores a URL or path. folderUnknown when the project could not be read.
+// Paperclip tasks created without a project carry projectId null. They share one known default bucket, counted
+// against the per-project cap like any project, so they are offered instead of waiting until queue_unclaimed.
+export const NO_PROJECT_BUCKET = 'no-project';
+
+export function workspaceResources(project, issue = null) {
+  const src = project || issue?.project || null;
+  if (!src || typeof src !== 'object') return { resources: [], folderUnknown: true };
+  const out = new Set();
+  const repos = [src.primaryWorkspace?.repoUrl, ...(Array.isArray(src.workspaces) ? src.workspaces.map((w) => w?.repoUrl) : [])];
+  for (const r of repos) {
+    const repo = typeof r === 'string' ? r.trim().replace(/\.git\/?$|\/+$/i, '').toLowerCase() : '';
+    if (repo) out.add(sha(repo));
+  }
+  return { resources: [...out], folderUnknown: !project };
 }
 
 export function createLeaseSidecarServer(userOptions = {}) {
@@ -458,8 +522,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
     maxRemoteRunFences: Math.min(userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES, MAX_REMOTE_RUN_FENCES),
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
-    queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? Infinity),
+    queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
+      (Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) > 0
+        ? Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) : DEFAULT_UPSTREAM_TIMEOUT_MS),
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -472,7 +539,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // the PC worker no longer takes them. Setting it back to 1 is the whole rollback.
     pcClaimsCloudAgents:
       userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
-    maxPcGlobalWip: userOptions.maxPcGlobalWip ?? 2,
+    // PC jobs at once across all PC agents. Env PAPERCLIP_PC_GLOBAL_WIP (whole number >= 1) overrides the default
+    // of 2, so the limit can match the PC worker's own slot count without a code change.
+    maxPcGlobalWip: userOptions.maxPcGlobalWip ??
+      (Number.isInteger(Number(process.env.PAPERCLIP_PC_GLOBAL_WIP)) && Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) >= 1
+        ? Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) : 2),
     // JOSA-996 (interim until the JOSA-925 cutover): cloud-to-cloud runs claimed by a PC worker do not count
     // against, or wait for, the PC slots above. They have their own small cap instead.
     maxCloudLaneWip: userOptions.maxCloudLaneWip ?? Number(process.env.PAPERCLIP_CLOUD_LANE_WIP || 2),
@@ -480,14 +551,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
     queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
     maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
-    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
+    // openclaw-local jobs at once. Env PAPERCLIP_OPENCLAW_LOCAL_WIP (whole number >= 1) overrides the default of 1.
+    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ??
+      (Number.isInteger(Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP)) && Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) >= 1
+        ? Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) : 1),
     maxRepoWip: userOptions.maxRepoWip ?? 1,
+    candidateRecheckMs: userOptions.candidateRecheckMs ?? 5000,
+    // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
+    // independent tasks, so allow two at once by default. Repo (one per checkout) and issue (one per task)
+    // limits still apply on their own.
+    maxProjectWip: userOptions.maxProjectWip ?? (Number(process.env.PAPERCLIP_PROJECT_WIP) > 0 ? Number(process.env.PAPERCLIP_PROJECT_WIP) : 2),
     nowFn: userOptions.nowFn ?? (() => Date.now()),
     // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
     // shim), the shim registers it here, and the PC worker executes it with that run's identity.
     // When on, the sidecar no longer self-claims todo issues (the server's run owns the checkout).
     remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
     verifyRunToken: userOptions.verifyRunToken ?? null,
+    log: userOptions.log ?? ((line) => console.log(line)),
+    skipLogIntervalMs: userOptions.skipLogIntervalMs ?? 60_000,
+    queueWaitsFlushMs: userOptions.queueWaitsFlushMs ?? 5000,
   };
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
   const preferRecovery = new Set();
@@ -498,6 +580,80 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // queuedMs is the time the task's runs spent *queued* (gaps between attempts do not count); alertedAt is set
   // only once Paperclip confirmed the alert task, alertPending/alertAmbiguous track an unconfirmed post.
   const queueWaits = new Map();
+  // Skip reasons for queued remote runs left unclaimed by a scan. Counts only (no ids); logged at most once per window.
+  let skipWindow = {};
+  let lastSkipLogAt = 0;
+  let lastSkipReasons = { at: null, counts: {} };
+  let scanSkips = {};
+  const noteSkip = (reason) => {
+    scanSkips[reason] = (scanSkips[reason] || 0) + 1;
+    skipWindow[reason] = (skipWindow[reason] || 0) + 1;
+  };
+  function emitSkipSummary(now = opts.nowFn()) {
+    if (Object.keys(scanSkips).length) lastSkipReasons = { at: now, counts: { ...scanSkips } };
+    scanSkips = {};
+    if (!Object.keys(skipWindow).length || now - lastSkipLogAt < opts.skipLogIntervalMs) return;
+    lastSkipLogAt = now;
+    const queued = [...remoteRuns.values()].filter((r) => r.status === 'queued').length;
+    const activePc = Object.values(store.state.activeLeases)
+      .filter((l) => (l.workerProfile || 'pc') === 'pc' && !opts.cloudAgents.has(l.agentSlug)).length;
+    const counts = skipWindow;
+    skipWindow = {};
+    try {
+      opts.log(`[sidecar] unclaimed queued=${queued} reasons=${JSON.stringify(counts).replace(/"/g, '')} activePc=${activePc}/${opts.maxPcGlobalWip}`);
+    } catch { /* logging must never break a scan */ }
+  }
+  // Queue budgets survive a restart: a small JSON file beside the state file, written at most every 5 s on change.
+  const queueWaitsFile = opts.stateFile?.trim() ? `${opts.stateFile}.queue-waits.json` : null;
+  let queueWaitsWritten = null;
+  let queueWaitsLastWriteAt = 0;
+  let queueWaitsTimer = null;
+  function flushQueueWaits() {
+    clearTimeout(queueWaitsTimer);
+    queueWaitsTimer = null;
+    if (!queueWaitsFile) return;
+    const body = JSON.stringify([...queueWaits]);
+    if (body === queueWaitsWritten) return;
+    try {
+      const tmp = `${queueWaitsFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, body);
+      renameSync(tmp, queueWaitsFile);
+      queueWaitsWritten = body;
+      queueWaitsLastWriteAt = Date.now();
+    } catch (err) {
+      opts.log(`[sidecar] queue-waits write failed: ${err.code || 'error'}`);
+    }
+  }
+  function persistQueueWaits() {
+    if (!queueWaitsFile || queueWaitsTimer) return;
+    const wait = opts.queueWaitsFlushMs - (Date.now() - queueWaitsLastWriteAt);
+    if (wait <= 0) return flushQueueWaits();
+    queueWaitsTimer = setTimeout(flushQueueWaits, wait);
+    queueWaitsTimer.unref?.();
+  }
+  function loadQueueWaits() {
+    if (!queueWaitsFile) return;
+    let raw;
+    try { raw = readFileSync(queueWaitsFile, 'utf8'); } catch (err) {
+      if (err.code !== 'ENOENT') opts.log('[sidecar] queue-waits file unreadable; starting empty');
+      return;
+    }
+    try {
+      const entries = JSON.parse(raw);
+      if (!Array.isArray(entries)) throw new Error('shape');
+      for (const [key, w] of entries) {
+        if (typeof key !== 'string' || !w || typeof w.firstQueuedAt !== 'number' || typeof w.queuedMs !== 'number') continue;
+        // An unconfirmed alert post did not survive the restart. Paperclip may already have created the task,
+        // and a pending flag may not have reached this (throttled) file, so any unconfirmed wait that had used up
+        // its allowance is treated as ambiguous: the next attempt reconciles against the issue list before posting.
+        const unconfirmed = w.alertedAt == null && (w.alertPending === true || w.exhaustedAt != null);
+        queueWaits.set(key, { ...w, alertPending: false, alertAmbiguous: w.alertAmbiguous === true || unconfirmed });
+      }
+      queueWaitsWritten = raw;
+    } catch {
+      opts.log('[sidecar] queue-waits file corrupt; starting empty');
+    }
+  }
   const shutdown = new AbortController();
   let pollFence = new AbortController();
   const terminalRunStatuses = new Set(['done', 'failed', 'cancelled']);
@@ -518,6 +674,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // When the allowance ran out: the fail-fast hold runs from here if the alert is never confirmed.
     if (rec.queueWait.queuedMs >= opts.maxQueueWaitMs) rec.queueWait.exhaustedAt ??= end;
     rec.queuedAt = null;
+    persistQueueWaits();
   }
 
   function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
@@ -536,7 +693,40 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const last = Math.max(w.alertedAt ?? 0, w.touchedAt ?? w.firstQueuedAt);
       if (now - last > opts.queueAlertHoldMs + opts.maxQueueWaitMs) queueWaits.delete(key);
     }
+    persistQueueWaits();
   }
+  loadQueueWaits();
+  pruneQueueWaits(opts.nowFn());
+
+  // Adopt on boot: a restart keeps running remote jobs alive instead of failing them as lease_lost. Only a run
+  // whose lease is still live (unexpired, inside its deadline), whose saved record matches that lease, and whose
+  // ledger row is not terminal is rebuilt, as 'leased' with no env. The run id stays admitted in the ledger, so it
+  // cannot be registered or claimed a second time. Anything else keeps the fence-and-settle path. Queued runs
+  // were never persisted and stay fenced, as before.
+  let adoptedRuns = 0;
+  (function adoptLeasedRuns(now = opts.nowFn()) {
+    const rows = store.listAdoptable();
+    if (!rows.length) return;
+    const estopActive = readEstop(opts.estopFile).active;
+    for (const row of rows) {
+      const lease = store.getLease(row.leaseId);
+      let saved;
+      try { saved = isDigest(row.id) ? store.findRemoteRun(row.id) : undefined; } catch { saved = undefined; }
+      const adopt = !estopActive && lease?.kind === 'remote_run' && stateId(lease.runId) && sha(lease.runId) === row.id &&
+        adoptBinding(lease) === row.binding && lease.timeoutMs === row.timeoutMs && lease.deadlineAt === row.deadlineAt && isDigest(row.tokenHash) &&
+        saved && saved.status == null && lease.expiresAt > now && now < lease.deadlineAt &&
+        !remoteRuns.has(lease.runId) && remoteRuns.size < opts.maxRemoteRuns;
+      if (!adopt) { store.dropAdoptable(row.id); continue; }
+      remoteRuns.set(lease.runId, {
+        runId: lease.runId, agentId: lease.agentId, agentSlug: lease.agentSlug, issueId: lease.issueId,
+        tokenHash: row.tokenHash, status: 'leased', leaseId: lease.leaseId, exitCode: null, summary: '',
+        timeoutMs: lease.timeoutMs, queuedAt: null, queueWait: null, queueDeadline: null,
+        queueFence: new AbortController(), adopted: true, adoptSaved: true, updatedAt: now,
+      });
+      adoptedRuns++;
+    }
+    if (adoptedRuns) opts.log(`[sidecar] adopted ${adoptedRuns} leased remote run(s) after restart`);
+  })();
 
   // Raise exactly one task per held queue wait. The hold (alertedAt) starts only when Paperclip confirms the
   // task; a failed post leaves it unset so the next attempt retries, and an ambiguous outcome (timeout, reset,
@@ -545,6 +735,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     const w = queueWaits.get(queueKey(rec));
     if (!w || w.alertedAt != null || w.alertPending) return;
     w.alertPending = true;
+    persistQueueWaits();
     const minutes = Math.round(waitedMs / 60_000);
     const marker = `queue-alert-key: ${queueKey(rec)}@${w.firstQueuedAt}`;
     const body = {
@@ -559,7 +750,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       priority: 'high',
     };
     const base = `/api/companies/${encodeURIComponent(opts.companyId)}/issues`;
-    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; };
+    const confirm = () => { w.alertedAt = opts.nowFn(); w.alertAmbiguous = false; persistQueueWaits(); };
     (async () => {
       if (w.alertAmbiguous) {
         const found = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET',
@@ -574,10 +765,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
           { ...automationHeaders(), 'content-type': 'application/json' }, body);
       } catch (e) {
         w.alertAmbiguous = true; // the request may have been processed before the connection failed
+        persistQueueWaits();
         throw e;
       }
       if (r && r.statusCode < 300) return confirm();
-      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) w.alertAmbiguous = true;
+      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) { w.alertAmbiguous = true; persistQueueWaits(); }
       throw new Error(`HTTP ${r?.statusCode}`);
     })()
       .catch((e) => process.stderr.write(`[lease-sidecar] queue alert not confirmed, will retry on the next attempt (${e?.message || 'request failed'})\n`))
@@ -622,6 +814,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
     try {
       return store.revokeLease(leaseId, reason);
     } finally {
+      // No live record (a restart could not adopt the run: no adoptable record, lease expired or past its
+      // deadline, or ESTOP): settle the ledger row so drain readiness does not count it forever.
+      if (!shutdown.signal.aborted && lease?.kind === 'remote_run' && !rec) settleLostRemoteRun(lease.runId);
       if (!shutdown.signal.aborted && rec?.status === 'leased' && rec.leaseId === leaseId) {
         stopRun(rec, 'failed', 1, 'lease_lost');
         archiveRun(rec);
@@ -629,7 +824,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
-  // A remote run whose live record is gone (a restart dropped it) still needs a terminal
+  // A remote run whose live record is gone (a restart did not adopt it) still needs a terminal
   // disposition, so the outcome is never lost and the run id stays fenced.
   function settleLostRemoteRun(runId) {
     if (!runId) return false;
@@ -654,9 +849,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
+  // Lock-held claim reads keep the short limit so one slow read cannot stall the claim loop; only the registration
+  // token check (outside the claim lock) passes the longer upstreamTimeoutMs.
+  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal,
+    timeoutMs = opts.requestTimeoutMs) {
     return requestJson(host, port, method, reqPath, headers, body,
-      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(opts.requestTimeoutMs)]));
+      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(timeoutMs)]), timeoutMs);
   }
 
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
@@ -869,6 +1067,29 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return { ok: false, reason: 'wip_openclaw_local_limit' };
       }
     }
+    if (candidate.workspaceKnown) {
+      // Remote runs know the project's repo and every folder the PC adapter might run in (`resources`,
+      // fingerprints only). Jobs sharing any of them run one at a time, across projects too. A job beside an older
+      // todo/wakeup/reconciled lease in the same project (folder unknown) waits, and so does any job whose project
+      // could not be read. Otherwise up to maxProjectWip jobs from one project run at once.
+      const sameProject = candidate.projectId ? active.filter((l) => l.projectId === candidate.projectId) : [];
+      if (sameProject.some((l) => l.kind !== 'remote_run' || l.folderUnknown || !Array.isArray(l.resources))) {
+        return { ok: false, reason: 'wip_repo_limit' };
+      }
+      if (candidate.folderUnknown && sameProject.length) return { ok: false, reason: 'wip_project_limit' };
+      const mineRes = new Set(candidate.resources || []);
+      if (mineRes.size) {
+        const shared = active.filter((l) => Array.isArray(l.resources) ? l.resources.some((r) => mineRes.has(r))
+          : l.repo != null && mineRes.has(l.repo)).length;
+        if (shared >= opts.maxRepoWip) return { ok: false, reason: 'wip_repo_limit' };
+      }
+      if (sameProject.length >= opts.maxProjectWip) return { ok: false, reason: 'wip_project_limit' };
+      return { ok: true };
+    }
+    // Todo/wakeup candidates do not know the folder: any remote lease in the same project blocks them.
+    if (candidate.projectId && active.some((l) => l.kind === 'remote_run' && l.projectId === candidate.projectId)) {
+      return { ok: false, reason: 'wip_repo_limit' };
+    }
     const repoKey = candidate.repo || candidate.projectId || null;
     if (repoKey) {
       const repoCount = active.filter((l) => (l.repo || l.projectId) === repoKey).length;
@@ -1031,39 +1252,73 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const lane = `${profile}:${agentFilterSlug || '*'}`;
       const recovery = rec => rec.env?.PAPERCLIP_WAKE_REASON === 'issue_recovery_action_restored';
       const rank = rec => Number(recovery(rec) !== preferRecovery.has(lane));
+      // One roster read per scan, not one per queued run (20 Dec: per-run re-reads of agents, runs and issues
+      // multiplied Paperclip load ~15x while runs were queueing).
+      let roster;
+      scanSkips = {};
+      const projectReads = new Map(); // One project read per scan per project, not per queued run.
       for (const rec of [...remoteRuns.values()].sort((a,b) => rank(a) - rank(b))) {
         checkPoll();
         expireQueued(rec, opts.nowFn());
         if (rec.status !== 'queued') continue;
+        // A run whose board state was not ready is re-read at most every candidateRecheckMs.
+        if (rec.notReadyUntil && opts.nowFn() < rec.notReadyUntil) { noteSkip('board_not_ready'); continue; }
         if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
         if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
         if (rec.agentSlug === 'claude-desktop') continue;
-        if (!canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile).ok) continue;
+        const preWip = canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile);
+        if (!preWip.ok) { noteSkip(preWip.reason); continue; }
         const lookupSignal = AbortSignal.any([signal, rec.queueFence.signal]);
-        const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`, lookupSignal);
-        const roster = Array.isArray(agents) ? agents : agents?.agents;
+        if (roster === undefined) {
+          const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`, signal);
+          roster = Array.isArray(agents) ? agents : agents?.agents ?? null;
+          checkPoll();
+        }
         const agent = Array.isArray(roster) && roster.find(a => a.id === rec.agentId);
-        if (!agent || !['running','idle','active'].includes(agent.status)) continue;
+        // 'error' is allowed: Paperclip marks an agent 'error' after one failed run but still queues its next
+        // run, and refusing it here kept the agent stuck (each unclaimed run failed again). Paused, terminated
+        // and pending-approval agents stay skipped.
+        if (!agent || !['running','idle','active','error'].includes(agent.status)) { noteSkip('agent_not_ready'); continue; }
         checkPoll();
         if (rec.status !== 'queued') continue;
         const candidate = { ...rec, env: { ...rec.env } };
         const issue = await remoteCandidate(candidate, lookupSignal);
         checkPoll();
-        if (!issue?.projectId) continue;
+        // An unreadable issue, or one with no projectId key at all, is malformed: fail closed. An explicit
+        // projectId null is a real project-less task and goes to the NO_PROJECT_BUCKET.
+        const noProject = !!issue && typeof issue === 'object' && issue.projectId === null;
+        if (!noProject && !issue?.projectId) {
+          rec.notReadyUntil = opts.nowFn() + opts.candidateRecheckMs;
+          noteSkip('board_not_ready');
+          continue;
+        }
+        const projectId = noProject ? NO_PROJECT_BUCKET : issue.projectId;
+        // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
+        let project = null;
+        if (!noProject) {
+          project = projectReads.get(projectId);
+          if (project === undefined) {
+            project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
+            projectReads.set(projectId, project ?? null);
+          }
+        }
+        checkPoll();
         const claimedAt = opts.nowFn();
         expireQueued(rec, claimedAt);
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
-        const projectId = issue.projectId;
-        const repo = issue.project?.primaryWorkspace?.repoUrl?.replace(/\.git\/?$|\/$/i, '').toLowerCase();
-        // Store a stable resource fingerprint, never a remote URL or environment.
-        const resource = repo ? sha(repo) : null;
-        if (store.hasActiveIssueLease(issue.id, claimedAt) ||
-            store.getActiveLeases(claimedAt).some(l => l.projectId === projectId) ||
-            !canClaimUnderWip({projectId, repo:resource, targetAgentSlug:rec.agentSlug}, agentFilterSlug, claimedAt, profile).ok) continue;
+        const ws = workspaceResources(project && typeof project === 'object' ? project : null, issue);
+        const resources = ws.resources;
+        // No project means no project folder to fail to read: the bucket's own cap applies, not the unknown-folder rule.
+        const folderUnknown = noProject ? false : ws.folderUnknown;
+        if (store.hasActiveIssueLease(issue.id, claimedAt)) { noteSkip('issue_lease_held'); continue; }
+        const fullWip = canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
+          agentFilterSlug, claimedAt, profile);
+        if (!fullWip.ok) { noteSkip(fullWip.reason); continue; }
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,
-          agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resource,
+          agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resources[0] ?? null,
+          resources, folderUnknown,
           status:issue.status, kind:'remote_run', wakeupId:null, claimedAt, lastHeartbeatAt:claimedAt,
           deadlineAt:claimedAt + timeoutMs, expiresAt:claimedAt + Math.min(opts.ttlMs, timeoutMs),
           heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs, workerProfile:profile,
@@ -1071,16 +1326,30 @@ export function createLeaseSidecarServer(userOptions = {}) {
         store.addLease(lease);
         queueWaits.delete(queueKey(rec));
         if (rec.issueId !== issue.id) queueWaits.delete(issue.id);
+        persistQueueWaits();
         Object.assign(rec, { issueId:issue.id, status:'leased', leaseId:lease.leaseId, updatedAt:claimedAt });
+        // The slim restart record is saved on the worker's first heartbeat, not here: a heartbeat proves the worker
+        // holds the lease, so a crash between grant and hand-off never leaves an adopted run nobody is running.
+        // Until then the run counts in unadoptableRuns and a restart fences it (the pre-adoption behaviour).
+        rec.adoptSaved = false;
         clearTimeout(rec.queueTimer);
         if (recovery(rec)) preferRecovery.delete(lane);
         else preferRecovery.add(lane);
         delete rec.env;
         candidate.env.PAPERCLIP_TASK_ID = issue.id;
+        emitSkipSummary();
         return { ok:true, lease:{...lease, runEnv:candidate.env}, issue };
       }
+      emitSkipSummary();
       // The cloud worker only runs server-created remote runs; it never self-claims todo/in_review issues.
       if (opts.remoteRunsOnly || scope.remoteOnly) return { ok: true, lease: null, issue: null };
+      // No PC slot free (and no cloud lane seat a PC scan could use): the todo/wakeup reads could not lead to a claim.
+      if (profile === 'pc' && !scope.agents) {
+        const full = (slug) => canClaimUnderWip({ targetAgentSlug: slug }, agentFilterSlug, now, profile).reason;
+        const cloudSlug = [...opts.cloudAgents][0];
+        const cloudBlocked = agentFilterSlug ? !opts.cloudAgents.has(agentFilterSlug) : !cloudSlug || full(cloudSlug) === 'wip_cloud_lane_limit';
+        if (cloudBlocked && full(undefined) === 'wip_pc_global_limit') return { ok: true, lease: null, issue: null };
+      }
       const candidates = await fetchCandidates(agentFilterSlug, signal);
       const attemptedIssues = new Set();
       for (const cand of candidates) {
@@ -1259,7 +1528,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const ident = await (opts.verifyRunToken
               ? opts.verifyRunToken(token, runId)
               : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
-                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
+                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
+                  opts.upstreamTimeoutMs).then((r) =>
                   r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
             if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
             await refreshAgentRoster().catch(() => {});
@@ -1312,6 +1582,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             if (!wait || (heldSince != null && queuedAt - heldSince >= opts.queueAlertHoldMs)) {
               wait = { firstQueuedAt: queuedAt, queuedMs: 0, touchedAt: queuedAt, exhaustedAt: null, alertedAt: null, alertPending: false, alertAmbiguous: false };
               queueWaits.set(waitKey, wait);
+              persistQueueWaits();
             }
             const rec = {
               runId, agentId: ident.agentId, agentSlug,
@@ -1387,7 +1658,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           }
           requireDurableOutcome(rec);
           const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
-          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => unservedTerminal.delete(rec.runId));
+          if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); });
           return sendJson(res, 200, out);
         }
         return sendJson(res, 405, { error: 'method_not_allowed' });
@@ -1426,10 +1697,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (method === 'GET' && pathname === '/worker-leases/drain-readiness') {
         const counts = { queued: 0, running: 0, terminalUncollected: unservedTerminal.size,
           activeLeases: Object.keys(store.state.activeLeases).length,
-          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow) };
+          unknownRuns: Object.keys(store.state.legacyClaimHolds).length + Number(unservedOverflow),
+          // Leased runs whose adoptable record was not saved: a restart would fence them, so they block a restart.
+          unadoptableRuns: 0 };
         for (const rec of remoteRuns.values()) {
           if (rec.status === 'queued') counts.queued++;
-          else if (rec.status === 'leased') counts.running++;
+          else if (rec.status === 'leased') { counts.running++; if (rec.adoptSaved !== true) counts.unadoptableRuns++; }
           else counts.unknownRuns++; // Includes terminal runs whose durable write has not completed.
         }
         try {
@@ -1439,7 +1712,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const bootReconciliationPending = bootPending();
         res.setHeader('Cache-Control', 'no-store');
         return sendJson(res, 200, {
-          ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts,
+          ok: true, admission: 'unknown', inFlightAdmissions, bootReconciliationPending, ...counts, adoptedRuns,
+          lastSkipReasons: { ...lastSkipReasons, counts: { ...lastSkipReasons.counts } },
           sidecarIdle: inFlightAdmissions === 0 && !bootReconciliationPending && Object.values(counts).every((n) => n === 0),
         });
       }
@@ -1466,7 +1740,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           revokedLeases: { ...store.state.revokedLeases, ...Object.fromEntries(store.recentRemoteRevocations) },
           pcClaimsCloudAgents: opts.pcClaimsCloudAgents,
           ...(!opts.remoteRunsOnly && { legacyClaimHolds: store.state.legacyClaimHolds }),
-          lastPoll,
+          lastPoll, adoptedRuns,
         });
       }
 
@@ -1537,7 +1811,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (existing.kind === 'remote_run') {
             const run = remoteRuns.get(existing.runId);
             if (run?.status !== 'leased' || run.leaseId !== leaseId) {
-              // The live run record is gone (a restart dropped it). Fence the renewal, but keep the
+              // No live run record (a restart that could not adopt it, see adoptLeasedRuns). Fence the renewal, but keep the
               // lease and the unknown run visible: a force-release must still be able to settle the
               // run durably, and the drain must keep reporting the seat as not idle.
               if (run && (!run.outcomeKind || run.leaseId !== leaseId)) {
@@ -1547,6 +1821,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           const updated = store.touchLease(leaseId, opts.ttlMs, now);
+          if (existing.kind === 'remote_run') {
+            const run = remoteRuns.get(existing.runId);
+            // First heartbeat = confirmed hand-off: now save the slim restart record (no env, no raw token).
+            if (run && run.adoptSaved !== true) {
+              run.adoptSaved = store.saveAdoptable(run, updated);
+              if (!run.adoptSaved) opts.log('[sidecar] adoptable run record not saved; a restart will fence this run (counted in unadoptableRuns)');
+            }
+          }
           return sendJson(res, 200, { ok: true, lease: updated });
         });
       }
@@ -1643,7 +1925,20 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (shutdown.signal.aborted) res.setHeader('connection', 'close');
       if (err.name === 'AbortError' && readEstop(opts.estopFile).active) return sendJson(res, 503, { error: 'estop_active' });
       if (err.closeConnection) res.setHeader('connection', 'close');
-      return sendJson(res, err.statusCode || (shutdown.signal.aborted ? 503 : 500), {
+      const status = err.statusCode || (shutdown.signal.aborted ? 503 : 500);
+      if (status >= 500) {
+        // Log why a request failed (no query string, tokens or bodies) so a 500 can be diagnosed from the journal.
+        const parts = String(req.url || '').split('?')[0].split('/');
+        const route = parts.map((seg, i) => (i > 1 && (i < parts.length - 1 || /[^a-z-]/.test(seg)) ? ':id' : seg)).join('/');
+        const why = String(err?.message || err).slice(0, 1000)
+          .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+          .replace(/([A-Z_]{0,32}(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z_]{0,32}\s{0,4}[=:]\s{0,4})\S+/gi, '$1[redacted]')
+          .replace(/[A-Za-z0-9_\-.]{32,}/g, '[redacted]')
+          .slice(0, 160);
+        console.error(`[paperclip-lease-sidecar] ${req.method} ${route} -> ${status} ` +
+          `${err?.name || 'Error'}${err?.code ? ` ${err.code}` : ''}: ${why}`);
+      }
+      return sendJson(res, status, {
         error: err.code === 'remote_run_state_unavailable' ? err.code : 'sidecar_error',
         message: err.message,
       });
@@ -1658,6 +1953,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     for (const rec of remoteRuns.values()) {
       if (rec.status === 'queued') stopRun(rec, 'failed', 1, null, 'sidecar shutting down before claim');
     }
+    flushQueueWaits();
     return close((err) => {
       store.runLedger?.db.close();
       store.runLedger = null;

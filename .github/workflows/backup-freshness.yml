@@ -28,6 +28,8 @@ jobs:
       - name: Check backup freshness
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # Read-only token for the private backup repos (ward-flow-backup, agent-backups).
+          BACKUP_READ_TOKEN: ${{ secrets.BACKUP_READ_TOKEN }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

@@ -22,15 +22,23 @@ jobs:
           python-version: '3.12'
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: File-tidy tools (B13/B16, made-up files)
+        run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
+      - name: Save-this and auto-file (B16 L3, made-up files)
+        run: node --test pc/scripts/save-this/test-save-this.mjs
+      - name: B16 library gate (fake local server, made-up data)
+        run: node --test vm/verification/b16-library-gate.test.mjs
+      - name: Intent draft tool (synthetic requests, no network)
+        run: node --test tools/intent/intent-to-task.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5b6036b3327035b2a0037909eb2d8e9d1a6669a9
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/cdb5dd92d46a7a012e19262c14712fa5c03bc5b1
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
-          node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs
+          node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py
@@ -42,7 +50,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $producer = Join-Path $env:RUNNER_TEMP 'openclaw-backup.mjs'
-          $uri = 'https://api.github.com/repos/BigSimmo/openclaw-backups-enc/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
+          $uri = 'https://api.github.com/repos/BigSimmo/agent-backups/contents/tools/openclaw-backup.mjs?ref=29ad9fa5a9c2593ad047188eae1e58058b182e39'
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github.raw+json' }
           $response = Invoke-WebRequest -Uri $uri -Headers $headers -OutFile $producer -PassThru -SkipHttpErrorCheck
           Remove-Item Env:GH_TOKEN

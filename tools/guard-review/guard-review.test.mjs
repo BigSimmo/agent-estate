@@ -1,0 +1,265 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged } from './guard-review.mjs';
+
+const config = loadConfig();
+const HEAD = 'a'.repeat(40);
+const OLD = 'b'.repeat(40);
+const pr = (body = 'AUTHOR-AGENT: agent-one\nsummary') => ({ head: { sha: HEAD }, user: { login: 'shared-login' }, body });
+const comment = (body, over = {}) => ({ body, author_association: 'OWNER', user: { login: 'shared-login', type: 'User' }, ...over });
+const GUARD = ['vm/services/paperclip-guard-proxy.mjs'];
+const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [], config, ...o });
+
+const GUARD_SCOPE = { ...config, scope: 'guard' };
+const PLAIN = ['docs/readme.md', 'pc/scripts/tool.mjs'];
+
+test('scope guard: no guard files -> success', () => {
+  const r = run({ files: PLAIN, config: GUARD_SCOPE });
+  assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+});
+test('repo config enforces review on every PR', () => assert.equal(config.scope, 'all'));
+test('scope all: plain PR without approval -> failure', () => {
+  const r = run({ files: PLAIN });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /every PR needs review/);
+});
+test('scope all: plain PR with independent approval -> success', () => {
+  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'success');
+});
+test('scope all: approval on an older sha -> failure', () => {
+  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'failure');
+});
+test('scope all: exempt bot author passes plain PR but not a guard PR', () => {
+  const bot = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'Bot' }, body: '' };
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: bot, files: GUARD, comments: [], reviews: [], config }).state, 'failure');
+});
+test('scope all: a User account with an exempt-looking login is not exempt', () => {
+  const fake = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'User' }, body: '' };
+  assert.equal(evaluate({ pr: fake, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  const noType = { head: { sha: HEAD }, user: { login: 'dependabot[bot]' }, body: '' };
+  assert.equal(evaluate({ pr: noType, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+});
+test('unknown scope fails closed, even with no guard files', () => {
+  for (const scope of ['ALL', 'everything', '', null]) {
+    const r = evaluate({ pr: { head: { sha: HEAD }, user: { login: 'someone' }, body: '' }, files: PLAIN, comments: [], reviews: [], config: { ...config, scope } });
+    assert.equal(r.state, 'failure', String(scope));
+  }
+});
+test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
+test('approval for an older sha -> failure', () => {
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('REVIEWER equal to AUTHOR-AGENT -> failure', () => {
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: Agent-One`)] }).state, 'failure');
+});
+test('missing AUTHOR-AGENT -> failure', () => {
+  const r = run({ pr: pr('no declaration'), comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'failure');
+});
+test('missing REVIEWER from same login -> failure', () => {
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}`)] }).state, 'failure');
+});
+test('untrusted association is ignored', () => {
+  const c = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { author_association: 'NONE' });
+  assert.equal(run({ comments: [c] }).state, 'failure');
+});
+test('github-actions bot comment is ignored', () => {
+  const c = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'github-actions[bot]', type: 'Bot' } });
+  assert.equal(run({ comments: [c] }).state, 'failure');
+});
+test('valid independent approval for head -> success naming reviewer', () => {
+  const r = run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /agent-two/);
+});
+test('short sha approval -> failure (full 40-char sha required)', () => {
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 8)}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 39)}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('later REVIEW: CHANGES cancels an earlier approval; a later approval wins again', () => {
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const no = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three`);
+  assert.equal(run({ comments: [ok, no] }).state, 'failure');
+  assert.equal(run({ comments: [comment('REVIEW: CHANGES\nREVIEWER: agent-three'), ok] }).state, 'success');
+  assert.equal(run({ comments: [ok, comment('REVIEW: CHANGES', { author_association: 'NONE' })] }).state, 'success');
+});
+test('a changes request cancels a formal approval before it, from either source', () => {
+  const rv = (state, at, login = 'other-human') => ({ state, commit_id: HEAD, submitted_at: at, author_association: 'COLLABORATOR', user: { login } });
+  const changes = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ reviews: [rv('APPROVED', '2026-12-20T11:00:00Z')], comments: [changes] }).state, 'failure');
+  assert.equal(run({ reviews: [rv('APPROVED', '2026-12-20T13:00:00Z')], comments: [changes] }).state, 'success');
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T11:00:00Z' });
+  assert.equal(run({ comments: [ok], reviews: [rv('CHANGES_REQUESTED', '2026-12-20T12:00:00Z', 'third-human')] }).state, 'failure');
+  const later = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T13:00:00Z' });
+  assert.equal(run({ comments: [later], reviews: [rv('CHANGES_REQUESTED', '2026-12-20T12:00:00Z', 'third-human')] }).state, 'success');
+});
+test('an edit moves a verdict in the timeline', () => {
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T11:00:00Z' });
+  const editedToChanges = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ comments: [editedToChanges, ok] }).state, 'failure');
+  const changes = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T11:00:00Z' });
+  const editedToApprove = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ comments: [editedToApprove, changes] }).state, 'success');
+});
+test('failure message asks for the full sha', () => assert.match(run({}).description, /full 40-char head sha/));
+test('indented or quoted approval line does not count', () => {
+  assert.equal(run({ comments: [comment(`    REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`> REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('PR with no author login fails closed unless the declarations prove independence', () => {
+  const anon = { ...pr(), user: null };
+  const other = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'second-account', type: 'User' } });
+  const rv = { state: 'APPROVED', commit_id: HEAD, author_association: 'COLLABORATOR', user: { login: 'other-human' } };
+  assert.equal(run({ pr: anon, comments: [other] }).state, 'failure');
+  assert.equal(run({ pr: anon, reviews: [rv] }).state, 'failure');
+  assert.equal(run({ pr: anon, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'success');
+});
+test('paged fails closed instead of truncating', async () => {
+  const full = async () => Array(100).fill({});
+  await assert.rejects(paged('/x', 't', full, 3), /refusing a truncated list/);
+  let n = 0;
+  const two = async () => (++n === 1 ? Array(100).fill({}) : [{}]);
+  assert.equal((await paged('/x', 't', two, 3)).length, 101);
+});
+test('formal APPROVED review from a different login on head -> success', () => {
+  const rv = { state: 'APPROVED', commit_id: HEAD, author_association: 'COLLABORATOR', user: { login: 'other-human' } };
+  assert.equal(run({ reviews: [rv] }).state, 'success');
+});
+test('formal review on older sha, from the author, or later changes-requested -> failure', () => {
+  const base = { state: 'APPROVED', commit_id: HEAD, author_association: 'COLLABORATOR', user: { login: 'other-human' } };
+  assert.equal(run({ reviews: [{ ...base, commit_id: OLD }] }).state, 'failure');
+  assert.equal(run({ reviews: [{ ...base, user: { login: 'Shared-Login' } }] }).state, 'failure');
+  assert.equal(run({ reviews: [base, { ...base, state: 'CHANGES_REQUESTED' }] }).state, 'failure');
+});
+test('comment from a different login needs no declarations', () => {
+  const c = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'second-account', type: 'User' } });
+  assert.equal(run({ pr: pr('no declaration'), comments: [c] }).state, 'success');
+});
+test('empty or truncated file list fails closed', () => {
+  assert.equal(run({ files: [] }).state, 'failure');
+  assert.equal(run({ files: Array(3000).fill('a.md') }).state, 'failure');
+});
+test('parseApproval needs a whole line', () => {
+  assert.equal(parseApproval(`please REVIEW: APPROVE ${HEAD}`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD}  `), HEAD);
+});
+test('guard list catches the real guard files', () => {
+  const files = [
+    'vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
+    'pc/worker/phi-filter.mjs', '.github/workflows/estate-checks.yml', 'pc/openclaw/browsernode-estop-guard.cjs',
+    'pc/worker/tests/estop-expiry.test.mjs', 'pc/worker/vendor/sensitive-patterns.json', 'AGENTS.md', '.github/CODEOWNERS',
+    'tools/guard-review/guard-review.mjs',
+  ];
+  assert.deepEqual(guardPaths(files, config), [...files].sort());
+  assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
+});
+
+// ---- I/O paths with a fake GitHub API (synthetic) ----
+const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null, current = {} } = {}) => {
+  const posts = [];
+  const api = {
+    async call(method, path, _t, body) {
+      if (method === 'POST') { posts.push({ path, ...body }); return {}; }
+      const st = /\/commits\/([0-9a-f]+)\/status$/.exec(path);
+      if (st) return { statuses: current[st[1]] ? [{ context: 'guard-review', ...current[st[1]] }] : [] };
+      const m = /\/pulls\/(\d+)$/.exec(path);
+      if (m) return prs[m[1]];
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    async paged(path) {
+      if (failOn && path.includes(failOn)) throw new Error(`GET ${path} -> 500`);
+      if (path.endsWith('/files')) return files.map((filename) => ({ filename }));
+      if (path.endsWith('/comments')) return comments;
+      if (path.endsWith('/reviews')) return reviews;
+      if (path.includes('/pulls?state=open')) return Object.keys(prs).map((n) => ({ number: Number(n) }));
+      throw new Error(`unexpected paged ${path}`);
+    },
+  };
+  return { api, posts };
+};
+const quiet = (fn) => async (...a) => { const l = console.log, e = console.error; console.log = console.error = () => {}; try { return await fn(...a); } finally { console.log = l; console.error = e; } };
+const env = { GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r' };
+
+test('pending is posted first, then the final state', quiet(async () => {
+  const { api, posts } = fakeApi();
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api });
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
+  assert.ok(posts.every((p) => p.path === `/repos/o/r/statuses/${HEAD}` && p.context === 'guard-review'));
+}));
+test('fetch error after head known posts failure then rethrows', quiet(async () => {
+  const { api, posts } = fakeApi({ failOn: '/comments' });
+  await assert.rejects(processPr({ repo: 'o/r', number: 7, token: 't', config, api }), /500/);
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
+  assert.match(posts[1].description, /evaluation error/);
+}));
+test('deleted approval comment: re-evaluation without it fails (was success)', quiet(async () => {
+  const approval = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const before = fakeApi({ comments: [approval] });
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: before.api });
+  assert.equal(before.posts.at(-1).state, 'success');
+  const after = fakeApi({ comments: [] });
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: after.api });
+  assert.deepEqual(after.posts.map((p) => p.state), ['pending', 'failure']);
+}));
+test('workflow triggers: no pull_request_review, has deleted + schedule', async () => {
+  const { readFileSync } = await import('node:fs');
+  const y = readFileSync(new URL('../../.github/workflows/guard-review.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(y, /^\s*pull_request_review:/m);
+  assert.match(y, /types: \[created, edited, deleted\]/);
+  assert.match(y, /schedule:/);
+});
+test('scan mode evaluates every open PR and fails the run if one errors', quiet(async () => {
+  const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
+  const ok = fakeApi({ prs });
+  assert.equal(await main(env, ['--scan'], ok.api), 0);
+  assert.equal(ok.posts.filter((p) => p.state === 'pending').length, 0);
+  assert.equal(ok.posts.length, 2);
+  const bad = fakeApi({ prs, failOn: '/reviews' });
+  assert.equal(await main(env, ['--scan'], bad.api), 1);
+  assert.equal(bad.posts.filter((p) => p.state === 'failure').length, 2);
+}));
+test('main refuses without PR_NUMBER and without --scan', quiet(async () => {
+  assert.equal(await main(env, [], fakeApi().api), 1);
+}));
+test('scan posts nothing when the current status already matches (status cap)', quiet(async () => {
+  const first = fakeApi();
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: first.api });
+  const final = first.posts.at(-1);
+  const same = fakeApi({ current: { [HEAD]: { state: final.state, description: final.description } } });
+  assert.equal(await main(env, ['--scan'], same.api), 0);
+  assert.equal(same.posts.length, 0);
+  const changed = fakeApi({ current: { [HEAD]: { state: 'success', description: 'old approval' } } });
+  assert.equal(await main(env, ['--scan'], changed.api), 0);
+  assert.deepEqual(changed.posts.map((p) => p.state), ['failure']);
+}));
+test('unreadable or malformed config replaces an earlier success with failure (event and scan)', quiet(async () => {
+  const broken = () => { throw new Error('config unreadable'); };
+  const ev = fakeApi();
+  await assert.rejects(main({ ...env, PR_NUMBER: '7' }, [], ev.api, broken), /config unreadable/);
+  assert.deepEqual(ev.posts.map((p) => p.state), ['pending', 'failure']);
+  const sc = fakeApi({ current: { [HEAD]: { state: 'success', description: 'old approval' } } });
+  assert.equal(await main(env, ['--scan'], sc.api, broken), 1);
+  assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
+  assert.match(sc.posts[0].description, /evaluation error/);
+}));
+test('structurally invalid config fails closed (empty object, wrong types) in event and scan mode', quiet(async () => {
+  const { validateConfig } = await import('./guard-review.mjs');
+  for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
+    { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
+    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
+  }
+  assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
+  const empty = () => validateConfig({});
+  const ev = fakeApi();
+  await assert.rejects(main({ ...env, PR_NUMBER: '7' }, [], ev.api, empty), /guard-review config/);
+  assert.deepEqual(ev.posts.map((p) => p.state), ['pending', 'failure']);
+  const sc = fakeApi({ current: { [HEAD]: { state: 'success', description: 'no guard files changed' } } });
+  assert.equal(await main(env, ['--scan'], sc.api, empty), 1);
+  assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
+}));

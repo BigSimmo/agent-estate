@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { switchboardModel } from "./model-switchboard.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -14,9 +17,10 @@ import {
   parseWrapperArgs,
   reportRunResult,
   recordBridgeTelemetry,
+  resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { reportRunUsage } from "./run-usage.mjs";
+import { claudeSessionFromArgs, reportRunUsage } from "./run-usage.mjs";
 
 function parseSemverParts(name) {
   const match = String(name || "").trim().match(/^v?(\d+(?:\.\d+)*)/i);
@@ -71,9 +75,11 @@ function resolveClaudeExe() {
   return "claude.exe";
 }
 
-const DEFAULT_CLAUDE_MODEL = "sonnet";
+const DEFAULT_CLAUDE_MODEL = switchboardModel("claude", "default");
 // Preserve JOSA-636 installed routing for review and read-only tasks.
-const LIGHT_CLAUDE_MODEL = "haiku";
+const LIGHT_CLAUDE_MODEL = switchboardModel("claude", "light");
+const SUBAGENT_CLAUDE_MODEL = switchboardModel("claude", "subagent");
+const DEFAULT_WRAPPER_TIMEOUT_MS = 3_480_000; // 58 min: 120s safety margin below 60-min Paperclip timeoutSec (16 Dec 2026)
 
 function hasCliFlag(args, flagNames) {
   return args.some((arg) =>
@@ -130,6 +136,28 @@ if (!isPaperclipMode) {
     if (claudeEffort && !hasCliFlag(args, ["--effort"])) {
       args.push("--effort", claudeEffort);
     }
+    const paperclipMcp = resolvePaperclipMcpBypass({ envKey: "PAPERCLIP_AGENT_KEY_CLAUDE_CLI" });
+    if (paperclipMcp.bypassHub && process.env.PAPERCLIP_API_KEY?.trim()) {
+      // The shared HTTP server has no per-run environment. Use the same tool namespace
+      // with the stdio launcher's run identity. Keep the token out of the CLI arguments.
+      const env = {
+        PAPERCLIP_RUN_ID: "${PAPERCLIP_RUN_ID}",
+        PAPERCLIP_API_KEY: "${PAPERCLIP_API_KEY}",
+      };
+      for (const name of ["PAPERCLIP_API_URL", "PAPERCLIP_COMPANY_ID", "PAPERCLIP_AGENT_ID"]) {
+        if (process.env[name]?.trim()) env[name] = "${" + name + "}";
+      }
+      args.push("--mcp-config", JSON.stringify({
+        mcpServers: {
+          paperclip: {
+            type: "stdio",
+            command: process.execPath,
+            args: [paperclipMcp.launcherPath, "--env-key", paperclipMcp.envKey],
+            env,
+          },
+        },
+      }));
+    }
     return args;
   };
 
@@ -139,7 +167,7 @@ if (!isPaperclipMode) {
     const res = await execChecked({
       executable: claudeExe,
       args: buildClaudeArgs(dryPrompt, forwardedArgs),
-      defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+      defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
       dryRun: true,
       dryRunMeta: {
         wrapper: "run-claude",
@@ -241,17 +269,36 @@ if (!isPaperclipMode) {
   }
 
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
-  const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || LIGHT_CLAUDE_MODEL };
-  const res = await execChecked({
-    executable: claudeExe,
-    args: buildClaudeArgs(prompt, forwardedArgs),
-    env: childEnv,
-    cwd: brief.projectCwd,
-    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+  const selectsSession = hasCliFlag(forwardedArgs, [
+    "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
+  ]);
+  // A session the args choose is still reported when they name its id (B12, JOSA-1286).
+  const sessionId = selectsSession ? claudeSessionFromArgs(forwardedArgs) : randomUUID();
+  const cliArgs = selectsSession ? forwardedArgs : ["--session-id", sessionId, ...forwardedArgs];
+  const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || SUBAGENT_CLAUDE_MODEL };
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
+    runStartedAtMs: brief.runStartedAtMs,
   });
+  const res = timeoutBudget.preExpired
+    ? {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-claude] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      }
+    : await execChecked({
+        executable: claudeExe,
+        args: buildClaudeArgs(prompt, cliArgs),
+        env: childEnv,
+        cwd: brief.projectCwd,
+        defaultTimeoutMs: timeoutBudget.timeoutMs,
+        allowEnvTimeoutOverride: false,
+      });
 
-  // B12: report token use to Paperclip's cost ledger. Fails open, 5 s cap, never changes exit code or output.
-  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv, issueId: brief.issue?.id, cwd: brief.projectCwd });
+  // B12: report the launched session's token use, with a 5 s timeout on posting.
+  await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
+    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd(), sessionId });
 
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());

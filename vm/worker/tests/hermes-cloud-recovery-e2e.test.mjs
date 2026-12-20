@@ -89,7 +89,8 @@ async function withPaperclip(comments, onPatch, fn) {
       if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: comments };
       // children: this branch checks child issues before a done (no children here).
-      else if (req.method === "GET" && /\/(?:interactions|approvals|children)$/.test(path)) reply = { body: [] };
+      else if (req.method === "GET" && (/\/(?:interactions|approvals)$/.test(path) ||
+        (path === `/api/companies/${COMPANY_ID}/issues` && req.url.includes(`parentIds=${ISSUE_ID}&`)))) reply = { body: [] };
       else if (req.method === "PATCH" && path === `/api/issues/${ISSUE_ID}`) {
         reply = onPatch(body);
         if ((reply.status ?? 200) < 300 && body?.status) {

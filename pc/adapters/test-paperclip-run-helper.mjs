@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import { computeRemainingRunTimeoutMs, execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "5ba497e4-5334-44ca-b6bc-d3edd50d2e87";
 const RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
 const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
-import { evaluateOpenClawOutput } from "./run-openclaw.mjs";
+import { evaluateOpenClawOutput, resolveOpenClawRunBudgets } from "./run-openclaw.mjs";
 const STEP = "[PROOF] command=node --test fixture.mjs exit_code=0";
 const PROOF = `${STEP} scope=assignment`;
 const partial = "Dry run passed. Production rollout remains outstanding.";
@@ -42,6 +42,7 @@ async function withMockPaperclip(handler, fn) {
       const parsedBody = raw ? JSON.parse(raw) : null;
       requests.push({ method: req.method, url: req.url, body: parsedBody, runId: req.headers["x-paperclip-run-id"] });
       const reply = handler(req.method, req.url, parsedBody) ?? { status: 404 };
+      if (reply.noAnswer) return; // the client has to give up on its own
       res.statusCode = reply.status ?? 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(reply.body ?? null));
@@ -103,12 +104,20 @@ function persistCompletion(issue, handler) {
   };
 }
 
+// The live board answers 404 to GET /issues/:id/children; open children come from the company list.
+function isOpenChildList(url, parentId) {
+  const u = new URL(url, "http://mock");
+  return /^\/api\/companies\/[^/]+\/issues$/.test(u.pathname) && u.searchParams.get("view") === "rows" &&
+    u.searchParams.get("status") === "backlog,todo,in_progress,in_review,blocked" &&
+    (parentId ? u.searchParams.get("parentIds") === parentId : Boolean(u.searchParams.get("parentIds")));
+}
+
 function completionHandler(issue, { children = { body: [] }, latest = issue, comments = [], blocker, write = { body: {} } } = {}) {
   let reads = 0;
   return persistCompletion(latest, (method, url) => {
     const route = `/api/issues/${ISSUE_ID}`;
     if (method === "GET" && url === route) return { body: ++reads === 1 ? issue : latest };
-    if (url === `${route}/children`) return children;
+    if (isOpenChildList(url, issue.id)) return children;
     if (url === `${route}/interactions` || url === `${route}/approvals`) return { body: [] };
     if (url.startsWith(`${route}/comments?`)) return { body: comments };
     if (method === "GET" && url === "/api/issues/dependency" && blocker) return { body: blocker };
@@ -196,6 +205,12 @@ test("explicit proof does not bypass open, missing or ambiguous dependency data"
     [makeBaseIssue(), { children: { body: { children: [], hasMore: true } } }],
     [makeBaseIssue(), { children: { body: { children: [], nextPage: 2 } } }],
     [makeBaseIssue(), { children: { body: [{ id: "child" }] } }],
+    // The open-only query should never return a closed or malformed row; if it does, hold.
+    [makeBaseIssue(), { children: { body: [{ id: "child", status: "cancelled" }] } }],
+    [makeBaseIssue(), { children: { body: [{ id: "x y", status: "done" }] } }],
+    [makeBaseIssue(), { children: { body: [null] } }],
+    [makeBaseIssue(), { children: { status: 404 } }],
+    [makeBaseIssue(), { children: { body: null } }],
     [makeBaseIssue({ blockedBy: undefined }), {}],
     [makeBaseIssue({ blockedBy: [{}] }), {}],
     [makeBaseIssue({ blockedBy: ["dependency"] }), { blocker: { id: "dependency", companyId: COMPANY_ID, status: "blocked" } }],
@@ -235,17 +250,17 @@ test("OpenClaw and Codex summaries need assignment proof, not gateway or exit su
   }
 });
 
-test("terminal children and blockers preserve a legitimate linked close", async () => {
+test("no open children and terminal blockers preserve a legitimate linked close", async () => {
   const issue = makeBaseIssue({ blockedBy: ["dependency"] });
   await withMockPaperclip(completionHandler(issue, {
-    children: { body: { children: [{ id: "child", status: "cancelled" }] } },
+    children: { body: [] },
     blocker: { id: "dependency", companyId: COMPANY_ID, status: "done" },
   }), async (requests) => {
     await reportRunResult(issue, PROOF, "done");
     assert.deepEqual(statuses(requests), ["done"]);
     assert.equal(writes(requests)[0].body.comment, PROOF);
     assert.equal(writes(requests)[0].runId, RUN_ID);
-    assert.ok(requests.some(({ url }) => url.endsWith("/children")));
+    assert.ok(requests.some(({ url }) => isOpenChildList(url)));
     assert.ok(requests.some(({ url }) => url.endsWith("/dependency")));
   });
 });
@@ -307,7 +322,7 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
       });
       assert.deepEqual(writes(requests).map(r => r.method), [parent === issue ? "PATCH" : "POST"]);
       assert.deepEqual(statuses(requests), parent === issue ? ["in_review"] : []);
-      if (parent === issue) assert.ok(requests.some(r => r.url.endsWith("/children")));
+      if (parent === issue) assert.ok(requests.some(r => isOpenChildList(r.url)));
     });
   }
   await withMockPaperclip(completionHandler(ackOnly, {
@@ -381,7 +396,7 @@ for (const [reason, postWrite, readAttempts = 1] of [
     let patched = false;
     await withMockPaperclip((method, url) => {
       if (method === "GET" && url === route) return patched ? postWrite(done) : { body: issue };
-      if (method === "GET" && ["interactions", "approvals", "children"].some((name) => url === `${route}/${name}`)) return { body: [] };
+      if (method === "GET" && (isOpenChildList(url) || ["interactions", "approvals"].some((name) => url === `${route}/${name}`))) return { body: [] };
       if (method === "PATCH" && url === route) {
         patched = true;
         return { body: done }; // Even a complete success response cannot stand in for readback.
@@ -431,7 +446,7 @@ test("pending agent-created interaction routes to in_review without creating dup
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) {
       return { body: [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -469,7 +484,7 @@ test("HTTP 422 on PATCH status=done falls back to comment without calling /relea
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}/interactions`) return { body: [] };
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { status: 422, body: { error: "quality review required" } };
     if (method === "POST" && url === `/api/issues/${ISSUE_ID}/comments`) return { body: { id: "cmt-2" } };
     return { status: 404, body: { error: "unexpected" } };
@@ -565,7 +580,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: {} };
     return { status: 404, body: { error: "unexpected" } };
   }), async (requests) => {
@@ -590,7 +605,7 @@ test("hasPendingHumanReview honors effectiveResolverPolicy/resolverPolicy and hu
         ],
       };
     }
-    if (method === "GET" && ["approvals", "children"].some((name) => url === `/api/issues/${ISSUE_ID}/${name}`)) return { body: [] };
+    if (method === "GET" && (isOpenChildList(url) || url === `/api/issues/${ISSUE_ID}/approvals`)) return { body: [] };
     if (method === "PATCH" && url === `/api/issues/${ISSUE_ID}`) return { body: { ...issue, status: "in_review" } };
     return { status: 404, body: { error: "unexpected" } };
   }, async (requests) => {
@@ -685,8 +700,16 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
   assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
   assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
   assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
+  assert.equal(hasSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
   // A UMRN/MRN next to a likely patient name stays refused.
   for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+    "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
+    "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
+    // A non-RFC UUID-shaped token with a UMRN-shaped first group no longer hides a bare UMRN.
+    "Jane Citizen A1234567-0000-0000-0000-000000000000", "Jane Citizen f7654321-1111-2222-3333-444444444444",
+    // PR 301 review: a kept non-RFC token between the name words must not hide a separate record number.
+    "Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567", "John_a1234567-0000-0000-0000-000000000000_Smith A1234567",
     "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
     // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
@@ -804,7 +827,7 @@ for (const [wakeReason, proof, expectedStatus] of [
             createdAt: "2026-12-12T01:01:00Z", body: result },
         ] };
       }
-      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (method === "PATCH") return { body: {} };
       return { status: 404 };
     }), async (requests) => {
@@ -881,7 +904,7 @@ for (const pending of [false, true]) {
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url, body) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if ((url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if ((url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (url.endsWith("/interactions")) return { body: pending
         ? [{ id: "ix-1", kind: "request_confirmation", status: "pending" }] : [] };
       if (body?.status === "done") return { status: 422, body: { error: "quality_review_required" } };
@@ -907,7 +930,7 @@ test("strips control characters from both posted comments and inline disposition
   const raw = "check\u0000ed\u001b[32m\r\n\tpass\u001b[0m\u007f\u0085";
   await withMockPaperclip((method, url) => {
     if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
     if (method === "POST" || method === "PATCH") return { body: {} };
     return { status: 404 };
   }, async (requests) => {
@@ -943,7 +966,7 @@ test("only the review decision writes, even if a returned issue looks executor-o
     await withMockPaperclip((method, url, body) => {
       if (url === `/api/heartbeat-runs/${RUN_ID}`) return { body: { contextSnapshot: { issueId: ISSUE_ID, wakeReason: REVIEW_WAKE } } };
       if (url.includes("/comments?") || url.endsWith("/documents")) return { body: [] };
-      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || isOpenChildList(url)) return { body: [] };
       if (method === "POST" && url.endsWith("/comments")) return { body: {} };
       if (method === "GET" && url === route) return { body: current };
       if (method === "PATCH" && url === route) {
@@ -1022,7 +1045,7 @@ for (const [label, comments, expected] of [
   test(`repair receipt: ${label}`, async () => {
     const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
     await withMockPaperclip(persistCompletion(issue, repairHandler(issue, () => ({ body: comments }), (method, url) => {
-      if (url.endsWith("/interactions") || url.endsWith("/approvals") || url.endsWith("/children")) return { body: [] };
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || isOpenChildList(url)) return { body: [] };
       if (method === "PATCH" || method === "POST") return { body: {} };
     })), async (requests) => {
       const brief = await resolvePaperclipTaskBrief({ parsedArgs: {}, isLegacyResult: (body) => body.startsWith("[legacy-fixture] Finished:") });
@@ -1058,7 +1081,7 @@ test("a repair wake finds a receipt older than the newest five comments", async 
       createdAt: "2026-12-12T01:01:00Z", body: result }];
     return { body: all.slice(0, limit) };
   }, (method, url) => {
-    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+    if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
     if (method === "PATCH") return { body: {} };
   })), async (requests) => {
     const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
@@ -1078,7 +1101,7 @@ for (const proof of [
     const issue = makeBaseIssue();
     await withMockPaperclip((method, url) => {
       if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+      if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
       if (url.includes("/comments?")) return { body: [] };
       if (method === "PATCH") return { body: {} };
       return { status: 404 };
@@ -1096,7 +1119,7 @@ for (const status of [403, 409, 500, 502]) {
     for (const disposition of ["done", "blocked"]) {
       await withMockPaperclip((method, url) => {
         if (method === "GET" && url === `/api/issues/${ISSUE_ID}`) return { body: issue };
-        if (url.endsWith("/interactions") || (url.endsWith("/approvals") || url.endsWith("/children"))) return { body: [] };
+        if (url.endsWith("/interactions") || (url.endsWith("/approvals") || isOpenChildList(url))) return { body: [] };
         if (method === "PATCH") return { status, body: { error: "refused" } };
         if (method === "POST") return { body: { id: "c" } };
         return { status: 404 };
@@ -1107,3 +1130,249 @@ for (const status of [403, 409, 500, 502]) {
     }
   });
 }
+
+async function withRunBudgetMock(handler, fn) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const parsedBody = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, body: parsedBody });
+      const reply = handler(req.method, req.url, parsedBody);
+      res.statusCode = reply.status ?? 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(reply.body ?? null));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseEnv = {
+    PAPERCLIP_API_URL: `http://127.0.0.1:${addr.port}`,
+    PAPERCLIP_API_KEY: "mock-key",
+    PAPERCLIP_COMPANY_ID: "comp-w2",
+    PAPERCLIP_AGENT_ID: "ag-w2",
+    PAPERCLIP_RUN_ID: "run-w2",
+    PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+  };
+  const prevEnv = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    prevEnv[k] = process.env[k];
+    process.env[k] = v;
+  }
+  try {
+    await fn(requests, baseEnv);
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("computeRemainingRunTimeoutMs clamps env inflation and subtracts server queue delay", () => {
+  const nowMs = Date.parse("2026-12-16T05:00:00.000Z");
+
+  // pc-worker sets 1740s for 1800s agents; must never stretch an 850s adapter cap.
+  const unqueuedCloud = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 850_000,
+    runStartedAtMs: nowMs - 5_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(unqueuedCloud.preExpired, false);
+  assert.equal(unqueuedCloud.timeoutMs, 850_000);
+
+  // Queue delay 685s on 3600s run (0bfb231c shape) leaves 3600 - 685 - 120 = 2795s.
+  const queuedClaude = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 3_480_000,
+    runStartedAtMs: nowMs - 685_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "3540000" },
+    nowMs,
+  });
+  assert.equal(queuedClaude.preExpired, false);
+  assert.equal(queuedClaude.timeoutMs, 2_795_000);
+
+  // Queue delay leaving < minTimeoutMs before server ceiling - 120s margin marks preExpired.
+  const exhausted = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 3_480_000,
+    runStartedAtMs: nowMs - 3_500_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "3540000" },
+    nowMs,
+  });
+  assert.equal(exhausted.preExpired, true);
+  assert.equal(exhausted.timeoutMs, 0);
+});
+
+test("resolvePaperclipTaskBrief fetches runStartedAtMs even when PAPERCLIP_ISSUE_ID and PAPERCLIP_WAKE_REASON are set", async () => {
+  const issueId = "iss-w2-brief";
+  const startedAtIso = "2026-12-16T04:50:00.000Z";
+  const issue = {
+    id: issueId,
+    identifier: "JOSA-799",
+    companyId: "comp-w2",
+    assigneeAgentId: "ag-w2",
+    status: "in_progress",
+    executionRunId: "run-w2",
+    title: "Check timings",
+    description: "Do check",
+  };
+  await withRunBudgetMock((method, url) => {
+    if (method === "GET" && url === "/api/heartbeat-runs/run-w2") {
+      return { body: { id: "run-w2", startedAt: startedAtIso, contextSnapshot: { issueId, wakeReason: "issue_assigned" } } };
+    }
+    if (method === "GET" && url === `/api/issues/${issueId}`) return { body: issue };
+    if (url.includes("/comments?")) return { body: [] };
+    if (url.includes("/documents")) return { body: [] };
+    return { status: 404, body: {} };
+  }, async () => {
+    const prevIssue = process.env.PAPERCLIP_ISSUE_ID;
+    const prevWake = process.env.PAPERCLIP_WAKE_REASON;
+    const prevPrompt = process.env.PAPERCLIP_PROMPT;
+    process.env.PAPERCLIP_ISSUE_ID = issueId;
+    process.env.PAPERCLIP_WAKE_REASON = "issue_assigned";
+    delete process.env.PAPERCLIP_PROMPT;
+    try {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+      assert.equal(brief.runStartedAtMs, Date.parse(startedAtIso));
+    } finally {
+      if (prevIssue === undefined) delete process.env.PAPERCLIP_ISSUE_ID;
+      else process.env.PAPERCLIP_ISSUE_ID = prevIssue;
+      if (prevWake === undefined) delete process.env.PAPERCLIP_WAKE_REASON;
+      else process.env.PAPERCLIP_WAKE_REASON = prevWake;
+      if (prevPrompt !== undefined) process.env.PAPERCLIP_PROMPT = prevPrompt;
+    }
+  });
+});
+
+test("execChecked clamps PAPERCLIP_WRAPPER_TIMEOUT_MS above default and settles promptly on timeout with grandchild", async () => {
+  const prevTimeout = process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+  process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = "5000";
+  const started = Date.now();
+  try {
+    const res = await execChecked({
+      executable: process.execPath,
+      args: [
+        "-e",
+        "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'inherit' }); setTimeout(() => {}, 30000);",
+      ],
+      defaultTimeoutMs: 150,
+      graceMs: 100,
+      streamOutput: false,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.timedOut, true);
+    assert.equal(res.exitCode, 124);
+    assert.ok(elapsed < 6_000, `Expected fast timeout settle, took ${elapsed}ms`);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS;
+    else process.env.PAPERCLIP_WRAPPER_TIMEOUT_MS = prevTimeout;
+  }
+});
+
+test("resolveOpenClawRunBudgets enforces the 840s cap and shrinks the wait under queue delay", () => {
+  const nowMs = Date.parse("2026-12-16T05:30:00.000Z");
+
+  // Unqueued with the 1740s lease env override stays at 840s / 780s.
+  const ocNormal = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocNormal.preExpired, false);
+  assert.equal(ocNormal.wrapperTimeoutMs, 840_000);
+  assert.equal(ocNormal.waitSeconds, 780);
+
+  // 6ed7e91b shape: 1188s queue wait on 1800s run -> 492s timeout, 432s wait.
+  const ocQueued = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 1_188_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocQueued.preExpired, false);
+  assert.equal(ocQueued.wrapperTimeoutMs, 492_000);
+  assert.equal(ocQueued.waitSeconds, 432);
+
+  // Queued past the safety margin: nothing is dispatched.
+  const ocExpired = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 1_790_000,
+    env: { PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" },
+    nowMs,
+  });
+  assert.equal(ocExpired.preExpired, true);
+  assert.equal(ocExpired.waitSeconds, 0);
+});
+
+test("a queued run with a fresh lease keeps its budget (JOSA-996)", () => {
+  const nowMs = Date.parse("2026-12-16T05:30:00.000Z");
+  const budget = resolveOpenClawRunBudgets({
+    runStartedAtMs: nowMs - 800_000,
+    env: { PAPERCLIP_LEASE_STARTED_AT: new Date(nowMs - 5_000).toISOString() },
+    nowMs,
+  });
+  assert.equal(budget.preExpired, false);
+  assert.ok(budget.wrapperTimeoutMs > 700_000);
+});
+
+// JOSA-1175: Paperclip took up to 40 s to answer a status write, so a saved result was reported as a failed run.
+for (const [label, saved, expected] of [
+  ["saved by this run", {}, true],
+  ["not saved", { status: "in_progress", statusVersion: 7 }, false],
+  ["moved again after the save", { statusVersion: 9 }, false],
+  ["reassigned", { assigneeAgentId: "another-agent" }, false],
+  ["saved by another run", { run: "another-run" }, false],
+  ["saved with other text", { text: "Something else" }, false],
+  ["saved, run shown only as derived provenance", { derived: true }, true],
+  ["saved by another agent", { agent: "another-agent" }, false],
+]) {
+  for (const disposition of ["blocked", "in_review"]) {
+    test(`an unanswered ${disposition} write is read back once and never resent: ${label}`, async () => {
+      const issue = makeBaseIssue();
+      const { run = RUN_ID, text, derived, agent = AGENT_ID, ...change } = saved;
+      const route = `/api/issues/${ISSUE_ID}`;
+      let sent;
+      process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS = "150";
+      try {
+        await withMockPaperclip((method, url, body) => {
+          if (method === "PATCH" && url === route) { sent = body; return { noAnswer: true }; }
+          if (method === "GET" && url === route) {
+            return { body: sent ? { ...issue, status: disposition, statusVersion: 8, ...change } : issue };
+          }
+          if (url.startsWith(`${route}/comments`)) {
+            const provenance = derived ? { derivedAuthorAgentId: agent, derivedCreatedByRunId: run } : { authorAgentId: agent, createdByRunId: run };
+            return { body: sent ? [{ id: "c1", ...provenance, body: text ?? sent.comment }] : [] };
+          }
+          return { body: [] };
+        }, async (requests) => {
+          assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", disposition), expected);
+          assert.deepEqual(writes(requests).map(({ method }) => method), ["PATCH"]);
+        });
+      } finally {
+        delete process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS;
+      }
+    });
+  }
+}
+
+test("a status write slower than the read limit still succeeds", { timeout: 30_000 }, async () => {
+  const issue = makeBaseIssue();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const body = JSON.stringify(req.method === "GET" && !req.url.endsWith(ISSUE_ID) ? [] : issue);
+    setTimeout(() => res.end(body), req.method === "PATCH" ? 13_000 : 0);
+  });
+  await withMockPaperclip(() => ({ body: [] }), async () => {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});

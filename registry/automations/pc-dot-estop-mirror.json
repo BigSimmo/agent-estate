@@ -3,6 +3,9 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "pc-dot-estop-mirror",
+    "aliases": [
+      "Dot PC Door ESTOP Mirror"
+    ],
     "owner": "dot",
     "host": "pc",
     "schedule": {
@@ -10,11 +13,11 @@
       "tz": "unknown"
     },
     "purpose": "Dot ESTOP mirror task",
-    "maxGapMinutes": 20,
+    "maxGapMinutes": 1560,
     "evidence": "unknown",
     "status": "active",
     "undo": "Disable the mirror task or set ESTOP",
-    "source": "ai-rules dot-pc-door/setup-dot-account.ps1"
+    "source": "ai-rules dot-pc-door/setup-dot-account.ps1 registers 'Dot PC Door ESTOP Mirror' as SYSTEM (seen 20 Dec 2026; hidden from non-admin task queries). Evidence arrives via the daily schedule directory, so the gap is daily scale."
   },
   "checkerOrder": 25
 }

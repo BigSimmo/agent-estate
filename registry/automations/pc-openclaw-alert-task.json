@@ -3,6 +3,9 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "pc-openclaw-alert-task",
+    "aliases": [
+      "OpenClaw Integration Health Alerts"
+    ],
     "owner": "openclaw",
     "host": "pc",
     "schedule": {
@@ -14,7 +17,7 @@
     "evidence": "unknown",
     "status": "active",
     "undo": "Unregister the task created by openclaw/install_alert_task.ps1",
-    "source": "ai-rules openclaw/install_alert_task.ps1; task name is a script variable, unverified"
+    "source": "ai-rules openclaw/install_alert_task.ps1; task 'OpenClaw Integration Health Alerts', daily 09:00, seen installed 20 Dec 2026"
   },
   "checkerOrder": 27
 }

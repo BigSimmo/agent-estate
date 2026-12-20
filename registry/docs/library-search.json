@@ -1,0 +1,34 @@
+{
+ "name": "Clinical library and search",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The clinical library index, its cloud copy, document conversion and Zotero search.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "clinical-rag-mcp",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "pipeline"
+   ]
+  },
+  {
+   "repo": "cloud-docling-mcp",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "src"
+   ]
+  },
+  {
+   "repo": "zotero-local-mcp",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "zotero_mcp_http.py",
+    "zotero_search.py"
+   ]
+  }
+ ]
+}

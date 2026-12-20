@@ -1,0 +1,79 @@
+{
+ "owner": "BigSimmo",
+ "start": "2026-11-01",
+ "editsSource": "https://raw.githubusercontent.com/BigSimmo/ai-rules/main/ledger/estate-edits.jsonl",
+ "note": "Every repository whose main-branch changes count as work on the system. category: system, backup (direct pushes are counted, not listed) or product. Add a repository here when it joins the estate. A repo may set its own start date (forks). showPrivateTitles stays false while agent-estate is public; set it true once agent-estate is private (titles then fill in on the next harvest with --since).",
+ "repos": [
+  {
+   "name": "agent-estate",
+   "category": "system"
+  },
+  {
+   "name": "ai-rules",
+   "category": "system"
+  },
+  {
+   "name": "edge-platform",
+   "category": "system"
+  },
+  {
+   "name": "hermes-agent",
+   "category": "system",
+   "start": "2026-12-03",
+   "note": "Fork of the upstream Hermes project; work before the first BigSimmo pull request is upstream history, not ours."
+  },
+  {
+   "name": "josh-mcp-gateway",
+   "category": "system"
+  },
+  {
+   "name": "mcp-servers",
+   "category": "system"
+  },
+  {
+   "name": "clinical-rag-mcp",
+   "category": "system"
+  },
+  {
+   "name": "outlook-local-mcp",
+   "category": "system"
+  },
+  {
+   "name": "zotero-local-mcp",
+   "category": "system"
+  },
+  {
+   "name": "cloud-docling-mcp",
+   "category": "system"
+  },
+  {
+   "name": "openclaw-pc-integrations",
+   "category": "system"
+  },
+  {
+   "name": "agent-backups",
+   "category": "backup"
+  },
+  {
+   "name": "openclaw-hermes-config-backups",
+   "category": "backup"
+  },
+  {
+   "name": "ward-flow-backup",
+   "category": "backup"
+  },
+  {
+   "name": "PsychSift",
+   "category": "product"
+  },
+  {
+   "name": "Ward-Flow",
+   "category": "product"
+  },
+  {
+   "name": "Communication",
+   "category": "product"
+  }
+ ],
+ "showPrivateTitles": false
+}

@@ -1,14 +1,23 @@
 {
   "generatedAt": "2026-12-20",
   "counts": {
-    "total": 572,
+    "total": 576,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 566
+    "stale": 570
   },
   "items": [
+    {
+      "id": "automations:codex-agent-instructions-paperclip-reconciliation",
+      "kind": "automations",
+      "owner": "codex",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
     {
       "id": "automations:codex-atlas-tuesday-recovery",
       "kind": "automations",

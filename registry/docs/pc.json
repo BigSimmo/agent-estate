@@ -1,0 +1,35 @@
+{
+ "name": "PC setup and browser",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "Rebuilding the PC, file tidy and the browser ladder.",
+ "maxAgeDays": 60,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "docs/REBUILD-PC.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "pc/scripts/file-tidy/README.md",
+   "kind": "runbook",
+   "watches": [
+    "pc/scripts/file-tidy"
+   ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "servers/pc/browser-use/README.md",
+   "kind": "guide",
+   "watches": [
+    "servers/pc/browser-use"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "BROWSER-USE-CLOUD.md",
+   "kind": "guide"
+  }
+ ]
+}

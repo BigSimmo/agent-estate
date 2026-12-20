@@ -38,6 +38,50 @@ Dry run by default: lists the newest real backup per kind (Paperclip `.age`, Her
 `--apply` restores each into a fresh temp folder (always wiped), counts files, and prints the same JSON shape as `run.mjs` (counts only, generic reasons). Keys only via `agentvault run` env (`DRILL_AGE_IDENTITY`, `DRILL_OCENC_PRIVATE_KEY`, `DRILL_BROWSERNODE_PASSPHRASE`); never written to disk or logged.
 
 ```
-node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; {"paperclip":DIR,"ocenc":DIR,"browsernode":DIR,"wardflow":DIR}
+node pc/scripts/backup-gate/real-drill.mjs --config drill.json            # dry run; see config keys below
 agentvault run -- node pc/scripts/backup-gate/real-drill.mjs --config drill.json --apply
 ```
+
+**Config keys** (`--config` JSON; a flag of the same name overrides): `paperclip`, `browsernode`, `wardflow` (one folder each), and for the Hermes/OpenClaw encrypted backups (all use the `ocenc` restore and the same `DRILL_OCENC_PRIVATE_KEY`):
+- `hermes` and `openclaw`: one folder each, reported as their own entries `hermes` and `openclaw`. Use these when both Cloud backups live in different folders.
+- `ocenc`: a single folder string (as before, reported as `ocenc`) **or** a JSON array of folders (or repeat `--ocenc DIR`), each reported as `ocenc:<folder name>` (a second folder with the same name gets `-2`).
+Example: `{"paperclip":"D:\\Backups\\paperclip","hermes":"D:\\Backups\\hermes","openclaw":"D:\\Backups\\openclaw","browsernode":"D:\\Backups\\bn","wardflow":"D:\\Backups\\wf"}`. Each kind restores its folder's newest backup.
+
+**Key format:** `DRILL_OCENC_PRIVATE_KEY` may be a normal multi-line PEM or a PEM flattened onto one line (header, body and footer separated by spaces or nothing); it is re-wrapped at 64 characters before use (`lib/pem.mjs`), for both the OCENC1 and the W5 envelopes. The key is never logged.
+
+**Timeouts:** `--timeout-ms` (default 600000 = 10 minutes) is the limit for each kind and for every child process (`git`, `age`, `tar`) inside it; there is no separate 60 s cap (a `git fsck` on a 126 MB Ward Flow bundle took 62 s). Every child still has a timeout.
+
+### Posting the result: `--post`
+
+`real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc` (or `real-hermes`, `real-openclaw`, `real-ocenc-<folder>`: lowercase letters, digits and hyphens only, max 40 characters, as the hub requires), `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
+**Caveat:** the hub keeps one latest result (`backup-gate:latest`), so a real-drill post overwrites the synthetic gate's result and vice versa. A separate "real drill" tile needs a hub change (second KV key chosen by the `real-` kind prefix or the body's `source: "real-drill"` field, which the hub currently drops).
+
+### Monthly real drill (`drill-via-agentvault.mjs`, `install-monthly-drill.ps1`)
+
+```
+node pc/scripts/backup-gate/drill-via-agentvault.mjs --config FILE --out RECEIPT [--only hermes,wardflow] [--post https://URL]
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1                    # same as -WhatIf: prints what it would register
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Install           # registers "Estate monthly real restore drill"
+powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo              # removes only that task
+```
+
+**What one run does**, kind by kind: copies the single newest backup into `<workRoot>\monthly-<time>\offpc\<kind>`, checks its `.sha256` if one is published, restores it with `real-drill.mjs`, then deletes the copies.
+- **Newest** means the newest timestamp in the file name. Modified times are ignored because copying resets them.
+- **Sources** are only listed by name and read, never written to, moved or deleted. `r2` downloads from the bucket with the `aws` CLI. `folder` holds the backups directly. `dated-folders` looks in the 6 latest `YYYY-MM-DD` folders. Nothing is searched recursively.
+- **Keys** are injected by agentvault into one child process per kind, and Ward Flow needs none. If the local agentvault hub is healthy it is used, otherwise the launcher is started over stdio. The route is chosen once: after a command is sent, a timeout or error is a failure and is never retried, so a slow drill cannot run twice.
+- **Limits:** each vault call is capped at 600 seconds by agentvault, so each restore gets 540 seconds and can wipe its own temp folder first.
+- **Clean-up** deletes only files this run created, then folders that are empty. Anything else (for example a clone left by a killed child) is kept, and the receipt says `cleanupComplete: false` with its location. Restored data may be in there, so check it by hand.
+
+**Config** is a JSON file on the PC, never in this repo, because it names vault items. Copy `monthly-drill.example.json` to `%USERPROFILE%\.estate-drill\monthly-drill.json`. Set `offPc` to `false` for a backup that only exists on the PC; it is copied into the receipt.
+
+**Receipt:** `{checkedAt, ok, passed, failed, skipped, cleanupComplete, kinds:[{kind, ok, files, offPc, source, backup, sha256, msElapsed, reason?}]}`. `sha256` is `match`, or `none` when no checksum is published. `files` is 1 for a Hermes or OpenClaw backup in the W5 format, which holds one archive. Exit codes: 0 ok, 1 a kind failed or clean-up is incomplete, 2 bad arguments or config, 3 post failed, 127 script or node missing.
+
+**Posting to the hub is off by default.** `-Post` (and optionally `-HubUrl`) on the installer or wrapper turns it on; it needs `keys.EDGE_HUB_TOKEN` in the config and sends counts only.
+
+**Installer options:** `-ConfigPath`, `-ReceiptDir` (default `%USERPROFILE%\.estate-drill\receipts`), `-RepoPath` (default: three folders above the script), `-Post`, `-HubUrl`. The task runs on day 1 of each month at 10:00 local time (the PC must be on Perth time; the installer warns otherwise), as the current user, not elevated, run-when-missed, one instance, 2 hour limit. `-Install` refuses if the task already exists; use `-Undo` first. The scripts hold no secrets.
+
+Tests (synthetic only): `node --test pc/scripts/backup-gate/test-drill-via-agentvault.mjs pc/scripts/backup-gate/lib/test-drill-fetch.mjs pc/scripts/backup-gate/lib/test-vault-run.mjs`
+
+### Sandbox kit (`sandbox-drill/`)
+
+A Windows Sandbox config plus script for a clean-machine drill with typed-in keys. See `sandbox-drill/README.md`. Its download fingerprints for MinGit and age are `FILL-ME` until pinned, and the script refuses to run until they are.

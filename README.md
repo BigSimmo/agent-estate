@@ -4,12 +4,15 @@ This repository is the reviewable source snapshot. Merging a pull request update
 
 | Repository path | Deployed path |
 | --- | --- |
+| `pc/adapters/model-switchboard.json` | `C:\Users\joshs\.paperclip\adapters\model-switchboard.json` |
+| `pc/adapters/model-switchboard.mjs` | `C:\Users\joshs\.paperclip\adapters\model-switchboard.mjs` |
 | `pc/adapters/openclaw-dpapi-task.py` | `C:\Users\joshs\.paperclip\adapters\openclaw-dpapi-task.py` |
 | `pc/adapters/paperclip-run-helper.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-run-helper.mjs` |
 | `pc/adapters/run-agy.mjs` | `C:\Users\joshs\.paperclip\adapters\run-agy.mjs` |
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
+| `pc/adapters/run-usage.mjs` | `C:\Users\joshs\.paperclip\adapters\run-usage.mjs` (imported by `run-claude.mjs`, `run-codex.mjs` and `run-agy.mjs`; install it with them) |
 | `pc/adapters/run-grok.mjs` | `C:\Users\joshs\.paperclip\adapters\run-grok.mjs` |
 | `pc/adapters/run-hermes-cloud.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-cloud.mjs` |
 | `pc/adapters/run-hermes-local.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-local.mjs` |
@@ -52,6 +55,13 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-automation-checker.mjs` | `/opt/paperclip/services/paperclip-automation-checker.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
 | `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
@@ -69,6 +79,13 @@ The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worke
 
 The Hermes upstream memory patient mask (JOSA-985) has a [separate staging and rollback runbook](hermes/README.md). It is not part of the Paperclip worker installer.
 
+## Money and token reporting (B12)
+
+Two parts, both alert only. Nothing here stops or blocks an agent.
+
+- **Per-run token use** (`pc/adapters/run-usage.mjs`): after a Claude, Codex or Antigravity run, the adapter reads that run's own session file (for Antigravity, the launched conversation's `transcript.jsonl` under `~/.gemini/antigravity-cli/brain/`, plus any subagent conversations verified from its own log) and posts one Paperclip cost event per model (tokens only, `costStatus` `unpriced`, `costCents` `"0"`; idempotency key `<run id>:<model>`). No prompt or reply text is sent. It fails open: a failed report never changes the adapter's exit code or output. Antigravity (`run-agy.mjs`) skips reporting when it cannot identify the launched conversation. Set `PAPERCLIP_USAGE_REPORT=0` in the adapter environment to turn reporting off; leave it unset to keep it on. Reports also need `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_AGENT_ID`, `PAPERCLIP_RUN_ID`, `PAPERCLIP_API_KEY` and `PAPERCLIP_API_URL`, which Paperclip sets for each run. Session files are read from `CLAUDE_CONFIG_DIR` (default `~/.claude`), `CODEX_HOME` (default `~/.codex`) and the home directory's `.gemini` folder (Antigravity). Rows without a valid timestamp at or after the run start are not counted, so resumed sessions do not inflate the totals.
+- **Monthly spend meter** (`vm/services/paperclip-spend-meter.mjs`): the sweeper writes the daily `spend-meter-YYYY-MM-DD` document on JOSA-770 after 07:00 AWST, with forecast alerts at 80% and 100% of the cap. The cap is read in one place, `PAPERCLIP_SPEND_CAP_AUD` in the sweeper's environment (default 60, the A$60/month cap). The document carries `<!-- spend-cap-aud=N -->` so the hub reads the same cap. Paperclip agent `budgetMonthlyCents` stays 0, because Paperclip's own budget is a hard stop. Changing the cap is Josh's decision.
+
 ## Sweeper outside watch (deploy day)
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
@@ -78,6 +95,27 @@ Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment
 ## Completion evidence deployment
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
+
+## Paperclip proven-close
+
+The sweeper reports eligible blocked issues and holds their automatic close with
+`atomic_close_unavailable` when no higher-priority hold applies. Neither
+`--apply-usage-retry` nor `--apply` enables an automatic close in this revision.
+An invocation without apply flags previews actions and prints a warning.
+
+The status-only automation guard requires current assignee ACK, assignment-scoped
+proof, a recorded stall in that assignment, and no open children. After checking
+the board's terminal decisions, it re-reads the issue immediately before forwarding
+the PATCH. Paperclip's `expectedStatusVersion` supports backlog-to-todo only.
+The PATCH remains unconditional: an issue or its evidence can change after the
+last relevant read. Keep scheduled proven-close on hold until Paperclip can enforce
+the close preconditions atomically.
+
+The board owns any future activation. After atomic closure is available and tested,
+save a dated copy of `/etc/systemd/system/paperclip-sweeper.service` before changing
+its `ExecStart`. Apply the supported activation setting, reload systemd, and verify
+the effective command and a controlled eligible closure. To undo, restore the saved
+unit and reload systemd as one rollback operation, then verify the original command.
 
 ## OpenClaw PC node ESTOP guard (merged to this repository; install status not verified here)
 
@@ -143,3 +181,7 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 ## Retired components
 
 Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+
+## Model switchboard (F201)
+
+To change which model does which job, edit `pc/adapters/model-switchboard.json`. It lists, per adapter (`claude`, `codex`, `grok`), the `default` model, the `light` model used for review and read-only runs, and for `claude` the `subagent` model. The change takes effect on the next run after the PC copy is updated (copy `model-switchboard.json` and `model-switchboard.mjs` next to the `run-*.mjs` files). Copy `model-switchboard.mjs` to the PC with or before the `run-*.mjs` files, because they import it and a missing `.mjs` crashes the adapter; a missing `.json` is safe. Order of precedence: an explicit `--model` flag, then the existing env overrides (for example `PAPERCLIP_CLAUDE_MODEL`), then the file, then the built-in defaults. If the file is missing or invalid the adapters log one warning and use the built-in defaults, so a bad edit never stops a run. Set `PAPERCLIP_MODEL_SWITCHBOARD` to use a file at another path.

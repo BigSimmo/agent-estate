@@ -1,0 +1,50 @@
+name: Library daily test
+# F70: one read-only search of the clinical library, daily at 06:47 AWST. The gate is counts-only: it prints
+# check ids, PASS/FAIL and a rank, never result text or token values. See vm/verification/b16-library-gate.mjs.
+# Signs in with one gateway bearer key (the gateway's tool routes take only bearer/OAuth, not a Cloudflare Access pair).
+# Until the three secrets below exist the run reports NOT_CONFIGURED and FAILS (exit 1), so the run list never shows a
+# green run without a real search.
+on:
+  schedule:
+    - cron: '47 22 * * *' # 06:47 AWST
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  library-daily-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Library daily test (counts only)
+        env:
+          B16_SEARCH_URL: ${{ secrets.B16_SEARCH_URL }}
+          B16_GATEWAY_TOKEN: ${{ secrets.B16_GATEWAY_TOKEN }}
+          B16_LIBRARY_TITLE: ${{ secrets.B16_LIBRARY_TITLE }}
+        run: |
+          mkdir -p library-daily-out
+          if [ -z "$B16_SEARCH_URL" ] || [ -z "$B16_GATEWAY_TOKEN" ] || [ -z "$B16_LIBRARY_TITLE" ]; then
+            msg="NOT_CONFIGURED: library daily test secrets missing"
+            echo "$msg"
+            echo "$msg (no search was made; this is not a pass)" >> "$GITHUB_STEP_SUMMARY"
+            printf '{"gate":"b16_library_gate","status":"NOT_CONFIGURED","detail":"secrets missing; no search made"}\n' > library-daily-out/report.json
+            echo "::error::NOT_CONFIGURED: no search was made"
+            exit 1
+          fi
+          rc=0
+          node vm/verification/b16-library-gate.mjs --only library-daily-test --json > library-daily-out/report.json || rc=$?
+          echo "library-daily-test exit code: $rc"
+          node -e 'const r=JSON.parse(require("fs").readFileSync("library-daily-out/report.json","utf8"));for(const c of r.checks)console.log(c.check,c.status,c.detail)' >> "$GITHUB_STEP_SUMMARY" || true
+          # Hub check-in would go here once a check-in-only key exists (needs a new secret; not added yet).
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: library-daily-test
+          path: library-daily-out
+          retention-days: 30

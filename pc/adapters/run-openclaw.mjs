@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
@@ -15,9 +16,10 @@ import {
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
+  setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApproval, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -97,9 +99,12 @@ function stripBenignNegations(text) {
 }
 
 function hasQuestionLine(text) {
-  return text.split(/\r?\n/).some((rawLine) => {
+  const withoutCode = String(text ?? "")
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "");
+  return withoutCode.split(/\r?\n/).some((rawLine) => {
     const line = rawLine.trim();
-    if (!line) return false;
+    if (!line || line.startsWith(">")) return false;
     const stripped = line.replace(/https?:\/\/\S+/g, "").trim().replace(/['")\]]+$/g, "").replace(/[*_`~]+$/g, "");
     return stripped.endsWith("?");
   });
@@ -376,44 +381,13 @@ export function readSessionChoice(file, { keep = false } = {}) {
 
 export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attach on this wake (no resend).";
 
-/**
- * Park a long OpenClaw run with a Paperclip issue monitor instead of a self-owned block.
- * Paperclip reverses a self-owned "blocked" while a follow-on run is queued
- * (assigned_work_invariant / blocked_with_live_run) and then escalates the repair, but it
- * accepts a future monitor as a durable wait: the task stays in_progress, no continuation
- * wake is queued, and at nextCheckAt it wakes the assignee once (wakeReason
- * "issue_monitor_due"). The wake can re-attach only if it still owns the original
- * dispatch generation. Existing executionPolicy fields are kept.
- */
-export async function setLongRunMonitor(
-  issueId,
-  summary,
-  delaySec,
-  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), origin } = {},
-) {
-  if (!issueId) return { ok: false, reason: "no_issue" };
-  const route = `/issues/${encodeURIComponent(issueId)}`;
-  const current = await fetchImpl(route);
-  if (!current?.ok) return { ok: false, reason: `read_http_${current?.status ?? 0}` };
-  // Only the current assignee of an active task may replace its monitor: a mention run on
-  // someone else's task, or a task reassigned mid-run, must not get our re-attach wake.
-  if (!agentId || current.body?.assigneeAgentId !== agentId || current.body?.status !== "in_progress") {
-    return { ok: false, reason: "not_owner" };
-  }
-  if (origin && !matchesOrigin(origin, current.body)) return { ok: false, reason: "stale_dispatch" };
-  const policy = current.body?.executionPolicy && typeof current.body.executionPolicy === "object"
-    ? current.body.executionPolicy
-    : {};
-  const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
-  const body = {
-    executionPolicy: {
-      ...policy,
-      monitor: { nextCheckAt, notes: LONG_RUN_MONITOR_NOTES, scheduledBy: "assignee" },
-    },
-  };
-  if (summary) body.comment = String(summary).slice(0, 4000);
-  const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
-  return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
+/** Park a long OpenClaw run on a Paperclip monitor; refused once the task has a newer dispatch generation. */
+export function setLongRunMonitor(issueId, summary, delaySec, { origin, ...opts } = {}) {
+  return setIssueMonitor(issueId, summary, delaySec, {
+    ...opts,
+    notes: LONG_RUN_MONITOR_NOTES,
+    ...(origin ? { stillCurrent: issue => matchesOrigin(origin, issue) } : {}),
+  });
 }
 
 export function rewakeDelaySeconds(env = process.env) {
@@ -643,6 +617,41 @@ const OPENCLAW_WAIT_SECONDS = Number.isFinite(parsedWaitSec)
   : 780;
 const OPENCLAW_WRAPPER_TIMEOUT_MS = (OPENCLAW_WAIT_SECONDS + 60) * 1000;
 
+export function resolveOpenClawRunBudgets({
+  runStartedAtMs = null,
+  env = process.env,
+  nowMs = Date.now(),
+  baseWaitSeconds = OPENCLAW_WAIT_SECONDS,
+  baseWrapperTimeoutMs = OPENCLAW_WRAPPER_TIMEOUT_MS,
+} = {}) {
+  const budget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: baseWrapperTimeoutMs,
+    runStartedAtMs,
+    env,
+    nowMs,
+    serverMarginMs: 120_000,
+    minTimeoutMs: 75_000,
+  });
+  if (budget.preExpired) {
+    return {
+      preExpired: true,
+      waitSeconds: 0,
+      wrapperTimeoutMs: 0,
+      elapsedQueueMs: budget.elapsedQueueMs,
+      remainingServerMs: budget.remainingServerMs,
+    };
+  }
+  const wrapperTimeoutMs = Math.min(baseWrapperTimeoutMs, budget.timeoutMs);
+  const waitSeconds = Math.max(10, Math.min(baseWaitSeconds, Math.floor((wrapperTimeoutMs - 60_000) / 1000)));
+  return {
+    preExpired: false,
+    waitSeconds,
+    wrapperTimeoutMs,
+    elapsedQueueMs: budget.elapsedQueueMs,
+    remainingServerMs: budget.remainingServerMs,
+  };
+}
+
 async function main() {
 const parsed = parseWrapperArgs();
 const target = parsed.target === "cloud" ? "cloud" : "local";
@@ -802,16 +811,20 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 // the run's own Paperclip identity, so tell OpenClaw to reply only.
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
   + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
-  + "Where the task asks you to post a comment or mark it done, put that text in your reply.";
+  + "Where the task asks you to post a comment or mark it done, put that text in your reply. "
+  + "For Windows PC tasks, call `node_exec` directly on the Windows Browser (JOSH) node: `nodes` needs operator.admin, which "
+  + "this route lacks. If `nodes` returns an owner-authority refusal, treat it as non-fatal and carry on with `node_exec`.";
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
 const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
 const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
 // The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
-const prompt = await (async () => {
+// Lookup only: the approval is claimed (single use) just before the task is really sent, see below.
+let approvalMatch = null;
+const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
+let prompt = await (async () => {
   if (!boardPrompt) return boardPrompt;
-  const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map() }).prompt;
   if (!brief.issue?.id) return noRecord();
   try {
     const keys = loadOwnerPublicKeys();
@@ -819,10 +832,12 @@ const prompt = await (async () => {
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
-    return withOwnerApprovalLine(boardPrompt, list, {
+    const out = withOwnerApprovalLine(boardPrompt, list, {
       issue: brief.issue, target, publicKeys: keys,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
-    }).prompt;
+    });
+    approvalMatch = out.match;
+    return out.prompt;
   } catch { return noRecord(); }
 })();
 if (!prompt) {
@@ -925,6 +940,7 @@ const pendingRun = reservation ? {
   ...reservation,
   sessionSlug: readSessionChoice(sessionOutFile, { keep: true }) || savedRun?.sessionSlug || reservation.sessionSlug,
 } : savedRun;
+const ocBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
 if (pendingRun) {
   if (reservation?.route === "tray") await reconcile("the tray route cannot re-attach to the original send");
   const maxHours = pendingMaxHours();
@@ -933,7 +949,7 @@ if (pendingRun) {
   }
   let kind = "retry_later";
   if (reservation ? hasDpapiRoute : routeMode === "dpapi") {
-    const waitRes = await execChecked({
+    const waitRes = ocBudget.preExpired ? { exitCode: 1, timedOut: true, stdout: "", stderr: "" } : await execChecked({
       executable: PYTHON_EXE,
       args: [
         "-B", DPAPI_TASK_PY,
@@ -945,14 +961,15 @@ if (pendingRun) {
         "--token",
         pendingRun.token,
         "--wait",
-        String(OPENCLAW_WAIT_SECONDS),
+        String(ocBudget.waitSeconds),
         // Lets the re-attach notice a gateway restart (or hours of silence) that killed the run.
         ...(Number.isFinite(Date.parse(pendingRun.startedAt || ""))
           ? ["--started-at", String(Math.floor(Date.parse(pendingRun.startedAt) / 1000))]
           : []),
       ],
       env: baseChildEnv,
-      defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+      defaultTimeoutMs: ocBudget.wrapperTimeoutMs,
+      allowEnvTimeoutOverride: false,
       streamOutput: false,
     });
     await requireCurrentOrigin();
@@ -1075,6 +1092,26 @@ if (!route.allowed) {
   process.exit(2);
 }
 
+// Before any reservation or send: a run that sat queued past its server budget is reported, not dispatched.
+const sendBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
+if (sendBudget.preExpired) {
+  const timeoutMsg = `[openclaw-${target}] Run queued ${Math.round(sendBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(sendBudget.remainingServerMs / 1000)}s) below safety margin. Nothing was sent.`;
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model: `openclaw-${target}`,
+    transport: routeMode,
+    outcome: "timed_out",
+    exitCode: 124,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief?.issue?.identifier || brief?.issue?.id || null,
+    worker: `openclaw-${target}`,
+  });
+  if (brief?.issue?.id) {
+    await reportRunResult(brief.issue, timeoutMsg, undefined, { wakeReason: brief.wakeReason, agentName: `openclaw-${target}` });
+  }
+  process.exit(124);
+}
+
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
 const runToken = randomUUID().replace(/-/g, "").slice(0, 16);
@@ -1099,6 +1136,15 @@ if (reservationFile) {
     process.exit(0);
   }
 }
+// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used, ledger unwritable),
+// send the task without the approval line: the run then asks again, exactly as when no approval exists.
+if (approvalMatch) {
+  const claim = claimOwnerApproval(approvalMatch);
+  if (!claim.ok) {
+    process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; dispatching without it\n`);
+    prompt = noRecord();
+  }
+}
 const sendArgs = [
   ...baseArgs,
   "send",
@@ -1108,7 +1154,7 @@ const sendArgs = [
   "--session",
   sessionSlug,
   "--wait",
-  String(OPENCLAW_WAIT_SECONDS),
+  String(sendBudget.waitSeconds),
   ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
@@ -1117,7 +1163,8 @@ const res = await execChecked({
   executable: execBin,
   args: sendArgs,
   env: childEnv,
-  defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS,
+  defaultTimeoutMs: sendBudget.wrapperTimeoutMs,
+  allowEnvTimeoutOverride: false,
   streamOutput: !issueId,
 });
 if (issueId) {

@@ -1,5 +1,5 @@
 {
-  "name": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+  "name": "Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED)",
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "paperclip-wa-health-trim-dry-run",
@@ -9,7 +9,7 @@
       "cron": "10 20 * * *",
       "tz": "UTC"
     },
-    "purpose": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+    "purpose": "Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED)",
     "maxGapMinutes": "unknown",
     "evidence": "unit journal",
     "status": "paused",

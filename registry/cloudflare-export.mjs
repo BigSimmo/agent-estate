@@ -1,11 +1,19 @@
 #!/usr/bin/env node
 // Read-only Cloudflare inventory export (JOSA-1102). GET requests only.
-// Usage: CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b,c | --repos-file FILE] [--dry-run]
+// Usage: CLOUDFLARE_API_TOKEN=... node registry/cloudflare-export.mjs [--out-dir DIR] [--repos a,b,c | --repos-file FILE] [--dry-run] [--worker-source] [--d1-schema]
+// Opt-in extras (JOSA-1294; off by default, also CLOUDFLARE_EXPORT_WORKER_SOURCE=1 / CLOUDFLARE_EXPORT_D1_SCHEMA=1):
+//   --worker-source  GET /accounts/{id}/workers/scripts/{name}/content/v2 -> workers/<account>/<name>.js (or workers/<account>/<name>/<part> when multipart)
+//     https://developers.cloudflare.com/api/workers/legacy/scripts/content/methods/get/
+//   --d1-schema      one fixed read-only SELECT on sqlite_master per D1 database via
+//     POST /accounts/{id}/d1/database/{db}/query -> d1/<account>/<name>.sql (schema SQL only, no data rows)
+//     https://developers.cloudflare.com/api/d1/methods/query/
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BASE = "https://api.cloudflare.com/client/v4";
+export const PAGES_PER_PAGE = 10; // Cloudflare Pages list projects: per_page max 10
 const SECRET_KEY = /secret|token|key|password|value/i;
 
 export function stripSecrets(v) {
@@ -65,10 +73,11 @@ export function createClient({ fetch: fetchImpl = globalThis.fetch, token, timeo
     }
     return body;
   }
-  async function list(p, params = {}, pick = (r) => r) {
+  // perPage: most list endpoints accept 50, but Pages projects rejects anything above 10.
+  async function list(p, params = {}, pick = (r) => r, perPage = 50) {
     const all = [];
     for (let page = 1; page <= 1000; page++) {
-      const body = await request("GET", p, { ...params, page, per_page: 50 });
+      const body = await request("GET", p, { ...params, page, per_page: perPage });
       all.push(...(pick(body.result) || []));
       const total = body.result_info?.total_pages ?? 1;
       if (page >= total) break;
@@ -89,8 +98,72 @@ export function createClient({ fetch: fetchImpl = globalThis.fetch, token, timeo
     }
     return all;
   }
-  return { request, list, listCursor };
+  // Raw GET returning bytes + Content-Type (Worker content may be a single script or multipart/form-data). 204 => null (e.g. assets-only Worker).
+  async function requestRaw(p) {
+    const signal = AbortSignal.timeout(timeoutMs);
+    let res, out = null;
+    try {
+      res = await fetchImpl(BASE + p, { method: "GET", signal, headers: { Authorization: `Bearer ${token}` } });
+      if (res.ok && res.status !== 204) out = { contentType: res.headers.get("content-type") || "", buffer: Buffer.from(await res.arrayBuffer()) };
+    } catch (e) {
+      const timedOut = signal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError";
+      throw new Error(`Cloudflare GET ${p} failed: ${timedOut ? `timed out after ${timeoutMs}ms` : "network error"}`);
+    }
+    if (!res.ok) throw new Error(`Cloudflare GET ${p} failed: HTTP ${res.status}`);
+    return out;
+  }
+  // The one documented non-GET call: a D1 read query. Pinned to the fixed schema SELECT; anything else is refused before any request.
+  async function d1Query(accountId, dbId, sql) {
+    assertSelectOnly(sql);
+    if (sql !== D1_SCHEMA_SQL) throw new Error("Refusing D1 query: only the fixed schema query may run");
+    const p = `/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(dbId)}/query`;
+    const signal = AbortSignal.timeout(timeoutMs);
+    let res, body = null;
+    try {
+      res = await fetchImpl(BASE + p, {
+        method: "POST", signal,
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ sql }),
+      });
+      try { body = await res.json(); } catch { /* handled below */ }
+    } catch (e) {
+      const timedOut = signal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError";
+      throw new Error(`Cloudflare D1 query failed: ${timedOut ? `timed out after ${timeoutMs}ms` : "network error"}`);
+    }
+    if (!res.ok || !body || body.success === false) {
+      throw new Error(`Cloudflare D1 query failed: HTTP ${res.status}: ${(body?.errors || []).map((e) => e.message).join("; ") || "no detail"}`);
+    }
+    return body.result?.[0]?.results ?? [];
+  }
+  return { request, requestRaw, d1Query, list, listCursor };
 }
+
+export function assertSelectOnly(sql) {
+  const s = String(sql ?? "").trim().replace(/;\s*$/, "");
+  if (!/^select\s/i.test(s) || s.includes(";")) throw new Error("Refusing D1 query: only a single SELECT statement is allowed");
+  return s;
+}
+
+// Fixed schema query: table/index/view/trigger DDL only, tables first so replaying the file works. No user tables are read, so no data rows can be returned.
+export const D1_SCHEMA_SQL =
+  "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table','index','view','trigger') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 WHEN 'trigger' THEN 3 ELSE 4 END, name";
+
+const shortHash = (n) => createHash("sha256").update(String(n)).digest("hex").slice(0, 8);
+// Collision-safe path segment: never traversal, never empty; a hash of the raw name is added whenever sanitising changed it.
+const safeFile = (n) => {
+  const raw = String(n ?? "");
+  const clean = raw.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_");
+  if (clean === "") return `unnamed-${shortHash(raw)}`;
+  if (clean === raw) return clean;
+  const i = clean.lastIndexOf(".");
+  return i > 0 ? `${clean.slice(0, i)}-${shortHash(raw)}${clean.slice(i)}` : `${clean}-${shortHash(raw)}`;
+};
+// Multipart part filename -> relative path (subfolders kept, "." / ".." / empty segments dropped).
+const safePartPath = (n) => {
+  const segs = String(n ?? "").split(/[\\/]+/).filter((x) => x && x !== "." && x !== "..").map(safeFile);
+  return segs.length ? path.join(...segs) : safeFile("");
+};
+const isMultipart = (ct) => /^multipart\/form-data/i.test(ct);
 
 const byKey = (...keys) => (a, b) => {
   for (const k of keys) {
@@ -111,11 +184,12 @@ const githubTag = (tags) => {
 };
 const repoName = (full) => (full ? full.split("/").pop() : null);
 
-export async function runExport({ fetch, token, outDir = "registry/cloudflare", repos = null, dryRun = false }) {
+export async function runExport({ fetch, token, outDir = "registry/cloudflare", repos = null, dryRun = false, workerSource = false, d1Schema = false }) {
   const c = createClient({ fetch, token });
   const accounts = (await c.list("/accounts")).map((a) => ({ id: a.id, name: a.name }));
   const zones = (await c.list("/zones")).map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id ?? null }));
 
+  const extras = {}; // relative path -> text (opt-in)
   const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [];
   for (const z of zones) {
     for (const r of await c.list(`/zones/${z.id}/dns_records`)) {
@@ -127,7 +201,10 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       if (r.script) (routesByScript[r.script] ||= []).push(r.pattern);
     }
   }
+  const nameCounts = {};
+  for (const a of accounts) nameCounts[a.name] = (nameCounts[a.name] || 0) + 1;
   for (const a of accounts) {
+    const acctDir = safeFile(nameCounts[a.name] > 1 || !a.name ? `${a.name || "account"}-${a.id}` : a.name);
     for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
       const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
         ({ name: p.name, decision: p.decision, include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
@@ -137,8 +214,27 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     for (const s of await c.list(`/accounts/${a.id}/workers/scripts`)) {
       const name = s.id || s.name;
       workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
+      if (workerSource) {
+        const src = await c.requestRaw(`/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}/content/v2`);
+        if (src && isMultipart(src.contentType)) {
+          const form = await new Response(src.buffer, { headers: { "content-type": src.contentType } }).formData();
+          for (const [key, part] of form.entries()) {
+            const bytes = typeof part === "string" ? Buffer.from(part, "utf8") : Buffer.from(await part.arrayBuffer());
+            extras[path.join("workers", acctDir, safeFile(name), safePartPath(typeof part === "string" ? key : part.name || key))] = bytes;
+          }
+        } else if (src) {
+          extras[path.join("workers", acctDir, `${safeFile(name)}.js`)] = src.buffer;
+        }
+      }
     }
-    for (const p of await c.list(`/accounts/${a.id}/pages/projects`)) {
+    if (d1Schema) {
+      for (const db of await c.list(`/accounts/${a.id}/d1/database`)) {
+        const rows = await c.d1Query(a.id, db.uuid || db.id, D1_SCHEMA_SQL);
+        const ddl = rows.map((r) => String(r.sql).replace(/;?\s*$/, ";")).join("\n\n");
+        extras[path.join("d1", acctDir, `${safeFile(db.name)}.sql`)] = `-- D1 schema only (no data): ${db.name}\n${ddl}\n`;
+      }
+    }
+    for (const p of await c.list(`/accounts/${a.id}/pages/projects`, {}, (r) => r, PAGES_PER_PAGE)) {
       const cfg = p.source?.config;
       pages.push({ account: a.name, name: p.name, repo: cfg?.owner && cfg?.repo_name ? `${cfg.owner}/${cfg.repo_name}` : null });
     }
@@ -175,16 +271,26 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       if (!fs.existsSync(p) || fs.readFileSync(p, "utf8") !== text) fs.writeFileSync(p, text);
       written.push(p);
     }
+    for (const [rel, text] of Object.entries(extras)) {
+      const p = path.join(outDir, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      const buf = Buffer.isBuffer(text) ? text : Buffer.from(text, "utf8");
+      if (!fs.existsSync(p) || Buffer.compare(fs.readFileSync(p), buf) !== 0) fs.writeFileSync(p, buf);
+      written.push(p);
+    }
   }
   const summary = Object.fromEntries(Object.entries(files).map(([f, d]) => [f.replace(".json", ""), d.length]));
+  if (workerSource || d1Schema) summary.extras = Object.keys(extras).length;
   return { summary, i71, written, dryRun };
 }
 
 function parseArgs(argv) {
-  const o = { dryRun: false, outDir: "registry/cloudflare", repos: null };
+  const o = { dryRun: false, outDir: "registry/cloudflare", repos: null, workerSource: process.env.CLOUDFLARE_EXPORT_WORKER_SOURCE === "1", d1Schema: process.env.CLOUDFLARE_EXPORT_D1_SCHEMA === "1" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--dry-run") o.dryRun = true;
+    else if (a === "--worker-source") o.workerSource = true;
+    else if (a === "--d1-schema") o.d1Schema = true;
     else if (a === "--out-dir") o.outDir = argv[++i];
     else if (a === "--repos") o.repos = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--repos-file") o.repos = fs.readFileSync(argv[++i], "utf8").split(/[\s,]+/).filter(Boolean);

@@ -4,7 +4,8 @@ export const DEFAULT_CAP_AUD = 60;
 export function spendCapAud(env = process.env) {
   const raw = env?.PAPERCLIP_SPEND_CAP_AUD;
   const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  return Number.isFinite(value) && value > 0 ? Number(value.toFixed(2)) : DEFAULT_CAP_AUD;
+  const rounded = Number(value.toFixed(2));
+  return Number.isFinite(rounded) && rounded > 0 ? rounded : DEFAULT_CAP_AUD;
 }
 export const JOB_ID = 'paperclip-spend-meter';
 const RBA = 'https://www.rba.gov.au/rss/rss-cb-exchange-rates.xml';
