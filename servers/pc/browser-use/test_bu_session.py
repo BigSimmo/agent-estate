@@ -1654,7 +1654,7 @@ class FillCodeTests(unittest.TestCase):
         self.assertEqual(len(sock.sent), 2)
         sent2 = bu_session.recv(FakeSocket(sock.sent[1]))
         expr = sent2["params"]["expression"]
-        self.assertIn(json.dumps({"c": self.CODE, "submit": True, "re": bu_session._FILL_CODE_OTP_REGEX}), expr)
+        self.assertIn(json.dumps({"c": self.CODE, "submit": True, "re": bu_session._FILL_CODE_OTP_REGEX, "host": "login.example.com"}), expr)
         self.assertTrue(expr.startswith(bu_session._FILL_CODE_JS))
         receipt = json.loads(out)
         self.assertEqual(
@@ -1673,11 +1673,53 @@ class FillCodeTests(unittest.TestCase):
         self.assertIn("no single one-time-code field found", str(exc.code))
         self.assertEqual(out, "")
 
+    def test_brand_style_hosts_refused(self):
+        for host in ("mybank.com", "bankwest.com.au", "paypal.com", "healthengine.com.au",
+                     "healthdirect.gov.au", "applepay.com", "payments.example.com", "mymedicare.com",
+                     "stgeorgehospital.com", "webmailer.net", "my-clinic-app.com"):
+            with self.subTest(host=host):
+                self.assertTrue(bu_session._is_code_sensitive_host(host))
+        for host in ("example.com", "display.com", "spotify.com", "github.com"):
+            with self.subTest(host=host):
+                self.assertFalse(bu_session._is_code_sensitive_host(host))
+
+    def test_site_env_must_be_registrable(self):
+        for site in ("com", "localhost", "co.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au", "co.nz",
+                     "io", "10.0.0.1", "192.168.1.5", "::1"):
+            with self.subTest(site=site):
+                with self._env(BU_FILL_CODE_SITE=site):
+                    with mock.patch.object(bu_session, "call") as m_call:
+                        with self.assertRaises(SystemExit) as ctx:
+                            bu_session.main(["fill-code", "b-fill"])
+                    m_call.assert_not_called()
+                    self.assertNotIn(self.CODE, str(ctx.exception.code))
+        self.assertTrue(bu_session._is_registrable_host("example.com"))
+        self.assertTrue(bu_session._is_registrable_host("example.com.au"))
+
+    def test_js_rechecks_origin_with_validated_host(self):
+        js = bu_session._FILL_CODE_JS
+        self.assertIn("location.protocol !== 'https:'", js)
+        self.assertIn("location.hostname", js)
+        self.assertIn("args.host", js)
+        self.assertLess(js.index("args.host"), js.index("querySelectorAll('input')"))
+        os.environ.pop("BU_CODE_FILL", None)
+        _, _, _, sock, _ = self._run("https://Login.Example.com./v", result={"code_filled": True, "boxes": 1, "submitted": False})
+        expr = bu_session.recv(FakeSocket(sock.sent[1]))["params"]["expression"]
+        self.assertIn('"host": "login.example.com"', expr)
+
+    def test_js_submit_only_explicit_submit_button(self):
+        js = bu_session._FILL_CODE_JS
+        self.assertNotIn("button:not([type])", js)
+        self.assertNotIn("requestSubmit", js)
+        self.assertIn('button[type="submit"],input[type="submit"]', js)
+        self.assertIn("resend|send again|new code|cancel|back", js)
+        self.assertIn("form.querySelectorAll", js)
+
     def test_fill_code_js_syntax_valid_with_node_check(self):
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node not installed")
-        js = f"{bu_session._FILL_CODE_JS}({json.dumps({'c': '123456', 'submit': True, 're': bu_session._FILL_CODE_OTP_REGEX})});"
+        js = f"{bu_session._FILL_CODE_JS}({json.dumps({'c': '123456', 'submit': True, 're': bu_session._FILL_CODE_OTP_REGEX, 'host': 'example.com'})});"
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
             tf.write(js)
             tf_path = tf.name

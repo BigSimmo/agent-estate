@@ -29,7 +29,7 @@ Key lookup order (same as the browser-use CLI/connector): $BROWSER_USE_API_KEY, 
   bu_session.py watch <browser_id> [--grace 75]  # internal: stop just before timeout so cookies are saved
 Exit codes: 0 ok, 1 error (message on stderr-style exit text). Output is JSON.
 """
-import contextlib, json, os, re, sys, time, argparse, pathlib, urllib.request, urllib.error, urllib.parse, socket, ssl, base64, struct, threading
+import contextlib, ipaddress, json, os, re, sys, time, argparse, pathlib, urllib.request, urllib.error, urllib.parse, socket, ssl, base64, struct, threading
 from datetime import datetime, timedelta, timezone
 
 API = "https://api.browser-use.com"
@@ -1554,11 +1554,26 @@ _CODE_ONLY_SENSITIVE_LABELS = frozenset((
     "hospital", "clinic", "medicare", "mygov", "webmail", "mail", "1password", "ato", "centrelink",
 ))
 _CODE_ONLY_SENSITIVE_DOMAINS = ("health.wa.gov.au",)
+# Brand-style hosts: substring match on each host label (and hyphen token) for these stems.
+# "pay" is the exception: it only matches as a label prefix or suffix (paypal, applepay,
+# payments) so mid-word hits such as "display" are not refused.
+_CODE_ONLY_SENSITIVE_SUBSTRINGS = (
+    "bank", "health", "medic", "hospital", "clinic", "mygov", "centrelink", "webmail", "1password",
+)
+_CODE_PUBLIC_SUFFIXES = frozenset((
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au", "asn.au", "id.au",
+    "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz", "co.jp", "co.in", "co.za", "com.br", "com.cn", "com.sg",
+    "com.hk", "co.kr", "com.mx", "com.tr", "com.ar", "co.id", "co.il",
+))
 _CODE_RE = re.compile(r"^\d{6,8}$")
 _CODE_OFF_VALUES = ("off", "0", "false", "no")
 
 _FILL_CODE_JS = r"""(function(args) {
   try {
+    var curHost = String(location.hostname || '').toLowerCase().replace(/\.+$/, '');
+    if (location.protocol !== 'https:' || !args.host || curHost !== String(args.host).toLowerCase().replace(/\.+$/, '')) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'origin changed' };
+    }
     function isVisible(el) {
       if (!el || !el.getBoundingClientRect) return false;
       if (el.disabled || el.readOnly) return false;
@@ -1640,15 +1655,13 @@ _FILL_CODE_JS = r"""(function(args) {
     if (args.submit) {
       var anchor = boxes[boxes.length - 1];
       var form = anchor.form || (anchor.closest ? anchor.closest('form') : null);
-      var scope2 = form || document;
-      var submitSel = form ? 'button[type="submit"],input[type="submit"],button:not([type])' : 'button[type="submit"],input[type="submit"]';
-      var btns = scope2.querySelectorAll(submitSel);
-      for (var b = 0; b < btns.length; b++) {
-        if (isVisible(btns[b]) && !btns[b].disabled) { btns[b].click(); submitted = true; break; }
-      }
-      if (!submitted && form && typeof form.requestSubmit === 'function') {
-        form.requestSubmit();
-        submitted = true;
+      var badBtn = /resend|send again|new code|cancel|back/i;
+      if (form) {
+        var btns = form.querySelectorAll('button[type="submit"],input[type="submit"]');
+        for (var b = 0; b < btns.length; b++) {
+          var bt = (btns[b].innerText || btns[b].value || btns[b].getAttribute('aria-label') || '');
+          if (isVisible(btns[b]) && !btns[b].disabled && !badBtn.test(bt)) { btns[b].click(); submitted = true; break; }
+        }
       }
     }
     return { code_filled: true, boxes: boxes.length, submitted: submitted };
@@ -1680,8 +1693,31 @@ def _is_code_sensitive_host(host):
     for dom in _CODE_ONLY_SENSITIVE_DOMAINS:
         if host == dom or host.endswith("." + dom):
             return True
-    labels = {tok for part in host.split(".") for tok in part.split("-") if tok}
-    return bool(labels & _CODE_ONLY_SENSITIVE_LABELS)
+    toks = [tok for part in host.split(".") for tok in [part] + part.split("-") if tok]
+    if set(toks) & _CODE_ONLY_SENSITIVE_LABELS:
+        return True
+    for tok in toks:
+        if any(stem in tok for stem in _CODE_ONLY_SENSITIVE_SUBSTRINGS):
+            return True
+        if tok.startswith("pay") or tok.endswith("pay"):
+            return True
+    return False
+
+
+def _is_registrable_host(host):
+    """True for a registrable domain (not a bare label, public suffix or IP literal)."""
+    host = _norm_host(host)
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return False
+    except ValueError:
+        pass
+    if host.replace(".", "").isdigit():
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or not all(labels):
+        return False
+    return host not in _CODE_PUBLIC_SUFFIXES
 
 
 def _host_in_site(host, site):
@@ -1717,13 +1753,16 @@ def fill_code(i, submit=False):
     site = _norm_host(os.environ.get("BU_FILL_CODE_SITE"))
     if not site or not _DOMAIN_LABEL_RE.fullmatch(site):
         sys.exit("Refusing fill-code: BU_FILL_CODE_SITE must be a bare hostname such as example.com.")
+    if not _is_registrable_host(site):
+        sys.exit("Refusing fill-code: BU_FILL_CODE_SITE must be a registrable domain, not a public suffix or IP.")
     if _is_code_sensitive_host(site):
         sys.exit(f"Refusing fill-code: BU_FILL_CODE_SITE is a sensitive site ({site}).")
     browser_id, s = _open_active_page_ws(i)
     try:
         current_url = _eval_ws(s, 1, i, "location.href")
         origin = _validate_code_origin(current_url, site)
-        args_json = json.dumps({"c": code, "submit": bool(submit), "re": _FILL_CODE_OTP_REGEX})
+        page_host = _norm_host(urllib.parse.urlsplit(current_url.strip()).hostname)
+        args_json = json.dumps({"c": code, "submit": bool(submit), "re": _FILL_CODE_OTP_REGEX, "host": page_host})
         val = _eval_ws(s, 2, i, f"{_FILL_CODE_JS}({args_json})")
     finally:
         s.close()
