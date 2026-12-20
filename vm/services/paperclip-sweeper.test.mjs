@@ -10,7 +10,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
-  stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
+  mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
@@ -2311,4 +2311,49 @@ test('self-polling agent (claude-duet) is never re-woken or reassigned while idl
   // Paused Duet falls back to the normal owner-cannot-run reassignment.
   const paused = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'paused' }]);
   assert.equal(classifyStaleIssue({ ...base, updatedAt: at(2) }, paused, now, {}, new Map(), opts).action, 'reassign');
+});
+
+test('mapLimit keeps order and never exceeds its concurrency', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await mapLimit(Array.from({ length: 23 }, (_, i) => i), 5, async (n) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, (23 - n) % 4));
+    inFlight--;
+    return n * 2;
+  });
+  assert.deepEqual(out, Array.from({ length: 23 }, (_, i) => i * 2));
+  assert.equal(peak, 5);
+  assert.deepEqual(await mapLimit([], 5, async () => assert.fail('no items')), []);
+});
+
+test('a sweep reads status=done once and bounds parallel hygiene and queued-hold reads', async (t) => {
+  const total = 160;
+  const done = Array.from({ length: total }, (_, i) => ({ id: `d${i}`, status: 'done', title: 'Synthetic title',
+    projectId: 'project', assigneeAgentId: 'agent', completedAt: new Date(Date.parse('2026-12-12T05:00:00Z') - i * 1000).toISOString() }));
+  const todo = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, status: 'todo', title: `Synthetic todo ${i} unique`,
+    projectId: 'project', assigneeAgentId: `solo-${i}`, updatedAt: '2026-12-12T05:19:59Z' }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 5);
+    return undefined; // Fixture drives the response.
+  };
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? done : todo,
+  };
+  for (const issue of done) routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  for (const issue of todo) routes[`/api/issues/${issue.id}/runs`] = slow([]);
+  const { options, requests } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, automationCheck: false, dryRun: true, forceSpotAudit: true });
+  assert.equal(requests.filter(([method, route]) => method === 'GET' && route.includes('status=done')).length, 1);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
+  const commentReads = requests.filter(([, route]) => /^\/api\/issues\/d\d+\/comments$/.test(route));
+  assert.equal(commentReads.length, 150);
+  assert.ok(!commentReads.some(([, route]) => route === '/api/issues/d159/comments'));
+  assert.equal(report.taskHygiene.commentChecksOverCap, 10);
+  assert.equal(report.taskHygiene.recentDoneWithoutProof.count, 150);
 });
