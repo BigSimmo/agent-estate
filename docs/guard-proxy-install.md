@@ -10,6 +10,7 @@ sign-ins ran out about three hours later. The sign-in check below shows that str
 2. On the VM, copy the live file to `<file>.bak-<change>-<date>`, then install the reviewed file with the same owner and mode.
 3. Restart: `sudo systemctl restart paperclip-guard-proxy`.
 4. Check sign-ins: `node check-signin-passes.mjs` (source: `vm/scripts/`). It sends made-up credentials. All lines must say `PASS`.
-5. If any line says `FAIL`, undo at once: copy the backup back and restart.
+   Exit code 2 means ESTOP is on: don't undo, run it again once Josh clears the stop.
+5. If it exits 1, undo at once: copy the backup back and restart.
 6. Confirm one real renewal: within the next few hours the Paperclip log shows `POST /mcp/oauth/token 200`. If the change
    touched sign-in, ask Josh to sign in once on the web.

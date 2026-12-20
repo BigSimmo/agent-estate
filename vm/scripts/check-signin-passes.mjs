@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks that sign-ins get past the guard proxy and reach Paperclip. Sends made-up credentials only: Paperclip's own
-// "wrong credentials" answer is a pass, and a refusal by the proxy is a failure. Run after every guard proxy change.
-// Usage: node check-signin-passes.mjs [base URL, default http://127.0.0.1:3101]
+// refusal is a pass, and a refusal by the proxy is a failure. Run on the VM after every guard proxy change.
+// Usage: node check-signin-passes.mjs   Exit 0 = pass, 1 = fail (undo the change), 2 = could not check (ESTOP is on).
 import { pathToFileURL } from 'node:url';
 
 const PROXY_ERRORS = /json_required|json_object_required|invalid_json|_blocked|estop_active|guard_proxy_error|upstream_error/;
@@ -16,7 +16,19 @@ export const CHECKS = [
 ];
 
 export function reachedPaperclip(status, text) {
-  return (status === 400 || status === 401) && !PROXY_ERRORS.test(text);
+  if (PROXY_ERRORS.test(text)) return false;
+  // 403 INVALID_ORIGIN is Paperclip's login refusing this script's local address; 429 is its rate limit.
+  return status === 400 || status === 401 || status === 429 || (status === 403 && /INVALID_ORIGIN/.test(text));
+}
+
+/** True only for the guard proxy itself, so checking Paperclip directly by mistake cannot pass. */
+export async function isGuardProxy(base) {
+  try {
+    const res = await fetch(`${base}/healthz`, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+    return (await res.json()).service === 'paperclip-guard-proxy';
+  } catch {
+    return false;
+  }
 }
 
 export async function runChecks(base) {
@@ -40,7 +52,17 @@ export async function runChecks(base) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const results = await runChecks((process.argv[2] || 'http://127.0.0.1:3101').replace(/\/$/, ''));
+  const base = (process.argv[2] || 'http://127.0.0.1:3101').replace(/\/$/, '');
+  if (!await isGuardProxy(base)) {
+    console.log(`FAIL  ${base} did not answer as the guard proxy`);
+    process.exit(1);
+  }
+  const results = await runChecks(base);
   for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}: ${r.status} ${r.text}`);
-  process.exitCode = results.every((r) => r.ok) ? 0 : 1;
+  if (results.some((r) => r.status === 423)) {
+    console.log('ESTOP is on, so sign-ins could not be checked. Run this again once Josh clears it.');
+    process.exitCode = 2;
+  } else {
+    process.exitCode = results.every((r) => r.ok) ? 0 : 1;
+  }
 }
