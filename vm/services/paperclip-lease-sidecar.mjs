@@ -604,8 +604,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (!Array.isArray(entries)) throw new Error('shape');
       for (const [key, w] of entries) {
         if (typeof key !== 'string' || !w || typeof w.firstQueuedAt !== 'number' || typeof w.queuedMs !== 'number') continue;
-        // An unconfirmed alert post did not survive the restart: let the next attempt reconcile and retry it.
-        queueWaits.set(key, { ...w, alertPending: false });
+        // An unconfirmed alert post did not survive the restart. Paperclip may already have created the task,
+        // and a pending flag may not have reached this (throttled) file, so any unconfirmed wait that had used up
+        // its allowance is treated as ambiguous: the next attempt reconciles against the issue list before posting.
+        const unconfirmed = w.alertedAt == null && (w.alertPending === true || w.exhaustedAt != null);
+        queueWaits.set(key, { ...w, alertPending: false, alertAmbiguous: w.alertAmbiguous === true || unconfirmed });
       }
       queueWaitsWritten = raw;
     } catch {
@@ -663,6 +666,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     const w = queueWaits.get(queueKey(rec));
     if (!w || w.alertedAt != null || w.alertPending) return;
     w.alertPending = true;
+    persistQueueWaits();
     const minutes = Math.round(waitedMs / 60_000);
     const marker = `queue-alert-key: ${queueKey(rec)}@${w.firstQueuedAt}`;
     const body = {
