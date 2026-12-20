@@ -337,6 +337,8 @@ export async function main(argv, deps = {}) {
   if (opts.run === null) { out(planText(ids)); return { exitCode: 0, results: [] }; }
 
   const hubUrl = String(env.EDGE_HUB_URL || DEFAULT_HUB_URL).trim();
+  // The bearer token goes to this URL: https only (or loopback http for local tests).
+  if (!/^https:\/\//.test(hubUrl) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(hubUrl)) { out('blocked: EDGE_HUB_URL must be https'); return { exitCode: 2, results: [] }; }
   const { token, problem } = loadToken(env, deps.tokenIo);
   if (problem) { out(`blocked: ${problem}`); return { exitCode: 2, results: [] }; }
   const secrets = [token];

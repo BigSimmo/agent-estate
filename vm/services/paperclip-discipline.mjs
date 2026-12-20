@@ -259,7 +259,8 @@ export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max 
   const candidates = [];
   for (const issue of issues || []) {
     if (!issue?.id || issue.assigneeAgentId || issue.assigneeUserId) continue;
-    if (!['todo', 'backlog'].includes(String(issue.status ?? '').toLowerCase())) continue;
+    // backlog is parked on purpose: self-assign only picks up ready (todo) work.
+    if (!['todo'].includes(String(issue.status ?? '').toLowerCase())) continue;
     const ident = issue.identifier || issue.id;
     const why = selfAssignExclusion(issue);
     if (why) { skipped.push({ identifier: ident, reason: why }); continue; }

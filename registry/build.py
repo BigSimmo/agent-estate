@@ -282,10 +282,12 @@ def least_access_view(registry, holdings):
         else:
             row["extra"] = [key for key in held if services.get(key) and services[key] not in allowed]
             row["unclassified"] = [key for key in held if not services.get(key)]
-            row["status"] = "extra" if row["extra"] else "ok"
+            # A key with no service label can't be shown to be needed, so it never counts as "ok".
+            row["status"] = "extra" if row["extra"] else ("unclassified" if row["unclassified"] else "ok")
         rows.append(row)
-    counts = {status: sum(row["status"] == status for row in rows) for status in ("ok", "extra", "unknown")}
-    return {"agents": rows, "summary": {**counts, "extraKeys": sum(len(row["extra"]) for row in rows)}}
+    counts = {status: sum(row["status"] == status for row in rows) for status in ("ok", "extra", "unclassified", "unknown")}
+    return {"agents": rows, "summary": {**counts, "extraKeys": sum(len(row["extra"]) for row in rows),
+                                        "unclassifiedKeys": sum(len(row["unclassified"]) for row in rows)}}
 
 
 def lifecycle(registry):
@@ -523,7 +525,7 @@ def main():
     parser.add_argument("--rules-root", type=Path, help="path to the ai-rules checkout")
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
-    parser.add_argument("--strict", action="store_true", help="least-access: exit 1 if any agent holds an extra key")
+    parser.add_argument("--strict", action="store_true", help="least-access: exit 1 if any agent holds an extra or unclassified key")
     args = parser.parse_args()
     if args.view == "fingerprints" and args.rules_root is None:
         parser.error("fingerprints requires --rules-root pointing at ai-rules")
@@ -536,7 +538,7 @@ def main():
             args.output.write_bytes(content.encode("utf-8"))
         else:
             print(content, end="")
-        if args.view == "least-access" and args.strict and payload["summary"]["extra"]:
+        if args.view == "least-access" and args.strict and (payload["summary"]["extra"] or payload["summary"]["unclassified"]):
             parser.exit(1)
         if args.view.startswith('check-') and (payload.get('invalidKeys') or payload.get('invalidRetirements')):
             parser.exit(1)
