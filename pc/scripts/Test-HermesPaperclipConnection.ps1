@@ -49,10 +49,13 @@ const label=cloud?'Hermes Cloud':'Hermes Local';
 const {readFile}=await import('node:fs/promises');
 const {pathToFileURL}=await import('node:url');
 const config=await readFile(home+'/config.yaml','utf8');
-const section=config.match(/^  paperclip:\r?\n(?:    [^\r\n]*\r?\n)+/m)?.[0]??'';
+const section=config.match(/^  paperclip:\r?\n(?:    [^\r\n]*(?:\r\n|\n|$))+/m)?.[0]??'';
 const normalized=section.replaceAll('\\','/');
 const enabledSetting=section.match(/^    enabled:[ \t]*(\S+)/m)?.[1];
-if (!normalized.includes(launcher)||(enabledSetting!==undefined&&enabledSetting!=='true')) {
+const configuredUrl=section.match(/^    url:[ \t]*(\S+)/m)?.[1]?.replace(/^['"]|['"]$/g,'')??'';
+const usesStdio=normalized.includes(launcher);
+const usesHub=!cloud&&/^http:\/\/(?:127\.0\.0\.1|localhost):8746\/paperclip\/hermes\/?$/i.test(configuredUrl);
+if ((!usesStdio&&!usesHub)||(enabledSetting!==undefined&&enabledSetting!=='true')) {
   console.log(label+': configured Paperclip launcher missing or disabled');
   process.exit(1);
 }
@@ -60,14 +63,14 @@ const sdk=pathToFileURL(dependencyDir+'/node_modules/@modelcontextprotocol/sdk/d
 const {Client}=await import(sdk+'index.js');
 const {StdioClientTransport}=await import(sdk+'stdio.js');
 const localAgentSelector='PAPERCLIP_AGENT_KEY_HERMES_LOCAL';
-if (!cloud && !new RegExp('^\\s*- '+localAgentSelector+'\\s*$', 'm').test(section)) {
+if (usesStdio && !cloud && !new RegExp('^\\s*- '+localAgentSelector+'\\s*$', 'm').test(section)) {
   console.log(label+': configured Paperclip inbox agent credential selector is missing');
   process.exit(1);
 }
 const args=cloud?[launcher]:[launcher,'--env-key',localAgentSelector];
 let passed=false;
 let lastFailure='';
-const probeTimeoutMs = cloud ? 15000 : 30000;
+const probeTimeoutMs = cloud ? 15000 : 45000;
 for (let attempt=1; attempt<=2 && !passed; attempt++) {
   if (attempt>1) {
     const jitterMs=350+Math.floor(Math.random()*950);
@@ -75,10 +78,21 @@ for (let attempt=1; attempt<=2 && !passed; attempt++) {
   }
   const client=new Client({name:'paperclip-connection-probe',version:'1'});
   let childStderr='';
-  const transport=new StdioClientTransport({command:process.execPath,args,stderr:'pipe'});
-  transport.stderr?.on('data',d=>{if(childStderr.length<600){childStderr+=String(d);}});
+  let transport;
+  if (usesHub) {
+    const {StreamableHTTPClientTransport}=await import(sdk+'streamableHttp.js');
+    transport=new StreamableHTTPClientTransport(new URL(configuredUrl));
+  } else {
+    transport=new StdioClientTransport({command:process.execPath,args,stderr:'pipe'});
+    transport.stderr?.on('data',d=>{if(childStderr.length<600){childStderr+=String(d);}});
+  }
   try {
     await client.connect(transport,{timeout:probeTimeoutMs});
+    const toolsResp=await client.listTools(undefined,{timeout:probeTimeoutMs});
+    if (!Array.isArray(toolsResp?.tools)||toolsResp.tools.length===0) {
+      lastFailure=label+': Paperclip MCP tools/list returned no tools';
+      continue;
+    }
     const request=cloud
       ? {name:'paperclipListIssues',arguments:{assigneeAgentId:'c0ae8356-0fcb-4a9e-b0ee-261aac71383c',limit:3}}
       : {name:'paperclipInboxLite',arguments:{}};

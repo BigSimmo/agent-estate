@@ -6,11 +6,12 @@ import http from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
-  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout,
+  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { createMeCache } from './paperclip-me-cache.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -21,6 +22,7 @@ const DEFAULT_UPSTREAM_HOST = '127.0.0.1';
 const DEFAULT_UPSTREAM_PORT = 3100;
 const SSE_TIMEOUT_MS = 3600 * 1000;
 const ME_CACHE_TTL_MS = 10_000;
+const ME_CACHE_SWEEP_MS = 60_000;
 
 // Constant-time key comparison (JOSA-1037, from PR 54). Length is not secret; the content is.
 function matchesKey(token, key) {
@@ -56,6 +58,31 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
+
+// Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
+// Resume is never offered: ai-rules hard lines say agent resume never relays, and a resume could undo a pause
+// Josh chose (budget, quota or his own). Core makes these board-only, so the proxy re-sends just that call with the sweeper's existing
+// writer key (PAPERCLIP_SWEEPER_WRITER_KEY, a board key the sweeper already uses for run cancels), with no body
+// and no client headers, and logs who did what. That key is never treated as a board caller here. Off unless
+// PAPERCLIP_OPERATOR_AGENT_IDS lists agent ids AND that key is set. ESTOP still freezes it like any other
+// non-board write.
+const OPERATOR_ROUTES = [
+  { re: /^\/api\/heartbeat-runs\/([A-Za-z0-9_-]{1,128})\/cancel\/?$/, action: 'cancel_run' },
+  { re: /^\/api\/agents\/([A-Za-z0-9_-]{1,128})\/pause\/?$/, action: 'pause_agent' },
+];
+
+export function matchOperatorRoute(method, pathname) {
+  if (method !== 'POST' || typeof pathname !== 'string') return null;
+  for (const { re, action } of OPERATOR_ROUTES) {
+    const m = pathname.match(re);
+    if (m) return { action, targetId: m[1] };
+  }
+  return null;
+}
+
+export function parseOperatorAgentIds(value) {
+  return new Set(String(value || '').split(',').map((v) => v.trim()).filter((v) => /^[A-Za-z0-9_-]{8,128}$/.test(v)));
+}
 
 const ATTACHMENT_PATH_RE =
   /^\/(?:api\/)?(?:(?:companies\/[^/]+\/)?(?:issues\/[^/]+\/)?attachments|cases\/[^/]+\/attachments|assets)(?:\/|$)/i;
@@ -161,15 +188,19 @@ function isAutomationAllowedRoute(method, pathname, parsedBody) {
   return false;
 }
 
-async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders) {
+function forwardAuthHeaders(reqHeaders) {
   const fwdHeaders = {};
   if (reqHeaders.authorization) fwdHeaders.authorization = reqHeaders.authorization;
   if (reqHeaders.cookie) fwdHeaders.cookie = reqHeaders.cookie;
+  return fwdHeaders;
+}
 
-  const [issueRes, commentsRes, childrenRes] = await Promise.all([
+async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders) {
+  const fwdHeaders = forwardAuthHeaders(reqHeaders);
+
+  const [issueRes, commentsRes] = await Promise.all([
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}`, fwdHeaders),
     upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}/comments`, fwdHeaders),
-    upstreamRequest(upstreamHost, upstreamPort, 'GET', `/api/issues/${encodeURIComponent(issueId)}/children`, fwdHeaders),
   ]);
 
   const issue =
@@ -181,15 +212,31 @@ async function fetchIssueContext(upstreamHost, upstreamPort, issueId, reqHeaders
       : Array.isArray(issue?.comments)
         ? issue.comments
         : [];
-  const children = Array.isArray(childrenRes.json)
-    ? childrenRes.json
-    : Array.isArray(childrenRes.json?.children)
-      ? childrenRes.json.children
-      : Array.isArray(issue?.children)
-        ? issue.children
-        : [];
 
-  return { issue, comments, children, issueStatus: issueRes.statusCode };
+  // children stays undefined until loadOpenChildren runs; checkIssueWideProofAndChildren refuses without it.
+  return { issue, comments, issueStatus: issueRes.statusCode };
+}
+
+// Open child issues, read through the company issue list. Paperclip 2026.1207.0 has no
+// GET /api/issues/{id}/children route (it answers 404), and reading that 404 as "no children"
+// let a parent close with open children. Any failure here leaves children unset, so the close is refused.
+// If the server ever ignored the parentIds filter, the list would hold other open issues and the close
+// would still be refused (fail closed), never allowed.
+async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
+  ctx.children = undefined;
+  const companyId = ctx.issue?.companyId;
+  const id = ctx.issue?.id;
+  if (!companyId || !id) return ctx;
+  let res;
+  try {
+    res = await upstreamRequest(upstreamHost, upstreamPort, 'GET',
+      `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
+      forwardAuthHeaders(reqHeaders));
+  } catch {
+    return ctx;
+  }
+  if (res.statusCode === 200 && Array.isArray(res.json)) ctx.children = res.json;
+  return ctx;
 }
 
 function checkIssueWideProofAndChildren(context, requestBody, caller) {
@@ -240,7 +287,14 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     };
   }
 
-  const openChildren = (context.children || []).filter(
+  if (!Array.isArray(context.children)) {
+    return {
+      ok: false,
+      error: 'issue_children_unavailable',
+      message: 'Cannot close issue: its child issues could not be read, so open children cannot be ruled out',
+    };
+  }
+  const openChildren = context.children.filter(
     (ch) => ch && !['done', 'cancelled'].includes(String(ch.status || '').toLowerCase()),
   );
   if (openChildren.length > 0) {
@@ -253,6 +307,96 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
   }
 
   return { ok: true };
+}
+
+// Sign-in requests carry a credential by design, so the JSON and secret checks would refuse every sign-in and renewal.
+// These are the only bodies forwarded uninspected, so they may hold nothing but known sign-in fields, and no free text.
+// Both match the raw URL, not the normalised path, so no other route can be reached through this door.
+// After any change here, run vm/scripts/check-signin-passes.mjs (docs/guard-proxy-install.md).
+const SIGN_IN_MAX_BYTES = 16 * 1024;
+// Token and revoke requests are form-encoded (RFC 6749, RFC 7009), and so is the device sign-in request (RFC 8628),
+// which has its own, smaller field list. The device-code grant itself is a token request.
+// Source of truth: @paperclipai/server 2026.1214.0, dist/routes/public-mcp.js and dist/services/public-mcp/oauth.js.
+const OAUTH_FORM_ROUTES = [
+  {
+    re: /^\/mcp\/(?:runner\/)?oauth\/(?:token|revoke)$/,
+    fields: new Set([
+      'grant_type', 'code', 'code_verifier', 'refresh_token', 'device_code', 'client_id', 'client_secret', 'redirect_uri',
+      'resource', 'scope', 'token', 'token_type_hint',
+    ]),
+  },
+  {
+    re: /^\/mcp\/(?:runner\/)?oauth\/device_authorization$/,
+    fields: new Set(['client_id', 'resource', 'scope', 'company_id']),
+  },
+];
+const BOARD_LOGIN_URL = '/api/auth/sign-in/email';
+// Better Auth 1.7.16 change-password. Only for a caller already signed in as the board user; Paperclip checks the
+// session again. Password reset is left out: Paperclip configures no reset email, so Better Auth refuses it anyway.
+const PASSWORD_CHANGE_URL = '/api/auth/change-password';
+
+/** The body to forward for a genuine sign-in request, or null to send the request through the normal checks. */
+function signInBody(method, req, rawBody, caller) {
+  if (method !== 'POST' || req.headers['content-encoding'] || rawBody.length > SIGN_IN_MAX_BYTES) return null;
+  const contentType = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
+  const url = req.url || '';
+  if (contentType === 'application/x-www-form-urlencoded') {
+    const route = OAUTH_FORM_ROUTES.find((r) => r.re.test(url));
+    return route && isOAuthForm(rawBody, route.fields) ? rawBody : null;
+  }
+  if (contentType !== 'application/json') return null;
+  if (url === BOARD_LOGIN_URL) return loginBody(rawBody);
+  // A fresh web session only (cookie, no Authorization): never the board key or a bearer token that resolves to the board.
+  if (url === PASSWORD_CHANGE_URL && caller?.role === 'board' && caller.webSession === true) return passwordChangeBody(rawBody);
+  return null;
+}
+
+// Each field once, printable and without spaces. Scope is a space-separated list of scope names.
+function isOAuthForm(rawBody, fields) {
+  const seen = new Set();
+  for (const [name, value] of new URLSearchParams(rawBody.toString('utf8'))) {
+    if (!fields.has(name) || seen.has(name)) return false;
+    seen.add(name);
+    const ok = name === 'scope' ? /^(?:(?:paperclip:[a-z]+|offline_access)(?: |$))*$/.test(value)
+      : name === 'company_id' ? /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+        : /^[\x21-\x7e]{0,4096}$/.test(value);
+    if (!ok) return false;
+  }
+  return seen.size > 0;
+}
+
+function parseJsonObject(rawBody) {
+  try {
+    const body = JSON.parse(rawBody.toString('utf8'));
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+const isPassword = (value) => typeof value === 'string' && value.length <= 256;
+
+// Only the login form's own fields. Rebuilt from the parsed values, so a duplicate key cannot carry hidden text.
+function loginBody(rawBody) {
+  const body = parseJsonObject(rawBody);
+  if (!body) return null;
+  const { email, password, rememberMe, callbackURL, ...rest } = body;
+  const ok = Object.keys(rest).length === 0 &&
+    typeof email === 'string' && /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(email) &&
+    isPassword(password) &&
+    ['undefined', 'boolean'].includes(typeof rememberMe) &&
+    (callbackURL === undefined || (typeof callbackURL === 'string' && /^\/[\w\-./]{0,200}$/.test(callbackURL)));
+  return ok ? Buffer.from(JSON.stringify({ email, password, rememberMe, callbackURL }), 'utf8') : null;
+}
+
+// Only the change-password form's own fields, rebuilt the same way, so neither password is masked or altered.
+function passwordChangeBody(rawBody) {
+  const body = parseJsonObject(rawBody);
+  if (!body) return null;
+  const { currentPassword, newPassword, revokeOtherSessions, ...rest } = body;
+  const ok = Object.keys(rest).length === 0 && isPassword(currentPassword) && isPassword(newPassword) &&
+    ['undefined', 'boolean'].includes(typeof revokeOtherSessions);
+  return ok ? Buffer.from(JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }), 'utf8') : null;
 }
 
 function forwardToUpstream(req, rawBody, res, opts) {
@@ -315,6 +459,10 @@ export function createGuardProxyServer(userOptions = {}) {
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+    operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
+    operatorAgentIds: parseOperatorAgentIds(
+      userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
+    ),
   };
 
   if (!opts.boardUserId) {
@@ -322,9 +470,12 @@ export function createGuardProxyServer(userOptions = {}) {
   }
 
   // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
-  const meCache = new Map();
+  const meCache = createMeCache({ ttlMs: ME_CACHE_TTL_MS });
+  const meCacheSweep = setInterval(() => meCache.sweep(), ME_CACHE_SWEEP_MS);
+  meCacheSweep.unref();
 
-  async function resolveCaller(req, rawBody) {
+  // fresh: skip the identity cache, so a password change is checked against Paperclip's session right now.
+  async function resolveCaller(req, rawBody, { fresh = false } = {}) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
     if (verifyGithubWebhook(req, rawBody, opts.githubWebhookSecret)) {
       return { role: 'github-webhook', agentId: null, userId: 'github-webhook' };
@@ -345,9 +496,9 @@ export function createGuardProxyServer(userOptions = {}) {
     const cookie = String(req.headers.cookie || '');
     const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
-      const cached = meCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        return cached.caller;
+      const cached = fresh ? null : meCache.get(cacheKey);
+      if (cached) {
+        return cached;
       }
       try {
         const fwd = {};
@@ -382,12 +533,14 @@ export function createGuardProxyServer(userOptions = {}) {
           const board = me.role === 'board' || me.actorType === 'user' || me.type === 'board' || me.isBoard === true;
           if (board && (!opts.boardUserId || userId === opts.boardUserId)) {
             caller = { role: 'board', agentId: null, userId: userId || 'board' };
+            // Resolved from the session cookie alone, with a real user id: the only caller the password door accepts.
+            if (!auth && cookie && userId) caller.webSession = true;
           } else if (me.actorType === 'agent' || me.agentId) {
             caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
           } else {
             caller = { role: 'unknown', agentId: null, userId: null };
           }
-          meCache.set(cacheKey, { caller, expiresAt: Date.now() + ME_CACHE_TTL_MS });
+          meCache.set(cacheKey, caller);
           return caller;
         }
       } catch {
@@ -429,6 +582,35 @@ export function createGuardProxyServer(userOptions = {}) {
       reason = terminalStatusRefusal(issue, requestedStatus, events);
     }
     return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;
+  }
+
+  function boardUserIdForAssign(caller) {
+    if (caller?.role !== 'board') return null;
+    const userId = caller.userId;
+    if (!userId || userId === 'board') return null;
+    return userId;
+  }
+
+  // Paperclip rejects status=in_progress unless the issue has an assignee
+  // ("in_progress issues require an assignee"). Board MCP clients often send a
+  // status-only update, so fill the signed-in board user when the task is unassigned.
+  async function assignBoardUserIfStartingUnassigned(issueId, bodyObj, caller, reqHeaders) {
+    if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return false;
+    if (String(bodyObj.status ?? '').toLowerCase() !== 'in_progress') return false;
+    if (bodyObj.assigneeUserId || bodyObj.assigneeAgentId) return false;
+    const userId = boardUserIdForAssign(caller);
+    if (!userId) return false;
+    let ctx;
+    try {
+      ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+    } catch {
+      return false;
+    }
+    const issue = ctx.issue;
+    if (!issue) return false;
+    if (issue.assigneeUserId || issue.assigneeAgentId) return false;
+    bodyObj.assigneeUserId = userId;
+    return true;
   }
 
   async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
@@ -482,28 +664,35 @@ export function createGuardProxyServer(userOptions = {}) {
               },
             };
           }
+          if (!hasStalledClosure(ctx.issue, currentComments)) {
+            return { status: 422, payload: { error: 'missing_stalled_closure' } };
+          }
           // The live API exposes children through the company list, not the legacy children route.
-          const { companyId, id } = ctx.issue;
-          if (!companyId || !id) return { status: 422, payload: { error: 'issue_children_unavailable' } };
-          const children = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-            `/api/companies/${encodeURIComponent(companyId)}/issues?view=rows&parentIds=${encodeURIComponent(id)}&status=backlog,todo,in_progress,in_review,blocked`,
-            { authorization: reqHeaders.authorization });
-          if (children.statusCode !== 200 || !Array.isArray(children.json)) {
+          const childCtx = await loadOpenChildren(opts.upstreamHost, opts.upstreamPort,
+            { issue: ctx.issue }, { authorization: reqHeaders.authorization });
+          if (!Array.isArray(childCtx.children)) {
             return { status: 422, payload: { error: 'issue_children_unavailable' } };
           }
           const proofCheck = checkIssueWideProofAndChildren(
-            { comments: [], children: children.json }, { proof }, caller);
+            { comments: [], children: childCtx.children }, { proof }, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
-          // Upstream has no conditional update, so re-read the issue last to keep the window before
-          // the forwarded PATCH as short as possible. Refuse if it was reassigned, re-checked-out or unblocked.
+          const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+          if (refusal) return refusal;
+
+          // Keep this as the final upstream read. Paperclip has no atomic conditional close,
+          // so a change after this read can still race the unconditional PATCH.
           const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
             `/api/issues/${encodeURIComponent(issueId)}`, { authorization: reqHeaders.authorization });
-          const fresh = recheck.statusCode === 200 && recheck.json && typeof recheck.json === 'object' ? recheck.json : null;
-          if (!fresh || fresh.status !== 'blocked' || fresh.assigneeAgentId !== ctx.issue.assigneeAgentId ||
-              (fresh.executionLockedAt ?? null) !== (ctx.issue.executionLockedAt ?? null)) {
+          const fresh = recheck.statusCode === 200 ? recheck.json : null;
+          if (!fresh || ![
+            'id', 'companyId', 'status', 'statusVersion', 'assigneeAgentId', 'assigneeUserId',
+            'checkoutRunId', 'executionRunId', 'executionLockedAt', 'updatedAt',
+          ].every((key) => (fresh[key] ?? null) === (ctx.issue[key] ?? null))) {
             return { status: 409, payload: { error: 'issue_changed_during_close' } };
           }
+          return null;
         } else {
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -536,6 +725,7 @@ export function createGuardProxyServer(userOptions = {}) {
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -549,6 +739,7 @@ export function createGuardProxyServer(userOptions = {}) {
       if (bodyObj.outcome === 'resolved' || bodyObj.sourceIssueStatus === 'done') {
         const issueId = decodeURIComponent(recoveryMatch[1]);
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
         const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
       }
@@ -595,7 +786,7 @@ export function createGuardProxyServer(userOptions = {}) {
         ? await readBodyBuffer(req)
         : Buffer.alloc(0);
 
-      const caller = await resolveCaller(req, rawBody);
+      const caller = await resolveCaller(req, rawBody, { fresh: method === 'POST' && req.url === PASSWORD_CHANGE_URL });
 
       // Forged webhook-identity headers without a valid HMAC are rejected (403) BEFORE any upstream call.
       const claimsWebhook =
@@ -621,6 +812,23 @@ export function createGuardProxyServer(userOptions = {}) {
           }
         }
       }
+
+      // Operator door: an allowed agent's run cancel or agent pause goes upstream with the operator key.
+      const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
+      if (operatorRoute && opts.operatorKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
+        const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
+          authorization: `Bearer ${opts.operatorKey}`,
+          'content-type': 'application/json',
+          'content-length': '2',
+        }, '{}');
+        console.log(`[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} ` +
+          `by agent ${caller.agentId}: upstream ${up.statusCode}`);
+        res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
+        return res.end(up.text);
+      }
+
+      const signIn = signInBody(method, req, rawBody, caller);
+      if (signIn) return forwardToUpstream(req, signIn, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;
@@ -711,6 +919,17 @@ export function createGuardProxyServer(userOptions = {}) {
             if (mcpMutationErr) return sendJson(res, mcpMutationErr.status, mcpMutationErr.payload);
           }
 
+          // Public MCP paperclip_update_task nests fields under changes and PATCHes /issues/:id.
+          if (/update_?task/i.test(toolName) && args.taskId && args.changes && typeof args.changes === 'object') {
+            const assigned = await assignBoardUserIfStartingUnassigned(
+              args.taskId, args.changes, caller, req.headers,
+            );
+            if (assigned) {
+              parsedBody.params.arguments = args;
+              forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
+            }
+          }
+
           const secretRes = checkSecrets(parsedBody.params);
           if (secretRes.blocked) {
             return sendJson(res, 422, { error: 'secret_blocked', reasons: secretRes.reasons });
@@ -757,6 +976,14 @@ export function createGuardProxyServer(userOptions = {}) {
       const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers);
       if (mutationErr) {
         return sendJson(res, mutationErr.status, mutationErr.payload);
+      }
+
+      const restPatchMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
+      if (restPatchMatch && parsedBody && typeof parsedBody === 'object') {
+        const assigned = await assignBoardUserIfStartingUnassigned(
+          decodeURIComponent(restPatchMatch[1]), parsedBody, caller, req.headers,
+        );
+        if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
       }
 
       return forwardToUpstream(req, forwardBody, res, opts);

@@ -1,0 +1,25 @@
+{
+ "name": "Shared skills",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The one skill source, how skills install on each agent and the skill ledger.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "docs/SKILL-LEDGER.md",
+   "kind": "guide",
+   "watches": [
+    "skills-contract.json"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "SKILL-INSTALLATION.md",
+   "kind": "runbook",
+   "watches": [
+    "skill_install.py"
+   ]
+  }
+ ]
+}

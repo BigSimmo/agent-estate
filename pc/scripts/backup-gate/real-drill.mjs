@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Real-backup restore drill (JOSA-1097). DRY-RUN IS THE DEFAULT.
 //
-//   node real-drill.mjs [--config FILE] [--paperclip DIR] [--ocenc DIR] [--browsernode DIR] [--wardflow DIR]
-//                       [--apply] [--timeout-ms N] [--out FILE]
+//   node real-drill.mjs [--config FILE] [--paperclip DIR] [--hermes DIR] [--openclaw DIR] [--ocenc DIR ...] [--browsernode DIR] [--wardflow DIR]
+//                       [--apply] [--timeout-ms N] [--out FILE] [--post https://URL]
 //
 // Dry run: for each kind, lists the newest real backup it WOULD use (name, age, size). Writes nothing.
 // --apply: per kind, decrypts/verifies the newest backup into a fresh temp folder, counts files, wipes the folder
@@ -14,7 +14,13 @@
 //   except the age stdin pipe. Child processes use safeEnv() and carry a timeout.
 // Output: one JSON line {checkedAt, ok, passed, failed, skipped, kinds:[{kind, ok, files, msElapsed, reason?}]}.
 //   Counts only: no file names or content from inside a backup; reasons are generic. Exit 0 if ok, else 1 (2 = bad args).
-// Config JSON: {"paperclip":"DIR","ocenc":"DIR","browsernode":"DIR","wardflow":"DIR"} (flags override).
+// --post URL (needs --apply; Bearer from env EDGE_HUB_TOKEN): sends a counts-only result to the hub's /api/backup-gate
+//   AFTER --out is written. Kinds are renamed real-<kind> so they are never mistaken for the synthetic gate's kinds;
+//   backup names, ages and sizes are never sent. Exit 3 if the post fails (the JSON is still printed).
+// Config JSON: {"paperclip":"DIR","hermes":"DIR","openclaw":"DIR","ocenc":"DIR" or ["DIR",...],"browsernode":"DIR","wardflow":"DIR"}
+//   (flags override). hermes/openclaw/ocenc all use the ocenc restore and the same DRILL_OCENC_PRIVATE_KEY; each folder is its
+//   own result entry: `hermes`, `openclaw`, `ocenc` (single string, as before) or `ocenc:<folder name>` (a list or repeated --ocenc).
+//   --timeout-ms (default 600000) is the limit for each kind AND for each child process (git, age, tar) inside it.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,10 +29,13 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { safeEnv, rmTree } from './lib/kind-util.mjs';
 import { decryptOcenc } from './lib/ocenc-decrypt.mjs';
+import { restoreW5Envelope } from './lib/w5-envelope-decrypt.mjs';
 import { decryptL308 } from './kinds/browsernode.mjs';
 import { isSafeTarMember } from './kinds/paperclip-age.mjs';
+import { postJson, cutReason, isPostUrl } from './lib/post.mjs';
 
-const CHILD_TIMEOUT_MS = 60000;
+// Per-kind limit AND per-child limit (git fsck on a 126 MB bundle took 62 s). A restore may use the whole kind budget.
+export const DEFAULT_TIMEOUT_MS = 600000;
 export const KINDS = [
   { kind: 'paperclip', ext: '.age' },
   { kind: 'ocenc', ext: '.enc' },
@@ -34,6 +43,29 @@ export const KINDS = [
   { kind: 'wardflow-bundle', ext: '.bundle' },
 ];
 const CONFIG_KEY = { paperclip: 'paperclip', ocenc: 'ocenc', browsernode: 'browsernode', 'wardflow-bundle': 'wardflow' };
+const CONFIG_KEYS = ['paperclip', 'ocenc', 'hermes', 'openclaw', 'browsernode', 'wardflow'];
+
+// Reported name for an ocenc folder: ocenc:<folder basename> (a list), or the explicit key name (hermes, openclaw).
+const baseName = (dir) => String(dir).split(/[\\/]+/).filter(Boolean).pop() || 'folder'; // works for Windows and POSIX paths on any host
+export function expandTargets(locations = {}) {
+  const targets = [];
+  const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []).filter((x) => typeof x === 'string' && x);
+  for (const { kind, ext } of KINDS) {
+    if (kind !== 'ocenc') { targets.push({ name: kind, kind, ext, dir: locations[CONFIG_KEY[kind]] }); continue; }
+    const list = asList(locations.ocenc), found = [];
+    for (const k of ['hermes', 'openclaw']) for (const dir of asList(locations[k])) found.push({ name: k, dir });
+    if (Array.isArray(locations.ocenc) ? list.length : false) {
+      const seen = new Map();
+      for (const dir of list) {
+        let n = `ocenc:${baseName(dir)}`; const c = (seen.get(n) || 0) + 1; seen.set(n, c); if (c > 1) n += `-${c}`;
+        found.push({ name: n, dir });
+      }
+    } else if (list.length) found.push({ name: 'ocenc', dir: list[0] });
+    if (!found.length) targets.push({ name: 'ocenc', kind, ext, dir: undefined });
+    for (const f of found) targets.push({ name: f.name, kind, ext, dir: f.dir });
+  }
+  return targets;
+}
 
 class DrillError extends Error { constructor(reason, extra = {}) { super(reason); this.reason = reason; Object.assign(this, extra); } }
 
@@ -89,7 +121,7 @@ export function verifyZip(buf) {
 }
 
 // ---- per-kind restore: returns file count; temp folder `tmp` is owned (and wiped) by the caller ----
-const RESTORE = {
+export const RESTORE = {
   async paperclip({ file, tmp, key, timeoutMs }) {
     if (!key) throw new DrillError('key unavailable');
     // tar runs in tmp with relative names: GNU tar reads a Windows 'D:\\…' path as a remote host (JOSA-1008).
@@ -114,7 +146,7 @@ const RESTORE = {
   async ocenc({ file, tmp, key }) {
     if (!key) throw new DrillError('key unavailable');
     let m;
-    try { m = decryptOcenc(fs.readFileSync(file), key); } catch { throw new DrillError('decrypt failed'); }
+    try { const restored = restoreW5Envelope(file, path.join(tmp, 'f0'), key); if (restored) return restored; m = decryptOcenc(fs.readFileSync(file), key); } catch { throw new DrillError('decrypt failed'); }
     let i = 0;
     for (const data of m.values()) fs.writeFileSync(path.join(tmp, `f${i++}`), data); // indexed names, never backup paths
     if (!i) throw new DrillError('empty backup');
@@ -142,12 +174,11 @@ const RESTORE = {
   },
 };
 
-export async function runDrill({ locations = {}, apply = false, keyProvider = envKeyProvider, timeoutMs = 120000, tmpRoot = os.tmpdir(), now = Date.now(), rm = rmTree } = {}) {
+export async function runDrill({ locations = {}, apply = false, keyProvider = envKeyProvider, timeoutMs = DEFAULT_TIMEOUT_MS, restorers = RESTORE, tmpRoot = os.tmpdir(), now = Date.now(), rm = rmTree } = {}) {
   const kinds = [];
-  for (const { kind, ext } of KINDS) {
+  for (const { name, kind, ext, dir } of expandTargets(locations)) {
     const t0 = Date.now();
-    const done = (o) => kinds.push({ kind, files: 0, msElapsed: Date.now() - t0, ...o });
-    const dir = locations[CONFIG_KEY[kind]];
+    const done = (o) => kinds.push({ kind: name, files: 0, msElapsed: Date.now() - t0, ...o });
     if (!dir) { done({ ok: true, skipped: true, reason: 'location not configured' }); continue; }
     let newest;
     try { newest = newestBackup(dir, ext, now); } catch { done({ ok: false, reason: 'location unreadable' }); continue; }
@@ -159,7 +190,7 @@ export async function runDrill({ locations = {}, apply = false, keyProvider = en
       let timer;
       const restore = (async () => {
         const key = kind === 'wardflow-bundle' ? undefined : await keyProvider(kind);
-        return RESTORE[kind]({ file: newest.full, tmp, key, timeoutMs: Math.min(timeoutMs, CHILD_TIMEOUT_MS) });
+        return restorers[kind]({ file: newest.full, tmp, key, timeoutMs });
       })();
       restore.catch(() => {}); // a late rejection after timeout must not go unhandled
       const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new DrillError('timeout')), timeoutMs); });
@@ -182,27 +213,56 @@ export function parseArgs(a) {
   const o = { locations: {} };
   const val = (i, f) => { if (a[i] === undefined || a[i].startsWith('--')) usage(`${f} needs a value`); return a[i]; };
   let config;
+  const flagOcenc = []; // --ocenc may repeat
   for (let i = 0; i < a.length; i++) {
     if (a[i] === '--apply') o.apply = true;
     else if (a[i] === '--config') config = val(++i, '--config');
     else if (a[i] === '--out') o.out = val(++i, '--out');
-    else if (['--paperclip', '--ocenc', '--browsernode', '--wardflow'].includes(a[i])) o.locations[a[i].slice(2)] = path.resolve(val(++i, a[i]));
+    else if (a[i] === '--ocenc') { const f = a[i]; flagOcenc.push(path.resolve(val(++i, f))); }
+    else if (['--paperclip', '--hermes', '--openclaw', '--browsernode', '--wardflow'].includes(a[i])) { const f = a[i]; o.locations[f.slice(2)] = path.resolve(val(++i, f)); }
     else if (a[i] === '--timeout-ms') { const v = val(++i, '--timeout-ms'); if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer'); o.timeoutMs = Number(v); }
+    else if (a[i] === '--post') { o.post = val(++i, '--post'); if (!isPostUrl(o.post)) usage('--post needs an https URL'); }
     else usage(`unknown argument ${a[i]}`);
   }
+  if (o.post && !o.apply) usage('--post needs --apply (a dry run restores nothing, so it must not reach the hub)');
+  if (flagOcenc.length) o.locations.ocenc = flagOcenc.length === 1 ? flagOcenc[0] : flagOcenc;
   if (config) {
     let c; try { c = JSON.parse(fs.readFileSync(config, 'utf8')); } catch { usage('cannot read --config'); }
     if (!c || typeof c !== 'object' || Array.isArray(c)) usage('--config must be a JSON object');
-    for (const k of ['paperclip', 'ocenc', 'browsernode', 'wardflow']) if (typeof c[k] === 'string' && !o.locations[k]) o.locations[k] = path.resolve(c[k]);
+    for (const k of CONFIG_KEYS) {
+      if (o.locations[k]) continue;
+      if (typeof c[k] === 'string') o.locations[k] = path.resolve(c[k]);
+      else if (k !== 'paperclip' && k !== 'browsernode' && k !== 'wardflow' && Array.isArray(c[k]) && c[k].length && c[k].every((x) => typeof x === 'string' && x)) o.locations[k] = c[k].map((x) => path.resolve(x));
+    }
   }
   return o;
 }
 
+// The hub accepts /^[a-z0-9][a-z0-9-]{0,39}$/: lowercase, digits, hyphens. `ocenc:Some_Folder` -> `real-ocenc-some-folder`.
+export const hubKind = (kind) => `real-${kind}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-+$/, '').slice(0, 40).replace(/-+$/, '');
+
+// Hub body: only fields backupGate.ts keeps, kinds renamed real-<kind>, no names/ages/sizes. `source` is ignored by the hub today.
+export function realHubBody(report) {
+  return {
+    source: 'real-drill',
+    checkedAt: report.checkedAt, ok: report.ok, passed: report.passed, failed: report.failed, skipped: report.skipped,
+    kinds: report.kinds.slice(0, 20).map((k) => ({
+      kind: hubKind(k.kind), ok: k.ok, files: k.files, msElapsed: k.msElapsed, skipped: !!k.skipped,
+      ...(k.reason !== undefined && { reason: cutReason(k.reason) }),
+    })),
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { out, ...opts } = parseArgs(process.argv.slice(2));
+  const { out, post, ...opts } = parseArgs(process.argv.slice(2));
   const report = await runDrill(opts);
   const json = JSON.stringify(report);
   if (out) fs.writeFileSync(out, json + '\n');
   console.log(json);
+  if (post) {
+    const p = await postJson(post, realHubBody(report));
+    console.error(`real-drill.mjs: post ${p.ok ? 'stored' : 'FAILED'} (status ${p.status}${p.error ? ', ' + p.error : ''})`);
+    if (!p.ok) process.exit(3);
+  }
   process.exit(report.ok ? 0 : 1);
 }

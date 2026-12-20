@@ -14,11 +14,11 @@
       "tz": "unknown"
     },
     "purpose": "Watchdog for PC_Local_Owner task",
-    "maxGapMinutes": 20,
+    "maxGapMinutes": 1560,
     "evidence": "unknown",
     "status": "active",
     "undo": "Disable-ScheduledTask PC_Local_Owner or ESTOP",
-    "source": "ai-rules dot-pc-door/setup-pc-local.ps1"
+    "source": "ai-rules dot-pc-door/setup-pc-local.ps1; installed and running every 5 min (seen 20 Dec 2026). Evidence arrives via the daily schedule directory, so the gap is daily scale."
   },
   "checkerOrder": 26
 }

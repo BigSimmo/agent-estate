@@ -1,0 +1,47 @@
+name: Docs freshness
+# Warns (never fails) when a pull request changes code that a registered document describes
+# but leaves the document untouched. The register is registry/docs/; see registry/README.md.
+# Also runs daily: the full freshness report, with a counts-only hub check-in when HUB_CHECKIN_KEY_DOCS_REGISTER is set (check-in-only key).
+on:
+  pull_request:
+  schedule:
+    - cron: '30 23 * * *' # 07:30 AWST
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check docs that describe changed paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE_SHA"...HEAD > "$RUNNER_TEMP/changed.txt"
+          python3 -B registry/docs_check.py pr --changed-file "$RUNNER_TEMP/changed.txt"
+
+  daily:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Docs freshness report
+        env:
+          DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
+          HUB_CHECKIN_KEY: ${{ secrets.HUB_CHECKIN_KEY_DOCS_REGISTER }}
+        run: bash registry/docs_run.sh docs-out && cat docs-out/summary.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: docs-freshness
+          path: docs-out
+          retention-days: 30

@@ -1,5 +1,6 @@
 # Vendored canonical patient filter
 
-- `patient-filter.mjs`, `sensitive-patterns.json`: copied from BigSimmo/ai-rules at `f4582b50f0f3878842b2a35510fa160b4fc0bf84` (PR 666, slow-regex fix). Header line added to the .mjs only.
-- `../fixtures/safety-gate-cases.json`: shared B3 case file, same sha, synthetic data only.
+- `patient-filter.mjs`, `sensitive-patterns.json`: copied from BigSimmo/ai-rules main at `cdb5dd92d46a7a012e19262c14712fa5c03bc5b1` (20 Dec 2026; includes PR 731 PIN/passcode and escaped-quote JSON secrets, PR 666 slow-regex fix, PR 681 secret-key fixes and the JOSA-1138 prose-secret patterns). Header line added to the .mjs only.
+- `../fixtures/safety-gate-cases.json`: shared B3 case file `fixtures/safety-gate-cases.json`, copied from the same ai-rules sha, synthetic data only.
+- `.github/workflows/estate-checks.yml` pulls the VM copy (`vm/services/vendor/`) from the same sha; bump both together.
 - Update by re-copying from a newer ai-rules sha; never hand-edit.

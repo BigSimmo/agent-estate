@@ -50,6 +50,38 @@ A job with no recorded evidence counts as stale unless its fixed `firstEvidenceD
 
 Refresh Local Chats runs every four hours. The checker uses the server timestamp of the scheduled receipt posted by the responsible account on JOSA-722. This measures run reporting. JOSA-722 tracks Work, ChatGPT and Dot outcomes. If Paperclip cannot read the receipts, the checker holds this job's alert state and continues checking the other jobs.
 
+## Fleet publisher check-in (JOSA-1282)
+
+In the existing standalone Codex fleet-register job, run the following once after
+the current collection, roster refresh and Hub staging. The Paperclip edition
+and the Drive export have separate privacy checks. If Drive screening holds the
+export, keep it local and evaluate the staged Hub edition against its own checks.
+
+```text
+node pc/scripts/publish-fleet-checkin.mjs <absolute local Hub directory>
+```
+
+The command uses the installed Hub publisher and the native run verifier. Only
+after screening and native preflight does it publish the check digest. It returns
+a check-in after independent readback of all 12 sections and a matching native
+receipt. Save the exact verified staging file as the next baseline and continue
+the existing coordinator review after success. After an ambiguous write, reconcile
+all 12 live bodies before permitting a later run. The existing checker closes the
+stale alert when it reads the complete new Overview.
+
+Before activation, reconcile the current Agents document against the saved
+edition and the next staged edition. The 20 December run held because the live
+Agents section had a later retirement annotation. Preserve the full previous
+edition. Check that the current native state and the existing retirement record
+account for that annotation before using the exact reviewed live Agents body as
+the Agents entry in the next working comparison baseline. If the live content
+contains another edit or the native state is uncertain, keep the hold. Let the
+publisher enforce conditional revisions and verify all 12 bodies.
+
+Keep the existing app timer and original publication instructions as the
+rollback. Verify the next native run's receipt and allow the checker to reconcile
+the alert. An app restart or delayed scheduler pickup alone is incomplete evidence.
+
 The directory-based pass is held back when any listed document is unreadable, when no evidence row parses, or when no evidence row matches a register id or alias. Direct checks can still reconcile their own alerts. The Edge inbox job uses its own health pulse, Local Chats uses its scheduled receipt, and the ai-rules merge job uses the latest successful scheduled run from GitHub's public Actions API. An unreadable GitHub response holds the merge job's alert state. The daily directory remains the schedule inventory.
 
 Same conventions as the rest of the sweeper: dry run by default (a one-shot run without `--daemon` makes no Paperclip writes), writes need `PAPERCLIP_SWEEPER_WRITER_KEY`, ESTOP stops the sweep, and text is checked by the PHI filter before any write. Settings: `PAPERCLIP_AUTOMATION_REGISTER` (path), `PAPERCLIP_AUTOMATION_DOC_KEYS` (comma-separated document keys), `PAPERCLIP_AUTOMATION_HUB_ISSUE_ID` (if JOSA-770 is not in the open-issue list), `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS`, and `PAPERCLIP_AUTOMATION_CHECK=off` to disable.
@@ -82,6 +114,12 @@ creating an unassigned `needs=josh` task once per threshold and month.
   `month`, `asOf`, `bill` (get-bill) and `usage` (get-usage for the Perth
   calendar range). The collector that refreshes this file must have Railway
   billing connector access. A one-off snapshot expires after 24 hours.
+  Daily refresh (B12, 20 Dec 2026): a scheduled Claude task with the Railway
+  connector writes the JSON to the JOSA-770 document `railway-spend-snapshot`
+  at 06:30 AWST; the `paperclip-railway-snapshot-pull` timer (06:45 AWST, then
+  hourly) copies it to `/var/lib/paperclip-spend/railway.json`. Set
+  `PAPERCLIP_SPEND_RAILWAY_FILE` to that path. Undo: disable the timer and
+  remove the setting.
 - `PAPERCLIP_VM_COST_FILE` is the existing optional GCP VM export reading.
   The meter requires a same-month, verified-complete, recent reading.
 - Cloudflare posted charges, OpenAI organization costs, Composio organization

@@ -19,7 +19,9 @@ const PROOF_LINE = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\][ \t]*\S/im;
 
 const ref = (issue) => (typeof issue?.identifier === 'string' && /^[A-Z]+-\d+$/.test(issue.identifier) ? issue.identifier : issue?.id);
 const isOpen = (issue) => OPEN_STATUSES.includes(String(issue?.status || '').toLowerCase());
-const hasOwner = (issue) => Boolean(issue?.assigneeAgentId || issue?.assigneeUserId);
+// The Duet queue is intentionally unassigned. This exemption is for hygiene reporting only.
+export const missingReportOwner = (issue) =>
+  !issue.assigneeAgentId && !issue.assigneeUserId && issue.kvLabels?.for !== 'claude-duet';
 
 /** Lower-case title with task ids, bracket tags and punctuation removed, so near-identical copies match. */
 export function titleKey(title) {
@@ -79,7 +81,7 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
   const open = issues.filter((i) => isOpen(i) && !isCanary(i));
 
   const noProject = open.filter((i) => !i.projectId).map(ref).sort();
-  const noOwner = open.filter((i) => !hasOwner(i) && !unownedOk.has(i.projectId)).map(ref).sort();
+  const noOwner = open.filter((i) => missingReportOwner(i) && !unownedOk.has(i.projectId)).map(ref).sort();
 
   const doneNoProof = issues.filter((i) => {
     if (String(i?.status).toLowerCase() !== 'done' || isCanary(i) || proofExempt.has(i.projectId)) return false;

@@ -4,8 +4,8 @@ import { pathToFileURL } from 'node:url';
 const sources = [
   { name: 'ward-flow-backup', repo: 'BigSimmo/ward-flow-backup', check: 'release', private: true },
   {
-    name: 'openclaw-backups-enc',
-    repo: 'BigSimmo/openclaw-backups-enc',
+    name: 'agent-backups',
+    repo: 'BigSimmo/agent-backups',
     check: 'commit',
     path: 'hermes',
     private: true,

@@ -1,0 +1,33 @@
+# One browser per agent (F168)
+
+Each agent gets its own Browser Use Cloud profile, `josh-agent-<agent-id>`, so one agent's sign-in cookies are never reachable by another. The code is `bu_agent_profiles.py`; it is wired into `bu-session start`, `bu-session v4-run` and the MCP wrapper (`bu_mcp_wrapper.py`).
+
+## Choosing the profile
+
+| Setting | Effect |
+| --- | --- |
+| `BU_AGENT_ID=<id>` or `--agent-id <id>` | Uses profile `josh-agent-<id>` (found by name; created empty on first use). Cannot be combined with `--profile`. |
+| no agent id | Old behaviour: shared `josh-shared` (or `--profile ephemeral-clean`). |
+| `BU_AGENT_PROFILE_COMPAT_SHARED=0` and no agent id | Refuses to start (except `--profile ephemeral-clean`, which holds no sign-ins). |
+
+Agent id rules: 1-40 characters of `a-z`, `0-9`, `-`; starts and ends alphanumeric; no `--`; not `shared`, `default`, `ephemeral-clean` or similar reserved names. Anything else is refused.
+
+## Compatibility switch (default ON)
+
+`BU_AGENT_PROFILE_COMPAT_SHARED` defaults to `1`, so existing agents that pass no id keep working on `josh-shared`. Flip it to `0` only after every agent launcher sets `BU_AGENT_ID` and each agent has signed in once on its own profile (sign-ins already saved in `josh-shared` do not move over; each agent re-signs in through agentvault). Undo: set it back to `1` (or unset it).
+
+## Local profile directories (PC agent browser rung)
+
+`python bu_agent_profiles.py local-dir <agent-id>` prints (and creates, mode 0700) `<root>/<agent-id>`. The root is `BU_AGENT_PROFILE_ROOT`, default `~/.config/browser-harness/agent-profiles`. It must be an absolute path, may not sit inside a Chrome, Edge, Brave, Opera, Firefox or `User Data` folder, and a symlink or `..` that escapes the root is refused. Never point an agent at the user's own browser profile.
+
+## Sign-ins
+
+Unchanged. Sign-ins come only through the existing agentvault route (`find_login` -> `run` -> `bu-session fill-login`, or the Browser Use Cloud `_1password` plugin). This code stores no passwords, cookies or tokens and loosens no agentvault refusal (OTP, cards, banks, government, health and webmail stay refused). The existing browser-vault gate (`vm/verification/browser-vault-gate.mjs`) is untouched.
+
+## Hub inventory
+
+An agent record in `registry/agents/<id>.json` may carry `"agentBrowser": "<agent-id>"` once that agent has its own browser profile (profile `josh-agent-<agent-id>`). The value must be a safe agent id; `python registry/build.py dashboard` then lists it. No existing record has been marked: set the field only after the agent's launcher is verified to pass its id.
+
+## Not done here
+
+Nothing was deployed or run against Browser Use Cloud or the PC. The live copy (`C:\Users\joshs\Tools\browser-use-shared`) needs the new files copied separately.

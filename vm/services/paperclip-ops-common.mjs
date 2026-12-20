@@ -316,6 +316,21 @@ export function commentsSinceCheckout(issue, activity, comments) {
     : [];
 }
 
+export function hasStalledClosure(issue, comments) {
+  return comments.some((comment) => {
+    const recovery = comment.metadata?.recovery;
+    if (comment.authorType === 'system' && recovery?.kind === 'disposition_repair_escalated' &&
+        recovery.reason === 'unchanged_source_state_exhausted' &&
+        recovery.assigneeAgentId === issue.assigneeAgentId) return true;
+
+    if (comment.authorAgentId !== issue.assigneeAgentId || comment.authorUserId || typeof comment.body !== 'string') return false;
+    return comment.body.split(/\r?\n/).some((line) =>
+      /\b(?:close|closure|status[=: ]+done)\b/i.test(line) &&
+      /\b(?:refused|rejected|denied|failed)\b/i.test(line) &&
+      /\b(?:missing_issue_wide_proof|forged_pr_merged_url_proof)\b/.test(line));
+  });
+}
+
 // Assignment-scoped completion proof, the same line format JOSA-543 (#33) emits and accepts in
 // pc/adapters/paperclip-run-helper.mjs: one [PROOF] line naming one real command, with exit_code=0
 // or an ISO verified_at, ending in its only scope= marker, scope=assignment.
@@ -358,14 +373,15 @@ function assigneeEvidence(issue, comments) {
         typeof comment.body !== 'string') continue;
     let fence;
     for (const line of comment.body.split(/\r?\n/)) {
-      if (ACK_LINE.test(line)) evidence.ack = true;
       const marker = line.match(/^\s*(`{3,}|~{3,})/);
       if (marker) {
         if (!fence) fence = marker[1];
         else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
         continue;
       }
-      if (fence || !STORED_PROOF_LINE.test(line) || !textHasValidProof(line).valid) continue;
+      if (fence) continue;
+      if (ACK_LINE.test(line)) evidence.ack = true;
+      if (!STORED_PROOF_LINE.test(line) || !textHasValidProof(line).valid) continue;
       if (isCompletionProof(line.replace(STORED_PREFIX, ''))) evidence.scoped ??= line;
       else evidence.unscoped ??= line;
     }

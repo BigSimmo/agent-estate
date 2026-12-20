@@ -1,0 +1,57 @@
+{
+ "name": "Shared rules and agent contract",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "The one rule text every agent loads, the agent contract and josh's standing decisions.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "global-rules.md",
+   "kind": "rules",
+   "watches": [
+    "working-rules.md"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "core.md",
+   "kind": "generated",
+   "watches": [
+    "global-rules.md",
+    "hard-lines.md"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "hard-lines.md",
+   "kind": "rules"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "working-rules.md",
+   "kind": "rules"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "AGENT-CONTRACT.md",
+   "kind": "rules"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/STANDING-DECISIONS.md",
+   "kind": "rules",
+   "watches": [
+    "ledger"
+   ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/hard-lines-index.md",
+   "kind": "guide",
+   "watches": [
+    "hard-lines.md"
+   ]
+  }
+ ]
+}

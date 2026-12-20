@@ -190,9 +190,11 @@ _UNCERTAIN_OR_INCOMPLETE_RE = re.compile(
 
 
 def _has_question_line(text):
-    for raw_line in text.splitlines():
+    without_code = re.sub(r"```[\s\S]*?```", "", str(text or ""))
+    without_code = re.sub(r"`[^`\n]+`", "", without_code)
+    for raw_line in without_code.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or line.startswith(">"):
             continue
         # Ignore URLs with query strings when checking for trailing question marks.
         stripped = re.sub(r"https?://\S+", "", line).strip().rstrip("'\")]*_`~")

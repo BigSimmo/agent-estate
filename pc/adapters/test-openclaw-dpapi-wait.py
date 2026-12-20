@@ -371,6 +371,16 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["lost"])
         self.assertEqual(out["reason"], "stale")
 
+    def test_question_inside_code_is_not_a_question_but_refusal_still_blocks(self):
+        self.assertEqual(
+            self.mod.classify_reply_status("Checked script:\n```sh\necho \"why?\"\n```\nAll done."),
+            "done",
+        )
+        self.assertEqual(
+            self.mod.classify_reply_status("I am unable to finish.\n[PROOF] command=x exit_code=1"),
+            "blocked",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

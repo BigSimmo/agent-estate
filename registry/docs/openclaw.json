@@ -1,0 +1,30 @@
+{
+ "name": "OpenClaw (local and cloud)",
+ "source": "Docs register seed, 20 Dec 2026 (path check against each repo's default branch)",
+ "owner": "claude-duet",
+ "purpose": "OpenClaw's managed rules, health checks and PC integrations.",
+ "maxAgeDays": 30,
+ "docs": [
+  {
+   "repo": "ai-rules",
+   "path": "openclaw/README.md",
+   "kind": "guide",
+   "watches": [
+    "openclaw"
+   ]
+  },
+  {
+   "repo": "openclaw-pc-integrations",
+   "path": "README.md",
+   "kind": "guide",
+   "watches": [
+    "pc_workflow.py"
+   ]
+  },
+  {
+   "repo": "agent-backups",
+   "path": "hermes-config/README.md",
+   "kind": "guide"
+  }
+ ]
+}

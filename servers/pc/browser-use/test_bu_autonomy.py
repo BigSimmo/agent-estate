@@ -444,6 +444,8 @@ class ActTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         _run_cli(["act", "b-act", "type", "--selector", "#field", "--text", secret_text])
                 self.assertIn("fill-login", str(ctx.exception.code))
+                self.assertIn("fill-code", str(ctx.exception.code))
+                self.assertIn("handover", str(ctx.exception.code))
                 # Must stop after inspection; never send _TYPE_VALUE_JS or secret_text
                 sent = sock.sent_messages()
                 self.assertEqual(len(sent), 1)

@@ -1,0 +1,6 @@
+{
+  "pairs": [
+    { "name": "example-documents", "pc": "C:\\Example\\PlaceholderFolder", "cloud": "C:\\Example\\PlaceholderCloudFolder" },
+    { "name": "example-listing", "pc": "C:\\Example\\AnotherPlaceholder", "cloud": "C:\\Example\\placeholder-cloud-listing.json" }
+  ]
+}

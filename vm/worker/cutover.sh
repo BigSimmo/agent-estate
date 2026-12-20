@@ -227,6 +227,17 @@ do_undo() {
         print_status
         return 0
     fi
+    # Record the drain state before acting (informational: undo must still work when the sidecar is busy or down).
+    body=$( { sidecar_get "$drain_url"; printf '%s' "$body"; } 2>/dev/null ) || body=
+    if [[ -n $body ]]; then
+        DRAIN_BODY=$body node -e '
+            let j; try { j = JSON.parse(process.env.DRAIN_BODY); } catch { process.exit(0); }
+            const k = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns"];
+            console.error("cutover: drain before undo: " + k.map((x) => `${x}=${Number.isFinite(j?.[x]) ? j[x] : "?"}`).join(" "));' || true
+    else
+        printf 'cutover: drain before undo: unreadable\n' >&2
+    fi
+    ( dependency_check ) 2>/dev/null || printf 'cutover: warning: paperclip.service may depend on the sidecar; the restart could restart it\n' >&2
     systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not stop the cloud worker\n' >&2; rc=1; }
     # With the flag already restored (a retry after a failed restart or check), only redo the runtime steps.
     if [[ $current == 0 ]]; then
@@ -276,7 +287,10 @@ case "$action" in
         # Sidecar state, run ledger and unit go into a root-only tarball beside the env backup.
         env_value PAPERCLIP_SIDECAR_STATE_FILE "$env_file"
         members=("$unit")
-        if [[ -n $value ]]; then
+        if [[ -z $value ]]; then
+            printf 'cutover: warning: PAPERCLIP_SIDECAR_STATE_FILE is not set; the state backup holds only the unit file\n' >&2
+        else
+            [[ -f $value ]] || printf 'cutover: warning: the sidecar state file does not exist yet; the state backup holds only the unit file\n' >&2
             for f in "$value" "$value".runs.sqlite*; do [[ -f $f ]] && members+=("$f"); done
         fi
         unset value
@@ -287,6 +301,8 @@ case "$action" in
         prune_keep_two "$env_file".drill.*
         prune_keep_two "$env_file".drillstate.*.tar
         printf '%s\n' "$backup"
+        tarball="$env_file.drillstate.$stamp.tar"
+        printf 'state backup: %s sha256=%s\n' "$tarball" "$(sha256sum -- "$tarball" | cut -d' ' -f1)" >&2
         ;;
     flip)
         newest_backup
