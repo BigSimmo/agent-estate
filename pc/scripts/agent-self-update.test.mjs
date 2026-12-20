@@ -85,3 +85,40 @@ test('current canary must still pass its health check before others update; conf
   assert.throws(() => validateConfig({ canary: 'zzz', agents: [mk('a')] }), /canary-not-in-agents/);
   assert.throws(() => validateConfig({ agents: [{ ...mk('a'), updateCmd: 'npm i' }] }), /argv-array/);
 });
+
+import { buildInvocation, findWindowsShim, realRunner as realRunnerForShims } from './agent-self-update.mjs';
+
+test('windows: npm runs as node + npm-cli.js when present; no shell string', () => {
+  const exists = p => p === 'C:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js';
+  const inv = buildInvocation(['npm.cmd', 'view', 'x', 'version'], { platform: 'win32', execPath: 'C:\\nodejs\\node.exe', exists, env: {} });
+  assert.equal(inv.file, 'C:\\nodejs\\node.exe');
+  assert.deepEqual(inv.args, ['C:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'view', 'x', 'version']);
+});
+
+test('windows: other .cmd shims go through cmd.exe /d /s /c with quoted argv; bare names resolve via PATH', () => {
+  const exists = p => p === 'C:\\bin\\claude.cmd';
+  assert.equal(findWindowsShim('claude', { env: { PATH: 'C:\\x;C:\\bin' }, exists }), 'C:\\bin\\claude.cmd');
+  const inv = buildInvocation(['claude', '--version'], { platform: 'win32', env: { PATH: 'C:\\bin', ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, exists });
+  assert.equal(inv.file, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(inv.args, ['/d', '/s', '/c', '"C:\\bin\\claude.cmd --version"']);
+  assert.equal(inv.options.windowsVerbatimArguments, true);
+  const spaced = buildInvocation(['C:\\Program Files\\x\\tool.cmd', 'a b'], { platform: 'win32', env: {}, exists: () => false });
+  assert.equal(spaced.args[3], '""C:\\Program Files\\x\\tool.cmd" "a b""');
+});
+
+test('windows: cmd metacharacters in a shimmed command are refused, never escaped', () => {
+  for (const bad of ['a&b', 'a|b', 'a<b', 'a>b', 'a^b', '%PATH%', 'a"b', 'a\nb']) {
+    assert.throws(() => buildInvocation(['tool.cmd', bad], { platform: 'win32', env: {}, exists: () => false }), /cmd-metacharacter/, bad);
+  }
+  const r = realRunnerForShims(['tool.cmd', 'x & calc'], { platform: 'win32', env: {}, exists: () => false, spawn: () => { throw new Error('must not spawn'); } });
+  assert.equal(r.code, 126);
+});
+
+test('non-windows and .exe commands are spawned directly with shell:false (stub spawn)', () => {
+  let seen;
+  const spawn = (f, a, o) => { seen = { f, a, o }; return { status: 0, stdout: 'ok', stderr: '' }; };
+  assert.equal(realRunnerForShims(['npm', 'view', 'x'], { platform: 'linux', spawn }).code, 0);
+  assert.deepEqual([seen.f, seen.a, seen.o.shell], ['npm', ['view', 'x'], false]);
+  realRunnerForShims(['git.exe', 'status'], { platform: 'win32', env: { PATH: '' }, exists: () => false, spawn });
+  assert.deepEqual([seen.f, seen.a], ['git.exe', ['status']]);
+});

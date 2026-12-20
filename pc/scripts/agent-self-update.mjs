@@ -11,15 +11,51 @@
 //   "rollbackCmd":["npm","i","-g","@anthropic-ai/claude-code@{prev}"], "healthCmd":["claude","--version"]}]}
 // Commands are argv arrays (no shell). Agents: claude, codex, gemini/antigravity, grok, openclaw, hermes.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_AGENTS = 6;
 export const KNOWN_AGENTS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'openclaw', 'hermes'];
 
-export function realRunner(argv, { timeoutMs = 120000 } = {}) {
-  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, shell: false });
+const CMD_META = /[&|<>^%"\r\n\0]/;
+
+// Find a .cmd/.bat shim for a bare command name on Windows (PATH + PATHEXT-style lookup). Injectable for tests.
+export function findWindowsShim(cmd, { env = process.env, exists = existsSync } = {}) {
+  if (/\.(?:cmd|bat)$/i.test(cmd)) return cmd;
+  if (/\.[a-z0-9]+$/i.test(path.win32.basename(cmd)) || /[\\/]/.test(cmd)) return null; // explicit .exe/path: run directly
+  for (const dir of String(env.PATH ?? env.Path ?? '').split(';').filter(Boolean)) {
+    for (const ext of ['.exe', '.cmd', '.bat']) {
+      const p = path.win32.join(dir, cmd + ext);
+      if (exists(p)) return /\.exe$/i.test(p) ? null : p;
+    }
+  }
+  return null;
+}
+
+// Turn an argv array into a spawn plan that works with shell:false. On Windows a .cmd/.bat shim (npm.cmd, claude.cmd)
+// cannot be spawned directly, so: npm runs as node + npm-cli.js when that file exists; any other shim runs through
+// cmd.exe /d /s /c with each argument quoted individually. Arguments with cmd metacharacters are refused, never escaped.
+export function buildInvocation(argv, { platform = process.platform, env = process.env, exists = existsSync, execPath = process.execPath } = {}) {
+  if (!Array.isArray(argv) || argv.length === 0 || argv.some(x => typeof x !== 'string')) throw new Error('bad-argv');
+  if (platform !== 'win32') return { file: argv[0], args: argv.slice(1), options: {} };
+  const base = path.win32.basename(argv[0]).replace(/\.(?:cmd|bat|exe)$/i, '').toLowerCase();
+  if (base === 'npm') {
+    const cli = path.win32.join(path.win32.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (exists(cli)) return { file: execPath, args: [cli, ...argv.slice(1)], options: {} };
+  }
+  const shim = findWindowsShim(argv[0], { env, exists });
+  if (!shim) return { file: argv[0], args: argv.slice(1), options: {} };
+  for (const x of [shim, ...argv.slice(1)]) if (CMD_META.test(x)) throw new Error('cmd-metacharacter-in-argument');
+  const quote = x => (x === '' || /[\s()!,;=]/.test(x) ? `"${x}"` : x);
+  const line = [shim, ...argv.slice(1)].map(quote).join(' ');
+  return { file: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], options: { windowsVerbatimArguments: true } };
+}
+
+export function realRunner(argv, { timeoutMs = 120000, spawn = spawnSync, ...plan } = {}) {
+  let inv;
+  try { inv = buildInvocation(argv, plan); } catch (e) { return { code: 126, stdout: '', stderr: e.message }; }
+  const r = spawn(inv.file, inv.args, { encoding: 'utf8', timeout: timeoutMs, shell: false, ...inv.options });
   return { code: r.status ?? (r.error ? 127 : 1), stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 

@@ -37,5 +37,5 @@ The one helper that may move, rename or sort files. It never deletes and never o
 Install: nothing to install. Copy the folder to the PC when wanted.
 Dry run: `node safe-file-action.mjs plan.json --config cfg.json`
 Apply: `node safe-file-action.mjs plan.json --config cfg.json --apply --journal <file.jsonl>`
-Undo: `node safe-file-action.mjs undo <file.jsonl>` (preview) then `... undo <file.jsonl> --apply`. Reverses in order; refuses if the file changed or the old path is now taken.
+Undo: `node safe-file-action.mjs undo <file.jsonl>` (preview) then `... undo <file.jsonl> --apply`. The allow-list and protected-root checks always run on undo, using `--config` or the config path recorded in the journal header (undo refuses if neither exists). Reverses in order; refuses if the file changed or the old path is now taken.
 Tests: `node --test pc/scripts/file-tidy/test-safe-file-action.mjs`.

@@ -99,7 +99,7 @@ export const sha256 = file => createHash('sha256').update(readFileSync(file)).di
 
 function journalWrite(fd, obj) { appendFileSync(fd, JSON.stringify(obj) + '\n'); fsyncSync(fd); }
 
-export function runPlan(plan, cfg, { apply = false, journal = null, now = () => new Date().toISOString() } = {}) {
+export function runPlan(plan, cfg, { apply = false, journal = null, configPath = null, now = () => new Date().toISOString() } = {}) {
   const actions = plan?.actions;
   if (!Array.isArray(actions) || actions.length === 0) throw new Error('empty-plan');
   if (actions.length > cfg.maxActions) throw new Error(`too-many-actions:${actions.length}>${cfg.maxActions}`);
@@ -126,6 +126,8 @@ export function runPlan(plan, cfg, { apply = false, journal = null, now = () => 
     mkdirSync(path.dirname(journal), { recursive: true });
     if (existsSync(journal)) { const prior = readJournal(journal); if (prior.length) seqBase = prior[prior.length - 1].seq + 1; }
     fd = openSync(journal, 'a', 0o600);
+    // Record which config governed this run so undo can re-apply the same allow-list and protected roots.
+    if (configPath) journalWrite(fd, { header: true, config: path.resolve(configPath), at: now() });
   }
   try {
   for (const [i, act] of resolved.entries()) {
@@ -163,6 +165,7 @@ export function readJournal(file) {
   const bySeq = new Map();
   for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
     const o = JSON.parse(line);
+    if (o.header) continue;
     const cur = bySeq.get(o.seq) ?? {};
     bySeq.set(o.seq, { ...cur, ...o });
   }
@@ -170,13 +173,29 @@ export function readJournal(file) {
 }
 
 // Reverses in reverse order. Handles a step whose "done" line was lost (intent only) if the move really happened.
+// Journal header lines carry the config path used when the journal was written (latest one wins).
+export function journalConfigPath(file) {
+  let found = null;
+  for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
+    const o = JSON.parse(line);
+    if (o.header && typeof o.config === 'string') found = o.config;
+  }
+  return found;
+}
+
+// The allow-list and protected-root checks always run on undo: pass cfg, or the journal must name its config.
 export function undoJournal(file, { apply = false, cfg = null } = {}) {
+  if (!cfg) {
+    const recorded = journalConfigPath(file);
+    if (!recorded) throw new Error('config-required-for-undo');
+    cfg = loadConfig(recorded);
+  }
   const out = [];
   for (const e of readJournal(file).reverse()) {
     if (e.status === 'failed') { out.push({ seq: e.seq, status: 'skipped', reason: 'step-failed' }); continue; }
     const r = { seq: e.seq, from: e.to, to: e.from, status: 'planned' };
     try {
-      if (cfg) { const bad = checkAction({ from: e.to, to: e.from }, cfg); if (bad) throw new Error(bad); }
+      { const bad = checkAction({ from: e.to, to: e.from }, cfg); if (bad) throw new Error(bad); }
       if (!existsSync(e.to)) {
         if (e.status === 'intent' && existsSync(e.from)) { r.status = 'skipped'; r.reason = 'never-moved'; out.push(r); continue; }
         // Resumable: an earlier (partial) undo already restored this step if the original path holds the same content.
@@ -204,7 +223,7 @@ function main(argv) {
   const pos = args.filter((a, i) => !a.startsWith('--') && !['--config', '--journal'].includes(args[i - 1]));
   try {
     if (pos[0] === 'undo') {
-      const cfg = flag('--config') ? loadConfig(flag('--config')) : null;
+      const cfg = flag('--config') ? loadConfig(flag('--config')) : null; // else the journal header's config is used
       const res = undoJournal(pos[1], { apply, cfg });
       console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', results: res.map(r => ({ seq: r.seq, status: r.status, reason: r.reason })) }));
       return res.some(r => r.status === 'refused') ? 1 : 0;
@@ -212,7 +231,7 @@ function main(argv) {
     const cfg = loadConfig(flag('--config'));
     const plan = JSON.parse(readFileSync(pos[0], 'utf8'));
     const journal = flag('--journal') ?? (apply ? `safe-file-action-${Date.now()}.jsonl` : null);
-    const res = runPlan(plan, cfg, { apply, journal });
+    const res = runPlan(plan, cfg, { apply, journal, configPath: flag('--config') });
     console.log(JSON.stringify({ mode: apply ? 'apply' : 'dry-run', journal: apply ? journal : undefined, results: res.map(r => ({ seq: r.seq, op: r.op, status: r.status, reason: r.reason })) }));
     if (apply) console.log(`Undo: node safe-file-action.mjs undo ${journal} --apply`);
     return res.some(r => r.status === 'refused') ? 1 : 0;
