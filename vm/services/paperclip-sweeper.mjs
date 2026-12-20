@@ -18,7 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, late
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
-import { titleKey } from './paperclip-b10-gate.mjs';
+import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
@@ -819,6 +819,25 @@ function boardTakeoverMarker(comments, sinceMs) {
     QUEUED_HOLD_MARKER.test(c.body) && Date.parse(c.createdAt) > sinceMs);
 }
 
+// Bounded-parallel map: at most `limit` calls in flight, results in input order. Reads only; writes stay serial.
+export const READ_CONCURRENCY = 5;
+export async function mapLimit(items, limit, fn) {
+  const list = Array.from(items);
+  const results = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const i = next++;
+      results[i] = await fn(list[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), list.length) }, worker));
+  return results;
+}
+
+// Most recent done issues checked for [PROOF] comments per pass; the rest are counted, not read.
+export const HYGIENE_MAX_DONE_COMMENT_CHECKS = 150;
+
 export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {} }) {
   const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
   try {
@@ -829,9 +848,10 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       .slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
     const candidates = [];
     const allQueued = [];
-    for (const issue of open) {
-      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null);
-      const runs = runListOf(res);
+    const runResponses = await mapLimit(open, READ_CONCURRENCY,
+      (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null));
+    for (const [index, issue] of open.entries()) {
+      const runs = runListOf(runResponses[index]);
       if (!runs) continue;
       const atCap = runs.filter(isAtCapacityRun);
       allQueued.push(...atCap);
@@ -1273,11 +1293,23 @@ export async function sweepOnce(options = {}) {
     if (!stopped) return null;
     return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
   };
-  const readIssues = async (status) => {
-    const result = await call('GET', `${companyPath}/issues?status=${status}`);
-    if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
-    return asList(result);
+  // One read per status per sweep; a failed read is not cached, so a later caller retries as before.
+  const issueReads = new Map();
+  const readIssues = (status) => {
+    if (!issueReads.has(status)) {
+      const pending = (async () => {
+        const result = await call('GET', `${companyPath}/issues?status=${status}`);
+        if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
+        return asList(result);
+      })();
+      pending.catch(() => { if (issueReads.get(status) === pending) issueReads.delete(status); });
+      issueReads.set(status, pending);
+    }
+    // Done issues this sweep reopened: the memoized list is older than the write, so every consumer
+    // (hygiene, morning brief, spot audit) gets it with those issues removed.
+    return issueReads.get(status).then((list) => (status === 'done' ? list.filter((issue) => !reopenedThisSweep.has(issue.id)) : list));
   };
+  const reopenedThisSweep = new Set();
   const open = asList(issuesRes).filter((i) => OPEN_STATUSES.includes(i.status));
   report.staleCanaryCandidates = open.filter((issue) => isCanary(issue) && nowMs - Date.parse(issue.createdAt) > DAY_MS)
     .map(({ id }) => id);
@@ -1623,6 +1655,7 @@ export async function sweepOnce(options = {}) {
           continue;
         }
         state.noProofReopened[issue.id] = issue.completedAt;
+        reopenedThisSweep.add(issue.id);
         state.noProofReopenedOnce[issue.id] = nowMs;
       }
     } catch {
@@ -1652,6 +1685,21 @@ export async function sweepOnce(options = {}) {
       }
     }
   };
+
+  // Blocked-issue proof reads (activity + comments) are read-only: fetch them in bounded parallel up front.
+  // Lease reads that gate writes are not touched here.
+  const blockedToRead = issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
+    !held.has(issue.id) && !alertClosed.has(issue.id) &&
+    !(issue.id === briefIssueId || (staleCanaryIds.has(issue.id) && !isB10StuckCanary(issue))));
+  const proofEndpoints = ['activity', 'comments'];
+  const proofReadJobs = blockedToRead.flatMap((issue) => proofEndpoints.map((endpoint) => ({ issue, endpoint })));
+  const proofReadResults = await mapLimit(proofReadJobs, READ_CONCURRENCY, async ({ issue, endpoint }) => {
+    const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
+    const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
+    return completeProofList(response, endpoint);
+  });
+  const blockedProofReads = new Map(blockedToRead.map((issue, i) =>
+    [issue.id, proofEndpoints.map((_, j) => proofReadResults[i * proofEndpoints.length + j])]));
 
   for (const issue of issues) {
     if (held.has(issue.id)) continue;
@@ -1686,10 +1734,7 @@ export async function sweepOnce(options = {}) {
 
     if (issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const [activity, comments] = await Promise.all(['activity', 'comments'].map(async (endpoint) => {
-        const response = await httpJson(paperclipHost, paperclipPort, 'GET', `${issuePath}/${endpoint}`, authHeaders, null, timeoutMs).catch(() => null);
-        return completeProofList(response, endpoint);
-      }));
+      const [activity, comments] = blockedProofReads.get(issue.id) ?? [null, null];
       const identifier = issue.identifier || issue.id;
       if (!activity || !comments) {
         report.proofChecksUnavailable.push(identifier);
@@ -2010,7 +2055,19 @@ export async function sweepOnce(options = {}) {
 
   // Same timer and quiet-hours boundary as the morning brief. Systemd serializes sweeps.
   const spendIssueId = options.spendIssueId ?? process.env.PAPERCLIP_SPEND_HUB_ISSUE_ID;
-  if (spendIssueId && projectId && (writerKey || dryRun) && hour >= 7 && state.lastSpendDate !== todayAwst) {
+  const spendDue = hour >= 7 && state.lastSpendDate !== todayAwst;
+  const missingProject = projectId ? [] : ['PAPERCLIP_AGENT_OPS_PROJECT_ID'];
+  const missingWriter = writerKey || dryRun ? [] : ['PAPERCLIP_SWEEPER_WRITER_KEY'];
+  const missingBriefIssue = briefIssueId ? [] : ['PAPERCLIP_DAILY_BRIEF_ISSUE_ID'];
+  const spendMissing = [
+    ...(spendIssueId ? [] : ['PAPERCLIP_SPEND_HUB_ISSUE_ID']),
+    ...missingProject,
+    ...missingWriter,
+    ...missingBriefIssue,
+  ];
+  if (spendDue && spendMissing.length) {
+    report.spendSkipped = spendMissing;
+  } else if (spendDue) {
     try {
       // The hub is a standing record, but an agent can mark it done; look it up by id so a closed hub still publishes.
       const isHub = issue => issue?.id === spendIssueId && issue.identifier === 'JOSA-770' && issue.projectId === projectId;
@@ -2039,7 +2096,17 @@ export async function sweepOnce(options = {}) {
   }
 
   // Run at 07:00 Perth, with same-day catch-up after downtime.
-  if ((options.forceDigest || hour >= 7 && state.lastMorningBriefDate !== todayAwst) &&
+  const briefDue = hour >= 7 && state.lastMorningBriefDate !== todayAwst;
+  if (briefDue) {
+    const briefMissing = [
+      ...missingBriefIssue,
+      ...missingProject,
+      ...(companyId ? [] : ['PAPERCLIP_COMPANY_ID']),
+      ...missingWriter,
+    ];
+    if (briefMissing.length) report.morningBriefSkipped = briefMissing;
+  }
+  if ((options.forceDigest || briefDue) &&
       (briefIssueId || projectId || writerKey)) {
     try {
       if (!briefIssueId || !companyId || !writerKey && !dryRun) {
@@ -2057,6 +2124,7 @@ export async function sweepOnce(options = {}) {
         lastRunByIssue, briefing: { issueId: briefIssueId, projectId, cost,
           spendSummary: report.spendSummary ?? (state.lastSpendDate === todayAwst ? state.lastSpendSummary : undefined),
           joshUserId: options.joshUserId ?? process.env.PAPERCLIP_JOSH_USER_ID }, nowMs, dryRun });
+      delete report.morningBriefSkipped;
     } catch (error) {
       report.morningBriefError = error.message.startsWith('Morning brief') || error.message.startsWith('Could not') ||
         error.message.startsWith('Issue lookup failed') ? error.message : 'Morning brief request failed';
@@ -2067,11 +2135,15 @@ export async function sweepOnce(options = {}) {
   const spotDue = toAwstParts(nowMs).dayOfWeek === 0 && hour === 9 && state.lastSpotAuditDate !== todayAwst;
   if (options.forceSpotAudit || spotDue) {
     let doneRes = null;
+    let doneList = null;
     if (companyId && companyId !== 'default') {
-      doneRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues?status=done`, authHeaders);
+      try { doneList = await readIssues('done'); } catch { doneList = null; }
     }
-    if (!hasValidIssuesShape(doneRes)) doneRes = await paperclip('GET', '/api/issues?status=done', authHeaders);
-    const picks = selectWeeklyDoneSpotAudit(asList(doneRes), nowMs);
+    if (!doneList) {
+      doneRes = await paperclip('GET', '/api/issues?status=done', authHeaders);
+      doneList = asList(doneRes);
+    }
+    const picks = selectWeeklyDoneSpotAudit(doneList, nowMs);
     report.spotAuditIds = picks.map((i) => i.id);
     if (picks.length) {
       console.log(`[paperclip-sweeper] weekly spot-audit picks: ${picks.map((i) => i.identifier || i.id).join(', ')}`);
@@ -2125,8 +2197,11 @@ export async function sweepOnce(options = {}) {
         selfEvidence: {
           'paperclip-sweeper': nowMs,
           'paperclip-automation-checker': nowMs,
-          [SPEND_JOB_ID]: state.lastSpendAt,
-          'paperclip-morning-brief': dayEvidence(state.lastMorningBriefDate, '07:00:00'),
+          [SPEND_JOB_ID]: { lastRunAt: state.lastSpendAt, missingSettings: report.spendSkipped },
+          'paperclip-morning-brief': {
+            lastRunAt: dayEvidence(state.lastMorningBriefDate, '07:00:00'),
+            missingSettings: report.morningBriefSkipped,
+          },
           'paperclip-weekly-done-spot-audit': dayEvidence(state.lastSpotAuditDate, '09:00:00'),
         },
       });
@@ -2138,7 +2213,7 @@ export async function sweepOnce(options = {}) {
 
   // Report only. Use the original open snapshot so other sweep actions cannot hide a finding.
   if (options.taskHygieneCheck !== false && process.env.PAPERCLIP_TASK_HYGIENE_CHECK !== 'off') {
-    const openIds = open.filter(issue => !issue.projectId || (!issue.assigneeAgentId && !issue.assigneeUserId))
+    const openIds = open.filter(issue => !issue.projectId || missingReportOwner(issue))
       .map(issue => issue.id);
     const hygiene = report.taskHygiene = {
       openMissingProjectOrOwner: { count: openIds.length, ids: openIds },
@@ -2160,23 +2235,36 @@ export async function sweepOnce(options = {}) {
     if (done) {
       const ids = [];
       const unavailable = [];
+      const recentDone = done.filter((issue) => {
+        const completedAt = Date.parse(issue.completedAt);
+        return issue.status === 'done' && !reopenedThisSweep.has(issue.id) &&
+          completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs;
+      });
       // Remember each verdict for the same completion. Reading every recent Done task's comments on every sweep cost
       // about 370 requests a pass on 20 Dec. Proof found stays found; proof missing is re-read hourly.
       const seen = state.hygieneProof ?? {};
       const kept = {};
-      for (const issue of done) {
-        const completedAt = Date.parse(issue.completedAt);
-        if (issue.status !== 'done' || !(completedAt >= nowMs - 7 * DAY_MS && completedAt <= nowMs)) continue;
+      const verdict = new Map();
+      const toRead = [];
+      for (const issue of recentDone) {
         const prior = Object.hasOwn(seen, issue.id) ? seen[issue.id] : null;
         if (prior?.completedAt === issue.completedAt &&
             (prior.proof === true || (nowMs >= prior.at && nowMs - prior.at < HYGIENE_PROOF_RECHECK_MS))) {
           kept[issue.id] = prior;
-          if (!prior.proof) ids.push(issue.id);
-          continue;
+          verdict.set(issue.id, prior.proof === true);
+        } else {
+          toRead.push(issue);
         }
-        const route = `/api/issues/${encodeURIComponent(issue.id)}/comments`;
-        const response = await call('GET', route).catch(() => null);
-        const comments = completeProofList(response, 'comments');
+      }
+      // Of the tasks still to read, keep the most recent HYGIENE_MAX_DONE_COMMENT_CHECKS, but report in list order.
+      const keep = new Set([...toRead].sort((x, y) => Date.parse(y.completedAt) - Date.parse(x.completedAt))
+        .slice(0, HYGIENE_MAX_DONE_COMMENT_CHECKS));
+      const checked = toRead.filter((issue) => keep.has(issue));
+      if (toRead.length > checked.length) hygiene.commentChecksOverCap = toRead.length - checked.length;
+      const commentResponses = await mapLimit(checked, READ_CONCURRENCY, (issue) =>
+        call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null));
+      for (const [index, issue] of checked.entries()) {
+        const comments = completeProofList(commentResponses[index], 'comments');
         if (!comments) {
           unavailable.push(issue.id);
           continue;
@@ -2184,7 +2272,10 @@ export async function sweepOnce(options = {}) {
         const proof = comments.some(comment => !comment?.deletedAt && typeof comment?.body === 'string' &&
           comment.body.startsWith('[PROOF]'));
         kept[issue.id] = { completedAt: issue.completedAt, proof, at: nowMs };
-        if (!proof) ids.push(issue.id);
+        verdict.set(issue.id, proof);
+      }
+      for (const issue of recentDone) {
+        if (verdict.get(issue.id) === false) ids.push(issue.id);
       }
       state.hygieneProof = kept;
       hygiene.recentDoneWithoutProof = { count: ids.length, ids };
@@ -2314,7 +2405,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     let failed = false;
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);

@@ -16,9 +16,10 @@ const workerKeys = { hasKeys: () => true, match: (t) => keys[t] || { ok: false, 
 async function harness(options, fn) {
   const runs = new Map(); // runId -> { slug, taskId }
   const posted = [];
-  const ctl = { failPosts: 0, dropAfterCreate: 0 }; // 503 the next N alert posts / create then reset the connection
+  const ctl = { failPosts: 0, dropAfterCreate: 0, hits: [] }; // 503 the next N alert posts / create then reset the connection
   const paperclip = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
+    ctl.hits.push(`${req.method} ${url.pathname}`);
     let body = null;
     if (req.method === 'GET' && url.pathname.endsWith('/issues')) {
       const q = url.searchParams.get('q') || '';
@@ -286,5 +287,16 @@ test('an env queue TTL above 5 min is still capped at 5 min', async () => {
     clock.now += 5 * 60_000 + 1_000;
     await poll('cloud-key');
     assert.equal((await status('codex', 'cap')).json.reason, 'queue_unclaimed');
+  });
+});
+
+test('with every PC slot busy, a scan makes no board reads', async () => {
+  await harness({ maxPcGlobalWip: 2 }, async ({ register, poll, ctl }) => {
+    for (let i = 1; i <= 5; i++) await register('codex', `w-${i}`);
+    assert.ok((await poll('pc-key')).json.lease);
+    assert.ok((await poll('pc-key')).json.lease);
+    ctl.hits.length = 0;
+    assert.equal((await poll('pc-key')).json.lease, null);
+    assert.deepEqual(ctl.hits, []);
   });
 });

@@ -10,7 +10,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
-  stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
+  mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
@@ -234,6 +234,19 @@ test('task hygiene re-reads Done comments only when the verdict can change', asy
   // Finishing the task again starts over.
   completedAt = '2026-12-12T06:00:00Z';
   assert.deepEqual(await sweep(65 * MIN), { read: ['failed-read', 'no-proof', 'with-proof'], missing: [] });
+});
+
+test('Duet queue still needs a project and near matches still need an owner', async (t) => {
+  const queue = { status: 'backlog', projectId: 'p', kvLabels: { for: 'claude-duet' }, updatedAt: '2026-12-12T05:19:59Z' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [] : [
+      { ...queue, id: 'queued' }, { ...queue, id: 'missing-project', projectId: null },
+      { ...queue, id: 'near', kvLabels: { for: 'Claude-Duet' } },
+    ],
+  });
+  const report = await sweepOnce({ ...options, automationCheck: false });
+  assert.deepEqual(report.taskHygiene.openMissingProjectOrOwner, { count: 2, ids: ['missing-project', 'near'] });
+  assert.deepEqual(writes(), []);
 });
 
 test('task hygiene reports IDs only and makes no task writes', async (t) => {
@@ -2260,6 +2273,68 @@ test('queued hold: the sweeper comment never contains the takeover marker', asyn
   assert.doesNotMatch(comment[2].body, QUEUED_HOLD_MARKER);
 });
 
+test('due daily jobs report missing setting names in their stale alerts', async (t) => {
+  const nowMs = Date.parse('2026-12-20T00:30:00Z');
+  const jobIds = ['paperclip-spend-meter', 'paperclip-morning-brief'];
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: jobIds.map(id => `| ${id} | 2026-12-18T23:00:00Z |`).join('\n') },
+  });
+  const report = await sweepOnce({
+    ...options, nowMs, dryRun: false, writerKey: 'synthetic-writer',
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '',
+    automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+    automationRegister: { hubIssue: 'JOSA-770',
+      jobs: jobIds.map(id => ({ id, status: 'active', maxGapMinutes: 1440 })) },
+  });
+  assert.deepEqual(report.spendSkipped, [
+    'PAPERCLIP_SPEND_HUB_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID', 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID',
+  ]);
+  assert.deepEqual(report.morningBriefSkipped, ['PAPERCLIP_DAILY_BRIEF_ISSUE_ID', 'PAPERCLIP_AGENT_OPS_PROJECT_ID']);
+  assert.deepEqual(report.automationCheck.stale, jobIds);
+  for (const [index, missing] of [report.spendSkipped, report.morningBriefSkipped].entries()) {
+    const alert = writes().find(([method, , body]) =>
+      method === 'POST' && body?.title?.endsWith(jobIds[index]));
+    assert.ok(alert, `Missing stale alert for ${jobIds[index]}`);
+    assert.ok(alert[2].description.includes(`Skipped: missing settings ${missing.join(', ')}`));
+    assert.ok(!alert[2].description.includes('synthetic-writer'));
+  }
+});
+
+test('daily skip reports respect Perth due time and same-day completion', async (t) => {
+  const { options } = await mockSweep(t);
+  const input = { ...options, dryRun: true, automationCheck: false,
+    spendIssueId: '', agentOpsProjectId: '', briefIssueId: '', writerKey: '' };
+  const atSeven = Date.parse('2026-12-19T23:00:00Z');
+  const beforeDue = await sweepOnce({ ...input, nowMs: atSeven - 1 });
+  const alreadyRan = await sweepOnce({ ...input, nowMs: atSeven,
+    state: { lastSpendDate: '2026-12-20', lastMorningBriefDate: '2026-12-20', escalations: {} } });
+  for (const report of [beforeDue, alreadyRan]) {
+    assert.equal(report.spendSkipped, undefined);
+    assert.equal(report.morningBriefSkipped, undefined);
+  }
+});
+
+for (const { option, setting, spend, brief } of [
+  { option: 'spendIssueId', setting: 'PAPERCLIP_SPEND_HUB_ISSUE_ID', spend: true },
+  { option: 'agentOpsProjectId', setting: 'PAPERCLIP_AGENT_OPS_PROJECT_ID', spend: true, brief: true },
+  { option: 'briefIssueId', setting: 'PAPERCLIP_DAILY_BRIEF_ISSUE_ID', spend: true, brief: true },
+  { option: 'writerKey', setting: 'PAPERCLIP_SWEEPER_WRITER_KEY', spend: true, brief: true },
+  { option: 'companyId', setting: 'PAPERCLIP_COMPANY_ID', brief: true },
+]) {
+  test(`due daily jobs identify missing ${setting}`, async (t) => {
+    const { options } = await mockSweep(t, {
+      '/api/issues/daily/documents/morning-brief-2026-12-20': { statusCode: 404 },
+    });
+    const report = await sweepOnce({ ...options, dryRun: false, writerKey: 'synthetic-writer',
+      automationCheck: false, nowMs: Date.parse('2026-12-19T23:00:00Z'),
+      spendIssueId: 'hub', agentOpsProjectId: 'ops', briefIssueId: 'daily', [option]: '' });
+    assert.deepEqual(report.spendSkipped, spend ? [setting] : undefined);
+    assert.deepEqual(report.morningBriefSkipped, brief ? [setting] : undefined);
+  });
+}
+
 test('spend meter still publishes when an agent has marked the standing hub issue done', async (t) => {
   const nowMs = Date.parse('2026-12-20T00:30:00Z');
   const daily = { id: 'daily', identifier: 'JOSA-839', title: 'Daily brief', status: 'backlog', projectId: 'ops' };
@@ -2272,6 +2347,8 @@ test('spend meter still publishes when an agent has marked the standing hub issu
   const report = await sweepOnce({ ...options, nowMs, dryRun: true, agentOpsProjectId: 'ops', briefIssueId: 'daily',
     spendIssueId: 'hub', spendReaders: {}, spendFetch: async () => ({ ok: false }) });
   assert.equal(report.spendError, undefined);
+  assert.equal(report.spendSkipped, undefined);
+  assert.equal(report.morningBriefSkipped, undefined);
   assert.equal(typeof report.spendSummary, 'string');
   assert.ok(requests.some(([method, url]) => method === 'GET' && url === '/api/issues/hub'));
 });
@@ -2341,4 +2418,89 @@ test('self-polling agent (claude-duet) is never re-woken or reassigned while idl
   // Paused Duet falls back to the normal owner-cannot-run reassignment.
   const paused = agentsMap([...LIVE_AGENTS, { id: 'ag-duet', name: 'claude-duet', role: 'general', status: 'paused' }]);
   assert.equal(classifyStaleIssue({ ...base, updatedAt: at(2) }, paused, now, {}, new Map(), opts).action, 'reassign');
+});
+
+test('mapLimit keeps order and never exceeds its concurrency', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await mapLimit(Array.from({ length: 23 }, (_, i) => i), 5, async (n) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, (23 - n) % 4));
+    inFlight--;
+    return n * 2;
+  });
+  assert.deepEqual(out, Array.from({ length: 23 }, (_, i) => i * 2));
+  assert.equal(peak, 5);
+  assert.deepEqual(await mapLimit([], 5, async () => assert.fail('no items')), []);
+});
+
+test('a sweep reads status=done once and bounds parallel hygiene and queued-hold reads', async (t) => {
+  const total = 160;
+  const done = Array.from({ length: total }, (_, i) => ({ id: `d${i}`, status: 'done', title: 'Synthetic title',
+    projectId: 'project', assigneeAgentId: 'agent', completedAt: new Date(Date.parse('2026-12-12T05:00:00Z') - i * 1000).toISOString() }));
+  const todo = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, status: 'todo', title: `Synthetic todo ${i} unique`,
+    projectId: 'project', assigneeAgentId: `solo-${i}`, updatedAt: '2026-12-12T05:19:59Z' }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 5);
+    return undefined; // Fixture drives the response.
+  };
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? done : todo,
+  };
+  for (const issue of done) routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  for (const issue of todo) routes[`/api/issues/${issue.id}/runs`] = slow([]);
+  const { options, requests } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, automationCheck: false, dryRun: true, forceSpotAudit: true });
+  assert.equal(requests.filter(([method, route]) => method === 'GET' && route.includes('status=done')).length, 1);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
+  const commentReads = requests.filter(([, route]) => /^\/api\/issues\/d\d+\/comments$/.test(route));
+  assert.equal(commentReads.length, 150);
+  assert.ok(!commentReads.some(([, route]) => route === '/api/issues/d159/comments'));
+  assert.equal(report.taskHygiene.commentChecksOverCap, 10);
+  assert.equal(report.taskHygiene.recentDoneWithoutProof.count, 150);
+});
+
+test('a done issue reopened by the no-proof pass leaves the cached done list for the spot audit', async (t) => {
+  const mk = (id) => ({ id, identifier: `JOSA-${id}`, title: 'x', status: 'done', assigneeAgentId: 'agent', createdAt: '2026-12-12T01:00:00Z', completedAt: '2026-12-12T05:10:00Z' });
+  const nop = mk('nop');
+  const ok = Array.from({ length: 20 }, (_, i) => mk(`ok${i}`));
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [nop, ...ok] : [],
+    '/api/issues/nop/comments': [{ id: '99999999-2222-3333-4444-555555555555', authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: 'all done' }],
+    '/api/issues/nop': { ...nop, status: 'todo' },
+  };
+  for (const issue of ok) routes[`/api/issues/${issue.id}/comments`] = [{ id: "11111111-2222-3333-4444-555555555555", authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }];
+  const { options, writes } = await mockSweep(t, routes);
+  const report = await sweepOnce({ ...options, writerKey: 'synthetic', automationCheck: false, forceSpotAudit: true });
+  assert.deepEqual(report.doneWithoutProof, ['nop']);
+  assert.equal(writes().length, 1);
+  assert.ok(!report.spotAuditIds.includes('nop'), 'reopened issue must not be spot-audited');
+  assert.ok(report.spotAuditIds.length > 0);
+});
+
+test('blocked-proof prefetch keeps individual endpoint reads within the concurrency cap', async (t) => {
+  const blocked = Array.from({ length: 12 }, (_, i) => ({ ...blockedIssue, id: `b${i}`, identifier: `JOSA-b${i}`, assigneeAgentId: `agent-${i}` }));
+  let inFlight = 0;
+  let peak = 0;
+  const slow = (data) => (req, body, res) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    setTimeout(() => { inFlight--; res.end(JSON.stringify(data)); }, 10);
+    return undefined;
+  };
+  const routes = { '/api/companies/company/issues': blocked };
+  for (const issue of blocked) {
+    routes[`/api/issues/${issue.id}/activity`] = slow([]);
+    routes[`/api/issues/${issue.id}/comments`] = slow([]);
+  }
+  const { options, requests } = await mockSweep(t, routes);
+  await sweepOnce({ ...options, automationCheck: false, dryRun: true });
+  const reads = requests.filter(([, route]) => /^\/api\/issues\/b\d+\/(activity|comments)$/.test(route));
+  assert.ok(reads.length >= 24, `expected prefetch reads, got ${reads.length}`);
+  assert.ok(peak > 1 && peak <= 5, `peak concurrency ${peak}`);
 });

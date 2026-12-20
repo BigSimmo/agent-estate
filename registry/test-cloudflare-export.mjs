@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createClient, runExport, stripSecrets } from "./cloudflare-export.mjs";
+import { createHash } from "node:crypto";
+import { createClient, runExport, stripSecrets, assertSelectOnly, D1_SCHEMA_SQL } from "./cloudflare-export.mjs";
 
+const shortHash = (n) => createHash("sha256").update(n).digest("hex").slice(0, 8);
 const TOKEN = "tok-SHOULD-NEVER-APPEAR-123";
 
 function page(result, p = 1, total = 1) {
@@ -195,4 +197,135 @@ test("pages projects are listed with per_page within the Pages limit", async () 
   const pages = JSON.parse(fs.readFileSync(path.join(dir, "pages.json"), "utf8"));
   assert.deepEqual(pages.map((p) => p.name), ["nosrc", "site"]);
   assert.ok(log.some((l) => l.path === "/accounts/a1/pages/projects"));
+});
+
+// ---- JOSA-1294: opt-in worker source + D1 schema (all mocked, no network) ----
+function extrasFetch(log) {
+  const base = makeFetch(log);
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    const p = u.pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/content/v2")) {
+      log.push({ method: init.method || "GET", path: p });
+      return p.includes("/orphan/") ? new Response(null, { status: 204 }) : new Response("export default { fetch() { return new Response('hi'); } };", { status: 200 });
+    }
+    if (p === "/accounts/a1/d1/database") {
+      log.push({ method: "GET", path: p });
+      return new Response(JSON.stringify(page([{ uuid: "db-uuid-1", name: "my/db" }])), { status: 200 });
+    }
+    if (p === "/accounts/a1/d1/database/db-uuid-1/query") {
+      log.push({ method: init.method, path: p, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ success: true, errors: [], result: [{ results: [
+        { type: "table", name: "t", tbl_name: "t", sql: "CREATE TABLE t (id INTEGER PRIMARY KEY)" },
+        { type: "index", name: "i", tbl_name: "t", sql: "CREATE INDEX i ON t(id)" },
+      ] }] }), { status: 200 });
+    }
+    return base(url, init);
+  };
+}
+
+test("extras are off by default: no content or D1 requests, no extra files", async () => {
+  const dir = tmp(), log = [];
+  await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir });
+  assert.ok(!log.some((l) => l.path.includes("/content/v2") || l.path.includes("/d1/")));
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => !f.endsWith(".json")), []);
+});
+
+test("workerSource downloads each script to workers/<name>.js via GET only; 204 is skipped", async () => {
+  const dir = tmp(), log = [];
+  const r = await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, workerSource: true });
+  assert.ok(fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes("export default"));
+  assert.ok(!fs.existsSync(path.join(dir, "workers", "Acct", "orphan.js")));
+  assert.equal(r.summary.extras, 1);
+  assert.ok(log.filter((l) => l.path.includes("/content/v2")).every((l) => l.method === "GET"));
+  assert.ok(!fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes(TOKEN));
+});
+
+test("d1Schema writes schema SQL only, with a single fixed SELECT as the only non-GET call", async () => {
+  const dir = tmp(), log = [];
+  await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, d1Schema: true });
+  const sql = fs.readFileSync(path.join(dir, "d1", "Acct", `my_db-${shortHash("my/db")}.sql`), "utf8");
+  assert.ok(sql.includes("CREATE TABLE t") && sql.includes("CREATE INDEX i"));
+  assert.ok(sql.indexOf("CREATE TABLE") < sql.indexOf("CREATE INDEX"));
+  assert.match(D1_SCHEMA_SQL, /ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1/);
+  assert.ok(sql.includes("no data"));
+  const nonGet = log.filter((l) => l.method !== "GET");
+  assert.equal(nonGet.length, 1);
+  assert.equal(nonGet[0].path, "/accounts/a1/d1/database/db-uuid-1/query");
+  assert.equal(nonGet[0].body.sql, D1_SCHEMA_SQL);
+  assert.ok(/^select /i.test(nonGet[0].body.sql) && /sqlite_master/.test(nonGet[0].body.sql));
+});
+
+test("a non-SELECT D1 query is refused before any request is sent", async () => {
+  const log = [];
+  const c = createClient({ fetch: async (...a) => { log.push(a); return new Response("{}"); }, token: TOKEN });
+  for (const sql of ["DROP TABLE t", "INSERT INTO t VALUES (1)", "DELETE FROM t", "UPDATE t SET a=1", "SELECT 1; DROP TABLE t", "PRAGMA writable_schema=1", "", "WITH x AS (SELECT 1) DELETE FROM t"]) {
+    await assert.rejects(() => c.d1Query("a1", "db", sql), /only a single SELECT/, sql);
+  }
+  assert.equal(log.length, 0);
+  assert.equal(assertSelectOnly("select * from sqlite_master;"), "select * from sqlite_master");
+});
+
+test("d1Query only runs the pinned schema constant, even for another SELECT", async () => {
+  const log = [];
+  const c = createClient({ fetch: async (...a) => { log.push(a); return new Response("{}"); }, token: TOKEN });
+  await assert.rejects(() => c.d1Query("a1", "db", "SELECT * FROM users"), /fixed schema query/);
+  assert.equal(log.length, 0);
+});
+
+test("multipart Worker content is split per part, bytes preserved, filenames sanitised", async () => {
+  const dir = tmp(), log = [];
+  const wasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x80]);
+  const base = extrasFetch(log);
+  const fetchMock = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/with-repo/content/v2")) {
+      const fd = new FormData();
+      fd.append("index.js", new Blob(["export default {};"], { type: "application/javascript+module" }), "index.js");
+      fd.append("mod.wasm", new Blob([wasm], { type: "application/wasm" }), "../../evil/mod.wasm");
+      const r = new Response(fd);
+      return new Response(await r.arrayBuffer(), { status: 200, headers: { "content-type": r.headers.get("content-type") } });
+    }
+    return base(url, init);
+  };
+  await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
+  const wdir = path.join(dir, "workers", "Acct", "with-repo");
+  assert.equal(fs.readFileSync(path.join(wdir, "index.js"), "utf8"), "export default {};");
+  const wasmRel = fs.readdirSync(wdir, { recursive: true }).find((f) => f.endsWith("mod.wasm"));
+  assert.ok(wasmRel, "wasm part written inside the worker folder");
+  assert.equal(Buffer.compare(fs.readFileSync(path.join(wdir, wasmRel)), wasm), 0);
+  assert.ok(!fs.existsSync(path.join(dir, "evil")) && !fs.existsSync(path.join(dir, "workers", "evil")));
+});
+
+test("same Worker name in two accounts yields two files; empty/odd names get safe fallbacks", async () => {
+  const dir = tmp();
+  const fetchMock = async (url) => {
+    const u = new URL(url);
+    const p = u.pathname.replace(/^\/client\/v4/, "");
+    const ok = (r) => new Response(JSON.stringify(page(r)), { status: 200 });
+    if (p === "/accounts") return ok([{ id: "a1", name: "Acct One" }, { id: "a2", name: "Acct/Two" }]);
+    if (p === "/zones") return ok([]);
+    if (p.endsWith("/workers/scripts")) return ok([{ id: "same" }, { id: "a/b" }, { id: "a_b" }]);
+    if (p.endsWith("/content/v2")) return new Response("// " + p, { status: 200, headers: { "content-type": "application/javascript" } });
+    if (p.endsWith("/r2/buckets")) return ok({ buckets: [] });
+    return ok([]);
+  };
+  const r = await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
+  const all = fs.readdirSync(path.join(dir, "workers"), { recursive: true }).filter((f) => f.endsWith(".js"));
+  assert.equal(all.length, 6, all.join(","));
+  assert.equal(new Set(all).size, 6);
+  assert.ok(all.some((f) => f.includes("Acct_Two-") && f.endsWith("same.js")));
+  assert.equal(r.summary.extras, 6);
+});
+
+test("D1_SCHEMA_SQL replays cleanly: tables, then indexes, views, then triggers (INSTEAD OF trigger sorting before its view)", async (t) => {
+  let sqlite;
+  try { sqlite = await import("node:sqlite"); } catch { t.skip("node:sqlite not available"); return; }
+  const src = new sqlite.DatabaseSync(":memory:");
+  src.exec("CREATE TABLE t (id INTEGER PRIMARY KEY); CREATE INDEX a_idx ON t(id); CREATE VIEW z_view AS SELECT id FROM t; CREATE TRIGGER a_trigger INSTEAD OF INSERT ON z_view BEGIN INSERT INTO t(id) VALUES (NEW.id); END;");
+  const rows = src.prepare(D1_SCHEMA_SQL).all();
+  assert.deepEqual(rows.map((r) => r.type), ["table", "index", "view", "trigger"]);
+  const dst = new sqlite.DatabaseSync(":memory:");
+  for (const r of rows) dst.exec(r.sql);
+  assert.equal(dst.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type IN ('table','index','view','trigger')").get().n, 4);
 });
