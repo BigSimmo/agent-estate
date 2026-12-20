@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { switchboardModel } from "./model-switchboard.mjs";
 import { resolveCodexApiLane } from "./codex-api-lane.mjs";
+import { codexTaskDisposition } from "./codex-task-disposition.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
@@ -200,6 +201,9 @@ if (!isPaperclipMode) {
     process.exit(2);
   }
   const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
+  const resultPrompt = brief.issue?.id && !reviewWake
+    ? `${prompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`
+    : prompt;
   const timeoutBudget = computeRemainingRunTimeoutMs({
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
@@ -213,7 +217,7 @@ if (!isPaperclipMode) {
       }
     : await execChecked({
         executable: NODE_EXE,
-        args: buildCodexArgs(prompt, forwardedArgs),
+        args: buildCodexArgs(resultPrompt, forwardedArgs),
         env: runEnv,
         cwd: brief.projectCwd,
         defaultTimeoutMs: timeoutBudget.timeoutMs,
@@ -243,11 +247,13 @@ if (!isPaperclipMode) {
 
   let reported = true;
   if (brief.issue?.id) {
+    let disposition = codexTaskDisposition({ ...res, exitCode: effectiveExitCode }, brief.issue);
     let summary = effectiveExitCode === 0
-      ? `[codex] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
+      ? `[codex] Run result:\n${(res.stdout || "(no stdout)").trim()}`
       : `[codex] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[codex] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
@@ -255,8 +261,8 @@ if (!isPaperclipMode) {
     reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason },
+      disposition,
+      { wakeReason: brief.wakeReason, inlineProofOnly: true },
     );
   }
 
