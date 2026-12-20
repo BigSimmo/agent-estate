@@ -115,3 +115,11 @@ test('reports guard: a child folder named "..x" is inside; a missing compared ro
   await assert.rejects(runSyncCheck([{ name: 'p1', pc: missing, cloud }], { reportsDir: join(missing, 'r') }), /reports-dir-inside-compared-folder/);
   assert.equal(readdirSync(pc).includes('..reports'), false);
 });
+
+test('an error in one pair is not masked by differences in another (ERROR, exit 3, per-pair results kept)', async () => {
+  const pc = tmp(), cloud = tmp(), rep = tmp();
+  put(pc, 'a.txt', 'one'); put(cloud, 'a.txt', 'two');
+  const { report, exitCode } = await runSyncCheck([{ name: 'diff', pc, cloud }, { name: 'broken', pc, cloud: join(tmp(), 'missing') }], { reportsDir: rep });
+  assert.equal(report.status, 'ERROR'); assert.equal(exitCode, 3);
+  assert.deepEqual(report.pairs.map(p => p.status), ['differences', 'error']);
+});

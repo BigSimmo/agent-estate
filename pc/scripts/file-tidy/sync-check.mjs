@@ -59,7 +59,7 @@ export async function runSyncCheck(pairs, { reportsDir, now = new Date() } = {})
   for (const p of pairs) results.push(await checkPair(p));
   const bad = results.some(r => r.status === 'differences');
   const err = results.some(r => r.status === 'error' || r.status === 'empty-input');
-  const report = { check: 'sync-check', ranAt: now.toISOString(), status: bad ? 'DIFFERENCES' : err ? 'ERROR' : 'IN-SYNC', pairs: results };
+  const report = { check: 'sync-check', ranAt: now.toISOString(), status: err ? 'ERROR' : bad ? 'DIFFERENCES' : 'IN-SYNC', pairs: results };
   let reportFile = null;
   if (reportsDir) {
     // Reports never go inside a compared folder (resolved paths), and never overwrite an existing file.
@@ -77,7 +77,7 @@ export async function runSyncCheck(pairs, { reportsDir, now = new Date() } = {})
     writeFileSync(reportFile, JSON.stringify(report, null, 2), { mode: 0o600, flag: 'wx' });
     try { chmodSync(reportFile, 0o600); } catch { /* Windows: profile ACLs apply */ }
   }
-  return { report, reportFile, exitCode: bad ? 1 : err ? 3 : 0 };
+  return { report, reportFile, exitCode: err ? 3 : bad ? 1 : 0 };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

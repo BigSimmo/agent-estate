@@ -157,9 +157,11 @@ async function main() {
     for (const c of report.checks) console.log(`[PROOF] b16_library_gate check=${c.check} status=${c.status} ${JSON.stringify(c.detail)}${c.counts ? ` counts=${JSON.stringify(c.counts)}` : ""}`);
     console.log(`[PROOF] b16_library_gate status=${report.status}`);
   }
-  process.exit(exitCode);
+  // Set the code and let Node exit on its own once sockets close: a forced exit while network handles are still
+  // closing trips a libuv assertion on some Windows Node 24 builds.
+  process.exitCode = exitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(() => { console.error("Fatal error in b16 library gate"); process.exit(1); });
+  main().catch(() => { console.error("Fatal error in b16 library gate"); process.exitCode = 1; });
 }
