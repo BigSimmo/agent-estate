@@ -42,6 +42,7 @@ async function withMockPaperclip(handler, fn) {
       const parsedBody = raw ? JSON.parse(raw) : null;
       requests.push({ method: req.method, url: req.url, body: parsedBody, runId: req.headers["x-paperclip-run-id"] });
       const reply = handler(req.method, req.url, parsedBody) ?? { status: 404 };
+      if (reply.noAnswer) return; // the client has to give up on its own
       res.statusCode = reply.status ?? 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify(reply.body ?? null));
@@ -1294,4 +1295,59 @@ test("a queued run with a fresh lease keeps its budget (JOSA-996)", () => {
   });
   assert.equal(budget.preExpired, false);
   assert.ok(budget.wrapperTimeoutMs > 700_000);
+});
+
+// JOSA-1175: Paperclip took up to 40 s to answer a status write, so a saved result was reported as a failed run.
+for (const [label, saved, expected] of [
+  ["saved by this run", {}, true],
+  ["not saved", { status: "in_progress", statusVersion: 7 }, false],
+  ["moved again after the save", { statusVersion: 9 }, false],
+  ["reassigned", { assigneeAgentId: "another-agent" }, false],
+  ["saved by another run", { run: "another-run" }, false],
+  ["saved with other text", { text: "Something else" }, false],
+]) {
+  for (const disposition of ["blocked", "in_review"]) {
+    test(`an unanswered ${disposition} write is read back once and never resent: ${label}`, async () => {
+      const issue = makeBaseIssue();
+      const { run = RUN_ID, text, ...change } = saved;
+      const route = `/api/issues/${ISSUE_ID}`;
+      let sent;
+      process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS = "150";
+      try {
+        await withMockPaperclip((method, url, body) => {
+          if (method === "PATCH" && url === route) { sent = body; return { noAnswer: true }; }
+          if (method === "GET" && url === route) {
+            return { body: sent ? { ...issue, status: disposition, statusVersion: 8, ...change } : issue };
+          }
+          if (url.startsWith(`${route}/comments`)) {
+            return { body: sent ? [{ id: "c1", authorAgentId: AGENT_ID, createdByRunId: run, body: text ?? sent.comment }] : [] };
+          }
+          return { body: [] };
+        }, async (requests) => {
+          assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", disposition), expected);
+          assert.deepEqual(writes(requests).map(({ method }) => method), ["PATCH"]);
+        });
+      } finally {
+        delete process.env.PAPERCLIP_RUN_WRITE_TIMEOUT_MS;
+      }
+    });
+  }
+}
+
+test("a status write slower than the read limit still succeeds", { timeout: 30_000 }, async () => {
+  const issue = makeBaseIssue();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    const body = JSON.stringify(req.method === "GET" && !req.url.endsWith(ISSUE_ID) ? [] : issue);
+    setTimeout(() => res.end(body), req.method === "PATCH" ? 13_000 : 0);
+  });
+  await withMockPaperclip(() => ({ body: [] }), async () => {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
