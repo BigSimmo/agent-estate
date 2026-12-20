@@ -1,0 +1,63 @@
+# Money and limits
+
+What may be spent, how many jobs may run at once, how agents save tokens, and where each rule is enforced or written down. Amounts are quoted only where this repo or `ai-rules` already states them. Last read 20 Dec 2026.
+
+## Spending
+
+| Limit | What it is | Where it lives |
+| --- | --- | --- |
+| Paperclip monthly cap | AUD 60. Report and alert only. | `ai-rules/docs/STANDING-DECISIONS.md` (Costs and reporting); `ai-rules/core-facts.md` |
+| Paperclip spend meter | Daily report at 07:00 Perth, with one unassigned alert per monthly threshold. Remove `PAPERCLIP_SPEND_HUB_ISSUE_ID` from the sweeper environment to switch it off. | `registry/automations/paperclip-spend-meter.json`; `docs/automation-register.json` |
+| Paperclip org budget field | `budgetMonthlyCents` is set to 0 when the org is provisioned. What 0 means to Paperclip is not recorded. | `pc/scripts/provision-org.mjs` |
+| Railway | Alerts at 50%, 75% and 90%. Never a hard limit. No limit is set. | `ai-rules/global-rules.md` section 8; `ai-rules/core-facts.md` |
+| Prepaid services (Browser Use Cloud, Composio) | Low-balance alert at US$2. Automatic top-up stays off. | `ai-rules/global-rules.md` section 8 |
+| Per-run spend | No per-run caps. Monitoring is report and alert only: agents report, remind and prepare; Josh pays. | `ai-rules/global-rules.md` section 8 |
+| Included subscriptions | Need no approval (including Supermemory Pro). | `ai-rules/global-rules.md` section 8 |
+| Other new paid spend | Needs Josh's yes, once per task, in his typed words, with the service, an estimate and a maximum. | `ai-rules/global-rules.md` section 8; `ai-rules/AGENT-CONTRACT.md` |
+| Paid model fallback | MiniMax only. No Anthropic pay-per-use unless Josh sets a cap first. Subagents get no paid fallback. | `ai-rules/global-rules.md` section 8 |
+| Billing guard (G17) | The shared MCP guard asks before billing, top-up or payment actions. | master plan item G17 (plan page, not in this repo) |
+| Phase estimates | Every phase gets a token and money estimate. Stop for a check at 50% over either. An estimate grants no spending authority. | `ai-rules/AGENT-CONTRACT.md` (Work) |
+
+Billing or new spend beyond caps is a hard line: it waits for Josh's own typed words (`STANDING-DECISIONS.md`).
+
+Not recorded: any exact current balance, and a hard stop on Paperclip spend. The master plan (B12 build; plan page, not in this repo) lists a "runaway stop" and a per-task token budget (item F128, approved 19 Dec). The plan gives no acceptance test for it, and this repo holds no code for it.
+
+## Job and concurrency limits
+
+| Limit | Default | Override | Enforced in |
+| --- | --- | --- | --- |
+| PC jobs at once, all PC agents (`maxPcGlobalWip`) | 2 | `PAPERCLIP_PC_GLOBAL_WIP` | `vm/services/paperclip-lease-sidecar.mjs` |
+| PC worker poll slots | 4 (range 1 to 8) | `PAPERCLIP_PC_WORKER_SLOTS` (1 restores the old serial worker) | `pc/worker/paperclip-pc-worker.mjs` |
+| Cloud lane slots on the PC worker | 1 (range 0 to 4) | `PAPERCLIP_PC_WORKER_CLOUD_SLOTS` (0 turns it off) | `pc/worker/paperclip-pc-worker.mjs` |
+| Cloud lane jobs (`maxCloudLaneWip`) | 2 | `PAPERCLIP_CLOUD_LANE_WIP` | sidecar |
+| Jobs per project (`maxProjectWip`) | 2 | `PAPERCLIP_PROJECT_WIP` (1 means one per project) | sidecar |
+| Jobs per repo (`maxRepoWip`) | 1, across projects | not recorded | sidecar |
+| OpenClaw local jobs (`maxOpenclawLocalWip`) | 1 | `PAPERCLIP_OPENCLAW_LOCAL_WIP` | sidecar |
+| One registration waits for a PC slot | 5 minutes | `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs` (5 minutes) | sidecar |
+| Total queue wait per task | 30 minutes, then the run ends `queue_wait_exceeded` (exit 75) and one Paperclip task is raised | `PAPERCLIP_MAX_QUEUE_WAIT_MS` | sidecar; `docs/josa-996-queue-budget.md` |
+| Run time limit (`maxExecutionMs`) | 30 minutes | not recorded | sidecar |
+| Run budget clock | Starts at the lease grant, not when queued | `PAPERCLIP_LEASE_STARTED_AT` | `pc/adapters/run-budget.mjs` |
+| Per-agent `maxConcurrentRuns` | Set inside Paperclip per agent. The values are not recorded here. At the cap, new runs sit `queued` with cause `agent_at_capacity`. | Paperclip | `vm/services/paperclip-sweeper.mjs` reports only; see `docs/stale-lock-release.md` |
+
+Standing decision: PC limits stay where the PC can cope, 4 jobs at once as of 20 Dec. When the PC is full, jobs that do not need it go to a cloud agent first (`STANDING-DECISIONS.md`). The sidecar's code default is 2; the live VM was set to a PC cap of 4 and a per-project cap of 4 on 20 Dec (sidecar restart 16:49 AWST, recorded in the B6 build notes, not in this repo). Do not confuse this with the PC worker's poll slots, a separate setting whose default is also 4.
+
+The sidecar logs why runs were left unclaimed (for example `wip_pc_global_limit`, `wip_project_limit`). The latest counts are in `/worker-leases/drain-readiness` as `lastSkipReasons` (`docs/josa-996-queue-budget.md`).
+
+## Token thrift
+
+Josh, 19 Dec 2026: "ultra token conservative across all tasks". Full text: `ai-rules/global-rules.md` section 2a. In short:
+
+- Search before reading. Read line ranges. Cap command output.
+- Reuse a check that passed for the same commit and inputs, and label it "reused".
+- Batch independent calls. One diagnosis before a retry, and at most one retry.
+- Use the lightest capable model. Frontier models only for hard architecture, clinical, privacy or security judgement, and independent review.
+- No subagent for a handful of tool calls. Ask children for the conclusion and evidence only.
+- Keep replies short (about 150 words). Write a checkpoint before a long session grows heavy.
+- Scheduled jobs: cheap deterministic checks first, a model call only when something changed, and exit silently when nothing changed. One owner per recurring job.
+- Never skip a required check, review, privacy or safety gate to save tokens. Report savings as unknown unless measured.
+
+Run usage: for PC-adapter runs the run record shows usage 0. Cost events, linked by `heartbeatRunId`, are the only usage source. Paperclip has no write route for run usage (`docs/josa-1302-run-usage-zero.md`).
+
+## Planned, not built
+
+Master plan B12 items (plan page, not in this repo), none with an acceptance test recorded: per-agent token and cost tile (F11, F82), spend tile against caps (F19), subscriptions calendar (F59), budget-aware autonomy (F93), model ladder (F127), model switchboard (F201). Marked Drop: shared result cache (F126), provider fallback (F137).
