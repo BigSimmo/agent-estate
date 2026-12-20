@@ -131,7 +131,7 @@
       },
       "purpose": "Refresh Local Chats every 4 hours",
       "maxGapMinutes": 360,
-      "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history for diagnosis",
+      "evidence": "Scheduled Codex receipt on JOSA-722; native Codex run history",
       "status": "active",
       "undo": "Pause the automation in Codex app > Automations",
       "source": "seen on PC 19 Dec 2026"
@@ -309,7 +309,7 @@
         "cron": "10 20 * * *",
         "tz": "UTC"
       },
-      "purpose": "Daily Paperclip WA Health trim dry run (timer shipped but NOT ENABLED)",
+      "purpose": "Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED)",
       "maxGapMinutes": "unknown",
       "evidence": "unit journal",
       "status": "paused",
