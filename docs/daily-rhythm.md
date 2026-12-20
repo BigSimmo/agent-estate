@@ -4,12 +4,12 @@ What is prepared each day and week, and what runs when. All times are Perth (AWS
 
 ## The morning brief
 
-Two sources describe it. They do not match on time or home, so both are listed.
+Josh's decision (20 Dec 2026, decision card): **one morning brief, at 07:30, in his Claude project chat.** A scheduled Claude task writes it there and a one-line Telegram pointer links to it.
 
-| Source | Time | Where it lands |
+| Step | Time | Where |
 | --- | --- | --- |
-| Handbook section 5 (`ai-rules/docs/AGENT-HANDBOOK.md`) | about 07:30 | Josh's Claude project chat |
-| Paperclip sweeper (`vm/services/paperclip-sweeper.mjs`, register id `paperclip-morning-brief`) | 07:00, with same-day catch-up | Document `morning-brief-YYYY-MM-DD` on the standing "Daily brief" issue in Paperclip |
+| Paperclip sweeper (`vm/services/paperclip-sweeper.mjs`, register id `paperclip-morning-brief`) prepares the data | 07:00, with same-day catch-up | Document `morning-brief-YYYY-MM-DD` on the standing "Daily brief" issue in Paperclip (a data source, not a second brief) |
+| The brief Josh reads | 07:30 | Josh's Claude project chat, plus a one-line Telegram pointer |
 
 Also seen in the register seed, not confirmed: a Hermes Cloud "Daily Morning Brief" (estimated daily 07:30) and a ChatGPT "Systems Desk one-way sync" (daily 07:30). Their jobs are not recorded in detail (`registry/automations/`).
 
@@ -30,7 +30,7 @@ The sweeper's saved brief has these sections: Needs you; Spend meter; Deferred d
 
 | When | What | Where |
 | --- | --- | --- |
-| Sunday 07:00 | Sunday review added to the brief: agent scorecard (done, failed, blocked), done log for the week, work blocked more than 3 days, ideas | Sweeper |
+| Sunday 07:00 (in the 07:30 brief) | Sunday review added to the brief: agent scorecard (done, failed, blocked), done log for the week, work blocked more than 3 days, ideas | Sweeper |
 | Sunday 07:30 | Handbook drift check. Reports only. Writes one "Weekly laptop dependencies" line into that day's brief document. | PC Codex worker; `ai-rules/scripts/handbook-weekly-routine.md` |
 | Sunday 09:00 | 10% spot-audit of Done tasks | Sweeper (`paperclip-weekly-done-spot-audit`) |
 | Sunday 10:00 | 10-minute review in the private Agent Ops Daily brief | Hermes Cloud (`cloud-sunday-review`) |
@@ -56,7 +56,8 @@ The Sunday review in the handbook also lists deferred items due, money against c
 | Every 15 minutes | Retry for the agent-approved merge workflow (ai-rules) | GitHub Actions |
 | Every 30 minutes | Automation register checker | Paperclip VM |
 | Every 4 hours | Refresh Local Chats | Codex |
-| 07:00 | Morning brief; spend meter | Paperclip VM |
+| 07:00 | Brief data prepared; spend meter | Paperclip VM |
+| 07:30 | Morning brief in the Claude project chat (Telegram pointer) | Claude scheduled task |
 | 07:30 | Saved alerts (SearchEverywhere) | PC |
 | 08:50 | PC rules freshness check (hourly guard tripwire runs separately) | PC |
 | 09:00 | OpenClaw local and hosted checks, with deduplicated desktop alerts | PC |
