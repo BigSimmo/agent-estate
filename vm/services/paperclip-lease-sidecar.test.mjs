@@ -88,12 +88,17 @@ const SEATS = ['codex', 'claude-cli', 'claude-desktop', 'hermes-cloud', 'opencla
 const registeredRuns = new Map();
 // Optional per-run project and repo for the fake issue reads (default: a project of its own, no repo).
 const runProjects = new Map();
+let agentsMeDelayMs = 0;
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     let body = null;
-    if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      await new Promise((r) => setTimeout(r, agentsMeDelayMs));
+      const slug = String(req.headers.authorization || '').replace(/^Bearer\s+/, '');
+      body = SEATS.includes(slug) ? { id: slug } : null;
+    } else if (req.method === 'GET' && url.pathname.endsWith('/agents')) {
       body = SEATS.map((slug) => ({ id: slug, name: slug, status: 'idle' }));
     } else if (req.method === 'GET' && url.pathname.startsWith('/api/projects/')) {
       const pid = decodeURIComponent(url.pathname.split('/').pop());
@@ -1519,21 +1524,34 @@ test('an unreadable project runs only one job at a time', async () => {
   });
 });
 
-test('a slow token check gets the longer upstream timeout and a failure is logged without the token', async () => {
+test('a slow token check gets the longer upstream timeout; claim reads keep the short one', async () => {
+  agentsMeDelayMs = 250;
+  try {
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 1000 }, async (call) => {
+      registeredRuns.set('slow-me', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'slow-me', env: { PAPERCLIP_TASK_ID: 'issue-slow-me' } } });
+      assert.equal(r.status, 202);
+    });
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 120 }, async (call) => {
+      registeredRuns.set('too-slow', 'codex');
+      const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'too-slow', env: { PAPERCLIP_TASK_ID: 'issue-too-slow' } } });
+      assert.equal(r.status, 500);
+    });
+  } finally { agentsMeDelayMs = 0; }
+});
+
+test('a 5xx is logged with the route masked and secrets redacted', async () => {
   const logged = [];
   const orig = console.error;
   console.error = (...a) => logged.push(a.join(' '));
   try {
-    await withSidecar({ upstreamTimeoutMs: 400, requestTimeoutMs: 5000,
-      verifyRunToken: async () => { await delay(150); return { agentId: 'codex' }; } }, async (call) => {
-      assert.equal((await register(call, 'codex', 'slow-ok')).status, 202);
+    await withSidecar({ verifyRunToken: async () => {
+      throw new Error('timed out Bearer secret-xyz PAPERCLIP_API_KEY=abc123 tok_0123456789abcdef0123456789abcdef');
+    } }, async (call) => {
+      assert.equal((await register(call, 'codex', 'fail-1')).status, 500);
     });
-    await withSidecar({ verifyRunToken: async () => { throw new Error('board request timed out Bearer secret-xyz'); } },
-      async (call) => {
-        assert.equal((await register(call, 'codex', 'fail-1')).status, 500);
-      });
   } finally { console.error = orig; }
   const line = logged.find((l) => l.includes('/remote-runs'));
   assert.ok(line && line.includes('-> 500') && line.includes('timed out'), String(line));
-  assert.ok(!line.includes('secret-xyz'));
+  for (const bad of ['secret-xyz', 'abc123', 'tok_0123456789abcdef']) assert.ok(!line.includes(bad), line);
 });

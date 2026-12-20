@@ -14,9 +14,9 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const SIDECAR = (process.env.PAPERCLIP_REMOTE_RUN_SIDECAR || "http://127.0.0.1:3102").replace(/\/+$/, "");
 const POLL_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_POLL_MS || 5000);
-// Must outlast the sidecar's own Paperclip calls (15 s), or a slow token check fails the run from this side.
-const requestTimeout = Number(process.env.PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS || 20000);
-const REQUEST_MS = Number.isInteger(requestTimeout) && requestTimeout > 0 ? Math.min(requestTimeout, 20000) : 20000;
+// Must outlast the sidecar's registration (12 s token check + roster refresh, 2 x 5 s), or a slow check fails the run.
+const requestTimeout = Number(process.env.PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS || 30000);
+const REQUEST_MS = Number.isInteger(requestTimeout) && requestTimeout > 0 ? Math.min(requestTimeout, 30000) : 30000;
 const MAX_STATUS_FAILURES = 3;
 const REGISTER_ENV = /^PAPERCLIP_(TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
 

@@ -29,9 +29,10 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 // Allow a second minute of polling on the same registration, never a second dispatch.
 const DEFAULT_QUEUE_TTL_MS = 120_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
-// Calls to Paperclip (token checks, issue and project reads). 5 s was too short when the VM was busy:
-// token checks took a 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500.
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+// The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
+// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
+// the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
@@ -679,9 +680,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal) {
+  // Lock-held claim reads keep the short limit so one slow read cannot stall the claim loop; only the registration
+  // token check (outside the claim lock) passes the longer upstreamTimeoutMs.
+  function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal,
+    timeoutMs = opts.requestTimeoutMs) {
     return requestJson(host, port, method, reqPath, headers, body,
-      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(opts.upstreamTimeoutMs)]), opts.upstreamTimeoutMs);
+      AbortSignal.any([signal, shutdown.signal, AbortSignal.timeout(timeoutMs)]), timeoutMs);
   }
 
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
@@ -1309,7 +1313,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const ident = await (opts.verifyRunToken
               ? opts.verifyRunToken(token, runId)
               : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
-                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }).then((r) =>
+                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
+                  opts.upstreamTimeoutMs).then((r) =>
                   r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
             if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
             await refreshAgentRoster().catch(() => {});
@@ -1696,9 +1701,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const status = err.statusCode || (shutdown.signal.aborted ? 503 : 500);
       if (status >= 500) {
         // Log why a request failed (no query string, tokens or bodies) so a 500 can be diagnosed from the journal.
-        const route = String(req.url || '').split('?')[0].replace(/[0-9a-f-]{20,}/gi, ':id');
-        const why = String(err?.message || err).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 200);
-        console.error(`[paperclip-lease-sidecar] ${req.method} ${route} -> ${status} ${err?.name || 'Error'}: ${why}`);
+        const route = String(req.url || '').split('?')[0].split('/').map((seg, i) => (i > 1 ? ':id' : seg)).join('/');
+        const why = String(err?.message || err)
+          .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+          .replace(/([A-Z_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z_]*\s*[=:]\s*)\S+/gi, '$1[redacted]')
+          .replace(/[A-Za-z0-9_\-.]{32,}/g, '[redacted]')
+          .slice(0, 160);
+        console.error(`[paperclip-lease-sidecar] ${req.method} ${route} -> ${status} ` +
+          `${err?.name || 'Error'}${err?.code ? ` ${err.code}` : ''}: ${why}`);
       }
       return sendJson(res, status, {
         error: err.code === 'remote_run_state_unavailable' ? err.code : 'sidecar_error',
