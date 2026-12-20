@@ -380,6 +380,58 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
   ]);
 });
 
+test('only form-encoded OAuth token and revoke requests pass uninspected; every other route stays checked', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-guard-oauth-'));
+  const stopFile = join(dir, 'ESTOP');
+  const seen = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method === 'GET') return res.writeHead(401).end('{}');
+    seen.push({ url: req.url, type: req.headers['content-type'], body: Buffer.concat(chunks).toString() });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, estopFile: stopFile, boardKey: '', automationKey: '', githubWebhookSecret: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  const form = 'application/x-www-form-urlencoded';
+  // node:http sends the path as written; fetch would normalise "..".
+  const send = (path, {
+    method = 'POST', type = form, body = 'grant_type=refresh_token&refresh_token=made-up', headers = {},
+  } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port, path, method, headers: { 'content-type': type, ...headers },
+    }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  const allowed = ['/mcp/oauth/token', '/mcp/oauth/revoke', '/mcp/runner/oauth/token', '/mcp/runner/oauth/revoke'];
+  for (const path of allowed) assert.equal(await send(path), 200, path);
+  assert.equal(await send('/mcp/oauth/token', { type: `${form}; charset=UTF-8` }), 200);
+  assert.deepEqual(seen.map((s) => s.url), [...allowed, '/mcp/oauth/token']);
+  assert.ok(seen.every((s) => s.type.startsWith(form) && s.body === 'grant_type=refresh_token&refresh_token=made-up'));
+
+  seen.length = 0;
+  for (const path of [
+    '/mcp', '/mcp/paperclip', '/mcp/runner', '/mcp/oauth/register', '/mcp/oauth/token/x', '/mcp/oauth/token?x=1',
+    '/MCP/oauth/token', '/api/issues', '/api/issues/../../mcp/oauth/token', '/mcp/oauth/token/../../paperclip',
+  ]) assert.equal(await send(path), 415, path);
+  assert.equal(await send('/mcp/oauth/token', { method: 'PUT' }), 415);
+  assert.equal(await send('/mcp/oauth/token', { type: 'text/plain' }), 415);
+  assert.equal(await send('/mcp/oauth/token', { headers: { 'content-encoding': 'gzip' } }), 415);
+  assert.equal(await send('/mcp/oauth/token', { body: 'a'.repeat(16 * 1024 + 1) }), 415);
+  writeFileSync(stopFile, 'synthetic stop');
+  assert.equal(await send('/mcp/oauth/token'), 423);
+  assert.deepEqual(seen, []);
+});
+
 test('WebSocket upgrade is forwarded only for GET on the live-events path', { skip: !vendorStaged }, async (t) => {
   const { upgradeStatus } = await boardFixture(t, { boardUserId: 'josh' });
   assert.equal(await upgradeStatus('/api/companies/c1/events/ws', 'GET'), 101);

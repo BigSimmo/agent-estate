@@ -282,6 +282,21 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
   return { ok: true };
 }
 
+// OAuth clients must send token and revoke requests form-encoded (RFC 6749, RFC 7009), and the body is a credential
+// by design, so the JSON and secret checks would refuse every sign-in and renewal. Matches the raw URL, not the
+// normalised path, so no other route can be reached through this door.
+const OAUTH_FORM_URL_RE = /^\/mcp\/(?:runner\/)?oauth\/(?:token|revoke)$/;
+const OAUTH_FORM_MAX_BYTES = 16 * 1024;
+
+function isOAuthTokenForm(method, req, rawBody) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase().split(';')[0].trim();
+  return method === 'POST' &&
+    OAUTH_FORM_URL_RE.test(req.url || '') &&
+    contentType === 'application/x-www-form-urlencoded' &&
+    !req.headers['content-encoding'] &&
+    rawBody.length <= OAUTH_FORM_MAX_BYTES;
+}
+
 function forwardToUpstream(req, rawBody, res, opts) {
   const isSse =
     String(req.headers.accept || '').includes('text/event-stream') ||
@@ -677,6 +692,8 @@ export function createGuardProxyServer(userOptions = {}) {
         res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
         return res.end(up.text);
       }
+
+      if (isOAuthTokenForm(method, req, rawBody)) return forwardToUpstream(req, rawBody, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;
