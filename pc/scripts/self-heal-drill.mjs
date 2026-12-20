@@ -258,6 +258,9 @@ const IMPL = {
       if (!alerted.ok) return { result: 'fail', summary: `no alert after ${ctx.timeoutMs / 60000} min (phases seen: ${[...phases].join(', ') || 'none'}); check ESTOP and the 5-minute cycle`, evidence };
       evidence.one_alert = alerted.hit.length === 1;
       evidence.repair_attempt_recorded = alerted.hit[0].repair_result ?? null;
+      const repairRecorded = typeof evidence.repair_attempt_recorded === 'string' && evidence.repair_attempt_recorded.trim() !== '';
+
+      if (!repairRecorded) return { result: 'fail', summary: 'the alert was raised but the hub recorded no repair attempt (repair_result is empty); repair-before-alert did not happen', evidence };
 
       const ok = await checkin(ctx, 'ok', 'drill: recovered');
       if (ok.status !== 200) return { result: 'fail', summary: `the alert was raised, but the ok check-in failed (HTTP ${ok.status})`, evidence };
@@ -314,7 +317,11 @@ export async function main(argv, deps = {}) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') opts.run = null;
-    else if (a === '--run') opts.run = argv[++i] ?? '';
+    else if (a === '--run') {
+      const v = argv[i + 1];
+      if (v === undefined || v === '' || v.startsWith('--')) { out('--run needs a drill id, a comma list, or all-safe (nothing was sent)'); return { exitCode: 2, results: [] }; }
+      opts.run = v; i++;
+    }
     else if (a === '--results-dir') opts.resultsDir = argv[++i];
     else if (a === '--timeout-min') opts.timeoutMin = Number(argv[++i]);
     else if (a === '--poll-sec') opts.pollSec = Number(argv[++i]);

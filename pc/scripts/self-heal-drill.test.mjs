@@ -6,7 +6,7 @@ import { main, selectDrills, loadToken, DRILL_AGENT_ID } from './self-heal-drill
 const TOKEN = 'real-token-abcdef123456';
 const KEY = `checkin:${DRILL_AGENT_ID}`;
 
-/** A tiny fake hub. mode: 'heals' (alerts once, then clears) | 'never-alerts' | 'never-clears'. */
+/** A tiny fake hub. mode: 'heals' (alerts once, then clears) | 'never-alerts' | 'never-clears' | 'no-repair' (alerts with repair_result null). */
 function fakeHub({ mode = 'heals', pc = [], realTokenAfterOk = true, wrongStatus = 401, retireStatus = 200, acceptDrillId = true } = {}) {
   const calls = [];
   let row = null; // current drill check-in
@@ -32,7 +32,7 @@ function fakeHub({ mode = 'heals', pc = [], realTokenAfterOk = true, wrongStatus
       looks += 1;
       const open = [];
       if (row?.observed === 'fail') {
-        if (mode !== 'never-alerts') open.push({ key: KEY, state: looks >= 2 ? 'alerted' : 'repairing', repair_result: 'no_op' });
+        if (mode !== 'never-alerts') open.push({ key: KEY, state: looks >= 2 ? 'alerted' : 'repairing', repair_result: mode === 'no-repair' ? null : 'no_op' });
         else open.push({ key: KEY, state: 'repairing', repair_result: null });
       }
       if (row?.observed === 'ok' && mode === 'never-clears') open.push({ key: KEY, state: 'alerted', repair_result: null });
@@ -200,4 +200,23 @@ test('a lost response to the failing check-in still triggers cleanup (the hub ma
   assert.equal(hub.calls.filter(c => c.body?.status === 'ok').length, 1);
   assert.equal(hub.calls.filter(c => c.body?.status === 'retired').length, 1);
   assert.equal(hub.row.observed, 'ok');
+});
+
+test('connection drill fails when the alert has no recorded repair attempt, and cleanup still runs', async () => {
+  const hub = fakeHub({ mode: 'no-repair' });
+  const r = await run(['--run', 'connection', '--poll-sec', '30'], hub);
+  assert.equal(r.results[0].result, 'fail');
+  assert.match(r.results[0].summary, /no repair attempt/);
+  assert.notEqual(r.exitCode, 0);
+  assert.ok(hub.calls.some(c => c.path === '/api/checkin' && c.body.status === 'retired'), 'cleanup ran');
+});
+
+test('a bare --run (missing or empty selector) is a usage error before any request', async () => {
+  for (const argv of [['--run'], ['--run', ''], ['--run', '--poll-sec', '30']]) {
+    const hub = fakeHub();
+    const r = await run(argv, hub);
+    assert.equal(r.exitCode, 2, argv.join(' '));
+    assert.equal(hub.calls.length, 0, 'no request sent');
+    assert.deepEqual(r.results, []);
+  }
 });
