@@ -22,8 +22,8 @@
    ]
   },
   {
-   "repo": "openclaw-hermes-config-backups",
-   "path": "README.md",
+   "repo": "agent-backups",
+   "path": "hermes-config/README.md",
    "kind": "guide"
   }
  ]
