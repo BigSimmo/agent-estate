@@ -504,6 +504,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? 1,
     maxRepoWip: userOptions.maxRepoWip ?? 1,
+    candidateRecheckMs: userOptions.candidateRecheckMs ?? 5000,
     // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
     // independent tasks, so allow two at once by default. Repo (one per checkout) and issue (one per task)
     // limits still apply on their own.
@@ -1083,17 +1084,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
       const lane = `${profile}:${agentFilterSlug || '*'}`;
       const recovery = rec => rec.env?.PAPERCLIP_WAKE_REASON === 'issue_recovery_action_restored';
       const rank = rec => Number(recovery(rec) !== preferRecovery.has(lane));
+      // One roster read per scan, not one per queued run (20 Dec: per-run re-reads of agents, runs and issues
+      // multiplied Paperclip load ~15x while runs were queueing).
+      let roster;
       for (const rec of [...remoteRuns.values()].sort((a,b) => rank(a) - rank(b))) {
         checkPoll();
         expireQueued(rec, opts.nowFn());
         if (rec.status !== 'queued') continue;
+        // A run whose board state was not ready is re-read at most every candidateRecheckMs.
+        if (rec.notReadyUntil && opts.nowFn() < rec.notReadyUntil) continue;
         if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
         if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
         if (rec.agentSlug === 'claude-desktop') continue;
         if (!canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile).ok) continue;
         const lookupSignal = AbortSignal.any([signal, rec.queueFence.signal]);
-        const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`, lookupSignal);
-        const roster = Array.isArray(agents) ? agents : agents?.agents;
+        if (roster === undefined) {
+          const agents = await boardRead(`/api/companies/${encodeURIComponent(opts.companyId)}/agents`, signal);
+          roster = Array.isArray(agents) ? agents : agents?.agents ?? null;
+          checkPoll();
+        }
         const agent = Array.isArray(roster) && roster.find(a => a.id === rec.agentId);
         if (!agent || !['running','idle','active'].includes(agent.status)) continue;
         checkPoll();
@@ -1101,7 +1110,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const candidate = { ...rec, env: { ...rec.env } };
         const issue = await remoteCandidate(candidate, lookupSignal);
         checkPoll();
-        if (!issue?.projectId) continue;
+        if (!issue?.projectId) {
+          rec.notReadyUntil = opts.nowFn() + opts.candidateRecheckMs;
+          continue;
+        }
         const projectId = issue.projectId;
         // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
         const project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);

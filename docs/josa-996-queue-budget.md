@@ -37,6 +37,11 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    is logged to its journal with method, route (ids masked), error name, code and redacted text. Deploy the
    launcher and the sidecar together.
 
+6. **Fewer Paperclip reads while runs queue (20 Dec 2026).** A claim scan reads the agent roster once, not once
+   per queued run. A queued run whose board state isn't ready yet (run, issue or checkout) is re-read at most every
+   `candidateRecheckMs` (5 s). On 20 Dec, per-run re-reads raised agent, run and issue reads ~15x and slowed
+   Paperclip and the sweeper.
+
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
 Backups first: copy `~/.paperclip/adapters/paperclip-run-helper.mjs`, `~/.paperclip/pc-worker/paperclip-pc-worker.mjs`
 and the VM files `paperclip-remote-run.mjs` and `paperclip-lease-sidecar.mjs` to dated `.bak-josa996` files.
