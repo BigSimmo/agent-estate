@@ -1055,6 +1055,27 @@ test('auto-file undo: a same-byte copy put back unverified (changed id) stays pe
   assert.ok(readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
 });
 
+test('auto-file undo: a same-byte copy with a different id already there before the first undo keeps undo pending (no seeded undo events)', () => {
+  const s = inboxSetup();
+  cli(AUTO, ['--inbox', s.inbox, '--out', s.plan], s.env);
+  const ban = JSON.parse(readFileSync(s.plan, 'utf8')).entries.find(x => x.from.endsWith('banana bread recipe.txt'));
+  assert.equal(cli(AUTO, applyArgs(s), s.env).status, 0);
+  const j = `${s.plan}.undo.jsonl`;
+  const seq = readFileSync(j, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).find(l => l.status === 'intent' && l.from === ban.from).seq;
+  const aside = join(dirname(ban.to), 'moved aside.txt');
+  renameSync(ban.to, aside); writeFileSync(ban.to, readFileSync(aside)); // same bytes, new id
+  for (let i = 0; i < 2; i++) {
+    const r = undoCli(s, j);
+    assert.equal(r.status, 1, r.stderr);
+    assert.ok(existsSync(ban.to)); assert.ok(existsSync(`${ban.to}.tags.json`)); assert.ok(existsSync(ban.from));
+    assert.ok(!readFileSync(j, 'utf8').includes(`"seq":${seq},"status":"undone"`));
+  }
+  unlinkSync(ban.to);
+  const r = undoCli(s, j);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!existsSync(`${ban.to}.tags.json`));
+});
+
 test('safe-write: on a folder without hard links, a declined file is put back without overwriting a new file at its name', () => {
   const dir = mkdtempSync(join(tmpdir(), 'safewrite-'));
   const f = join(dir, 'x.txt'); writeFileSync(f, 'mine');

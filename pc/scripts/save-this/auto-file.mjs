@@ -242,6 +242,15 @@ export function undoApply(journal, lanesConfig, { apply = false, inbox } = {}) {
         }
         note(kind, `kept: changed or replaced (${res})`);
       };
+      // A file at the copy path that is not provably this apply's copy (different id) but holds its bytes, or cannot be
+      // read, may still be the filed copy: journal it and stay pending (never 'undone' while it is there).
+      if (!st.copyDone && st.copyIno && !copyOwned && existsSync(rec.to)) {
+        const h = hashFile(rec.to);
+        if (h === null || h === rec.sha256) {
+          note('copy', 'kept: same bytes (or unreadable) but not provably this apply\'s file');
+          if (apply && !(st.unverified ?? []).some(x => x.at === rec.to)) { step({ status: 'undo-unverified', kind: 'copy', at: rec.to, sha256: rec.sha256 }); (st.unverified ??= []).push({ kind: 'copy', at: rec.to, sha256: rec.sha256 }); }
+        }
+      }
       // A restore journalled by an earlier, interrupted run counts only if the inbox still holds those exact bytes;
       // otherwise restore again (or stay pending) before anything is removed.
       // Only a regular file directly at the inbox path counts (a link is never followed: O_NOFOLLOW where available,
