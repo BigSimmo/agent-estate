@@ -29,7 +29,9 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    - An older lease with an unknown folder (todo, wakeup, reconciled, or a remote lease saved before this change)
      blocks its project.
    - A todo or wakeup candidate waits for any remote lease in its project.
-   Projects with no folder at all share the adapter's fallback folder, as they did before the upgrade. Cloud-lane
+   Known trade-off: a project with no repo or folder (or none present on the PC) lets up to two jobs share the
+   adapter's fallback folder (`PAPERCLIP_WORKSPACE_CWD`), and jobs from different such projects share it too, as all
+   PC jobs did before the first-time upgrade. Agents should work in their own worktree there. Cloud-lane
    leases count toward the project and folder limits. `PAPERCLIP_PROJECT_WIP=1` restores one job per project.
 
 ## Deploy (needs an independent `REVIEW: APPROVE` first)
