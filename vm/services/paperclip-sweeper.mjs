@@ -20,6 +20,7 @@ import { reconcileShadow } from './paperclip-shadow.mjs';
 import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
+import { autoHandoffNote, checkHandoff, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, skillReasonLine } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -503,6 +504,7 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
     return !owned && age >= STALE_HOURS.backlogUnowned ? { action: 'escalate', reason: 'unowned_backlog_over_24h' } : { action: null };
   }
   if (s !== 'todo' && s !== 'in_progress') return { action: null };
+  if (options.planHoldEnabled && !canary && owned && onPlan(issue, nowMs)) return { action: null }; // F104: on plan, next milestone in the future
   if (!owned) {
     if (canary && reassignEnabled && issue.visibility !== 'private') {
       if (reassignCount >= STALE_HOURS.maxReassigns) {
@@ -1860,7 +1862,7 @@ export async function sweepOnce(options = {}) {
     }
 
     // 2b. Reassign stuck tasks whose owner cannot run (or stuck-canary) / report wake candidates / escalate.
-    const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue, { stuckReassignEnabled: reassignMode.enabled });
+    const decision = classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue, { stuckReassignEnabled: reassignMode.enabled, planHoldEnabled: planHoldEnabled(options) });
     if (decision.action === 'reassign') {
       const sr = report.stuckReassign;
       const identifier = issue.identifier || issue.id;
@@ -1889,7 +1891,15 @@ export async function sweepOnce(options = {}) {
         continue;
       }
       const prevReassign = state.reassignments[issue.id] || { count: 0, priorOwners: [] };
-      const target = selectFallbackAgent(issue, agentsById, prevReassign.priorOwners || []);
+      let skillPick = null;
+      if (handoffBySkillEnabled(options)) {
+        const eligible = [...agentsById.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
+          FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
+          !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
+          FALLBACK_ELIGIBLE_STATUSES.has(String(ag.status || '').trim().toLowerCase()));
+        skillPick = pickAgentBySkill(issue, eligible, prevReassign.priorOwners || []);
+      }
+      const target = skillPick?.agent ?? selectFallbackAgent(issue, agentsById, prevReassign.priorOwners || []);
       if (!target) {
         sr.refused.push({ issueId: issue.id, identifier, reason: 'no_eligible_fallback_agent' });
         maybeEscalateAt24h();
@@ -1991,7 +2001,14 @@ export async function sweepOnce(options = {}) {
         attempt,
         maxAttempts: STALE_HOURS.maxReassigns,
       });
-      const posted = await call('POST', `${route}/comments`, { body: handoffNote }).catch(() => null);
+      const noteMode = handoffNoteMode(options);
+      const extraNote = noteMode === 'off' ? '' : autoHandoffNote({ identifier, reason: decision.reason, oldOwnerName, newOwnerName });
+      const noteGate = checkHandoff(noteMode, extraNote);
+      const commentBody = [handoffNote,
+        skillPick ? `Hand-off reason: ${skillReasonLine(skillPick.reason)}` : '',
+        extraNote,
+        noteGate.flag ? `Hand-off note flagged: ${noteGate.reasons.join(', ')}` : ''].filter(Boolean).join('\n');
+      const posted = await call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
       if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) {
         sr.failures.push({ issueId: issue.id, identifier, reason: posted ? `comment HTTP ${posted.statusCode}` : 'comment request failed' });
       }
@@ -2023,6 +2040,31 @@ export async function sweepOnce(options = {}) {
       }
     }
     if (!dryRun) pruneFreshnessState(state, openIds);
+  }
+
+  // F16: weekly agent lounge task (PAPERCLIP_AGENT_LOUNGE=on; off by default). Idempotent: creates this
+  // week's task if absent and closes other open lounge tasks. Needs the writer credential; dry runs write nothing.
+  report.lounge = { enabled: loungeEnabled(options), created: null, closed: [], failures: [] };
+  if (report.lounge.enabled && projectId) {
+    try {
+      const plan = planLounge({ issues, projectId, nowMs });
+      report.lounge.planned = { create: plan.create, close: plan.close.map((i) => i.identifier || i.id) };
+      if (!dryRun && writerKey) {
+        if (plan.create) {
+          const made = await call('POST', `${companyPath}/issues`, { title: plan.create, description: LOUNGE_DESCRIPTION,
+            status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null });
+          if (made?.statusCode >= 200 && made.statusCode < 300) report.lounge.created = plan.create;
+          else report.lounge.failures.push({ reason: `create HTTP ${made?.statusCode}` });
+        }
+        for (const old of plan.close) {
+          const closed = await call('PATCH', `/api/issues/${encodeURIComponent(old.id)}`, { status: 'cancelled' }).catch(() => null);
+          if (closed?.statusCode >= 200 && closed.statusCode < 300) report.lounge.closed.push(old.identifier || old.id);
+          else report.lounge.failures.push({ issueId: old.id, reason: `close HTTP ${closed?.statusCode}` });
+        }
+      }
+    } catch (error) {
+      report.lounge.failures.push({ reason: String(error?.message || error).slice(0, 120) });
+    }
   }
 
   // Forget state for issues that closed or moved (a status change resets the clock).
