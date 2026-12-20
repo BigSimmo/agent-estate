@@ -31,8 +31,10 @@ function makeFetch(log = []) {
         { id: "with-repo", tags: ["github:BigSimmo/with-repo"], bindings: [{ name: "X", text: "secretvalue" }] },
         { id: "orphan", tags: [] },
       ]),
-    "/accounts/a1/pages/projects": () =>
-      page([
+    "/accounts/a1/pages/projects": (u) =>
+      Number(u.searchParams.get("per_page")) > 10
+        ? { success: false, errors: [{ message: "per_page must be <= 10" }] }
+        : page([
         { name: "site", source: { type: "github", config: { owner: "BigSimmo", repo_name: "site" } }, env_vars: { A: { value: "v" } } },
         { name: "nosrc", source: null },
       ]),
@@ -184,4 +186,13 @@ test("access rules: emails redacted, token rule types kept with id/value redacte
   assert.deepEqual(pol.include[1], { service_token: { token_id: "<redacted>" } });
   assert.deepEqual(pol.include[2], { any_valid_service_token: {} });
   assert.deepEqual(pol.exclude[0], { email: { email: "<redacted-email>" } });
+});
+
+test("pages projects are listed with per_page within the Pages limit", async () => {
+  const dir = tmp();
+  const log = [];
+  await runExport({ fetch: makeFetch(log), token: TOKEN, outDir: dir });
+  const pages = JSON.parse(fs.readFileSync(path.join(dir, "pages.json"), "utf8"));
+  assert.deepEqual(pages.map((p) => p.name), ["nosrc", "site"]);
+  assert.ok(log.some((l) => l.path === "/accounts/a1/pages/projects"));
 });
