@@ -19,9 +19,9 @@ $Pinned = @{
   Node   = @{ Url = 'https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip'
               Sha256 = '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc' }
   MinGit = @{ Url = 'https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip'
-              Sha256 = 'FILL-ME' }
+              Sha256 = '50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a' }
   Age    = @{ Url = 'https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-windows-amd64.zip'
-              Sha256 = 'FILL-ME' }
+              Sha256 = '46db0db71f146061f7c8fffa912cb806aef1bc8450e27a3abc1744f0591b89fb' }
 }
 # ===============================================================================================================
 

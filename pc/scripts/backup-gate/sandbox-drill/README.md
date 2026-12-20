@@ -9,7 +9,7 @@ Needs Windows 10/11 Pro or Enterprise with "Windows Sandbox" switched on (Window
 1. Open `drill.wsb` in a text editor and change `HostFolder` to the full path of this `sandbox-drill` folder.
 2. **Pin the downloads.** Open `sandbox-drill.ps1` and look at the `$Pinned` table at the top. Each tool has a URL and a SHA-256 fingerprint. A fingerprint of `FILL-ME` means "not checked": **the script refuses to run** until all three are filled in (it stops before downloading anything).
    - Node: filled in (copied from nodejs.org's `SHASUMS256.txt` for v24.24.0). Re-check it yourself.
-   - MinGit and age: **still `FILL-ME`**. Open each release page (git-for-windows and FiloSottile/age on GitHub), confirm the URL in the table is the version you want, and copy the fingerprint from the release page. If the release page shows none, download the file on your PC and run `Get-FileHash -Algorithm SHA256 <file>`.
+   - MinGit 2.47.1 and age v1.2.1: pinned 20 Dec 2026 from files downloaded over HTTPS from their official GitHub release URLs (age publishes no checksum file, so this is trust-on-first-download). To re-check on your PC: `Get-FileHash -Algorithm SHA256 <file>`.
 
 ## Each drill
 
