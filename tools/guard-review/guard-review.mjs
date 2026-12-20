@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // guard-review: commit status `guard-review` on a PR head sha.
-//   success: no guard files changed, or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   success: no guard files changed (scope "guard", the default), or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   With config scope "all", every PR needs that approval except authors listed in exemptAuthors (bots), unless guard files changed.
 //   failure: guard files changed and no valid independent approval for the current head.
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
@@ -102,7 +103,14 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   if (!head) return { state: 'failure', description: 'no head sha' };
   if (!files.length || files.length >= 3000) return { state: 'failure', description: 'file list empty or truncated; cannot classify' };
   const guards = guardPaths(files, config);
-  if (!guards.length) return { state: 'success', description: 'no guard files changed' };
+  // scope "all": every PR needs an independent approval on its exact head (josh's standing merge rule,
+  // 19 Dec 2026: merge once checks pass and an independent reviewer approves). Default scope is guard files only.
+  const all = config.scope === 'all';
+  const authorLogin = pr.user?.login || '';
+  const exempt = (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
+  if (!guards.length && (!all || exempt)) {
+    return { state: 'success', description: exempt ? `author ${authorLogin} exempt; no guard files changed` : 'no guard files changed' };
+  }
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
   const reviewer = commentApproval(comments, head, author, authorAgent) || reviewApproval(reviews, head, author);
@@ -110,7 +118,8 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   const why = authorAgent
     ? `needs REVIEW: APPROVE ${head.slice(0, 12)} + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
-  return { state: 'failure', description: clip(`${guards.length} guard file(s) changed (${guards[0]}); ${why}`) };
+  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : 'every PR needs review';
+  return { state: 'failure', description: clip(`${what}; ${why}`) };
 }
 
 // ---- GitHub I/O ----

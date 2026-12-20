@@ -10,9 +10,31 @@ const comment = (body, over = {}) => ({ body, author_association: 'OWNER', user:
 const GUARD = ['vm/services/paperclip-guard-proxy.mjs'];
 const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [], config, ...o });
 
-test('no guard files -> success', () => {
-  const r = run({ files: ['docs/readme.md', 'pc/scripts/tool.mjs'] });
+const GUARD_SCOPE = { ...config, scope: 'guard' };
+const PLAIN = ['docs/readme.md', 'pc/scripts/tool.mjs'];
+
+test('scope guard: no guard files -> success', () => {
+  const r = run({ files: PLAIN, config: GUARD_SCOPE });
   assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+});
+test('repo config enforces review on every PR', () => assert.equal(config.scope, 'all'));
+test('scope all: plain PR without approval -> failure', () => {
+  const r = run({ files: PLAIN });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /every PR needs review/);
+});
+test('scope all: plain PR with independent approval -> success', () => {
+  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'success');
+});
+test('scope all: approval on an older sha -> failure', () => {
+  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] });
+  assert.equal(r.state, 'failure');
+});
+test('scope all: exempt bot author passes plain PR but not a guard PR', () => {
+  const bot = { head: { sha: HEAD }, user: { login: 'dependabot[bot]' }, body: '' };
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: bot, files: GUARD, comments: [], reviews: [], config }).state, 'failure');
 });
 test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
 test('approval for an older sha -> failure', () => {
