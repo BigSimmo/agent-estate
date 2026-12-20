@@ -357,7 +357,7 @@ export async function dispatch(args, {
 
   let httpsHealth = null;
   if (args.health) {
-    // The HTTPS check alone is not enough: runs go over SSH with the dedicated key, so -Health always exercises that
+    // The HTTPS check alone is not enough: runs go over SSH (the VM's own tailnet identity), so -Health always exercises that
     // path too (as whichever user runs this: the service user in the runbook) and fails if SSH fails.
     httpsHealth = await probeHealth(env);
     payload = { mode: "health" };
