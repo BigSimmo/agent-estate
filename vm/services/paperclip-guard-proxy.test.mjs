@@ -546,7 +546,7 @@ test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 10
   }
 });
 
-test('operator door: only listed agents may cancel a run or pause/resume an agent, sent with the board key', {
+test('operator door: only listed agents may cancel a run or pause/resume an agent, sent with the operator key', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
@@ -567,7 +567,7 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
     }
     if (req.method === 'GET') return res.writeHead(404).end('{}');
     seen.push({ url: req.url, auth, body: Buffer.concat(chunks).toString('utf8'), extra: req.headers['x-evil'] });
-    if (auth !== `Bearer ${'b'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
+    if (auth !== `Bearer ${'w'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
     res.end(JSON.stringify({ ok: true, url: req.url }));
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
@@ -580,8 +580,8 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
     await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
     return proxy;
   };
-  const proxy = await start({ boardKey: 'b'.repeat(32), operatorAgentIds: 'agent-allowed-1, bad id, ' });
-  const proxyNoBoard = await start({ boardKey: '', operatorAgentIds: 'agent-allowed-1' });
+  const proxy = await start({ boardKey: 'b'.repeat(32), operatorKey: 'w'.repeat(32), operatorAgentIds: 'agent-allowed-1, bad id, ' });
+  const proxyNoBoard = await start({ boardKey: 'b'.repeat(32), operatorKey: '', operatorAgentIds: 'agent-allowed-1' });
   t.after(() => { proxy.close(); proxyNoBoard.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
   const send = (p, key, path, method = 'POST', body = '{"status":"done"}') => fetch(`http://127.0.0.1:${p.address().port}${path}`, {
     method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-evil': '1' }, body,
@@ -594,7 +594,7 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
   assert.equal(matchOperatorRoute('POST', '/api/heartbeat-runs/run-1/cancel/../x'), null);
   assert.deepEqual([...parseOperatorAgentIds(' agent-allowed-1,,bad id,x')], ['agent-allowed-1']);
 
-  // Listed agent: cancel, pause and resume reach core with the board key, an empty body and no client headers.
+  // Listed agent: cancel, pause and resume reach core with the operator key, an empty body and no client headers.
   for (const path of ['/api/heartbeat-runs/run-1/cancel', '/api/agents/agent-x-123/pause', '/api/agents/agent-x-123/resume']) {
     const r = await send(proxy, 'allowed-key', path);
     assert.equal(r.status, 200, path);
@@ -607,15 +607,17 @@ test('operator door: only listed agents may cancel a run or pause/resume an agen
   ]);
   assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
 
-  // Unlisted agent, unknown caller, other routes, or no board key: passes through unchanged (core refuses).
+  // Unlisted agent, unknown caller, other routes, or no operator key: passes through unchanged (core refuses).
   seen.length = 0;
   assert.equal((await send(proxy, 'other-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
   assert.equal((await send(proxy, 'nobody', '/api/heartbeat-runs/run-1/cancel')).status, 403);
   assert.equal((await send(proxy, 'allowed-key', '/api/agents/agent-x-123/terminate')).status, 403);
   assert.equal((await send(proxyNoBoard, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 403);
-  assert.ok(seen.every((s) => s.auth !== `Bearer ${'b'.repeat(32)}`), 'board key never used outside the door');
+  assert.ok(seen.every((s) => s.auth !== `Bearer ${'w'.repeat(32)}` && s.auth !== `Bearer ${'b'.repeat(32)}`), 'operator key never used outside the door');
 
   // ESTOP freezes the door too.
   writeFileSync(estopFile, JSON.stringify({ active: true, reason: 'test' }));
   assert.equal((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-1/cancel')).status, 423);
+  // The operator key itself is never a board caller at the proxy, so ESTOP blocks it too.
+  assert.equal((await send(proxy, 'w'.repeat(32), '/api/heartbeat-runs/run-1/cancel')).status, 423);
 });

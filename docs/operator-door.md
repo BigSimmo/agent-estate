@@ -12,12 +12,15 @@ calls, which Paperclip core otherwise keeps for board users:
 - `POST /api/agents/:agentId/pause` and `POST /api/agents/:agentId/resume`
 
 The proxy checks the caller's identity with core (`/api/agents/me`), then sends just that call upstream with the
-board key it already holds (`PAPERCLIP_BOARD_KEY`). It sends an empty body and drops the client's headers. Each use is
+sweeper's existing writer key (`PAPERCLIP_SWEEPER_WRITER_KEY`, already in `/etc/paperclip/paperclip.env`; the
+sweeper uses it for queued-run cancels). The proxy never treats that key as a board caller, so ESTOP still blocks it.
+`PAPERCLIP_BOARD_KEY` is deliberately not used: setting it would make the proxy treat any holder as board and exempt
+from ESTOP. It sends an empty body and drops the client's headers. Each use is
 logged to the service journal as `operator <action> <id> by agent <agentId>: upstream <status>`. The agent never sees
 the board key. Every other call from that agent is handled as before.
 
-It is **off** unless both `PAPERCLIP_OPERATOR_AGENT_IDS` (comma-separated full agent ids) and `PAPERCLIP_BOARD_KEY`
-are set. ESTOP freezes it like any other non-board write.
+It is **off** unless both `PAPERCLIP_OPERATOR_AGENT_IDS` (comma-separated full agent ids) and
+`PAPERCLIP_SWEEPER_WRITER_KEY` are set. ESTOP freezes it like any other non-board write.
 
 ## Turn on / undo
 
