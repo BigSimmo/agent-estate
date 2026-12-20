@@ -450,6 +450,10 @@ export class LeaseStore {
 // Fingerprints of the project's code repositories (primary and other workspaces). Jobs sharing a repo run one at
 // a time; a shared plain folder does not serialise (one per task and one per repo, as decided 20 Dec), as before
 // the first-time upgrade. Never stores a URL or path. folderUnknown when the project could not be read.
+// Paperclip tasks created without a project carry projectId null. They share one known default bucket, counted
+// against the per-project cap like any project, so they are offered instead of waiting until queue_unclaimed.
+export const NO_PROJECT_BUCKET = 'no-project';
+
 export function workspaceResources(project, issue = null) {
   const src = project || issue?.project || null;
   if (!src || typeof src !== 'object') return { resources: [], folderUnknown: true };
@@ -1214,23 +1218,32 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const candidate = { ...rec, env: { ...rec.env } };
         const issue = await remoteCandidate(candidate, lookupSignal);
         checkPoll();
-        if (!issue?.projectId) {
+        // An unreadable issue, or one with no projectId key at all, is malformed: fail closed. An explicit
+        // projectId null is a real project-less task and goes to the NO_PROJECT_BUCKET.
+        const noProject = !!issue && typeof issue === 'object' && issue.projectId === null;
+        if (!noProject && !issue?.projectId) {
           rec.notReadyUntil = opts.nowFn() + opts.candidateRecheckMs;
           noteSkip('board_not_ready');
           continue;
         }
-        const projectId = issue.projectId;
+        const projectId = noProject ? NO_PROJECT_BUCKET : issue.projectId;
         // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
-        let project = projectReads.get(projectId);
-        if (project === undefined) {
-          project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
-          projectReads.set(projectId, project ?? null);
+        let project = null;
+        if (!noProject) {
+          project = projectReads.get(projectId);
+          if (project === undefined) {
+            project = await boardRead(`/api/projects/${encodeURIComponent(projectId)}`, lookupSignal);
+            projectReads.set(projectId, project ?? null);
+          }
         }
         checkPoll();
         const claimedAt = opts.nowFn();
         expireQueued(rec, claimedAt);
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
-        const { resources, folderUnknown } = workspaceResources(project && typeof project === 'object' ? project : null, issue);
+        const ws = workspaceResources(project && typeof project === 'object' ? project : null, issue);
+        const resources = ws.resources;
+        // No project means no project folder to fail to read: the bucket's own cap applies, not the unknown-folder rule.
+        const folderUnknown = noProject ? false : ws.folderUnknown;
         if (store.hasActiveIssueLease(issue.id, claimedAt)) { noteSkip('issue_lease_held'); continue; }
         const fullWip = canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
           agentFilterSlug, claimedAt, profile);
