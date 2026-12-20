@@ -1707,6 +1707,12 @@ class FillCodeTests(unittest.TestCase):
         expr = bu_session.recv(FakeSocket(sock.sent[1]))["params"]["expression"]
         self.assertIn('"host": "login.example.com"', expr)
 
+    def test_js_split_boxes_need_code_evidence(self):
+        js = bu_session._FILL_CODE_JS
+        self.assertIn("hasEvidence(g)", js)
+        self.assertIn("g.els.length <= 8 && hasEvidence(g)", js)
+        self.assertIn("authenticator", js)
+
     def test_js_submit_only_explicit_submit_button(self):
         js = bu_session._FILL_CODE_JS
         self.assertNotIn("button:not([type])", js)

@@ -1638,7 +1638,23 @@ _FILL_CODE_JS = r"""(function(args) {
         }
         groups.push({ scope: scope, els: [el] });
       });
-      var fit = groups.filter(function(g) { return g.els.length >= 4 && g.els.length <= 8; });
+      // Single-character boxes alone are not evidence of a code field: require a box marked as a code
+      // field, or code wording on the box group's form/container (Codex P2 on PR 294).
+      var evidenceRe = /authenticator|verification|security code|one[- ]?time|enter (the |your )?(6|six|8|eight)?[- ]?digit|enter (the |your )?code|2fa|two[- ]factor|otp/i;
+      function marked(el) {
+        if ((el.getAttribute('autocomplete') || '').toLowerCase().indexOf('one-time-code') !== -1) return true;
+        var fs = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')];
+        for (var q = 0; q < fs.length; q++) { if (fs[q] && otpRe.test(fs[q])) return true; }
+        return false;
+      }
+      function hasEvidence(g) {
+        for (var e = 0; e < g.els.length; e++) { if (marked(g.els[e])) return true; }
+        var sc = g.scope;
+        var lbl = (sc.getAttribute && (sc.getAttribute('aria-label') || '')) || '';
+        var txt = String(sc.innerText || sc.textContent || '').slice(0, 3000);
+        return evidenceRe.test(lbl) || evidenceRe.test(txt);
+      }
+      var fit = groups.filter(function(g) { return g.els.length >= 4 && g.els.length <= 8 && hasEvidence(g); });
       if (fit.length === 1 && fit[0].els.length === code.length) {
         boxes = fit[0].els;
       }
