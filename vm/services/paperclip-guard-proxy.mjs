@@ -58,9 +58,11 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
 ];
 
 // Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause/resume an agent,
-// nothing else. Core makes these board-only, so the proxy re-sends just that call with the board key,
-// with no body and no client headers, and logs who did what. Off unless PAPERCLIP_OPERATOR_AGENT_IDS lists
-// agent ids AND a board key is configured. ESTOP still freezes it like any other non-board write.
+// nothing else. Core makes these board-only, so the proxy re-sends just that call with the sweeper's existing
+// writer key (PAPERCLIP_SWEEPER_WRITER_KEY, a board key the sweeper already uses for run cancels), with no body
+// and no client headers, and logs who did what. That key is never treated as a board caller here. Off unless
+// PAPERCLIP_OPERATOR_AGENT_IDS lists agent ids AND that key is set. ESTOP still freezes it like any other
+// non-board write.
 const OPERATOR_ROUTES = [
   { re: /^\/api\/heartbeat-runs\/([A-Za-z0-9_-]{1,128})\/cancel\/?$/, action: 'cancel_run' },
   { re: /^\/api\/agents\/([A-Za-z0-9_-]{1,128})\/(pause|resume)\/?$/, action: null },
@@ -337,6 +339,7 @@ export function createGuardProxyServer(userOptions = {}) {
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+    operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
     ),
@@ -647,11 +650,11 @@ export function createGuardProxyServer(userOptions = {}) {
         }
       }
 
-      // Operator door: an allowed agent's run cancel or agent pause/resume goes upstream with the board key.
+      // Operator door: an allowed agent's run cancel or agent pause/resume goes upstream with the operator key.
       const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
-      if (operatorRoute && opts.boardKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
+      if (operatorRoute && opts.operatorKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
         const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
-          authorization: `Bearer ${opts.boardKey}`,
+          authorization: `Bearer ${opts.operatorKey}`,
           'content-type': 'application/json',
           'content-length': '2',
         }, '{}');
