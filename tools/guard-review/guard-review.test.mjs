@@ -53,6 +53,14 @@ test('low risk: a trusted REVIEW: CHANGES holds until a later independent approv
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T03:00:00Z' });
   assert.equal(run({ files: PLAIN, comments: [changes, self, approve] }).state, 'success');
 });
+test('low risk: an independent approval of the exact head passes without a self-review', () => {
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const r = run({ files: PLAIN, comments: [approve] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /independent approval/);
+  assert.equal(run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-one`)] }).state, 'failure');
+});
 test('scope all: plain PR without approval -> failure', () => {
   const r = run({ files: PLAIN, config: ALL_SCOPE });
   assert.equal(r.state, 'failure');
