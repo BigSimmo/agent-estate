@@ -96,6 +96,8 @@ const runProjects = new Map();
 let agentsMeDelayMs = 0;
 const agentStatus = new Map();
 const boardHits = { agents: 0, runs: 0 };
+// Optional per-run issue activity for the fake board (ownsResult reads it once the run lock is released).
+const issueActivity = new Map();
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
@@ -123,6 +125,8 @@ async function withFakePaperclip(fn, beforeIssueReply) {
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
           boardHits.runs++;
           body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
+        } else if (url.pathname === `/api/issues/${issueId}/activity` && issueActivity.has(runId)) {
+          body = issueActivity.get(runId);
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
           const proj = runProjects.get(runId);
           body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
@@ -148,6 +152,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
 async function withSidecar(options, fn) {
   registeredRuns.clear();
   runProjects.clear();
+  issueActivity.clear();
   return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
 }
 
@@ -1955,5 +1960,127 @@ test('a run whose worker never heartbeated is not saved for adoption: counted in
     await withSidecar(opts, async (call) => {
       assert.equal((await drain(call)).json.adoptedRuns, 0, 'nothing to adopt: no slot is held by a run nobody holds');
     });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 21 Dec 2026 (JOSA-1620/1621/1624): the openclaw-cloud adapter marks its own task done, Paperclip then cancels the
+// run's heartbeat, the shim cancels the remote run and the sidecar revokes the lease, all before the worker's
+// completion lands. That completion must still be acknowledged, and only when the run's own write closed the task.
+async function withSelfClosedRun(fn, { activityRunId, status = 'done', estopFile } = {}) {
+  const logs = [];
+  let now = Date.now();
+  const options = { log: (line) => logs.push(line), nowFn: () => now, ...(estopFile ? { estopFile } : {}) };
+  let closed = false;
+  let onIssueRead = null;
+  await withFakePaperclip(async (paperclipPort) => {
+    await runSidecar({ paperclipPort, ...options }, async (call) => {
+      await register(call, 'openclaw-cloud', 'oc-late');
+      const lease = (await poll(call, 'cloud-key')).json.lease;
+      assert.equal(lease.agentSlug, 'openclaw-cloud');
+      assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
+      const closeTask = () => {
+        closed = true;
+        issueActivity.set('oc-late', [{ action: 'issue.updated', runId: activityRunId ?? 'oc-late',
+          details: { status }, createdAt: new Date(now + 1000).toISOString() }]);
+      };
+      await fn({ call, lease, logs, closeTask, advance: (ms) => { now += ms; }, setOnIssueRead: (f) => { onIssueRead = f; } });
+    });
+  }, async (body) => {
+    if (onIssueRead) { const f = onIssueRead; onIssueRead = null; await f(); }
+    return closed ? { ...body, status, executionRunId: null, checkoutRunId: null } : body;
+  });
+}
+
+const completeLease = (call, leaseId, body = { exitCode: 0, summary: 'fixture' }, token = 'cloud-key') =>
+  call('POST', `/worker-leases/${leaseId}/complete`, { token, body });
+
+test('a successful completion after Paperclip cancels a self-closed run is acknowledged once', async () => {
+  registeredRuns.clear(); runProjects.clear(); issueActivity.clear();
+  await withSelfClosedRun(async ({ call, lease, logs, closeTask }) => {
+    closeTask();
+    assert.equal((await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' })).json.status, 'cancelled');
+    assert.equal((await drain(call)).json.terminalUncollected, 1);
+    const late = await completeLease(call, lease.leaseId);
+    assert.equal(late.status, 200);
+    assert.equal(late.json.ok, true);
+    assert.equal(late.json.action, 'complete');
+    assert.equal(late.json.lateAfterCancel, true);
+    assert.equal(late.json.lease.leaseId, lease.leaseId);
+    assert.equal(late.json.lease.runId, 'oc-late');
+    // The run stays cancelled, the fence stays, nothing is left uncollected.
+    const readiness = (await drain(call)).json;
+    assert.equal(readiness.terminalUncollected, 0);
+    assert.equal(readiness.unknownRuns, 0);
+    assert.equal(readiness.activeLeases, 0);
+    assert.equal((await call('GET', '/remote-runs/oc-late', { token: 'openclaw-cloud' })).json.status, 'cancelled');
+    assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 409);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409, 'a second completion is fenced');
+    assert.ok(logs.some((l) => l.includes(`lease ${lease.leaseId} revoked reason=run_cancelled kind=remote_run agent=openclaw-cloud`)));
+    assert.ok(logs.some((l) => l.includes('late completion accepted after run_cancelled')));
+  });
+});
+
+test('a late completion is refused unless it is exit 0, the right seat, in time, and the run closed the task', async () => {
+  // Cancelled before the run closed the task (a person or the sweeper cancelled it).
+  await withSelfClosedRun(async ({ call, lease }) => {
+    assert.equal((await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' })).json.status, 'cancelled');
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+  });
+  // Another run's write closed the task.
+  await withSelfClosedRun(async ({ call, lease, closeTask }) => {
+    closeTask();
+    await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' });
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+  }, { activityRunId: 'someone-else' });
+  // A failed adapter, then the wrong seat, then a valid completion: one answer per lease, only exit 0 consumes it.
+  await withSelfClosedRun(async ({ call, lease, closeTask }) => {
+    closeTask();
+    await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' });
+    assert.equal((await completeLease(call, lease.leaseId, { exitCode: 1 })).status, 409);
+    assert.equal((await completeLease(call, lease.leaseId, { exitCode: 0 }, 'pc-key')).status, 409);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 200);
+  });
+  // Past the grace window.
+  await withSelfClosedRun(async ({ call, lease, closeTask, advance }) => {
+    closeTask();
+    await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' });
+    advance(5 * 60 * 1000 + 1);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+  });
+});
+
+test('a cancel that lands while a completion is proving ownership still lets that completion through', async () => {
+  await withSelfClosedRun(async ({ call, lease, closeTask, setOnIssueRead }) => {
+    closeTask();
+    let cancelStatus;
+    setOnIssueRead(async () => {
+      cancelStatus = (await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' })).json.status;
+    });
+    const done = await completeLease(call, lease.leaseId);
+    assert.equal(cancelStatus, 'cancelled');
+    assert.equal(done.status, 200);
+    assert.equal(done.json.lateAfterCancel, true);
+    const readiness = (await drain(call)).json;
+    assert.equal(readiness.terminalUncollected, 0);
+    assert.equal(readiness.activeLeases, 0);
+  });
+  // Without the run's own terminal write the in-flight completion is still refused.
+  await withSelfClosedRun(async ({ call, lease, setOnIssueRead }) => {
+    setOnIssueRead(async () => { await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' }); });
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+  });
+});
+
+test('an ESTOP raised while a late completion proves ownership keeps the fence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const estopFile = join(dir, 'ESTOP');
+  try {
+    await withSelfClosedRun(async ({ call, lease, closeTask, setOnIssueRead }) => {
+      closeTask();
+      await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' });
+      setOnIssueRead(async () => { writeFileSync(estopFile, 'synthetic test stop'); });
+      assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+      assert.equal((await drain(call)).json.terminalUncollected, 1);
+    }, { estopFile });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
