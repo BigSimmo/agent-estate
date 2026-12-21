@@ -86,7 +86,11 @@
     "guard-proxy",
     "emergency-stop",
     "hardstop",
-    "hard-stop"
+    "hard-stop",
+    "shell-gate",
+    "shell-guard",
+    "guard-adapter",
+    "shared-guard"
   ],
   "topSegments": [
     "key",
