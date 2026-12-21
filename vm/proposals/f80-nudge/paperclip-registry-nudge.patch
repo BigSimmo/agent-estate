@@ -1,0 +1,284 @@
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+index 47762806..b42fe196 100644
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -15099,6 +15099,44 @@ export function issueRoutes(
+     return lock;
+   }
+ 
++  const nudgeAssignmentParams = z.object({ id: z.string().uuid(), operationId: z.string().uuid() });
++  const nudgeAssignmentBody = z.object({
++    fromAgentId: z.string().uuid(), toAgentId: z.string().uuid(),
++    expectedVersion: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1),
++    expectedUpdatedAt: z.string().datetime(),
++  }).strict();
++  const nudgeAssignmentPath = "/issues/:id/registry-nudge-assignment/:operationId";
++
++  router.get(nudgeAssignmentPath, async (req, res) => {
++    const params = nudgeAssignmentParams.safeParse(req.params);
++    if (!params.success) throw unprocessable("Invalid nudge assignment route");
++    const { id, operationId } = params.data;
++    const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
++    if (!existing || !(await assertIssueReadAllowed(req, res, existing))) return;
++    const receipt = await svc.nudgeAssignmentReceipt(existing.companyId, id, operationId);
++    if (!receipt) return res.status(404).json({ error: "Nudge assignment receipt not found" });
++    res.json(receipt);
++  });
++
++  router.post(nudgeAssignmentPath, validate(nudgeAssignmentBody), async (req, res) => {
++    const params = nudgeAssignmentParams.safeParse(req.params);
++    if (!params.success) throw unprocessable("Invalid nudge assignment route");
++    const { id, operationId } = params.data;
++    const existing = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
++    if (!existing || !(await assertIssueReadAllowed(req, res, existing))) return;
++    await assertCanAssignTasks(req, existing.companyId, {
++      issueId: existing.id, projectId: existing.projectId, parentIssueId: existing.parentId,
++      assigneeAgentId: req.body.toAgentId, assigneeUserId: null,
++    });
++    const actor = getActorInfo(req);
++    if (actor.runId) throw forbidden("Registry nudge assignment requires a non-run credential");
++    const receipt = await svc.changeNudgeAssignment({
++      ...req.body, id, operationId, companyId: existing.companyId,
++      actorType: actor.actorType, actorId: actor.actorId,
++    });
++    res.json(receipt);
++  });
++
+   router.patch(
+     "/issues/:id",
+     (req, _res, next) => {
+diff --git a/server/src/services/issues.ts b/server/src/services/issues.ts
+index 38c6afc0..52d7b1a5 100644
+--- a/server/src/services/issues.ts
++++ b/server/src/services/issues.ts
+@@ -7223,6 +7223,98 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
+ }
+ 
+ export function issueService(db: Db) {
++  const nudgeAssignmentAction = "issue.registry_nudge_assignment";
++
++  async function nudgeAssignmentReceipt(companyId: string, id: string, operationId: string) {
++    const [row] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
++      eq(activityLog.id, operationId), eq(activityLog.companyId, companyId),
++      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, id), eq(activityLog.action, nudgeAssignmentAction),
++    ));
++    return row?.details ?? null;
++  }
++
++  async function changeNudgeAssignment(input: {
++    companyId: string;
++    id: string;
++    operationId: string;
++    fromAgentId: string;
++    toAgentId: string;
++    expectedVersion: number;
++    expectedUpdatedAt: string;
++    actorType: string;
++    actorId: string;
++  }) {
++    return db.transaction(async (tx) => {
++      const [issue] = await tx.select().from(issues).where(and(
++        eq(issues.companyId, input.companyId), eq(issues.id, input.id),
++      )).for("update");
++      if (!issue) throw conflict("The nudge is unavailable");
++      const [prior] = await tx.select().from(activityLog).where(eq(activityLog.id, input.operationId));
++      if (prior) {
++        const details = prior.details;
++        if (prior.companyId !== input.companyId || prior.entityType !== "issue" || prior.entityId !== input.id ||
++            prior.action !== nudgeAssignmentAction || prior.actorId !== input.actorId || prior.actorType !== input.actorType ||
++            details?.fromAgentId !== input.fromAgentId || details?.toAgentId !== input.toAgentId ||
++            details?.expectedVersion !== input.expectedVersion || details?.expectedUpdatedAt !== input.expectedUpdatedAt) {
++          throw conflict("The operation ID belongs to a different request");
++        }
++        return details;
++      }
++      if (issue.status !== "backlog" || issue.statusVersion !== input.expectedVersion ||
++          issue.updatedAt.toISOString() !== input.expectedUpdatedAt || issue.assigneeAgentId !== input.fromAgentId ||
++          issue.assigneeUserId || issue.checkoutRunId || issue.executionRunId || issue.executionLockedAt ||
++          issue.parentId || issue.projectId || issue.hiddenAt || issue.executionPolicy ||
++          issue.priority !== "low" || issue.visibility !== "open" ||
++          issue.description !== "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item." ||
++          !/^Registry expiry nudge \[(?:credentials|connections|renewals):[a-zA-Z0-9_.-]{1,120}:(?:expired|14-day|30-day):\d{4}-\d{2}-\d{2}\]$/.test(issue.title)) {
++        throw conflict("The nudge is changed, locked, or outside the supported backlog scope");
++      }
++      // The issue's FOR UPDATE lock conflicts with the comment foreign key's KEY SHARE lock.
++      const [reply] = await tx.select({ id: issueComments.id }).from(issueComments)
++        .where(eq(issueComments.issueId, input.id)).limit(1);
++      if (reply) throw conflict("The nudge already has a response");
++      const [target] = await tx.select({ id: agents.id }).from(agents).where(and(
++        eq(agents.companyId, input.companyId), eq(agents.id, input.toAgentId),
++        inArray(agents.status, ["active", "idle", "running"]),
++      )).for("share", { noWait: true });
++      if (!target || input.fromAgentId === input.toAgentId) throw conflict("The replacement agent is unavailable");
++      // Some wake producers can insert without taking the issue row lock. Fence inserts until
++      // commit, but fail immediately if a queue writer is already in flight.
++      await tx.execute(sql`lock table ${heartbeatRuns}, ${agentWakeupRequests} in share mode nowait`);
++      const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
++        eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
++        sql`(${heartbeatRuns.nativeIssueId} = ${input.id}::uuid
++          or ${heartbeatRuns.issueId} = ${input.id}::uuid
++          or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.id}
++          or ${heartbeatRuns.contextSnapshot}->>'taskId' = ${input.id})`,
++      )).limit(1);
++      const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
++        eq(agentWakeupRequests.companyId, input.companyId), isNull(agentWakeupRequests.finishedAt),
++        wakeRequestTargetsIssue(input.id),
++      )).limit(1);
++      if (run || wake) throw conflict("The nudge has active or queued execution");
++      const [updated] = await tx.update(issues).set({
++        assigneeAgentId: input.toAgentId, statusVersion: sql`${issues.statusVersion} + 1`, updatedAt: new Date(),
++      }).where(eq(issues.id, input.id)).returning({ statusVersion: issues.statusVersion, updatedAt: issues.updatedAt });
++      const receipt = {
++        operationId: input.operationId, id: input.id, companyId: input.companyId, status: "backlog",
++        fromAgentId: input.fromAgentId, toAgentId: input.toAgentId,
++        expectedVersion: input.expectedVersion, expectedUpdatedAt: input.expectedUpdatedAt,
++        statusVersion: updated.statusVersion, updatedAt: updated.updatedAt.toISOString(),
++      };
++      await tx.insert(activityLog).values({
++        id: input.operationId, companyId: input.companyId, actorType: input.actorType, actorId: input.actorId,
++        action: nudgeAssignmentAction, entityType: "issue", entityId: input.id, details: receipt,
++      });
++      return receipt;
++    }, { isolationLevel: "read committed" }).catch((error: unknown) => {
++      const pgError = error as { code?: string; cause?: { code?: string } } | null;
++      if ((pgError?.cause?.code ?? pgError?.code) === "55P03") {
++        throw conflict("Assignment or execution scheduling is busy. Retry the backlog assignment later.");
++      }
++      throw error;
++    });
++  }
+   const instanceSettings = instanceSettingsService(db);
+   const treeControlSvc = issueTreeControlService(db);
+ 
+@@ -9352,6 +9444,8 @@ export function issueService(db: Db) {
+       };
+     },
+ 
++    changeNudgeAssignment,
++    nudgeAssignmentReceipt,
+     getById: async (raw: string) => {
+       const id = raw.trim();
+       const identifier = normalizeIssueReferenceIdentifier(id);
+diff --git a/server/src/__tests__/registry-nudge-assignment.test.ts b/server/src/__tests__/registry-nudge-assignment.test.ts
+new file mode 100644
+index 00000000..3a9c3fdb
+--- /dev/null
++++ b/server/src/__tests__/registry-nudge-assignment.test.ts
+@@ -0,0 +1,117 @@
++import { randomUUID } from "node:crypto";
++import express from "express";
++import request from "supertest";
++import { eq } from "drizzle-orm";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
++import { errorHandler } from "../middleware/index.js";
++import { issueRoutes } from "../routes/issues.js";
++import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
++
++const support = await getEmbeddedPostgresTestSupport();
++(support.supported ? describe : describe.skip)("quiet registry nudge assignment", () => {
++  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
++  let db: ReturnType<typeof createDb>;
++
++  beforeAll(async () => {
++    temporary = await startEmbeddedPostgresTestDatabase("paperclip-registry-nudge-");
++    db = createDb(temporary.connectionString, { maxConnections: 6 });
++  });
++  afterAll(async () => { await temporary?.cleanup(); });
++
++  async function fixture() {
++    const companyId = randomUUID();
++    await db.insert(companies).values({ id: companyId, name: "Registry sample", issuePrefix: `N${companyId.slice(0, 6)}` });
++    const [from, to] = await db.insert(agents).values(["From", "To"].map(name => ({
++      companyId, name, role: "engineer", adapterType: "process", status: "idle",
++    }))).returning();
++    const [issue] = await db.insert(issues).values({
++      companyId, title: "Registry expiry nudge [credentials:fixture:14-day:2030-12-01]", status: "backlog",
++      priority: "low", assigneeAgentId: from!.id,
++      description: "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item.",
++    }).returning();
++    const app = express();
++    app.use(express.json());
++    app.use((req, _res, next) => {
++      req.actor = { type: "board", userId: "board-user", companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" };
++      next();
++    });
++    app.use("/api", issueRoutes(db, {} as any));
++    app.use(errorHandler);
++    const path = (operationId: string) => `/api/issues/${issue!.id}/registry-nudge-assignment/${operationId}`;
++    const body = { fromAgentId: from!.id, toAgentId: to!.id, expectedVersion: issue!.statusVersion,
++      expectedUpdatedAt: issue!.updatedAt.toISOString() };
++    return { app, issue: issue!, body, path };
++  }
++
++  it("allows one competing assignment, replays its receipt, and inverts at the new revision without dispatch", async () => {
++    const { app, issue, body, path } = await fixture();
++    const operations = [randomUUID(), randomUUID()];
++    const attempts = await Promise.all(operations.map(operation => request(app).post(path(operation)).send(body)));
++    expect(attempts.map(response => response.status).sort()).toEqual([200, 409]);
++    const applied = attempts.find(response => response.status === 200)!.body;
++    expect(applied).toMatchObject({ id: issue.id, status: "backlog", statusVersion: body.expectedVersion + 1 });
++    const replay = await request(app).post(path(applied.operationId)).send(body);
++    expect(replay.body).toEqual(applied);
++    const lookup = await request(app).get(path(applied.operationId));
++    expect(lookup.body).toEqual(applied);
++    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId,
++      expectedVersion: applied.statusVersion, expectedUpdatedAt: applied.updatedAt };
++    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(200);
++    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(saved).toMatchObject({ ...issue, statusVersion: body.expectedVersion + 2, updatedAt: expect.any(Date) });
++    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id))).toHaveLength(2);
++    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual([]);
++    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, issue.companyId))).toEqual([]);
++    expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
++  });
++
++  it("refuses a foreign target, a queued wake, and a stale revision", async () => {
++    const { app, issue, body, path } = await fixture();
++    const foreign = await fixture();
++    expect((await request(app).post(path(randomUUID())).send({ ...body, toAgentId: foreign.body.toAgentId })).status).toBe(409);
++    expect((await request(app).post(path(randomUUID())).send({ ...body, expectedVersion: body.expectedVersion + 1 })).status).toBe(409);
++    await db.insert(agentWakeupRequests).values({
++      companyId: issue.companyId, agentId: body.fromAgentId, source: "assignment", payload: { issueId: issue.id },
++    });
++    expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
++    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(saved).toEqual(issue);
++    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id))).toEqual([]);
++  });
++
++  it("refuses while another transaction inserts an as-yet invisible wake", async () => {
++    const { app, issue, body, path } = await fixture();
++    let ready!: () => void;
++    let release!: () => void;
++    const wakeInserted = new Promise<void>(resolve => { ready = resolve; });
++    const finish = new Promise<void>(resolve => { release = resolve; });
++    const producer = db.transaction(async tx => {
++      await tx.insert(agentWakeupRequests).values({
++        companyId: issue.companyId, agentId: body.fromAgentId, source: "assignment", payload: { issueId: issue.id },
++      });
++      ready();
++      await finish;
++    });
++    await Promise.race([producer, wakeInserted]);
++    try {
++      expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
++    } finally {
++      release();
++      await producer;
++    }
++    expect(await db.select().from(issues).where(eq(issues.id, issue.id))).toEqual([issue]);
++  });
++
++  it("refuses to undo a nudge that someone has answered", async () => {
++    const { app, issue, body, path } = await fixture();
++    const applied = await request(app).post(path(randomUUID())).send(body);
++    expect(applied.status).toBe(200);
++    await db.insert(issueComments).values({ companyId: issue.companyId, issueId: issue.id, body: "Synthetic reply." });
++    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId,
++      expectedVersion: applied.body.statusVersion, expectedUpdatedAt: applied.body.updatedAt };
++    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(409);
++    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(saved?.assigneeAgentId).toBe(body.toAgentId);
++  });
++});

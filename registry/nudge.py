@@ -79,9 +79,9 @@ def main():
     parser.add_argument("--journal", type=Path, help="private SQLite live journal outside this checkout")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--apply", metavar="KEY", help="create one backlog nudge")
-    operation.add_argument("--undo", metavar="KEY", help="reserved pending conditional Paperclip support")
+    operation.add_argument("--undo", metavar="KEY", help="restore the previous assignee of one confirmed reassignment")
     operation.add_argument("--reconcile", metavar="KEY", help="verify a pending nudge receipt without a Paperclip write")
-    parser.add_argument("--to", metavar="AGENT", help="reserved pending conditional Paperclip support")
+    parser.add_argument("--to", metavar="AGENT", help="reassign one eligible backlog nudge to this registry agent")
     args = parser.parse_args()
     if args.write_state and args.state is None:
         parser.error("--write-state requires --state")

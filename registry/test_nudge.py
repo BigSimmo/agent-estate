@@ -144,6 +144,8 @@ class LiveNudgeTests(unittest.TestCase):
         self.fail_read = False
         self.refuse_write = False
         self.title_collision = False
+        self.receipts = {}
+        self.legacy = False
 
     def request(self, method, path, body=None):
         if method == "GET":
@@ -153,11 +155,28 @@ class LiveNudgeTests(unittest.TestCase):
                 return [{"id": id_, "status": "idle"} for id_ in (self.alice, self.bob)]
             if self.fail_read:
                 raise RuntimeError("simulated read failure")
+            if "/registry-nudge-assignment/" in path:
+                return self.receipts[path]
             return dict(self.issue)
         self.assertEqual(method, "POST")
         self.writes.append((method, path, body))
         if self.refuse_write:
             raise nudge_live.WriteRefused(423)
+        if "/registry-nudge-assignment/" in path:
+            if self.legacy:
+                raise nudge_live.WriteRefused(404)
+            if (self.issue["assigneeAgentId"] != body["fromAgentId"]
+                    or self.issue["statusVersion"] != body["expectedVersion"]
+                    or self.issue["updatedAt"] != body["expectedUpdatedAt"]):
+                raise nudge_live.WriteRefused(409)
+            self.issue.update(assigneeAgentId=body["toAgentId"], statusVersion=body["expectedVersion"] + 1,
+                              updatedAt=f"change-{body['expectedVersion'] + 1}")
+            self.receipts[path] = {**body, "operationId": path.rsplit("/", 1)[1], "id": self.issue_id,
+                                   "companyId": self.company, "status": "backlog",
+                                   "statusVersion": self.issue["statusVersion"], "updatedAt": self.issue["updatedAt"]}
+            if self.lose_response:
+                raise RuntimeError("simulated lost response")
+            return self.receipts[path]
         self.issue = {"id": self.issue_id, "companyId": self.company, "statusVersion": 0,
                       "updatedAt": "created", **{field: body[field] for field in ("title", "status", "assigneeAgentId")}}
         if self.lose_response:
@@ -171,7 +190,11 @@ class LiveNudgeTests(unittest.TestCase):
         self.args.apply, self.args.to, self.args.undo, self.args.reconcile = apply, to, undo, reconcile
         return nudge_live.run(self.args, self.registry, nudge.build_nudges, self.request)
 
-    def test_create_and_preview_reassignment_but_refuse_unsafe_writes(self):
+    def age_nudge(self):
+        with closing(sqlite3.connect(self.args.journal)) as db, db:
+            db.execute("UPDATE operations SET raised_on=?", ((self.args.as_of - timedelta(days=8)).isoformat(),))
+
+    def test_create_reassign_and_undo_preserve_backlog(self):
         self.assertEqual(self.invoke()["nudges"][0]["key"], self.key)
         self.assertFalse(self.args.journal.exists())
         with patch.dict(os.environ, {"PAPERCLIP_REGISTRY_NUDGE_LIVE": "0"}):
@@ -185,17 +208,45 @@ class LiveNudgeTests(unittest.TestCase):
         self.assertTrue(body["idempotencyKey"])
         with self.assertRaisesRegex(ValueError, "new nudge"):
             self.invoke(apply=self.key)
-        with closing(sqlite3.connect(self.args.journal)) as db, db:
-            db.execute("UPDATE operations SET raised_on=?", ((self.args.as_of - timedelta(days=8)).isoformat(),))
+        self.age_nudge()
         self.assertEqual(self.invoke()["reassign"][0]["key"], self.key)
-        with self.assertRaisesRegex(ValueError, "atomic Paperclip"):
-            self.invoke(apply=self.key, to="bob")
-        with self.assertRaisesRegex(ValueError, "silent cancellation"):
-            self.invoke(undo=self.key)
-        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.invoke(apply=self.key, to="bob")["action"], "reassign")
+        self.assertEqual(self.issue["assigneeAgentId"], self.bob)
+        self.assertEqual(self.invoke(undo=self.key)["action"], "undo-reassign")
+        self.assertEqual((self.issue["assigneeAgentId"], self.issue["status"], self.issue["statusVersion"]),
+                         (self.alice, "backlog", 2))
+        self.assertEqual(self.writes[-1][2]["expectedVersion"], 1)
+        self.assertEqual(self.writes[-1][2]["fromAgentId"], self.bob)
+        self.assertEqual(len(self.writes), 3)
         self.args.journal = self.args.journal.with_name("second.sqlite")
         self.invoke(apply=self.key)
-        self.assertEqual(self.writes[1][2]["idempotencyKey"], body["idempotencyKey"])
+        self.assertEqual(self.writes[3][2]["idempotencyKey"], body["idempotencyKey"])
+
+    def test_assignment_lost_response_reconciles_without_replay(self):
+        self.invoke(apply=self.key)
+        self.age_nudge()
+        self.lose_response = True
+        with self.assertRaisesRegex(RuntimeError, "write unconfirmed for reassign"):
+            self.invoke(apply=self.key, to="bob")
+        with self.assertRaisesRegex(ValueError, "unconfirmed write"):
+            self.invoke(undo=self.key)
+        self.assertEqual(self.invoke(reconcile=self.key)["action"], "reassign")
+        self.assertEqual(len(self.writes), 2)
+
+    def test_assignment_legacy_refusal_and_stale_undo(self):
+        self.invoke(apply=self.key)
+        self.age_nudge()
+        self.legacy = True
+        with self.assertRaisesRegex(nudge_live.WriteRefused, "404"):
+            self.invoke(apply=self.key, to="bob")
+        self.assertEqual(self.issue["assigneeAgentId"], self.alice)
+        self.assertEqual(self.invoke()["pending"], [])
+        self.legacy = False
+        self.invoke(apply=self.key, to="bob")
+        self.issue["statusVersion"] += 1
+        with self.assertRaisesRegex(nudge_live.WriteRefused, "409"):
+            self.invoke(undo=self.key)
+        self.assertEqual(self.issue["assigneeAgentId"], self.bob)
 
     def test_lost_write_response_blocks_only_its_key(self):
         self.lose_response = True
