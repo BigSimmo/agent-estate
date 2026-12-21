@@ -40,22 +40,24 @@ test('saved lease state never treats corrupt, incomplete or unknown state as an 
 test('saved lease timelines preserve valid legacy and bounded remote leases without inventing deadlines', () => {
   const dir = mkdtempSync(join(tmpdir(), 'w5-lease-timeline-'));
   const file = join(dir, 'leases.json');
+  let store, loaded, reloaded;
   try {
-    const store = new LeaseStore(file);
+    store = new LeaseStore(file);
     const legacy = { leaseId: 'legacy', issueId: 'old-issue', agentId: 'agent', agentSlug: 'codex', kind: 'wakeup',
       status: 'in_progress', claimedAt: 10, lastHeartbeatAt: 15, expiresAt: 20, heartbeatIntervalMs: 5 };
     const remote = { ...legacy, leaseId: 'remote', issueId: 'new-issue', kind: 'remote_run', runId: 'run',
       deadlineAt: 50, timeoutMs: 40 };
     store.addLease(legacy);
     store.addLease(remote); // A bounded historical writer did not require workerProfile.
-    const loaded = new LeaseStore(file);
+    loaded = new LeaseStore(file);
     assert.deepEqual(loaded.getLease('legacy'), legacy);
     assert.deepEqual(loaded.getLease('remote'), remote);
     assert.equal(loaded.getActiveLeases(50).length, 0);
     assert.equal(loaded.getLease('remote').runId, 'run'); // Loading does not discard expired records.
     assert.deepEqual(loaded.touchLease('remote', 100, 12), remote);
     assert.equal(loaded.touchLease('remote', 100, 49).expiresAt, 50);
-    assert.equal(new LeaseStore(file).getLease('remote').lastHeartbeatAt, 49);
+    reloaded = new LeaseStore(file);
+    assert.equal(reloaded.getLease('remote').lastHeartbeatAt, 49);
 
     for (const invalid of [{ ...remote, deadlineAt: undefined }, { ...remote, timeoutMs: undefined },
       { ...remote, deadlineAt: 51 }, { ...remote, expiresAt: 51 },
@@ -65,7 +67,10 @@ test('saved lease timelines preserve valid legacy and bounded remote leases with
       assert.throws(() => new LeaseStore(file), /refusing to start/);
       assert.equal(readFileSync(file, 'utf8'), bytes);
     }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    for (const leaseStore of [reloaded, loaded, store]) leaseStore?.runLedger?.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // Run-token verifier stub: the token IS the agent slug, so a test registers a run for any seat.
@@ -151,6 +156,7 @@ async function runSidecar(options, fn) {
   const server = createLeaseSidecarServer({
     host: '127.0.0.1',
     port: 0,
+    companyId: 'default',
     workerKeys,
     verifyRunToken,
     remoteRunsOnly: true,
@@ -1183,9 +1189,11 @@ for (const failure of ['503', 'malformed', 'partial', 'missing-scope-proof', 'ba
 
 test('readiness does not expire a queued run, but a real poll does and leaves a terminal receipt', async () => {
   let now = Date.now();
-  await withSidecar({ nowFn: () => now, maxQueueMs: 10 }, async (call) => {
+  // Advance the fixture clock without racing the automatic wall-clock expiry timer.
+  const maxQueueMs = 60_000;
+  await withSidecar({ nowFn: () => now, maxQueueMs }, async (call) => {
     assert.equal((await register(call, 'hermes-cloud', 'r-expire')).status, 202);
-    now += 11;
+    now += maxQueueMs + 1;
     const before = (await drain(call)).json;
     assert.equal(before.queued, 1);
     assert.equal(before.terminalUncollected, 0);
