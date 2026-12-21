@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // guard-review: commit status `guard-review` on a PR head sha.
-//   success: no guard files changed and the author agent self-reviewed the exact head (scope "guard", the default),
+//   success: no guard files changed and no RISK: high/top line (scope "guard", the default; no self-review needed),
 //   or an independent `REVIEW: APPROVE <exact head sha>` exists.
 //   With config scope "all", every PR needs that approval except authors listed in exemptAuthors (bots), unless guard files changed.
 //   failure: guard files changed and no valid independent approval for the current head.
@@ -22,6 +22,13 @@ import { dirname, join } from 'node:path';
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
+const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
+// Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
+// he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
+// and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
+// self-review is still required and a standing REVIEW: CHANGES still blocks. Never write one without Josh's words.
+const OWNER_OVERRIDE_RE = /^OWNER-OVERRIDE: ([0-9a-fA-F]{40})$/;
+const JOSH_WORDS_RE = /^JOSH-WORDS: "[^"]{3,}" \(.+AWST\)$/;
 // `REVIEW: CHANGES` with no sha, or with any sha (a reviewer flagging the head or an older head) cancels approvals posted before it.
 const CHANGES_RE = /^REVIEW(?:ER)?: (?:CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 export const PAGE_LIMIT = 30;
@@ -49,6 +56,17 @@ export function validateConfig(config) {
   return config;
 }
 
+// Whole-segment matching (Josh, 21 Dec 2026, friction item 22): a path is split into tokens on `/`, `.`, `_` and `-`,
+// and an entry matches only when its own hyphen-separated tokens appear as a contiguous run of whole tokens
+// ("guard-proxy" matches paperclip-guard-proxy.mjs; "key" no longer matches monkey.mjs or keyboard.md).
+export const pathTokens = (low) => low.replace(/_/g, '-').split(/[/.-]+/).filter(Boolean);
+export function hasPhrase(tokens, phrase) {
+  const want = pathTokens(phrase.toLowerCase());
+  if (!want.length) return false;
+  for (let i = 0; i + want.length <= tokens.length; i++) if (want.every((w, j) => tokens[i + j] === w)) return true;
+  return false;
+}
+
 export function guardPaths(files, config) {
   const words = (config.words || []).map((w) => w.toLowerCase());
   const prefixes = (config.prefixes || []).map((p) => p.toLowerCase());
@@ -62,7 +80,7 @@ export function guardPaths(files, config) {
       paths.has(low) ||
       basenames.has(base) ||
       prefixes.some((p) => low.startsWith(p)) ||
-      words.some((w) => low.includes(w)) ||
+      words.some((w) => hasPhrase(pathTokens(low), w)) ||
       (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))
     ) hit.add(f);
   }
@@ -82,8 +100,43 @@ export function parseApproval(body) {
 
 export const requestsChanges = (body) => lines(body).some((l) => CHANGES_RE.test(l));
 
+// `head` may be one sha or a list: the current head plus earlier heads whose PR diff is byte-for-byte the same
+// (see sameDiffHeads), so a merge from the base that leaves the PR's own change untouched keeps its verdicts.
 export function shaMatches(approved, head) {
+  if (Array.isArray(head)) return head.some((h) => shaMatches(approved, h));
   return Boolean(approved) && approved.length === 40 && Boolean(head) && head.toLowerCase() === approved.toLowerCase();
+}
+
+// Carry-over (Josh, 21 Dec 2026 21:00 AWST: "fix the issue that means push needs a fresh approval... this is causing
+// repeated cycles"). A verdict for an earlier head S still counts at the current head H when the PR's diff against
+// the current base is identical at both: same files, same status, same resulting blob and the same patch text. An
+// identical patch plus an identical result means an identical starting text, so the reviewed change is exactly what
+// would merge. Any difference, a missing patch (binary or huge file), or 300+ files fails closed to exact-head only.
+export const diffSignature = (files) => {
+  if (!Array.isArray(files) || files.length >= 300) return null;
+  const rows = [];
+  for (const f of files) {
+    if (typeof f.patch !== 'string' && f.status !== 'removed' && f.status !== 'renamed') return null;
+    rows.push([f.filename, f.previous_filename || '', f.status, f.sha || '', f.patch || ''].join('\u0000'));
+  }
+  return rows.sort().join('\u0001');
+};
+
+// Every 40-char sha named by a verdict line (approval, self-review or owner override) in a trusted comment,
+// plus the commit of each trusted formal APPROVED review.
+export function citedShas(comments, reviews = []) {
+  const out = new Set();
+  for (const r of reviews) {
+    if (r.state === 'APPROVED' && TRUSTED_ASSOCIATIONS.has(r.author_association) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
+  }
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    for (const l of lines(c.body)) {
+      const m = APPROVE_RE.exec(l) || SELF_REVIEW_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l);
+      if (m) out.add(m[1].toLowerCase());
+    }
+  }
+  return [...out];
 }
 
 export function declared(text, re) {
@@ -96,7 +149,6 @@ export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 // Low-risk path (risk-based review, 21 Dec 2026): the declared author agent's own column-0
 // `SELF-REVIEW: PASS <full head sha>` plus `REVIEWER: <that agent>`, from the PR author's trusted login.
 // Every agent shares one login, so the PR body must declare AUTHOR-AGENT and the names must match.
-const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 export function selfReviewed(comments, head, author, authorAgent) {
   if (!head || !author || !authorAgent) return false;
   return comments.some((c) => {
@@ -110,6 +162,20 @@ export function selfReviewed(comments, head, author, authorAgent) {
   });
 }
 
+export function ownerOverride(comments, head, author) {
+  if (!head || !author) return false;
+  return comments.some((c) => {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
+    if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
+    const ls = lines(c.body);
+    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    return ls.some((l) => {
+      const m = OWNER_OVERRIDE_RE.exec(l);
+      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
+    });
+  });
+}
+
 // Two levels (Josh, 21 Dec 2026 18:02 AWST card "Two levels"): top-level files (config topWords/topSegments, or a
 // PR marked `RISK: top`) always need an agent approval; other guard files may pass on a clean automatic Codex
 // review of the exact head plus the author's self-review.
@@ -118,11 +184,11 @@ export function topPaths(files, config) {
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
   return files.filter((f) => {
     const low = f.toLowerCase();
-    const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
+    const tokens = pathTokens(low); // owner_approval.py and owner-approval.mjs are the same thing
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
-    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
-    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => hasPhrase(tokens, w));
+    return codeGuard || words.some((w) => hasPhrase(tokens, w)) || tokens.some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
@@ -230,7 +296,7 @@ export function reviewApproval(reviews, head, author, cutoff = '') {
   for (const [login, r] of latest) {
     if (r.state !== 'APPROVED' || !login || login === (author || '').toLowerCase()) continue;
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    if ((r.commit_id || '').toLowerCase() !== head.toLowerCase()) continue;
+    if (!shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
     if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
     return r.user.login;
   }
@@ -240,9 +306,10 @@ export function reviewApproval(reviews, head, author, cutoff = '') {
 const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
 
 // Pure: returns { state, description }.
-export function evaluate({ pr, files, comments, reviews, config }) {
-  const head = pr.head?.sha || '';
-  if (!head) return { state: 'failure', description: 'no head sha' };
+export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }) {
+  const headSha = pr.head?.sha || '';
+  if (!headSha) return { state: 'failure', description: 'no head sha' };
+  const head = [headSha, ...sameDiff.filter((s) => /^[0-9a-f]{40}$/i.test(s))];
   if (!files.length || files.length >= 3000) return { state: 'failure', description: 'file list empty or truncated; cannot classify' };
   const guards = guardPaths(files, config);
   // scope "all": every PR needs an independent approval on its exact head (josh's standing merge rule,
@@ -273,22 +340,16 @@ export function evaluate({ pr, files, comments, reviews, config }) {
     return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
   }
   if (lowRisk && !all) {
-    // An independent approval of the exact head is stronger than the author's self-review, so it also passes a
-    // low-risk PR (e.g. a bot-authored PR whose self-review comment comes from a different login).
-    if (reviewer) return { state: 'success', description: clip(`low risk; independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
-    if (selfReviewed(comments, head, author, authorAgent)) {
-      return { state: 'success', description: clip(`low risk; SELF-REVIEW: PASS ${head.slice(0, 12)} by ${authorAgent}`) };
-    }
-    return {
-      state: 'failure',
-      description: clip(authorAgent
-        ? `low risk; needs SELF-REVIEW: PASS <full 40-char head sha> + REVIEWER: ${authorAgent}`
-        : 'low risk; PR body needs AUTHOR-AGENT: <name>, then that agent\'s SELF-REVIEW: PASS <head sha>'),
-    };
+    // Friction item 23 (Josh, 21 Dec 2026): a low-risk PR (no high-risk path, no RISK: high/top line) needs no
+    // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
+    return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
   }
-  if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
-  if (!topLevel && !all && !cutoff && codexClean(comments, head) && selfReviewed(comments, head, author, authorAgent)) {
-    return { state: 'success', description: clip(`clean automatic Codex review of ${head.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
+  if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
+  const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
+  if (override && !cutoff) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+  // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
+  if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
+    return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
   }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
@@ -334,6 +395,27 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
 // `config` may be a loader function: it runs inside the per-head error handling, so an unreadable or malformed
 // config replaces any earlier success with `failure` instead of leaving a stale green status.
+// Earlier heads named by trusted verdicts whose diff against the current base equals the current head's.
+// Any API error or unreadable compare leaves that sha out (exact-head only). At most 10 cited shas are checked.
+export async function sameDiffHeads({ repo, token, api, pr, comments, reviews = [] }) {
+  const head = (pr.head?.sha || '').toLowerCase();
+  const base = pr.base?.sha;
+  if (!head || !base) return [];
+  const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
+  if (!cited.length) return [];
+  const sig = async (sha) => {
+    try {
+      const cmp = await api.call('GET', `/repos/${repo}/compare/${base}...${sha}`, token);
+      return diffSignature(cmp.files);
+    } catch { return null; }
+  };
+  const want = await sig(head);
+  if (!want) return [];
+  const out = [];
+  for (const s of cited) if ((await sig(s)) === want) out.push(s);
+  return out;
+}
+
 export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
@@ -356,7 +438,8 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
     const cfg = typeof config === 'function' ? config() : config;
-    const result = evaluate({ pr, files, comments, reviews, config: cfg });
+    const sameDiff = await sameDiffHeads({ repo, token, api, pr, comments, reviews });
+    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     await post(head, result.state, result.description);

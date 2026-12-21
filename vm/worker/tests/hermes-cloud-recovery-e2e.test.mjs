@@ -26,6 +26,7 @@ function fakeSsh(dir, { health = `echo '{"ok":true,"status":"ok"}'`, run, status
   const ssh = join(dir, "ssh");
   writeFileSync(ssh, [
     "#!/bin/sh",
+    'case "$*" in *paperclip-evidence*) exit 0;; esac',
     `IN=$(mktemp ${join(dir, "req.XXXXXX")})`,
     'cat > "$IN"',
     `cat "$IN" >> ${join(dir, "ssh.all")}; echo >> ${join(dir, "ssh.all")}`,
@@ -86,7 +87,8 @@ async function withPaperclip(comments, onPatch, fn) {
       requests.push({ method: req.method, url: req.url, body });
       const path = req.url.split("?")[0];
       let reply = { status: 404, body: { error: "unexpected" } };
-      if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
+      if (path === "/api/agents/me") reply = { body: { status: "running" } };
+      else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: comments };
       // children: this branch checks child issues before a done (no children here).
       else if (req.method === "GET" && (/\/(?:interactions|approvals)$/.test(path) ||

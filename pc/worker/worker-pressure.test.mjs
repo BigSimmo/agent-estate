@@ -6,32 +6,72 @@ import { join } from "node:path";
 import { createPressureCheck, PaperclipPcWorker, runPollSlots } from "./paperclip-pc-worker.mjs";
 
 function fixture() {
-  let now = 0, idle = 0, total = 0, free = 4, reads = 0;
+  let now = 0, idle = 0, total = 0, free = 4, reads = 0, cores = 4;
+  const messages = [];
   const check = createPressureCheck(() => {
     reads++;
     if (free === -1) throw Error("sample unavailable");
-    return { cores: 4, total, idle, free: free * 2 ** 30 };
-  }, () => now);
+    return { cores, total, idle, free: free * 2 ** 30 };
+  }, () => now, (message) => messages.push(message));
   check();
-  return { check, reads: () => reads, tick(busy, gib = 4, step = 5000) {
-    now += step; total += 100; idle += 100 - busy; free = gib;
-    return check();
-  }};
+  return {
+    check, messages, reads: () => reads,
+    advance(ms) { now += ms; },
+    tick(busy, gib = 4, step = 5000, coreCount = 4) {
+      now += step; total += 100; idle += 100 - busy; free = gib; cores = coreCount;
+      return check();
+    },
+  };
 }
 test("short spikes and one brief recovery do not toggle the limit", () => {
   const f = fixture();
   assert.deepEqual([99,99,30,95,95,95,80,89,84,84].map(v=>f.tick(v)),
     [false,false,false,false,false,true,true,true,true,false]);
 });
-test("shared reads, memory pressure, missing metrics and sleep", () => {
+test("shared reads, memory pressure and recovery after sleep", () => {
   const f = fixture();
   for (let i=0;i<10000;i++) assert.equal(f.check(),false);
   assert.equal(f.reads(),1);
   for (let i=0;i<3;i++) f.tick(15,0.5);
   assert.equal(f.check(),true);
   assert.equal(f.tick(15,1.1),true);
-  assert.equal(f.tick(15,4,65000),false);
+  assert.equal(f.tick(15,4,65000),true);
+  assert.match(f.messages[0], /stale sample/);
+  assert.equal(f.tick(15),true); // Verified pressure still requires two cool samples.
+  assert.equal(f.tick(15),false);
+});
+test("repeated read failures defer extra claims for one bounded interval", () => {
+  const f = fixture();
+  assert.equal(f.tick(0,-1),true);
+  assert.equal(f.tick(0,-1),true);
+  assert.equal(f.tick(0,-1),true);
+  f.advance(4999);
+  assert.equal(f.check.limited(),true);
+  f.advance(1);
+  assert.equal(f.check.limited(),false);
+  assert.equal(f.check(),false);
   assert.equal(f.tick(0,-1),false);
+  assert.equal(f.messages.length,1);
+  assert.match(f.messages[0], /read failed/);
+  assert.equal(f.tick(0),false); // First good read is a baseline only.
+  assert.equal(f.tick(0),false);
+  assert.equal(f.tick(0,-1),true); // A new failure gets its own interval.
+});
+test("valid deltas end a sampling limit after a core change or bad CPU delta", () => {
+  const f = fixture();
+  assert.equal(f.tick(25,4,5000,8),true);
+  assert.match(f.messages[0], /core count changed/);
+  assert.equal(f.tick(25,4,5000,8),false);
+  assert.equal(f.tick(-1,4,5000,8),true);
+  assert.match(f.messages[1], /invalid CPU delta/);
+  assert.equal(f.tick(25,4,5000,8),false);
+});
+test("invalid metrics defer extra claims until a baseline and valid delta arrive", () => {
+  const f = fixture();
+  assert.equal(f.tick(25,NaN),true);
+  assert.match(f.messages[0], /invalid metrics/);
+  assert.equal(f.tick(25),true);
+  assert.equal(f.tick(25),false);
 });
 test("extra slots skip claims, primary still polls, emergency stop still takes priority", async t => {
   const dir = mkdtempSync(join(tmpdir(),"worker-pressure-"));

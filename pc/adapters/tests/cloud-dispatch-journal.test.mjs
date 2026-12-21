@@ -72,6 +72,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
       return reply(res, body);
     }
     if (req.method === "GET") {
+      if (req.url === "/api/agents/me") return reply(res, { status: "running" });
       return reply(res, req.url === issuePath ? issue : req.url.startsWith(`${issuePath}/comments?`) ? comments : []);
     }
     let data = "";
