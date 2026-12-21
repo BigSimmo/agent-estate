@@ -3,7 +3,7 @@
 // pc/adapters/tests); skipped on Windows.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,11 +16,11 @@ const DISPATCH = join(here, "../adapters/dispatch-cloud.mjs");
 const RUN_ID = "run_" + "f".repeat(32);
 const linuxOnly = { skip: process.platform === "win32" ? "Linux-only path" : false };
 
-async function withFixture(fakeSshBody, fn) {
+async function withFixture(fakeSshBody, fn, evidence = "") {
   const dir = mkdtempSync(join(tmpdir(), "adapter-e2e-"));
   const sshLog = join(dir, "ssh.log");
   const ssh = join(dir, "ssh");
-  writeFileSync(ssh, `#!/bin/sh\necho "$@" >> ${sshLog}\ncat > ${join(dir, "ssh.stdin")}\ncat ${join(dir, "ssh.stdin")} >> ${join(dir, "ssh.all")}\necho >> ${join(dir, "ssh.all")}\n${fakeSshBody}\n`);
+  writeFileSync(ssh, `#!/bin/sh\ncase "$*" in *paperclip-evidence*) printf '%s\\n' '${evidence}'; exit 0;; esac\necho "$@" >> ${sshLog}\ncat > ${join(dir, "ssh.stdin")}\ncat ${join(dir, "ssh.stdin")} >> ${join(dir, "ssh.all")}\necho >> ${join(dir, "ssh.all")}\n${fakeSshBody}\n`);
   chmodSync(ssh, 0o755);
   writeFileSync(join(dir, "caller-identity.json"), JSON.stringify({ "paperclip-cloud-e2e": { secret_hex: "cd".repeat(32), allowed_senders: ["paperclip"], active: true } }));
   const health = http.createServer((req, res) => { res.setHeader("content-type", "application/json"); res.end('{"ok":true,"status":"ok"}'); });
@@ -87,7 +87,8 @@ const ISSUE = {
   executionLockedAt: "2026-01-01T00:00:00Z", startedAt: "2026-01-01T00:00:00Z", blockedBy: [],
 };
 
-async function withPaperclip(fn) {
+async function withPaperclip(fn, { persistComments = false } = {}) {
+  const comments = [];
   let snapshot = ISSUE;
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -104,6 +105,12 @@ async function withPaperclip(fn) {
           ...(body.status === "done" ? { executionRunId: null, checkoutRunId: null, executionLockedAt: null } : {}) };
       }
       response = snapshot;
+    } else if (persistComments && req.url.startsWith("/api/issues/fixture/comments")) {
+      if (req.method === "POST") {
+        res.statusCode = 201;
+        comments.unshift({ id: String(comments.length + 1), authorAgentId: "agent", body: body.body });
+      }
+      response = req.method === "POST" ? comments[0] : comments;
     } else if (/^\/api\/heartbeat-runs\//.test(req.url)) {
       response = { contextSnapshot: { issueId: ISSUE.id } };
     } else if (req.method === "POST") {
@@ -196,9 +203,30 @@ test("adapter + Linux dispatcher: an ESTOP marker refuses before any network cal
 });
 
 test("adapter + Linux dispatcher: a run still going when ssh drops is reported as still running, never re-sent", linuxOnly, async () => {
-  await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nexit 255`, async ({ env }) => {
+  await withFixture(`if grep -q '"mode":"health"' "$(dirname "$0")/ssh.stdin"; then echo '{"ok":true,"status":"ok"}'; exit 0; fi
+echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nexit 255`, async ({ env }) => {
     const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.notEqual(res.status, 0);
     assert.match(res.stdout + res.stderr, /still running|did not return a verified result|post_admission/i);
   });
+});
+
+test("adapter reports Hermes evidence once and sends no execution on repeated wakes", linuxOnly, async () => {
+  const evidence = "PAPERCLIP_EVIDENCE_V1 " + Buffer.from("issueVersion: 7\nThree synthetic checks passed.").toString("base64");
+  await withFixture("exit 255", async ({ env: transport, sshLog }) => {
+    await withPaperclip(async ({ env, requests, final }) => {
+      for (let wake = 0; wake < 2; wake += 1) {
+        const result = await run({ ...transport, ...env }, "");
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /own recorded evidence is on the task/);
+      }
+      const writes = requests.filter(({ method }) => method !== "GET");
+      assert.equal(writes.length, 1, JSON.stringify(writes));
+      assert.equal(writes[0].method, "POST");
+      assert.match(writes[0].body.body, /Hermes Cloud’s own recorded evidence/);
+      assert.match(writes[0].body.body, /Three synthetic checks passed/);
+      assert.equal(final().status, "in_progress");
+      assert.equal(existsSync(sshLog), false, "no dispatch or health preflight reached the transport");
+    }, { persistComments: true });
+  }, evidence);
 });

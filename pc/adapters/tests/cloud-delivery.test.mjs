@@ -34,3 +34,9 @@ test("only health probes retry, with backoff and a hard ceiling", async () => {
   const recovered = await checkDelivery(i => i ? null : "offline", () => {});
   assert.deepEqual(recovered,{ok:true,firstFailure:"offline"});
 });
+
+test("two prompts in one run have independent deadlines", () => {
+  const first = row(1);
+  first.body += "\n[hermes-prompt] " + "a".repeat(64);
+  assert.equal(approvalWait([first], id, Date.now(), {}, "seat", "b".repeat(64)).seen, false);
+});

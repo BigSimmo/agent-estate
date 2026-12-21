@@ -217,6 +217,20 @@ test("flow: a pre-admission failure is reported, not retried through an inbox", 
   } finally { h.done(); }
 });
 
+test("flow: an empty pending_controls list preserves the actual run status", async () => {
+  for (const status of ["running", "completed", "failed"]) {
+    const run_id = "run_" + "d".repeat(32);
+    const receipt = { ok: status !== "failed", status, run_id, pending_controls: [] };
+    const h = harness({ runSsh: async () => ({ lines: [JSON.stringify(receipt)], rc: 0 }) });
+    try {
+      const { result, code } = await dispatch({ status: run_id }, h.opts);
+      assert.equal(result.status, status);
+      assert.equal(result.needs_approval, undefined);
+      assert.equal(code, receipt.ok ? 0 : 1);
+    } finally { h.done(); }
+  }
+});
+
 test("flow: waiting_for_approval is surfaced as ok with the flags the adapter reads", async () => {
   const h = harness({
     runSsh: async () => ({ lines: [JSON.stringify({ ok: false, status: "waiting_for_approval", run_id: "run_" + "d".repeat(32), approval: { request_id: "r1" } })], stderr: "", accepted: null, rc: 0 }),
