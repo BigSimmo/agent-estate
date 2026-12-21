@@ -9,7 +9,7 @@ delta 16
 Ycmex*o8{UqmWC~i0lL%Q=`ykb07ruc^Z)<=
 
 diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
-index 47762806..a733116e 100644
+index 47762806..fbb101dc 100644
 --- a/server/src/routes/issues.ts
 +++ b/server/src/routes/issues.ts
 @@ -13679,6 +13679,11 @@ export function issueRoutes(
@@ -49,14 +49,14 @@ index 47762806..a733116e 100644
          relatedWork: visibleReferenceSummary,
          referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
          });
-@@ -13964,6 +13973,7 @@ export function issueRoutes(
-     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
-       res.status(201).json({
-         ...stripIssueClaimTokenHash(issue),
-+        ...(registryNudgeReceipt ? { registryNudgeReceipt } : {}),
+@@ -13967,6 +13976,7 @@ export function issueRoutes(
          channelPath: await resolveVisibleChannelPathForIssue(req, issue),
        relatedWork: visibleReferenceSummary,
        referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
++        ...(registryNudgeReceipt ? { registryNudgeReceipt } : {}),
+       });
+     },
+   );
 @@ -15099,6 +15109,45 @@ export function issueRoutes(
      return lock;
    }
