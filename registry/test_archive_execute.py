@@ -27,6 +27,8 @@ class TestArchive(runner.Archive):
         self.backup = workspace / "undo.jsonl"
         self.events = []
         self.writes = []
+        self.receipt_id = None
+        self.undone = set()
         self.issue = {"id": ISSUE, "companyId": COMPANY, "status": "done", "identifier": "TEST-1",
                       "hiddenAt": None, "updatedAt": OLD, "completedAt": OLD}
         self.bound_scope = self.scope()
@@ -40,17 +42,24 @@ class TestArchive(runner.Archive):
             if "/comments?" in path:
                 return []
             return self.issue.copy()
-        self.writes.append((method, path))
-        if method == "POST":
-            # The pre-write undo information must already be durably available.
-            assert json.loads(self.backup.read_text().splitlines()[-1])["archivedAt"] is None
+        assert method == "POST" and path == f"/api/issues/{ISSUE}/inbox-archive/f114"
+        self.writes.append(body["operation"])
+        receipt_id = body["receiptId"]
+        if self.receipt_id and self.receipt_id != receipt_id:
+            raise runner.Refuse("Inbox archive belongs to another action")
+        if body["operation"] == "archive":
+            # The exact receipt must already be durably available.
+            assert json.loads(self.backup.read_text().splitlines()[-1])["receiptId"] == receipt_id
+            if receipt_id in self.undone or self.issue["status"] != body["status"]:
+                raise runner.Refuse("Issue changed or operation was undone")
+            self.receipt_id = receipt_id
             self.issue["archivedAt"] = NOW.isoformat()
-            return {"issueId": ISSUE, "companyId": COMPANY, "userId": USER,
-                    "archivedByActorType": "user", "archivedAt": self.issue["archivedAt"]}
-        if method == "DELETE":
-            self.issue.pop("archivedAt")
-            return {"userId": USER}
-        raise AssertionError(method)
+        else:
+            self.receipt_id = None
+            self.undone.add(receipt_id)
+            self.issue.pop("archivedAt", None)
+        return {"operation": body["operation"], "issueId": ISSUE, "companyId": COMPANY, "userId": USER,
+                "receiptId": receipt_id, "archivedAt": self.issue.get("archivedAt")}
 
     def plan(self, branches=(), tasks=()):
         return {"scope": self.bound_scope, "branches": list(branches), "tasks": list(tasks)}
@@ -64,7 +73,7 @@ class TaskTests(unittest.TestCase):
         workspace = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(workspace)
         marker = self.path / "ESTOP"
-        self.enterContext(patch.dict(os.environ, {"PAPERCLIP_ESTOP_FILE": str(marker)}))
+        self.enterContext(patch.object(runner, "ESTOP_MARKER", marker))
         self.enterContext(patch.object(runner, "now", return_value=NOW))
         self.archive = TestArchive(self.path)
 
@@ -78,7 +87,7 @@ class TaskTests(unittest.TestCase):
             runner.apply(a, plan, a.backup)
         a.undo()
         a.undo()
-        self.assertEqual([method for method, _ in a.writes], ["POST", "DELETE"])
+        self.assertEqual(a.writes, ["archive", "undo", "undo"])
         self.assertEqual(a.issue["status"], "done")
 
     def test_recent_activity_hold_and_cutoff_are_refused(self):
@@ -113,9 +122,11 @@ class TaskTests(unittest.TestCase):
         a = self.archive
         runner.apply(a, a.plan(tasks=[a.task_snapshot(ISSUE)]), a.backup)
         a.issue["archivedAt"] = (NOW + timedelta(minutes=1)).isoformat()
+        a.receipt_id = "c38aa25e-122e-4683-a201-bd79994275ba"
         with self.assertRaisesRegex(runner.Refuse, "another action"):
             a.undo()
-        self.assertEqual([method for method, _ in a.writes], ["POST"])
+        self.assertEqual(a.writes, ["archive", "undo"])
+        self.assertEqual(a.issue["archivedAt"], (NOW + timedelta(minutes=1)).isoformat())
 
     def test_concurrent_reopen_is_detected_and_reversed(self):
         a = self.archive
@@ -123,7 +134,7 @@ class TaskTests(unittest.TestCase):
 
         def racing(method, path, body=None):
             result = post(method, path, body)
-            if method == "POST":
+            if method == "POST" and body["operation"] == "archive":
                 a.issue["status"] = "in_progress"
             return result
 
@@ -134,13 +145,13 @@ class TaskTests(unittest.TestCase):
         self.assertNotIn("archivedAt", a.issue)
         self.assertEqual(a.issue["status"], "in_progress")
 
-    def test_uncertain_task_receipt_is_never_blindly_reverted(self):
+    def test_lost_archive_response_can_be_undone_with_its_journaled_receipt(self):
         a = self.archive
         post = a.paperclip
 
         def interrupted(method, path, body=None):
             result = post(method, path, body)
-            if method == "POST":
+            if method == "POST" and body["operation"] == "archive":
                 raise OSError("connection interrupted")
             return result
 
@@ -148,9 +159,36 @@ class TaskTests(unittest.TestCase):
         with patch.object(a, "paperclip", side_effect=interrupted):
             with self.assertRaises(OSError):
                 runner.apply(a, plan, a.backup)
-        with self.assertRaisesRegex(runner.Refuse, "uncertain receipt"):
-            a.undo()
-        self.assertEqual([method for method, _ in a.writes], ["POST"])
+        a.undo()
+        self.assertEqual(a.writes, ["archive", "undo"])
+        self.assertNotIn("archivedAt", a.issue)
+
+
+    def test_stock_server_never_receives_legacy_fallback(self):
+        a = self.archive
+        request = a.paperclip
+        def stock(method, path, body=None):
+            if method == "POST":
+                self.assertTrue(path.endswith("/inbox-archive/f114"))
+                raise runner.Refuse("HTTP 404")
+            return request(method, path, body)
+
+        plan = a.plan(tasks=[a.task_snapshot(ISSUE)])
+        with patch.object(a, "paperclip", side_effect=stock) as api:
+            with self.assertRaisesRegex(runner.Refuse, "HTTP 404"):
+                runner.apply(a, plan, a.backup)
+        self.assertEqual(sum(call.args[0] == "POST" for call in api.call_args_list), 1)
+
+    def test_estop_path_cannot_be_overridden(self):
+        (self.path / "ESTOP").touch()
+        with patch.dict(os.environ, {"PAPERCLIP_ESTOP_FILE": str(self.path / "absent")}):
+            with self.assertRaisesRegex(runner.Refuse, "ESTOP"):
+                self.archive.check_stop()
+
+    def test_old_journal_requires_manual_reconciliation(self):
+        with self.assertRaisesRegex(runner.Refuse, "Legacy inbox journal"):
+            self.archive.undo_task({"item": self.archive.task_snapshot(ISSUE), "archivedAt": OLD})
+        self.assertEqual(self.archive.writes, [])
 
 
 class BranchTests(unittest.TestCase):
@@ -175,7 +213,7 @@ class BranchTests(unittest.TestCase):
         self.new_sha = self.git("rev-parse", "HEAD")
         self.enterContext(patch.object(runner, "REPO_URL", self.remote))
         self.enterContext(patch.object(runner, "now", return_value=NOW))
-        self.enterContext(patch.dict(os.environ, {"PAPERCLIP_ESTOP_FILE": str(workspace / "ESTOP")}))
+        self.enterContext(patch.object(runner, "ESTOP_MARKER", workspace / "ESTOP"))
         original = runner.git
         self.enterContext(patch.object(runner, "git",
                                         side_effect=lambda *args: original("-C", str(self.local), *args)))

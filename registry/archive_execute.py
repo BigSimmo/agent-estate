@@ -17,6 +17,7 @@ import archive_candidates as candidates
 
 REPO = "BigSimmo/agent-estate"
 REPO_URL = f"https://github.com/{REPO}.git"
+ESTOP_MARKER = Path("/var/lib/paperclip-control/ESTOP")
 SHA = re.compile(r"[0-9a-f]{40}")
 BACKUP_REF = re.compile(r"refs/tags/f114-archive/[0-9a-f]{32}")
 RESERVED_BRANCHES = {name.casefold() for name in candidates.NEVER_ARCHIVE}
@@ -102,7 +103,7 @@ class Archive:
     def check_stop(self):
         if self.company and self.scope() != self.bound_scope:
             raise Refuse("Paperclip archive account changed.")
-        marker = Path(os.environ.get("PAPERCLIP_ESTOP_FILE", "/var/lib/paperclip-control/ESTOP"))
+        marker = ESTOP_MARKER
         if not marker.is_absolute() or not marker.parent.is_dir():
             raise Refuse("The ESTOP marker directory must be available on this host.")
         try:
@@ -178,7 +179,7 @@ class Archive:
 
     def task_snapshot(self, target):
         row = self.task(target)
-        if row.get("archivedAt") or row.get("checkoutRunId") or row.get("executionRunId"):
+        if any(row.get(field) for field in ("archivedAt", "checkoutRunId", "executionRunId", "executionLockedAt")):
             raise Refuse("Issue already archived in this inbox or owned by an active run.")
         row["updatedAt"] = self.activity(row)
         selected = candidates.task_candidates([row], now())
@@ -217,28 +218,35 @@ class Archive:
         if self.ref(ref) is not None or self.ref(backup) != sha:
             raise Refuse("Could not verify the branch archive and its backup.")
 
+    def task_archive_change(self, row, operation):
+        target = issue_id(row["item"]["id"])
+        receipt_id = issue_id(row["receiptId"])
+        body = {"operation": operation, "companyId": self.company, "receiptId": receipt_id}
+        if operation == "archive":
+            body.update(status=row["item"]["status"], lastTouched=row["item"]["lastTouched"])
+        response = self.change(self.paperclip, "POST", f"/api/issues/{target}/inbox-archive/f114", body)
+        if (not isinstance(response, dict) or
+                any(response.get(key) != body[key] for key in ("operation", "companyId", "receiptId")) or
+                response.get("issueId") != target or response.get("userId") != self.bound_scope["user"] or
+                "archivedAt" not in response):
+            raise Refuse("Conditional inbox operation receipt was not confirmed. Retain the undo journal.")
+        return response["archivedAt"]
+
     def apply_task(self, item, save):
         target = item["id"]
         if self.task_snapshot(target) != item:
             raise Refuse("Issue changed since preview.")
-        path = f"/api/issues/{target}/inbox-archive"
-        save({"kind": "task", "item": item, "archivedAt": None})
-        receipt = self.change(self.paperclip, "POST", path, {})
-        archived_at = receipt.get("archivedAt")
-        if (receipt.get("issueId") != target or receipt.get("companyId") != self.company
-                or receipt.get("userId") != self.bound_scope["user"]
-                or receipt.get("archivedByActorType") != "user"
-                or not candidates.parse_time(archived_at)):
-            raise Refuse("Unexpected inbox archive receipt. Reconcile this issue before retrying.")
-        saved = {"kind": "task", "item": item, "archivedAt": archived_at}
-        save(saved)
+        row = {"kind": "task", "item": item, "receiptId": str(uuid.uuid4())}
+        save(row)
+        archived_at = candidates.parse_time(self.task_archive_change(row, "archive"))
+        if not archived_at:
+            raise Refuse("Conditional archive receipt was not confirmed. Retain the undo journal.")
         archived = self.task(target)
-        if archived.get("archivedAt") != archived_at:
-            raise Refuse("Could not verify this run's inbox archive.")
-        if (archived.get("status") != item["status"] or self.activity(archived) != item["lastTouched"]
-                or candidates._label_names(archived) & candidates.HOLD_LABELS):
-            self.undo_task(saved)
-            raise Refuse("Issue changed during archive. Its inbox archive has been undone.")
+        if (candidates.parse_time(archived.get("archivedAt")) != archived_at or
+                archived.get("status") != item["status"] or self.activity(archived) != item["lastTouched"] or
+                candidates._label_names(archived) & candidates.HOLD_LABELS):
+            self.undo_task(row)
+            raise Refuse("Issue changed after archive. The operation's exact receipt was undone.")
 
     def undo_branch(self, row):
         item, backup = row["item"], row["backup"]
@@ -254,16 +262,10 @@ class Archive:
         self.create_ref(ref, sha)  # Create-only: never replaces a concurrent recreation.
 
     def undo_task(self, row):
-        target = row["item"]["id"]
-        current = self.task(target).get("archivedAt")
-        if current is None:
-            return
-        if current != row["archivedAt"]:
-            raise Refuse("Inbox archive belongs to another action or has an uncertain receipt.")
-        path = f"/api/issues/{target}/inbox-archive"
-        self.change(self.paperclip, "DELETE", path)
-        if self.task(target).get("archivedAt") is not None:
-            raise Refuse("Could not verify the inbox undo.")
+        if not row.get("receiptId"):
+            raise Refuse("Legacy inbox journal has no conditional receipt. Reconcile it manually.")
+        if self.task_archive_change(row, "undo") is not None:
+            raise Refuse("Could not verify the conditional inbox undo.")
 
 
 def apply(archive, plan, backup):
@@ -287,11 +289,10 @@ def apply(archive, plan, backup):
 def undo(archive, records):
     if records[0]["scope"] != archive.bound_scope:
         raise Refuse("Backup scope changed.")
-    # The final receipt supersedes the pre-write intent for the same task.
-    tasks = {row["item"]["id"]: row for row in records[1:] if row["kind"] == "task"}
+    tasks = [row for row in reversed(records[1:]) if row["kind"] == "task"]
     branches = [row for row in reversed(records[1:]) if row["kind"] == "branch"]
     errors = []
-    for row, operation in [(r, archive.undo_task) for r in tasks.values()] + [
+    for row, operation in [(r, archive.undo_task) for r in tasks] + [
         (r, archive.undo_branch) for r in branches
     ]:
         try:
