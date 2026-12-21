@@ -51,7 +51,7 @@ Default path: `%LOCALAPPDATA%\hermes\ESTOP`. Override with env `HERMES_ESTOP_PAT
 
 ## Install the daily task
 
-User-level, hidden, daily at 07:40, `MultipleInstances = IgnoreNew`. Dry run unless `-Apply`.
+User-level, hidden, daily at 07:40, `MultipleInstances = IgnoreNew`. Dry run unless `-Apply`. An existing task of the same name in the root task folder keeps its definition.
 
 ```
 pwsh -File pc/scripts/install-registry-status-task.ps1
@@ -66,7 +66,7 @@ The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath
 pwsh -File pc/scripts/install-registry-status-task.ps1 -Uninstall -Apply
 ```
 
-That removes only `Estate_Registry_Status_Daily`. If you installed with a custom `-TaskName` or `-RepoPath`, use the undo line the installer printed; it includes those values. The poster script and the hub's last stored view are left as they are.
+The undo printed during registration includes the task name, checkout and Node path. It removes only a root-folder task carrying this installer's marker and matching its expected single action. Tasks registered by earlier versions lack this marker and need separate verification before removal. The poster script and hub view stay in place.
 
 ## Tests
 
