@@ -36,11 +36,20 @@ function Assert-OwnerStopClear {
         if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'Stop or unavailable' }
     } finally { $proc.Dispose() }
 }
+function Get-OwnerComponentReader([string]$Name,[string]$DesktopSid) {
+    # 1Password desktop verifies the signature of the connecting executable.
+    # Its non-elevated token must be able to read that binary only.
+    if ($Name -ceq 'op.exe') { return $DesktopSid }
+    return 'S-1-5-18'
+}
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($Action -eq 'Preview') { 'Preview only. No setup or credentials.'; return }
 $root = 'C:\Program Files\SwitchboardTrial'
-$target = "$root\owner-v2"
-$op = "$target\op.exe"
+$target = "$root\owner-v3"
+$cliDir = "$root\cli-v3"
+$op = "$cliDir\op.exe"
+$desktopSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($desktopSid -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'Interactive Windows user required' }
 $pins = [ordered]@{
     'switchboard-isolation.ps1' = '01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
     'switchboard-store.ps1' = '3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
@@ -72,14 +81,18 @@ try {
 
     # An owner-only folder excludes task accounts and other non-elevated desktop processes.
     if ($Action -eq 'Stage') {
-        if (Test-Path -LiteralPath $target) { throw 'Owner files already staged. No replacement.' }
+        if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $cliDir)) { throw 'Owner files already staged. No replacement.' }
         $null = [IO.Directory]::CreateDirectory($target,(New-TrialAcl 'S-1-5-18' -Directory))
+        $null = [IO.Directory]::CreateDirectory($cliDir,(New-TrialAcl $desktopSid -Directory))
     }
     Assert-TrialPath $target
+    Assert-TrialPath $cliDir
+    if (!(Test-TrialAcl (Get-Acl -LiteralPath $cliDir) $desktopSid -Directory)) { throw 'CLI directory ACL' }
     if (!(Test-TrialAcl (Get-Acl -LiteralPath $target) 'S-1-5-18' -Directory)) { throw 'Owner directory ACL' }
     $pins['switchboard-owner.ps1'] = (Get-FileHash -LiteralPath $PSCommandPath).Hash
     foreach ($name in $pins.Keys) {
-        $dest = "$target\$name"
+        $dest = if ($name -ceq 'op.exe') { $op } else { "$target\$name" }
+        $componentReader = Get-OwnerComponentReader $name $desktopSid
         if ($Action -eq 'Stage') {
             $src = if ($name -eq 'op.exe') {
                 'C:\Users\joshs\AppData\Local\Microsoft\WinGet\Packages\AgileBits.1Password.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe\op.exe'
@@ -89,12 +102,12 @@ try {
             $handle = [IO.File]::Open($src,'Open','Read','Read')
             try {
                 if ((Get-FileHash -LiteralPath $src).Hash -cne $pins[$name]) { throw 'Source changed' }
-                New-ReaderFile $dest (New-TrialAcl 'S-1-5-18') ([IO.File]::ReadAllBytes($src))
+                New-ReaderFile $dest (New-TrialAcl $componentReader) ([IO.File]::ReadAllBytes($src))
             } finally { $handle.Dispose() }
         }
         Assert-TrialPath $dest
         if ((Get-FileHash -LiteralPath $dest).Hash -cne $pins[$name] -or
-            !(Test-TrialAcl (Get-Acl -LiteralPath $dest) 'S-1-5-18')) { throw 'Untrusted owner component' }
+            !(Test-TrialAcl (Get-Acl -LiteralPath $dest) $componentReader)) { throw 'Untrusted owner component' }
     }
     $signature = Get-AuthenticodeSignature -LiteralPath $op
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike 'CN=Agilebits,*') {
