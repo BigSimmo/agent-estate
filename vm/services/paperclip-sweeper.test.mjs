@@ -31,8 +31,10 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
       assert.equal(body.kvLabels, undefined);
       Object.assign(issue, { executionPolicy: body.executionPolicy, updatedAt: new Date(nowMs).toISOString() });
     }
-    if (method === 'PATCH' && body.kvLabels) Object.assign(issue.kvLabels, body.kvLabels);
-    if (method === 'PUT') documents.set(id, { body: body.body, updatedAt: new Date(nowMs).toISOString(), latestRevisionId: 'revision' });
+    if (method === 'PUT') {
+      assert.equal(body.baseRevisionId, documents.get(id)?.latestRevisionId ?? null);
+      documents.set(id, { body: body.body, updatedAt: new Date(nowMs).toISOString(), latestRevisionId: 'revision' });
+    }
     return { statusCode: 200 };
   };
   const sweep = async () => {
@@ -54,16 +56,25 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
     assert.equal((await sweep()).mode, 'report');
   }
   assert.deepEqual(writes, []);
+  nowMs += 2 * hour;
+  assert.equal((await sweep()).mode, 'report');
+  assert.deepEqual(writes, []);
+  for (let h = 1; h <= 24; h++) {
+    nowMs += hour;
+    assert.equal((await sweep()).mode, 'report');
+  }
+  assert.deepEqual(writes, []);
   nowMs += hour;
   assert.equal((await sweep()).mode, 'on');
   assert.deepEqual(writes.map(({ method, id }) => [method, id]),
-    [['PATCH', 'high'], ['PATCH', 'high'], ['PATCH', 'linked'], ['PATCH', 'linked'], ['PUT', 'stale']]);
+    [['PATCH', 'high'], ['PATCH', 'linked'], ['PUT', 'stale']]);
   assert.deepEqual(high.executionPolicy, { mode: 'normal', commentRequired: false,
     stages: [stage, { type: 'review', participants: [{ type: 'agent', agentId: 'reviewer' }] }] });
-  assert.deepEqual(high.kvLabels, { risk: 'high', keep: 'yes', reviewer: 'reviewer' });
-  assert.match(writes[4].body.body, /Done .* Next .* Waiting on .* Josh\./);
+  assert.deepEqual(high.kvLabels, { risk: 'high', keep: 'yes', reviewer: 'paused' });
+  assert.deepEqual(linked.kvLabels, {});
+  assert.match(writes[2].body.body, /Done .* Next .* Waiting on .* Josh\./);
   await sweep();
-  assert.equal(writes.length, 5);
+  assert.equal(writes.length, 3);
 });
 
 test('board cadence re-reads ESTOP before a stage or status document write', async () => {
@@ -71,13 +82,13 @@ test('board cadence re-reads ESTOP before a stage or status document write', asy
   const dir = mkdtempSync(join(tmpdir(), 'board-cadence-estop-'));
   const estopFile = join(dir, 'ESTOP');
   try {
-    for (const kind of ['stage', 'comment']) {
+    for (const kind of ['stage', 'document']) {
       const issue = { id: 'issue', status: 'todo', assigneeAgentId: 'author',
         updatedAt: new Date(nowMs - 25 * 3_600_000).toISOString(), kvLabels: kind === 'stage' ? { risk: 'high' } : {} };
       const report = {};
       const seen = [];
       await runBoardCadence({ report, issues: [issue], writerKey: 'fixture', nowMs, estopFile,
-        state: { boardCadence: { active: true } }, agentsById: new Map([['author', { id: 'author', name: 'author' }],
+        state: { boardCadence: { active: true, lastAt: nowMs - 3_600_000 } }, agentsById: new Map([['author', { id: 'author', name: 'author' }],
           ['reviewer', { id: 'reviewer', name: 'reviewer' }]]), companyRuns: [],
         options: { boardCadence: 'auto', reviewRota: ['reviewer'] }, call: async (method, route) => {
           seen.push(method);

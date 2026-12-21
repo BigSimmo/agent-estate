@@ -1451,7 +1451,7 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
   }
   const contiguous = nowMs >= saved.lastAt && nowMs - saved.lastAt <= BOARD_CADENCE_MAX_GAP_MS;
   const cleanSince = contiguous ? saved.cleanSince ?? nowMs : nowMs;
-  const active = setting === 'auto' && !dryRun && writerKey && saved.active === true;
+  const active = setting === 'auto' && !dryRun && writerKey && contiguous && saved.active === true;
   const result = report.boardCadence = { mode: active ? 'on' : 'report', cleanSince, reviewStages: [], statusLines: [], failures: [] };
   const healthy = agentsById.size > 0 && Array.isArray(companyRuns);
   const latest = new Map();
@@ -1505,16 +1505,11 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
           if (active) {
             const current = await readFresh();
             if (JSON.stringify(current) !== JSON.stringify(fresh)) continue;
-            // Paperclip's policy compare-and-set requires a policy-only PATCH. Write label keys separately
-            // through its merge patch and leave any concurrent changes to those two keys in place.
+            // Paperclip compares and sets the policy independently of task labels.
             await mutate('PATCH', route, { executionPolicy: reviewPolicyReplacing(current, null, reviewer),
               expectedExecutionPolicy: current.executionPolicy ?? null });
             const saved = await readFresh();
             if (stagedReviewerId(saved) !== reviewer.id) throw new Error('stage_unconfirmed');
-            if (boardCadenceEligible(saved, nowMs) && agentReviewAllowed(saved) &&
-                saved.kvLabels?.risk === kv.risk && saved.kvLabels?.reviewer === kv.reviewer) {
-              await mutate('PATCH', route, { kvLabels: { risk: labelled ? kv.risk : 'high', reviewer: reviewer.name.toLowerCase() } });
-            }
           }
           result.reviewStages.push({ id: issue.id, reviewer: reviewer.name });
           // The stage patch refreshes the task. A preview should also leave its status line for a later sweep.
@@ -1538,7 +1533,7 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
         const current = await readFresh();
         if (current.updatedAt !== fresh.updatedAt || current.status !== fresh.status || !boardCadenceEligible(current, nowMs)) continue;
         await mutate('PUT', documentRoute, { title: '24-hour state', format: 'markdown', body: staleStateLine(current, comments, agentsById),
-          ...(doc && { baseRevisionId: doc.latestRevisionId }) });
+          baseRevisionId: doc?.latestRevisionId ?? null });
       }
       result.statusLines.push(issue.id);
     } catch (error) {
