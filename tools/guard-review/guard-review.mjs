@@ -270,6 +270,9 @@ export function evaluate({ pr, files, comments, reviews, config }) {
     return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
   }
   if (lowRisk && !all) {
+    // An independent approval of the exact head is stronger than the author's self-review, so it also passes a
+    // low-risk PR (e.g. a bot-authored PR whose self-review comment comes from a different login).
+    if (reviewer) return { state: 'success', description: clip(`low risk; independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
     if (selfReviewed(comments, head, author, authorAgent)) {
       return { state: 'success', description: clip(`low risk; SELF-REVIEW: PASS ${head.slice(0, 12)} by ${authorAgent}`) };
     }
