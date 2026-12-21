@@ -325,6 +325,20 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       else if (attempts >= cfg.maxPausesPerPass) action = 'pause_capped';
       else {
         attempts += 1; // every attempt counts: a timeout may still have paused the agent.
+        // Saved before the call: if the process dies after the pause lands, the next pass still holds the cooldown
+        // and files the alert (as an unclear pause, upgraded if the roster shows paused).
+        const pre = alertText(trip, 'pause_failed', cfg);
+        const before = { ...prev, at: new Date(nowMs).toISOString(), action: 'pause_failed', tokens: trip.tokens,
+          pausedAt: new Date(nowMs).toISOString() };
+        // An alert already out this cooldown gets the outcome as a comment; otherwise the alert itself is queued.
+        if (trip.retry && trip.alertIssueId) {
+          before.pendingComment = pre.description; before.pendingCommentIssueId = trip.alertIssueId;
+        } else {
+          before.pendingAlert = prev.pendingAlert ?? { title: pre.title, description: pre.description, trip: alertTrip(trip) };
+        }
+        state.trips[trip.id] = before;
+        saveState(stateFile, state);
+        changed = true;
         const r = await call('POST', `/api/agents/${encodeURIComponent(trip.id)}/pause`).catch(() => ({ status: 0 }));
         // A 4xx is a definite refusal (nothing changed); no reply or a 5xx may still have paused the agent.
         action = r.status >= 200 && r.status < 300 ? 'paused'

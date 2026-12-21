@@ -559,3 +559,26 @@ test('Codex bot P2 (round 7): an ambiguous retried pause is added to the existin
   assert.match(unclear.calls.find((c) => c.path === '/api/issues/issue-1/comments').body.body, /no clear reply/);
   assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pausedAt);
 });
+
+test('Codex P1 (round 8): a pass that dies after the pause call still holds the cooldown and files the alert', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const burst = [{ agentId: A, inputTokens: 90_000_000 }];
+  // The pause lands; at the alert POST we take the state file as it is on disk, as if the process died there.
+  const first = fakePaperclip({ short: burst, base: [], agentRows: ROSTER });
+  let onDisk = null;
+  const fetcher = async (url, init) => {
+    if (new URL(url).pathname.endsWith('/issues') && onDisk === null) onDisk = readFileSync(stateFile, 'utf8');
+    return first.fetcher(url, init);
+  };
+  await runOnce({ env, fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  const saved = JSON.parse(onDisk).trips[A];
+  assert.ok(saved.pausedAt);
+  assert.ok(saved.pendingAlert);
+  writeFileSync(stateFile, onDisk); // restart from the crash-time state
+  // Josh resumed; same burst read again 5 min later: no second pause, the alert is filed.
+  const again = fakePaperclip({ short: burst, base: [], agentRows: ROSTER });
+  await runOnce({ env, fetcher: again.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(again.calls.filter((c) => c.path.endsWith('/pause')).length, 0);
+  assert.equal(again.calls.filter((c) => c.path.endsWith('/issues')).length, 1);
+});
