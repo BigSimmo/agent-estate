@@ -30,6 +30,8 @@ def parse_time(value):
 
 
 def cutoff_for(as_of):
+    if isinstance(as_of, datetime):
+        return as_of - timedelta(days=AGE_DAYS)
     end = datetime(as_of.year, as_of.month, as_of.day, tzinfo=timezone.utc)
     return end - timedelta(days=AGE_DAYS)
 
