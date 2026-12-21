@@ -434,3 +434,43 @@ test('Codex bot P2: ESTOP after a pause keeps the alert and files it once ESTOP 
   assert.equal(filed.length, 1);
   assert.match(filed[0].body.description, /running jobs were cancelled/);
 });
+
+test('Codex P1 (round 5): a failed alert never leads to a second pause after a manual resume', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const burst = { short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, issueStatus: 503 };
+  const first = fakePaperclip(burst);
+  assert.equal((await runOnce({ env, fetcher: first.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'paused');
+  // Josh resumes the agent (roster shows idle); issues are still down and the same usage is still in the window.
+  const after = fakePaperclip(burst);
+  await runOnce({ env, fetcher: after.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(after.calls.filter((c) => c.path.endsWith('/pause')).length, 0, 'no second pause');
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingAlert, 'alert still queued');
+});
+
+test('Codex P1 (round 5): usage on a row without an agent id withholds every pause', async () => {
+  const m = usageByAgent([{ inputTokens: 5, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }]);
+  assert.equal(m.unattributed, true);
+  assert.equal(usageByAgent([{ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }]).unattributed, false);
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 30_000_000 }],
+    base: [{ inputTokens: 1_670_000_000 }], agentRows: ROSTER });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(fake.calls.some((c) => c.path.endsWith('/pause')), false);
+  assert.ok(r.trips.every((t) => t.action !== 'paused'));
+});
+
+test('Codex P2 (round 5): a retried alert is rebuilt as paused when the roster shows the pause landed', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const lost = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, pauseStatus: 503, issueStatus: 503 });
+  assert.equal((await runOnce({ env, fetcher: lost.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'pause_failed');
+  const later = fakePaperclip({ short: [], base: [], agentRows: ROSTER.map((a) => (a.id === A ? { ...a, status: 'paused' } : a)) });
+  await runOnce({ env, fetcher: later.fetcher, nowMs: NOW + 2 * HOUR, estop: noEstop, stateFile });
+  const filed = later.calls.filter((c) => c.path.endsWith('/issues'));
+  assert.equal(filed.length, 1);
+  assert.match(filed[0].body.title, /paused/);
+  assert.match(filed[0].body.description, /running jobs were cancelled/);
+  assert.doesNotMatch(filed[0].body.description, /still running/);
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].action, 'paused');
+});

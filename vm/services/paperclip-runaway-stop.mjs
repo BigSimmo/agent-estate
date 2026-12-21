@@ -79,9 +79,16 @@ export function usageByAgent(raw) {
   const rows = rowsFrom(raw);
   if (!rows) throw new Error('costs response was not a list of agent rows');
   const out = new Map();
+  // Usage on a row with no agent id cannot be attributed, so every agent's numbers may be short:
+  // the map is marked and no agent is paused on this read.
+  out.unattributed = false;
   for (const r of rows) {
     const id = typeof r?.agentId === 'string' ? r.agentId : typeof r?.agent_id === 'string' ? r.agent_id : null;
-    if (!id) continue;
+    if (!id) {
+      const any = [r?.inputTokens, r?.cachedInputTokens, r?.outputTokens, r?.costCents].some((v) => v !== undefined && v !== null && readCount(v) !== 0);
+      if (any) out.unattributed = true;
+      continue;
+    }
     const raw = [r.inputTokens, r.cachedInputTokens, r.outputTokens, r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents];
     const counts = raw.map(readCount);
     // Paperclip returns all four counts on every row, so a missing one means a changed or broken response:
@@ -134,6 +141,10 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
     const prev = state.trips?.[id];
     // Cooldown runs from the last delivered alert, so a failed alert is retried on the next pass.
     const last = Date.parse(prev?.alertedAt ?? '');
+    // A pause also starts the cooldown, so a failed alert can never lead to a second pause after Josh resumes the agent.
+    const pausedAt = Date.parse(prev?.pausedAt ?? '');
+    const recentPause = Number.isFinite(pausedAt) && nowMs - pausedAt < cfg.cooldownHours * HOUR;
+    if (recentPause) continue;
     const cooling = Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR;
     // In pause mode, a trip that was only flagged (report mode, a capped, failed or withheld pause) gets
     // a pause attempt inside the cooldown, with an update on the same alert instead of a new one.
@@ -141,7 +152,7 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
     if (cooling && !retry) continue;
     // Only an agent the roster describes in full (name and creation time) may be paused.
     const known = agents.has(id) && Number.isFinite(created) && typeof agent.name === 'string' && agent.name !== '' &&
-      !use.unreadable && !prior.unreadable;
+      !use.unreadable && !prior.unreadable && !short.unattributed && !base.unattributed;
     trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd, retry, known,
       alertIssueId: retry ? prev?.alertIssueId ?? null : null,
       usualTokens: Math.round(usualTokens), usualUsd, enoughHistory: enough, by: tokenTrip ? 'tokens' : 'spend' });
@@ -150,6 +161,10 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
 }
 
 const fmt = (n) => Math.round(n).toLocaleString('en-AU');
+
+// The fields alertText needs, kept with a pending alert so its text can be rebuilt if the outcome changes.
+const alertTrip = (t) => ({ name: t.name, tokens: t.tokens, usd: t.usd, usualTokens: t.usualTokens,
+  enoughHistory: t.enoughHistory, by: t.by });
 
 export function alertText(trip, action, cfg) {
   const title = `Runaway token stop: ${trip.name} ${action === 'paused' ? 'paused' : 'flagged'} (${fmt(trip.tokens)} tokens in ${cfg.windowMinutes} min)`;
@@ -250,12 +265,20 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   for (const [id, rec] of Object.entries(state.trips)) {
     if (!rec?.pendingAlert?.title) continue;
     if (estop().active) break;
+    // Re-check the outcome against the fresh roster: a pause whose reply was lost shows up here as paused.
+    let pending = rec.pendingAlert;
+    let action = rec.action;
+    if (agents.get(id)?.status === 'paused' && action !== 'paused' && pending.trip) {
+      action = 'paused';
+      const fresh = alertText(pending.trip, action, cfg);
+      pending = { ...pending, title: fresh.title, description: fresh.description };
+    }
     const r = await call('POST', `${companyPath}/issues`, {
-      title: rec.pendingAlert.title, description: rec.pendingAlert.description, status: 'todo', priority: 'high', projectId,
+      title: pending.title, description: pending.description, status: 'todo', priority: 'high', projectId,
       assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
     }).catch(() => ({ status: 0 }));
     if (r.status >= 200 && r.status < 300) {
-      state.trips[id] = { ...rec, pendingAlert: undefined, alertedAt: new Date(nowMs).toISOString(),
+      state.trips[id] = { ...rec, action, pendingAlert: undefined, alertedAt: new Date(nowMs).toISOString(),
         alertIssueId: typeof r.json?.id === 'string' ? r.json.id : null };
       changed = true;
     }
@@ -295,6 +318,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       }
     }
     const record = { ...prev, at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
+    if (action === 'paused') record.pausedAt = record.at;
     if (trip.retry && trip.alertIssueId) {
       // An alert already went out this cooldown: add the outcome to it instead of filing a second one.
       let alert = 'already sent';
@@ -314,7 +338,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (estop().active) {
       // Keep the alert so it is filed once ESTOP clears, even if the burst has left the window by then.
       const held = alertText(trip, action, cfg);
-      record.pendingAlert = { title: held.title, description: held.description };
+      record.pendingAlert = { title: held.title, description: held.description, trip: alertTrip(trip) };
       state.trips[trip.id] = record;
       changed = true;
       result.trips.push({ agent: trip.name, tokens: trip.tokens, action, alert: 'estop_hold' });
@@ -331,7 +355,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       record.alertIssueId = typeof alert.json?.id === 'string' ? alert.json.id : null;
       record.pendingAlert = undefined;
     } else {
-      record.pendingAlert = { title, description };
+      record.pendingAlert = { title, description, trip: alertTrip(trip) };
     }
     state.trips[trip.id] = record;
     changed = true;
