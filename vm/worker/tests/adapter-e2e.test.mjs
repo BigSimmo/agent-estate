@@ -203,7 +203,8 @@ test("adapter + Linux dispatcher: an ESTOP marker refuses before any network cal
 });
 
 test("adapter + Linux dispatcher: a run still going when ssh drops is reported as still running, never re-sent", linuxOnly, async () => {
-  await withFixture(`echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nexit 255`, async ({ env }) => {
+  await withFixture(`if grep -q '"mode":"health"' "$(dirname "$0")/ssh.stdin"; then echo '{"ok":true,"status":"ok"}'; exit 0; fi
+echo 'RUN_ACCEPTED:{"run_id":"${RUN_ID}","session_id":"s1"}'\nexit 255`, async ({ env }) => {
     const res = await run(env, "Summarise the open pull requests for the estate repo.");
     assert.notEqual(res.status, 0);
     assert.match(res.stdout + res.stderr, /still running|did not return a verified result|post_admission/i);
