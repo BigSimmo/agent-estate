@@ -145,6 +145,26 @@ Notion pages can be listed with `"repo": "notion"`, the 32-character page id as 
 
 Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
 
+### Apply and undo an archive
+
+`archive_execute.py` takes exact branches in `BigSimmo/agent-estate` and exact Paperclip issue UUIDs. It checks each live target against the 14-day inactivity rule. Its preview outputs eligible targets and the reason for each skip. Keep the plan and undo journal in operator-owned storage outside the checkout.
+
+```sh
+python3 -B registry/archive_execute.py preview --branch feature/example > "$state/f114-plan.json"
+python3 -B registry/archive_execute.py apply "$state/f114-plan.json" "$state/f114-undo.jsonl"
+python3 -B registry/archive_execute.py undo "$state/f114-undo.jsonl"
+```
+
+For Paperclip, supply `--company COMPANY_UUID` before the subcommand in each invocation, and use `preview --task ISSUE_UUID`. Use the existing guarded HTTPS `PAPERCLIP_API_URL` and an authorized `PAPERCLIP_API_KEY` that resolves to the intended board user. This archives the task in that user's inbox and preserves its status and record. New issue activity can resurface it. GitHub uses the existing `GH_TOKEN` (or `GITHUB_TOKEN`) for API reads and ref creation, and the host's existing Git authentication for branch removal. An unreadable or unavailable ESTOP marker directory blocks writes. Set `PAPERCLIP_ESTOP_FILE` to the host's existing marker if it differs from `/var/lib/paperclip-control/ESTOP`.
+
+Apply checks the saved target again and flushes an undo record before issuing each write. A branch receives a verified `f114-archive/` backup tag at its exact tip before removal. A server-side Git lease prevents removing a moved tip. Undo recreates the branch only if the name is still available and the tag matches. Keep the backup tags for the required recovery window.
+
+Paperclip's inbox API has no conditional write. The runner rereads the issue and its activity after archiving and reverses its own archive if it detects a concurrent change. Undo checks the archived timestamp before unarchiving. If a Paperclip write loses its response, reconcile the inbox state before retrying or unarchiving. The journal retains the intent and the runner refuses to remove an archive with an uncertain receipt. Keep restored targets out of future apply plans while they need to remain visible.
+
+The weekly report continues to run with read-only credentials. The execution command can be invoked separately with a reviewed target list and existing write credentials. This runner adds no live schedule.
+
+Focused checks from `registry/`: `python3 -B -m unittest test_archive_candidates test_archive_execute`.
+
 ## One source of truth checker (plan F87)
 
 `python3 registry/fact_check.py [--root DIR] [--config registry/facts.json] [--strict]` checks that a changeable fact is stated in one owning file and that other docs agree with it. `facts.json` lists each fact: `id`, `owner` (the file that owns it), `regexes` (capture group 1 is the value) and optional `owner_regexes` when the owner words it differently. Seeded facts: morning brief time, quiet hours, agent-estate default branch, PC global job limit default.
