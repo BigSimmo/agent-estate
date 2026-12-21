@@ -45,6 +45,8 @@ test('contract: guarded PC proof accepts quoted arguments in both consumers', ()
   const invalid = [
     proof.replace('exit_code=0', 'exit_code=1'),
     proof.replace('.txt"\'', '.txt"'),
+    String.raw`[PROOF] command=/opt/data/bin/pc "unterminated\" exit_code=0 scope=assignment`,
+    String.raw`[PROOF] command=/opt/data/bin/pc 'quoted arg'\ exit_code=0 scope=assignment`,
     proof.replace('pc challenge.txt', 'pc exit_code=0 challenge.txt'),
     proof.replace('/opt/data/bin/pc', 'dispatch-cloud.ps1'),
     proof.replace('/opt/data/bin/pc', '"dispatch-cloud.ps1"'),
