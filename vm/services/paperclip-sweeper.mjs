@@ -1315,7 +1315,16 @@ function resolveRota(rota, agentsById) {
 /** True when the agent cannot take a review: paused/error/terminated, or its newest run hit a usage limit that has not reset. */
 function reviewerOutOfUsage(agent, latestRun, nowMs) {
   if (REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
-  return Boolean(latestRun) && decideUsageRetry(latestRun, null, nowMs, agent?.name) === 'waiting';
+  if (!latestRun) return false;
+  // Typed Claude quota failures are left to Paperclip for retries, but the agent is still out of usage meanwhile:
+  // read them without the claude-cli carve-out, and assume an hour when no reset time is given.
+  if (latestRun.status === 'failed' && latestRun.errorCode === 'provider_quota') {
+    const verdict = decideUsageRetry(latestRun, null, nowMs, undefined);
+    if (verdict) return verdict === 'waiting';
+    const failedAt = Date.parse(latestRun.finishedAt || latestRun.updatedAt || latestRun.createdAt || '');
+    return !Number.isFinite(failedAt) || nowMs - failedAt < HOUR_MS;
+  }
+  return decideUsageRetry(latestRun, null, nowMs, agent?.name) === 'waiting';
 }
 
 function reviewPolicyReplacing(issue, oldReviewerId, reviewer) {
@@ -1557,6 +1566,11 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
         lastWhy = result; // busy or out_of_usage: try the next agent in the rota
       }
       if (placed) continue;
+      // Every remaining candidate was busy or out of usage: once the round is old enough, start a new one so
+      // reviewers asked earlier are tried again on the next sweep.
+      if (candidates.length && !dry && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
+        entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null;
+      }
       // Nobody left: report, and escalate once per day per issue through the existing alert path.
       rr.noReviewer.push({ issueId: issue.id, identifier, reason: lastWhy, rotaExhausted: !candidates.length });
       // Report mode and dry runs only report; they never send an alert.

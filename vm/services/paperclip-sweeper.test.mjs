@@ -3436,3 +3436,25 @@ test('review router: return-assignee who is also the staged reviewer is replaced
   const again = await r.sweep(30 * RR_MIN);
   assert.deepEqual(again.reviewRouter.accepted, []);
 });
+
+test('review router: a typed claude-cli quota failure counts as out of usage, not as acting', async (t) => {
+  const quota = { id: 'run-pq', agentId: 'id-claude-cli', status: 'failed', errorCode: 'provider_quota', error: 'quota',
+    finishedAt: '2026-12-12T05:10:00Z', issueId: 'other' };
+  const common = { issue: rrIssue(), state: {}, nowMs: at('05:20:00'), dryRun: true, latestRunByAgent: new Map([['id-claude-cli', quota]]) };
+  assert.equal(await askReviewer({ reviewer: rrAgent('claude-cli'), ...common }), 'out_of_usage');
+  assert.notEqual(await askReviewer({ reviewer: rrAgent('claude-cli'), ...common, nowMs: at('06:20:00') }), 'out_of_usage');
+});
+
+test('review router: a new round starts when the only unasked agents are unavailable', async (t) => {
+  const agents = rrAgents();
+  const m = await routerSweep(t, { agents, routerOptions: { reviewRota: 'hermes-cloud,claude-cli,antigravity' } });
+  await m.sweep();
+  await m.sweep(31 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli');
+  agents.find((a) => a.id === 'id-antigravity').status = 'paused';
+  await m.sweep(62 * RR_MIN); // antigravity is unasked but paused
+  const patches = m.patches().length;
+  await m.sweep(6 * 60 * RR_MIN + RR_MIN); // round reset
+  await m.sweep(6 * 60 * RR_MIN + 2 * RR_MIN);
+  assert.ok(m.patches().length > patches, 'a reviewer asked earlier is tried again');
+});
