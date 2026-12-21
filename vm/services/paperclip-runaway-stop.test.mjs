@@ -329,3 +329,20 @@ test('Codex P2 (round 3): a failed update comment is kept and retried on later p
   assert.equal(later.calls.filter((c) => c.path === '/api/issues/issue-1/comments').length, 1);
   assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingComment, undefined);
 });
+
+test('Codex P2 (round 4): switching report to pause pauses a flagged agent inside the cooldown without a second alert', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const stateFile = join(dir, 's.json');
+  const burst = { short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER };
+  const report = fakePaperclip(burst);
+  const r1 = await runOnce({ env: ENV, fetcher: report.fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  assert.equal(r1.trips[0].action, 'flagged');
+  const paused = fakePaperclip(burst);
+  const r2 = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: paused.fetcher,
+    nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r2.trips[0].action, 'paused');
+  assert.equal(paused.calls.filter((c) => c.path.endsWith('/pause')).length, 1);
+  assert.equal(paused.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
+});
+  assert.equal(r3.trips[0].action, 'flagged');
+});
