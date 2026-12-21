@@ -592,6 +592,11 @@ export class PaperclipCloudWorker {
       this.unresolvedCompletions += 1;
       return { ...outcome, status: "completion_unresolved" };
     }
+    // The sidecar acknowledged this completion although Paperclip had already cancelled the run (the run's own
+    // terminal write closed the task first). The work is done; say so, because the board shows the run cancelled.
+    if (receipt.lateAfterCancel === true) {
+      this.logFn(`[cloud-worker] Lease ${leaseId}: completion accepted after Paperclip cancelled the run (the task was already closed by this run)`);
+    }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
       status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",

@@ -3618,3 +3618,17 @@ test('review router report mode posts no review-request comments and does not fl
   assert.equal(report.reviewRouter.asked[0].to, 'hermes-cloud');
   assert.deepEqual(report.reviewRouter.failures, []);
 });
+
+test('reviewRouterLog: ids-only summary for the sweep log line (JOSA-1582)', async () => {
+  const { reviewRouterLog } = await import('./paperclip-sweeper.mjs');
+  assert.equal(reviewRouterLog(undefined), undefined);
+  const out = reviewRouterLog({
+    mode: 'report', rota: ['codex', 'grokbot'], pending: ['JOSA-1'], accepted: ['JOSA-2'],
+    asked: [{ issueId: 'i3', identifier: 'JOSA-3', to: 'codex', title: 'secret title' }],
+    reassigned: [], noReviewer: [{ issueId: 'i4', identifier: 'JOSA-4', reason: 'none' }],
+    skipped: [{ issueId: 'i5', reason: 'author_unknown' }], failures: [{ reason: 'x' }],
+  });
+  assert.deepEqual(out, { mode: 'report', rota: ['codex', 'grokbot'], pending: ['JOSA-1'], accepted: ['JOSA-2'],
+    asked: ['JOSA-3'], reassigned: [], noReviewer: ['JOSA-4'], skipped: ['i5:author_unknown'], failures: 1 });
+  assert.ok(!JSON.stringify(out).includes('secret title'));
+});
