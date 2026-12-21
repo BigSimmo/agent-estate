@@ -1,0 +1,10 @@
+[Unit]
+Description=Check agent token rates every 5 minutes (F128 runaway token stop)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

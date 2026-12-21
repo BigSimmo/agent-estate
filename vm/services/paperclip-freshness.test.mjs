@@ -387,3 +387,33 @@ test('replanning cannot discard list dependencies or accept a different closed i
     assert.ok(!api.calls.some(([method]) => method === 'PATCH'));
   }
 });
+
+test('with the review router on, freshness never adds a review stage; human-only issue policy is respected', () => {
+  const routed = (issues) => planFreshness({ issues, agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'on' });
+  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null, description: 'https://github.com/example/repo/pull/2' })]), []);
+  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null, kvLabels: { reviewer: 'claude-cli' } })]), []);
+  const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    description: 'PR: https://github.com/example/repo/pull/1',
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  // Without a PR link or reviewer label the router cannot see it, so the old stage-adding path still runs.
+  const [old] = routed([{ ...blocked, description: '' }]);
+  assert.equal(old.kind, 'review_path');
+  assert.ok(old.patch.executionPolicy?.stages?.some((st) => st.type === 'review'));
+  const [a] = routed([blocked]);
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.patch.status, 'in_review');
+  assert.equal(a.patch.executionPolicy, undefined);
+  const [rep] = planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' });
+  assert.equal(rep.reportOnly, 'review_router_report');
+  assert.deepEqual(rep.patch, {});
+  const [stop] = planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'on', estopActive: true });
+  assert.equal(stop.reportOnly, 'estop_active');
+  assert.deepEqual(stop.patch, {});
+  assert.deepEqual(routed([{ ...blocked, kvLabels: { needs: 'josh' } }]), []);
+  assert.deepEqual(routed([{ ...blocked, visibility: 'private' }]), []);
+  // Report mode holds the legacy stage-adding path as well (no PR link, no reviewer label).
+  const [legacy] = planFreshness({ issues: [{ ...blocked, description: '' }], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' });
+  assert.equal(legacy.reportOnly, 'review_router_report');
+  assert.deepEqual(legacy.patch, {});
+  assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
+});
