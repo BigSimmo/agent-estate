@@ -2258,6 +2258,16 @@ test('queued hold: a failed fresh comment read blocks writes and is shared with 
   assert.deepEqual(writes(), []);
 });
 
+test('queued hold: a fresh comment with unknown authorship prevents cancellation', async (t) => {
+  let reads = 0;
+  const { options, writes } = await queuedSweep(t, { extraRoutes: {
+    '/api/issues/Q1/comments': () => ++reads === 1 ? [boardNote] : [boardNote, { body: 'Please run this now.' }],
+  } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'comments_unavailable' }]);
+  assert.deepEqual(writes(), []);
+});
+
 test('queued hold: partial or unreadable run history prevents cancellation', async (t) => {
   for (const [initial, fresh, reason] of [
     [{ runs: [qhRun()], hasMore: true }, null, 'runs_unavailable'],

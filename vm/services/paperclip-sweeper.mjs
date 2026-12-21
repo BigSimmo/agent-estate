@@ -819,7 +819,10 @@ function boardTakeoverHold(response) {
   if (!comments || comments.some(c => !c || typeof c !== 'object' || Array.isArray(c))) {
     return 'comments_unavailable';
   }
-  const board = comments.filter(c => !c.deletedAt && c.authorUserId && !c.authorAgentId && !c.derivedAuthorAgentId);
+  const board = comments.filter(c => !c.deletedAt && c.authorType !== 'system' && !c.authorAgentId && !c.derivedAuthorAgentId);
+  if (board.some(c => typeof c.authorUserId !== 'string' || !c.authorUserId.trim())) {
+    return 'comments_unavailable';
+  }
   if (board.some(c => !Number.isFinite(Date.parse(c.createdAt)) || typeof c.body !== 'string')) {
     return 'board_followup_unclear';
   }
