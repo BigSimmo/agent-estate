@@ -39,7 +39,6 @@ test('low risk: no self-review, stale, wrong agent, no AUTHOR-AGENT or untrusted
   fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD.slice(0, 12)}\nREVIEWER: agent-one`)] });
   fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-two`)] });
   fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD} if ok\nREVIEWER: agent-one`)] });
   fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { author_association: 'NONE' })] });
   fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { user: { login: 'someone-else', type: 'User' } })] });
   fail({ comments: [SELF], pr: pr('summary only') });
@@ -321,6 +320,35 @@ test('RISK: high in the body or a trusted comment makes a plain PR need review',
   // Untrusted or quoted markers do not count.
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('> RISK: high')], reviews: [], config }).state, 'success');
+});
+
+test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insensitively with trailing text', () => {
+  const lowerAuthor = pr('author-agent: agent-one (cloud)\nsummary');
+  const lowerSelf = comment(`self-review: pass ${HEAD} looks good\nreviewer: agent-one (author)`);
+  assert.equal(evaluate({ pr: lowerAuthor, files: PLAIN, comments: [lowerSelf], reviews: [], config }).state, 'success');
+  const mixedSelf = comment(`Self-Review: PASS ${HEAD} after local tests\nReviewer: Agent-One`);
+  assert.equal(run({ files: PLAIN, comments: [mixedSelf] }).state, 'success');
+  const approveTrail = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent cloud subagent)`);
+  assert.equal(run({ comments: [approveTrail] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nreviewer: agent-two`)] }).state, 'success');
+  const flagged = pr('AUTHOR-AGENT: agent-one\nrisk: HIGH because hooks\nsummary');
+  assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [SELF], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('Risk: high — live reassignment')], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [approveTrail], reviews: [], config }).state, 'success');
+});
+
+test('conditional REVIEW: APPROVE and CHANGES still block after marker parsing is loosened', () => {
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} if tests pass\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent)`, { updated_at: '2026-12-21T01:00:00Z' });
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three`, { updated_at: '2026-12-21T02:00:00Z' });
+  assert.equal(run({ comments: [ok, changes] }).state, 'failure');
+  const laterSelf = { ...comment(`self-review: pass ${HEAD}\nreviewer: agent-one`), updated_at: '2026-12-21T03:00:00Z' };
+  assert.equal(run({ files: PLAIN, comments: [changes, laterSelf] }).state, 'failure');
+  const indented = comment(`REVIEW: APPROVE ${HEAD}\n    REVIEWER: agent-two`);
+  assert.equal(run({ comments: [indented] }).state, 'failure');
 });
 
 test('exempt bot: low-risk PR passes without self-review, but a trusted CHANGES still holds it', () => {
