@@ -3655,6 +3655,35 @@ test('review router: a failed escalation flag retry stays on that issue and late
   assert.ok(mock.requests.some(([, url]) => url.startsWith('/api/issues/rv-2')), JSON.stringify(mock.requests));
 });
 
+test('review router: ESTOP after a failed comment POST records the miss so a later sweep can flag', async (t) => {
+  let posts = 0;
+  let estopFile = null;
+  const m = await routerSweep(t, {
+    onCommentPost: () => {
+      posts += 1;
+      if (estopFile) writeFileSync(estopFile, 'ESTOP');
+      return { statusCode: 503 };
+    },
+  });
+  estopFile = m.estopFile;
+  const first = await m.sweep();
+  assert.equal(posts, 1);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.ok(first.reviewRouter.failures.some((f) => f.reason === 'estop_active'), JSON.stringify(first.reviewRouter.failures));
+  const stopped = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(stopped.reviewRouter['rv-1'].commentFailed, m.options.nowMs);
+  assert.equal(stopped.reviewRouter['rv-1'].commentFlagged, undefined);
+  rmSync(m.estopFile);
+  const second = await m.sweep(RR_MIN);
+  assert.equal(posts, 1);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.deepEqual(second.reviewRouter.failures, []);
+  const recovered = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(recovered.reviewRouter['rv-1'].commentFlagged, true);
+});
+
 test('review router: ESTOP raised during the flag re-read stops the needs=josh PATCH', async (t) => {
   let posts = 0;
   let estopFile = null;

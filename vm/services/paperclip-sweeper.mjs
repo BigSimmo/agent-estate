@@ -1488,14 +1488,25 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const body = previousReviewer
     ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
     : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
-  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const noteMissedComment = () => {
+    // Assignment is already recorded; keep the miss so a later sweep can flag once writes are allowed.
+    entry.commentFailed = nowMs;
+    delete entry.commentFlagged;
+  };
+  if (readEstop(estopFile).active) {
+    noteMissedComment();
+    throw new Error('estop_active');
+  }
   const commentBody = `${body}${prLink ? ` PR: ${prLink}` : ''}`;
   const commentPosted = (res) => Boolean(res && res.statusCode >= 200 && res.statusCode < 300);
   const postReviewComment = () => call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
   let posted = await postReviewComment();
   if (!commentPosted(posted)) {
     // One retry: a transient comment POST must not leave the reviewer unnotified.
-    if (readEstop(estopFile).active) throw new Error('estop_active');
+    if (readEstop(estopFile).active) {
+      noteMissedComment();
+      throw new Error('estop_active');
+    }
     posted = await postReviewComment();
   }
   if (commentPosted(posted)) {
@@ -1503,8 +1514,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
     delete entry.commentFlagged;
     return 'pending';
   }
-  entry.commentFailed = nowMs;
-  delete entry.commentFlagged; // a new missed request needs its own flag delivery
+  noteMissedComment(); // a new missed request needs its own flag delivery
   // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
   await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
   entry.commentFlagged = true;
