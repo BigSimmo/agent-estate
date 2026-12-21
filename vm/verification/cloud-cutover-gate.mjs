@@ -128,15 +128,28 @@ const rows = (j, key) => (Array.isArray(j) ? j : Array.isArray(j?.[key]) ? j[key
 // VM). A probe counts if a line names its identifier, the same seat as worker, a good outcome, and a time no earlier
 // than the probe's creation. Unreadable file or no such line -> false (fail closed).
 const TELEMETRY_OK = new Set(["ok", "result_received"]);
+// Strict UTC ISO time (as Paperclip and the worker write it): impossible dates (2026-02-30), numbers, overflow -> null.
+const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/;
+export function strictIsoMs(v) {
+  if (typeof v !== "string") return null;
+  const m = ISO_UTC.exec(v);
+  if (!m) return null;
+  const n = Date.parse(v);
+  if (!Number.isFinite(n)) return null;
+  const d = new Date(n);
+  if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() + 1 !== +m[2] || d.getUTCDate() !== +m[3] ||
+    d.getUTCHours() !== +m[4] || d.getUTCMinutes() !== +m[5] || d.getUTCSeconds() !== +m[6]) return null;
+  return n;
+}
 export function cloudTelemetryMatch(text, { identifier, seat, createdAt }) {
   if (typeof text !== "string" || !identifier || !seat) return false;
-  const since = toMs(createdAt);
+  const since = strictIsoMs(createdAt);
   if (since == null) return false; // no probe creation time, no way to tie a log line to this probe
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (r?.issue !== identifier || r?.worker !== seat || !TELEMETRY_OK.has(r?.outcome)) continue;
-    const at = toMs(r?.ts);
+    const at = strictIsoMs(r?.ts);
     if (at == null || at < since) continue;
     return true;
   }
@@ -352,11 +365,19 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       if (!e.origin && !sidecarCloud && flags.telemetryFile && flags.sidecarUrl && !e.ranOnPc) {
         // The adapter writes its log line after it marks the issue done (and after a completion readback), so a
         // missing line is retried until the probe deadline before it counts as a fail.
+        // The sidecar is re-checked on every retry and once more before the log is accepted, so a PC claim (or a
+        // stale cloud poll) that appears while waiting still aborts the gate (Hermes Cloud review JOSA-1501).
+        watchedProbes = new Set([e]); // keep recording leases on this probe while we wait
         for (;;) {
+          await checkSidecar();
           try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); e.telemetryError = undefined; }
           catch (err) { e.telemetryError = redact(err.message); }
           if (telemetryCloud || now() >= deadline) break;
           await sleep(Math.min(5000, Math.max(0, deadline - now())) || 10);
+        }
+        if (telemetryCloud) {
+          await checkSidecar();
+          if (e.ranOnPc) telemetryCloud = false;
         }
       }
       e.checks.origin = Boolean(e.origin) || sidecarCloud || telemetryCloud;

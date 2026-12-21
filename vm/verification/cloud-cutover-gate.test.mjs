@@ -1,5 +1,5 @@
 import { test, before, after } from "node:test";
-import { runGate, parseArgs, PROBE_DESCRIPTION, cloudTelemetryMatch } from "./cloud-cutover-gate.mjs";
+import { runGate, parseArgs, PROBE_DESCRIPTION, cloudTelemetryMatch, strictIsoMs } from "./cloud-cutover-gate.mjs";
 import { assignmentEvidencePlan, assignmentCompletionEvidence } from "../services/paperclip-completion-evidence.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -449,6 +449,13 @@ test("cloudTelemetryMatch needs identifier, seat, good outcome and a time after 
   assert.equal(cloudTelemetryMatch(line({}), { ...p, identifier: null }), false);
   assert.equal(cloudTelemetryMatch(line({}), { ...p, createdAt: null }), false); // Hermes Cloud review JOSA-1500
   assert.equal(cloudTelemetryMatch(line({ ts: undefined }), p), false);
+  // Hermes Cloud review JOSA-1501: impossible dates, numbers and overflow never match.
+  assert.equal(cloudTelemetryMatch(line({ ts: "2026-02-30T18:30:27Z" }), p), false);
+  assert.equal(cloudTelemetryMatch(line({ ts: 1e999 }), p), false);
+  assert.equal(cloudTelemetryMatch(line({ ts: 1797791427 }), p), false);
+  assert.equal(cloudTelemetryMatch(line({}), { ...p, createdAt: "2026-13-01T00:00:00Z" }), false);
+  assert.equal(strictIsoMs("2026-12-20T18:30:27.123Z"), Date.parse("2026-12-20T18:30:27.123Z"));
+  assert.equal(strictIsoMs("+275760-09-13T00:00:00.000Z"), null);
 });
 
 test("a cloud lease listed before a PC lease on the same probe still fails (Hermes Cloud review JOSA-1500)", async () => {
@@ -462,6 +469,23 @@ test("a cloud lease listed before a PC lease on the same probe still fails (Herm
   activeLeaseListOverride = null;
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stdout, /leased to the PC worker profile/);
+});
+
+test("a PC claim that appears while waiting for the worker log still fails the gate (Hermes Cloud review JOSA-1501)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-tel2-"));
+  const tel = join(dir, "bridge-telemetry.jsonl");
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`, "--poll-sec", "1", "--worker-telemetry-file", tel];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  resetFixture({ exposeOrigin: false, leaseProfile: "cloud", doneAfterMs: 0 });
+  activeLeaseOverride = () => null;
+  const write = () => writeFileSync(tel, [...issues.values()].map((i) => JSON.stringify({
+    ts: new Date().toISOString(), issue: i.identifier, worker: i.title.includes("openclaw") ? "openclaw-cloud" : "hermes-cloud",
+    outcome: "ok" })).join("\n") + "\n");
+  cfg.onCreate = () => { setTimeout(() => { cfg.pcClaims = true; }, 1500); setTimeout(write, 7000); };
+  const r = await run(args, env);
+  activeLeaseOverride = null; cfg.onCreate = undefined;
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout + r.stderr, /pcClaimsCloudAgents/);
 });
 
 test("SIGTERM writes a partial report naming live probes", async () => {
