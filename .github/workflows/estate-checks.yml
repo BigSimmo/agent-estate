@@ -41,6 +41,8 @@ jobs:
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
+      - name: Run the runaway token stop tests (synthetic, no network)
+        run: node --test vm/services/paperclip-runaway-stop.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py

@@ -326,3 +326,89 @@ test('exempt bot: low-risk PR passes without self-review, but a trusted CHANGES 
   const formal = [{ state: 'CHANGES_REQUESTED', author_association: 'OWNER', user: { login: 'reviewer' }, submitted_at: '2026-12-21T01:00:00Z', commit_id: HEAD }];
   assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: formal, config: { ...cfg, scope: 'all' } }).state, 'failure');
 });
+
+// Two levels (Josh, 21 Dec 2026 18:02 AWST).
+const codexState = ({ commit = HEAD, unresolved = false, status = 'completed', login = 'chatgpt-codex-connector[bot]', type = 'Bot', sec = null, when = '2026-12-21T10:00:00Z' } = {}) => ({
+  body: `<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ${JSON.stringify({
+    code_review: { commit_sha: commit, has_any_findings: unresolved, has_unresolved_findings: unresolved, status },
+    security_review: sec || { commit_sha: null, has_any_findings: null, has_unresolved_findings: null, status: null },
+  })} -->\n`,
+  author_association: 'NONE', user: { login, type }, updated_at: when,
+});
+const MID = ['docs/readme.md', '.github/workflows/estate-checks.yml', 'AGENTS.md'];
+test('middle level: clean Codex review of the head + self-review passes; either alone fails', () => {
+  const ok = evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config });
+  assert.equal(ok.state, 'success');
+  assert.match(ok.description, /clean automatic Codex review/);
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [codexState()], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF], reviews: [], config }).state, 'failure');
+});
+test('middle level: stale, findings, running, impostor, non-Bot, security findings, later finding state all fail', () => {
+  for (const c of [codexState({ commit: OLD }), codexState({ unresolved: true }), codexState({ status: 'running' }),
+    codexState({ login: 'chatgpt-codex-connector' }), codexState({ type: 'User' }),
+    codexState({ sec: { commit_sha: HEAD, has_unresolved_findings: true, status: 'completed' } })]) {
+    assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, c], reviews: [], config }).state, 'failure', c.body.slice(-160));
+  }
+  const later = codexState({ unresolved: true, when: '2026-12-21T11:00:00Z' });
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), later], reviews: [], config }).state, 'failure');
+});
+test('middle level: a trusted CHANGES holds even with a clean Codex review', () => {
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T09:00:00Z' });
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [changes, SELF, codexState()], reviews: [], config }).state, 'failure');
+});
+test('top level never passes on the Codex bot; any other agent approval does; RISK: top lifts a PR', () => {
+  for (const f of ['vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
+    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/scripts/deploy-sidecar.sh', 'pc/estop/stop.ps1',
+    'pc/scripts/rotate-token.mjs', 'pc/keys/a.json']) {
+    assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+    const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: any-agent`);
+    assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [approve], reviews: [], config }).state, 'success', f);
+  }
+  const topPr = pr('AUTHOR-AGENT: agent-one\nRISK: top\n');
+  assert.equal(evaluate({ pr: topPr, files: MID, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
+});
+test('RISK: top or a top path outside the guard list is never low risk', () => {
+  const topPr = pr('AUTHOR-AGENT: agent-one\nRISK: top\n');
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
+  for (const f of ['docs/install-notes.md', 'notes/release-plan.md']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});
+test('Codex state: running security review, malformed JSON and an earlier quoted clean marker do not count', () => {
+  const running = codexState({ sec: { commit_sha: HEAD, has_unresolved_findings: false, status: 'running' } });
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, running], reviews: [], config }).state, 'failure');
+  const bad = { ...codexState(), body: '<!-- codex-review-state:v1 {"code_review": "x"} -->' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, bad], reviews: [], config }).state, 'failure');
+  const two = { ...codexState(), body: codexState().body + codexState({ unresolved: true }).body };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, two], reviews: [], config }).state, 'failure');
+});
+test('top level matches underscore names and emergency/hard-stop files', () => {
+  for (const f of ['hermes-pc-control/owner_approval.py', 'vm/guard_proxy.mjs', 'pc/emergency_stop_holds.py', 'pc/hooks/hardstops.mjs', 'pc/pc-shell-gate.mjs', 'pc/shared-guard-adapter.mjs']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});
+test('approval enforcement is top level; a newer unreadable bot state beats an older clean one', () => {
+  for (const f of ['approval_record.py', 'hermes-pc-control/_approve-cloud.py', 'pc/protect-ward-flow.mjs', 'pc/memory-guard.mjs']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+  const newerBad = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {not json} -->' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), newerBad], reviews: [], config }).state, 'failure');
+});
+test('hook code is top level; a malformed newest marker fails closed', () => {
+  for (const f of ['pc/hooks/pre-tool.mjs', '.githooks/pre-push', 'servers/workers/shared/guard.ts']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+  const broken = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {"code_review": -->' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), broken], reviews: [], config }).state, 'failure');
+});
+test('cloud intake is top level; a truncated newest marker (no closing delimiter) fails closed', () => {
+  assert.equal(evaluate({ pr: pr(), files: ['cloud-intake.mjs'], comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
+  const cut = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {"code_review": {"commit_sha"' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), cut], reviews: [], config }).state, 'failure');
+  const tail = { ...codexState(), body: codexState().body + '\n<!-- codex-review-state:v1 {"code_review"' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, tail], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config }).state, 'success');
+});

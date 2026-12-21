@@ -1,0 +1,10 @@
+[Unit]
+Description=Re-offer missed or stalled Dot tasks every 3 minutes
+
+[Timer]
+OnBootSec=120
+OnUnitInactiveSec=180
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target

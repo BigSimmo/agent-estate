@@ -1,0 +1,5 @@
+[Unit]
+Description=Keep Dot's Paperclip event subscriptions alive (server-side auto-renewal)
+[Service]
+Type=oneshot
+ExecStart=/opt/paperclip/services/dot-subscription-keepalive.sh
