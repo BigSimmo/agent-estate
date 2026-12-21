@@ -93,6 +93,11 @@ function switchOn(value) {
   return !['0', 'off', 'false', 'no'].includes(String(value ?? '').trim().toLowerCase());
 }
 
+// Opt-in switch: on only when set to 1/on/true/yes.
+function switchOnExplicit(value) {
+  return ['1', 'on', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase());
+}
+
 // G31 (josh, 19 Dec 2026): an agent may reopen a cancelled/done issue when the request carries a reason.
 // Only explicit fields count: a run report's ordinary `comment` must not reopen an issue (JOSA-804).
 const REOPEN_REASON_FIELDS = ['reason', 'reopenReason'];
@@ -479,7 +484,10 @@ export function createGuardProxyServer(userOptions = {}) {
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
     // PAPERCLIP_GUARD_AGENT_REOPEN=0 restores board-only reopening of cancelled/done issues.
-    agentReopen: userOptions.agentReopen ?? switchOn(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
+    // G31 agent reopen is OFF unless PAPERCLIP_GUARD_AGENT_REOPEN=1 (Codex review of PR 293): Paperclip has no
+    // conditional status write, so the owner-decision check cannot be made atomic with the reopen. The re-read
+    // and after-write repair below narrow the race but do not close it.
+    agentReopen: userOptions.agentReopen ?? switchOnExplicit(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
     // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
     uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',

@@ -1138,7 +1138,7 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   t.mock.method(console, 'warn', () => {});
   t.mock.method(console, 'log', () => {});
   const make = async (extra = {}) => {
-    const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null, ...extra });
+    const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null, agentReopen: true, ...extra });
     await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
     t.after(() => proxy.close());
     return (body) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/issue`, {
@@ -1146,6 +1146,10 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
     });
   };
   const send = await make();
+  // Off by default: without PAPERCLIP_GUARD_AGENT_REOPEN=1 an agent cannot reopen, even with a reason.
+  const byDefault = await make({ agentReopen: undefined });
+  assert.equal((await byDefault({ status: 'in_progress', reason: 'Tests failed' })).status, 409);
+  assert.equal(writes.length, 0);
   assert.equal((await send({ status: 'in_progress' })).status, 409, 'no reason');
   assert.equal((await send({ status: 'in_progress', reason: '   ' })).status, 409, 'blank reason');
   { const r = await send({ status: 'in_progress', reason: 'Tests failed after merge' }); assert.equal(r.status, 200, await r.clone().text()); }
