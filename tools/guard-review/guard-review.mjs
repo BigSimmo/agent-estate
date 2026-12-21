@@ -342,7 +342,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
   if (override && !cutoff) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
-  if (!topLevel && !all && !cutoff && head.some((h) => codexClean(comments, h)) && selfReviewed(comments, head, author, authorAgent)) {
+  // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
+  if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
     return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
   }
   const why = authorAgent

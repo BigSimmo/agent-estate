@@ -489,3 +489,10 @@ test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candid
   const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
   assert.deepEqual(got, [OLD]);
 });
+test('carry-over never applies to a Codex state (security review is per head)', () => {
+  const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
+    author_association: 'NONE', user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' } };
+  const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
+  const r = run({ files: GUARD, comments: [codexOld, selfOld], sameDiff: [OLD] });
+  assert.equal(r.state, 'failure');
+});
