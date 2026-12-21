@@ -14,6 +14,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 - **Never commit secrets, keys, tokens, runtime state, logs, databases, backups, or patient-identifiable data (PHI).**
 - Respect the private-infrastructure import exclusions listed in `README.md`; do not import excluded host-specific scripts unless explicitly approved.
 - `vm/services/paperclip-guard-proxy.mjs`, `vm/services/paperclip-phi.mjs` and other guard or hardstop files (Lane 2) merge like any other PR once checks pass and an independent reviewer approves (josh, 19 Dec 2026 09:55 AWST: "agents can merge any PR and deploy without asking me. Keep main pushes blocked."). Never weaken the patient-detail (PHI) checks.
+- **Risk-based review (josh, 21 Dec 2026: "only require a review for high risk PRs to prevent this backlog").** Only high-risk PRs need an independent non-author `REVIEW: APPROVE <exact head sha>`: guards, hooks, ESTOP, the patient filter or privacy, clinical, keys or secrets, approvals, deploy and install paths, workflows and this file. `tools/guard-review/guard-review.config.json` holds the list and the `guard-review` check enforces it. Every other PR merges on green checks and resolved threads after the author comments `SELF-REVIEW: PASS <full head sha>`; do not request or wait for outside review of a low-risk PR.
 - After installing any guard proxy change, run the sign-in check in `docs/guard-proxy-install.md`; undo the install if it fails.
 
 ## Git and verification
