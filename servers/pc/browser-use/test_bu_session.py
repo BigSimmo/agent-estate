@@ -1687,10 +1687,12 @@ class FillCodeTests(unittest.TestCase):
         for host in ("outlook.office.com", "outlook.office365.com", "login.microsoftonline.com",
                      "login.live.com", "account.microsoft.com", "portal.office.com",
                      "contoso.sharepoint.com", "contoso-my.sharepoint.com", "eu.outlook.office.com",
-                     "tenant.login.microsoftonline.com"):
+                     "tenant.login.microsoftonline.com", "login.microsoft.com", "login.windows.net",
+                     "myaccount.microsoft.com", "tenant.login.windows.net"):
             with self.subTest(host=host):
                 self.assertTrue(bu_session._is_code_sensitive_host(host))
-        for host in ("example.com", "github.com"):
+        for host in ("example.com", "github.com", "outlook.office.com.evil.com", "evilsharepoint.com",
+                     "sharepoint.com.attacker.net", "notoutlook.office.com"):
             with self.subTest(host=host):
                 self.assertFalse(bu_session._is_code_sensitive_host(host))
 
