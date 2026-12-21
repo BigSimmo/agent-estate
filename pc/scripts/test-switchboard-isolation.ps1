@@ -11,7 +11,7 @@ foreach ($priority in 7,6) {
 $rejected = $false
 try { Set-ProbePriority @{Priority=2} } catch { $rejected = $true }
 Assert-TrialTest $rejected 'Unexpected elevated priority accepted'
-Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.mjs").Hash -ceq $ProbeDigest) 'Unpinned source'
+Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.cs").Hash -ceq 'E92646E7D9EDE5028D8334AF169E24C1CB7D73420F08F1D8BDEE155DF5215FB7') 'Unpinned source'
 $good = New-TrialAcl -Reader $ids[0]
 $expected = $good.GetSecurityDescriptorSddlForm('Owner,Access')
 $good.SetSecurityDescriptorSddlForm($expected.Replace('D:P(', 'D:PAI('))
@@ -45,11 +45,13 @@ Assert-TrialTest (!(Test-TrialIdentity $ids[1] @($ids[0],$ids[1]))) 'Multiple ta
 Assert-TrialTest (!(Test-TrialIdentity $ids[0] @('S-1-5-19'))) 'Shared service identity accepted'
 foreach ($i in 0..2) {
     $s = New-TrialAction $i $ids
-    Assert-TrialTest ($s -match 'node.exe' -and $s -match " $i " -and $s -notmatch 'EncodedCommand|Bypass|OP_SERVICE_ACCOUNT_TOKEN|op://') 'Unexpected launch action'
+    Assert-TrialTest ($s -match 'switchboard-probe-v4.exe' -and $s -match " $i " -and $s -notmatch 'EncodedCommand|Bypass|OP_SERVICE_ACCOUNT_TOKEN|op://') 'Unexpected launch action'
     $exec = Get-TrialExec $i $ids
     $mock = @{Actions=@(@{Execute=$exec.Execute;Arguments=$exec.Arguments})}
     Assert-TrialTest (Test-CurrentAction $mock $i $ids) 'Diagnostic mismatch'
-    $mock.Actions[0].Arguments = $exec.Arguments.Replace($ProbePath,$OldProbePath)
+    $legacy = @(Get-LegacyActions $i $ids)
+    Assert-TrialTest ($legacy.Count -eq 4 -and $legacy[3].Contains('switchboard-probe-v3.mjs')) 'Invalid migration'
+    $mock.Actions[0].Execute = $ProbeNode
     Assert-TrialTest (!(Test-CurrentAction $mock $i $ids)) 'Outdated probe runnable'
     Assert-TrialTest (('"{0}" {1}' -f $exec.Execute,$exec.Arguments) -ceq $s) 'Action changed during registration'
     Assert-TrialTest ((Get-OldTrialAction $i $ids) -match "-Index $i ") 'Legacy ownership lost'

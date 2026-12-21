@@ -3,16 +3,16 @@
 param(
     [ValidateSet('Preview','Apply','Verify','Resume','Probe','Undo')][string]$Mode = 'Preview',
     [ValidateRange(0,2)][int]$Index = 0,
-    [string]$Sids
+    [string]$Sids,
+    [string]$ProbeSource
 )
 $ErrorActionPreference = 'Stop'
 $TrialRoot = 'C:\Program Files\SwitchboardTrial'
 $TrialScript = "$TrialRoot\switchboard-isolation.ps1"
 $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $ProbeNode = 'C:\Program Files\nodejs\node.exe'
-$OldProbePath = "$TrialRoot\switchboard-probe.mjs"
-$ProbePath = "$TrialRoot\switchboard-probe-v3.mjs"
-$ProbeDigest = 'EBFAEB1E76C5FE09FE5904156F2BF0E866DD3CC2544B12B3A89BB5A526A6D1AF'
+$ProbePath = "$TrialRoot\switchboard-probe-v4.exe"
+$ProbeDigest = '6B56E47F762E658E744DB1585C3685086B094DFB1B4D5555C431DE1FBC8D74DE'
 $TrialNames = @('Estate_Switchboard_Reader_Host','Estate_Switchboard_Reader_Hermes','Estate_Switchboard_Reader_OpenClaw')
 $TrialTag = 'Switchboard restricted reader v1, synthetic isolation only'
 
@@ -47,12 +47,19 @@ function Get-OldTrialAction([int]$Number,[string[]]$Ids) {
 }
 
 function New-TrialAction([int]$Number,[string[]]$Ids) {
-    '"{0}" --no-addons "{1}" {2} {3}' -f $ProbeNode,$ProbePath,$Number,($Ids -join ',')
+    '"{0}" {1} {2}' -f $ProbePath,$Number,($Ids -join ',')
+}
+
+function Get-LegacyActions([int]$Number,[string[]]$Ids) {
+    Get-OldTrialAction $Number $Ids
+    foreach ($suffix in '','-v2','-v3') {
+        '"{0}" --no-addons "{1}\switchboard-probe{2}.mjs" {3} {4}' -f $ProbeNode,$TrialRoot,$suffix,$Number,($Ids -join ',')
+    }
 }
 
 function Get-TrialExec([int]$Number,[string[]]$Ids) {
     $cmd = New-TrialAction $Number $Ids
-    New-ScheduledTaskAction -Execute $ProbeNode -Argument $cmd.Substring($ProbeNode.Length + 3) -WorkingDirectory $TrialRoot
+    New-ScheduledTaskAction -Execute $ProbePath -Argument $cmd.Substring($ProbePath.Length + 3) -WorkingDirectory $TrialRoot
 }
 
 function Set-ProbePriority($Settings) {
@@ -64,7 +71,13 @@ function Set-ProbePriority($Settings) {
 function Install-TrialProbe {
     if ((Get-FileHash -LiteralPath $ProbeNode).Hash -ne '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237') { throw 'Unexpected Node runtime' }
     if (!(Test-Path -LiteralPath $ProbePath)) {
-        [IO.File]::Copy((Join-Path $PSScriptRoot 'switchboard-probe.mjs'),$ProbePath,$false)
+        if (!$ProbeSource) { throw 'Provide the independently verified probe binary' }
+        Assert-TrialPath $ProbeSource
+        $handle = [IO.File]::Open($ProbeSource,'Open','Read','Read')
+        try {
+            if ((Get-FileHash -LiteralPath $ProbeSource).Hash -ne $ProbeDigest) { throw 'Unexpected probe source' }
+            [IO.File]::Copy($ProbeSource,$ProbePath,$false)
+        } finally { $handle.Dispose() }
         Set-Acl -LiteralPath $ProbePath -AclObject (New-TrialAcl -Reader 'S-1-5-19')
     }
     Assert-TrialPath $ProbePath
@@ -102,8 +115,7 @@ function Get-TrialTask([int]$Number, [string[]]$Ids) {
     if (!$t) { return }
     $cmd = '"{0}" {1}' -f $t.Actions[0].Execute,$t.Actions[0].Arguments
     if ($t.Description -cne $TrialTag -or $t.Actions.Count -ne 1 -or $t.Triggers -or
-        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids),((New-TrialAction $Number $Ids).Replace($ProbePath,$OldProbePath)),
-            ((New-TrialAction $Number $Ids).Replace("switchboard-probe-v3.mjs","switchboard-probe-v2.mjs"))) -or
+        ($cmd -cne (New-TrialAction $Number $Ids) -and $cmd -cnotin @(Get-LegacyActions $Number $Ids)) -or
         $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
         $t.Principal.UserId -notin @('S-1-5-19','LOCAL SERVICE','NT AUTHORITY\LOCAL SERVICE') -or
         $t.Principal.ProcessTokenSidType -ne 'Unrestricted') { throw 'Existing task does not match the approved action' }
@@ -151,7 +163,7 @@ function Confirm-TrialProof([string[]]$Ids) {
     Install-TrialProbe
     foreach ($i in 0..2) {
         $t = Get-TrialTask $i $Ids
-        if (!$t -or $t.State -ne 'Ready' -or !(Test-CurrentAction $t $i $Ids)) { throw 'Expected an idle Node reader' }
+        if (!$t -or $t.State -ne 'Ready' -or !(Test-CurrentAction $t $i $Ids)) { throw 'Expected an idle verified reader' }
         $before = ($t | Get-ScheduledTaskInfo).LastRunTime
         Start-ScheduledTask -InputObject $t
         $until = [DateTime]::UtcNow.AddSeconds(60)

@@ -19,7 +19,7 @@ function Assert-TrialFiles($Ids) {}
 function Assert-TrialPath($Path) {}
 function Get-TrialTask($Number,$Ids) {
     $cmd = New-TrialAction $Number $Ids
-    @{ State=$state; Actions=@(@{ Execute=$ProbeNode; Arguments=$cmd.Substring($ProbeNode.Length + 3) }) }
+    @{ State=$state; Actions=@(@{ Execute=$ProbePath; Arguments=$cmd.Substring($ProbePath.Length + 3) }) }
 }
 function Get-FileHash($LiteralPath) {
     if ($LiteralPath -eq $ProbePath) { return @{Hash=$probeHash} }
