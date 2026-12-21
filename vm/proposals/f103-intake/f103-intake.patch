@@ -1,0 +1,323 @@
+diff --git a/server/src/__tests__/issues-creation-visibility.test.ts b/server/src/__tests__/issues-creation-visibility.test.ts
+index 3880d916..08623d6b 100644
+--- a/server/src/__tests__/issues-creation-visibility.test.ts
++++ b/server/src/__tests__/issues-creation-visibility.test.ts
+@@ -1,10 +1,12 @@
+ import { randomUUID } from "node:crypto";
+ import { eq, sql } from "drizzle-orm";
++import express, { type Request } from "express";
+ import request from "supertest";
+ import { expect, it } from "vitest";
+-import { activityLog, agents, authUsers, chatConversations, chatEndpoints, chatMessageLinks, issueComments, issueReadStates, issues, issueThreadInteractions, toolApplications, toolConnections } from "@paperclipai/db";
++import { activityLog, agents, authUsers, chatConversations, chatEndpoints, chatMessageLinks, heartbeatRuns, issueComments, issueReadStates, issues, issueThreadInteractions, projects, toolApplications, toolConnections } from "@paperclipai/db";
+ import { deriveDefaultIssueScope, isAgentCreatedIssue } from "@paperclipai/shared";
+ import { issueRoutes } from "../routes/issues.js";
++import { errorHandler } from "../middleware/index.js";
+ import { issueService } from "../services/issues.js";
+ import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+ import { describeEmbeddedPostgres, resetCompanyIssueFixtures, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+@@ -13,18 +15,69 @@ describeEmbeddedPostgres("issue creation visibility", () => {
+   const ctx = useEmbeddedPostgres("paperclip-creation-visibility-", {
+     resetEach: async (db) => {
+       await db.delete(activityLog);
++      await db.delete(heartbeatRuns);
+       await db.delete(chatMessageLinks);
+       await db.delete(chatConversations);
+       await db.delete(chatEndpoints);
+       await db.delete(toolConnections);
+       await db.delete(toolApplications);
+       await db.delete(issues);
++      await db.delete(projects);
+       await db.delete(agents);
+       await resetCompanyIssueFixtures(db);
+       await db.delete(authUsers);
+     },
+   });
+ 
++  it("files one private standalone backlog intake and reconciles only the authenticated origin", async () => {
++    const { companyId, userId, actor: board } = await seedCompanyWithBoardAccess(ctx.db, "F103 intake");
++    const [project] = await ctx.db.insert(projects).values({ companyId, name: "Operations" }).returning();
++    const [agent] = await ctx.db.insert(agents).values({
++      companyId, name: "Intake", role: "engineer", status: "active", adapterType: "process",
++    }).returning();
++    const [conversation] = await ctx.db.insert(issues).values({
++      companyId, title: "Synthetic source conversation", scope: "agent",
++      conversationAgentId: agent!.id, conversationUserId: userId,
++    }).returning();
++    const [run] = await ctx.db.insert(heartbeatRuns).values({
++      companyId, agentId: agent!.id, status: "running", contextSnapshot: { issueId: conversation!.id },
++    }).returning();
++    const actor: Request["actor"] = {
++      type: "agent", source: "agent_jwt", companyId, agentId: agent!.id, runId: run!.id,
++    };
++    const appFor = (authenticated: Request["actor"]) => {
++      const app = express();
++      app.use(express.json(), (req, _res, next) => {
++        req.actor = authenticated;
++        next();
++      });
++      app.use("/api", issueRoutes(ctx.db, {} as never));
++      app.use(errorHandler);
++      return app;
++    };
++    const app = appFor(actor);
++    const path = "/api/companies/" + companyId + "/plain-english-intake";
++    const body = { projectId: project!.id, requestId: randomUUID(), title: "Synthetic Intake", description: "For triage" };
++    const receiptPath = path + "/" + body.requestId + "?projectId=" + body.projectId;
++    await request(app).post(path + "/").send({ ...body, assigneeAgentId: agent!.id }).expect(400);
++    await request(appFor(board)).post(path).send(body).expect(403);
++    expect(await ctx.db.select().from(issues).where(eq(issues.originId, body.requestId))).toHaveLength(0);
++    const filed = await request(app).post(path).send(body).expect(201);
++    const shape = {
++      originId: body.requestId, originKind: "plain_english_intake", originRunId: actor.runId,
++      companyId, projectId: body.projectId, visibility: "private", status: "backlog",
++      assigneeAgentId: null, assigneeUserId: null, parentId: null,
++    };
++    expect(filed.body).toMatchObject(shape);
++    const replay = await request(app).post(path).send(body).expect(200);
++    expect(replay.body.id).toBe(filed.body.id);
++    await request(app).post(path).send({ ...body, title: "Different request" }).expect(409);
++    const receipt = await request(app).get(receiptPath).expect(200);
++    expect(receipt.body).toEqual({ ...shape, id: filed.body.id });
++    await request(appFor({ ...actor, runId: randomUUID() })).get(receiptPath).expect(404);
++    expect(await ctx.db.select().from(issues).where(eq(issues.originId, body.requestId))).toHaveLength(1);
++  });
++
+   it("filters ordinary and compact searches before pagination without changing API defaults", async () => {
+     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Creation visibility");
+     const other = await seedCompanyWithBoardAccess(ctx.db, "Other company");
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+index 47762806..598bf9b1 100644
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -13355,8 +13355,82 @@ export function issueRoutes(
+     res.json({ ok: true });
+   });
+ 
++  const intakePath = "/companies/:companyId/plain-english-intake";
++  const intakeOrigin = "plain_english_intake";
++  const intakeUuid = z.string().uuid().transform((value) => value.toLowerCase());
++  const intakeBody = z.object({
++    requestId: intakeUuid,
++    projectId: z.string().uuid(),
++    title: z.string().trim().min(1).max(150),
++    description: z.string().min(1).max(12000).refine((value) => value.trim().length > 0),
++  }).strict();
++
++  function intakeForActor(req: Request) {
++    const actor = getActorInfo(req);
++    if (req.actor.type !== "agent" || req.actor.source !== "agent_jwt" || !actor.agentId ||
++        !actor.runId || !isUuidLike(actor.runId) || isSkillTestScopedActor(req)) {
++      throw forbidden("Intake requires an authenticated agent run");
++    }
++    return { agentId: actor.agentId, runId: actor.runId };
++  }
++
++  function matchesIntakeReceipt(
++    issue: typeof issueRows.$inferSelect, projectId: string, requestId: string,
++    actor: ReturnType<typeof intakeForActor>,
++  ) {
++    return issue.projectId === projectId && issue.originKind === intakeOrigin &&
++      issue.originId === requestId && issue.originRunId === actor.runId &&
++      issue.createdByAgentId === actor.agentId && issue.visibility === "private" &&
++      issue.status === "backlog" && issue.parentId === null &&
++      issue.assigneeAgentId === null && issue.assigneeUserId === null;
++  }
++
++  router.get(intakePath + "/:requestId", async (req, res) => {
++    const companyId = req.params.companyId as string;
++    assertCompanyAccess(req, companyId);
++    const actor = intakeForActor(req);
++    const projectId = z.string().uuid().safeParse(req.query.projectId);
++    const requestId = intakeUuid.safeParse(req.params.requestId);
++    if (!projectId.success || !requestId.success) throw badRequest("Invalid intake receipt request");
++    const found = await db.select().from(issueRows).where(and(
++      eq(issueRows.companyId, companyId),
++      eq(issueRows.originKind, intakeOrigin),
++      eq(issueRows.originId, requestId.data),
++    )).limit(2);
++    const issue = found[0];
++    if (found.length !== 1 || !issue || !matchesIntakeReceipt(issue, projectId.data, requestId.data, actor)) {
++      res.status(404).json({ error: "Intake receipt unavailable" });
++      return;
++    }
++    if (!(await assertIssueReadAllowed(req, res, issue, { finalForAgents: true }))) return;
++    res.setHeader("Cache-Control", "no-store");
++    res.json({
++      id: issue.id, companyId, projectId: issue.projectId, originId: issue.originId,
++      originKind: issue.originKind, originRunId: issue.originRunId,
++      visibility: issue.visibility, status: issue.status, parentId: issue.parentId,
++      assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
++    });
++  });
++
++  // Register preparation separately so every spelling Express accepts passes strict intake validation.
++  router.post(intakePath, (req, res, next) => {
++    const parsed = intakeBody.safeParse(req.body);
++    if (!parsed.success) {
++      res.status(400).json({ error: "Invalid intake request" });
++      return;
++    }
++    res.locals.intakeRequestId = parsed.data.requestId;
++    req.body = {
++      projectId: parsed.data.projectId, title: parsed.data.title,
++      description: parsed.data.description.replace(/agent:\/\//gi, "agent∶//"),
++      visibility: "private", status: "backlog", parentId: null,
++      assigneeAgentId: null, assigneeUserId: null, allowDuplicate: true,
++      idempotencyKey: "f103-intake:" + parsed.data.requestId,
++    };
++    next();
++  });
+   router.post(
+-    "/companies/:companyId/issues",
++    ["/companies/:companyId/issues", intakePath],
+     applyCreateIssueStatusDefault,
+     validateIssueMutationBody(createIssueSchema),
+     async (req, res) => {
+@@ -13383,6 +13457,8 @@ export function issueRoutes(
+         req,
+         collectIssueWorkspaceCommandPaths(req.body),
+       );
++      const intakeRequestId: string | undefined = res.locals.intakeRequestId;
++      const intakeActor = intakeRequestId ? intakeForActor(req) : undefined;
+       const sanitizedBody = await sanitizeIssueCreateAttribution(
+         db,
+         req,
+@@ -13436,7 +13512,7 @@ export function issueRoutes(
+           watchdogDiscovery,
+         );
+       if (watchdogProductBugFollowUp === false) return;
+-      const conversationAgentId = !rawCreateBody.assigneeAgentId && !rawCreateBody.assigneeUserId && rawChannel == null
++      const conversationAgentId = !intakeActor && !rawCreateBody.assigneeAgentId && !rawCreateBody.assigneeUserId && rawChannel == null
+         ? await resolveRunConversationAgentId(req, companyId) : null;
+       const normalizedAssigneeAgentId =
+         await normalizeIssueAssigneeAgentReference(
+@@ -13519,7 +13595,7 @@ export function issueRoutes(
+       });
+       const actor = getActorInfo(req);
+       const runWorkspaceInheritanceSourceIssueId =
+-        hasExplicitIssueWorkspaceCreateSelection(rawCreateBody)
++        intakeActor || hasExplicitIssueWorkspaceCreateSelection(rawCreateBody)
+           ? null
+           : await resolveRunIssueWorkspaceInheritanceSource(companyId, actor);
+       // When this is genuinely the onboarding first task, the server owns the task
+@@ -13651,7 +13727,7 @@ export function issueRoutes(
+         createBody.executionWorkspaceSettings?.environmentId,
+       );
+ 
+-      const executionPolicy = applyActorMonitorScheduledBy(
++      const executionPolicy = intakeActor ? null : applyActorMonitorScheduledBy(
+         await resolveCreatedIssueExecutionPolicy(
+           req,
+           companyId,
+@@ -13697,7 +13773,10 @@ export function issueRoutes(
+         projectId: createAssignmentScope.projectId,
+         ...(taskBridgeOriginForActor(req) ?? {}),
+         id: issueId,
+-        originRunId: createBody.originRunId ?? actor.runId,
++        ...(intakeRequestId ? {
++          originKind: intakeOrigin, originId: intakeRequestId, skipExecutionWorkspaceInheritance: true,
++        } : {}),
++        originRunId: intakeActor?.runId ?? createBody.originRunId ?? actor.runId,
+         originIdentityContextId: req.actor.identityContextId ?? null,
+         executionPolicy,
+         ...(sourceTrust ? { sourceTrust } : {}),
+@@ -13707,7 +13786,14 @@ export function issueRoutes(
+         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
+         trustExplicitResponsibleUserId: actor.actorType === "user",
+         watchdogActorRunId: actor.runId,
+-        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect) => assertCanReuseCreatedIssue(req, existing),
++        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect) => {
++          if (intakeActor && intakeRequestId &&
++              (!createAssignmentScope.projectId || !matchesIntakeReceipt(existing, createAssignmentScope.projectId, intakeRequestId, intakeActor) ||
++                existing.title !== createBody.title || existing.description !== createBody.description)) {
++            throw conflict("Intake request ID is already in use or its receipt changed");
++          }
++          return assertCanReuseCreatedIssue(req, existing);
++        },
+         onDeduplicated: (reason: "idempotency_key" | "recent_open_title") => {
+           deduplicationReason = reason;
+         },
+@@ -13759,7 +13845,7 @@ export function issueRoutes(
+ 
+       await retainBacklogHumanAssignment(db, issue, actor);
+       await issueReferencesSvc.syncIssue(issue.id);
+-      await externalObjectsSvc.syncIssueSafely(issue.id);
++      if (!intakeActor) await externalObjectsSvc.syncIssueSafely(issue.id);
+       const referenceSummary =
+         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+       const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
+@@ -13934,7 +14020,7 @@ export function issueRoutes(
+       // the task/subtask to be created in a held state without dispatching a
+       // trial run and flip the connect-model gate.
+       const cloudTrialWorkHeld =
+-        !isOnboardingFirstTask &&
++        !intakeActor && !isOnboardingFirstTask &&
+         !issue.conversationAgentId &&
+         isCloudTrialWorkGateExecutableStatus(issue.status) &&
+         !isCloudTrialWorkGateExemptOriginKind(issue.originKind)
+@@ -13948,7 +14034,7 @@ export function issueRoutes(
+             ).held
+           : false;
+ 
+-      if (!isOnboardingFirstTask && !isClosedIssueStatus(issue.status) && !cloudTrialWorkHeld) {
++      if (!intakeActor && !isOnboardingFirstTask && !isClosedIssueStatus(issue.status) && !cloudTrialWorkHeld) {
+         void queueIssueAssignmentWakeup({
+           heartbeat,
+           issue,
+@@ -13959,7 +14045,7 @@ export function issueRoutes(
+           requestedByActorId: actor.actorId,
+         });
+       }
+-      await queueTaskWatchdogEvaluation(issue, actor.runId);
++      if (!intakeActor) await queueTaskWatchdogEvaluation(issue, actor.runId);
+ 
+     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
+       res.status(201).json({
+diff --git a/server/src/services/issues.ts b/server/src/services/issues.ts
+index 38c6afc0..eaed999d 100644
+--- a/server/src/services/issues.ts
++++ b/server/src/services/issues.ts
+@@ -10821,6 +10821,9 @@ export function issueService(db: Db) {
+           }
+         }
+         const idempotencyKey = rawIdempotencyKey?.trim() || null;
++        if (idempotencyKey?.startsWith("f103-intake:") && issueData.originKind !== "plain_english_intake") {
++          throw unprocessable("This idempotency namespace is reserved for intake");
++        }
+         const normalizedTitle = normalizeCreateIssueTitle(resolvedTitle);
+         if (deduplicateByTitle) {
+           // A task placed beside its requester dedupes within that requester's
+@@ -10874,6 +10877,18 @@ export function issueService(db: Db) {
+             .then((rows) => rows.map((row) => row.issues));
+           if (existingIssue) deduplicationReason = "idempotency_key";
+         }
++        // The native idempotency table expires entries. An intake UUID remains
++        // bound to its retained issue, serialized under the same advisory lock.
++        if (!existingIssue && issueData.originKind === "plain_english_intake" && issueData.originId) {
++          const retained = await tx.select().from(issues).where(and(
++            eq(issues.companyId, companyId),
++            eq(issues.originKind, issueData.originKind),
++            eq(issues.originId, issueData.originId),
++          )).limit(2);
++          if (retained.length > 1) throw conflict("Intake request ID is ambiguous");
++          existingIssue = retained[0];
++          if (existingIssue) deduplicationReason = "idempotency_key";
++        }
+         if (!existingIssue && deduplicateByTitle) {
+           [existingIssue] = await tx
+             .select()
+@@ -11347,6 +11362,13 @@ export function issueService(db: Db) {
+           issueNumber,
+           identifier,
+         } as typeof issues.$inferInsert;
++        if (values.originKind === "plain_english_intake" &&
++            (values.visibility !== "private" || values.status !== "backlog" ||
++              values.assigneeAgentId != null || values.assigneeUserId != null || values.parentId != null ||
++              !values.projectId || !values.originId || !values.originRunId || !values.createdByAgentId ||
++              idempotencyKey !== "f103-intake:" + values.originId)) {
++          throw unprocessable("Intake must be private, unassigned, and in backlog");
++        }
+         if (values.status === "in_progress" && !values.startedAt) {
+           values.startedAt = new Date();
+         }

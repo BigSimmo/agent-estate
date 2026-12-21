@@ -10,7 +10,7 @@ const MAX_BYTES = 8192;
 const ESTATE_PROJECTS = new Set(['agent-estate', 'ai-rules', 'cloudflare-edge-hub']);
 const INTAKE_PROJECTS = new Set(['agent-ops', 'caring-contacts', 'communication', 'psychsift', 'ward-flow']);
 
-export async function routeIntent(text, requestId, { env = process.env, fetchIssue = fetch } = {}) {
+export async function routeIntent(text, requestId, { env = process.env, fetchIssue = fetch, reconcileOnly = false } = {}) {
   if (typeof text !== 'string' || Buffer.byteLength(text) > MAX_BYTES) {
     return { outcome: 'refused', reason: 'invalid_request_size' };
   }
@@ -58,34 +58,47 @@ export async function routeIntent(text, requestId, { env = process.env, fetchIss
       `    ${request.replace(/agent:\/\//gi, 'agent∶//')}`,
     ].join('\n'),
     projectId,
-    visibility: 'private',
-    status: 'backlog',
-    clientRequestId,
+    requestId: clientRequestId,
   };
   const unconfirmed = { outcome: 'unconfirmed', requestId: clientRequestId };
-  try {
-    const response = await fetchIssue(`${GUARDED_API}/companies/${companyId}/issues`, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'X-Paperclip-Run-Id': runId,
-      },
-      body: JSON.stringify(body),
-    });
-    if ([400, 401, 403, 404, 422, 423].includes(response.status)) {
-      return { outcome: 'refused', reason: 'paperclip_rejected', httpStatus: response.status };
-    }
-    if (!response.ok) return unconfirmed;
-    const issue = await response.json();
+  const endpoint = GUARDED_API + '/companies/' + companyId + '/plain-english-intake';
+  const headers = {
+    Accept: 'application/json',
+    Authorization: 'Bearer ' + apiKey,
+    'X-Paperclip-Run-Id': runId,
+  };
+  const receipt = (issue) => {
     if (!UUID.test(issue?.id ?? '') || issue.companyId !== companyId || issue.projectId !== projectId ||
-        issue.visibility !== 'private' || issue.status !== 'backlog' ||
-        issue.assigneeAgentId !== null || issue.assigneeUserId !== null ||
-        issue.description !== body.description) return unconfirmed;
+        issue.originKind !== 'plain_english_intake' || issue.originId !== clientRequestId ||
+        issue.originRunId !== runId || issue.visibility !== 'private' || issue.status !== 'backlog' ||
+        issue.parentId !== null || issue.assigneeAgentId !== null || issue.assigneeUserId !== null) return unconfirmed;
     return { outcome: 'filed', issueId: issue.id, project: projectKey, requestId: clientRequestId };
+  };
+  if (!reconcileOnly) {
+    try {
+      const response = await fetchIssue(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if ([400, 401, 403, 404, 409, 422, 423].includes(response.status)) {
+        return { outcome: 'refused', reason: 'paperclip_rejected', httpStatus: response.status };
+      }
+      if (response.ok) {
+        const result = receipt(await response.json());
+        if (result.outcome === 'filed') return result;
+      }
+    } catch {
+      // The server may have committed the issue before the receipt failed.
+    }
+  }
+  try {
+    const response = await fetchIssue(endpoint + '/' + clientRequestId + '?projectId=' + projectId, {
+      method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000), headers,
+    });
+    return response.ok ? receipt(await response.json()) : unconfirmed;
   } catch {
     return unconfirmed;
   }
@@ -93,10 +106,10 @@ export async function routeIntent(text, requestId, { env = process.env, fetchIss
 
 async function main() {
   const { values } = parseArgs({
-    options: { 'request-id': { type: 'string' }, help: { type: 'boolean' } },
+    options: { 'request-id': { type: 'string' }, reconcile: { type: 'boolean' }, help: { type: 'boolean' } },
   });
   if (values.help) {
-    console.log('Usage: <request on stdin> | node tools/intent/route-intent.mjs --request-id <UUID>');
+    console.log('Usage: <request on stdin> | node tools/intent/route-intent.mjs --request-id <UUID> [--reconcile]');
     return;
   }
   if (!UUID.test(values['request-id'] ?? '') || process.stdin.isTTY) {
@@ -115,7 +128,7 @@ async function main() {
     }
     chunks.push(chunk);
   }
-  const result = await routeIntent(Buffer.concat(chunks).toString('utf8'), values['request-id']);
+  const result = await routeIntent(Buffer.concat(chunks).toString('utf8'), values['request-id'], { reconcileOnly: values.reconcile });
   console.log(JSON.stringify(result));
   if (result.outcome !== 'filed') process.exitCode = 1;
 }

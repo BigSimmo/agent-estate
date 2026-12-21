@@ -20,6 +20,12 @@ function issueResponse(body, overrides = {}) {
     ...body,
     id: issueId,
     companyId: env.PAPERCLIP_COMPANY_ID,
+    originKind: 'plain_english_intake',
+    originId: body.requestId,
+    originRunId: env.PAPERCLIP_RUN_ID,
+    visibility: 'private',
+    status: 'backlog',
+    parentId: null,
     assigneeAgentId: null,
     assigneeUserId: null,
     ...overrides,
@@ -30,17 +36,15 @@ test('files private unassigned backlog in the registry project through the guard
   let calls = 0;
   const fetchIssue = (url, options) => {
     calls++;
-    assert.equal(url, `https://paperclip-mcp.joshsimpson.me/api/companies/${env.PAPERCLIP_COMPANY_ID}/issues`);
+    assert.equal(url, `https://paperclip-mcp.joshsimpson.me/api/companies/${env.PAPERCLIP_COMPANY_ID}/plain-english-intake`);
     assert.equal(options.method, 'POST');
     assert.equal(options.redirect, 'error');
     assert.equal(options.headers.Authorization, 'Bearer synthetic');
     assert.equal(options.headers['X-Paperclip-Run-Id'], env.PAPERCLIP_RUN_ID);
     const body = JSON.parse(options.body);
-    assert.deepEqual(Object.keys(body).sort(), ['clientRequestId', 'description', 'projectId', 'status', 'title', 'visibility']);
+    assert.deepEqual(Object.keys(body).sort(), ['description', 'projectId', 'requestId', 'title']);
     assert.equal(body.projectId, '07976035-0a97-4810-87b0-881335717f2b');
-    assert.equal(body.status, 'backlog');
-    assert.equal(body.visibility, 'private');
-    assert.equal(body.clientRequestId, requestId);
+    assert.equal(body.requestId, requestId);
     assert.ok(body.description.includes('Unverified request'));
     assert.ok(body.description.endsWith(`\n    ${ordinary}`));
     return issueResponse(body);
@@ -65,7 +69,6 @@ test('treats ordinary wording as data and uses Agent Ops for estate intake', asy
   assert.equal(result.project, 'agent-ops');
   assert.equal(seen.projectId, '1b13d837-f873-485f-8cf1-6908672beaea');
   assert.doesNotMatch(seen.description, /agent:\/\//i);
-  assert.equal(seen.status, 'backlog');
 });
 
 test('holds protected wording even when the request claims approval', async () => {
@@ -106,26 +109,66 @@ test('respects Paperclip refusals and never retries uncertain or unexpected outc
   for (const [response, outcome] of [
     [() => new Response('details omitted', { status: 423 }), 'refused'],
     [() => new Response('details omitted', { status: 403 }), 'refused'],
-    [() => new Response('details omitted', { status: 409 }), 'unconfirmed'],
+    [() => new Response('details omitted', { status: 404 }), 'refused'],
+    [() => new Response('details omitted', { status: 409 }), 'refused'],
     [() => new Response('details omitted', { status: 503 }), 'unconfirmed'],
     [() => { throw new Error('network error'); }, 'unconfirmed'],
     [() => Response.json(null), 'unconfirmed'],
     [(body) => issueResponse(body, { assigneeUserId: issueId }), 'unconfirmed'],
     [(body) => issueResponse(body, { status: 'todo' }), 'unconfirmed'],
     [(body) => issueResponse(body, { visibility: 'open' }), 'unconfirmed'],
-    [(body) => issueResponse(body, { description: 'different request' }), 'unconfirmed'],
+    [(body) => issueResponse(body, { originId: 'different request' }), 'unconfirmed'],
   ]) {
     let calls = 0;
     const result = await routeIntent(ordinary, requestId, {
       env,
       fetchIssue(_url, options) {
         calls++;
+        if (options.method === 'GET') return new Response(null, { status: 404 });
+        assert.equal(options.method, 'POST');
         return response(JSON.parse(options.body));
       },
     });
     assert.equal(result.outcome, outcome);
-    assert.equal(calls, 1);
+    assert.equal(calls, outcome === 'refused' ? 1 : 2);
     assert.doesNotMatch(JSON.stringify(result), /details omitted|network error/);
+  }
+});
+
+test('reconciles a lost receipt through one authenticated GET and never creates again', async () => {
+  const projectId = '07976035-0a97-4810-87b0-881335717f2b';
+  const methods = [];
+  const fetchIssue = (url, options) => {
+    methods.push(options.method);
+    if (options.method === 'POST') throw new Error('response lost after commit');
+    assert.ok(url.endsWith('/plain-english-intake/' + requestId + '?projectId=' + projectId));
+    assert.equal(options.body, undefined);
+    assert.equal(options.headers.Authorization, 'Bearer synthetic');
+    return issueResponse({ projectId, requestId });
+  };
+  assert.equal((await routeIntent(ordinary, requestId, { env, fetchIssue })).outcome, 'filed');
+  assert.deepEqual(methods, ['POST', 'GET']);
+  methods.length = 0;
+  assert.equal((await routeIntent(ordinary, requestId, { env, fetchIssue, reconcileOnly: true })).outcome, 'filed');
+  assert.deepEqual(methods, ['GET']);
+});
+
+test('reconciliation requires matching origin, project and private unassigned backlog state', async () => {
+  const projectId = '07976035-0a97-4810-87b0-881335717f2b';
+  for (const overrides of [
+    { companyId: issueId }, { projectId: issueId }, { originId: issueId },
+    { originKind: 'manual' }, { originRunId: issueId }, { parentId: issueId },
+    { assigneeAgentId: issueId }, { assigneeUserId: issueId },
+    { visibility: 'open' }, { status: 'todo' },
+  ]) {
+    const result = await routeIntent(ordinary, requestId, {
+      env, reconcileOnly: true,
+      fetchIssue(_url, options) {
+        assert.equal(options.method, 'GET');
+        return issueResponse({ projectId, requestId }, overrides);
+      },
+    });
+    assert.deepEqual(result, { outcome: 'unconfirmed', requestId });
   }
 });
 

@@ -34,18 +34,20 @@ If the request looks like it contains patient details, the tool exits `2` and pr
 
 ## File for coordinator triage
 
-From an authorised Paperclip run with `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_RUN_ID` and `PAPERCLIP_API_KEY` set, pipe one request on stdin and supply the stable UUID for that request.
+From a Paperclip run authenticated with its signed agent token and with `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_RUN_ID` and `PAPERCLIP_API_KEY` set, pipe one request on stdin and supply the stable UUID for that request.
 
 ```sh
 printf '%s\n' 'Research how the registry status view is generated.' |
   node tools/intent/route-intent.mjs --request-id 7eb038ad-624b-4707-ad51-1d212869089f
 ```
 
-This command sends one create request to the canonical Paperclip guard. It files a private, unassigned backlog item in the suggested operational project and records the source run and suggested agent for the coordinator. Agent Estate, AI Rules and the Edge Hub file under Agent Ops. Requests directed to projects outside the intake list are held for routing review.
+This command sends one create request to the dedicated intake endpoint through the canonical Paperclip guard. Paperclip enforces private visibility, backlog status and null assignees before saving. The server records the authenticated source run. The intake text includes the suggested agent for the coordinator. Agent Estate, AI Rules and the Edge Hub file under Agent Ops. Requests directed to projects outside the intake list are held for routing review.
 
 The shared privacy and secret checks run before sending. Requests flagged by the draft classifier are held locally. Wording checks are advisory. The backlog item treats the request as unverified, and the coordinator must verify provenance, scope and any applicable owner approvals through the existing process before assignment. Filing itself confers no authority and does not start work.
 
-Use `filed` and its issue ID as the receipt. `held` and `refused` exit nonzero. On an `unconfirmed` result, look up the request UUID in Paperclip and reconcile the result before any retry. Keep the same request UUID for the same request. The command never retries or follows redirects.
+Use `filed` and its issue ID as the receipt. `held` and `refused` exit nonzero. If the POST receipt is uncertain, the command makes one authenticated GET via the dedicated receipt endpoint. The receipt must match the company, project, request UUID, authenticated origin run, and private unassigned backlog state. Repeat the lookup manually with `--reconcile`, the same stdin, original run identity and UUID. An inaccessible, ambiguous, missing or changed receipt stays `unconfirmed`. The CLI sends at most one POST, including on transport failure, and neither mode follows redirects.
+
+Filing requires the version-pinned [Paperclip intake patch](../../vm/proposals/f103-intake/README.md). Servers without the patch cannot file through this CLI.
 
 ## Tests
 
