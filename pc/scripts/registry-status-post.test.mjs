@@ -66,7 +66,7 @@ describe('token lookup', () => {
     assert.equal(readToken({ EDGE_HUB_TOKEN: ' abc ' }), 'abc');
     assert.equal(readToken({ EDGE_HUB_TOKEN_FILE: 'f' }, { read: () => 'filetok\nsecond\n' }), 'filetok');
     assert.equal(readToken({}, { credMan: () => 'credman-tok', platform: 'win32' }), 'credman-tok');
-    assert.equal(readToken({}), '');
+    assert.equal(readToken({}, { credMan: () => '', platform: 'win32' }), '');
   });
 });
 
@@ -199,7 +199,7 @@ describe('CLI', () => {
       fetchImpl: async () => {
         calls += 1;
         writeFileSync(marker, 'stop');
-        throw Object.assign(new Error('connect'), { name: 'TypeError' });
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
       },
       buildStatus: stubBuild(),
       repoCommit: async () => '4'.repeat(40),
@@ -255,6 +255,28 @@ describe('CLI', () => {
     }
   });
 
+  test('permanent fetch errors and failed auth-response cleanup are not retried', async () => {
+    for (const failure of ['unexpected redirect', 'invalid headers']) {
+      let calls = 0;
+      const res = await sendBody(DEFAULT_URL, {}, TOKEN, {
+        fetchImpl: async () => {
+          calls += 1;
+          throw new TypeError('fetch failed', { cause: new Error(failure) });
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(calls, 1);
+    }
+
+    const res = await sendBody(DEFAULT_URL, {}, TOKEN, {
+      fetchImpl: async () => ({
+        ok: false, status: 403, body: { cancel() { throw new Error('response closed'); } },
+      }),
+    });
+    assert.equal(res.attempts, 1);
+    assert.equal(res.status, 403);
+  });
+
   test('non-approved URL is refused before the bearer is read or attached', async () => {
     let fetched = 0; let cred = 0;
     const { errs, io } = capture();
@@ -291,7 +313,7 @@ describe('CLI', () => {
     let calls = 0;
     const res = await sendBody('https://edge.joshsimpson.me/api/registry-status', { ok: true }, TOKEN, {
       timeoutMs: 50,
-      fetchImpl: async () => { calls += 1; throw Object.assign(new Error('connect'), { name: 'TypeError' }); },
+      fetchImpl: async () => { calls += 1; throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); },
     });
     assert.equal(res.ok, false);
     assert.equal(res.status, 0);

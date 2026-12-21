@@ -31,6 +31,11 @@ export const EXIT_ESTOP = 4;
 export const EXIT_BUILD = 5;
 export const EXIT_TOKEN = 6;
 
+const TRANSIENT_FETCH_CODES = new Set([
+  'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE',
+  'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
 const COUNT_KEYS = ['total', 'expiring30', 'expiring14', 'expired', 'retired', 'stale'];
 const ID_RE = /^[a-z0-9][a-z0-9._:-]{0,99}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -303,8 +308,8 @@ export function defaultBuildStatus({ repoRoot, python, run = runFile, writeView 
 
 export function isTransientFailure(res) {
   if (!res || res.ok) return false;
-  if (res.status === 0) return true;
-  return res.status === 408 || res.status === 429 || res.status >= 500;
+  if (res.status === 0) return res.transient === true;
+  return res.status === 408 || res.status === 429 || (res.status >= 500 && res.status < 600);
 }
 
 export function defaultRepoCommit({ repoRoot, run = runFile } = {}) {
@@ -324,11 +329,13 @@ async function postOnce(url, body, token, fetchImpl, timeoutMs) {
       headers: { 'content-type': 'application/json', authorization: ['Bearer', token].join(' ') },
       body: JSON.stringify(body),
     });
-    await r.body?.cancel?.();
+    // A response already has an authoritative HTTP status even if its body cannot be discarded.
+    try { await r.body?.cancel?.(); } catch { /* preserve HTTP status */ }
     return { ok: r.ok, status: r.status };
   } catch (err) {
-    const name = err?.name === 'AbortError' ? 'TimeoutError' : (err?.name ?? 'error');
-    return { ok: false, status: 0, error: name };
+    if (ac.signal.aborted) return { ok: false, status: 0, error: 'timeout', transient: true };
+    const transient = TRANSIENT_FETCH_CODES.has(err?.cause?.code ?? err?.code);
+    return { ok: false, status: 0, error: transient ? 'connection failed' : 'request failed', transient };
   } finally {
     clearTimeout(timer);
   }
