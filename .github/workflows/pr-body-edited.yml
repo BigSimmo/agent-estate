@@ -1,0 +1,15 @@
+name: PR body edited
+# Does nothing itself. Its only job is to start the default-branch guard-review workflow (through workflow_run)
+# when a PR's title or body changes, so a `RISK: high` or AUTHOR-AGENT line added after a green status is
+# re-checked at once. guard-review never runs this PR's code; it checks out the default branch.
+on:
+  pull_request:
+    types: [edited]
+permissions:
+  contents: read
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "PR ${{ github.event.pull_request.number }} body edited; guard-review re-runs via workflow_run."

@@ -11,36 +11,71 @@ const GUARD = ['vm/services/paperclip-guard-proxy.mjs'];
 const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [], config, ...o });
 
 const GUARD_SCOPE = { ...config, scope: 'guard' };
+const ALL_SCOPE = { ...config, scope: 'all' };
 const PLAIN = ['docs/readme.md', 'pc/scripts/tool.mjs'];
 
-test('scope guard: no guard files -> success', () => {
-  const r = run({ files: PLAIN, config: GUARD_SCOPE });
-  assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+const SELF = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`);
+test('scope guard: no guard files + author self-review -> success', () => {
+  const r = run({ files: PLAIN, config: GUARD_SCOPE, comments: [SELF] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /SELF-REVIEW: PASS/);
 });
-test('repo config enforces review on every PR', () => assert.equal(config.scope, 'all'));
+// Josh, 21 Dec 2026: "only require a review for high risk PRs to prevent this backlog."
+test('repo config reviews only high-risk PRs', () => assert.equal(config.scope, 'guard'));
+test('repo config: plain PR passes on self-review, high-risk paths still need an approval', () => {
+  assert.equal(run({ files: PLAIN, comments: [SELF] }).state, 'success');
+  for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
+    'vm/scripts/deploy-sidecar.sh', 'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
+    'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md',
+    'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs',
+    'CLAUDE.md', 'GEMINI.md', 'pc/CLAUDE.md', 'pc/bridges/paperclip-review-autoclose.py', 'pc/bridges/test_paperclip_review_autoclose.py']) {
+    assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
+  }
+});
+test('low risk: no self-review, stale, wrong agent, no AUTHOR-AGENT or untrusted -> failure', () => {
+  const fail = (o) => assert.equal(run({ files: PLAIN, ...o }).state, 'failure', JSON.stringify(o.comments?.[0]?.body || o));
+  fail({ comments: [] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD.slice(0, 12)}\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-two`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD} if ok\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { author_association: 'NONE' })] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { user: { login: 'someone-else', type: 'User' } })] });
+  fail({ comments: [SELF], pr: pr('summary only') });
+});
+test('low risk: a trusted REVIEW: CHANGES holds until a later independent approval', () => {
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
+  const self = { ...SELF, updated_at: '2026-12-21T02:00:00Z' };
+  const r = run({ files: PLAIN, comments: [changes, self] });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /CHANGES/);
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T03:00:00Z' });
+  assert.equal(run({ files: PLAIN, comments: [changes, self, approve] }).state, 'success');
+});
 test('scope all: plain PR without approval -> failure', () => {
-  const r = run({ files: PLAIN });
+  const r = run({ files: PLAIN, config: ALL_SCOPE });
   assert.equal(r.state, 'failure');
   assert.match(r.description, /every PR needs review/);
 });
 test('scope all: plain PR with independent approval -> success', () => {
-  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
+  const r = run({ files: PLAIN, config: ALL_SCOPE, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] });
   assert.equal(r.state, 'success');
 });
 test('scope all: approval on an older sha -> failure', () => {
-  const r = run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] });
+  const r = run({ files: PLAIN, config: ALL_SCOPE, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] });
   assert.equal(r.state, 'failure');
 });
 test('scope all: exempt bot author passes plain PR but not a guard PR', () => {
   const bot = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'Bot' }, body: '' };
-  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config }).state, 'success');
-  assert.equal(evaluate({ pr: bot, files: GUARD, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config: ALL_SCOPE }).state, 'success');
+  assert.equal(evaluate({ pr: bot, files: GUARD, comments: [], reviews: [], config: ALL_SCOPE }).state, 'failure');
 });
 test('scope all: a User account with an exempt-looking login is not exempt', () => {
   const fake = { head: { sha: HEAD }, user: { login: 'dependabot[bot]', type: 'User' }, body: '' };
-  assert.equal(evaluate({ pr: fake, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: fake, files: PLAIN, comments: [], reviews: [], config: ALL_SCOPE }).state, 'failure');
   const noType = { head: { sha: HEAD }, user: { login: 'dependabot[bot]' }, body: '' };
-  assert.equal(evaluate({ pr: noType, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: noType, files: PLAIN, comments: [], reviews: [], config: ALL_SCOPE }).state, 'failure');
 });
 test('unknown scope fails closed, even with no guard files', () => {
   for (const scope of ['ALL', 'everything', '', null]) {
@@ -212,6 +247,11 @@ test('workflow triggers: no pull_request_review, has deleted + schedule', async 
   assert.doesNotMatch(y, /^\s*pull_request_review:/m);
   assert.match(y, /types: \[created, edited, deleted\]/);
   assert.match(y, /schedule:/);
+  // PR body edits (RISK: high, AUTHOR-AGENT) re-run the default-branch check through workflow_run.
+  assert.match(y, /workflows: \["Estate checks", "PR body edited"\]/);
+  const ping = readFileSync(new URL('../../.github/workflows/pr-body-edited.yml', import.meta.url), 'utf8');
+  assert.match(ping, /name: PR body edited/);
+  assert.match(ping, /types: \[edited\]/);
 });
 test('scan mode evaluates every open PR and fails the run if one errors', quiet(async () => {
   const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
@@ -263,3 +303,26 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   assert.equal(await main(env, ['--scan'], sc.api, empty), 1);
   assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
 }));
+
+test('RISK: high in the body or a trusted comment makes a plain PR need review', () => {
+  const flaggedPr = pr('AUTHOR-AGENT: agent-one\nRISK: high\nsummary');
+  assert.equal(evaluate({ pr: flaggedPr, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('RISK: high')], reviews: [], config }).state, 'failure');
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  assert.equal(evaluate({ pr: flaggedPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
+  // Untrusted or quoted markers do not count.
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('> RISK: high')], reviews: [], config }).state, 'success');
+});
+
+test('exempt bot: low-risk PR passes without self-review, but a trusted CHANGES still holds it', () => {
+  const bot = { head: { sha: HEAD }, user: { login: (config.exemptAuthors || ['dependabot[bot]'])[0], type: 'Bot' }, body: '' };
+  const cfg = { ...config, exemptAuthors: [bot.user.login] };
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config: cfg }).state, 'success');
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T01:00:00Z' });
+  const r = evaluate({ pr: bot, files: PLAIN, comments: [changes], reviews: [], config: cfg });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /CHANGES/);
+  const formal = [{ state: 'CHANGES_REQUESTED', author_association: 'OWNER', user: { login: 'reviewer' }, submitted_at: '2026-12-21T01:00:00Z', commit_id: HEAD }];
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: formal, config: { ...cfg, scope: 'all' } }).state, 'failure');
+});
