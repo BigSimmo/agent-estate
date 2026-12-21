@@ -7,6 +7,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 - **Default branch:** `review-base`. Open pull requests against `review-base`.
 - **Review vs installation:** Merging a pull request updates this review repository only; deploying changes to `C:\Users\joshs\.paperclip` or `/opt/paperclip` is a separate step. Agents may deploy without asking (josh, 19 Dec 2026) after taking a backup and noting a one-step undo, then verify it works.
 - **Host hierarchy:** Shared working rules, ESTOP, and owner hard lines load from the host's global adapter (`ai-rules`). Never weaken or bypass them here.
+- **Colab for heavy compute:** OCR, embeddings, index rebuilds, and big batch jobs go to Colab when meaningfully faster. How to run it and the cloud-agent route are in `skills/colab-operator/SKILL.md` in https://github.com/BigSimmo/ai-rules (pointer only; the rules live there).
 - **Project isolation:** Keep `agent-estate` separate from clinical and product repositories (`PsychSift`, `Ward-Flow`, `Caring-contacts`, `Communication`). Do not copy clinical data or product credentials into this repo.
 
 ## Security and exclusions
