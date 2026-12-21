@@ -20,7 +20,9 @@ What may be spent, how many jobs may run at once, how agents save tokens, and wh
 
 Billing or new spend beyond caps is a hard line: it waits for Josh's own typed words (`STANDING-DECISIONS.md`).
 
-Not recorded: any exact current balance, and a hard stop on Paperclip spend. The master plan (B12 build; plan page, not in this repo) lists a "runaway stop" and a per-task token budget (item F128, approved 19 Dec). The plan gives no acceptance test for it, and this repo holds no code for it.
+Not recorded: any exact current balance, or a hard stop on total Paperclip spend.
+
+Runaway token stop (F128, built 21 Dec 2026): `vm/services/paperclip-runaway-stop.mjs`, run by `paperclip-runaway-stop.timer` every 5 minutes on the VM. It reads Paperclip `costs/by-agent` for the last 60 minutes and for the agent's own last 7 days. An agent trips when its last hour is above 20M tokens (or USD 5) AND 4x its usual hourly rate; with under 24 hours of history the floor is raised 4x. Each trip files one unassigned `needs=josh` task with the numbers and the undo, at most once per agent per 6 hours. `PAPERCLIP_RUNAWAY_STOP` is `off`, `report` (default, alert only) or `pause` (also pauses the agent in Paperclip, at most 2 agents a pass). It never resumes an agent and makes no writes under ESTOP. Tokens are reported when a run ends, so it stops the next runs of a looping agent, not the run already going; the 30-minute run limit bounds that run. Tuning: `PAPERCLIP_RUNAWAY_FLOOR_TOKENS`, `_FLOOR_USD`, `_MULTIPLE`, `_WINDOW_MINUTES`, `_BASELINE_DAYS`, `_BASELINE_SINCE`, `_COOLDOWN_HOURS`, `_MAX_PAUSES`, `_EXEMPT` (names or ids). Undo: `systemctl disable --now paperclip-runaway-stop.timer`; Resume any paused agent in Paperclip.
 
 ## Job and concurrency limits
 

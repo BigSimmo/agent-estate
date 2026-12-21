@@ -1,0 +1,246 @@
+#!/usr/bin/env node
+// F128 runaway token stop (master plan, approved 19 Dec 2026; built 21 Dec 2026).
+// Every few minutes, compares each agent's token use in the last hour with its own baseline from the
+// last seven days (Paperclip costs/by-agent, fed by the B12 run-usage adapters). An agent that is
+// burning tokens far faster than usual, and above an absolute floor, is reported and, in pause mode,
+// paused in Paperclip. Each trip raises one unassigned needs=josh task with the numbers and the undo.
+//
+// Modes (PAPERCLIP_RUNAWAY_STOP): off | report (default: alert task only) | pause (pause + alert task).
+// Never resumes an agent: resuming is Josh's step (Paperclip agent page, Resume). ESTOP freezes all writes.
+// Token counts only: no prompts, responses, issue text or patient details are read or written.
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readEstop } from './paperclip-ops-common.mjs';
+
+const HOUR = 3_600_000;
+export const DEFAULTS = Object.freeze({
+  windowMinutes: 60,
+  baselineDays: 7,
+  minBaselineHours: 24,
+  // Above every observed real run so far: a long Codex job with cached context is a few million tokens.
+  floorTokens: 20_000_000,
+  floorUsd: 5,
+  multiple: 4,
+  cooldownHours: 6,
+  maxPausesPerPass: 2,
+});
+// Codex events before the attribution fix (agent-estate 29beda0, installed 20 Dec ~09:55 AWST) were inflated.
+export const DEFAULT_BASELINE_SINCE = '2026-12-20T02:00:00Z';
+export const DEFAULT_STATE_FILE = '/var/lib/paperclip-spend/runaway-state.json';
+export const MARKER = '[runaway-stop F128]';
+
+const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+const nonNeg = (v) => (finite(v) && v > 0 ? v : 0);
+const posNum = (raw, fallback) => {
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+export function runawayConfig(env = process.env) {
+  const raw = String(env.PAPERCLIP_RUNAWAY_STOP ?? 'report').trim().toLowerCase();
+  const mode = ['off', 'report', 'pause'].includes(raw) ? raw : 'report';
+  const since = Date.parse(env.PAPERCLIP_RUNAWAY_BASELINE_SINCE ?? DEFAULT_BASELINE_SINCE);
+  const exempt = new Set(String(env.PAPERCLIP_RUNAWAY_EXEMPT ?? '').split(',')
+    .map((v) => v.trim().toLowerCase()).filter(Boolean));
+  return {
+    mode,
+    windowMinutes: posNum(env.PAPERCLIP_RUNAWAY_WINDOW_MINUTES, DEFAULTS.windowMinutes),
+    baselineDays: posNum(env.PAPERCLIP_RUNAWAY_BASELINE_DAYS, DEFAULTS.baselineDays),
+    minBaselineHours: DEFAULTS.minBaselineHours,
+    floorTokens: posNum(env.PAPERCLIP_RUNAWAY_FLOOR_TOKENS, DEFAULTS.floorTokens),
+    floorUsd: posNum(env.PAPERCLIP_RUNAWAY_FLOOR_USD, DEFAULTS.floorUsd),
+    multiple: posNum(env.PAPERCLIP_RUNAWAY_MULTIPLE, DEFAULTS.multiple),
+    cooldownHours: posNum(env.PAPERCLIP_RUNAWAY_COOLDOWN_HOURS, DEFAULTS.cooldownHours),
+    maxPausesPerPass: Math.floor(posNum(env.PAPERCLIP_RUNAWAY_MAX_PAUSES, DEFAULTS.maxPausesPerPass)),
+    baselineSinceMs: Number.isFinite(since) ? since : Date.parse(DEFAULT_BASELINE_SINCE),
+    exempt,
+  };
+}
+
+function rowsFrom(raw) {
+  if (Array.isArray(raw)) return raw;
+  for (const key of ['rows', 'items', 'data', 'agents', 'costs']) {
+    if (Array.isArray(raw?.[key])) return raw[key];
+  }
+  return null;
+}
+
+// Paperclip costs/by-agent rows -> Map(agentId -> { tokens, usd }). Rows without an agent id are ignored.
+export function usageByAgent(raw) {
+  const rows = rowsFrom(raw);
+  if (!rows) throw new Error('costs response was not a list of agent rows');
+  const out = new Map();
+  for (const r of rows) {
+    const id = typeof r?.agentId === 'string' ? r.agentId : typeof r?.agent_id === 'string' ? r.agent_id : null;
+    if (!id) continue;
+    const tokens = nonNeg(r.inputTokens) + nonNeg(r.cachedInputTokens) + nonNeg(r.outputTokens);
+    const cents = nonNeg(r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents);
+    const prev = out.get(id) ?? { tokens: 0, usd: 0 };
+    out.set(id, { tokens: prev.tokens + tokens, usd: prev.usd + cents / 100 });
+  }
+  return out;
+}
+
+export function windows(nowMs, cfg) {
+  const shortStart = nowMs - cfg.windowMinutes * 60_000;
+  const baseStart = Math.max(nowMs - cfg.baselineDays * 24 * HOUR, cfg.baselineSinceMs);
+  return {
+    short: { from: new Date(shortStart).toISOString(), to: new Date(nowMs).toISOString() },
+    base: { from: new Date(baseStart).toISOString(), to: new Date(shortStart).toISOString() },
+    baseHours: Math.max(0, (shortStart - baseStart) / HOUR),
+  };
+}
+
+// Pure decision. An agent trips only when the last window is above BOTH its absolute floor and
+// `multiple` times its usual rate. With under minBaselineHours of history only the floor applies,
+// scaled up by `multiple`, so a new agent is not paused on its first busy hour.
+export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
+  const scale = cfg.windowMinutes / 60;
+  const trips = [];
+  for (const [id, use] of short) {
+    const agent = agents.get(id) ?? { id, name: `agent ${id.slice(0, 8)}`, status: 'unknown' };
+    const name = String(agent.name ?? '').slice(0, 60);
+    if (cfg.exempt.has(id.toLowerCase()) || cfg.exempt.has(name.toLowerCase())) continue;
+    const prior = base.get(id) ?? { tokens: 0, usd: 0 };
+    const enough = baseHours >= cfg.minBaselineHours;
+    const usualTokens = enough ? (prior.tokens / baseHours) * scale : 0;
+    const usualUsd = enough ? (prior.usd / baseHours) * scale : 0;
+    const floorTokens = cfg.floorTokens * scale * (enough ? 1 : cfg.multiple);
+    const floorUsd = cfg.floorUsd * scale * (enough ? 1 : cfg.multiple);
+    const tokenTrip = use.tokens >= floorTokens && use.tokens >= cfg.multiple * usualTokens;
+    const usdTrip = use.usd >= floorUsd && use.usd >= cfg.multiple * usualUsd;
+    if (!tokenTrip && !usdTrip) continue;
+    const last = Date.parse(state.trips?.[id]?.at ?? '');
+    if (Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR) continue;
+    trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd,
+      usualTokens: Math.round(usualTokens), usualUsd, enoughHistory: enough, by: tokenTrip ? 'tokens' : 'spend' });
+  }
+  return trips.sort((a, b) => b.tokens - a.tokens || b.usd - a.usd);
+}
+
+const fmt = (n) => Math.round(n).toLocaleString('en-AU');
+
+export function alertText(trip, action, cfg) {
+  const title = `Runaway token stop: ${trip.name} ${action === 'paused' ? 'paused' : 'flagged'} (${fmt(trip.tokens)} tokens in ${cfg.windowMinutes} min)`;
+  const usual = trip.enoughHistory
+    ? `Its usual rate is about ${fmt(trip.usualTokens)} tokens per ${cfg.windowMinutes} min (last ${cfg.baselineDays} days).`
+    : `It has under ${cfg.minBaselineHours} hours of history, so only the raised floor applied.`;
+  const did = action === 'paused'
+    ? 'Paperclip paused this agent, so it takes no new runs. Runs already going may finish.'
+    : action === 'pause_failed'
+      ? 'Pause mode is on but the pause call failed, so the agent is still running. Pause it by hand if this looks wrong.'
+      : action === 'pause_capped'
+        ? `Pause mode is on but ${cfg.maxPausesPerPass} agents were already paused this pass, so this one was only flagged.`
+        : 'Report mode: nothing was paused.';
+  const description = [
+    `${MARKER} ${trip.name} used ${fmt(trip.tokens)} tokens${trip.usd > 0 ? ` (USD ${trip.usd.toFixed(2)})` : ''} in the last ${cfg.windowMinutes} minutes.`,
+    usual,
+    `Trip rule: above ${fmt(cfg.floorTokens)} tokens or USD ${cfg.floorUsd} per hour, and ${cfg.multiple}x its usual rate (tripped on ${trip.by}).`,
+    '',
+    did,
+    '',
+    'Undo: open the agent in Paperclip and press Resume. Agents never resume themselves.',
+    'Switch off: set PAPERCLIP_RUNAWAY_STOP=off in /etc/paperclip/paperclip.env, or disable paperclip-runaway-stop.timer.',
+  ].join('\n');
+  return { title, description };
+}
+
+export function loadState(file) {
+  try {
+    const s = JSON.parse(readFileSync(file, 'utf8'));
+    return s && typeof s === 'object' ? { trips: s.trips && typeof s.trips === 'object' ? s.trips : {} } : { trips: {} };
+  } catch {
+    return { trips: {} };
+  }
+}
+
+export function saveState(file, state) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o644 });
+    renameSync(temp, file);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* already gone */ }
+    throw error;
+  }
+}
+
+function makeCall(key, fetcher) {
+  // Loopback only: the writer key never leaves the VM.
+  return async (method, path, body) => {
+    const response = await fetcher(`http://127.0.0.1:3101${path}`, {
+      method,
+      headers: { authorization: `Bearer ${key}`, accept: 'application/json',
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    let json = null;
+    try { json = await response.json(); } catch { /* empty body */ }
+    return { status: response.status, json };
+  };
+}
+
+export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date.now(),
+  estop = () => readEstop(), stateFile = env.PAPERCLIP_RUNAWAY_STATE ?? DEFAULT_STATE_FILE } = {}) {
+  const cfg = runawayConfig(env);
+  if (cfg.mode === 'off') return { ran: false, reason: 'off' };
+  const key = env.PAPERCLIP_SWEEPER_WRITER_KEY;
+  const company = env.PAPERCLIP_COMPANY_ID;
+  const projectId = env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
+  const missing = [['PAPERCLIP_SWEEPER_WRITER_KEY', key], ['PAPERCLIP_COMPANY_ID', company],
+    ['PAPERCLIP_AGENT_OPS_PROJECT_ID', projectId]].filter(([, v]) => !v).map(([n]) => n);
+  if (missing.length) return { ran: false, reason: 'missing setting', missing };
+  const call = makeCall(key, fetcher);
+  const companyPath = `/api/companies/${encodeURIComponent(company)}`;
+  const w = windows(nowMs, cfg);
+  const read = async (win) => {
+    const r = await call('GET', `${companyPath}/costs/by-agent?from=${encodeURIComponent(win.from)}&to=${encodeURIComponent(win.to)}`);
+    if (r.status !== 200) throw new Error(`costs read failed (HTTP ${r.status})`);
+    return usageByAgent(r.json);
+  };
+  const [short, base, agentsRes] = await Promise.all([read(w.short), read(w.base), call('GET', `${companyPath}/agents`)]);
+  const agents = new Map();
+  for (const a of rowsFrom(agentsRes.json) ?? []) {
+    if (typeof a?.id === 'string') agents.set(a.id, { id: a.id, name: a.name, status: a.status });
+  }
+  const state = loadState(stateFile);
+  const trips = decide({ short, base, baseHours: w.baseHours, agents, state, nowMs, cfg });
+  const result = { ran: true, mode: cfg.mode, baseHours: Number(w.baseHours.toFixed(1)), checked: short.size, trips: [] };
+  if (!trips.length) return result;
+  if (estop().active) return { ...result, trips: trips.map((t) => ({ agent: t.name, tokens: t.tokens, action: 'estop_hold' })) };
+  let paused = 0;
+  for (const trip of trips) {
+    let action = 'flagged';
+    if (cfg.mode === 'pause') {
+      if (trip.status === 'paused') action = 'paused';
+      else if (paused >= cfg.maxPausesPerPass) action = 'pause_capped';
+      else {
+        const r = await call('POST', `/api/agents/${encodeURIComponent(trip.id)}/pause`).catch(() => ({ status: 0 }));
+        if (r.status >= 200 && r.status < 300) { action = 'paused'; paused += 1; } else action = 'pause_failed';
+      }
+    }
+    const { title, description } = alertText(trip, action, cfg);
+    const alert = await call('POST', `${companyPath}/issues`, {
+      title, description, status: 'todo', priority: 'high', projectId,
+      assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
+    }).catch(() => ({ status: 0 }));
+    state.trips[trip.id] = { at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
+    result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action,
+      alert: alert.status >= 200 && alert.status < 300 ? alert.json?.identifier ?? 'created' : `failed ${alert.status}` });
+  }
+  saveState(stateFile, state);
+  return result;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  runOnce().then((result) => {
+    console.log(JSON.stringify(result));
+  }).catch((error) => {
+    console.error(JSON.stringify({ ran: false, error: error.message }));
+    process.exitCode = 1;
+  });
+}

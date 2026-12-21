@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { alertText, decide, runawayConfig, runOnce, usageByAgent, windows } from './paperclip-runaway-stop.mjs';
+
+const HOUR = 3_600_000;
+const NOW = Date.parse('2026-12-28T04:00:00Z');
+const A = '11111111-1111-4111-8111-111111111111';
+const B = '22222222-2222-4222-8222-222222222222';
+const cfg = (env = {}) => runawayConfig({ PAPERCLIP_RUNAWAY_BASELINE_SINCE: '2026-12-01T00:00:00Z', ...env });
+const use = (tokens, usd = 0) => ({ tokens, usd });
+const agents = new Map([[A, { id: A, name: 'codex', status: 'idle' }], [B, { id: B, name: 'claude-cli', status: 'idle' }]]);
+
+test('config defaults to report mode and rejects junk values', () => {
+  const c = runawayConfig({});
+  assert.equal(c.mode, 'report');
+  assert.equal(c.floorTokens, 20_000_000);
+  assert.equal(runawayConfig({ PAPERCLIP_RUNAWAY_STOP: 'PAUSE' }).mode, 'pause');
+  assert.equal(runawayConfig({ PAPERCLIP_RUNAWAY_STOP: 'kill' }).mode, 'report');
+  assert.equal(runawayConfig({ PAPERCLIP_RUNAWAY_FLOOR_TOKENS: '-5' }).floorTokens, 20_000_000);
+});
+
+test('usageByAgent sums token kinds and skips rows without an agent', () => {
+  const m = usageByAgent([{ agentId: A, inputTokens: 10, cachedInputTokens: 5, outputTokens: 1, costCents: 250 },
+    { agentId: A, inputTokens: 4 }, { inputTokens: 999 }, { agentId: B, inputTokens: -3, outputTokens: 'x' }]);
+  assert.deepEqual(m.get(A), { tokens: 20, usd: 2.5 });
+  assert.deepEqual(m.get(B), { tokens: 0, usd: 0 });
+  assert.equal(m.size, 2);
+  assert.throws(() => usageByAgent({ nope: 1 }), /not a list/);
+});
+
+test('windows: baseline ends where the short window starts and respects the since floor', () => {
+  const w = windows(NOW, cfg());
+  assert.equal(w.short.to, new Date(NOW).toISOString());
+  assert.equal(w.base.to, w.short.from);
+  assert.equal(w.baseHours, 7 * 24 - 1);
+  const floored = windows(NOW, cfg({ PAPERCLIP_RUNAWAY_BASELINE_SINCE: '2026-12-27T00:00:00Z' }));
+  assert.equal(floored.baseHours, 27);
+});
+
+test('a normal busy hour does not trip; a burst above floor and 4x usual does', () => {
+  const c = cfg();
+  const baseHours = 167;
+  // codex usually ~6M tokens/hour.
+  const base = new Map([[A, use(6_000_000 * baseHours)]]);
+  const normal = decide({ short: new Map([[A, use(21_000_000)]]), base, baseHours, agents, state: { trips: {} }, nowMs: NOW, cfg: c });
+  assert.deepEqual(normal, [], 'above floor but under 4x usual');
+  const burst = decide({ short: new Map([[A, use(30_000_000)]]), base, baseHours, agents, state: { trips: {} }, nowMs: NOW, cfg: c });
+  assert.equal(burst.length, 1);
+  assert.equal(burst[0].name, 'codex');
+  assert.equal(burst[0].by, 'tokens');
+});
+
+test('a quiet agent under the floor never trips, however far above its usual rate', () => {
+  const trips = decide({ short: new Map([[B, use(5_000_000)]]), base: new Map([[B, use(1000)]]), baseHours: 167,
+    agents, state: { trips: {} }, nowMs: NOW, cfg: cfg() });
+  assert.deepEqual(trips, []);
+});
+
+test('spend alone can trip when costs are priced', () => {
+  const trips = decide({ short: new Map([[B, use(1000, 6)]]), base: new Map([[B, use(1000, 1)]]), baseHours: 167,
+    agents, state: { trips: {} }, nowMs: NOW, cfg: cfg() });
+  assert.equal(trips[0]?.by, 'spend');
+});
+
+test('short history raises the floor by the multiple', () => {
+  const c = cfg();
+  const short = new Map([[A, use(50_000_000)]]);
+  assert.deepEqual(decide({ short, base: new Map(), baseHours: 10, agents, state: { trips: {} }, nowMs: NOW, cfg: c }), []);
+  assert.equal(decide({ short: new Map([[A, use(80_000_000)]]), base: new Map(), baseHours: 10, agents, state: { trips: {} }, nowMs: NOW, cfg: c }).length, 1);
+});
+
+test('cooldown and exemptions suppress repeat trips', () => {
+  const short = new Map([[A, use(90_000_000)]]);
+  const recent = { trips: { [A]: { at: new Date(NOW - 2 * HOUR).toISOString() } } };
+  assert.deepEqual(decide({ short, base: new Map(), baseHours: 167, agents, state: recent, nowMs: NOW, cfg: cfg() }), []);
+  const old = { trips: { [A]: { at: new Date(NOW - 7 * HOUR).toISOString() } } };
+  assert.equal(decide({ short, base: new Map(), baseHours: 167, agents, state: old, nowMs: NOW, cfg: cfg() }).length, 1);
+  assert.deepEqual(decide({ short, base: new Map(), baseHours: 167, agents, state: { trips: {} }, nowMs: NOW,
+    cfg: cfg({ PAPERCLIP_RUNAWAY_EXEMPT: 'Codex' }) }), []);
+});
+
+test('alert text gives numbers, what happened and the undo, without prompt text', () => {
+  const trip = { id: A, name: 'codex', tokens: 30_000_000, usd: 0, usualTokens: 6_000_000, enoughHistory: true, by: 'tokens' };
+  const { title, description } = alertText(trip, 'paused', cfg());
+  assert.match(title, /^Runaway token stop: codex paused \(30,000,000 tokens in 60 min\)$/);
+  assert.match(description, /press Resume/);
+  assert.match(description, /PAPERCLIP_RUNAWAY_STOP=off/);
+  assert.match(alertText(trip, 'flagged', cfg()).description, /Report mode: nothing was paused/);
+});
+
+function fakePaperclip({ short, base, agentRows, pauseStatus = 200 }) {
+  const calls = [];
+  const fetcher = async (url, init = {}) => {
+    const u = new URL(url);
+    assert.equal(u.hostname, '127.0.0.1');
+    calls.push({ method: init.method, path: u.pathname, body: init.body ? JSON.parse(init.body) : undefined });
+    const reply = (status, json) => ({ status, json: async () => json });
+    if (u.pathname.endsWith('/costs/by-agent')) {
+      const isShort = Date.parse(u.searchParams.get('to')) === NOW;
+      return reply(200, isShort ? short : base);
+    }
+    if (u.pathname.endsWith('/agents')) return reply(200, agentRows);
+    if (u.pathname.endsWith('/pause')) return reply(pauseStatus, {});
+    if (u.pathname.endsWith('/issues')) return reply(201, { identifier: 'JOSA-9999' });
+    return reply(404, {});
+  };
+  return { calls, fetcher };
+}
+
+const ENV = { PAPERCLIP_SWEEPER_WRITER_KEY: 'k'.repeat(32), PAPERCLIP_COMPANY_ID: 'c1', PAPERCLIP_AGENT_OPS_PROJECT_ID: 'p1',
+  PAPERCLIP_RUNAWAY_BASELINE_SINCE: '2026-12-01T00:00:00Z' };
+const noEstop = () => ({ active: false });
+
+test('runOnce: off mode and missing settings make no calls', async () => {
+  const { calls, fetcher } = fakePaperclip({ short: [], base: [], agentRows: [] });
+  assert.deepEqual(await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'off' }, fetcher, nowMs: NOW, estop: noEstop }), { ran: false, reason: 'off' });
+  const r = await runOnce({ env: { PAPERCLIP_COMPANY_ID: 'c1' }, fetcher, nowMs: NOW, estop: noEstop });
+  assert.equal(r.reason, 'missing setting');
+  assert.equal(calls.length, 0);
+});
+
+test('runOnce report mode files one unassigned needs=josh alert and does not pause', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const stateFile = join(dir, 'state.json');
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 40_000_000 }], base: [{ agentId: A, inputTokens: 167_000_000 }],
+    agentRows: [{ id: A, name: 'codex', status: 'running' }] });
+  const r = await runOnce({ env: ENV, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  assert.equal(r.trips[0].action, 'flagged');
+  assert.equal(r.trips[0].alert, 'JOSA-9999');
+  assert.equal(fake.calls.some((c) => c.path.endsWith('/pause')), false);
+  const issue = fake.calls.find((c) => c.path.endsWith('/issues'));
+  assert.equal(issue.body.assigneeAgentId, null);
+  assert.equal(issue.body.kvLabels.needs, 'josh');
+  assert.equal(issue.body.projectId, 'p1');
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A]);
+  // Second pass inside the cooldown does nothing.
+  const again = await runOnce({ env: ENV, fetcher: fake.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(again.trips.length, 0);
+});
+
+test('runOnce pause mode pauses at most maxPausesPerPass agents and never resumes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const ids = [A, B, '33333333-3333-4333-8333-333333333333'];
+  const fake = fakePaperclip({ short: ids.map((id, i) => ({ agentId: id, inputTokens: 90_000_000 - i })), base: [],
+    agentRows: ids.map((id, i) => ({ id, name: `agent${i}`, status: 'idle' })) });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(dir, 's.json') });
+  assert.deepEqual(r.trips.map((t) => t.action), ['paused', 'paused', 'pause_capped']);
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/pause')).length, 2);
+  assert.equal(fake.calls.some((c) => /resume/.test(c.path)), false);
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/issues')).length, 3);
+});
+
+test('runOnce reports a failed pause honestly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 403 });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(dir, 's.json') });
+  assert.equal(r.trips[0].action, 'pause_failed');
+  assert.match(fake.calls.find((c) => c.path.endsWith('/issues')).body.description, /pause call failed/);
+});
+
+test('runOnce under ESTOP makes no writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [] });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW,
+    estop: () => ({ active: true }), stateFile: join(dir, 's.json') });
+  assert.equal(r.trips[0].action, 'estop_hold');
+  assert.equal(fake.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('runOnce fails loudly when the costs read fails', async () => {
+  const fetcher = async () => ({ status: 401, json: async () => ({}) });
+  await assert.rejects(runOnce({ env: ENV, fetcher, nowMs: NOW, estop: noEstop, stateFile: '/nonexistent/x.json' }), /costs read failed \(HTTP 401\)/);
+});
