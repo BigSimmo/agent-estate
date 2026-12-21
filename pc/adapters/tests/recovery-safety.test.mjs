@@ -26,7 +26,8 @@ test("a skipped repair and refused reports preserve evidence without additional 
     if (req.method !== "GET") {
       writes.push([req.method, JSON.parse(raw)]);
       res.statusCode = refusal;
-    } else if (req.url === "/api/issues/issue") result = issue;
+    } else if (req.url === "/api/agents/me") result = { status: "running" };
+    else if (req.url === "/api/issues/issue") result = issue;
     else if (req.url === "/api/heartbeat-runs/run") result = {
       contextSnapshot: { issueId: issue.id, wakeReason: "issue_disposition_repair", retryOfRunId: "prior" },
     };
@@ -70,10 +71,14 @@ test("a skipped repair and refused reports preserve evidence without additional 
     const callLog = join(dir, "dispatch-calls.log");
     const fakeDispatch = join(dir, "fake-dispatch.mjs");
     writeFileSync(fakeDispatch, `
-      import { appendFileSync } from "node:fs";
+      import { appendFileSync, readFileSync } from "node:fs";
       const args = process.argv.slice(2);
       if (args.includes("-Health")) {
         appendFileSync(${JSON.stringify(callLog)}, "health\\n");
+        if (readFileSync(${JSON.stringify(callLog)}, "utf8").trim().split("\\n").length === 2) {
+          console.log(JSON.stringify({ ok: true }));
+          process.exit(0);
+        }
         process.stdout.write(JSON.stringify({ ok: false, error: "transient preflight blip" }) + "\\n");
         process.exit(1);
       }
@@ -92,9 +97,10 @@ test("a skipped repair and refused reports preserve evidence without additional 
     } });
     assert.deepEqual(readFileSync(callLog, "utf8").trim().split("\n"), ["health", "health", "dispatch"]);
     assert.doesNotMatch(res.stdout, /No dispatch attempted/i);
-    assert.equal(writes.length, 3);
+    assert.equal(writes.length, 4);
+    assert.match(writes[2][1].body, /was not delivered/);
     assert.equal(writes[2][0], "POST");
-    assert.match(writes[2][1].body, /Synthetic cloud diagnostic after preflight blip/);
+    assert.match(writes[3][1].body, /Synthetic cloud diagnostic after preflight blip/);
   }
 });
 

@@ -86,7 +86,8 @@ async function withPaperclip(comments, onPatch, fn) {
       requests.push({ method: req.method, url: req.url, body });
       const path = req.url.split("?")[0];
       let reply = { status: 404, body: { error: "unexpected" } };
-      if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
+      if (path === "/api/agents/me") reply = { body: { status: "running" } };
+      else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: comments };
       // children: this branch checks child issues before a done (no children here).
       else if (req.method === "GET" && (/\/(?:interactions|approvals)$/.test(path) ||

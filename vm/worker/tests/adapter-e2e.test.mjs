@@ -97,7 +97,8 @@ async function withPaperclip(fn) {
     requests.push({ method: req.method, url: req.url, body });
     res.setHeader("content-type", "application/json");
     let response = [];
-    if (req.url === "/api/issues/fixture") {
+    if (req.url === "/api/agents/me") response = { status: "running" };
+    else if (req.url === "/api/issues/fixture") {
       if (req.method === "PATCH" && body?.status) {
         snapshot = { ...snapshot, status: body.status, statusVersion: snapshot.statusVersion + 1,
           ...(body.status === "done" ? { executionRunId: null, checkoutRunId: null, executionLockedAt: null } : {}) };
