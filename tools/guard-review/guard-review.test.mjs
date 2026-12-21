@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, topPaths, matchesPathWord } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -15,34 +15,37 @@ const ALL_SCOPE = { ...config, scope: 'all' };
 const PLAIN = ['docs/readme.md', 'pc/scripts/tool.mjs'];
 
 const SELF = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`);
-test('scope guard: no guard files + author self-review -> success', () => {
+test('scope guard: no guard files -> success with or without a self-review (item 23)', () => {
   const r = run({ files: PLAIN, config: GUARD_SCOPE, comments: [SELF] });
   assert.equal(r.state, 'success');
-  assert.match(r.description, /SELF-REVIEW: PASS/);
+  assert.match(r.description, /low risk/);
+  assert.equal(run({ files: PLAIN, config: GUARD_SCOPE, comments: [] }).state, 'success');
 });
 // Josh, 21 Dec 2026: "only require a review for high risk PRs to prevent this backlog."
 test('repo config reviews only high-risk PRs', () => assert.equal(config.scope, 'guard'));
-test('repo config: plain PR passes on self-review, high-risk paths still need an approval', () => {
-  assert.equal(run({ files: PLAIN, comments: [SELF] }).state, 'success');
+test('repo config: plain PR passes with no self-review, high-risk paths still need an approval', () => {
+  assert.equal(run({ files: PLAIN, comments: [] }).state, 'success');
   for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
-    'vm/scripts/deploy-sidecar.sh', 'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
-    'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md',
-    'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs',
-    'CLAUDE.md', 'GEMINI.md', 'pc/CLAUDE.md', 'pc/bridges/paperclip-review-autoclose.py', 'pc/bridges/test_paperclip_review_autoclose.py']) {
+    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
+    '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md', 'pc/keys/a.json',
+    '.githooks/pre-commit', 'CLAUDE.md', 'GEMINI.md', 'pc/CLAUDE.md', 'pc/bridges/paperclip-review-autoclose.py']) {
     assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
   }
 });
-test('low risk: no self-review, stale, wrong agent, no AUTHOR-AGENT or untrusted -> failure', () => {
-  const fail = (o) => assert.equal(run({ files: PLAIN, ...o }).state, 'failure', JSON.stringify(o.comments?.[0]?.body || o));
-  fail({ comments: [] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD.slice(0, 12)}\nREVIEWER: agent-one`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-two`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD} if ok\nREVIEWER: agent-one`)] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { author_association: 'NONE' })] });
-  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { user: { login: 'someone-else', type: 'User' } })] });
-  fail({ comments: [SELF], pr: pr('summary only') });
+test('low risk: a RISK: high or RISK: top line still makes a plain PR need review (item 23)', () => {
+  for (const r of ['high', 'top']) {
+    assert.equal(run({ files: PLAIN, pr: pr(`AUTHOR-AGENT: agent-one\nRISK: ${r}\n`), comments: [SELF] }).state, 'failure', r);
+  }
+});
+test('item 22: matching is by whole path token, not substring', () => {
+  for (const f of ['docs/keyboard-notes.md', 'pc/scripts/monkey.mjs', 'vm/scripts/deploy-sidecar.sh', 'pc/scripts/rotate-token.mjs',
+    'pc/scripts/author-gate.mjs', 'docs/install-notes.md', 'pc/scripts/policy-lint.mjs', 'pc/hooks/pre-tool.mjs', 'pc/bridges/test_paperclip_review_autoclose.py']) {
+    assert.deepEqual(guardPaths([f], config), [], f);
+    assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
+  }
+  for (const f of ['vm/services/paperclip-guard-proxy.mjs', 'pc/worker/vendor/patient-filter.mjs', 'pc/estop/stop.ps1', 'registry/credentials/x.json', 'pc/scripts/backup-gate/lib/pem.mjs']) {
+    assert.deepEqual(guardPaths([f], config), [f], f);
+  }
 });
 test('low risk: a trusted REVIEW: CHANGES holds until a later independent approval', () => {
   const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
@@ -53,13 +56,11 @@ test('low risk: a trusted REVIEW: CHANGES holds until a later independent approv
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T03:00:00Z' });
   assert.equal(run({ files: PLAIN, comments: [changes, self, approve] }).state, 'success');
 });
-test('low risk: an independent approval of the exact head passes without a self-review', () => {
+test('low risk: an independent approval of the exact head is credited', () => {
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
   const r = run({ files: PLAIN, comments: [approve] });
   assert.equal(r.state, 'success');
   assert.match(r.description, /independent approval/);
-  assert.equal(run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] }).state, 'failure');
-  assert.equal(run({ files: PLAIN, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-one`)] }).state, 'failure');
 });
 test('scope all: plain PR without approval -> failure', () => {
   const r = run({ files: PLAIN, config: ALL_SCOPE });
@@ -200,101 +201,6 @@ test('guard list catches the real guard files', () => {
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
-});
-
-// JOSA-1589 #4: substring matches (`token` in tokenizer, `auth` in oauth, `gate` in gateway)
-// must not pull ordinary docs into high-risk review. Whole path segments still do.
-const ORDINARY_SUBSTRING_DOCS = [
-  'docs/tokenizer.md',
-  'docs/tokenizer-habits-cheat-sheet.md',
-  'docs/sender-guide.md',
-  'docs/send-off-notes.md',
-  'docs/webhook.md',
-  'docs/hooked-on-markdown.md',
-  'docs/aggregate-report.md',
-  'docs/gateway-notes.md',
-  'docs/delegate-list.md',
-  'docs/deployment-handbook.md',
-  'docs/installation-guide.md',
-  'docs/prerelease-checklist.md',
-  'docs/oauth.md',
-  'docs/oauth-glossary.md',
-  'docs/author-notes.md',
-  'notes/keyboard-shortcuts.md',
-  'docs/monkey-patch.md',
-];
-test('ordinary docs with high-risk substrings are not guard or top paths', () => {
-  assert.equal(matchesPathWord('docs/tokenizer.md', 'token'), false);
-  assert.equal(matchesPathWord('docs/oauth.md', 'auth'), false);
-  assert.equal(matchesPathWord('docs/gateway-notes.md', 'gate'), false);
-  assert.equal(matchesPathWord('docs/webhook.md', 'hook'), false);
-  assert.equal(matchesPathWord('docs/deployment-handbook.md', 'deploy'), false);
-  assert.equal(matchesPathWord('docs/installation-guide.md', 'install'), false);
-  assert.equal(matchesPathWord('docs/prerelease-checklist.md', 'release'), false);
-  assert.equal(matchesPathWord('docs/author-notes.md', 'auth'), false);
-  assert.deepEqual(guardPaths(ORDINARY_SUBSTRING_DOCS, config), []);
-  assert.deepEqual(topPaths(ORDINARY_SUBSTRING_DOCS, config), []);
-  for (const f of ORDINARY_SUBSTRING_DOCS) {
-    const r = run({ files: [f], comments: [SELF] });
-    assert.equal(r.state, 'success', f);
-    assert.match(r.description, /SELF-REVIEW: PASS/, f);
-  }
-});
-test('whole-segment and explicit high-risk paths still need review', () => {
-  const high = [
-    'vm/services/paperclip-guard-proxy.mjs',
-    'vm/services/paperclip-phi.mjs',
-    'pc/worker/phi-filter.mjs',
-    '.githooks/pre-commit',
-    '.githooks/pre-push',
-    '.github/workflows/estate-checks.yml',
-    '.github/CODEOWNERS',
-    'pc/hooks/pre-tool.mjs',
-    'pc/scripts/rotate-token.mjs',
-    'pc/scripts/ensure-windows-codex-auth-patch.mjs',
-    'pc/scripts/ensure-oauth-reliability-patch.mjs',
-    'pc/scripts/ensure-mcp-oauth-resource-patch.mjs',
-    'servers/pc/browser-use/cf_access_browser_auth.py',
-    'vm/scripts/deploy-sidecar.sh',
-    'tools/deployment-receipt/verify.py',
-    'pc/scripts/deployed-vs-repo-check.mjs',
-    'deployment-layout.test.mjs',
-    'vm/worker/install-worker.sh',
-    'pc/scripts/secret-scan.mjs',
-    'vm/worker/fetch-cloud-secrets.sh',
-    'registry/credentials/api-vault-item-019ef770798d9c4aff5d.json',
-    'pc/adapters/owner-approval.mjs',
-    'hermes-pc-control/owner_approval.py',
-    'docs/record-deploy.md',
-    'docs/install-notes.md',
-    'docs/clinical-notes.md',
-    'AGENTS.md',
-    'certs/server.pem',
-    'pc/scripts/log-pipe-redactor.mjs',
-    'pc/scripts/paperclip-key-consumers.mjs',
-  ];
-  assert.deepEqual(guardPaths(high, config), [...high].sort());
-  for (const f of high) {
-    assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
-  }
-  // Auth scripts stay high-risk (independent review or Codex + self-review). Top-level
-  // oauth/deploy/hook/credential paths still refuse a Codex-only pass.
-  assert.equal(evaluate({ pr: pr(), files: ['pc/scripts/ensure-windows-codex-auth-patch.mjs'], comments: [SELF], reviews: [], config }).state, 'failure');
-  for (const f of ['pc/scripts/ensure-oauth-reliability-patch.mjs',
-    'vm/scripts/deploy-sidecar.sh', 'pc/hooks/pre-tool.mjs',
-    '.githooks/pre-push', 'vm/services/paperclip-guard-proxy.mjs', 'registry/credentials/login-vault-item-0445273622752ff5fcad.json',
-    'tools/deployment-receipt/verify.py', 'pc/scripts/deployed-vs-repo-check.mjs',
-    'pc/scripts/uninstall-pc-door-service.ps1', 'deployment-layout.test.mjs']) {
-    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
-  }
-});
-test('segment matcher accepts hyphen and underscore phrases and .pem extensions', () => {
-  assert.equal(matchesPathWord('pc/adapters/owner-approval.mjs', 'owner-approval'), true);
-  assert.equal(matchesPathWord('hermes-pc-control/owner_approval.py', 'owner-approval'), true);
-  assert.equal(matchesPathWord('docs/hard-line.md', 'hard-line'), true);
-  assert.equal(matchesPathWord('certs/server.pem', '.pem'), true);
-  assert.equal(matchesPathWord('docs/readme.md', 'token'), false);
-  assert.equal(matchesPathWord('pc/scripts/rotate-token.mjs', 'token'), true);
 });
 
 // ---- I/O paths with a fake GitHub API (synthetic) ----
@@ -462,8 +368,7 @@ test('middle level: a trusted CHANGES holds even with a clean Codex review', () 
 });
 test('top level never passes on the Codex bot; any other agent approval does; RISK: top lifts a PR', () => {
   for (const f of ['vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
-    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/scripts/deploy-sidecar.sh', 'pc/estop/stop.ps1',
-    'pc/scripts/rotate-token.mjs', 'pc/keys/a.json']) {
+    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'pc/estop/stop.ps1', 'pc/keys/a.json']) {
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
     const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: any-agent`);
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [approve], reviews: [], config }).state, 'success', f);
@@ -477,9 +382,7 @@ test('RISK: top or a top path outside the guard list is never low risk', () => {
   assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
   assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
-  for (const f of ['docs/install-notes.md', 'notes/release-plan.md']) {
-    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
-  }
+  assert.equal(evaluate({ pr: pr(), files: ['docs/clinical-notes.md'], comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
 });
 test('Codex state: running security review, malformed JSON and an earlier quoted clean marker do not count', () => {
   const running = codexState({ sec: { commit_sha: HEAD, has_unresolved_findings: false, status: 'running' } });
@@ -490,19 +393,19 @@ test('Codex state: running security review, malformed JSON and an earlier quoted
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, two], reviews: [], config }).state, 'failure');
 });
 test('top level matches underscore names and emergency/hard-stop files', () => {
-  for (const f of ['hermes-pc-control/owner_approval.py', 'vm/guard_proxy.mjs', 'pc/emergency_stop_holds.py', 'pc/hooks/hardstops.mjs', 'pc/pc-shell-gate.mjs', 'pc/shared-guard-adapter.mjs']) {
+  for (const f of ['hermes-pc-control/owner_approval.py', 'vm/guard_proxy.mjs', 'pc/emergency_stop_holds.py', 'pc/worker/hardstop.mjs', 'pc/pc-shell-gate.mjs', 'pc/shared-guard-adapter.mjs']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
   }
 });
 test('approval enforcement is top level; a newer unreadable bot state beats an older clean one', () => {
-  for (const f of ['approval_record.py', 'hermes-pc-control/_approve-cloud.py', 'pc/protect-ward-flow.mjs', 'pc/memory-guard.mjs']) {
+  for (const f of ['hermes-pc-control/owner-approval.py', 'pc/memory-guard.mjs']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
   }
   const newerBad = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {not json} -->' };
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), newerBad], reviews: [], config }).state, 'failure');
 });
-test('hook code is top level; a malformed newest marker fails closed', () => {
-  for (const f of ['pc/hooks/pre-tool.mjs', '.githooks/pre-push', 'servers/workers/shared/guard.ts']) {
+test('guard code is top level; a malformed newest marker fails closed', () => {
+  for (const f of ['servers/workers/shared/guard.ts']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
   }
   const broken = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {"code_review": -->' };
@@ -515,4 +418,108 @@ test('cloud intake is top level; a truncated newest marker (no closing delimiter
   const tail = { ...codexState(), body: codexState().body + '\n<!-- codex-review-state:v1 {"code_review"' };
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, tail], reviews: [], config }).state, 'failure');
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config }).state, 'success');
+});
+
+// ---- Owner override + same-diff carry-over (Josh, 21 Dec 2026 20:39 / 21:00 AWST) ----
+const WORDS = 'JOSH-WORDS: "override review on PR 7" (21:05 AWST)';
+test('owner override + self-review replaces the agent review on guard and top-level files', () => {
+  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  for (const files of [GUARD, ['pc/adapters/owner-approval.mjs']]) {
+    const r = run({ files, comments: [ov, SELF] });
+    assert.equal(r.state, 'success', files[0]);
+    assert.match(r.description, /OWNER-OVERRIDE/);
+  }
+});
+test('owner override fails without words, self-review, exact sha, author login, or with a standing CHANGES', () => {
+  const fail = (comments) => assert.equal(run({ comments }).state, 'failure', comments.map((c) => c.body).join(' | '));
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`)]);
+  fail([comment(`OWNER-OVERRIDE: ${OLD}\n${WORDS}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: override (21:05 AWST)`), SELF]);
+  fail([comment(`  OWNER-OVERRIDE: ${HEAD}\n${WORDS}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } }), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { author_association: 'NONE' }), SELF]);
+  const changes = comment(`REVIEW: CHANGES\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
+  fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { updated_at: '2026-12-21T02:00:00Z' }), SELF]);
+});
+test('carry-over: an approval or self-review of an earlier same-diff head counts; others do not', () => {
+  const approveOld = comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`);
+  assert.equal(run({ comments: [approveOld] }).state, 'failure');
+  assert.equal(run({ comments: [approveOld], sameDiff: [OLD] }).state, 'success');
+  const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
+  const highPr = pr('AUTHOR-AGENT: agent-one\nRISK: high\n');
+  assert.equal(run({ files: PLAIN, pr: highPr, comments: [selfOld, codexState()], sameDiff: [OLD] }).state, 'success');
+  assert.equal(run({ files: PLAIN, pr: highPr, comments: [selfOld, codexState()], sameDiff: ['c'.repeat(40)] }).state, 'failure');
+  assert.equal(run({ files: PLAIN, pr: highPr, comments: [approveOld], sameDiff: [OLD] }).state, 'success');
+});
+test('diffSignature: order-free, fails closed on a missing patch or 300+ files', () => {
+  const a = { filename: 'a.mjs', status: 'modified', sha: '1', patch: '@@ -1 +1 @@\n-x\n+y' };
+  const b = { filename: 'b.md', status: 'added', sha: '2', patch: '@@ +1 @@\n+z' };
+  assert.equal(diffSignature([a, b]), diffSignature([b, a]));
+  assert.notEqual(diffSignature([a, b]), diffSignature([a, { ...b, sha: '3' }]));
+  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, patch: '@@ -2 +2 @@\n-x\n+y' }]));
+  assert.equal(diffSignature([{ filename: 'bin.png', status: 'modified', sha: '4' }]), null);
+  assert.equal(diffSignature(Array.from({ length: 300 }, (_, i) => ({ ...a, filename: `f${i}` }))), null);
+  assert.equal(diffSignature(undefined), null);
+});
+test('sameDiffHeads: keeps only cited shas whose compare matches the head; errors leave a sha out', async () => {
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const C = 'c'.repeat(40), D = 'd'.repeat(40);
+  const files = { [HEAD]: same, [OLD]: same, [C]: [{ ...same[0], sha: '9' }] };
+  const api = { async call(_m, path) {
+    const m = /compare\/base1\.\.\.([0-9a-f]{40})$/.exec(path);
+    if (!m || !files[m[1]]) throw new Error('404');
+    return { files: files[m[1]] };
+  } };
+  const comments = [
+    comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`),
+    comment(`SELF-REVIEW: PASS ${C}\nREVIEWER: agent-one`),
+    comment(`REVIEW: APPROVE ${D}\nREVIEWER: agent-two`),
+    comment(`REVIEW: APPROVE ${'e'.repeat(40)}\nREVIEWER: x`, { author_association: 'NONE' }),
+  ];
+  const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments });
+  assert.deepEqual(got, [OLD]);
+  assert.deepEqual(await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD } }, comments }), []);
+});
+test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candidate', async () => {
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const api = { async call(_m, path) { if (/compare\/base1\.\.\.[0-9a-f]{40}$/.test(path)) return { files: same }; throw new Error('404'); } };
+  const reviews = [{ state: 'APPROVED', author_association: 'MEMBER', commit_id: OLD, user: { login: 'reviewer' } },
+    { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
+  const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
+  assert.deepEqual(got, [OLD]);
+});
+// After #365 dropped deploy/install words, these real deploy and install tools stay top level
+// only through explicit topPaths/topPrefixes. Ordinary deployment docs stay low risk.
+test('explicit deploy and install tools stay top level without restoring dropped words', () => {
+  const top = [
+    'tools/deployment-receipt/verify.py',
+    'tools/deployment-receipt/test_verify.py',
+    'tools/deployment-receipt/README.md',
+    'pc/scripts/deployed-vs-repo-check.mjs',
+    'pc/scripts/test-deployed-vs-repo-check.mjs',
+    'pc/scripts/uninstall-pc-door-service.ps1',
+  ];
+  assert.deepEqual(topPaths(top, config), [...top].sort());
+  for (const f of top) {
+    assert.equal(run({ files: [f], comments: [] }).state, 'failure', f);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+    const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [approve], reviews: [], config }).state, 'success', f);
+  }
+  for (const f of ['docs/deployment-handbook.md', 'docs/installation-guide.md', 'deployment-layout.test.mjs', 'vm/scripts/deploy-sidecar.sh']) {
+    assert.deepEqual(topPaths([f], config), [], f);
+    assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
+  }
+  for (const word of ['token', 'hook', 'gate', 'deploy', 'auth', 'approv', 'install', 'release']) {
+    assert.equal((config.words || []).includes(word), false, word);
+    assert.equal((config.topWords || []).includes(word), false, word);
+  }
+});
+test('carry-over never applies to a Codex state (security review is per head)', () => {
+  const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
+    author_association: 'NONE', user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' } };
+  const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
+  const r = run({ files: GUARD, comments: [codexOld, selfOld], sameDiff: [OLD] });
+  assert.equal(r.state, 'failure');
 });

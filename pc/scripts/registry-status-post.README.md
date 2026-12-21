@@ -51,7 +51,7 @@ Default path: `%LOCALAPPDATA%\hermes\ESTOP`. Override with env `HERMES_ESTOP_PAT
 
 ## Install the daily task
 
-User-level, hidden, daily at 07:40, `MultipleInstances = IgnoreNew`. Dry run unless `-Apply`.
+User-level, hidden, daily at 07:40, `MultipleInstances = IgnoreNew`. Dry run unless `-Apply`. An existing task of the same name in the root task folder keeps its definition.
 
 ```
 pwsh -File pc/scripts/install-registry-status-task.ps1
@@ -60,13 +60,13 @@ pwsh -File pc/scripts/install-registry-status-task.ps1 -Apply
 
 The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath>` from that checkout. Node and Python must be on PATH for that user.
 
-## Uninstall (one-step undo)
+The installer registers the task disabled, exports its definition, saves and verifies an undo receipt under `%LOCALAPPDATA%\AgentEstate\RegistryStatusUndo`, and rechecks the disabled definition. Wait for the verified receipt location. Run its disabled verification command, then turn on **View → Show Hidden Tasks** in Task Scheduler, inspect the matching task in the root of Task Scheduler Library, and choose **Enable**. Leave the task disabled if registration or verification fails.
 
-```
-pwsh -File pc/scripts/install-registry-status-task.ps1 -Uninstall -Apply
-```
+## Manual removal
 
-That removes only `Estate_Registry_Status_Daily`. If you installed with a custom `-TaskName` or `-RepoPath`, use the undo line the installer printed; it includes those values. The poster script and the hub's last stored view are left as they are.
+Run the receipt's verification command for the task's current enabled state. It checks the ownership marker, action and full exported definition. If it reports a match, inspect the matching task in the root of Task Scheduler Library and choose **Delete**. Stop if the check fails or the task has changed since the check.
+
+Windows Task Scheduler enables and deletes tasks by path. The installer leaves both actions to the operator because the scheduler cannot make either action conditional on the verified definition.
 
 ## Tests
 

@@ -381,8 +381,37 @@ def run_looks_dead(state, new_msgs, started_at):
     return None
 
 
+RUN_MARKER_RE = re.compile(r"^(?:\[From [^\]\r\n]*\] )?\[run:([a-z0-9-]+)\](?:\s|$)")
+
+
+def owns_run_message(msg, token):
+    marker = RUN_MARKER_RE.match(extract_text(msg)) if msg.get("role") == "user" else None
+    return marker is not None and marker[1] == token
+
+
+def select_run_messages(msgs, token):
+    dict_msgs = [m for m in msgs if isinstance(m, dict)]
+    for idx in range(len(dict_msgs) - 1, -1, -1):
+        if dict_msgs[idx].get("role") == "user":
+            # Only the latest user turn can own the tail.
+            return dict_msgs[idx + 1:] if owns_run_message(dict_msgs[idx], token) else None
+    return None
+
+
+def chat_run_id(session_key, token):
+    # The gateway also uses chat.send's key as its run ID, including in its global dedupe cache.
+    return hashlib.sha256(f"paperclip-openclaw:{session_key}:{token}".encode()).hexdigest()
+
+
+def scoped_history(resp, session_key):
+    payload = resp.get("payload") if isinstance(resp, dict) and resp.get("ok") else None
+    if isinstance(payload, dict) and payload.get("sessionKey", session_key) == session_key:
+        return payload
+    return None
+
+
 def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
-    """Poll chat history until the run's final assistant reply is stable, then emit it.
+    """Poll the run's chat history for a confirmed reply or a stable reply on older gateways.
 
     Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
     the gateway and a later `wait --token` call can pick it up without resending the task.
@@ -392,11 +421,16 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     candidate = None
     stable_since = 0.0
     last_window = []
+    run_id = chat_run_id(session_key, token)
 
+    params = {"sessionKey": session_key, "limit": history_limit}
     while time.monotonic() < deadline:
         time.sleep(3)
-        poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
-        if not isinstance(poll, dict) or not poll.get("ok"):
+        poll = call_read_with_retry(state, "chat.history", params, timeout_s=25.0, attempts=2)
+        history = scoped_history(poll, session_key)
+        if history is None:
+            last_window = []
+            candidate = None
             continue
         msgs = unwrap_messages(poll)
         new_msgs = select_new(msgs)
@@ -407,6 +441,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             candidate = None
             continue
         if not new_msgs:
+            candidate = None
             continue
         last_window = new_msgs
         last_msg = new_msgs[-1]
@@ -414,14 +449,16 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             err_text = extract_text(last_msg).strip()
             if err_text:
                 emit({"ok": False, "sessionKey": session_key, "runToken": token, "gatewayError": True, "error": err_text[:2000]}, 1, state["redact"])
-        new_assistants = [m for m in new_msgs if m.get("role") == "assistant"]
-        if not new_assistants or last_msg.get("role") != "assistant":
+        if last_msg.get("role") != "assistant":
+            candidate = None
             continue
         stop = str(last_msg.get("stopReason") or last_msg.get("stop_reason") or "").strip().lower()
         if "tool" in stop:
+            candidate = None
             continue
         reply_text = extract_text(last_msg)
         if not reply_text.strip():
+            candidate = None
             if stop in {"error", "aborted", "refusal", "content_filter"} or last_msg.get("error") or last_msg.get("errorMessage"):
                 err_detail = str(last_msg.get("errorMessage") or last_msg.get("error") or stop or "assistant error").strip()
                 emit(
@@ -438,13 +475,63 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                     state["redact"],
                 )
             continue
-        marker = json.dumps([last_msg.get("id") or last_msg.get("messageId"), last_msg.get("timestamp") or last_msg.get("createdAt"), reply_text], ensure_ascii=False)
+        session_info = history.get("sessionInfo")
+        if isinstance(session_info, dict) and session_info.get("hasActiveRun") is True:
+            candidate = None
+            continue
+        marker = message_signature(last_msg)
+        confirmed = False
+        if state.get("agent_wait") and stop in {"stop", "end_turn"}:
+            # A turn may settle before its final row reaches history. Use the exact
+            # run's full short reply as confirmation and recheck current ownership.
+            result = call_read_with_retry(state, "agent.wait", {"runId": run_id, "timeoutMs": 0},
+                                          timeout_s=2.0, attempts=1)
+            terminal = result.get("payload") if result.get("ok") else None
+            if isinstance(terminal, dict):
+                status = terminal.get("status")
+                if terminal.get("runId") != run_id or status == "pending" or terminal.get("yielded") is True:
+                    candidate = None
+                    continue
+                if status == "error" or (status == "timeout" and terminal.get("endedAt") is not None):
+                    emit({"ok": False, "sessionKey": session_key, "runToken": token,
+                          "gatewayError": True, "status": "blocked", "error": f"gateway run ended with status {status}"},
+                         1, state["redact"])
+                snapshot = terminal.get("terminalReply")
+                if status == "ok" and isinstance(snapshot, dict):
+                    if snapshot.get("disposition") != "visible":
+                        candidate = None
+                        continue
+                    text = snapshot.get("text")
+                    if not isinstance(text, str) or not text:
+                        candidate = None
+                        continue
+                    reply = reply_text.strip()
+                    preview = text.endswith("…")
+                    text_units = len(text.encode("utf-16-le", "surrogatepass")) // 2
+                    # A capped snapshot cannot prove a long reply is complete, but it can
+                    # rule out stale history or a history row that is itself just the preview.
+                    exact = reply == text and (not preview or text_units < 4095)
+                    matching_long_reply = (preview and reply.startswith(text[:-1])
+                                           and len(reply.encode("utf-16-le", "surrogatepass")) > 8192)
+                    if not exact and not matching_long_reply:
+                        candidate = None
+                        continue
+                    if exact and not preview and text_units < 4096:
+                        fresh = call_read_with_retry(state, "chat.history", params, timeout_s=2.0, attempts=1)
+                        fresh_history = scoped_history(fresh, session_key)
+                        latest = select_new(unwrap_messages(fresh)) if fresh_history is not None else None
+                        fresh_info = fresh_history.get("sessionInfo") if fresh_history else None
+                        if (not latest or latest[-1] != last_msg
+                                or (isinstance(fresh_info, dict) and fresh_info.get("hasActiveRun") is True)):
+                            last_window = latest or []
+                            candidate = None
+                            continue
+                        confirmed = True
         now = time.monotonic()
         if marker != candidate:
             candidate = marker
             stable_since = now
-            continue
-        if now - stable_since >= 12.0:
+        if confirmed or now - stable_since >= 12.0:
             reply_status = classify_reply_status(reply_text, stop_reason=stop, msg=last_msg)
             emit(
                 {
@@ -462,8 +549,8 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     if started_at:
         # Re-attach only: before reporting "still running", make sure the run can still finish.
         last = None
-        poll = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": history_limit}, timeout_s=25.0, attempts=2)
-        if isinstance(poll, dict) and poll.get("ok"):
+        poll = call_read_with_retry(state, "chat.history", params, timeout_s=25.0, attempts=2)
+        if scoped_history(poll, session_key) is not None:
             last = select_new(unwrap_messages(poll))
             # Never reuse a stale progress signature after losing the token.
             last_window = last or []
@@ -617,6 +704,10 @@ def main():
         state["boot_at"] = hello_boot_at(conn)
         if g is None:
             emit({"ok": False, "sessionKey": session_key, "error": f"gateway connect failed: {conn.get('error')}"}, 1, state["redact"])
+        hello = conn.get("payload")
+        features = hello.get("features") if isinstance(hello, dict) else None
+        methods = features.get("methods") if isinstance(features, dict) else None
+        state["agent_wait"] = isinstance(methods, list) and "agent.wait" in methods
 
         if mode == "history":
             limit = max(1, min(parse_int(get_opt(args, "--limit", "6"), 6), 100))
@@ -644,25 +735,12 @@ def main():
             if not token:
                 emit({"ok": False, "sessionKey": session_key, "error": "wait needs --token"}, 1, state["redact"])
             wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
-            marker_text = f"[run:{token}]"
-
-            def select_after_token(msgs):
-                dict_msgs = [m for m in msgs if isinstance(m, dict)]
-                for idx in range(len(dict_msgs) - 1, -1, -1):
-                    if dict_msgs[idx].get("role") == "user":
-                        # Only the latest user turn can own the tail. Neither
-                        # the size nor age of a window establishes ownership.
-                        if marker_text in extract_text(dict_msgs[idx]):
-                            return dict_msgs[idx + 1:]
-                        return None
-                return None
-
             started_raw = get_opt(args, "--started-at", "")
             try:
                 started_at = float(started_raw) if started_raw else None
             except ValueError:
                 started_at = None
-            poll_for_final(state, session_key, select_after_token, wait_s, token,
+            poll_for_final(state, session_key, lambda msgs: select_run_messages(msgs, token), wait_s, token,
                            history_limit=WAIT_HISTORY_LIMIT, started_at=started_at)
 
         task_text = args[1] if len(args) > 1 else ""
@@ -683,7 +761,16 @@ def main():
                 if is_archived_error(hist_before):
                     continue
                 emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
+            if scoped_history(hist_before, session_key) is None:
+                emit({"ok": False, "sessionKey": session_key, "error": "baseline history did not match the requested session"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+            if any(owns_run_message(msg, token) for msg in before_msgs):
+                # A caller retry may arrive after the original turn was admitted or archived.
+                # Reattach to that turn without sending the task into a follow-on session.
+                before_sigs = []
+                send_succeeded = True
+                record_session_choice(get_opt(args, "--session-out", ""), candidate)
+                break
             before_sigs = [message_signature(m) for m in before_msgs]
             message = body
             if previous and candidate != previous:
@@ -695,7 +782,7 @@ def main():
                     "sessionKey": session_key,
                     "message": message,
                     "deliver": False,
-                    "idempotencyKey": str(uuid.uuid4()),
+                    "idempotencyKey": chat_run_id(session_key, token),
                 },
                 time.monotonic() + 30,
             )
@@ -713,7 +800,9 @@ def main():
                   "error": f"every follow-on chat for {session_slug} is archived"}, 1, state["redact"])
         state["token"] = token
 
-        poll_for_final(state, session_key, lambda msgs: find_new_messages(msgs, before_sigs), wait_s, token)
+        poll_for_final(state, session_key,
+                       lambda msgs: select_run_messages(find_new_messages(msgs, before_sigs), token),
+                       wait_s, token)
     except SystemExit:
         raise
     except Exception as exc:
