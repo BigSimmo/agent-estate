@@ -57,4 +57,3 @@ if ($global:RegistryFixtureRemovals) { throw 'Dry-run unregistered a task' }
 if ($global:RegistryFixtureRemovals -ne 1 -or $global:RegistryFixtureItems.Count -ne 1 -or $global:RegistryFixtureItems[0].TaskPath -ne '\Other\') {
   throw 'Uninstall did not preserve the unrelated task'
 }
-
