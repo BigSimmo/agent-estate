@@ -118,7 +118,6 @@ for (const [label, fields, code] of [
 
 for (const phase of ['register', 'poll', 'cancel']) {
   test(`shim bounds stalled ${phase} response bodies`, async () => {
-    let child;
     let registrations = 0;
     let cancellations = 0;
     const code = await runShim((req, res) => {
@@ -126,10 +125,13 @@ for (const phase of ['register', 'poll', 'cancel']) {
       else if (req.method === 'POST') {
         registrations++;
         if (phase !== 'register') return queued(res);
-      } else if (phase === 'cancel') child.kill('SIGTERM');
+      } else if (phase === 'cancel') {
+        // A definitive poll failure enters cancellation on Windows and POSIX.
+        return res.writeHead(403).end('{}');
+      }
       res.writeHead(200).write('{');
-    }, (proc) => { child = proc; }, 300);
-    assert.equal(code, phase === 'cancel' ? 143 : 4);
+    }, undefined, 300);
+    assert.equal(code, 4);
     assert.equal(registrations, 1);
     assert.equal(cancellations, 1);
   });
