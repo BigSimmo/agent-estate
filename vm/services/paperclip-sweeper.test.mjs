@@ -3158,7 +3158,7 @@ const rrAgent = (name, extra = {}) => ({ id: `id-${name}`, name, status: 'idle',
 const RR_ROTA_NAMES = [...REVIEW_ROTA_DEFAULT];
 const rrAgents = (overrides = {}) => RR_ROTA_NAMES.map((name) => rrAgent(name, overrides[name] || {}));
 const rrIssue = (fields = {}) => ({ id: 'rv-1', identifier: 'JOSA-1', title: 'Synthetic review', status: 'in_review', projectId: 'p',
-  assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic.', createdAt: '2026-12-12T04:00:00Z',
+  assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic. PR: https://github.com/example/repo/pull/1', createdAt: '2026-12-12T04:00:00Z',
   updatedAt: '2026-12-12T05:19:00Z', ...fields });
 
 async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {} } = {}) {
@@ -3204,7 +3204,7 @@ test('review router: the author is never picked (assignee, handoff_from, AUTHOR-
   for (const issue of [
     rrIssue({ assigneeAgentId: 'id-hermes-cloud' }),
     rrIssue({ assigneeAgentId: null, kvLabels: { handoff_from: 'hermes-cloud' } }),
-    rrIssue({ assigneeAgentId: null, description: 'Work done.\nAUTHOR-AGENT: hermes-cloud\n' }),
+    rrIssue({ assigneeAgentId: null, description: 'Work done https://github.com/example/repo/pull/1\nAUTHOR-AGENT: hermes-cloud\n' }),
   ]) {
     const m = await routerSweep(t, { issue });
     await m.sweep();
@@ -3356,4 +3356,31 @@ test('review router: a person-reviewed case (reviewer label that is not an agent
   const report = await m.sweep();
   assert.deepEqual(m.patches(), []);
   assert.deepEqual(report.reviewRouter.skipped, [{ issueId: 'rv-1', reason: 'human_reviewer' }]);
+});
+
+test('review router: only real review cases (PR link, reviewer label or staged agent), never beside a person', async (t) => {
+  const noLink = await routerSweep(t, { issue: rrIssue({ description: 'Synthetic, no link.' }) });
+  await noLink.sweep();
+  assert.deepEqual(noLink.routerWrites(), []);
+  const human = await routerSweep(t, { issue: rrIssue({ executionPolicy: { stages: [{ type: 'review', participants: [{ type: 'user', userId: 'u1' }] }] } }) });
+  await human.sweep();
+  assert.deepEqual(human.routerWrites(), []);
+});
+
+test('review router: the board return-assignee counts as the author', async (t) => {
+  const m = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: null, executionState: { returnAssignee: { type: 'agent', agentId: 'id-hermes-cloud' } } }) });
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'codex');
+});
+
+test('review router: an accepted reviewer who goes paused is replaced', async (t) => {
+  const agents = rrAgents();
+  const m = await routerSweep(t, { agents });
+  await m.sweep();
+  m.comments.push({ authorAgentId: 'id-hermes-cloud', body: 'Looking now.', createdAt: new Date(m.options.nowMs + 5 * RR_MIN).toISOString() });
+  await m.sweep(10 * RR_MIN);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  agents.find((a) => a.id === 'id-hermes-cloud').status = 'paused';
+  await m.sweep(20 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli');
 });

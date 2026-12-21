@@ -367,3 +367,21 @@ test('top level never passes on the Codex bot; any other agent approval does; RI
   const topPr = pr('AUTHOR-AGENT: agent-one\nRISK: top\n');
   assert.equal(evaluate({ pr: topPr, files: MID, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
 });
+test('RISK: top or a top path outside the guard list is never low risk', () => {
+  const topPr = pr('AUTHOR-AGENT: agent-one\nRISK: top\n');
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
+  for (const f of ['docs/install-notes.md', 'notes/release-plan.md']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});
+test('Codex state: running security review, malformed JSON and an earlier quoted clean marker do not count', () => {
+  const running = codexState({ sec: { commit_sha: HEAD, has_unresolved_findings: false, status: 'running' } });
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, running], reviews: [], config }).state, 'failure');
+  const bad = { ...codexState(), body: '<!-- codex-review-state:v1 {"code_review": "x"} -->' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, bad], reviews: [], config }).state, 'failure');
+  const two = { ...codexState(), body: codexState().body + codexState({ unresolved: true }).body };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, two], reviews: [], config }).state, 'failure');
+});

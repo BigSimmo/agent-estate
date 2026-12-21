@@ -126,25 +126,30 @@ export function declaredTopRisk(body, comments = []) {
 }
 // Only the real GitHub App account counts: `[bot]` logins cannot be taken by people or other apps.
 export const CODEX_BOT = 'chatgpt-codex-connector[bot]';
-const CODEX_STATE_RE = /<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/;
+const CODEX_STATE_RE_G = /<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/g;
 export function codexClean(comments, head) {
   if (!head) return false;
   let latest = null;
   for (const c of comments) {
     if (c.user?.login !== CODEX_BOT || c.user?.type !== 'Bot') continue;
-    const m = CODEX_STATE_RE.exec(String(c.body || ''));
-    if (!m) continue;
+    // The bot appends its state marker last; take the last match so text the bot quotes can't stand in for it.
+    const all = [...String(c.body || '').matchAll(CODEX_STATE_RE_G)];
+    if (!all.length) continue;
     let st;
-    try { st = JSON.parse(m[1]); } catch { continue; }
+    try { st = JSON.parse(all[all.length - 1][1]); } catch { continue; }
+    if (!st || typeof st !== 'object' || Array.isArray(st)) continue;
     const when = effectiveAt(c);
     if (!latest || when >= latest.when) latest = { when, st };
   }
   if (!latest) return false;
-  const code = latest.st.code_review || {};
-  const sec = latest.st.security_review || {};
-  if ((code.commit_sha || '').toLowerCase() !== head.toLowerCase() || code.status !== 'completed') return false;
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const str = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+  const code = obj(latest.st.code_review);
+  const sec = obj(latest.st.security_review);
+  if (str(code.commit_sha) !== head.toLowerCase() || code.status !== 'completed') return false;
   if (code.has_unresolved_findings !== false) return false;
-  if ((sec.commit_sha || '').toLowerCase() === head.toLowerCase() && sec.has_unresolved_findings !== false) return false;
+  // A security review on this head must have finished clean; one still running or failed holds the PR.
+  if (str(sec.commit_sha) === head.toLowerCase() && (sec.status !== 'completed' || sec.has_unresolved_findings !== false)) return false;
   return true;
 }
 
@@ -238,7 +243,10 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   // Exempt only a real GitHub bot account (type Bot) whose login is listed; a user named like a bot is not exempt.
   const exempt = pr.user?.type === 'Bot'
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
-  const flagged = !guards.length && declaredHighRisk(pr.body, comments);
+  // The top level is worked out first: a top path or `RISK: top` is always high risk, even outside the guard list.
+  const top = topPaths(files, config);
+  const topLevel = top.length > 0 || declaredTopRisk(pr.body, comments);
+  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, comments));
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
@@ -263,15 +271,13 @@ export function evaluate({ pr, files, comments, reviews, config }) {
     };
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
-  const top = topPaths(files, config);
-  const topLevel = top.length > 0 || declaredTopRisk(pr.body, comments);
   if (!topLevel && !all && !cutoff && codexClean(comments, head) && selfReviewed(comments, head, author, authorAgent)) {
     return { state: 'success', description: clip(`clean automatic Codex review of ${head.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
   }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
-  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? 'RISK: high declared' : 'every PR needs review';
+  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? (topLevel ? 'top level' : 'RISK: high declared') : 'every PR needs review';
   if (cutoff) return { state: 'failure', description: clip(`${what}; REVIEW: CHANGES holds it; ${why}`) };
   if (!topLevel && !all) return { state: 'failure', description: clip(`${what}; needs any other agent's REVIEW: APPROVE, or a clean Codex review (@codex review) + SELF-REVIEW`) };
   return { state: 'failure', description: clip(`${top.length ? `top level (${top[0]})` : what}; ${why}`) };

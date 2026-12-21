@@ -1346,6 +1346,11 @@ function reviewCaseIsRoutable(issue) {
   if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
   if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
   if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
+  // A review stage with any person in it is that person's to run; the router never adds an agent beside them.
+  if ((issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
+      (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)))) return false;
+  // Only real review cases: a PR link, a reviewer label or an agent already staged as reviewer.
+  if (!reviewPrLink(issue) && !kv.reviewer && !stagedReviewerId(issue)) return false;
   return issue.status === 'in_review' || (Boolean(kv.reviewer) && String(kv.risk).toLowerCase() === 'high' &&
     ['todo', 'in_progress', 'blocked'].includes(issue.status));
 }
@@ -1364,6 +1369,9 @@ function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
     else for (const a of agentsById.values()) if (String(a.id).toLowerCase() === text) ids.add(a.id);
   };
   addRef(issue?.kvLabels?.handoff_from);
+  // The board records who gets the work back after review: that is the author.
+  const back = issue?.executionState?.returnAssignee?.agentId;
+  if (back && back !== reviewerId) ids.add(back);
   addRef(/^\s*AUTHOR-AGENT:\s*([A-Za-z0-9._-]+)/im.exec(String(issue?.description ?? ''))?.[1]);
   const askedIds = new Set((entry?.asked || []).map((a) => a.agentId));
   // Once review starts the board may move the assignee to the reviewer; never count a reviewer as the author.
@@ -1399,8 +1407,9 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
     const comments = deps.comments ?? null;
     const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
       runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
-    if (acted) return 'accepted';
+    // Out of usage wins over an earlier acknowledgement: a reviewer who stopped mid-review is replaced.
     if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
+    if (acted) return 'accepted';
     if (comments === null) return 'pending'; // cannot prove silence, so never time out
     return nowMs - existing.at >= REVIEW_ACK_MS ? 'no_answer' : 'pending';
   }
@@ -1477,6 +1486,12 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       const entry = state.reviewRouter[issue.id] ?? (dry ? blank : (state.reviewRouter[issue.id] = blank));
       const authors = reviewAuthorIds(issue, agentsById, entry, current?.id);
       if (!dry) entry.authors = [...authors];
+      // Back in review after rework (or seen for the first time in review): any earlier acceptance is stale.
+      if (!dry && entry.lastStatus && entry.lastStatus !== 'in_review' && issue.status === 'in_review') entry.acceptedBy = null;
+      if (!dry) entry.lastStatus = issue.status;
+      // An accepted reviewer who is now paused or out of usage is replaced like any other.
+      if (entry.acceptedBy && current && entry.acceptedBy === current.id &&
+          reviewerOutOfUsage(current, latestRunByAgent.get(current.id), nowMs)) { if (!dry) entry.acceptedBy = null; }
       if (entry.acceptedBy && current && entry.acceptedBy === current.id) { rr.accepted.push(identifier); continue; }
       // A reviewer found on the board with no ask on record starts its 30 minutes now (no stampede on first run).
       if (current && !authors.has(current.id) && entry.asked.at(-1)?.agentId !== current.id) {
