@@ -26,12 +26,18 @@ function Get-ProofAction([int]$Number,[string]$ProbePath) {
 function Restore-Probe([int]$Number) {
     $job=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
     if ($job.Actions[0].Execute -ceq $ProbePath) {
+        $original=Get-ProofTask $Number $ProbePath
+        if ($original.State -ne 'Disabled') { Disable-ScheduledTask -InputObject $original | Out-Null }
         if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') { throw 'Original task was not disabled' }
         return
     }
     $owned=Get-ProofTask $Number $proofExe
-    Disable-ScheduledTask -InputObject $owned | Out-Null
-    if ($owned.State -eq 'Running') { Stop-ScheduledTask -InputObject $owned }
+    try {
+        if ($owned.State -in 'Running','Queued') { Stop-ScheduledTask -InputObject $owned }
+    } finally {
+        Disable-ScheduledTask -InputObject $owned | Out-Null
+    }
+    if ((Get-ProofTask $Number $proofExe).State -ne 'Disabled') { throw 'Unverified reader stop' }
     Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number] -Action (Get-ProofAction $Number $ProbePath) | Out-Null
     Disable-ScheduledTask -InputObject (Get-ProofTask $Number $ProbePath) | Out-Null
     if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') { throw 'Rollback not verified' }
@@ -51,15 +57,18 @@ function Invoke-OneProof([int]$Number) {
         $end=[DateTime]::UtcNow.AddSeconds(75)
         do {
             Start-Sleep -Milliseconds 550
+            Assert-OwnerStopClear
             $now=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
             $info=$now | Get-ScheduledTaskInfo
             if ([DateTime]::UtcNow -gt $end) {throw 'Diagnostic timeout'}
         } until ($info.LastRunTime -gt $before -and $now.State -eq 'Ready' -and $info.LastTaskResult -ne 267009)
         if ($info.LastTaskResult -ne 0) {
-            if ($info.LastTaskResult -in (60..73)) {throw ('Proof status '+$info.LastTaskResult)}
+            if ($info.LastTaskResult -in (60..74)) {throw ('Proof status '+$info.LastTaskResult)}
             throw 'Reader did not complete'
         }
-    } finally { Restore-Probe $Number }
+    } finally {
+        try { Restore-Probe $Number } catch { throw 'Rollback not verified' }
+    }
 }
 if ($MyInvocation.InvocationName -eq '.') {return}
 if ($Operation -eq 'Preview') { 'Preview only. No task or network operations.';return }
@@ -86,7 +95,7 @@ try {
         if ($fileName -like '*.ps1') { . $file }
     }
     $ids=@(Get-TrialSids)
-    $proofExe="$TrialRoot\reader-diagnostic-v1.exe"
+    $proofExe="$TrialRoot\reader-diagnostic-v2.exe"
     Assert-TrialFiles $ids
     if ($Operation -eq 'Restore') {
         foreach ($number in 0..2) { Restore-Probe $number }
@@ -103,7 +112,7 @@ try {
     }
     $phase=43
     Install-VerifiedFile "$TrialRoot\cli-v3\op.exe" "$TrialRoot\op.exe" '09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
-    Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\reader-diagnostic-v1.exe' $proofExe '8ACB257CE878FFEF5A635B034F1A79ADA376F7510132815613C442D3F3468BBC'
+    Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\reader-diagnostic-v2.exe' $proofExe '43FE0E3FD9E1B7D85DE9476A27D249B3D52A29EE70876B5D5F694711D44CC194'
     $phase=44
     foreach ($number in 0..2) {
         $config="$TrialRoot\op-$number"
@@ -121,7 +130,8 @@ try {
     Assert-ReaderSetup $ids
     exit 0
 } catch {
-    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-3])$') {exit (100*($number+1)+[int]$Matches[1])}
+    if ($_.Exception.Message -eq 'Rollback not verified') {exit 58}
+    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-4])$') {exit (100*($number+1)+[int]$Matches[1])}
     exit $phase
 } finally {
     foreach ($holder in $held) { $holder.Dispose() }
