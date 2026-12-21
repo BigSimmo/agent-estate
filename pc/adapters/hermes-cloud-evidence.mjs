@@ -24,13 +24,17 @@ with os.fdopen(fd, "rb") as source:
     data = source.read(${LIMIT + 1})
 print("${FRAME}" + base64.b64encode(data).decode("ascii"))`;
 
+export function unsafeEvidence(text) {
+  return /(?:password|passwd|token|secret|api[_-]?key|sessionid)\s*[:=]|\bsshpass\b|\bcurl\b[^\n]*(?:\s-[buH]|\s--(?:user|cookie|header))|(?:authorization|cookie|x-auth)\s*:/i.test(text);
+}
+
 export function evidenceComment(content) {
   if (!Buffer.isBuffer(content) || content.length > LIMIT) return null;
   let text;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(content).trim(); }
   catch { return null; }
   if (!text || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/u.test(text) ||
-      hasSensitiveContent(text).blocked) return null;
+      unsafeEvidence(text) || hasSensitiveContent(text).blocked) return null;
   const digest = createHash("sha256").update(content).digest("hex");
   // Quote each physical line as data. Entity-escape routing and Markdown syntax.
   const quoted = text.split(/\r\n|[\r\n\u2028\u2029]/u).map(line => "> " + line.replace(

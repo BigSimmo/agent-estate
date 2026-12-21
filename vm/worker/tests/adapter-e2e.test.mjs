@@ -211,7 +211,7 @@ test("adapter + Linux dispatcher: a run still going when ssh drops is reported a
 });
 
 test("adapter reports Hermes evidence once and sends no execution on repeated wakes", linuxOnly, async () => {
-  const evidence = "PAPERCLIP_EVIDENCE_V1 " + Buffer.from("Three synthetic checks passed.").toString("base64");
+  const evidence = "PAPERCLIP_EVIDENCE_V1 " + Buffer.from("issueVersion: 7\nThree synthetic checks passed.").toString("base64");
   await withFixture("exit 255", async ({ env: transport, sshLog }) => {
     await withPaperclip(async ({ env, requests, final }) => {
       for (let wake = 0; wake < 2; wake += 1) {

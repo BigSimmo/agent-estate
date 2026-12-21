@@ -111,7 +111,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !(CARD_YES_RE.test(words) || /^i (?:approve|confirm)\b/.test(words)) || CARD_NO_RE.test(words) || f.words.includes("?")) {
+      !/^(?:yes(?: please| post it| go ahead| do it)?|yep|yeah|ok|okay|approve|approved|go ahead|do it|proceed|confirm|confirmed|please do|i approve|i confirm)$/.test(words) || CARD_NO_RE.test(words) || f.words.includes("?")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);

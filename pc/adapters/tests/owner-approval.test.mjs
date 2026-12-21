@@ -7,7 +7,7 @@ import path from "node:path";
 import {
   JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed,
 } from "../owner-approval.mjs";
-import { pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
+import { claimDecision, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
 
 const ISSUE = "issue-uuid-1";
 const NOW = Date.parse("2026-12-13T03:00:00Z");
@@ -121,8 +121,9 @@ test("command approval covers exact text across line endings, typed in any agent
   assert.ok(note.includes(allow));
   assert.ok(note.includes("printf 'a  b'\n    whoami"));
   assert.match(note, /any agent chat/);
-  for (const sensitive of ["curl --password syntheticDummy", "echo TOKEN='syntheticDummy'", "curl -H 'Bearer syntheticDummy'",
-    "curl -H 'Authorization: Basic syntheticDummy'", "curl -u user:syntheticDummy"]) {
+  const sample = "syntheticDummy";
+  for (const sensitive of ["sshpass -p ", "curl -b sessionid=", "curl --password ", "echo TOKEN=",
+    "curl -H Bearer ", "curl -H X-Auth: ", "curl -H Authorization: Basic ", "curl -u user:"].map(prefix => prefix + sample)) {
     assert.doesNotMatch(waitingNote({ command: sensitive }, "JOSA-500"), /syntheticDummy/);
   }
 });
@@ -136,7 +137,7 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
     assert.equal(approvalTarget(event), null);
   }
   for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
-    { words: "yes, wait" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
     assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
   }
 });
@@ -150,7 +151,7 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   const sent = [];
   const answer = { ok: true, kind: "approval", run_id: receipt.run_id,
     response: { run_id: receipt.run_id, status: "resolved", prompt_id: "p1" } };
-  const options = { windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
+  const options = { claim: async () => true, windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
     ssh: async payload => { sent.push(payload); return { rc: 0, lines: [JSON.stringify(answer)] }; } };
   const relay = (over = {}, id = "c1") => relayApproval(receipt, issue, [{ ...c, id }], {}, { ...options, ...over });
   assert.equal((await relay({ freeze: () => ({ frozen: true }) })).ok, false);
@@ -167,4 +168,25 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   assert.equal(sent.length, 1);
   answer.response.prompt_id = "other";
   assert.equal((await relay({}, "c3")).ok, false);
+});
+
+test("shared claim prevents a second worker consuming the same decision", async () => {
+  const issue = { id: ISSUE }, found = { approval: { commentId: "one" }, pair: "test/tool" };
+  const rows = [];
+  const request = async (_, opts) => {
+    if (!opts) return { ok: true, body: rows };
+    const row = { ...opts.body, id: "posted", createdByRunId: "run1", authorAgentId: "seat" };
+    rows.push(row);
+    return { ok: true, body: row };
+  };
+  const claim = id => claimDecision(issue, found, { PAPERCLIP_AGENT_ID: "seat", PAPERCLIP_RUN_ID: id }, request);
+  assert.equal(await claim("run1"), true);
+  assert.equal(await claim("run2"), false);
+  assert.equal(rows.length, 1);
+});
+
+test("long commands retain their approval key", () => {
+  const note = waitingNote({command: "echo " + "a".repeat(5100)}, "JOSA-500");
+  assert.match(note.slice(0, 1000), /allow: cmd:[a-f0-9]{64}/);
+  assert.match(note, /omitted/);
 });
