@@ -1,6 +1,16 @@
-# Switchboard host bench
+# Switchboard PC host
 
-Run `node --test vm/switchboard/host.test.mjs` from the repository root with Node 22 or later. Nothing starts on import. There is no install, key, live connection or agent configuration.
+From the repository root run `node --test vm/switchboard/*.test.mjs` and `python -B vm/switchboard/test_hermes_answer.py`. The tests use synthetic agents and transports.
+
+## PC trial
+
+The Windows Node 24 line uses a pinned TLS origin, one run at a time, local stop and pressure checks, and reconnect backoff. Its two fixed recipes receive text only on stdin. The OpenClaw child requests a tool-free model run and targets only its own run on cancellation. Unconfirmed cleanup inhibits new starts in the same host process. A gateway transport failure can leave remote inference running. The Hermes child uses the installed stateless transport without loading a full session. Check both recipes for isolation, stop and transcript handling on the installed path before trial use.
+
+Preview `pc/scripts/install-switchboard.ps1` with the pinned HTTPS origin and a dedicated host-only 1Password reference. Only -Apply registers the limited interactive logon task. -Start additionally starts it. Never use a shared reader. Stop with `Stop-ScheduledTask -TaskName Estate_Switchboard_PC` and confirm the line and every outstanding run have ended. Undo with `pc/scripts/uninstall-switchboard.ps1 -Apply` or the installer’s printed restore command. No task is registered by tests.
+
+The one-shot trial client is inert by default. Each authenticated reader supplies only its own token. With --send, --role and a common --start-ms it submits only its current alternating slot. Two waits share one receipt ID. Record only numeric timings and status. A missed or unconfirmed slot cannot count as a successful trial.
+
+## Bench
 
 `runLine({ dial, agents, stopped, loaded, safe })` calls the supplied outbound `dial({ version: 1, signal })`. The harness must return an open, accepted WebSocket after version and identity checks. The host retries dropped lines with backoff. Call `.close()` to stop retries and terminate active stubs. To undo the bench, stop the harness and revert this directory.
 

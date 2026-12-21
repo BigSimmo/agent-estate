@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createHost, runLine, startStub } from './host.mjs'
 
@@ -91,6 +92,71 @@ test('T17: withhold unsafe output', async t => {
   await until(() => reports.length === 2)
   assert.equal(reports[1].status, 'unresolved')
   assert.equal(reports[1].text, undefined)
+})
+
+test('PC route: local recipe receives just the validated name, text over stdin, tree ends on close', t => {
+  const child = Object.assign(new PassThrough(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), pid: 42, exitCode: null, signalCode: null,
+  })
+  let called, ended = 0
+  const host = bench(t, {
+    start(...args) { called = args; return child },
+    terminate(target) { assert.equal(target, child); ended++ },
+  })
+  const frame = question()
+  assert.equal(host.receive({ ...frame, path: 'another' }), false)
+  assert.equal(called, undefined)
+  assert.equal(host.receive(frame), true)
+  assert.deepEqual(called, ['bob'])
+  child.emit('spawn')
+  assert.equal(child.stdin.read().toString(), frame.text)
+  host.close()
+  child.stdout.write(JSON.stringify({ tools: [], text: 'late' }))
+  child.emit('close', 0)
+  assert.equal(ended, 1)
+  assert.deepEqual(host.reports, [{ id: frame.id, status: 'started' }])
+})
+
+test('PC route: failure details and tool output cannot become an answer', t => {
+  for (const [code, value] of [[1, 'private failure'], [0, 'raw output'],
+    [0, { tools: ['mail'], text: 'unsafe' }], [0, { tools: [], text: 'unsafe', debug: true }]]) {
+    const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+    const host = bench(t, { start: () => child })
+    const frame = question()
+    host.receive(frame)
+    child.stdout.write(JSON.stringify(value))
+    child.emit('close', code)
+    assert.deepEqual(host.reports, [{ id: frame.id, status: 'unresolved', reason: 'did not start' }])
+  }
+})
+
+test('T25: only the fixed availability reason survives exit 75 or 77, never child text', t => {
+  for (const [code, reason] of [[75, 'limited'], [77, 'signed out']]) {
+    const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+    const host = bench(t, { start: () => child })
+    const frame = question()
+    host.receive(frame)
+    child.emit('spawn')
+    if (code === 77) child.stdin.emit('error', Error('early pipe close'))
+    child.stdout.write(JSON.stringify({ tools: [], text: 'private diagnostic' }))
+    child.emit('close', code)
+    assert.deepEqual(host.reports, [
+      { id: frame.id, status: 'started' },
+      { id: frame.id, status: 'unresolved', reason },
+    ])
+  }
+})
+
+test('PC route: a stop during the start report prevents stdin delivery', t => {
+  let stopped = false
+  const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+  const host = bench(t, {
+    start: () => child, stopped: () => stopped,
+    send({ status }) { if (status === 'started') stopped = true },
+  })
+  host.receive(question())
+  child.emit('spawn')
+  assert.equal(child.stdin.read(), null)
 })
 
 test('T16: running child ends during local stop, release never replays it', async t => {

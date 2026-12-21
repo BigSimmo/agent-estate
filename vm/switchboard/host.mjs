@@ -16,9 +16,16 @@ function confirmed(check, value, arg) {
   try { return check(arg) === value } catch { return false }
 }
 
+function stopStub(child) {
+  // The permission-limited stub cannot create descendants.
+  if (process.platform === 'win32') return child.kill('SIGKILL')
+  try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+}
+
 // One host per authenticated line. Every predicate is synchronous and host-owned.
 export function createHost({
   agents, send, stopped, loaded, safe, limited = () => false, signedIn = () => true,
+  start = startStub, terminate = stopStub,
   now = Date.now, maxRuns = 2, timeoutMs = 90000, onDrop = () => {}, connected = () => true,
 }) {
   if (!Array.isArray(agents) || !agents.length || agents.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(a)) ||
@@ -95,39 +102,39 @@ export function createHost({
     if (active.size >= maxRuns || !confirmed(loaded, false)) return refuse('host full')
     if (!confirmed(stopped, false, agent)) return refuse('stopped')
     let child
-    try { child = startStub() } catch { return refuse('did not start') }
+    try { child = start(agent) } catch { return refuse('did not start') }
     const failed = () => finish('unresolved', 'did not start')
-    let output = ''
+    let output = '', inputFailed = false
     function finish(status, reason, answer) {
       if (!active.delete(id)) return
-      // Node denies subprocesses in the stub, so the Windows group has exactly one process.
       if (child.pid && child.exitCode === null && child.signalCode === null) {
-        if (process.platform === 'win32') child.kill('SIGKILL')
-        else {
-          try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
-        }
+        terminate(child, agent)
       }
       report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
     }
     active.set(id, { agent, deadline: last + timeoutMs, finish })
     child.once('error', failed)
-    child.stdin.on('error', failed)
+    // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.
+    child.stdin.on('error', () => { inputFailed = true })
     child.stdout.on('error', failed)
     child.once('spawn', () => {
       if (!poll() || !active.has(id)) return
       report({ id, status: 'started' })
-      if (active.has(id)) child.stdin.end(text)
+      if (poll() && active.has(id)) child.stdin.end(text)
     })
     child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (!active.has(id)) return
       output += chunk
       if (output.length > 8192) failed()
     })
     child.once('close', code => {
       if (!poll() || !active.has(id)) return
-      if (code !== 0) return failed()
+      if (code === 75 || code === 77) return finish('unresolved', code === 75 ? 'limited' : 'signed out')
+      if (code !== 0 || inputFailed) return failed()
       let result
       try { result = JSON.parse(output) } catch { return failed() }
-      if (!Array.isArray(result?.tools) || result.tools.length) return failed()
+      if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||
+          Object.keys(result).length !== 2) return failed()
       if (!clean(result.text)) return finish('unresolved', 'refused by filter')
       if (poll()) finish('answered', null, result.text)
     })

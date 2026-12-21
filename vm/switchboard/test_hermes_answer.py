@@ -1,0 +1,165 @@
+from contextlib import nullcontext
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+
+SPEC = importlib.util.spec_from_file_location(
+    "hermes_answer", Path(__file__).with_name("hermes-answer.py")
+)
+RECIPE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RECIPE)
+ENDPOINT = "https://codex.example.invalid/backend-api/codex"
+
+
+class HttpError(Exception):
+    def __init__(self, status_code, body, code=None):
+        self.status_code = status_code
+        self.body = body
+        self.code = code
+
+
+class FakeTransport:
+    def __init__(self):
+        self.payload = {"model": "gpt-6.2-sol", "store": False}
+        self.client_calls = []
+        self.requests = []
+        self.response = SimpleNamespace(
+            status="completed", tools=[], output=[SimpleNamespace(type="message")],
+            output_text="Bench answer.",
+        )
+        self.error = None
+        self.events_before_completion = []
+
+    def build_kwargs(self, **kwargs):
+        self.build_options = kwargs
+        return self.payload.copy()
+
+    def client(self, **kwargs):
+        self.client_calls.append(kwargs)
+        return SimpleNamespace(base_url=kwargs["base_url"], responses=SimpleNamespace(create=self.create))
+
+    def create(self, **payload):
+        self.requests.append(payload)
+        if self.error:
+            raise self.error
+        return nullcontext(iter([
+            *self.events_before_completion,
+            SimpleNamespace(type="response.completed", response=self.response),
+        ]))
+
+
+class HermesAnswerTest(unittest.TestCase):
+    def invoke(self, configure=lambda fake: None, auth=lambda runtime: None, argv=(),
+               prompt="Synthetic question."):
+        fake = FakeTransport()
+        configure(fake)
+
+        def answer(question):
+            runtime = {"api_key": "synthetic placeholder", "auth_mode": "chatgpt", "base_url": ENDPOINT}
+            auth(runtime)
+            return RECIPE.answer_once(question, fake, fake.client, runtime, ENDPOINT)
+
+        stdout = io.StringIO()
+        code = RECIPE.main(argv, io.StringIO(prompt), stdout, answer)
+        return code, stdout.getvalue(), fake
+
+    def test_builds_one_request_with_no_tools_or_session(self):
+        code, output, fake = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), {"text": "Bench answer.", "tools": []})
+        self.assertEqual(fake.build_options["tools"], [])
+        self.assertEqual(fake.build_options["provider"], "openai-codex")
+        self.assertTrue(fake.build_options["is_codex_backend"])
+        self.assertFalse(fake.build_options["replay_encrypted_reasoning"])
+        self.assertNotIn("session_id", fake.build_options)
+        self.assertEqual(fake.build_options["messages"][-1],
+                         {"role": "user", "content": "Synthetic question."})
+        settings, = fake.client_calls
+        self.assertEqual(settings["max_retries"], 0)
+        self.assertEqual(fake.requests, [{"model": "gpt-6.2-sol", "store": False, "stream": True}])
+
+    def test_rejects_provider_override_invalid_auth_and_arguments(self):
+        for kwargs in (
+            {"auth": lambda runtime: runtime.update(base_url="https://other.invalid")},
+            {"auth": lambda runtime: runtime.update(auth_mode="api_key")},
+            {"auth": lambda runtime: runtime.update(api_key="")},
+            {"argv": ("--profile", "other")},
+            {"prompt": ""},
+            {"prompt": "x" * (RECIPE.MAX_PROMPT + 1)},
+        ):
+            with self.subTest(case=kwargs.keys()):
+                code, output, fake = self.invoke(**kwargs)
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(fake.client_calls, [])
+
+    def test_rejects_unsafe_wire_payload_before_creating_client(self):
+        for change in (
+            {"model": "other"}, {"store": True}, {"tools": [{"type": "web_search"}]},
+            {"tool_choice": "auto"}, {"extra_body": {"tools": [{"type": "web_search"}]}},
+            {"extra_headers": {"Authorization": "unexpected"}},
+            {"extra_headers": {"session_id": "unexpected"}},
+        ):
+            with self.subTest(change=change):
+                code, output, fake = self.invoke(lambda f: f.payload.update(change))
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(fake.client_calls, [])
+
+    def test_rejects_response_tools_calls_or_failure(self):
+        for change in (
+            lambda f: f.response.tools.append({"type": "function"}),
+            lambda f: f.response.output.append(SimpleNamespace(type="function_call")),
+            lambda f: f.response.output.append(SimpleNamespace(type="web_search_call")),
+            lambda f: f.events_before_completion.append(SimpleNamespace(
+                type="response.output_item.added", item=SimpleNamespace(type="function_call"),
+            )),
+            lambda f: f.events_before_completion.append(SimpleNamespace(type="error")),
+            lambda f: setattr(f.response, "status", "incomplete"),
+            lambda f: setattr(f.response, "output_text", " "),
+        ):
+            with self.subTest(change=change):
+                code, output, fake = self.invoke(change)
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(len(fake.requests), 1)
+
+    def test_only_structured_http_429_subscription_limit_returns_exit_75(self):
+        for status, body, sdk_code, expected in (
+            (429, {"error": {"type": "usage_limit_reached"}}, None, 75),
+            (429, {"code": "usage_limit_reached"}, None, 75),
+            (429, None, "usage_limit_reached", 75),
+            (429, {"error": {"code": "rate_limit_exceeded"}}, None, 1),
+            (429, {"error": {"message": "usage_limit_reached"}}, None, 1),
+            (429, "usage_limit_reached", None, 1),
+            (401, {"code": "usage_limit_reached"}, None, 1),
+            (503, None, None, 1),
+        ):
+            with self.subTest(status=status, body=body, sdk_code=sdk_code):
+                code, output, fake = self.invoke(
+                    lambda f: setattr(f, "error", HttpError(status, body, sdk_code))
+                )
+                self.assertEqual(code, expected)
+                self.assertEqual(output, "")
+                self.assertEqual(len(fake.requests), 1)
+
+    def test_profile_mutation_guard_rejects_writes_and_subprocesses(self):
+        RECIPE.prevent_mutations("open", ("unused", "rb", os.O_RDONLY))
+        RECIPE.prevent_mutations("os.mkdir", (str(Path(__file__).parent),))
+        for event, args in (
+            ("open", ("unused", "wb", os.O_WRONLY | os.O_CREAT)),
+            ("sqlite3.connect", ("unused",)),
+            ("os.rename", ("unused", "also-unused")),
+            ("subprocess.Popen", ()),
+        ):
+            with self.assertRaises(PermissionError):
+                RECIPE.prevent_mutations(event, args)
+
+
+if __name__ == "__main__":
+    unittest.main()
