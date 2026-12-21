@@ -38,7 +38,7 @@ export function validateConfig(config) {
   for (const key of ['paths', 'words']) {
     if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
   }
-  for (const key of ['prefixes', 'basenames', 'exemptAuthors']) {
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'topPaths', 'topPrefixes']) {
     if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
   }
   if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
@@ -146,13 +146,16 @@ export function selfReviewed(comments, head, author, authorAgent) {
 export function topPaths(files, config) {
   const words = (config.topWords || []).map((w) => w.toLowerCase());
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
+  const topPathsSet = new Set((config.topPaths || []).map((p) => p.toLowerCase()));
+  const topPrefixes = (config.topPrefixes || []).map((p) => p.toLowerCase());
   return files.filter((f) => {
     const low = f.toLowerCase();
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
     const codeGuard = !isDocPath(low) && (config.topCodeWords || []).some((w) => matchesPathWord(f, w));
     const oauthDoc = isDocPath(low);
-    return codeGuard || words.some((w) => !skipOauthDoc(f, w) && matchesPathWord(f, w))
+    return codeGuard || topPathsSet.has(low) || topPrefixes.some((p) => low.startsWith(p))
+      || words.some((w) => !skipOauthDoc(f, w) && matchesPathWord(f, w))
       || pathTokens(low).some((p) => segs.has(p) && !(oauthDoc && p === 'oauth'))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();

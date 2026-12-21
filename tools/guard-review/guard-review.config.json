@@ -127,6 +127,15 @@
     "oauth",
     "githooks"
   ],
+  "topPrefixes": [
+    "tools/deployment-receipt/"
+  ],
+  "topPaths": [
+    "deployment-layout.test.mjs",
+    "pc/scripts/deployed-vs-repo-check.mjs",
+    "pc/scripts/test-deployed-vs-repo-check.mjs",
+    "pc/scripts/uninstall-pc-door-service.ps1"
+  ],
   "topCodeWords": [
     "guard",
     "protect",

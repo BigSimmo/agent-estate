@@ -282,7 +282,9 @@ test('whole-segment and explicit high-risk paths still need review', () => {
   assert.equal(evaluate({ pr: pr(), files: ['pc/scripts/ensure-windows-codex-auth-patch.mjs'], comments: [SELF], reviews: [], config }).state, 'failure');
   for (const f of ['pc/scripts/ensure-oauth-reliability-patch.mjs',
     'vm/scripts/deploy-sidecar.sh', 'pc/hooks/pre-tool.mjs',
-    '.githooks/pre-push', 'vm/services/paperclip-guard-proxy.mjs', 'registry/credentials/login-vault-item-0445273622752ff5fcad.json']) {
+    '.githooks/pre-push', 'vm/services/paperclip-guard-proxy.mjs', 'registry/credentials/login-vault-item-0445273622752ff5fcad.json',
+    'tools/deployment-receipt/verify.py', 'pc/scripts/deployed-vs-repo-check.mjs',
+    'pc/scripts/uninstall-pc-door-service.ps1', 'deployment-layout.test.mjs']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
   }
 });
@@ -392,7 +394,8 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   const { validateConfig } = await import('./guard-review.mjs');
   for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
     { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
-    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    { paths: ['x'], words: ['guard'], scope: 'none' }, { paths: ['x'], words: ['guard'], topPaths: [1] },
+    { paths: ['x'], words: ['guard'], topPrefixes: 'tools/' }]) {
     assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
   }
   assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
