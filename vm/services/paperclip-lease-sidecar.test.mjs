@@ -910,10 +910,13 @@ test('a worker available after 61 seconds claims the original run only once', as
   });
 });
 
-test('queue deadline is checked at status and claim, independently of execution timeout', async () => {
+test('queue deadline is checked at status and claim, independently of execution timeout', async (t) => {
+  // Exercise request-time expiry without the background queue timer racing the injected clock.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 1000;
   await withSidecar({ nowFn: () => now, queueTtlMs: 30 }, async (call) => {
     for (const runId of ['status-first', 'claim-first']) {
+      registeredRuns.set(runId, 'codex');
       assert.equal((await call('POST', '/remote-runs', {
         token: 'codex', body: { runId, timeoutMs: 600_000 },
       })).status, 202);
