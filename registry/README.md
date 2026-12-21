@@ -150,6 +150,26 @@ Notion pages can be listed with `"repo": "notion"`, the 32-character page id as 
 
 Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
 
+### Apply and undo an archive
+
+`archive_execute.py` takes exact branches in `BigSimmo/agent-estate` and exact Paperclip issue UUIDs. It checks each live target against the 14-day inactivity rule. Its preview outputs eligible targets and the reason for each skip. Keep the plan and undo journal in operator-owned storage outside the checkout.
+
+```sh
+python3 -B registry/archive_execute.py preview --branch feature/example > "$state/f114-plan.json"
+python3 -B registry/archive_execute.py apply "$state/f114-plan.json" "$state/f114-undo.jsonl"
+python3 -B registry/archive_execute.py undo "$state/f114-undo.jsonl"
+```
+
+For Paperclip, supply `--company COMPANY_UUID` before the subcommand in each invocation, and use `preview --task ISSUE_UUID`. Use the existing guarded HTTPS `PAPERCLIP_API_URL` and an authorized `PAPERCLIP_API_KEY` that resolves to the intended board user. This archives the task in that user's inbox and preserves its status and record. New issue activity can resurface it. GitHub uses the existing `GH_TOKEN` (or `GITHUB_TOKEN`) for API reads and ref creation, and the host's existing Git authentication for branch removal. Run mutations on the designated host with its canonical ESTOP directory at `/var/lib/paperclip-control/`. An active marker or unavailable directory blocks writes.
+
+Apply checks the saved target again and flushes an undo record before issuing each write. A branch receives a verified `f114-archive/` backup tag at its exact tip before removal. A server-side Git lease prevents removing a moved tip. GitHub PR eligibility and hold checks run before deletion, separately from the lease. The journal must contain the Git server's confirmed deletion and matching backup before undo can recreate a branch. Undo makes one restore attempt and records its outcome. Reconcile a deletion or restore with a missing confirmation manually. Keep the backup tags for the required recovery window.
+
+Paperclip task operations require the [conditional server overlay](../vm/proposals/f114-archive/README.md). Preview and apply skip tasks with a stored archive even if later activity resurfaced them. Archive validates the target in the database transaction and returns the exact archive receipt. Undo and rollback cancel the UUID in the durable journal without removing an intervening archive. If the response is lost, use the original journal to undo. Journals created by the earlier unconditional API require manual reconciliation. Keep restored targets out of future apply plans while they need to remain visible.
+
+The weekly report continues to run with read-only credentials. The execution command can be invoked separately with a reviewed target list and existing write credentials. This runner adds no live schedule.
+
+Focused checks from `registry/`: `python3 -B -m unittest test_archive_candidates test_archive_execute`.
+
 ## One source of truth checker (plan F87)
 
 `python3 registry/fact_check.py [--root DIR] [--config registry/facts.json] [--strict]` checks that a changeable fact is stated in one owning file and that other docs agree with it. `facts.json` lists each fact: `id`, `owner` (the file that owns it), `regexes` (capture group 1 is the value) and optional `owner_regexes` when the owner words it differently. Seeded facts: morning brief time, quiet hours, agent-estate default branch, PC global job limit default.
