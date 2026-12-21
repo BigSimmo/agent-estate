@@ -1,4 +1,5 @@
 import os, sys, tempfile, unittest, io, contextlib
+from pathlib import Path
 from unittest import mock
 os.environ.setdefault("BU_TEST_NO_SIDE_EFFECTS", "1")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -50,8 +51,10 @@ class LocalDirTests(unittest.TestCase):
             a = bap.local_profile_dir("agent-a", root, create=True)
             b = bap.local_profile_dir("agent-b", root, create=True)
             self.assertNotEqual(a, b)
-            self.assertEqual(a.parent.as_posix(), os.path.realpath(root))
-            self.assertTrue(a.is_dir() and str(a).startswith(os.path.realpath(root)))
+            resolved_root = Path(os.path.normpath(os.path.realpath(root)))
+            self.assertEqual(Path(os.path.normpath(a.parent)), resolved_root)
+            self.assertTrue(a.is_dir())
+            self.assertTrue(Path(os.path.normpath(a)).is_relative_to(resolved_root))
 
     def test_traversal_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -86,7 +89,10 @@ class LocalDirTests(unittest.TestCase):
             bap.local_profile_dir("agent-a", "relative/dir")
 
     def test_default_root_from_env(self):
-        self.assertEqual(str(bap.default_root({"BU_AGENT_PROFILE_ROOT": "/x/y"})), "/x/y")
+        self.assertEqual(
+            Path(os.path.normpath(bap.default_root({"BU_AGENT_PROFILE_ROOT": "/x/y"}))),
+            Path(os.path.normpath("/x/y")),
+        )
 
 
 class SessionIntegrationTests(unittest.TestCase):
