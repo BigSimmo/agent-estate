@@ -243,9 +243,25 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (typeof a?.id === 'string') agents.set(a.id, { id: a.id, name: a.name, status: a.status, createdAt: a.createdAt });
   }
   const state = loadState(stateFile);
+  let changed = false;
+  // An alert that failed to file is retried on its own, every pass, even after the burst has left the window,
+  // so a paused agent always gets its explanation and undo. This runs before decide() so a delivered retry
+  // starts the cooldown and is not filed twice.
+  for (const [id, rec] of Object.entries(state.trips)) {
+    if (!rec?.pendingAlert?.title) continue;
+    if (estop().active) break;
+    const r = await call('POST', `${companyPath}/issues`, {
+      title: rec.pendingAlert.title, description: rec.pendingAlert.description, status: 'todo', priority: 'high', projectId,
+      assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
+    }).catch(() => ({ status: 0 }));
+    if (r.status >= 200 && r.status < 300) {
+      state.trips[id] = { ...rec, pendingAlert: undefined, alertedAt: new Date(nowMs).toISOString(),
+        alertIssueId: typeof r.json?.id === 'string' ? r.json.id : null };
+      changed = true;
+    }
+  }
   const trips = decide({ short, base, baseHours: w.baseHours, agents, state, nowMs, cfg });
   const result = { ran: true, mode: cfg.mode, baseHours: Number(w.baseHours.toFixed(1)), checked: short.size, trips: [] };
-  let changed = false;
   // A pause outcome that could not be added to its alert last time is retried on its own, every pass, until it lands.
   for (const [id, rec] of Object.entries(state.trips)) {
     // The pending comment carries its own issue id, so it lands on the alert it belongs to even after a newer alert.
@@ -310,6 +326,9 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (delivered) {
       record.alertedAt = record.at;
       record.alertIssueId = typeof alert.json?.id === 'string' ? alert.json.id : null;
+      record.pendingAlert = undefined;
+    } else {
+      record.pendingAlert = { title, description };
     }
     state.trips[trip.id] = record;
     changed = true;

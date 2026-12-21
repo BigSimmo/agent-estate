@@ -257,7 +257,9 @@ test('Codex P2: a failed alert is retried on the next pass', async () => {
   assert.equal((await runOnce({ env: ENV, fetcher: down.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].alert, 'failed 503');
   const up = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
   const r = await runOnce({ env: ENV, fetcher: up.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
-  assert.equal(r.trips[0].alert, 'JOSA-9999');
+  // The saved alert is filed first and starts the cooldown, so the still-running burst is not filed a second time.
+  assert.equal(up.calls.filter((c) => c.path.endsWith('/issues')).length, 1);
+  assert.equal(r.trips.length, 0);
 });
 
 test('Codex P2: ESTOP arriving mid-pass stops the remaining writes', async () => {
@@ -392,4 +394,26 @@ test('Codex bot P2: a pause withheld for missing agent details is retried once t
   const r2 = await runOnce({ env, fetcher: recovered.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
   assert.equal(r2.trips[0].action, 'paused');
   assert.equal(recovered.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
+});
+
+test('Codex bot P2: a failed alert after a pause is retried on later passes even when the burst has ended', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const down = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, issueStatus: 503 });
+  const r1 = await runOnce({ env, fetcher: down.fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  assert.equal(r1.trips[0].action, 'paused');
+  assert.match(r1.trips[0].alert, /failed/);
+  // The burst has left the window (no usage), and the issues API is back.
+  const quiet = fakePaperclip({ short: [], base: [], agentRows: ROSTER.map((a) => ({ ...a, status: a.id === A ? 'paused' : a.status })) });
+  await runOnce({ env, fetcher: quiet.fetcher, nowMs: NOW + 2 * HOUR, estop: noEstop, stateFile });
+  const filed = quiet.calls.filter((c) => c.path.endsWith('/issues'));
+  assert.equal(filed.length, 1);
+  assert.match(filed[0].body.description, /running jobs were cancelled/);
+  const s = JSON.parse(readFileSync(stateFile, 'utf8')).trips[A];
+  assert.equal(s.pendingAlert, undefined);
+  assert.equal(s.alertIssueId, 'issue-1');
+  // Delivered once only.
+  const again = fakePaperclip({ short: [], base: [], agentRows: ROSTER });
+  await runOnce({ env, fetcher: again.fetcher, nowMs: NOW + 3 * HOUR, estop: noEstop, stateFile });
+  assert.equal(again.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
 });
