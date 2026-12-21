@@ -3468,6 +3468,17 @@ test('review router: the fresh assignee is never asked to review (fresh author c
     writerKey: 'synthetic', estopFile: join(tmpdir(), 'no-such-estop-rr'), agentsById }), /issue_changed/);
 });
 
+test('review router: a person named as reviewer on the fresh issue is never overwritten', async (t) => {
+  const issue = rrIssue();
+  const fresh = { ...issue, kvLabels: { ...(issue.kvLabels || {}), reviewer: 'josh' } };
+  const calls = [];
+  const call = async (method) => { calls.push(method); return method === 'GET' ? { statusCode: 200, json: fresh } : { statusCode: 200, json: {} }; };
+  const agentsById = new Map(rrAgents().map((a) => [a.id, a]));
+  await assert.rejects(askReviewer({ reviewer: agentsById.get('id-codex') ?? [...agentsById.values()].find((a) => a.id !== issue.assigneeAgentId), issue, call, state: {}, nowMs: at('05:20:00'),
+    writerKey: 'synthetic', estopFile: join(tmpdir(), 'no-such-estop-rr'), agentsById }), /issue_changed/);
+  assert.ok(!calls.includes('PATCH'));
+});
+
 test('review router: an accepted reviewer later named as the author is replaced', async (t) => {
   const m = await routerSweep(t);
   await m.sweep();

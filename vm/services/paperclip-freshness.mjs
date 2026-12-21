@@ -279,7 +279,9 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       continue;
     }
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
-      if (routerOwnsReview) {
+      // The router only sees cases with a PR link or a reviewer label; anything else keeps the old stage-adding path.
+      const routerCanSee = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/.test(String(issue.description ?? '')) || Boolean(kv.reviewer);
+      if (routerOwnsReview && routerCanSee) {
         // The router picks the reviewer; a "needs a reviewer" block is only moved into review so it can.
         if (reviewerBlock && idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
           push('review_path', { status: 'in_review', unblockDescriptor: null,

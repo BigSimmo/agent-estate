@@ -390,9 +390,15 @@ test('replanning cannot discard list dependencies or accept a different closed i
 
 test('with the review router on, freshness never adds a review stage; human-only issue policy is respected', () => {
   const routed = (issues) => planFreshness({ issues, agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'on' });
-  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null })]), []);
+  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null, description: 'https://github.com/example/repo/pull/2' })]), []);
+  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null, kvLabels: { reviewer: 'claude-cli' } })]), []);
   const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    description: 'PR: https://github.com/example/repo/pull/1',
     unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  // Without a PR link or reviewer label the router cannot see it, so the old stage-adding path still runs.
+  const [old] = routed([{ ...blocked, description: '' }]);
+  assert.equal(old.kind, 'review_path');
+  assert.ok(old.patch.executionPolicy?.stages?.some((st) => st.type === 'review'));
   const [a] = routed([blocked]);
   assert.equal(a.kind, 'review_path');
   assert.equal(a.patch.status, 'in_review');

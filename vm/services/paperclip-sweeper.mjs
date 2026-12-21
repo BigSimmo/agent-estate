@@ -1437,6 +1437,9 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const fresh = reread?.json?.issue ?? reread?.json;
   if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
   if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh)) throw new Error('issue_changed');
+  // A reviewer label naming a person (not an agent) added since the snapshot is that person's: never overwrite it.
+  const freshLabel = String(fresh.kvLabels?.reviewer ?? '').trim().toLowerCase();
+  if (freshLabel && ![...agentsById.values()].some((a) => String(a?.name || '').trim().toLowerCase() === freshLabel)) throw new Error('issue_changed');
   // Re-check authorship on the fresh copy: the author may have changed since the sweep's snapshot.
   // Reviewer identity comes from the fresh issue, so a candidate who is now the fresh assignee counts as an author.
   const freshAuthors = reviewAuthorIds(fresh, agentsById, entry, stagedReviewerId(fresh));
