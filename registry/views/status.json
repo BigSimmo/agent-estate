@@ -1,12 +1,12 @@
 {
   "generatedAt": "2026-12-20",
   "counts": {
-    "total": 577,
+    "total": 580,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 571
+    "stale": 574
   },
   "items": [
     {
@@ -550,11 +550,38 @@
       "stale": true
     },
     {
+      "id": "renewals:cloudflare-ai-search-edit-library-sync",
+      "kind": "renewals",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": "2027-03-21",
+      "checkedOn": null,
+      "stale": true
+    },
+    {
       "id": "renewals:github-copilot-pro-plan",
       "kind": "renewals",
       "owner": "josh",
       "expectedVersion": null,
       "expiresOn": "2027-01-12",
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "renewals:github-docs-check-read",
+      "kind": "renewals",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": "2027-03-21",
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "renewals:github-edge-hub-read-rules-ledger",
+      "kind": "renewals",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": "2027-03-21",
       "checkedOn": null,
       "stale": true
     },
