@@ -11,8 +11,8 @@ $TrialScript = "$TrialRoot\switchboard-isolation.ps1"
 $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $ProbeNode = 'C:\Program Files\nodejs\node.exe'
 $OldProbePath = "$TrialRoot\switchboard-probe.mjs"
-$ProbePath = "$TrialRoot\switchboard-probe-v2.mjs"
-$ProbeDigest = 'F3AA90DD306A2EAE9EAAB130DF6156CDC6434365651DBC4BFB4121F2299D5ACB'
+$ProbePath = "$TrialRoot\switchboard-probe-v3.mjs"
+$ProbeDigest = 'EBFAEB1E76C5FE09FE5904156F2BF0E866DD3CC2544B12B3A89BB5A526A6D1AF'
 $TrialNames = @('Estate_Switchboard_Reader_Host','Estate_Switchboard_Reader_Hermes','Estate_Switchboard_Reader_OpenClaw')
 $TrialTag = 'Switchboard restricted reader v1, synthetic isolation only'
 
@@ -102,7 +102,8 @@ function Get-TrialTask([int]$Number, [string[]]$Ids) {
     if (!$t) { return }
     $cmd = '"{0}" {1}' -f $t.Actions[0].Execute,$t.Actions[0].Arguments
     if ($t.Description -cne $TrialTag -or $t.Actions.Count -ne 1 -or $t.Triggers -or
-        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids),((New-TrialAction $Number $Ids).Replace($ProbePath,$OldProbePath))) -or
+        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids),((New-TrialAction $Number $Ids).Replace($ProbePath,$OldProbePath)),
+            ((New-TrialAction $Number $Ids).Replace("switchboard-probe-v3.mjs","switchboard-probe-v2.mjs"))) -or
         $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
         $t.Principal.UserId -notin @('S-1-5-19','LOCAL SERVICE','NT AUTHORITY\LOCAL SERVICE') -or
         $t.Principal.ProcessTokenSidType -ne 'Unrestricted') { throw 'Existing task does not match the approved action' }

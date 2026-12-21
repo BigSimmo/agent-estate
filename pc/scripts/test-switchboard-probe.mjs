@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prove } from './switchboard-probe.mjs';
+import { prove, identity } from './switchboard-probe.mjs';
 
 const ids = [7,8,9].map(n => 'S-1-5-87-1-2-3-4-' + n);
+test('one whoami query binds only the first user row and all task groups', () => {
+  const rows = (user) => '"local","' + user + '"\r\n"task","group","' + ids[1] + '","enabled"\r\n';
+  assert.deepEqual(identity(rows('S-1-5-19')), ['S-1-5-19',[ids[1]]]);
+  assert.notEqual(identity(rows('S-1-5-18')+rows('S-1-5-19'))[0], 'S-1-5-19');
+  assert.equal(identity(rows('S-1-5-19')+rows('S-1-5-19'))[1].length, 2);
+  assert.equal(identity('')[0], undefined);
+});
 const allowed = (i,code='EACCES') => (file,flags) => {
   if (file.endsWith('reader-' + i + '.marker') && flags === 'r') return;
   throw Object.assign(new Error(),{code});

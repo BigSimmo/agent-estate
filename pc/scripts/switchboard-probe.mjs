@@ -21,15 +21,20 @@ export function prove(index, list, user, groups, open) {
   return true;
 }
 
+export function identity(csv) {
+  const user = csv.match(/^"[^"\r\n]+","(S-1-5-\d+)"(?:\r?\n|$)/)?.[1];
+  const groups = csv.match(/S-1-5-87(?:-\d+){5}\b/g) ?? [];
+  return [user, groups];
+}
+
 if (import.meta.main) {
   try {
-    const query = type => execFileSync('C:\\Windows\\System32\\whoami.exe', ['/' + type, '/fo', 'csv', '/nh'], {
-      windowsHide:true, timeout:10000, encoding:'utf8', env:{SystemRoot:'C:\\Windows'},
+    const csv = execFileSync('C:\\Windows\\System32\\whoami.exe', ['/all', '/fo', 'csv', '/nh'], {
+      windowsHide:true, timeout:35000, encoding:'utf8', env:{SystemRoot:'C:\\Windows'},
     });
-    const user = query('user').match(/"(S-1-5-\d+)"/)?.[1];
-    const groups = query('groups').match(/S-1-5-87(?:-\d+){5}\b/g) ?? [];
-    prove(process.argv[2], process.argv[3], user, groups, (file,flags) => closeSync(openSync(file,flags)));
+    prove(process.argv[2], process.argv[3], ...identity(csv), (file,flags) => closeSync(openSync(file,flags)));
   } catch (e) {
-    process.exitCode = e.message === 'Wrong identity' ? 41 : e.message === 'Wrong access' ? 42 : e.code === 'ENOENT' ? 44 : 43;
+    process.exitCode = e.message === 'Wrong identity' ? 41 : e.message === 'Wrong access' ? 42 :
+      e.code === 'ENOENT' ? 44 : e.code === 'ETIMEDOUT' ? 45 : 43;
   }
 }
