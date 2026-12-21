@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, access, readdir } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { main } from './exit-copy.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const sha = buf => createHash('sha256').update(buf).digest('hex');
 const exists = p => access(p).then(() => true, () => false);
@@ -137,4 +141,110 @@ test('a hung export command is killed after --export-timeout-ms and its args nev
   assert.equal(json.items[0].reason, 'export timed out');
   assert.ok(!JSON.stringify(json).includes(secretArg));
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'hang', 'hang.export')), false);
+});
+
+async function makeDeepChain(root, depth) {
+  const script = `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    mkdirSync(process.argv[1], { recursive: true });
+    process.chdir(process.argv[1]);
+    const depth = Number(process.argv[2]);
+    for (let i = 0; i < depth; i++) {
+      mkdirSync('d');
+      process.chdir('d');
+    }
+    writeFileSync('leaf.txt', 'deep-leaf');
+  `;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script, root, String(depth)]);
+}
+
+async function makeDirLink(target, path) {
+  try {
+    await symlink(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (err) {
+    if (process.platform !== 'win32') throw err;
+    await symlink(target, path, 'dir');
+  }
+}
+
+test('folder walk is iterative and has no recursive directory calls', async () => {
+  const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
+  assert.doesNotMatch(text, /files\.push\(\.\.\.await listFiles/);
+  assert.match(text, /while \(stack\.length\)/);
+  assert.doesNotMatch(text, /\bstat\s*\(/);
+});
+
+test('a 5,000-level-deep folder is walked without overflowing the call stack', { timeout: 120000 }, async () => {
+  const f = await fixture();
+  const deep = join(f.src, 'deep');
+  await makeDeepChain(deep, 5000);
+  const config = join(f.root, 'deep.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'deep', kind: 'folder', path: deep },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 0);
+  assert.equal(json.mode, 'dry-run');
+  assert.equal(json.items[0].error, undefined);
+  assert.equal(json.items[0].bytes, 9);
+  assert.equal(json.items[0].excludedBytes, 0);
+  assert.deepEqual(json.items[0].unsupported, []);
+  assert.equal(await exists(join(f.drive, 'Exit copies')), false);
+});
+
+test('symlink loops are not followed and are recorded as unsupported', { timeout: 15000 }, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'links');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  await makeDirLink(src, join(src, 'loop'));
+  const config = join(f.root, 'links.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'links', kind: 'folder', path: src },
+  ] }));
+  const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(dry.code, 0);
+  assert.equal(dry.json.items[0].bytes, 7);
+  assert.ok(dry.json.items[0].unsupported.includes('loop'));
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 1);
+  assert.equal(applied.json.items[0].ok, false);
+  assert.match(applied.json.items[0].reason, /unsupported/);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links', 'keep.txt')), false);
+});
+
+test('exclude globs skip matching files and dry-run reports excluded bytes per source', async () => {
+  const f = await fixture();
+  const src = join(f.src, 'bulk');
+  await mkdir(join(src, '_restic-historical'), { recursive: true });
+  await mkdir(join(src, 'keep', 'node_modules', 'pkg'), { recursive: true });
+  await mkdir(join(src, 'keep', 'src'), { recursive: true });
+  await writeFile(join(src, '_restic-historical', 'old.bin'), Buffer.alloc(11, 1));
+  await writeFile(join(src, 'ward-flow-notes.zip'), Buffer.alloc(13, 2));
+  await writeFile(join(src, 'keep', 'node_modules', 'pkg', 'index.js'), Buffer.alloc(17, 3));
+  await writeFile(join(src, 'keep', 'src', 'ok.txt'), 'hello');
+  const other = join(f.src, 'other');
+  await mkdir(other);
+  await writeFile(join(other, 'ward-flow-old.zip'), Buffer.alloc(19, 4));
+  await writeFile(join(other, 'stay.txt'), 'stay');
+  const config = join(f.root, 'exclude.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'bulk', kind: 'folder', path: src, exclude: ['_restic-historical/**', 'ward-flow-*.zip', '**/node_modules/**'] },
+    { name: 'other', kind: 'folder', path: other, exclude: ['ward-flow-*.zip'] },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 0);
+  assert.equal(json.items[0].bytes, 5);
+  assert.equal(json.items[0].excludedBytes, 11 + 13 + 17);
+  assert.equal(json.items[1].bytes, 4);
+  assert.equal(json.items[1].excludedBytes, 19);
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 0);
+  const base = join(f.drive, 'Exit copies', '2026');
+  assert.equal(await exists(join(base, 'bulk', 'keep', 'src', 'ok.txt')), true);
+  assert.equal(await exists(join(base, 'bulk', '_restic-historical', 'old.bin')), false);
+  assert.equal(await exists(join(base, 'bulk', 'ward-flow-notes.zip')), false);
+  assert.equal(await exists(join(base, 'bulk', 'keep', 'node_modules', 'pkg', 'index.js')), false);
+  assert.equal(await exists(join(base, 'other', 'stay.txt')), true);
+  assert.equal(await exists(join(base, 'other', 'ward-flow-old.zip')), false);
 });

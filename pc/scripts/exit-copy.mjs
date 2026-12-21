@@ -1,17 +1,197 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 // Yearly exit-copy. Dry-run by default. Never deletes, moves or overwrites.
 const run = promisify(execFile);
+const isWin = process.platform === 'win32';
+const isLinux = process.platform === 'linux';
+const DIR_OPEN = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
+const DIR_OPEN_NOFOLLOW = DIR_OPEN | (constants.O_NOFOLLOW ?? 0);
 // All-dot names ('.', '..') would escape the service folder, so they become '_'.
 const sanitise = name => { const s = String(name).replace(/[^A-Za-z0-9._-]/g, '_'); return /^\.*$/.test(s) ? '_' : s; };
-const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
-const present = async path => lstat(path).then(() => true, () => false);
+
+function sysPath(p) {
+  const abs = resolve(p);
+  if (!isWin) return abs;
+  if (abs.startsWith('\\\\?\\')) return abs;
+  if (abs.startsWith('\\\\')) return '\\\\?\\UNC\\' + abs.slice(2);
+  return '\\\\?\\' + abs;
+}
+
+function posixRel(rel) {
+  return String(rel).split(/[\\/]/).filter(Boolean).join('/');
+}
+
+function globToRegExp(glob) {
+  let re = '^';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*' && glob[i + 1] === '*') {
+      if (glob[i + 2] === '/') {
+        re += '(?:.*/)?';
+        i += 2;
+      } else {
+        re += '.*';
+        i += 1;
+      }
+    } else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if ('+.^${}()|[]\\'.includes(c)) re += '\\' + c;
+    else re += c;
+  }
+  return new RegExp(re + '$');
+}
+
+function matchGlob(pattern, posixPath) {
+  const pat = String(pattern).replaceAll('\\', '/');
+  const rx = globToRegExp(pat);
+  if (!pat.includes('/')) {
+    const base = posixPath.split('/').pop() ?? posixPath;
+    return rx.test(base) || rx.test(posixPath);
+  }
+  return rx.test(posixPath);
+}
+
+function isExcluded(rel, isDir, patterns) {
+  if (!patterns?.length || !rel) return false;
+  const p = posixRel(rel);
+  for (const raw of patterns) {
+    const pat = String(raw).replaceAll('\\', '/');
+    if (matchGlob(pat, p)) return true;
+    if (!isDir) continue;
+    if (matchGlob(pat, p + '/')) return true;
+    if (pat.endsWith('/**') && matchGlob(pat.slice(0, -3), p)) return true;
+  }
+  return false;
+}
+
+async function closeHandle(handle) {
+  if (handle) await handle.close().catch(() => {});
+}
+
+async function linuxOpenDir(absPath, { createDirs = false } = {}) {
+  const parts = resolve(absPath).split('/').filter(Boolean);
+  let handle = await open('/', DIR_OPEN);
+  try {
+    for (const part of parts) {
+      const child = `/proc/self/fd/${handle.fd}/${part}`;
+      let st;
+      try {
+        st = await lstat(child);
+      } catch (err) {
+        if (createDirs && err.code === 'ENOENT') {
+          await mkdir(child);
+          st = await lstat(child);
+        } else throw err;
+      }
+      if (st.isSymbolicLink()) {
+        const err = new Error('symlink');
+        err.code = 'ELOOP';
+        throw err;
+      }
+      if (!st.isDirectory()) {
+        const err = new Error('not a directory');
+        err.code = 'ENOTDIR';
+        throw err;
+      }
+      const next = await open(child, DIR_OPEN_NOFOLLOW);
+      await closeHandle(handle);
+      handle = next;
+    }
+    return handle;
+  } catch (err) {
+    await closeHandle(handle);
+    throw err;
+  }
+}
+
+async function linuxParent(absPath, opts) {
+  const resolved = resolve(absPath);
+  if (resolved === '/') return { handle: await linuxOpenDir('/'), name: '', child: '/' };
+  const handle = await linuxOpenDir(dirname(resolved), opts);
+  const name = basename(resolved);
+  return { handle, name, child: `/proc/self/fd/${handle.fd}/${name}` };
+}
+
+async function withLinuxChild(path, opts, fn) {
+  const loc = await linuxParent(path, opts);
+  try {
+    return await fn(loc.child);
+  } finally {
+    await closeHandle(loc.handle);
+  }
+}
+
+async function lstatPath(path) {
+  try {
+    return await lstat(sysPath(path));
+  } catch (err) {
+    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
+    return withLinuxChild(path, undefined, child => lstat(child));
+  }
+}
+
+async function readFilePath(path) {
+  try {
+    return await readFile(sysPath(path));
+  } catch (err) {
+    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
+    return withLinuxChild(path, undefined, child => readFile(child));
+  }
+}
+
+async function mkdirPath(path) {
+  try {
+    await mkdir(sysPath(path), { recursive: true });
+  } catch (err) {
+    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
+    const parts = resolve(path).split('/').filter(Boolean);
+    let cur = '';
+    for (const part of parts) {
+      cur += '/' + part;
+      try {
+        const st = await lstatPath(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          const bad = new Error('not a directory');
+          bad.code = 'ENOTDIR';
+          throw bad;
+        }
+      } catch (missing) {
+        if (missing.code !== 'ENOENT') throw missing;
+        await withLinuxChild(cur, { createDirs: true }, async child => {
+          try { await mkdir(child); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
+        });
+      }
+    }
+  }
+}
+
+async function writeFileExcl(path, data) {
+  try {
+    await writeFile(sysPath(path), data, { flag: 'wx' });
+  } catch (err) {
+    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
+    await mkdirPath(dirname(path));
+    await withLinuxChild(path, undefined, child => writeFile(child, data, { flag: 'wx' }));
+  }
+}
+
+async function copyFileExcl(from, to) {
+  try {
+    await copyFile(sysPath(from), sysPath(to), constants.COPYFILE_EXCL);
+  } catch (err) {
+    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
+    await writeFileExcl(to, await readFilePath(from));
+  }
+}
+
+const sha256 = async path => createHash('sha256').update(await readFilePath(path)).digest('hex');
+const present = async path => lstatPath(path).then(() => true, () => false);
 
 export function parseArgs(argv, env = {}) {
   const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000 };
@@ -31,29 +211,105 @@ export function parseArgs(argv, env = {}) {
   return opts;
 }
 
-async function listFiles(dir, rel = '') {
-  const files = [];
-  for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
-    const next = join(rel, entry.name);
-    if (entry.isDirectory()) files.push(...await listFiles(dir, next));
-    else if (entry.isFile()) files.push({ rel: next, bytes: (await lstat(join(dir, next))).size });
-    else files.push({ rel: next, unsupported: true, bytes: 0 });
+function excludeList(source) {
+  if (source.exclude == null) return [];
+  if (!Array.isArray(source.exclude) || source.exclude.some(p => typeof p !== 'string')) {
+    throw new Error('exclude must be an array of glob strings');
   }
-  return files;
+  return source.exclude;
+}
+
+async function openDirHandle(absDir) {
+  if (!isLinux) return null;
+  try {
+    return await open(sysPath(absDir), DIR_OPEN_NOFOLLOW);
+  } catch (err) {
+    if (err.code !== 'ENAMETOOLONG') throw err;
+    return linuxOpenDir(absDir);
+  }
+}
+
+// Iterative folder walk. Never follows symlinks or junctions. Depth uses a stack, not the call stack.
+async function listFiles(dir, exclude = []) {
+  const files = [];
+  const unsupported = [];
+  let excludedBytes = 0;
+  const root = resolve(dir);
+  const stack = [{ abs: root, rel: '', excluded: false, handle: await openDirHandle(root) }];
+  try {
+    while (stack.length) {
+      const cur = stack.pop();
+      try {
+        const listPath = cur.handle ? `/proc/self/fd/${cur.handle.fd}` : sysPath(cur.abs);
+        const entries = await readdir(listPath, { withFileTypes: true });
+        for (const entry of entries) {
+          const nextRel = cur.rel ? join(cur.rel, entry.name) : entry.name;
+          const childAbs = join(cur.abs, entry.name);
+          const info = cur.handle
+            ? await lstat(`/proc/self/fd/${cur.handle.fd}/${entry.name}`)
+            : await lstatPath(childAbs);
+          if (info.isSymbolicLink()) {
+            if (!cur.excluded) {
+              files.push({ rel: nextRel, unsupported: true, bytes: 0 });
+              unsupported.push(posixRel(nextRel));
+            }
+            continue;
+          }
+          const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory(), exclude);
+          if (info.isDirectory()) {
+            const childHandle = cur.handle
+              ? await open(`/proc/self/fd/${cur.handle.fd}/${entry.name}`, DIR_OPEN_NOFOLLOW)
+              : await openDirHandle(childAbs);
+            stack.push({ abs: childAbs, rel: nextRel, excluded, handle: childHandle });
+            continue;
+          }
+          if (info.isFile()) {
+            if (excluded) excludedBytes += info.size;
+            else files.push({ rel: nextRel, bytes: info.size });
+            continue;
+          }
+          if (!excluded) {
+            files.push({ rel: nextRel, unsupported: true, bytes: 0 });
+            unsupported.push(posixRel(nextRel));
+          }
+        }
+      } finally {
+        await closeHandle(cur.handle);
+      }
+    }
+  } catch (err) {
+    while (stack.length) await closeHandle(stack.pop().handle);
+    throw err;
+  }
+  return { files, unsupported, excludedBytes };
 }
 
 // Expands a source into [{from, to, bytes}] file pairs (from is null for commands).
 async function expand(source, destDir) {
   if (source.kind === 'command') {
-    return [{ from: null, to: join(destDir, sanitise(source.name) + '.export'), bytes: null }];
+    return { pairs: [{ from: null, to: join(destDir, sanitise(source.name) + '.export'), bytes: null }], excludedBytes: 0, unsupported: [] };
   }
+  const exclude = excludeList(source);
   const path = resolve(source.path);
-  const info = await lstat(path);
-  if (info.isFile()) return [{ from: path, to: join(destDir, basename(path)), bytes: info.size }];
-  if (info.isDirectory()) {
-    return (await listFiles(path)).map(f => ({ from: join(path, f.rel), to: join(destDir, f.rel), bytes: f.bytes, unsupported: f.unsupported }));
+  const info = await lstatPath(path);
+  if (info.isSymbolicLink()) {
+    return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }], excludedBytes: 0, unsupported: [basename(path)] };
   }
-  return [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }];
+  if (info.isFile()) {
+    if (isExcluded(basename(path), false, exclude)) {
+      return { pairs: [], excludedBytes: info.size, unsupported: [] };
+    }
+    return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: info.size }], excludedBytes: 0, unsupported: [] };
+  }
+  if (info.isDirectory()) {
+    const listed = await listFiles(path, exclude);
+    return {
+      pairs: listed.files.map(f => ({ from: join(path, f.rel), to: join(destDir, f.rel), bytes: f.bytes, unsupported: f.unsupported })),
+      excludedBytes: listed.excludedBytes,
+      unsupported: listed.unsupported,
+    };
+  }
+  return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }], excludedBytes: 0, unsupported: [basename(path)] };
 }
 
 export async function plan(config, { driveRoot, year }) {
@@ -61,9 +317,12 @@ export async function plan(config, { driveRoot, year }) {
   for (const source of config.sources ?? []) {
     const destDir = join(driveRoot, 'Exit copies', String(year), sanitise(source.name));
     const entry = { name: source.name, kind: source.kind, // Only the command's program name is shown, never its arguments (they may carry a token).
-      source: source.kind === 'command' ? basename(String(source.command?.[0] ?? '')) : source.path, destination: destDir, bytes: 0, exists: false, pairs: [], error: undefined };
+      source: source.kind === 'command' ? basename(String(source.command?.[0] ?? '')) : source.path, destination: destDir, bytes: 0, excludedBytes: 0, unsupported: [], exists: false, pairs: [], error: undefined };
     try {
-      entry.pairs = await expand(source, destDir);
+      const expanded = await expand(source, destDir);
+      entry.pairs = expanded.pairs;
+      entry.excludedBytes = expanded.excludedBytes;
+      entry.unsupported = expanded.unsupported;
       entry.bytes = source.kind === 'command' ? null : entry.pairs.reduce((n, p) => n + p.bytes, 0);
       entry.exists = (await Promise.all(entry.pairs.map(p => present(p.to)))).some(Boolean);
       if (source.kind !== 'folder' && entry.pairs.length === 1) entry.destination = entry.pairs[0].to;
@@ -78,27 +337,27 @@ export async function plan(config, { driveRoot, year }) {
 async function applyItem(source, item, exportTimeoutMs) {
   if (item.error) return { name: item.name, ok: false, files: 0, bytes: 0, reason: item.error };
   if (item.exists) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'exists' };
-  if (item.pairs.some(p => p.unsupported)) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'unsupported entry (not a regular file)' };
+  if (item.pairs.some(p => p.unsupported) || item.unsupported.length) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'unsupported entry (not a regular file)' };
   let files = 0;
   let bytes = 0;
   try {
     for (const pair of item.pairs) {
-      await mkdir(dirname(pair.to), { recursive: true });
+      await mkdirPath(dirname(pair.to));
       let sourceHash;
       if (source.kind === 'command') {
         const [file, ...args] = source.command;
         const { stdout } = await run(file, args, { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: exportTimeoutMs, killSignal: 'SIGKILL' });
         sourceHash = createHash('sha256').update(stdout).digest('hex');
-        await writeFile(pair.to, stdout, { flag: 'wx' });
+        await writeFileExcl(pair.to, stdout);
       } else {
         sourceHash = await sha256(pair.from);
-        await copyFile(pair.from, pair.to, constants.COPYFILE_EXCL);
+        await copyFileExcl(pair.from, pair.to);
       }
       if (await sha256(pair.to) !== sourceHash) {
         return { name: item.name, ok: false, files, bytes, reason: 'hash mismatch: ' + pair.to };
       }
       files++;
-      bytes += (await lstat(pair.to)).size;
+      bytes += (await lstatPath(pair.to)).size;
     }
   } catch (err) {
     const reason = err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message);
@@ -122,7 +381,9 @@ export async function main(argv, env = process.env, write = s => process.stdout.
   if (!opts.apply) {
     write(JSON.stringify({
       mode: 'dry-run', year: opts.year, driveRoot: opts.driveRoot,
-      items: items.map(({ name, kind, source, destination, bytes, exists, error }) => ({ name, kind, source, destination, bytes, exists, ...(error && { error }) })),
+      items: items.map(({ name, kind, source, destination, bytes, excludedBytes, unsupported, exists, error }) => ({
+        name, kind, source, destination, bytes, excludedBytes, unsupported, exists, ...(error && { error }),
+      })),
     }, null, 2) + '\n');
     return 0;
   }
