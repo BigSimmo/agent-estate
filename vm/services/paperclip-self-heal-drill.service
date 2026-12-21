@@ -6,7 +6,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/paperclip/paperclip.env
 # The hub token is read from a 0600 file; it is never put on the command line.
 Environment=EDGE_HUB_TOKEN_FILE=/run/paperclip-secrets/edge-hub-drill.token
 ExecStart=/usr/bin/node /opt/paperclip/scripts/self-heal-drill.mjs --run all-safe --results-dir /var/lib/paperclip-drills

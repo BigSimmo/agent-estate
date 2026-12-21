@@ -38,7 +38,7 @@ class ViewTests(unittest.TestCase):
 
     def test_ok_and_unclassified(self):
         _, row = self.row({"allowedServices": ["paperclip"]}, {"a1": ["api-vault-item-aaa", "api-vault-item-ccc"]})
-        self.assertEqual((row["status"], row["extra"], row["unclassified"]), ("ok", [], ["api-vault-item-ccc"]))
+        self.assertEqual((row["status"], row["extra"], row["unclassified"]), ("unclassified", [], ["api-vault-item-ccc"]))
         _, row = self.row({"allowedServices": []}, {"a1": []})
         self.assertEqual(row["status"], "ok")
 

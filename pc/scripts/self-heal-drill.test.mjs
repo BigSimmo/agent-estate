@@ -220,3 +220,11 @@ test('a bare --run (missing or empty selector) is a usage error before any reque
     assert.deepEqual(r.results, []);
   }
 });
+
+test('a non-https hub URL is refused before the token is sent', async () => {
+  const hub = fakeHub();
+  const r = await run(['--run', 'key'], hub, { env: { EDGE_HUB_URL: 'http://evil.example' } });
+  assert.equal(r.exitCode, 2);
+  assert.match(r.text, /must be https/);
+  assert.equal(hub.calls.length, 0);
+});
