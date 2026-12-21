@@ -62,11 +62,9 @@ The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath
 
 ## Uninstall (one-step undo)
 
-```
-pwsh -File pc/scripts/install-registry-status-task.ps1 -Uninstall -Apply
-```
+Save and run the undo command printed after registration. It includes the task name, checkout, Node path and the SHA-256 fingerprint of the task definition exported immediately after registration.
 
-The undo printed during registration includes the task name, checkout and Node path. It removes only a root-folder task carrying this installer's marker and matching its expected single action. Tasks registered by earlier versions lack this marker and need separate verification before removal. The poster script and hub view stay in place.
+The installer requires its ownership marker, the expected action and a matching full definition before removal. Changes to triggers, principals or settings leave the task in place. A task registered without a fingerprint needs separate verification before removal.
 
 ## Tests
 
