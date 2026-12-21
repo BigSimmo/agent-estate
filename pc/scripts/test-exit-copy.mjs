@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -143,7 +143,26 @@ test('a hung export command is killed after --export-timeout-ms and its args nev
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'hang', 'hang.export')), false);
 });
 
+function winLong(p) {
+  const abs = resolve(p);
+  if (abs.startsWith('\\\\?\\')) return abs;
+  if (abs.startsWith('\\\\')) return '\\\\?\\UNC\\' + abs.slice(2);
+  return '\\\\?\\' + abs;
+}
+
 async function makeDeepChain(root, depth) {
+  // Windows MAX_PATH and Linux PATH_MAX both reject a 5,000-level absolute path.
+  // Build with relative chdir on POSIX, and with \\?\ long paths on Windows.
+  if (process.platform === 'win32') {
+    await mkdir(winLong(root), { recursive: true });
+    let cur = winLong(root);
+    for (let i = 0; i < depth; i++) {
+      cur = join(cur, 'd');
+      await mkdir(cur);
+    }
+    await writeFile(join(cur, 'leaf.txt'), 'deep-leaf');
+    return;
+  }
   const script = `
     import { mkdirSync, writeFileSync } from 'node:fs';
     mkdirSync(process.argv[1], { recursive: true });
