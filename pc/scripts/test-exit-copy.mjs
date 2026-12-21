@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -247,25 +247,54 @@ test('a linked destination ancestor is refused for files and command exports', a
   assert.deepEqual(await readdir(outside), []);
 });
 
-test('an excluded symlink is skipped and does not block apply', async () => {
+test('literal and subtree exclusions skip a link before it can block apply', async () => {
   const f = await fixture();
   const src = join(f.src, 'links-excluded');
   await mkdir(src);
   await writeFile(join(src, 'keep.txt'), 'keep-me');
   await makeDirLink(src, join(src, 'loop'));
   const config = join(f.root, 'links-excluded.json');
-  await writeFile(config, JSON.stringify({ sources: [
-    { name: 'links-excluded', kind: 'folder', path: src, exclude: ['loop'] },
-  ] }));
-  const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
-  assert.equal(dry.code, 0);
-  assert.equal(dry.json.items[0].bytes, 7);
-  assert.deepEqual(dry.json.items[0].unsupported, []);
+  for (const pattern of ['loop', 'loop/**', '**/loop/**']) {
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'links-excluded', kind: 'folder', path: src, exclude: [pattern] },
+    ] }));
+    const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(dry.code, 0);
+    assert.equal(dry.json.items[0].bytes, 7);
+    assert.deepEqual(dry.json.items[0].unsupported, [], pattern);
+  }
   const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
   assert.equal(applied.code, 0);
   assert.equal(applied.json.items[0].ok, true);
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'keep.txt')), true);
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'loop')), false);
+});
+
+test('an unreadable excluded subtree leaves copy usable and marks byte accounting incomplete', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'folder');
+  const excluded = join(src, 'sub');
+  const config = join(f.root, 'unreadable-exclude.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'folder', kind: 'folder', path: src, exclude: ['sub/**'] },
+  ] }));
+  const args = ['--config', config, '--drive-root', f.drive, '--year', '2026'];
+  await chmod(excluded, 0o000);
+  try {
+    const dry = await run(args);
+    assert.equal(dry.json.items[0].error, undefined);
+    assert.equal(dry.json.items[0].bytes, 5);
+    assert.equal(dry.json.items[0].excludedBytesComplete, false);
+    const applied = await run([...args, '--apply']);
+    assert.equal(applied.code, 0);
+    const destination = join(f.drive, 'Exit copies', '2026', 'folder');
+    assert.equal(await readFile(join(destination, 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await exists(join(destination, 'sub')), false);
+  } finally {
+    await chmod(excluded, 0o700);
+  }
 });
 
 test('exclude globs skip matching files and dry-run reports excluded bytes per source', async () => {

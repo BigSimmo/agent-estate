@@ -274,6 +274,7 @@ async function listFiles(dir, exclude = []) {
   const files = [];
   const unsupported = [];
   let excludedBytes = 0;
+  let excludedBytesComplete = true;
   const root = resolve(dir);
   // Pending children carry paths only. Keep a small, per-walk cache for long paths.
   const cache = new Map();
@@ -281,16 +282,31 @@ async function listFiles(dir, exclude = []) {
   try {
     while (stack.length) {
       const cur = stack.pop();
-      const handle = await openDirHandle(cur.abs, cache);
-      const listPath = handle ? `/proc/self/fd/${handle.fd}` : sysPath(cur.abs);
-      const entries = await readdir(listPath, { withFileTypes: true });
+      let handle, entries;
+      try {
+        handle = await openDirHandle(cur.abs, cache);
+        const listPath = handle ? `/proc/self/fd/${handle.fd}` : sysPath(cur.abs);
+        entries = await readdir(listPath, { withFileTypes: true });
+      } catch (err) {
+        if (!cur.excluded) throw err;
+        excludedBytesComplete = false;
+        continue;
+      }
       for (const entry of entries) {
         const nextRel = cur.rel ? join(cur.rel, entry.name) : entry.name;
         const childAbs = join(cur.abs, entry.name);
-        const info = handle
-          ? await lstat(`/proc/self/fd/${handle.fd}/${entry.name}`)
-          : await lstatPath(childAbs);
-        const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory() && !info.isSymbolicLink(), exclude);
+        let info;
+        try {
+          info = handle
+            ? await lstat(`/proc/self/fd/${handle.fd}/${entry.name}`)
+            : await lstatPath(childAbs);
+        } catch (err) {
+          if (!cur.excluded && !isExcluded(nextRel, entry.isDirectory() || entry.isSymbolicLink(), exclude)) throw err;
+          excludedBytesComplete = false;
+          continue;
+        }
+        // Match a link as a possible subtree root without looking at its target.
+        const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory() || info.isSymbolicLink(), exclude);
         if (info.isSymbolicLink()) {
           if (excluded) excludedBytes += info.size;
           else {
@@ -317,7 +333,7 @@ async function listFiles(dir, exclude = []) {
   } finally {
     for (const handle of cache.values()) await closeHandle(handle);
   }
-  return { files, unsupported, excludedBytes };
+  return { files, unsupported, excludedBytes, excludedBytesComplete };
 }
 
 // Expands a source into [{from, to, bytes}] file pairs (from is null for commands).
@@ -329,7 +345,7 @@ async function expand(source, destDir) {
   const path = resolve(source.path);
   const info = await lstatPath(path);
   if (info.isSymbolicLink()) {
-    if (isExcluded(basename(path), false, exclude)) {
+    if (isExcluded(basename(path), true, exclude)) {
       return { pairs: [], excludedBytes: info.size, unsupported: [] };
     }
     return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }], excludedBytes: 0, unsupported: [basename(path)] };
@@ -345,6 +361,7 @@ async function expand(source, destDir) {
     return {
       pairs: listed.files.map(f => ({ from: join(path, f.rel), to: join(destDir, f.rel), bytes: f.bytes, unsupported: f.unsupported })),
       excludedBytes: listed.excludedBytes,
+      excludedBytesComplete: listed.excludedBytesComplete,
       unsupported: listed.unsupported,
     };
   }
@@ -361,6 +378,7 @@ export async function plan(config, { driveRoot, year }) {
       const expanded = await expand(source, destDir);
       entry.pairs = expanded.pairs;
       entry.excludedBytes = expanded.excludedBytes;
+      if (expanded.excludedBytesComplete === false) entry.excludedBytesComplete = false;
       entry.unsupported = expanded.unsupported;
       entry.bytes = source.kind === 'command' ? null : entry.pairs.reduce((n, p) => n + p.bytes, 0);
       if (source.kind !== 'folder' && entry.pairs.length === 1) entry.destination = entry.pairs[0].to;
@@ -433,8 +451,10 @@ export async function main(argv, env = process.env, write = s => process.stdout.
   if (!opts.apply) {
     write(JSON.stringify({
       mode: 'dry-run', year: opts.year, driveRoot: opts.driveRoot,
-      items: items.map(({ name, kind, source, destination, bytes, excludedBytes, unsupported, exists, error }) => ({
-        name, kind, source, destination, bytes, excludedBytes, unsupported, exists, ...(error && { error }),
+      items: items.map(({ name, kind, source, destination, bytes, excludedBytes, excludedBytesComplete, unsupported, exists, error }) => ({
+        name, kind, source, destination, bytes, excludedBytes, unsupported, exists,
+        ...(excludedBytesComplete === false && { excludedBytesComplete }),
+        ...(error && { error }),
       })),
     }, null, 2) + '\n');
     return 0;
