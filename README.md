@@ -49,6 +49,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/scripts/test-paperclip-restart-locking.ps1` | `C:\Users\joshs\.paperclip\scripts\test-paperclip-restart-locking.ps1` |
 | `pc/scripts/win32-wsl-dot-runner.mjs` | `C:\Users\joshs\.paperclip\scripts\win32-wsl-dot-runner.mjs` |
 | `vm/services/paperclip-guard-proxy.mjs` | `/opt/paperclip/services/paperclip-guard-proxy.mjs` |
+| `vm/services/paperclip-upload-scan.mjs` | `/opt/paperclip/services/paperclip-upload-scan.mjs` (imported by the guard proxy; required at startup) |
+| `vm/services/paperclip-me-cache.mjs` | `/opt/paperclip/services/paperclip-me-cache.mjs` (imported by the guard proxy) |
 | `vm/services/paperclip-lease-sidecar.mjs` | `/opt/paperclip/services/paperclip-lease-sidecar.mjs` |
 | `vm/services/paperclip-ops-common.mjs` | `/opt/paperclip/services/paperclip-ops-common.mjs` |
 | `vm/services/paperclip-orphan-reconciler.mjs` | `/opt/paperclip/services/paperclip-orphan-reconciler.mjs` |

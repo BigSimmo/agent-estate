@@ -1267,6 +1267,20 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   // An unknown or indirect filter fails closed.
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /MadeUpDecode >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
   assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
+  // Multipart must parse completely, or the forwarded bytes would include unscanned content (Codex review of PR 293).
+  const hidden = Buffer.from('Patient: Jane Citizen UMRN: A1234567');
+  const okPart = '--XB\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nok\r\n';
+  const mpType2 = 'multipart/form-data; boundary=XB';
+  for (const [label, body] of [
+    ['preamble before the first delimiter', Buffer.concat([hidden, Buffer.from(`\r\n${okPart}--XB--\r\n`)])],
+    ['bytes after the close delimiter', Buffer.concat([Buffer.from(`${okPart}--XB--\r\n`), hidden])],
+    ['delimiter line with trailing bytes', Buffer.concat([Buffer.from(okPart), Buffer.from('--XBjunk\r\n'), hidden, Buffer.from('\r\n--XB--\r\n')])],
+    ['header line without a colon', Buffer.from('--XB\r\nnot a header\r\n\r\nok\r\n--XB--\r\n')],
+  ]) {
+    const r = await send(body, mpType2);
+    assert.equal(r.status, 422, label);
+    assert.equal((await r.json()).error, 'attachment_unscannable', label);
+  }
   // Secret in a text file.
   assert.equal((await send(Buffer.from('api_key = sk-abcdefghijklmnopqrstuvwx0123456789'), 'text/plain')).status, 422);
   // Unreadable content fails closed: image, encrypted PDF, undecodable stream.
@@ -1286,6 +1300,7 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   const [mpBad, mpBadType] = multipart('notes.txt', 'text/plain', badUtf8);
   assert.equal((await send(mpBad, mpBadType)).status, 422);
   assert.equal(received.length, before, 'refused uploads never reach upstream');
+  assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), mpType2)).status, 200, 'a well-formed multipart still passes');
   assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
   // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
   const off = await make({ uploads: false });

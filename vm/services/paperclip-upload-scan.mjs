@@ -34,34 +34,53 @@ function parseDisposition(value) {
   return out;
 }
 
-/** Split a multipart/form-data body into { headers, filename, name, contentType, body } parts. */
+/**
+ * Split a multipart/form-data body into { headers, filename, name, contentType, body } parts.
+ * Strict (Codex review of PR 293): the proxy forwards the original bytes, so the scan must cover all of them.
+ * The body must start with the first delimiter line; every later delimiter must be CRLF + "--boundary" followed by
+ * optional padding and CRLF (or "--" for the close); nothing but an optional CRLF may follow the close; every
+ * part needs a header block of "Name: value" lines. Anything else returns null (refused as unscannable).
+ */
 export function parseMultipart(buf, boundary) {
+  if (!/^[0-9A-Za-z'()+_,\-./:=? ]{1,70}$/.test(boundary) || boundary.endsWith(' ')) return null;
+  const dash = Buffer.from(`--${boundary}`);
+  const crlfDash = Buffer.from(`\r\n--${boundary}`);
+  if (!buf.subarray(0, dash.length).equals(dash)) return null;
+  // After a delimiter: optional linear whitespace, then CRLF (another part follows) or "--" (close).
+  const afterDelimiter = (at) => {
+    if (buf.subarray(at, at + 2).toString('latin1') === '--') return { close: true, next: at + 2 };
+    let i = at;
+    while (buf[i] === 0x20 || buf[i] === 0x09) i += 1;
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return { close: false, next: i + 2 };
+    return null;
+  };
   const parts = [];
-  const delim = Buffer.from(`--${boundary}`);
-  let pos = buf.indexOf(delim);
-  while (pos !== -1) {
-    const start = pos + delim.length;
-    if (buf.subarray(start, start + 2).toString('latin1') === '--') break;
-    const next = buf.indexOf(delim, start);
-    if (next === -1) return null; // no closing boundary: malformed, cannot be scanned
-    let chunk = buf.subarray(start, next);
-    if (chunk.subarray(0, 2).toString('latin1') === '\r\n') chunk = chunk.subarray(2);
+  let state = afterDelimiter(dash.length);
+  while (state && !state.close) {
+    const partStart = state.next;
+    const next = buf.indexOf(crlfDash, partStart);
+    if (next === -1) return null; // no closing delimiter
+    const chunk = buf.subarray(partStart, next);
     const headEnd = chunk.indexOf('\r\n\r\n');
-    if (headEnd === -1) return null;
-    const headText = chunk.subarray(0, headEnd).toString('utf8');
-    let body = chunk.subarray(headEnd + 4);
-    if (body.subarray(body.length - 2).toString('latin1') === '\r\n') body = body.subarray(0, body.length - 2);
+    let headText; let body;
+    if (chunk.subarray(0, 2).toString('latin1') === '\r\n') { headText = ''; body = chunk.subarray(2); }
+    else if (headEnd === -1) return null;
+    else { headText = chunk.subarray(0, headEnd).toString('utf8'); body = chunk.subarray(headEnd + 4); }
     const headers = {};
-    for (const line of headText.split('\r\n')) {
+    for (const line of headText ? headText.split('\r\n') : []) {
       const i = line.indexOf(':');
-      if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+      if (i <= 0) return null; // not a header line
+      headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
     }
     const disp = parseDisposition(headers['content-disposition']);
     parts.push({
       headers, name: disp.name || '', filename: disp['filename'] || '', contentType: (headers['content-type'] || '').toLowerCase(), body,
     });
-    pos = next;
+    state = afterDelimiter(next + crlfDash.length);
   }
+  if (!state) return null; // a delimiter line with trailing bytes
+  const rest = buf.subarray(state.next).toString('latin1');
+  if (rest !== '' && rest !== '\r\n') return null; // bytes after the close delimiter would not be scanned
   return parts.length ? parts : null;
 }
 
