@@ -296,10 +296,10 @@ index 38c6afc0..f38ab088 100644
          if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
 diff --git a/server/src/__tests__/registry-nudge-assignment.test.ts b/server/src/__tests__/registry-nudge-assignment.test.ts
 new file mode 100644
-index 00000000..7936a165
+index 00000000..bdae94a3
 --- /dev/null
 +++ b/server/src/__tests__/registry-nudge-assignment.test.ts
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,171 @@
 +import { randomUUID } from "node:crypto";
 +import express from "express";
 +import request from "supertest";
@@ -347,14 +347,20 @@ index 00000000..7936a165
 +    if (nativeReceipt) expect(response.body.registryNudgeReceipt).toMatchObject({ creationId, id: response.body.id });
 +    else expect(response.body.registryNudgeReceipt).toBeUndefined();
 +    const [issue] = await db.select().from(issues).where(eq(issues.id, response.body.id));
++    const completedWakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
++    expect(completedWakes).toMatchObject([{
++      status: "completed", reason: "issue_human_assignment", runId: null, finishedAt: expect.any(Date),
++      payload: { issueId: issue!.id, _paperclipWakeContext: { source: "issue.backlog_assignment" } },
++    }]);
++    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
 +    const path = (operationId: string) => `/api/issues/${issue!.id}/registry-nudge-assignment/${operationId}`;
 +    const body = { fromAgentId: from!.id, toAgentId: to!.id, creationId, expectedVersion: issue!.statusVersion,
 +      expectedUpdatedAt: issue!.updatedAt.toISOString() };
-+    return { app, issue: issue!, body, path, createBody, createPath };
++    return { app, issue: issue!, body, path, createBody, createPath, completedWakes };
 +  }
 +
 +  it("allows one competing assignment, replays its receipt, and inverts at the new revision without dispatch", async () => {
-+    const { app, issue, body, path } = await fixture();
++    const { app, issue, body, path, completedWakes } = await fixture();
 +    const operations = [randomUUID(), randomUUID()];
 +    const attempts = await Promise.all(operations.map(operation => request(app).post(path(operation)).send(body)));
 +    expect(attempts.map(response => response.status).sort()).toEqual([200, 409]);
@@ -364,6 +370,8 @@ index 00000000..7936a165
 +    expect(replay.body).toEqual(applied);
 +    const lookup = await request(app).get(path(applied.operationId));
 +    expect(lookup.body).toEqual(applied);
++    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual(completedWakes);
++    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, issue.companyId))).toEqual([]);
 +    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId, creationId: body.creationId,
 +      expectedVersion: applied.statusVersion, expectedUpdatedAt: applied.updatedAt };
 +    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(409);
@@ -373,7 +381,7 @@ index 00000000..7936a165
 +    expect(saved).toMatchObject({ ...issue, statusVersion: body.expectedVersion + 2, updatedAt: expect.any(Date) });
 +    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
 +      .filter(row => row.action === "issue.registry_nudge_assignment")).toHaveLength(2);
-+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual([]);
++    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual(completedWakes);
 +    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, issue.companyId))).toEqual([]);
 +    expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
 +  });
@@ -394,7 +402,7 @@ index 00000000..7936a165
 +  });
 +
 +  it("refuses a wake selected for the old agent before reassignment and accepts the current agent", async () => {
-+    const { app, issue, body, path } = await fixture();
++    const { app, issue, body, path, completedWakes } = await fixture();
 +    let ready!: () => void;
 +    let release!: () => void;
 +    const oldOwnerSelected = new Promise<void>(resolve => { ready = resolve; });
@@ -417,7 +425,8 @@ index 00000000..7936a165
 +      release();
 +    }
 +    await refused;
-+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual([]);
++    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual(completedWakes);
++    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, issue.companyId))).toEqual([]);
 +    await db.insert(agentWakeupRequests).values({
 +      companyId: issue.companyId, agentId: body.toAgentId, source: "assignment", reason: "issue_status_changed", payload: { issueId: issue.id },
 +    });
