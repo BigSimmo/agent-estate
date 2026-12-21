@@ -344,5 +344,3 @@ test('Codex P2 (round 4): switching report to pause pauses a flagged agent insid
   assert.equal(paused.calls.filter((c) => c.path.endsWith('/pause')).length, 1);
   assert.equal(paused.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
 });
-  assert.equal(r3.trips[0].action, 'flagged');
-});
