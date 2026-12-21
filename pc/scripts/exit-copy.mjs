@@ -74,11 +74,50 @@ async function closeHandle(handle) {
   if (handle) await handle.close().catch(() => {});
 }
 
+const DIR_HANDLE_CACHE_MAX = 8;
+const dirHandleCache = new Map();
+
+function cachedDirHandle(absPath) {
+  return dirHandleCache.get(resolve(absPath)) ?? null;
+}
+
+async function rememberDirHandle(absPath, handle) {
+  const key = resolve(absPath);
+  if (dirHandleCache.get(key) === handle) return;
+  dirHandleCache.set(key, handle);
+  while (dirHandleCache.size > DIR_HANDLE_CACHE_MAX) {
+    const oldest = dirHandleCache.keys().next().value;
+    if (oldest === key) break;
+    const old = dirHandleCache.get(oldest);
+    dirHandleCache.delete(oldest);
+    await closeHandle(old);
+  }
+}
+
+async function closeDirHandleCache() {
+  for (const handle of dirHandleCache.values()) await closeHandle(handle);
+  dirHandleCache.clear();
+}
+
 async function linuxOpenDir(absPath, { createDirs = false } = {}) {
-  const parts = resolve(absPath).split('/').filter(Boolean);
-  let handle = await open('/', DIR_OPEN);
+  const resolved = resolve(absPath);
+  const cached = cachedDirHandle(resolved);
+  if (cached) return cached;
+  const rest = [];
+  let start = resolved;
+  let handle = cachedDirHandle(start);
+  while (!handle && start !== '/') {
+    rest.push(basename(start));
+    start = dirname(start);
+    handle = cachedDirHandle(start);
+  }
+  let owned = false;
+  if (!handle) {
+    handle = await open('/', DIR_OPEN);
+    owned = true;
+  }
   try {
-    for (const part of parts) {
+    for (const part of rest.reverse()) {
       const child = `/proc/self/fd/${handle.fd}/${part}`;
       let st;
       try {
@@ -100,12 +139,13 @@ async function linuxOpenDir(absPath, { createDirs = false } = {}) {
         throw err;
       }
       const next = await open(child, DIR_OPEN_NOFOLLOW);
-      await closeHandle(handle);
+      if (owned) await closeHandle(handle);
       handle = next;
+      owned = true;
     }
     return handle;
   } catch (err) {
-    await closeHandle(handle);
+    if (owned) await closeHandle(handle);
     throw err;
   }
 }
@@ -221,12 +261,17 @@ function excludeList(source) {
 
 async function openDirHandle(absDir) {
   if (!isLinux) return null;
+  const cached = cachedDirHandle(absDir);
+  if (cached) return cached;
+  let handle;
   try {
-    return await open(sysPath(absDir), DIR_OPEN_NOFOLLOW);
+    handle = await open(sysPath(absDir), DIR_OPEN_NOFOLLOW);
   } catch (err) {
     if (err.code !== 'ENAMETOOLONG') throw err;
-    return linuxOpenDir(absDir);
+    handle = await linuxOpenDir(absDir);
   }
+  await rememberDirHandle(absDir, handle);
+  return handle;
 }
 
 // Iterative folder walk. Never follows symlinks or junctions. Depth uses a stack, not the call stack.
@@ -235,51 +280,46 @@ async function listFiles(dir, exclude = []) {
   const unsupported = [];
   let excludedBytes = 0;
   const root = resolve(dir);
-  const stack = [{ abs: root, rel: '', excluded: false, handle: await openDirHandle(root) }];
+  // Keep only the directory being listed open. Pending children are opened when popped,
+  // so a wide folder cannot exhaust the process file-descriptor limit.
+  const stack = [{ abs: root, rel: '', excluded: false }];
   try {
     while (stack.length) {
       const cur = stack.pop();
-      try {
-        const listPath = cur.handle ? `/proc/self/fd/${cur.handle.fd}` : sysPath(cur.abs);
-        const entries = await readdir(listPath, { withFileTypes: true });
-        for (const entry of entries) {
-          const nextRel = cur.rel ? join(cur.rel, entry.name) : entry.name;
-          const childAbs = join(cur.abs, entry.name);
-          const info = cur.handle
-            ? await lstat(`/proc/self/fd/${cur.handle.fd}/${entry.name}`)
-            : await lstatPath(childAbs);
-          if (info.isSymbolicLink()) {
-            if (!cur.excluded) {
-              files.push({ rel: nextRel, unsupported: true, bytes: 0 });
-              unsupported.push(posixRel(nextRel));
-            }
-            continue;
-          }
-          const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory(), exclude);
-          if (info.isDirectory()) {
-            const childHandle = cur.handle
-              ? await open(`/proc/self/fd/${cur.handle.fd}/${entry.name}`, DIR_OPEN_NOFOLLOW)
-              : await openDirHandle(childAbs);
-            stack.push({ abs: childAbs, rel: nextRel, excluded, handle: childHandle });
-            continue;
-          }
-          if (info.isFile()) {
-            if (excluded) excludedBytes += info.size;
-            else files.push({ rel: nextRel, bytes: info.size });
-            continue;
-          }
-          if (!excluded) {
+      const handle = await openDirHandle(cur.abs);
+      const listPath = handle ? `/proc/self/fd/${handle.fd}` : sysPath(cur.abs);
+      const entries = await readdir(listPath, { withFileTypes: true });
+      for (const entry of entries) {
+        const nextRel = cur.rel ? join(cur.rel, entry.name) : entry.name;
+        const childAbs = join(cur.abs, entry.name);
+        const info = handle
+          ? await lstat(`/proc/self/fd/${handle.fd}/${entry.name}`)
+          : await lstatPath(childAbs);
+        if (info.isSymbolicLink()) {
+          if (!cur.excluded) {
             files.push({ rel: nextRel, unsupported: true, bytes: 0 });
             unsupported.push(posixRel(nextRel));
           }
+          continue;
         }
-      } finally {
-        await closeHandle(cur.handle);
+        const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory(), exclude);
+        if (info.isDirectory()) {
+          stack.push({ abs: childAbs, rel: nextRel, excluded });
+          continue;
+        }
+        if (info.isFile()) {
+          if (excluded) excludedBytes += info.size;
+          else files.push({ rel: nextRel, bytes: info.size });
+          continue;
+        }
+        if (!excluded) {
+          files.push({ rel: nextRel, unsupported: true, bytes: 0 });
+          unsupported.push(posixRel(nextRel));
+        }
       }
     }
-  } catch (err) {
-    while (stack.length) await closeHandle(stack.pop().handle);
-    throw err;
+  } finally {
+    await closeDirHandleCache();
   }
   return { files, unsupported, excludedBytes };
 }

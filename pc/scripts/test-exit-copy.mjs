@@ -267,3 +267,25 @@ test('exclude globs skip matching files and dry-run reports excluded bytes per s
   assert.equal(await exists(join(base, 'other', 'stay.txt')), true);
   assert.equal(await exists(join(base, 'other', 'ward-flow-old.zip')), false);
 });
+
+test('a wide folder does not keep one open handle per pending child', { timeout: 30000, skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'wide');
+  await mkdir(src);
+  for (let i = 0; i < 80; i++) {
+    const child = join(src, 'd' + String(i).padStart(2, '0'));
+    await mkdir(child);
+    await writeFile(join(child, 'f.txt'), 'x');
+  }
+  const config = join(f.root, 'wide.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'wide', kind: 'folder', path: src },
+  ] }));
+  const { stdout } = await execFileAsync('bash', ['-lc', `ulimit -n 48; node pc/scripts/exit-copy.mjs --config ${JSON.stringify(config)} --drive-root ${JSON.stringify(f.drive)} --year 2026`], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)),
+  });
+  const json = JSON.parse(stdout);
+  assert.equal(json.mode, 'dry-run');
+  assert.equal(json.items[0].error, undefined);
+  assert.equal(json.items[0].bytes, 80);
+});
