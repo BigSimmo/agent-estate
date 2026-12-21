@@ -1,7 +1,7 @@
 # Trial PC only. This first gate does not use 1Password or start any agent.
 [CmdletBinding()]
 param(
-    [ValidateSet('Preview','Apply','Verify','Probe','Undo')][string]$Mode = 'Preview',
+    [ValidateSet('Preview','Apply','Verify','Resume','Probe','Undo')][string]$Mode = 'Preview',
     [ValidateRange(0,2)][int]$Index = 0,
     [string]$Sids
 )
@@ -78,16 +78,40 @@ function Assert-TrialPath([string]$Path) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing redirected path' }
 }
 
-function Confirm-TrialProof([string[]]$Ids) {
+function Test-TrialAcl($Actual,[string]$Reader,[switch]$Directory) {
+    # Windows can record the auto-inherited control bit even for a protected DACL.
+    # Require the same owner, protection and complete set of explicit ACEs.
+    $sid = [Security.Principal.SecurityIdentifier]
+    if (!$Actual.AreAccessRulesProtected -or $Actual.GetOwner($sid).Value -ne 'S-1-5-32-544') { return $false }
+    $expected = New-TrialAcl -Reader $Reader -Directory:$Directory
+    $a = [Security.AccessControl.RawSecurityDescriptor]::new($Actual.GetSecurityDescriptorBinaryForm(),0)
+    $b = [Security.AccessControl.RawSecurityDescriptor]::new($expected.GetSecurityDescriptorBinaryForm(),0)
+    if ($null -eq $a.DiscretionaryAcl -or $a.DiscretionaryAcl.Count -ne $b.DiscretionaryAcl.Count) { return $false }
+    foreach ($rule in $b.DiscretionaryAcl) {
+        $matchesFound = @($a.DiscretionaryAcl | Where-Object { $_.Equals($rule) })
+        if ($matchesFound.Count -ne 1) { return $false }
+    }
+    return $true
+}
+
+function Assert-TrialFiles([string[]]$Ids) {
     Assert-TrialPath $TrialRoot
     Assert-TrialPath $TrialScript
-    if ((Get-FileHash -LiteralPath $TrialScript).Hash -ne (Get-FileHash -LiteralPath $PSCommandPath).Hash) { throw 'Installed code differs' }
+    if (!(Test-TrialAcl (Get-Acl -LiteralPath $TrialRoot) 'S-1-5-19' -Directory)) { throw 'Unexpected root ACL' }
+    if (!(Test-TrialAcl (Get-Acl -LiteralPath $TrialScript) 'S-1-5-19')) { throw 'Unexpected probe ACL' }
+    $known = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,'C78CABA95B9DCB8D142A975C2A1DFEA0FE6AE62C32EECF2DE9C6D746512B6DCE')
+    if ((Get-FileHash -LiteralPath $TrialScript).Hash -notin $known) { throw 'Installed code differs' }
     foreach ($i in 0..2) {
         $file = "$TrialRoot\reader-$i.marker"
         Assert-TrialPath $file
         $acl = Get-Acl -LiteralPath $file
-        $expected = New-TrialAcl -Reader $Ids[$i]
-        if ($acl.GetSecurityDescriptorSddlForm('Owner,Access') -cne $expected.GetSecurityDescriptorSddlForm('Owner,Access')) { throw 'Unexpected marker ACL' }
+        if (!(Test-TrialAcl $acl $Ids[$i])) { throw 'Unexpected marker ACL' }
+    }
+}
+
+function Confirm-TrialProof([string[]]$Ids) {
+    Assert-TrialFiles $Ids
+    foreach ($i in 0..2) {
         $t = Get-TrialTask $i $Ids
         if (!$t -or $t.State -ne 'Ready') { throw 'Expected an idle reader' }
         $before = ($t | Get-ScheduledTaskInfo).LastRunTime
@@ -127,6 +151,21 @@ if ($Mode -eq 'Undo') {
     return
 }
 if ($Mode -eq 'Verify') { Confirm-TrialProof $ids; return }
+if ($Mode -eq 'Resume') {
+    Assert-TrialFiles $ids
+    $tasks = foreach ($i in 0..2) {
+        $t = Get-TrialTask $i $ids
+        if (!$t -or $t.State -ne 'Disabled') { throw 'Expected the three disabled diagnostic tasks' }
+        $t
+    }
+    try {
+        foreach ($t in $tasks) { Enable-ScheduledTask -InputObject $t | Out-Null }
+        Confirm-TrialProof $ids
+    } finally {
+        foreach ($t in $tasks) { Disable-ScheduledTask -InputObject $t | Out-Null }
+    }
+    return
+}
 Assert-TrialPath 'C:\Program Files'
 if (Test-Path -LiteralPath $TrialRoot) { throw 'Directory exists. Verify separately, never overwrite.' }
 foreach ($i in 0..2) { if (Get-TrialTask $i $ids) { throw 'Task exists. No changes.' } }

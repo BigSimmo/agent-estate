@@ -3,6 +3,18 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\switchboard-isolation.ps1"
 function Assert-TrialTest($test, $message) { if (!$test) { throw $message } }
 $ids = @(Get-TrialSids)
+$good = New-TrialAcl -Reader $ids[0]
+$expected = $good.GetSecurityDescriptorSddlForm('Owner,Access')
+$good.SetSecurityDescriptorSddlForm($expected.Replace('D:P(', 'D:PAI('))
+Assert-TrialTest (Test-TrialAcl $good $ids[0]) 'Equivalent protected ACL rejected'
+Assert-TrialTest (!(Test-TrialAcl $good $ids[1])) 'Wrong reader accepted'
+$good.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    [Security.Principal.SecurityIdentifier]::new('S-1-5-19'),'Read','Allow'))
+Assert-TrialTest (!(Test-TrialAcl $good $ids[0])) 'Shared user grant accepted'
+$bad = New-TrialAcl -Reader $ids[0]
+$bad.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-19'))
+Assert-TrialTest (!(Test-TrialAcl $bad $ids[0])) 'Wrong owner accepted'
+Assert-TrialTest (Test-TrialAcl (New-TrialAcl -Directory -Reader 'S-1-5-19') 'S-1-5-19' -Directory) 'Root ACL mismatch'
 Assert-TrialTest ($ids.Count -eq 3 -and (@($ids | Sort-Object -Unique).Count -eq 3)) 'SID collision'
 foreach ($id in $ids) {
     $acl = New-TrialAcl -Reader $id
