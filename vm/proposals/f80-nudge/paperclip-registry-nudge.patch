@@ -296,10 +296,10 @@ index 38c6afc0..f38ab088 100644
          if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
 diff --git a/server/src/__tests__/registry-nudge-assignment.test.ts b/server/src/__tests__/registry-nudge-assignment.test.ts
 new file mode 100644
-index 00000000..87fbd123
+index 00000000..d42bac8c
 --- /dev/null
 +++ b/server/src/__tests__/registry-nudge-assignment.test.ts
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,183 @@
 +import { randomUUID } from "node:crypto";
 +import express from "express";
 +import request from "supertest";
@@ -433,7 +433,11 @@ index 00000000..87fbd123
 +    });
 +    await expect(db.insert(agentWakeupRequests).values(deferred(body.fromAgentId, "issue_assigned")))
 +      .rejects.toMatchObject({ cause: { code: "23514" } });
-+    await db.insert(agentWakeupRequests).values(deferred(body.toAgentId, "issue_assigned"));
++    const [currentDeferred] = await db.insert(agentWakeupRequests).values(deferred(body.toAgentId, "issue_assigned")).returning();
++    await expect(db.update(agentWakeupRequests).set({ agentId: body.fromAgentId, status: "queued", reason: "issue_execution_promoted" })
++      .where(eq(agentWakeupRequests.id, currentDeferred!.id))).rejects.toMatchObject({ cause: { code: "23514" } });
++    await db.update(agentWakeupRequests).set({ status: "queued", reason: "issue_execution_promoted" })
++      .where(eq(agentWakeupRequests.id, currentDeferred!.id));
 +    await db.insert(agentWakeupRequests).values(deferred(body.fromAgentId, "issue_mentioned"));
 +    await db.insert(agentWakeupRequests).values({
 +      companyId: issue.companyId, agentId: body.toAgentId, source: "assignment", reason: "issue_status_changed", payload: { issueId: issue.id },
@@ -481,10 +485,10 @@ index 00000000..87fbd123
 +});
 diff --git a/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql b/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql
 new file mode 100644
-index 00000000..3b149987
+index 00000000..ad951bef
 --- /dev/null
 +++ b/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,61 @@
 +CREATE OR REPLACE FUNCTION paperclip_registry_nudge_check_enqueue() RETURNS trigger
 +LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 +DECLARE
@@ -510,7 +514,9 @@ index 00000000..3b149987
 +    wake_reason := NEW.reason;
 +    deferred_wake_reason := NEW.payload->'_paperclipWakeContext'->>'wakeReason';
 +  END IF;
-+  IF wake_reason = 'issue_execution_deferred' THEN wake_reason := deferred_wake_reason; END IF;
++  IF wake_reason IN ('issue_execution_deferred', 'issue_execution_promoted') THEN
++    wake_reason := deferred_wake_reason;
++  END IF;
 +
 +  FOR ref IN SELECT DISTINCT candidate FROM unnest(refs) AS candidate
 +    WHERE candidate ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
