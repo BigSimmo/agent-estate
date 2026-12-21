@@ -1,8 +1,8 @@
 # Plain-English request to draft task (F103)
 
-This is the first safe slice of plan feature F103. You give it one request in ordinary words. It prints a JSON draft of a Paperclip task. A person or the coordinator still decides whether to create that task.
+The first slice of F103 turns one request in ordinary words into a JSON draft. The second slice lets a coordinator file an eligible request in Paperclip for triage.
 
-It never creates a task, never assigns work, and never runs anything. It makes no network calls and no AI model calls.
+The draft command works offline with no AI model calls.
 
 ## Run
 
@@ -32,8 +32,23 @@ Project names come from `registry/projects/*.json`. Agent ids come from `registr
 
 If the request looks like it contains patient details, the tool exits `2` and prints a reason. It reuses `checkPaperclipPhi` in `vm/services/paperclip-phi.mjs`, which loads the vendored patient filter. This folder does not copy or change that filter. Use synthetic examples only.
 
+## File for coordinator triage
+
+From an authorised Paperclip run with `PAPERCLIP_COMPANY_ID`, `PAPERCLIP_RUN_ID` and `PAPERCLIP_API_KEY` set, pipe one request on stdin and supply the stable UUID for that request.
+
+```sh
+printf '%s\n' 'Research how the registry status view is generated.' |
+  node tools/intent/route-intent.mjs --request-id 7eb038ad-624b-4707-ad51-1d212869089f
+```
+
+This command sends one create request to the canonical Paperclip guard. It files a private, unassigned backlog item in the suggested operational project and records the source run and suggested agent for the coordinator. Agent Estate, AI Rules and the Edge Hub file under Agent Ops. Requests directed to projects outside the intake list are held for routing review.
+
+The shared privacy and secret checks run before sending. Requests flagged by the draft classifier are held locally. Wording checks are advisory. The backlog item treats the request as unverified, and the coordinator must verify provenance, scope and any applicable owner approvals through the existing process before assignment. Filing itself confers no authority and does not start work.
+
+Use `filed` and its issue ID as the receipt. `held` and `refused` exit nonzero. On an `unconfirmed` result, look up the request UUID in Paperclip and reconcile the result before any retry. Keep the same request UUID for the same request. The command never retries or follows redirects.
+
 ## Tests
 
 ```
-node --test tools/intent/intent-to-task.test.mjs
+node --test tools/intent/*.test.mjs
 ```
