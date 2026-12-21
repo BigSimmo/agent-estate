@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reofferOnce, settings, DEFAULT_DOT_AGENT_ID as DOT } from './paperclip-dot-reoffer.mjs';
+import { reofferOnce, settings, memoryState, DEFAULT_DOT_AGENT_ID as DOT } from './paperclip-dot-reoffer.mjs';
 
 const NOW = Date.parse('2026-12-21T10:00:00Z');
 const min = (m) => new Date(NOW - m * 60_000).toISOString();
@@ -41,7 +41,10 @@ test('third re-offer then exhausted note once', async () => {
   f = fake({ runs: [missed('r1', 'i1')], issues: { i1: openIssue() }, comments: { i1: markers(3) } });
   await run(f);
   assert.equal(f.writes.length, 1);
-  assert.match(f.writes[0].body.body, /\[dot-reoffer exhausted\]/);
+  assert.equal(f.writes[0].method, 'PATCH');
+  assert.equal(f.writes[0].path, '/api/issues/i1');
+  assert.equal(f.writes[0].body.status, 'blocked');
+  assert.match(f.writes[0].body.comment, /\[dot-reoffer exhausted\]/);
   f = fake({ runs: [missed('r1', 'i1')], issues: { i1: openIssue() }, comments: { i1: [...markers(3), { body: '[dot-reoffer exhausted]' }] } });
   await run(f);
   assert.equal(f.writes.length, 0);
@@ -123,4 +126,36 @@ test('logs never contain comment bodies', async () => {
   const lines = [];
   await run(f, { log: (l) => lines.push(l) });
   assert.ok(!lines.join('\n').includes('SECRET'));
+});
+
+test('exhausted issue: an extra stalled run is still cancelled, no new offer', async () => {
+  const stall = { id: 's9', agentId: DOT, status: 'running', issueId: 'i1', startedAt: min(60), createdAt: min(60) };
+  const f = fake({ runs: [stall], issues: { i1: openIssue({ status: 'blocked' }) }, comments: { i1: [...markers(3), { body: '[dot-reoffer exhausted]' }] } });
+  const rep = await run(f);
+  assert.deepEqual(f.writes.map((w) => w.path), ['/api/heartbeat-runs/s9/cancel']);
+  assert.deepEqual(rep.cancelled, ['s9']);
+  assert.equal(rep.commented.length, 0);
+});
+
+test('cancel ok but comment fails: re-offer is retried next pass', async () => {
+  const state = memoryState();
+  const stall = { id: 's1', agentId: DOT, status: 'running', issueId: 'i1', startedAt: min(60), createdAt: min(60) };
+  const f1 = fake({ runs: [stall], issues: { i1: openIssue() } });
+  const api1 = async (method, path, body) => (method === 'POST' && path.endsWith('/comments') ? { statusCode: 503, json: null } : f1.api(method, path, body));
+  await reofferOnce({ api: api1, env: ENV, nowMs: NOW, estop: off, apply: true, state });
+  assert.ok(state.load().i1, 'pending recorded');
+  const cancelled = { ...stall, status: 'cancelled' };
+  const f2 = fake({ runs: [cancelled], issues: { i1: openIssue() } });
+  const rep = await reofferOnce({ api: f2.api, env: ENV, nowMs: NOW + 180_000, estop: off, apply: true, state });
+  assert.deepEqual(rep.commented, [{ issueId: 'i1', n: 1 }]);
+  assert.equal(state.load().i1, undefined, 'pending cleared');
+});
+
+test('pending cleared without a second comment when the earlier comment did land', async () => {
+  const state = memoryState({ i1: { atMs: NOW - 60_000 } });
+  const f = fake({ runs: [], issues: { i1: openIssue() }, comments: { i1: [{ body: 'x [dot-reoffer 1/3]', createdAt: new Date(NOW - 30_000).toISOString() }] } });
+  const rep = await reofferOnce({ api: f.api, env: ENV, nowMs: NOW, estop: off, apply: true, state });
+  assert.equal(f.writes.length, 0);
+  assert.equal(rep.skipped[0].reason, 'recently_reoffered');
+  assert.equal(state.load().i1, undefined);
 });

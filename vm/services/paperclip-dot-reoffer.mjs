@@ -2,10 +2,15 @@
 // Dot re-offer service. Run by paperclip-dot-reoffer.timer every 3 minutes with --apply (default is a dry run).
 //  A) Dot run failed with error code dot_offer_unaccepted (finished within LOOKBACK minutes): Paperclip never retries it, so comment on the issue to wake Dot with a fresh offer.
 //  B) Dot run still `running` after STALL_MIN minutes: cancel it, then treat like A.
-// At most MAX re-offers per issue (marker `[dot-reoffer N/MAX]`), then one `[dot-reoffer exhausted]` note.
+// At most MAX re-offers per issue (marker `[dot-reoffer N/MAX]`), then the issue is parked as `blocked` with one
+// `[dot-reoffer exhausted]` note (status change + comment in one PATCH, as the sweeper's retry cap does, so Dot is not
+// offered it again). A stalled run on an exhausted issue is still cancelled.
+// A cancel that succeeded but whose re-offer comment failed is kept in a small pending file and retried next pass.
 // Skips: ESTOP active, issue done/cancelled/blocked/in_review, issue no longer assigned to Dot, Dot already queued/running on it.
 // Logs ids, counts and decisions only (never comment bodies or task text). Unreadable run feed: change nothing, exit 0.
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readEstop, TERMINAL_ISSUE_STATUSES } from './paperclip-ops-common.mjs';
 
@@ -16,9 +21,28 @@ export const DEFAULT_MAX = 3;
 export const RUN_FEED_LIMIT = 200;
 export const MISSED_CODE = 'dot_offer_unaccepted';
 export const EXHAUSTED_MARKER = '[dot-reoffer exhausted]';
-const SKIP_STATUSES = new Set([...TERMINAL_ISSUE_STATUSES, 'blocked', 'in_review']);
+const SKIP_STATUSES = new Set([...TERMINAL_ISSUE_STATUSES, 'in_review']);
 const MARKER_RE = /\[dot-reoffer (\d+)\/\d+\]/g;
 const REQUEST_TIMEOUT_MS = 15_000;
+export const PENDING_TTL_MS = 24 * 60 * 60_000;
+
+/** Pending re-offers (issueId -> { atMs }) survive between passes. File-backed; unreadable file = empty. */
+export function fileState(env = process.env) {
+  const dir = env?.STATE_DIRECTORY || '/var/lib/paperclip-dot-reoffer';
+  const file = env?.PAPERCLIP_DOT_REOFFER_STATE || path.join(String(dir).split(':')[0], 'pending.json');
+  return {
+    load() {
+      try { const j = JSON.parse(fs.readFileSync(file, 'utf8')); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; }
+      catch { return {}; }
+    },
+    save(obj) {
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj));
+      fs.renameSync(tmp, file);
+    },
+  };
+}
+export const memoryState = (init = {}) => { let v = { ...init }; return { load: () => ({ ...v }), save: (o) => { v = { ...o }; } }; };
 
 function parseInt0(raw, fallback, min, max) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -105,7 +129,7 @@ export function exhaustedText(max) {
  * One pass. `api(method, path, body)` resolves { statusCode, json }.
  * Returns a report; never throws for per-issue API errors.
  */
-export async function reofferOnce({ api, env = process.env, apply = false, nowMs = Date.now(), log = () => {}, estop = readEstop, companyId } = {}) {
+export async function reofferOnce({ api, env = process.env, apply = false, nowMs = Date.now(), log = () => {}, estop = readEstop, companyId, state = memoryState() } = {}) {
   const report = { estop: false, feed: false, commented: [], exhausted: [], cancelled: [], skipped: [], errors: 0 };
   const cfg = settings(env);
   const stop = estop();
@@ -122,58 +146,69 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
   report.feed = true;
 
   const { runs, missed, stalled } = classifyRuns(feed, cfg, nowMs);
+  let pending = {};
+  try { pending = state.load() || {}; } catch { pending = {}; }
+  for (const [id, p] of Object.entries(pending)) if (!Number.isFinite(p?.atMs) || nowMs - p.atMs > PENDING_TTL_MS) delete pending[id];
+  const persist = () => { if (!apply) return; try { state.save(pending); } catch { log('pending state not saved'); } };
+  const dropPending = (id) => { if (pending[id]) { delete pending[id]; persist(); } };
+
   const byIssue = new Map();
   const entry = (id) => { if (!byIssue.has(id)) byIssue.set(id, { missed: [], stalled: [] }); return byIssue.get(id); };
   for (const r of missed) entry(r.issueId).missed.push(r);
   for (const r of stalled) entry(r.issueId).stalled.push(r);
-  log(`candidates: ${missed.length} missed, ${stalled.length} stalled, ${byIssue.size} issues, apply=${apply}`);
+  for (const id of Object.keys(pending)) entry(id);
+  log(`candidates: ${missed.length} missed, ${stalled.length} stalled, ${Object.keys(pending).length} pending, ${byIssue.size} issues, apply=${apply}`);
 
   for (const [issueId, { missed: m, stalled: s }] of byIssue) {
     const skip = (reason) => { report.skipped.push({ issueId, reason }); log(`issue ${issueId}: skip ${reason}`); };
+    const pend = pending[issueId] ?? null;
     try {
       const ir = await api('GET', `/api/issues/${encodeURIComponent(issueId)}`);
       const issue = ir?.statusCode === 200 ? ir.json : null;
       if (!issue) { report.errors++; skip('issue_unreadable'); continue; }
       const status = String(pick(issue, 'status') ?? '').toLowerCase();
-      if (SKIP_STATUSES.has(status)) { skip(`status_${status}`); continue; }
-      if (pick(issue, 'assigneeAgentId', 'assignee_agent_id') !== cfg.dotAgentId) { skip('not_assigned_to_dot'); continue; }
+      if (SKIP_STATUSES.has(status)) { dropPending(issueId); skip(`status_${status}`); continue; }
+      if (pick(issue, 'assigneeAgentId', 'assignee_agent_id') !== cfg.dotAgentId) { dropPending(issueId); skip('not_assigned_to_dot'); continue; }
       const stalledIds = new Set(s.map((r) => r.id));
       const active = runs.filter((r) => r.issueId === issueId && (r.status === 'queued' || r.status === 'running') && !stalledIds.has(r.id));
-      if (active.length) { skip('dot_already_active'); continue; }
-      const triggerMs = Math.max(0, ...m.map((r) => r.finishedMs ?? r.updatedMs ?? r.createdMs ?? 0));
+      if (active.length) { dropPending(issueId); skip('dot_already_active'); continue; }
+      const triggerMs = Math.max(0, pend?.atMs ?? 0, ...m.map((r) => r.finishedMs ?? r.updatedMs ?? r.createdMs ?? 0));
       // A newer Dot run on this issue means a fresh offer already exists (covers our own earlier re-offer).
-      const newer = runs.some((r) => r.issueId === issueId && !stalledIds.has(r.id) && !m.includes(r) &&
-        (r.createdMs ?? r.startedMs ?? 0) > triggerMs && m.length > 0);
-      if (newer) { skip('newer_run_exists'); continue; }
+      const newer = (m.length > 0 || pend) && runs.some((r) => r.issueId === issueId && !stalledIds.has(r.id) && !m.includes(r) &&
+        r.status !== 'cancelled' && (r.createdMs ?? r.startedMs ?? 0) > triggerMs);
+      if (newer) { dropPending(issueId); skip('newer_run_exists'); continue; }
 
       const cr = await api('GET', `/api/issues/${encodeURIComponent(issueId)}/comments`);
       const comments = cr?.statusCode === 200 ? asArray(cr.json, 'comments') : null;
       if (!comments) { report.errors++; skip('comments_unreadable'); continue; }
       const { count, exhausted, latestMarkerMs } = countMarkers(comments);
-      if (exhausted) { skip('already_exhausted'); continue; }
-      if (m.length && latestMarkerMs !== null && latestMarkerMs >= triggerMs) { skip('recently_reoffered'); continue; }
+      const parked = exhausted || status === 'blocked';
 
-      if (s.length) {
-        for (const run of s) {
-          if (!apply) { log(`issue ${issueId}: would cancel stalled run ${run.id}`); continue; }
-          const c = await api('POST', `/api/heartbeat-runs/${encodeURIComponent(run.id)}/cancel`, {});
-          if (c?.statusCode >= 200 && c.statusCode < 300) { report.cancelled.push(run.id); log(`issue ${issueId}: cancelled stalled run ${run.id}`); }
-          else { report.errors++; log(`issue ${issueId}: cancel failed for run ${run.id} (${c?.statusCode})`); throw Object.assign(new Error('cancel_failed'), { handled: true }); }
-        }
+      // Cancel stalled runs first, also on a parked issue (an extra run there must not hold the slot).
+      for (const run of s) {
+        if (!apply) { log(`issue ${issueId}: would cancel stalled run ${run.id}`); continue; }
+        const c = await api('POST', `/api/heartbeat-runs/${encodeURIComponent(run.id)}/cancel`, {});
+        if (c?.statusCode >= 200 && c.statusCode < 300) {
+          report.cancelled.push(run.id); log(`issue ${issueId}: cancelled stalled run ${run.id}`);
+          if (!parked) { pending[issueId] = { atMs: nowMs }; persist(); }
+        } else { report.errors++; log(`issue ${issueId}: cancel failed for run ${run.id} (${c?.statusCode})`); throw Object.assign(new Error('cancel_failed'), { handled: true }); }
       }
+      if (parked) { dropPending(issueId); skip(exhausted ? 'already_exhausted' : 'status_blocked'); continue; }
+      if ((m.length || pend) && !s.length && latestMarkerMs !== null && latestMarkerMs >= triggerMs) { dropPending(issueId); skip('recently_reoffered'); continue; }
 
       if (count >= cfg.max) {
-        if (!apply) { log(`issue ${issueId}: would post exhausted note (${count}/${cfg.max})`); continue; }
-        const p = await api('POST', `/api/issues/${encodeURIComponent(issueId)}/comments`, { body: exhaustedText(cfg.max) });
-        if (p?.statusCode >= 200 && p.statusCode < 300) { report.exhausted.push(issueId); log(`issue ${issueId}: posted exhausted note`); }
-        else { report.errors++; log(`issue ${issueId}: exhausted note failed (${p?.statusCode})`); }
+        if (!apply) { log(`issue ${issueId}: would park as blocked with exhausted note (${count}/${cfg.max})`); continue; }
+        const p = await api('PATCH', `/api/issues/${encodeURIComponent(issueId)}`, { status: 'blocked', comment: exhaustedText(cfg.max) });
+        if (p?.statusCode >= 200 && p.statusCode < 300) { dropPending(issueId); report.exhausted.push(issueId); log(`issue ${issueId}: parked as blocked (exhausted)`); }
+        else { report.errors++; log(`issue ${issueId}: exhausted park failed (${p?.statusCode})`); }
         continue;
       }
       const n = count + 1;
-      if (!apply) { log(`issue ${issueId}: would re-offer ${n}/${cfg.max}${s.length ? ' (stalled)' : ''}`); continue; }
-      const p = await api('POST', `/api/issues/${encodeURIComponent(issueId)}/comments`, { body: reofferText(n, cfg.max, s.length > 0 && m.length === 0) });
-      if (p?.statusCode >= 200 && p.statusCode < 300) { report.commented.push({ issueId, n }); log(`issue ${issueId}: re-offered ${n}/${cfg.max}`); }
-      else { report.errors++; log(`issue ${issueId}: re-offer failed (${p?.statusCode})`); }
+      const wasStalled = (s.length > 0 || Boolean(pend)) && m.length === 0;
+      if (!apply) { log(`issue ${issueId}: would re-offer ${n}/${cfg.max}${wasStalled ? ' (stalled)' : ''}`); continue; }
+      const p = await api('POST', `/api/issues/${encodeURIComponent(issueId)}/comments`, { body: reofferText(n, cfg.max, wasStalled) });
+      if (p?.statusCode >= 200 && p.statusCode < 300) { dropPending(issueId); report.commented.push({ issueId, n }); log(`issue ${issueId}: re-offered ${n}/${cfg.max}`); }
+      else { report.errors++; log(`issue ${issueId}: re-offer failed (${p?.statusCode}); kept pending`); }
     } catch (e) {
       if (!e?.handled) report.errors++;
       log(`issue ${issueId}: error ${e?.handled ? 'handled' : String(e?.message ?? 'unknown').slice(0, 80)}; continuing`);
@@ -221,7 +256,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const log = (m) => console.log(`[dot-reoffer] ${m}`);
   log(apply ? 'mode=apply' : 'mode=dry-run');
   try {
-    await reofferOnce({ api: makeApi(env), env, apply, log });
+    await reofferOnce({ api: makeApi(env), env, apply, log, state: fileState(env) });
   } catch (e) {
     log(`unexpected error: ${String(e?.message ?? 'unknown').slice(0, 80)}; nothing more done`);
   }
