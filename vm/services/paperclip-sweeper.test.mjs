@@ -3655,6 +3655,41 @@ test('review router: a failed escalation flag retry stays on that issue and late
   assert.ok(mock.requests.some(([, url]) => url.startsWith('/api/issues/rv-2')), JSON.stringify(mock.requests));
 });
 
+test('review router: a completed assignment still counts toward the ask cap when comment and flag both fail', async (t) => {
+  const issues = Object.fromEntries(Array.from({ length: 7 }, (_, i) => {
+    const n = i + 1;
+    return [`rv-${n}`, rrIssue({ id: `rv-${n}`, identifier: `JOSA-${n}` })];
+  }));
+  const comments = Object.fromEntries(Object.keys(issues).map((id) => [id, []]));
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : Object.values(issues)),
+    '/api/companies/company/agents': () => rrAgents(),
+    '/api/companies/company/heartbeat-runs': () => [],
+  };
+  for (const id of Object.keys(issues)) {
+    routes[`/api/issues/${id}`] = ({ method }, body) => {
+      if (method === 'PATCH') {
+        if (body?.kvLabels?.needs === 'josh') return { statusCode: 503 };
+        return (issues[id] = { ...issues[id], ...body });
+      }
+      return issues[id];
+    };
+    routes[`/api/issues/${id}/comments`] = ({ method }) => {
+      if (method === 'POST') return { statusCode: 503 };
+      return comments[id];
+    };
+  }
+  const mock = await mockSweep(t, routes);
+  const estopFile = join(mock.options.stateFile, '..', 'estop');
+  const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', estopFile, automationCheck: false,
+    taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+  const assigned = Object.values(issues).filter((issue) => issue.kvLabels?.reviewer === 'hermes-cloud');
+  assert.equal(assigned.length, 5);
+  assert.equal(issues['rv-6'].kvLabels?.reviewer, undefined);
+  assert.equal(issues['rv-7'].kvLabels?.reviewer, undefined);
+  assert.deepEqual(report.reviewRouter.skipped.filter((s) => s.reason === 'ask_cap_reached').map((s) => s.issueId), ['rv-6', 'rv-7']);
+});
+
 test('review router: ESTOP after a failed comment POST records the miss so a later sweep can flag', async (t) => {
   let posts = 0;
   let estopFile = null;

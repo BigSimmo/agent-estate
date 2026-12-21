@@ -1622,12 +1622,15 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       for (const candidate of candidates) {
         if (!dry && asks >= REVIEW_MAX_ASKS_PER_SWEEP) { rr.skipped.push({ issueId: issue.id, reason: 'ask_cap_reached' }); placed = true; break; }
         let result;
+        const askedBefore = entry.asked.length;
         try {
           result = await askReviewer({ reviewer: candidate, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
             previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
           noteCommentFailure();
         } catch (error) {
           noteAskFailure(error);
+          // Assignment can finish before the comment or flag write fails; still count it toward the sweep cap.
+          if (!dry && entry.asked.length > askedBefore) asks += 1;
           placed = true;
           break;
         }
