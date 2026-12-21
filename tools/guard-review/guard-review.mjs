@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // guard-review: commit status `guard-review` on a PR head sha.
-//   success: no guard files changed (scope "guard", the default), or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   success: no guard files changed and the author agent self-reviewed the exact head (scope "guard", the default),
+//   or an independent `REVIEW: APPROVE <exact head sha>` exists.
 //   With config scope "all", every PR needs that approval except authors listed in exemptAuthors (bots), unless guard files changed.
 //   failure: guard files changed and no valid independent approval for the current head.
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
@@ -88,6 +89,23 @@ export function declared(text, re) {
 }
 
 export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
+
+// Low-risk path (risk-based review, 21 Dec 2026): the declared author agent's own column-0
+// `SELF-REVIEW: PASS <full head sha>` plus `REVIEWER: <that agent>`, from the PR author's trusted login.
+// Every agent shares one login, so the PR body must declare AUTHOR-AGENT and the names must match.
+const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})$/;
+export function selfReviewed(comments, head, author, authorAgent) {
+  if (!head || !author || !authorAgent) return false;
+  return comments.some((c) => {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
+    if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
+    if (declared(c.body, REVIEWER_RE) !== authorAgent) return false;
+    return lines(c.body).some((l) => {
+      const m = SELF_REVIEW_RE.exec(l);
+      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
+    });
+  });
+}
 
 // Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
 // (author or reviewer) makes the PR need an independent approval even when no guard path matched.
@@ -180,13 +198,27 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   const exempt = pr.user?.type === 'Bot'
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
   const flagged = !guards.length && declaredHighRisk(pr.body, comments);
-  if (!guards.length && !flagged && (!all || exempt)) {
-    return { state: 'success', description: exempt ? `author ${authorLogin} exempt; no guard files changed` : 'no guard files changed' };
+  const lowRisk = !guards.length && !flagged;
+  if (lowRisk && exempt) {
+    return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
   }
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
+  if (lowRisk && !all) {
+    // A trusted REVIEW: CHANGES holds even a low-risk PR until an independent approval comes after it.
+    if (cutoff && !reviewer) return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
+    if (selfReviewed(comments, head, author, authorAgent)) {
+      return { state: 'success', description: clip(`low risk; SELF-REVIEW: PASS ${head.slice(0, 12)} by ${authorAgent}`) };
+    }
+    return {
+      state: 'failure',
+      description: clip(authorAgent
+        ? `low risk; needs SELF-REVIEW: PASS <full 40-char head sha> + REVIEWER: ${authorAgent}`
+        : 'low risk; PR body needs AUTHOR-AGENT: <name>, then that agent\'s SELF-REVIEW: PASS <head sha>'),
+    };
+  }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`

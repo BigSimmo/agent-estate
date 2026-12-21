@@ -5,13 +5,14 @@ name: guard-review
 # Only triggers that run the DEFAULT-branch workflow file are used. `pull_request_review` is deliberately absent:
 # it runs the workflow from the PR head, so a PR could edit this file and post its own success. Formal APPROVED
 # reviews still count; they are picked up at the next comment/push/edit or the 15-minute scheduled scan.
+# PR body/title edits arrive through the "PR body edited" workflow (workflow_run), so RISK: high is seen at once.
 # workflow_run, issue_comment and schedule only take effect once this file is on the default branch.
 on:
   # pull_request_target was removed: GitHub's default Actions policy refuses it on public repos
   # (every run ended in startup_failure). New pushes are picked up through workflow_run off the PR CI
   # workflow instead, which also runs THIS default-branch file (never the PR's copy).
   workflow_run:
-    workflows: ["Estate checks"]
+    workflows: ["Estate checks", "PR body edited"]
     types: [requested]
   issue_comment:
     types: [created, edited, deleted]

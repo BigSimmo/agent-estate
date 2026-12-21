@@ -14,20 +14,43 @@ const GUARD_SCOPE = { ...config, scope: 'guard' };
 const ALL_SCOPE = { ...config, scope: 'all' };
 const PLAIN = ['docs/readme.md', 'pc/scripts/tool.mjs'];
 
-test('scope guard: no guard files -> success', () => {
-  const r = run({ files: PLAIN, config: GUARD_SCOPE });
-  assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+const SELF = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`);
+test('scope guard: no guard files + author self-review -> success', () => {
+  const r = run({ files: PLAIN, config: GUARD_SCOPE, comments: [SELF] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /SELF-REVIEW: PASS/);
 });
 // Josh, 21 Dec 2026: "only require a review for high risk PRs to prevent this backlog."
 test('repo config reviews only high-risk PRs', () => assert.equal(config.scope, 'guard'));
-test('repo config: plain PR passes without review, high-risk paths still need one', () => {
-  assert.equal(run({ files: PLAIN }).state, 'success');
+test('repo config: plain PR passes on self-review, high-risk paths still need an approval', () => {
+  assert.equal(run({ files: PLAIN, comments: [SELF] }).state, 'success');
   for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
     'vm/scripts/deploy-sidecar.sh', 'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
     'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md',
     'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs']) {
-    assert.equal(run({ files: ['docs/readme.md', f] }).state, 'failure', f);
+    assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
   }
+});
+test('low risk: no self-review, stale, wrong agent, no AUTHOR-AGENT or untrusted -> failure', () => {
+  const fail = (o) => assert.equal(run({ files: PLAIN, ...o }).state, 'failure', JSON.stringify(o.comments?.[0]?.body || o));
+  fail({ comments: [] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD.slice(0, 12)}\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-two`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD} if ok\nREVIEWER: agent-one`)] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { author_association: 'NONE' })] });
+  fail({ comments: [comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { user: { login: 'someone-else', type: 'User' } })] });
+  fail({ comments: [SELF], pr: pr('summary only') });
+});
+test('low risk: a trusted REVIEW: CHANGES holds until a later independent approval', () => {
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
+  const self = { ...SELF, updated_at: '2026-12-21T02:00:00Z' };
+  const r = run({ files: PLAIN, comments: [changes, self] });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /CHANGES/);
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-21T03:00:00Z' });
+  assert.equal(run({ files: PLAIN, comments: [changes, self, approve] }).state, 'success');
 });
 test('scope all: plain PR without approval -> failure', () => {
   const r = run({ files: PLAIN, config: ALL_SCOPE });
@@ -223,6 +246,11 @@ test('workflow triggers: no pull_request_review, has deleted + schedule', async 
   assert.doesNotMatch(y, /^\s*pull_request_review:/m);
   assert.match(y, /types: \[created, edited, deleted\]/);
   assert.match(y, /schedule:/);
+  // PR body edits (RISK: high, AUTHOR-AGENT) re-run the default-branch check through workflow_run.
+  assert.match(y, /workflows: \["Estate checks", "PR body edited"\]/);
+  const ping = readFileSync(new URL('../../.github/workflows/pr-body-edited.yml', import.meta.url), 'utf8');
+  assert.match(ping, /name: PR body edited/);
+  assert.match(ping, /types: \[edited\]/);
 });
 test('scan mode evaluates every open PR and fails the run if one errors', quiet(async () => {
   const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
@@ -282,6 +310,6 @@ test('RISK: high in the body or a trusted comment makes a plain PR need review',
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
   assert.equal(evaluate({ pr: flaggedPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
   // Untrusted or quoted markers do not count.
-  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
-  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('> RISK: high')], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('> RISK: high')], reviews: [], config }).state, 'success');
 });
