@@ -417,3 +417,20 @@ test('Codex bot P2: a failed alert after a pause is retried on later passes even
   await runOnce({ env, fetcher: again.fetcher, nowMs: NOW + 3 * HOUR, estop: noEstop, stateFile });
   assert.equal(again.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
 });
+
+test('Codex bot P2: ESTOP after a pause keeps the alert and files it once ESTOP clears', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  let checks = 0;
+  const lateEstop = () => ({ active: ++checks > 1 }); // clear for the pause, set before the alert
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
+  const r1 = await runOnce({ env, fetcher: fake.fetcher, nowMs: NOW, estop: lateEstop, stateFile });
+  assert.equal(r1.trips[0].action, 'paused');
+  assert.equal(r1.trips[0].alert, 'estop_hold');
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
+  const cleared = fakePaperclip({ short: [], base: [], agentRows: ROSTER });
+  await runOnce({ env, fetcher: cleared.fetcher, nowMs: NOW + HOUR * 2, estop: noEstop, stateFile });
+  const filed = cleared.calls.filter((c) => c.path.endsWith('/issues'));
+  assert.equal(filed.length, 1);
+  assert.match(filed[0].body.description, /running jobs were cancelled/);
+});

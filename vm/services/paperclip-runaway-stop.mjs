@@ -312,6 +312,9 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       continue;
     }
     if (estop().active) {
+      // Keep the alert so it is filed once ESTOP clears, even if the burst has left the window by then.
+      const held = alertText(trip, action, cfg);
+      record.pendingAlert = { title: held.title, description: held.description };
       state.trips[trip.id] = record;
       changed = true;
       result.trips.push({ agent: trip.name, tokens: trip.tokens, action, alert: 'estop_hold' });
