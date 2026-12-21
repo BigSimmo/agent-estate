@@ -84,7 +84,12 @@ export function createRecipes(source, launch = spawn, kill = spawnSync) {
       if (!recipe) throw Error('unknown agent')
       const stdio = ['pipe', 'pipe', 'ignore']
       if (agent === 'openclaw-cloud') stdio.push('ipc')
-      return launch(...recipe, { ...options, detached: true, stdio })
+      const child = launch(...recipe, { ...options, detached: true, stdio })
+      if (agent === 'openclaw-cloud') child.once('exit', code => {
+        // A lost gateway connection may leave the remote run active.
+        if (code === 78 || code === null) cleanupFailed = true
+      })
+      return child
     },
     terminate(child, agent) {
       if (agent !== 'openclaw-cloud') return killTree(child)

@@ -30,6 +30,7 @@ export function makeAsk(token, fetchRequest = fetch) {
     throw new Error('Invalid trial credential');
   }
   return async (args, signal) => {
+    if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('TLS verification required');
     const response = await fetchRequest(endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -93,7 +94,10 @@ export async function runTrial({
       }
       if (signal.aborted || receipt?.request_id !== args.request_id) break;
       if (terminal.has(receipt.status)) {
-        if (receipt.status === 'answered' && (receipt.by !== args.to || receipt.level !== 'A')) break;
+        if (receipt.status === 'answered' && (receipt.by !== args.to || receipt.level !== 'A' ||
+            typeof receipt.answer !== 'string' || !receipt.answer.trim() ||
+            !Number.isSafeInteger(receipt.startMs) || !Number.isSafeInteger(receipt.endMs) ||
+            receipt.startMs < 0 || receipt.startMs > receipt.endMs || receipt.endMs > waitLimitMs)) break;
         result.status = receipt.status;
         for (const key of ['startMs', 'endMs']) {
           const time = receipt[key];

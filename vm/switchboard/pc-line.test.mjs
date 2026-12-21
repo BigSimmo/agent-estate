@@ -73,7 +73,7 @@ test('PC dial abort closes an incomplete socket and rejects without passing thro
 
 test('PC recipes and tree terminator never inherit host credentials, extra paths or startup options', () => {
   const calls = []
-  function record(...args) { calls.push(args); return { status: 0 } }
+  function record(...args) { calls.push(args); return Object.assign(new PassThrough(), { status: 0 }) }
   const { start, terminate } = createRecipes(pc, record, record)
   for (const agent of ['unknown', 'constructor', '__proto__', '../hermes-local']) assert.throws(() => start(agent))
   start('openclaw-cloud')
@@ -136,6 +136,12 @@ test('T16: cancel only OpenClaw, fence late replies and reject starts across new
     if (mode === 'confirmed') assert.doesNotThrow(() => recipes.start('hermes-local'))
     else assert.throws(() => recipes.start('openclaw-cloud'), /cleanup/)
   }
+})
+
+test('unconfirmed gateway cancellation blocks starts across reconnects', () => {
+  const recipes = createRecipes(pc, () => new PassThrough())
+  recipes.start('openclaw-cloud').emit('exit', 78)
+  assert.throws(() => recipes.start('hermes-local'), /cleanup unconfirmed/)
 })
 
 test('PC tree cleanup failure kills the parent and fences further launches', t => {

@@ -18,7 +18,7 @@ test('standalone trial budget covers two 50s exchange waits and retries a lost r
     ask:async args => {
       ids.push(args.request_id);
       if (ids.length === 1) throw new TypeError('connection interrupted');
-      return {request_id:args.request_id, status:'answered', by:pc, level:'A'};
+      return {request_id:args.request_id, status:'answered', by:pc, level:'A', answer:'synthetic',startMs:2,endMs:4};
     },
   });
   assert.equal(result.status,'answered');
@@ -127,9 +127,23 @@ test('pins the MCP endpoint and does not forward redirect, raw errors, or incons
     async () => { throw new Error('raw error text'); },
     async () => ({ status: 'answered', request_id: 'wrong-id', by: pc, level: 'A' }),
     async args => ({ status: 'answered', request_id: args.request_id, by: 'unverified', level: 'A' }),
+    async args => ({ status: 'answered', request_id: args.request_id, by: pc, level: 'A', startMs:1, endMs:3 }),
+    async args => ({ status: 'answered', request_id: args.request_id, by: pc, level: 'A', answer:'example' }),
   ]) {
     const result = await runTrial({ ...options, ask });
     assert.equal(result.status, 'unconfirmed');
     assert.deepEqual(Object.keys(result).sort(), ['direction', 'elapsedMs', 'id', 'index', 'status']);
+  }
+});
+
+test('no bearer sent over unverified TLS', async () => {
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    const ask = makeAsk('a'.repeat(43), () => assert.fail('unsafe request'));
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    await assert.rejects(ask({}, AbortSignal.timeout(1000)), /TLS/);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
   }
 });

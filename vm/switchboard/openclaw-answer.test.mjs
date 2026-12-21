@@ -200,7 +200,9 @@ test('a sent SDK timeout aborts once but pre-dispatch cancellation sends nothing
         return client.request(method, params, options);
       } };
     };
-    await assert.rejects(answerOpenClaw('message', connect), /synthetic timeout/);
+    let uncertain = false;
+    await assert.rejects(answerOpenClaw('message', connect, { onUnconfirmed: () => { uncertain = true; } }), /synthetic timeout/);
+    assert.equal(uncertain, requestSent);
     assert.equal(attempts, 1);
     assert.equal(aborts, Number(requestSent));
     assert(f.stopped());

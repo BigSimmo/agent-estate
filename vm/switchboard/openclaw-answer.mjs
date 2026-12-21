@@ -73,7 +73,7 @@ async function abortExactRun(client, params) {
   }
 }
 
-export async function answerOpenClaw(peerText, connect = connectInstalled, { signal, onCancelled } = {}) {
+export async function answerOpenClaw(peerText, connect = connectInstalled, { signal, onCancelled, onUnconfirmed } = {}) {
   if (typeof peerText !== 'string' || !peerText.trim() || Buffer.byteLength(peerText) > MAX_BYTES) {
     throw new Error('Invalid peer message');
   }
@@ -111,6 +111,7 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, { sig
     signal?.addEventListener('abort', notifyCancel, { once: true });
     const cancelRun = async () => {
       if (await abortExactRun(client, params)) onCancelled?.();
+      else onUnconfirmed?.();
     };
     let response;
     try {
@@ -119,7 +120,7 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, { sig
         cancellation,
       ]);
     } catch (error) {
-      if (error?.code === 'CLIENT_TIMEOUT' && error.method === 'agent' && error.requestSent === true) await cancelRun();
+      if (error?.requestSent !== false && error?.responsePayload?.status !== 'error') await cancelRun();
       // The installed SDK retains the rejected frame's payload separately from the error text.
       checkSubscription(error?.responsePayload);
       throw error;
@@ -164,6 +165,7 @@ async function readPeerMessage() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const controller = new AbortController();
+  let uncertain = false;
   const cancel = () => {
     controller.abort();
     if (!process.stdin.readableEnded) process.stdin.destroy();
@@ -179,12 +181,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     controller.signal.throwIfAborted();
     const answer = await answerOpenClaw(await readPeerMessage(), connectInstalled, {
       signal: controller.signal,
+      onUnconfirmed: () => { uncertain = true; },
       onCancelled: () => { if (process.connected) process.send('cancelled', () => {}); },
     });
     controller.signal.throwIfAborted();
     process.stdout.write(`${JSON.stringify(answer)}\n`);
   } catch (error) {
-    process.exitCode = error instanceof SubscriptionFailure ? error.exitCode : 1;
+    process.exitCode = uncertain ? 78 : error instanceof SubscriptionFailure ? error.exitCode : 1;
   } finally {
     process.off('message', onMessage);
     process.off('disconnect', cancel);
