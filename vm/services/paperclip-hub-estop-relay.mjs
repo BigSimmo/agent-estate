@@ -9,6 +9,7 @@
 //  - After 10 minutes of consecutive hub unreachability, write ESTOP (fail closed).
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { estopFile, readEstop, writeEstop } from './paperclip-ops-common.mjs';
 
@@ -220,13 +221,29 @@ async function pollAgents(env, fetchImpl, nowMs, maxSkewMs) {
 // Refuse collisions, including a name that shadows another agent's exact ID.
 const rosterSlug = name => typeof name === 'string' ? name.toLowerCase().replace(/[ ._-]+/g, '-') : '';
 
+// No credentials, redirects or TCP fallback on the private guard socket.
+function callGuardSocket(socketPath, method, route) {
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, method, path: `/api/${route}`, agent: false, signal: AbortSignal.timeout(5_000) }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { text += chunk; });
+      res.on('error', reject);
+      res.on('end', () => resolve({ status: res.statusCode, json: () => JSON.parse(text) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 // Resolve only unique roster identities. A fresh roster also reconciles lost
 // POST replies without a pause cache. Never resume, even when a name disappears.
 async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fetch) {
   const key = env.PAPERCLIP_API_KEY;
+  const socket = env.PAPERCLIP_HUB_ESTOP_SOCKET;
   const company = env.PAPERCLIP_COMPANY_ID;
-  if (!key || !company || !/^[A-Za-z0-9_-]{1,128}$/.test(company)) return { error: 'agent_config_missing' };
-  const call = (method, route) => fetchImpl(`http://127.0.0.1:3101/api/${route}`, {
+  if ((!socket && !key) || !company || !/^[A-Za-z0-9_-]{1,128}$/.test(company)) return { error: 'agent_config_missing' };
+  const call = (method, route) => socket ? callGuardSocket(socket, method, route) : fetchImpl(`http://127.0.0.1:3101/api/${route}`, {
     method, redirect: 'error', headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
     signal: AbortSignal.timeout(5_000),
   });
