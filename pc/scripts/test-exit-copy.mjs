@@ -232,6 +232,21 @@ test('symlink loops are not followed and are recorded as unsupported', { timeout
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links', 'keep.txt')), false);
 });
 
+test('a linked destination ancestor is refused for files and command exports', async () => {
+  const f = await fixture();
+  const outside = join(f.root, 'outside');
+  await mkdir(outside);
+  await makeDirLink(outside, join(f.drive, 'Exit copies'));
+  const args = ['--config', f.config, '--drive-root', f.drive, '--year', '2026'];
+  const dry = await run(args);
+  assert.equal(dry.json.mode, 'dry-run');
+  assert.ok(dry.json.items.every(item => item.error === 'destination unreadable: ELOOP'));
+  const applied = await run([...args, '--apply']);
+  assert.equal(applied.code, 1);
+  assert.ok(applied.json.items.every(item => !item.ok && item.files === 0));
+  assert.deepEqual(await readdir(outside), []);
+});
+
 test('an excluded symlink is skipped and does not block apply', async () => {
   const f = await fixture();
   const src = join(f.src, 'links-excluded');

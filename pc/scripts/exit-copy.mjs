@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, lstat, mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -75,13 +75,11 @@ async function closeHandle(handle) {
 }
 
 const DIR_HANDLE_CACHE_MAX = 8;
-const dirHandleCache = new Map();
-
-function cachedDirHandle(absPath) {
-  return dirHandleCache.get(resolve(absPath)) ?? null;
+function cachedDirHandle(cache, absPath) {
+  return cache?.get(resolve(absPath)) ?? null;
 }
 
-async function rememberDirHandle(absPath, handle) {
+async function rememberDirHandle(dirHandleCache, absPath, handle) {
   const key = resolve(absPath);
   if (dirHandleCache.get(key) === handle) return;
   dirHandleCache.set(key, handle);
@@ -94,22 +92,17 @@ async function rememberDirHandle(absPath, handle) {
   }
 }
 
-async function closeDirHandleCache() {
-  for (const handle of dirHandleCache.values()) await closeHandle(handle);
-  dirHandleCache.clear();
-}
-
-async function linuxOpenDir(absPath, { createDirs = false } = {}) {
+async function linuxOpenDir(absPath, { createDirs = false, cache } = {}) {
   const resolved = resolve(absPath);
-  const cached = cachedDirHandle(resolved);
+  const cached = cachedDirHandle(cache, resolved);
   if (cached) return cached;
   const rest = [];
   let start = resolved;
-  let handle = cachedDirHandle(start);
+  let handle = cachedDirHandle(cache, start);
   while (!handle && start !== '/') {
     rest.push(basename(start));
     start = dirname(start);
-    handle = cachedDirHandle(start);
+    handle = cachedDirHandle(cache, start);
   }
   let owned = false;
   if (!handle) {
@@ -124,7 +117,7 @@ async function linuxOpenDir(absPath, { createDirs = false } = {}) {
         st = await lstat(child);
       } catch (err) {
         if (createDirs && err.code === 'ENOENT') {
-          await mkdir(child);
+          await mkdir(child).catch(err => { if (err.code !== 'EEXIST') throw err; });
           st = await lstat(child);
         } else throw err;
       }
@@ -185,53 +178,55 @@ async function readFilePath(path) {
   }
 }
 
-async function mkdirPath(path) {
-  try {
-    await mkdir(sysPath(path), { recursive: true });
-  } catch (err) {
-    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
-    const parts = resolve(path).split('/').filter(Boolean);
-    let cur = '';
-    for (const part of parts) {
-      cur += '/' + part;
-      try {
-        const st = await lstatPath(cur);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          const bad = new Error('not a directory');
-          bad.code = 'ENOTDIR';
-          throw bad;
-        }
-      } catch (missing) {
-        if (missing.code !== 'ENOENT') throw missing;
-        await withLinuxChild(cur, { createDirs: true }, async child => {
-          try { await mkdir(child); } catch (mkErr) { if (mkErr.code !== 'EEXIST') throw mkErr; }
-        });
-      }
+// Linux holds the verified parent open through the operation. Elsewhere check each
+// Windows junction/symlink or POSIX symlink component immediately before the operation.
+async function withDestination(path, createDirs, fn) {
+  if (isLinux) return withLinuxChild(path, { createDirs }, fn);
+  const absolute = resolve(path);
+  const { root } = parse(absolute);
+  let parent = root;
+  const parts = absolute.slice(root.length).split(sep);
+  const leaf = parts.pop();
+  for (const part of parts) {
+    parent = join(parent, part);
+    const dir = sysPath(parent);
+    let info;
+    try {
+      info = await lstat(dir);
+    } catch (err) {
+      if (!createDirs || err.code !== 'ENOENT') throw err;
+      await mkdir(dir).catch(err => { if (err.code !== 'EEXIST') throw err; });
+      info = await lstat(dir);
+    }
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      const err = new Error('unsafe destination directory');
+      err.code = info.isSymbolicLink() ? 'ELOOP' : 'ENOTDIR';
+      throw err;
     }
   }
-}
-
-async function writeFileExcl(path, data) {
-  try {
-    await writeFile(sysPath(path), data, { flag: 'wx' });
-  } catch (err) {
-    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
-    await mkdirPath(dirname(path));
-    await withLinuxChild(path, undefined, child => writeFile(child, data, { flag: 'wx' }));
-  }
+  return fn(sysPath(join(parent, leaf)));
 }
 
 async function copyFileExcl(from, to) {
   try {
-    await copyFile(sysPath(from), sysPath(to), constants.COPYFILE_EXCL);
+    await copyFile(sysPath(from), to, constants.COPYFILE_EXCL);
   } catch (err) {
     if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
-    await writeFileExcl(to, await readFilePath(from));
+    await writeFile(to, await readFilePath(from), { flag: 'wx' });
   }
 }
 
-const sha256 = async path => createHash('sha256').update(await readFilePath(path)).digest('hex');
-const present = async path => lstatPath(path).then(() => true, () => false);
+const hash = data => createHash('sha256').update(data).digest('hex');
+
+async function present(path) {
+  try {
+    await withDestination(path, false, lstat);
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
 
 export function parseArgs(argv, env = {}) {
   const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000 };
@@ -259,18 +254,18 @@ function excludeList(source) {
   return source.exclude;
 }
 
-async function openDirHandle(absDir) {
+async function openDirHandle(absDir, cache) {
   if (!isLinux) return null;
-  const cached = cachedDirHandle(absDir);
+  const cached = cachedDirHandle(cache, absDir);
   if (cached) return cached;
   let handle;
   try {
     handle = await open(sysPath(absDir), DIR_OPEN_NOFOLLOW);
   } catch (err) {
     if (err.code !== 'ENAMETOOLONG') throw err;
-    handle = await linuxOpenDir(absDir);
+    handle = await linuxOpenDir(absDir, { cache });
   }
-  await rememberDirHandle(absDir, handle);
+  await rememberDirHandle(cache, absDir, handle);
   return handle;
 }
 
@@ -280,13 +275,13 @@ async function listFiles(dir, exclude = []) {
   const unsupported = [];
   let excludedBytes = 0;
   const root = resolve(dir);
-  // Keep only the directory being listed open. Pending children are opened when popped,
-  // so a wide folder cannot exhaust the process file-descriptor limit.
+  // Pending children carry paths only. Keep a small, per-walk cache for long paths.
+  const cache = new Map();
   const stack = [{ abs: root, rel: '', excluded: false }];
   try {
     while (stack.length) {
       const cur = stack.pop();
-      const handle = await openDirHandle(cur.abs);
+      const handle = await openDirHandle(cur.abs, cache);
       const listPath = handle ? `/proc/self/fd/${handle.fd}` : sysPath(cur.abs);
       const entries = await readdir(listPath, { withFileTypes: true });
       for (const entry of entries) {
@@ -320,7 +315,7 @@ async function listFiles(dir, exclude = []) {
       }
     }
   } finally {
-    await closeDirHandleCache();
+    for (const handle of cache.values()) await closeHandle(handle);
   }
   return { files, unsupported, excludedBytes };
 }
@@ -368,10 +363,21 @@ export async function plan(config, { driveRoot, year }) {
       entry.excludedBytes = expanded.excludedBytes;
       entry.unsupported = expanded.unsupported;
       entry.bytes = source.kind === 'command' ? null : entry.pairs.reduce((n, p) => n + p.bytes, 0);
-      entry.exists = (await Promise.all(entry.pairs.map(p => present(p.to)))).some(Boolean);
       if (source.kind !== 'folder' && entry.pairs.length === 1) entry.destination = entry.pairs[0].to;
     } catch (err) {
       entry.error = 'source unreadable: ' + (err.code ?? err.message);
+    }
+    if (!entry.error) {
+      try {
+        for (const pair of entry.pairs) {
+          if (await present(pair.to)) {
+            entry.exists = true;
+            break;
+          }
+        }
+      } catch (err) {
+        entry.error = 'destination unreadable: ' + (err.code ?? err.message);
+      }
     }
     items.push(entry);
   }
@@ -386,22 +392,24 @@ async function applyItem(source, item, exportTimeoutMs) {
   let bytes = 0;
   try {
     for (const pair of item.pairs) {
-      await mkdirPath(dirname(pair.to));
-      let sourceHash;
+      let exportData;
       if (source.kind === 'command') {
         const [file, ...args] = source.command;
         const { stdout } = await run(file, args, { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: exportTimeoutMs, killSignal: 'SIGKILL' });
-        sourceHash = createHash('sha256').update(stdout).digest('hex');
-        await writeFileExcl(pair.to, stdout);
-      } else {
-        sourceHash = await sha256(pair.from);
-        await copyFileExcl(pair.from, pair.to);
+        exportData = stdout;
       }
-      if (await sha256(pair.to) !== sourceHash) {
+      const sourceHash = hash(exportData ?? await readFilePath(pair.from));
+      const copiedBytes = await withDestination(pair.to, true, async target => {
+        if (exportData !== undefined) await writeFile(target, exportData, { flag: 'wx' });
+        else await copyFileExcl(pair.from, target);
+        if (hash(await readFile(target)) !== sourceHash) return null;
+        return (await lstat(target)).size;
+      });
+      if (copiedBytes === null) {
         return { name: item.name, ok: false, files, bytes, reason: 'hash mismatch: ' + pair.to };
       }
       files++;
-      bytes += (await lstatPath(pair.to)).size;
+      bytes += copiedBytes;
     }
   } catch (err) {
     const reason = err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message);
