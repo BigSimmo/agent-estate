@@ -4,10 +4,16 @@ $taskName = 'Fixture registry'
 $options = @{ RepoPath = $env:REGISTRY_REPO_FIXTURE; NodePath = $env:REGISTRY_NODE_FIXTURE; TaskName = $taskName }
 $global:RegistryFixtureItems = @()
 $global:RegistryFixtureRegisters = 0
-$global:RegistryFixtureRemovals = 0
-$global:RegistryFixtureEnables = 0
 $global:RegistryFixtureExportFailure = $false
+$global:RegistryFixtureReceiptMismatch = $false
 $receiptDirectory = Join-Path $env:LOCALAPPDATA 'AgentEstate\RegistryStatusUndo'
+
+function Get-Content {
+  [CmdletBinding()] param($LiteralPath, [switch]$Raw, $Encoding)
+  $savedContent = Microsoft.PowerShell.Management\Get-Content @PSBoundParameters
+  if ($global:RegistryFixtureReceiptMismatch) { return "$savedContent (corrupt readback)" }
+  $savedContent
+}
 
 # These functions shadow every Scheduler command used by the installer.
 function Get-ScheduledTask {
@@ -42,21 +48,10 @@ function Export-ScheduledTask {
     "<Principal>$($item.Principal)</Principal></Task>"
 }
 function Enable-ScheduledTask {
-  [CmdletBinding()] param($TaskName, $TaskPath)
-  $item = $global:RegistryFixtureItems | Where-Object { $_.TaskName -eq $TaskName -and $_.TaskPath -eq $TaskPath }
-  if ($TaskPath -ne '\' -or -not $item -or $item.Enabled) { throw 'Unexpected activation target' }
-  $receipts = @(Get-ChildItem -LiteralPath $receiptDirectory)
-  if ($receipts.Count -ne 1 -or
-      ([regex]::Matches([System.IO.File]::ReadAllText($receipts[0].FullName), '-ExpectedDefinitionSha256 [0-9A-F]{64}').Count -ne 2)) {
-    throw 'Activation attempted before both undo commands were saved'
-  }
-  $global:RegistryFixtureEnables++
-  $item.Enabled = $true
+  throw 'The installer must never enable a task'
 }
-function Unregister-ScheduledTask($TaskName, $TaskPath, [bool]$Confirm) {
-  if ($TaskName -ne 'Fixture registry' -or $TaskPath -ne '\') { throw 'Unexpected uninstall target' }
-  $global:RegistryFixtureRemovals++
-  $global:RegistryFixtureItems = @($global:RegistryFixtureItems | Where-Object { $_.TaskPath -ne $TaskPath -or $_.TaskName -ne $TaskName })
+function Unregister-ScheduledTask {
+  throw 'The installer must never remove a task'
 }
 function Assert-Refused([scriptblock]$Action, [string]$Reason) {
   try { & $Action } catch { if ($_.Exception.Message -like "*$Reason*") { return }; throw }
@@ -67,17 +62,17 @@ $otherFolder = [pscustomobject]@{ TaskPath = '\Other\'; TaskName = $taskName; De
 $unrelated = [pscustomobject]@{ TaskPath = '\'; TaskName = $taskName; Description = 'unrelated'; Actions = @() }
 $global:RegistryFixtureItems = @($otherFolder, $unrelated)
 Assert-Refused { & $installer @options -Apply } 'already exists'
-Assert-Refused { & $installer @options -Apply -Uninstall } 'does not match'
-if ($global:RegistryFixtureRegisters -or $global:RegistryFixtureRemovals) { throw 'Collision modified the scheduler' }
+Assert-Refused { & $installer @options -Uninstall } 'does not match'
+if ($global:RegistryFixtureRegisters) { throw 'Collision registered a task' }
 
 $global:RegistryFixtureItems = @($otherFolder)
 & $installer @options | Out-Null
-if ($global:RegistryFixtureRegisters -or $global:RegistryFixtureEnables) { throw 'Dry-run registered or enabled a task' }
+if ($global:RegistryFixtureRegisters) { throw 'Dry-run registered a task' }
 
 $global:RegistryFixtureExportFailure = $true
 Assert-Refused { & $installer @options -Apply } 'did not enable or remove'
 $staged = $global:RegistryFixtureItems[1]
-if ($global:RegistryFixtureRegisters -ne 1 -or $global:RegistryFixtureEnables -or $global:RegistryFixtureRemovals -or
+if ($global:RegistryFixtureRegisters -ne 1 -or
     $staged.Enabled -ne $false -or (Test-Path -LiteralPath $receiptDirectory)) {
   throw 'Initial export failure did not leave only a disabled task without a receipt'
 }
@@ -85,41 +80,72 @@ $global:RegistryFixtureExportFailure = $false
 $global:RegistryFixtureItems = @($otherFolder)
 $global:RegistryFixtureRegisters = 0
 
-$installOutput = & $installer @options -Apply
-if ($global:RegistryFixtureRegisters -ne 1 -or $global:RegistryFixtureEnables -ne 1 -or $global:RegistryFixtureItems.Count -ne 2) {
-  throw 'Expected a single root-folder registration and activation'
+$blockedParent = Join-Path $env:LOCALAPPDATA 'AgentEstate'
+New-Item -ItemType File -Path $blockedParent | Out-Null
+try {
+  Assert-Refused { & $installer @options -Apply } 'did not enable or remove'
+  if ($global:RegistryFixtureRegisters -ne 1 -or
+      $global:RegistryFixtureItems[1].Enabled -ne $false -or (Test-Path -LiteralPath $receiptDirectory)) {
+    throw 'Receipt write failure did not leave a disabled task without a receipt'
+  }
+} finally {
+  Remove-Item -LiteralPath $blockedParent
 }
-if ("$installOutput" -notlike "*-TaskName '$taskName'* -NodePath *") { throw 'Undo lost the registration arguments' }
-if ("$installOutput" -notmatch '-ExpectedDefinitionSha256 ([0-9A-F]{64})') { throw 'Undo lost the definition fingerprint' }
-$receipt = $Matches[1]
+$global:RegistryFixtureItems = @($otherFolder)
+$global:RegistryFixtureRegisters = 0
+
+$global:RegistryFixtureReceiptMismatch = $true
+Assert-Refused { & $installer @options -Apply } 'did not enable or remove'
+$global:RegistryFixtureReceiptMismatch = $false
+$unverifiedReceipts = @(Get-ChildItem -LiteralPath $receiptDirectory)
+if ($global:RegistryFixtureRegisters -ne 1 -or
+    $global:RegistryFixtureItems[1].Enabled -ne $false -or $unverifiedReceipts.Count -ne 1) {
+  throw 'Receipt readback mismatch did not leave a disabled task and a saved receipt'
+}
+Remove-Item -LiteralPath $unverifiedReceipts[0].FullName
+$global:RegistryFixtureItems = @($otherFolder)
+$global:RegistryFixtureRegisters = 0
+
+$installOutput = & $installer @options -Apply
 $task = $global:RegistryFixtureItems[1]
+if ($global:RegistryFixtureRegisters -ne 1 -or $global:RegistryFixtureItems.Count -ne 2 -or $task.Enabled -ne $false) {
+  throw 'Expected a single disabled root-folder registration'
+}
 $receiptFile = Get-ChildItem -LiteralPath $receiptDirectory
-$commands = [regex]::Matches([System.IO.File]::ReadAllText($receiptFile.FullName), '-ExpectedDefinitionSha256 ([0-9A-F]{64})')
+if ("$installOutput" -notlike '*Verified undo receipt:*') { throw 'Installer did not confirm the verified receipt' }
+$receiptText = [System.IO.File]::ReadAllText($receiptFile.FullName)
+$commands = [regex]::Matches($receiptText, '-ExpectedDefinitionSha256 ([0-9A-F]{64})')
+if ($commands.Count -ne 2 -or $receiptText -match '(?m) -Apply\b' -or
+    $receiptText -notlike "*-TaskName '$taskName'* -RepoPath * -NodePath *") {
+  throw 'Receipt lost the verification commands or included an automatic removal command'
+}
 $stagedReceipt = $commands[0].Groups[1].Value
-if ($receipt -ne $commands[1].Groups[1].Value -or $receipt -eq $stagedReceipt) { throw 'Undo receipts did not distinguish activation states' }
-$task.Enabled = $false
-Assert-Refused { & $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $receipt } 'definition changed'
+$receipt = $commands[1].Groups[1].Value
+if ($receipt -eq $stagedReceipt) { throw 'Undo receipts did not distinguish activation states' }
+Assert-Refused { & $installer @options -Uninstall -ExpectedDefinitionSha256 $receipt } 'definition changed'
+Assert-Refused { & $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $stagedReceipt } 'Removal is manual'
 & $installer @options -Uninstall -ExpectedDefinitionSha256 $stagedReceipt | Out-Null
+# Mimic the operator enabling the task in Task Scheduler.
 $task.Enabled = $true
 
 $originalArgs = $task.Actions[0].Arguments
 $task.Actions[0].Arguments = "$originalArgs --dry-run"
-Assert-Refused { & $installer @options -Apply -Uninstall } 'does not match'
+Assert-Refused { & $installer @options -Uninstall } 'does not match'
 $task.Actions[0].Arguments = $originalArgs
-Assert-Refused { & $installer @options -Apply -Uninstall } 'Use the original undo command'
+Assert-Refused { & $installer @options -Uninstall } 'Use the verification command'
 foreach ($field in 'Trigger', 'Principal', 'Settings') {
   $original = $task.$field
   $task.$field = "edited $field"
-  Assert-Refused { & $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $receipt } 'definition changed'
-  if ($global:RegistryFixtureRemovals) { throw "Undo removed a task with a changed $field" }
+  Assert-Refused { & $installer @options -Uninstall -ExpectedDefinitionSha256 $receipt } 'definition changed'
   $task.$field = $original
 }
 $global:RegistryFixtureExportFailure = $true
-Assert-Refused { & $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $receipt } 'Synthetic Scheduler export failure'
+Assert-Refused { & $installer @options -Uninstall -ExpectedDefinitionSha256 $receipt } 'Synthetic Scheduler export failure'
 $global:RegistryFixtureExportFailure = $false
-& $installer @options -Uninstall -ExpectedDefinitionSha256 $receipt | Out-Null
-if ($global:RegistryFixtureRemovals) { throw 'Dry-run unregistered a task' }
-& $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $receipt | Out-Null
-if ($global:RegistryFixtureRemovals -ne 1 -or $global:RegistryFixtureItems.Count -ne 1 -or $global:RegistryFixtureItems[0].TaskPath -ne '\Other\') {
-  throw 'Uninstall did not preserve the unrelated task'
+$verification = & $installer @options -Uninstall -ExpectedDefinitionSha256 $receipt
+Assert-Refused { & $installer @options -Apply -Uninstall -ExpectedDefinitionSha256 $receipt } 'Removal is manual'
+if ($verification -notlike '*matches the registration fingerprint*' -or
+    $global:RegistryFixtureItems.Count -ne 2 -or $global:RegistryFixtureItems[0] -ne $otherFolder -or
+    $global:RegistryFixtureItems[1] -ne $task -or $task.Enabled -ne $true) {
+  throw 'Verification did not preserve both tasks and the enabled state'
 }

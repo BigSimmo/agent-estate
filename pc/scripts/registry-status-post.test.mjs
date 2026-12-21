@@ -361,7 +361,7 @@ describe('live registry build', () => {
 });
 
 describe('installer script', () => {
-  test('registers Estate_Registry_Status_Daily at 07:40, hidden, IgnoreNew, user-level, with -Uninstall undo', () => {
+  test('registers Estate_Registry_Status_Daily disabled, at 07:40, hidden, IgnoreNew and user-level', () => {
     const src = readFileSync(join(here, 'install-registry-status-task.ps1'), 'utf8');
     assert.match(src, /Estate_Registry_Status_Daily/);
     assert.match(src, /07:40/);
@@ -372,12 +372,13 @@ describe('installer script', () => {
     assert.match(src, /\[switch\]\$Apply/);
     assert.match(src, /registry-status-post\.mjs/);
     assert.match(src, /--apply --repo/);
-    assert.match(src, /UNDO/);
-    assert.match(src, /-Uninstall -Apply -TaskName/);
+    assert.match(src, /New-ScheduledTaskSettingsSet -Disable/);
+    assert.match(src, /-Uninstall -TaskName/);
+    assert.doesNotMatch(src, /\b(?:Enable|Disable|Set|Unregister)-ScheduledTask\b/);
     assert.doesNotMatch(src, /CLOUDFLARE_EDGE_HUB_TOKEN\s*=/);
   });
 
-  test('registration stays disabled until verified undo and preserves unrelated tasks', { skip: process.platform !== 'win32' }, () => {
+  test('installer stages disabled tasks and checks undo receipts without changing existing tasks', { skip: process.platform !== 'win32' }, () => {
     const fixture = join(here, 'test-registry-status-task-ownership.ps1');
     execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', fixture], {
       env: {

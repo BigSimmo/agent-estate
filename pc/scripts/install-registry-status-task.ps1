@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-  F6: register (or remove) the daily PC task that posts registry status to the edge hub.
+  F6: register the daily PC task or verify its definition before manual removal.
 .DESCRIPTION
   Task Estate_Registry_Status_Daily runs registry-status-post.mjs --apply every day at 07:40 local time,
   as the current user, hidden, and ignores a second start while one is already running.
   The hub token is read at run time from the existing Credential Manager entry; it is never stored in the task.
   Safe by default: nothing changes unless you pass -Apply. Existing tasks are never replaced.
-  Registration starts disabled. The task is enabled after its undo receipt is saved and verified.
-  -Uninstall removes only a matching task whose exported definition has not changed.
+  Registration leaves the task disabled. Enable it manually after verifying its undo receipt.
+  -Uninstall checks the saved fingerprint before manual removal in Task Scheduler.
 .PARAMETER RepoPath
   agent-estate checkout. Default: two levels above this script.
 .PARAMETER NodePath
@@ -17,9 +17,9 @@
 .PARAMETER Apply
   Register the task. Omit for a dry run.
 .PARAMETER Uninstall
-  Preview removal. Combine with -Apply and the original ExpectedDefinitionSha256 to remove it.
+  Check the definition before manual removal. Use the original ExpectedDefinitionSha256 without -Apply.
 .PARAMETER ExpectedDefinitionSha256
-  SHA-256 fingerprint from the undo command printed after registration. Required to remove a task.
+  SHA-256 fingerprint from the saved undo receipt. Use the fingerprint for the current enabled state.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -33,6 +33,9 @@ param(
   [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
+if ($Uninstall -and $Apply) {
+  throw 'Removal is manual in Task Scheduler. Run the verification command from the undo receipt without -Apply.'
+}
 # Windows PowerShell 5.1 can leave $PSScriptRoot empty while param defaults bind.
 $here = $PSScriptRoot
 if ([string]::IsNullOrEmpty($here)) { $here = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -95,7 +98,8 @@ function Save-RegistryStatusTaskUndo([string]$Directory, [string]$Receipt) {
   } finally {
     $file.Dispose()
   }
-  if ([System.IO.File]::ReadAllText($path) -cne $Receipt) { throw 'Undo receipt could not be verified.' }
+  $savedReceipt = Get-Content -LiteralPath $path -Raw -Encoding utf8 -ErrorAction Stop
+  if ($savedReceipt -cne $Receipt) { throw 'Undo receipt could not be verified.' }
   return $path
 }
 
@@ -133,26 +137,17 @@ $entryPoint = Quote-Literal (Join-Path $here 'install-registry-status-task.ps1')
 $taskNameArg = Quote-Literal $TaskName
 $repoArg = Quote-Literal $RepoPath
 $nodeArg = Quote-Literal $NodePath
-$reinstall = "pwsh -File $entryPoint -Apply -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg"
-
 if ($Uninstall) {
   Assert-RegistryStatusTaskOwnership $existing
   if (-not $ExpectedDefinitionSha256) {
-    if ($Apply) { throw 'Use the original undo command with ExpectedDefinitionSha256 from registration.' }
-    Write-Output 'Dry run: the task action matches. Removal also requires the definition fingerprint from registration.'
-    return
+    throw 'Use the verification command with ExpectedDefinitionSha256 from the undo receipt.'
   }
-  if ($Apply -and -not $PSCmdlet.ShouldProcess("$taskPath$TaskName", 'Unregister scheduled task')) { return }
   $definition = Get-RegistryStatusTaskDefinition
   if ((Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $definition.Enabled) -ne $ExpectedDefinitionSha256) {
     throw "Scheduled task '$TaskName' definition changed after registration. Its definition was left intact."
   }
-  if (-not $Apply) {
-    Write-Output "Dry run: '$taskPath$TaskName' matches the registration fingerprint."
-    return
-  }
-  Unregister-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Confirm:$false
-  Write-Output "Removed '$taskPath$TaskName'. Re-install: $reinstall"
+  # The scheduler cannot make a name-based mutation conditional on this fingerprint.
+  Write-Output "'$taskPath$TaskName' matches the registration fingerprint as checked."
   return
 }
 
@@ -179,12 +174,15 @@ if ($PSCmdlet.ShouldProcess("$taskPath$TaskName", "Register daily 07:40 hidden u
     if ($definition.Enabled) { throw 'The registered task is not disabled.' }
     $stagedSha = Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $false
     $enabledSha = Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $true
-    $undo = "pwsh -File $entryPoint -Uninstall -Apply -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg -ExpectedDefinitionSha256"
+    $verify = "pwsh -File $entryPoint -Uninstall -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg -ExpectedDefinitionSha256"
     $receipt = @(
-      'If the task is still disabled after incomplete activation:'
-      "$undo $stagedSha"
-      'After successful activation:'
-      "$undo $enabledSha"
+      'Run the matching verification command before opening the task in Task Scheduler.'
+      'While the task is still disabled (before activation or removal):'
+      "$verify $stagedSha"
+      'While the task is enabled (before removal):'
+      "$verify $enabledSha"
+      "After a match, inspect '$taskPath$TaskName' in Task Scheduler Library and enable or remove it manually."
+      'If verification fails or the task has changed since verification, stop and investigate.'
     ) -join [System.Environment]::NewLine
     $receiptPath = Save-RegistryStatusTaskUndo $receiptDirectory $receipt
     $current = Get-RegistryStatusTaskDefinition
@@ -195,9 +193,8 @@ if ($PSCmdlet.ShouldProcess("$taskPath$TaskName", "Register daily 07:40 hidden u
     throw "Could not verify the undo receipt for '$TaskName'. The installer did not enable or remove the registered task."
   }
   Write-Output "Verified undo receipt: $receiptPath"
-  Enable-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction Stop | Out-Null
-  Write-Output "Registered and enabled '$TaskName' (daily 07:40, user-level, hidden, IgnoreNew)."
-  Write-Output "UNDO: $undo $enabledSha"
+  Write-Output "Registered '$taskPath$TaskName' disabled (daily 07:40, user-level, hidden, IgnoreNew)."
+  Write-Output 'Use the disabled verification command in the receipt, then enable the task manually in Task Scheduler.'
 } else {
   Write-Output "WhatIf: would register '$TaskName' daily at 07:40 running: $NodePath `"$script`" --apply --repo `"$RepoPath`""
   Write-Output 'Dry run only. Nothing was changed. Add -Apply to install.'

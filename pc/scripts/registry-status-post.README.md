@@ -60,11 +60,13 @@ pwsh -File pc/scripts/install-registry-status-task.ps1 -Apply
 
 The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath>` from that checkout. Node and Python must be on PATH for that user.
 
-## Uninstall (one-step undo)
+The installer registers the task disabled, exports its definition, saves and verifies an undo receipt under `%LOCALAPPDATA%\AgentEstate\RegistryStatusUndo`, and rechecks the disabled definition. Wait for the verified receipt location. Run its disabled verification command, then turn on **View → Show Hidden Tasks** in Task Scheduler, inspect the matching task in the root of Task Scheduler Library, and choose **Enable**. Leave the task disabled if registration or verification fails.
 
-The installer registers the task disabled. It exports the scheduler definition, saves an undo receipt under %LOCALAPPDATA%\AgentEstate\RegistryStatusUndo, checks the saved receipt and rechecks the disabled definition before enabling the task.
+## Manual removal
 
-Save the printed receipt location. The file has one undo command for an unchanged enabled task and one for an unchanged disabled task left by an interrupted activation. Each includes the task name, checkout, Node path and definition fingerprint. An export or receipt verification failure leaves the task disabled for inspection. The installer requires its ownership marker, expected action and matching full definition before removal.
+Run the receipt's verification command for the task's current enabled state. It checks the ownership marker, action and full exported definition. If it reports a match, inspect the matching task in the root of Task Scheduler Library and choose **Delete**. Stop if the check fails or the task has changed since the check.
+
+Windows Task Scheduler enables and deletes tasks by path. The installer leaves both actions to the operator because the scheduler cannot make either action conditional on the verified definition.
 
 ## Tests
 
