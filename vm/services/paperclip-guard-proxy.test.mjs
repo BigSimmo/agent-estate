@@ -16,6 +16,68 @@ import {
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
+test('private ESTOP socket confines the relay to company roster and pause, including during an ESTOP race', { skip: !vendorStaged }, async t => {
+  const { createEstopRelayServer } = await import('./paperclip-guard-proxy.mjs');
+  const { relayOnce } = await import('./paperclip-hub-estop-relay.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-relay-'));
+  const file = join(dir, 'ESTOP');
+  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\paperclip-relay-' + process.pid : join(dir, 's');
+  const key = 'w'.repeat(32);
+  const writes = [];
+  let stopDuringLookup = false;
+  const upstream = createServer(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer ' + key) return res.writeHead(401).end();
+    if (req.method === 'GET' && req.url === '/api/companies/company/agents') {
+      if (stopDuringLookup) writeFileSync(file, '{"by":"owner"}');
+      return res.end(JSON.stringify([{ id: 'a1', name: 'Codex Cloud', status: 'idle', privateField: 'omit' }]));
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    writes.push([req.method, req.url, Buffer.concat(chunks).toString(), req.headers['x-evil']]);
+    res.end('{"privateField":"omit"}');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const guard = createEstopRelayServer({ company: 'company', key, file, upstreamPort: upstream.address().port });
+  const tcp = createEstopRelayServer({ company: 'company', key, file, upstreamPort: upstream.address().port });
+  t.after(() => { guard.close(); tcp.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  await new Promise(resolve => guard.listen(socketPath, resolve));
+  await new Promise(resolve => tcp.listen(0, '127.0.0.1', resolve));
+  const publicRead = await fetch(`http://127.0.0.1:${tcp.address().port}/api/companies/company/agents`);
+  assert.equal(publicRead.status, 403);
+  const call = (method, path, body) => new Promise((resolve, reject) => {
+    const req = request({ method, path, socketPath, agent: false, headers: { 'x-evil': 'forged' } }, async res => {
+      const chunks = [];
+      for await (const chunk of res) chunks.push(chunk);
+      resolve([res.statusCode, JSON.parse(Buffer.concat(chunks))]);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+  assert.deepEqual(await call('GET', '/api/companies/company/agents'), [200, [{ id: 'a1', name: 'Codex Cloud', status: 'idle' }]]);
+  assert.equal((await call('GET', '/api/companies/other/agents'))[0], 403);
+  const pause = '/api/agents/a1/pause';
+  for (const route of ['/api/agents/a1/resume', '/api/heartbeat-runs/r/cancel', '/api/agents/other/pause', pause + '?x=1']) {
+    assert.equal((await call('POST', route))[0], 403);
+  }
+  assert.equal((await call('POST', pause, '{}'))[0], 403);
+  const env = { PAPERCLIP_HUB_ESTOP_SOCKET: socketPath, PAPERCLIP_COMPANY_ID: 'company', EDGE_HUB_TOKEN_FILE: join(dir, 'synthetic') };
+  writeFileSync(env.EDGE_HUB_TOKEN_FILE, 'synthetic-read');
+  const hub = { ok: true, stopped: false, corrupt: false, server_time: new Date().toISOString(),
+    agent_stops: { ok: true, corrupt: false, agents: [{ agent: 'codex-cloud' }] } };
+  const fetchImpl = async url => {
+    assert.equal(new URL(url).hostname, 'edge.joshsimpson.me');
+    return { status: 200, text: async () => JSON.stringify(hub) };
+  };
+  assert.equal((await relayOnce({ env, file, fetchImpl })).agents.paused, 1);
+  assert.deepEqual(writes, [['POST', pause, '{}', undefined]]);
+  const missing = { ...env, PAPERCLIP_API_KEY: 'synthetic', PAPERCLIP_HUB_ESTOP_SOCKET: socketPath + '-missing' };
+  assert.equal((await relayOnce({ env: missing, file, fetchImpl })).agents.error, 'agent_roster_unavailable');
+  stopDuringLookup = true;
+  assert.equal((await call('POST', pause))[0], 423);
+  assert.equal((await call('POST', pause))[0], 423);
+  assert.equal(writes.length, 1);
+});
+
 test('export preserves the guard validator decisions', () => {
   const cases = [
     [null, false, false, false],
