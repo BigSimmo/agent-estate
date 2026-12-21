@@ -37,6 +37,9 @@ class TestArchive(runner.Archive):
         if path == "/api/cli-auth/me":
             return {"userId": USER, "source": "board_key", "companyIds": [COMPANY]}
         if method == "GET":
+            if path.endswith("/inbox-archive/f114"):
+                return {"issueId": ISSUE, "companyId": COMPANY, "userId": USER,
+                        "hasStoredArchive": self.receipt_id is not None}
             if path.endswith("/activity"):
                 return self.events.copy()
             if "/comments?" in path:
@@ -45,27 +48,27 @@ class TestArchive(runner.Archive):
         assert method == "POST" and path == f"/api/issues/{ISSUE}/inbox-archive/f114"
         self.writes.append(body["operation"])
         receipt_id = body["receiptId"]
-        if self.receipt_id and self.receipt_id != receipt_id:
-            raise runner.Refuse("Inbox archive belongs to another action")
         if body["operation"] == "archive":
             # The exact receipt must already be durably available.
             assert json.loads(self.backup.read_text().splitlines()[-1])["receiptId"] == receipt_id
-            if receipt_id in self.undone or self.issue["status"] != body["status"]:
+            if receipt_id in self.undone or self.issue["status"] != body["status"] or self.receipt_id not in (None, receipt_id):
                 raise runner.Refuse("Issue changed or operation was undone")
             self.receipt_id = receipt_id
             self.issue["archivedAt"] = NOW.isoformat()
         else:
-            self.receipt_id = None
             self.undone.add(receipt_id)
-            self.issue.pop("archivedAt", None)
+            if self.receipt_id == receipt_id:
+                self.receipt_id = None
+                self.issue.pop("archivedAt", None)
         return {"operation": body["operation"], "issueId": ISSUE, "companyId": COMPANY, "userId": USER,
-                "receiptId": receipt_id, "archivedAt": self.issue.get("archivedAt")}
+                "receiptId": receipt_id,
+                "archivedAt": self.issue.get("archivedAt") if body["operation"] == "archive" else None}
 
     def plan(self, branches=(), tasks=()):
         return {"scope": self.bound_scope, "branches": list(branches), "tasks": list(tasks)}
 
     def undo(self):
-        runner.undo(self, [json.loads(line) for line in self.backup.read_text().splitlines()])
+        runner.undo(self, self.backup)
 
 
 class TaskTests(unittest.TestCase):
@@ -123,10 +126,27 @@ class TaskTests(unittest.TestCase):
         runner.apply(a, a.plan(tasks=[a.task_snapshot(ISSUE)]), a.backup)
         a.issue["archivedAt"] = (NOW + timedelta(minutes=1)).isoformat()
         a.receipt_id = "c38aa25e-122e-4683-a201-bd79994275ba"
-        with self.assertRaisesRegex(runner.Refuse, "another action"):
-            a.undo()
+        a.undo()
         self.assertEqual(a.writes, ["archive", "undo"])
         self.assertEqual(a.issue["archivedAt"], (NOW + timedelta(minutes=1)).isoformat())
+        receipt = json.loads(a.backup.read_text().splitlines()[-1])["receiptId"]
+        self.assertIn(receipt, a.undone)
+        a.receipt_id = None
+        a.issue.pop("archivedAt")
+        with self.assertRaisesRegex(runner.Refuse, "operation was undone"):
+            a.paperclip("POST", f"/api/issues/{ISSUE}/inbox-archive/f114",
+                        {"operation": "archive", "receiptId": receipt, "status": "done"})
+
+    def test_resurfaced_stored_archive_is_excluded_at_preview_and_apply(self):
+        a = self.archive
+        plan = a.plan(tasks=[a.task_snapshot(ISSUE)])
+        a.receipt_id = "c38aa25e-122e-4683-a201-bd79994275ba"
+        self.assertNotIn("archivedAt", a.issue)
+        with self.assertRaisesRegex(runner.Refuse, "resurfaced"):
+            a.task_snapshot(ISSUE)
+        with self.assertRaisesRegex(runner.Refuse, "resurfaced"):
+            runner.apply(a, plan, a.backup)
+        self.assertEqual(a.writes, [])
 
     def test_concurrent_reopen_is_detected_and_reversed(self):
         a = self.archive
@@ -225,6 +245,7 @@ class BranchTests(unittest.TestCase):
         self.created = []
         self.enterContext(patch.object(self.archive, "github", side_effect=self.github))
         self.records = []
+        self.journal = workspace / "undo.jsonl"
 
     def github(self, method, path, body=None):
         if method == "POST":
@@ -245,16 +266,37 @@ class BranchTests(unittest.TestCase):
             return [self.pr.copy()]
         raise AssertionError(path)
 
-    def test_backup_delete_and_undo_use_real_git_refs(self):
+    def save_records(self, archive):
+        self.journal.write_text("".join(json.dumps(row) + "\n" for row in
+                                         [{"scope": archive.bound_scope}, *self.records]), encoding="utf-8")
+
+    def test_verified_delete_is_restored_at_most_once(self):
         a = self.archive
         a.apply_branch(a.branch(BRANCH), self.records.append)
         self.assertIsNone(a.ref(REF))
         self.assertEqual(a.ref(self.created[0]), self.sha)
-        a.undo_branch(self.records[0])
-        a.undo_branch(self.records[0])
+        self.assertEqual(self.records[-1]["state"], "deleted")
+        self.save_records(a)
+        runner.undo(a, self.journal)
         self.assertEqual(a.ref(REF), self.sha)
+        self.git("push", self.remote, f":{REF}")
+        runner.undo(a, self.journal)
+        self.assertIsNone(a.ref(REF))
+        self.assertEqual(json.loads(self.journal.read_text().splitlines()[-1])["state"], "restored")
 
-    def test_stale_remote_tip_survives_even_when_github_snapshot_is_stale(self):
+    def test_backup_without_delete_attempt_never_restores_independent_deletion(self):
+        a = self.archive
+        snapshot = a.branch(BRANCH)
+        with patch.object(a, "branch", side_effect=[snapshot, dict(snapshot, sha=self.new_sha)]):
+            with self.assertRaisesRegex(runner.Refuse, "Branch changed"):
+                a.apply_branch(snapshot, self.records.append)
+        self.assertEqual(self.records[-1]["state"], "backup-planned")
+        self.git("push", self.remote, f":{REF}")
+        self.save_records(a)
+        runner.undo(a, self.journal)
+        self.assertIsNone(a.ref(REF))
+
+    def test_rejected_delete_never_restores_independent_deletion(self):
         a = self.archive
         snapshot = a.branch(BRANCH)
         self.git("push", self.remote, f"{self.new_sha}:{REF}")
@@ -262,8 +304,44 @@ class BranchTests(unittest.TestCase):
             a.apply_branch(snapshot, self.records.append)
         self.assertEqual(a.ref(REF), self.new_sha)
         self.assertEqual(a.ref(self.created[0]), self.sha)
-        with self.assertRaisesRegex(runner.Refuse, "different tip"):
-            a.undo_branch(self.records[0])
+        self.assertEqual(self.records[-1]["state"], "delete-started")
+        self.git("push", self.remote, f":{REF}")
+        self.save_records(a)
+        with self.assertRaisesRegex(runner.Refuse, "Reconcile it manually"):
+            runner.undo(a, self.journal)
+        self.assertIsNone(a.ref(REF))
+
+    def test_ambiguous_delete_or_restore_requires_reconciliation(self):
+        a = self.archive
+        snapshot = a.branch(BRANCH)
+        def lost_response(send, *args):
+            result = send(*args)
+            if args[0] == "push":
+                raise OSError("response lost following push")
+            return result
+        with patch.object(a, "change", side_effect=lost_response):
+            with self.assertRaises(OSError):
+                a.apply_branch(snapshot, self.records.append)
+        self.assertIsNone(a.ref(REF))
+        self.save_records(a)
+        with self.assertRaisesRegex(runner.Refuse, "Reconcile it manually"):
+            runner.undo(a, self.journal)
+        self.assertIsNone(a.ref(REF))
+
+        # A known successful delete followed by an unconfirmed restore is also one-shot.
+        self.records.append(dict(self.records[-1], state="deleted"))
+        self.save_records(a)
+        original = a.create_ref
+        def restore_and_lose_response(ref, sha):
+            original(ref, sha)
+            raise OSError("response lost following restore")
+        with patch.object(a, "create_ref", side_effect=restore_and_lose_response):
+            with self.assertRaisesRegex(runner.Refuse, "response lost"):
+                runner.undo(a, self.journal)
+        self.git("push", self.remote, f":{REF}")
+        with self.assertRaisesRegex(runner.Refuse, "Reconcile it manually"):
+            runner.undo(a, self.journal)
+        self.assertIsNone(a.ref(REF))
 
     def test_reserves_protected_names_and_pr_292_and_open_base(self):
         a = self.archive

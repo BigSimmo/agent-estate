@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -179,8 +180,15 @@ class Archive:
 
     def task_snapshot(self, target):
         row = self.task(target)
-        if any(row.get(field) for field in ("archivedAt", "checkoutRunId", "executionRunId", "executionLockedAt")):
-            raise Refuse("Issue already archived in this inbox or owned by an active run.")
+        if any(row.get(field) for field in ("checkoutRunId", "executionRunId", "executionLockedAt")):
+            raise Refuse("Issue is owned by an active run.")
+        stored = self.paperclip("GET", f"/api/issues/{target}/inbox-archive/f114")
+        if (not isinstance(stored, dict) or stored.get("issueId") != target or
+                stored.get("companyId") != self.company or stored.get("userId") != self.bound_scope["user"] or
+                not isinstance(stored.get("hasStoredArchive"), bool)):
+            raise Refuse("Could not verify the stored inbox archive state.")
+        if stored["hasStoredArchive"]:
+            raise Refuse("An inbox archive already exists, even if the issue resurfaced.")
         row["updatedAt"] = self.activity(row)
         selected = candidates.task_candidates([row], now())
         if not selected:
@@ -207,16 +215,20 @@ class Archive:
             raise Refuse("Branch changed since preview.")
         ref = allowed_branch(name, self.github("GET", "")["default_branch"])
         backup = f"refs/tags/f114-archive/{uuid.uuid4().hex}"
-        save({"kind": "branch", "item": item, "backup": backup})
+        row = {"kind": "branch", "item": item, "backup": backup}
+        save(dict(row, state="backup-planned"))
         self.create_ref(backup, sha)
         if self.branch(name) != item:
             raise Refuse("Branch changed while backing it up. Its backup was retained.")
         # An exact lease on the deletion checks the old tip at the Git server.
         # No branch is rewritten and hooks still run.
-        self.change(git, "push", "--no-follow-tags", "--recurse-submodules=no",
-                    f"--force-with-lease={ref}:{sha}", REPO_URL, f":{ref}")
-        if self.ref(ref) is not None or self.ref(backup) != sha:
+        save(dict(row, state="delete-started"))
+        deletion = self.change(git, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                               f"--force-with-lease={ref}:{sha}", REPO_URL, f":{ref}")
+        deleted = any(line.startswith(f"-\t:{ref}\t") for line in deletion.splitlines())
+        if not deleted or self.ref(ref) is not None or self.ref(backup) != sha:
             raise Refuse("Could not verify the branch archive and its backup.")
+        save(dict(row, state="deleted"))
 
     def task_archive_change(self, row, operation):
         target = issue_id(row["item"]["id"])
@@ -248,18 +260,28 @@ class Archive:
             self.undo_task(row)
             raise Refuse("Issue changed after archive. The operation's exact receipt was undone.")
 
-    def undo_branch(self, row):
+    def undo_branch(self, row, save):
+        state = row.get("state")
+        if state in {"backup-planned", "restored", "restore-skipped"}:
+            return
+        if state != "deleted":
+            raise Refuse("Branch deletion or restoration was not confirmed. Reconcile it manually.")
         item, backup = row["item"], row["backup"]
         sha = item["sha"]
         if not SHA.fullmatch(sha) or not BACKUP_REF.fullmatch(backup):
             raise Refuse("Invalid branch backup record.")
         ref = allowed_branch(item["branch"], self.github("GET", "")["default_branch"])
         current = self.ref(ref)
-        if current == sha:
+        if current is not None:
+            save(dict(row, state="restore-skipped"))
+            if current != sha:
+                raise Refuse("Branch was recreated with a different tip.")
             return
-        if current is not None or self.ref(backup) != sha:
-            raise Refuse("Branch was recreated with a different tip, or the verified backup is missing.")
+        if self.ref(backup) != sha:
+            raise Refuse("The verified branch backup is missing.")
+        save(dict(row, state="restore-started"))
         self.create_ref(ref, sha)  # Create-only: never replaces a concurrent recreation.
+        save(dict(row, state="restored"))
 
     def undo_task(self, row):
         if not row.get("receiptId"):
@@ -268,39 +290,79 @@ class Archive:
             raise Refuse("Could not verify the conditional inbox undo.")
 
 
+@contextmanager
+def locked_journal(path, mode):
+    with path.open(mode, encoding="utf-8") as handle:
+        # Hold one exclusive lock across journal read, remote operation and fsync.
+        # A process crash releases the lock, leaving the last durable state.
+        if os.name == "nt":
+            import msvcrt
+            # Lock a sentinel byte beyond the journal, leaving readers unobstructed.
+            handle.seek(2**31 - 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            handle.seek(0)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield handle
+
+
+def save_record(handle, row):
+    handle.seek(0, os.SEEK_END)
+    handle.write(json.dumps(row) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 def apply(archive, plan, backup):
     if plan["scope"] != archive.bound_scope or not (plan["branches"] or plan["tasks"]):
         raise Refuse("Empty plan or plan scope changed.")
     if plan["tasks"] and not archive.company:
         raise Refuse("A Paperclip company is required to apply task archives.")
-    with backup.open("x", encoding="utf-8") as handle:
-        def save(row):
-            handle.write(json.dumps(row) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+    with locked_journal(backup, "x") as handle:
+        save_record(handle, {"scope": archive.bound_scope})
+        if os.name == "posix":
+            directory = os.open(backup.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
-        save({"scope": archive.bound_scope})
+        def save(row):
+            save_record(handle, row)
+
         for item in plan["branches"]:
             archive.apply_branch(item, save)
         for item in plan["tasks"]:
             archive.apply_task(item, save)
 
 
-def undo(archive, records):
-    if records[0]["scope"] != archive.bound_scope:
-        raise Refuse("Backup scope changed.")
-    tasks = [row for row in reversed(records[1:]) if row["kind"] == "task"]
-    branches = [row for row in reversed(records[1:]) if row["kind"] == "branch"]
-    errors = []
-    for row, operation in [(r, archive.undo_task) for r in tasks] + [
-        (r, archive.undo_branch) for r in branches
-    ]:
-        try:
-            operation(row)
-        except (Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
-            errors.append(str(exc))
-    if errors:
-        raise Refuse("Undo incomplete: " + "; ".join(errors))
+def undo(archive, backup):
+    with locked_journal(backup, "r+") as handle:
+        records = [json.loads(line) for line in handle]
+        if not records or records[0]["scope"] != archive.bound_scope:
+            raise Refuse("Backup scope changed or journal is empty.")
+        tasks = [row for row in reversed(records[1:]) if row["kind"] == "task"]
+        branches = {}
+        for row in reversed(records[1:]):
+            if row["kind"] == "branch":
+                branches.setdefault(row["backup"], row)
+
+        def save(row):
+            save_record(handle, row)
+
+        errors = []
+        for operation, rows in ((archive.undo_task, tasks), (archive.undo_branch, branches.values())):
+            for row in rows:
+                try:
+                    if row["kind"] == "branch":
+                        operation(row, save)
+                    else:
+                        operation(row)
+                except (Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc))
+        if errors:
+            raise Refuse("Undo incomplete: " + "; ".join(errors))
 
 
 def main():
@@ -334,7 +396,7 @@ def main():
         apply(archive, json.loads(args.plan.read_text(encoding="utf-8")), args.backup)
         print(f"Archive verified. Undo record: {args.backup}")
     else:
-        undo(archive, [json.loads(line) for line in args.backup.read_text(encoding="utf-8").splitlines()])
+        undo(archive, args.backup)
         print("Undo verified.")
 
 
