@@ -10,8 +10,9 @@ $TrialRoot = 'C:\Program Files\SwitchboardTrial'
 $TrialScript = "$TrialRoot\switchboard-isolation.ps1"
 $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $ProbeNode = 'C:\Program Files\nodejs\node.exe'
-$ProbePath = "$TrialRoot\switchboard-probe.mjs"
-$ProbeDigest = '212705A804D12D640A9C27161418C83406A595DF551DC6ABF64816DD4FD6093E'
+$OldProbePath = "$TrialRoot\switchboard-probe.mjs"
+$ProbePath = "$TrialRoot\switchboard-probe-v2.mjs"
+$ProbeDigest = 'F3AA90DD306A2EAE9EAAB130DF6156CDC6434365651DBC4BFB4121F2299D5ACB'
 $TrialNames = @('Estate_Switchboard_Reader_Host','Estate_Switchboard_Reader_Hermes','Estate_Switchboard_Reader_OpenClaw')
 $TrialTag = 'Switchboard restricted reader v1, synthetic isolation only'
 
@@ -85,12 +86,18 @@ function Test-TrialProbe {
     exit 0
 }
 
+function Test-CurrentAction($Task,[int]$Number,[string[]]$Ids) {
+    $cmd = '"{0}" {1}' -f $Task.Actions[0].Execute,$Task.Actions[0].Arguments
+    return ($cmd -ceq (New-TrialAction $Number $Ids))
+}
+
 function Get-TrialTask([int]$Number, [string[]]$Ids) {
     $t = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -CEQ $TrialNames[$Number]
     if (!$t) { return }
     $cmd = '"{0}" {1}' -f $t.Actions[0].Execute,$t.Actions[0].Arguments
     if ($t.Description -cne $TrialTag -or $t.Actions.Count -ne 1 -or $t.Triggers -or
-        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids)) -or $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
+        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids),((New-TrialAction $Number $Ids).Replace($ProbePath,$OldProbePath))) -or
+        $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
         $t.Principal.UserId -notin @('S-1-5-19','LOCAL SERVICE','NT AUTHORITY\LOCAL SERVICE') -or
         $t.Principal.ProcessTokenSidType -ne 'Unrestricted') { throw 'Existing task does not match the approved action' }
     $t
@@ -137,7 +144,7 @@ function Confirm-TrialProof([string[]]$Ids) {
     Install-TrialProbe
     foreach ($i in 0..2) {
         $t = Get-TrialTask $i $Ids
-        if (!$t -or $t.State -ne 'Ready' -or $t.Actions[0].Execute -cne $ProbeNode) { throw 'Expected an idle Node reader' }
+        if (!$t -or $t.State -ne 'Ready' -or !(Test-CurrentAction $t $i $Ids)) { throw 'Expected an idle Node reader' }
         $before = ($t | Get-ScheduledTaskInfo).LastRunTime
         Start-ScheduledTask -InputObject $t
         $until = [DateTime]::UtcNow.AddSeconds(60)
@@ -185,11 +192,11 @@ if ($Mode -eq 'Resume') {
     Install-TrialProbe
     try {
         foreach ($i in 0..2) {
-            if ($tasks[$i].Actions[0].Execute -cne $ProbeNode) {
+            if (!(Test-CurrentAction $tasks[$i] $i $ids)) {
                 Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i] -Action (Get-TrialExec $i $ids) | Out-Null
             }
             $owned = Get-TrialTask $i $ids
-            if (!$owned -or $owned.Actions[0].Execute -cne $ProbeNode) { throw 'Incorrect probe' }
+            if (!$owned -or !(Test-CurrentAction $owned $i $ids)) { throw 'Incorrect probe' }
             Enable-ScheduledTask -InputObject $owned | Out-Null
         }
         Confirm-TrialProof $ids

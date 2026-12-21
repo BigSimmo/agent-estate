@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\switchboard-isolation.ps1"
 function Assert-TrialTest($test, $message) { if (!$test) { throw $message } }
 $ids = @(Get-TrialSids)
+Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.mjs").Hash -ceq $ProbeDigest) 'Unpinned source'
 $good = New-TrialAcl -Reader $ids[0]
 $expected = $good.GetSecurityDescriptorSddlForm('Owner,Access')
 $good.SetSecurityDescriptorSddlForm($expected.Replace('D:P(', 'D:PAI('))
@@ -38,6 +39,10 @@ foreach ($i in 0..2) {
     $s = New-TrialAction $i $ids
     Assert-TrialTest ($s -match 'node.exe' -and $s -match " $i " -and $s -notmatch 'EncodedCommand|Bypass|OP_SERVICE_ACCOUNT_TOKEN|op://') 'Unexpected launch action'
     $exec = Get-TrialExec $i $ids
+    $mock = @{Actions=@(@{Execute=$exec.Execute;Arguments=$exec.Arguments})}
+    Assert-TrialTest (Test-CurrentAction $mock $i $ids) 'Diagnostic mismatch'
+    $mock.Actions[0].Arguments = $exec.Arguments.Replace($ProbePath,$OldProbePath)
+    Assert-TrialTest (!(Test-CurrentAction $mock $i $ids)) 'Outdated probe runnable'
     Assert-TrialTest (('"{0}" {1}' -f $exec.Execute,$exec.Arguments) -ceq $s) 'Action changed during registration'
     Assert-TrialTest ((Get-OldTrialAction $i $ids) -match "-Index $i ") 'Legacy ownership lost'
 }

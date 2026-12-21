@@ -14,7 +14,7 @@ export function prove(index, list, user, groups, open) {
     for (const access of ['r', constants.O_WRONLY]) {
       let readable = false;
       try { open(file, access); readable = true; }
-      catch (error) { if (error.code !== 'EACCES') throw error; }
+      catch (error) { if (!['EACCES','EPERM'].includes(error.code)) throw error; }
       if (readable !== (String(i) === index && access === 'r')) throw new Error('Wrong access');
     }
   }
@@ -30,6 +30,6 @@ if (import.meta.main) {
     const groups = query('groups').match(/S-1-5-87(?:-\d+){5}\b/g) ?? [];
     prove(process.argv[2], process.argv[3], user, groups, (file,flags) => closeSync(openSync(file,flags)));
   } catch (e) {
-    process.exitCode = e.message === 'Wrong identity' ? 41 : e.message === 'Wrong access' ? 42 : 43;
+    process.exitCode = e.message === 'Wrong identity' ? 41 : e.message === 'Wrong access' ? 42 : e.code === 'ENOENT' ? 44 : 43;
   }
 }
