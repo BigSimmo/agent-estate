@@ -130,7 +130,8 @@ export function declaredTopRisk(body, comments = []) {
 }
 // Only the real GitHub App account counts: `[bot]` logins cannot be taken by people or other apps.
 export const CODEX_BOT = 'chatgpt-codex-connector[bot]';
-const CODEX_STATE_RE_G = /<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/g;
+// Any state marker counts, well-formed or not, so a malformed newest state fails closed instead of being skipped.
+const CODEX_STATE_RE_G = /<!--\s*codex-review-state:v1([\s\S]*?)-->/g;
 export function codexClean(comments, head) {
   if (!head) return false;
   let latest = null;
@@ -144,7 +145,7 @@ export function codexClean(comments, head) {
   }
   if (!latest) return false;
   // The newest genuine state is chosen first; if it cannot be read, fail closed (an older clean state never counts).
-  try { latest.st = JSON.parse(latest.raw); } catch { return false; }
+  try { latest.st = JSON.parse(String(latest.raw).trim()); } catch { return false; }
   if (!latest.st || typeof latest.st !== 'object' || Array.isArray(latest.st)) return false;
   const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
   const str = (v) => (typeof v === 'string' ? v.toLowerCase() : '');

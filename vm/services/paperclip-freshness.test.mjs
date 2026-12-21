@@ -387,3 +387,16 @@ test('replanning cannot discard list dependencies or accept a different closed i
     assert.ok(!api.calls.some(([method]) => method === 'PATCH'));
   }
 });
+
+test('with the review router on, freshness never adds a review stage; human-only issue policy is respected', () => {
+  const routed = (issues) => planFreshness({ issues, agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'on' });
+  assert.deepEqual(routed([issue({ status: 'in_review', executionPolicy: null })]), []);
+  const blocked = issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  const [a] = routed([blocked]);
+  assert.equal(a.kind, 'review_path');
+  assert.equal(a.patch.status, 'in_review');
+  assert.equal(a.patch.executionPolicy, undefined);
+  assert.equal(planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' })[0].patch.executionPolicy, undefined);
+  assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
+});

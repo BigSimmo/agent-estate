@@ -335,7 +335,7 @@ const codexState = ({ commit = HEAD, unresolved = false, status = 'completed', l
   })} -->\n`,
   author_association: 'NONE', user: { login, type }, updated_at: when,
 });
-const MID = ['docs/readme.md', '.github/workflows/estate-checks.yml', 'pc/hooks/pre-tool.mjs', 'AGENTS.md'];
+const MID = ['docs/readme.md', '.github/workflows/estate-checks.yml', 'AGENTS.md'];
 test('middle level: clean Codex review of the head + self-review passes; either alone fails', () => {
   const ok = evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config });
   assert.equal(ok.state, 'success');
@@ -396,4 +396,11 @@ test('approval enforcement is top level; a newer unreadable bot state beats an o
   }
   const newerBad = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {not json} -->' };
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), newerBad], reviews: [], config }).state, 'failure');
+});
+test('hook code is top level; a malformed newest marker fails closed', () => {
+  for (const f of ['pc/hooks/pre-tool.mjs', '.githooks/pre-push', 'servers/workers/shared/guard.ts']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+  const broken = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {"code_review": -->' };
+  assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState(), broken], reviews: [], config }).state, 'failure');
 });

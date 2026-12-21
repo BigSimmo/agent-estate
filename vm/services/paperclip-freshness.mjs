@@ -134,8 +134,10 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
 }
 
 /** Human review: reviewPolicy=human_only, or a reviewer label that is not an agent's name. */
-function humanReview(kv, agentsByName) {
+function humanReview(kv, agentsByName, issue = null) {
   if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return true;
+  const policy = issue?.reviewPolicy;
+  if (String(typeof policy === 'object' && policy ? policy.mode ?? policy.type ?? '' : policy ?? '').toLowerCase() === 'human_only') return true;
   return Boolean(kv.reviewer) && !agentsByName.has(String(kv.reviewer).toLowerCase());
 }
 
@@ -241,7 +243,10 @@ export function snapshotOf(issue) {
  * Plan freshness writes. Pure: returns [{ issueId, identifier, kind, patch, snapshot, verify?, reportOnly?,
  * escalate? }] in issue order. `state.freshness[issueId][kind]` holds the last time a kind was applied.
  */
-export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS }) {
+export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS, reviewRouter = 'off' }) {
+  // With the sweeper's review router on (or reporting), every reviewer assignment goes through its gate
+  // (author and usage checks); this pass never adds a review stage itself.
+  const routerOwnsReview = reviewRouter === 'on' || reviewRouter === 'report';
   const agentsById = new Map(agents.map((a) => [a.id, a]));
   const agentsByName = new Map(agents.map((a) => [String(a.name || '').toLowerCase(), a]));
   const openIds = new Set(issues.map((i) => i.id));
@@ -267,13 +272,21 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     // 1. Review path, only for the aged review cases.
     const reviewerBlock = issue.status === 'blocked' && NEEDS_REVIEWER.test(text);
     const reviewCase = owner && (reviewerBlock || issue.status === 'in_review');
-    if (reviewCase && humanReview(kv, agentsByName)) continue; // a person reviews this one: never route an agent
+    if (reviewCase && humanReview(kv, agentsByName, issue)) continue; // a person reviews this one: never route an agent
     if (reviewCase && hasReviewStage(issue) && !kv.reviewer) {
       const named = stageReviewerName(issue, agentsById);
       if (named && !recently(id, 'reviewer_label', 24 * HOUR_MS)) push('reviewer_label', { kvLabels: { ...kv, reviewer: named } });
       continue;
     }
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
+      if (routerOwnsReview) {
+        // The router picks the reviewer; a "needs a reviewer" block is only moved into review so it can.
+        if (reviewerBlock && idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
+          push('review_path', { status: 'in_review', unblockDescriptor: null,
+            comment: 'Sweeper: the "needs a reviewer" block is cleared; the review router will ask a reviewer.' });
+        }
+        continue;
+      }
       if (idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
         // An existing reviewer label is respected; routing only fills a gap.
         const labelled = kv.reviewer ? agentsByName.get(String(kv.reviewer).toLowerCase()) : null;

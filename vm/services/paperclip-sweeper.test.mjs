@@ -3467,3 +3467,14 @@ test('review router: the fresh assignee is never asked to review (fresh author c
   await assert.rejects(askReviewer({ reviewer: agentsById.get('id-hermes-cloud'), issue, call, state: {}, nowMs: at('05:20:00'),
     writerKey: 'synthetic', estopFile: join(tmpdir(), 'no-such-estop-rr'), agentsById }), /issue_changed/);
 });
+
+test('review router: an accepted reviewer later named as the author is replaced', async (t) => {
+  const m = await routerSweep(t);
+  await m.sweep();
+  m.comments.push({ authorAgentId: 'id-hermes-cloud', body: 'Looking now.', createdAt: new Date(m.options.nowMs + 5 * RR_MIN).toISOString() });
+  await m.sweep(10 * RR_MIN);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  Object.assign(m.issue(), { kvLabels: { ...m.issue().kvLabels, handoff_from: 'hermes-cloud' } });
+  await m.sweep(20 * RR_MIN);
+  assert.notEqual(m.reviewerName(), 'hermes-cloud');
+});
