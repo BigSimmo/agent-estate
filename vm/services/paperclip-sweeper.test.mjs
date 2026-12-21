@@ -3653,7 +3653,7 @@ test('review router: a failed escalation flag retry stays on that issue and late
   });
   const estopFile = join(mock.options.stateFile, '..', 'estop');
   const sweep = (offsetMs = 0) => sweepOnce({ ...mock.options, nowMs: mock.options.nowMs + offsetMs, writerKey: 'synthetic',
-    estopFile, automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off',
+    estopFile, automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', reviewRouter: 'on',
     notify: async () => ({ sent: true }) });
   await sweep();
   assert.equal(issues['rv-1'].kvLabels?.reviewer, 'hermes-cloud');
@@ -3698,7 +3698,7 @@ test('review router: a completed assignment still counts toward the ask cap when
   const mock = await mockSweep(t, routes);
   const estopFile = join(mock.options.stateFile, '..', 'estop');
   const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', estopFile, automationCheck: false,
-    taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+    taskHygieneCheck: false, staleLockRelease: 'off', reviewRouter: 'on', notify: async () => ({ sent: true }) });
   const assigned = Object.values(issues).filter((issue) => issue.kvLabels?.reviewer === 'hermes-cloud');
   assert.equal(assigned.length, 5);
   assert.equal(issues['rv-6'].kvLabels?.reviewer, undefined);
