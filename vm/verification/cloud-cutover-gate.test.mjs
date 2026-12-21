@@ -488,6 +488,47 @@ test("a PC claim that appears while waiting for the worker log still fails the g
   assert.match(r.stdout + r.stderr, /pcClaimsCloudAgents/);
 });
 
+test("a PC lease seen on another done probe during the log wait fails the round (Codex review on PR 326)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-tel3-"));
+  const tel = join(dir, "bridge-telemetry.jsonl");
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`, "--poll-sec", "1", "--worker-telemetry-file", tel];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  resetFixture({ exposeOrigin: false, leaseProfile: "cloud", doneAfterMs: 0 });
+  const write = () => writeFileSync(tel, [...issues.values()].map((i) => JSON.stringify({
+    ts: new Date().toISOString(), issue: i.identifier, worker: i.title.includes("openclaw") ? "openclaw-cloud" : "hermes-cloud",
+    outcome: "ok" })).join("\n") + "\n");
+  // The 2nd sidecar poll after both probes exist (the first one made while waiting for the log, when the board
+  // already shows both done) shows a PC lease on the openclaw probe; every other poll shows no leases.
+  let polls = 0;
+  activeLeaseListOverride = (ids) => {
+    if (ids.length < 2 || ++polls !== 2) return [];
+    return ids.filter((id) => issues.get(id)?.title.includes("openclaw"))
+      .map((issueId) => ({ issueId, agentSlug: "openclaw-cloud", workerProfile: "pc", lastHeartbeatAt: Date.now() }));
+  };
+  cfg.onCreate = () => setTimeout(write, 6000);
+  const r = await run(args, env);
+  activeLeaseListOverride = null; cfg.onCreate = undefined;
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /leased to the PC worker profile/);
+});
+
+test("a worker log line written after the probe deadline never counts (Codex review on PR 326)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gate-tel4-"));
+  const tel = join(dir, "bridge-telemetry.jsonl");
+  const args = ["--sidecar-status-url", `${base}/sidecar/status`, "--poll-sec", "1", "--worker-telemetry-file", tel, "--timeout-min", "0.05"];
+  const env = { PAPERCLIP_WORKER_TOKEN: WORKER_TOKEN };
+  resetFixture({ exposeOrigin: false, leaseProfile: "cloud", doneAfterMs: 0 });
+  activeLeaseOverride = () => null;
+  const write = () => writeFileSync(tel, [...issues.values()].map((i) => JSON.stringify({
+    ts: new Date().toISOString(), issue: i.identifier, worker: i.title.includes("openclaw") ? "openclaw-cloud" : "hermes-cloud",
+    outcome: "ok" })).join("\n") + "\n");
+  cfg.onCreate = () => setTimeout(write, 6000);
+  const r = await run(args, env);
+  activeLeaseOverride = null; cfg.onCreate = undefined;
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /no matching cloud worker log line/);
+});
+
 test("SIGTERM writes a partial report naming live probes", async () => {
   resetFixture({ doneAfterMs: 1e9 });
   const dir = mkdtempSync(join(tmpdir(), "gate-sig-"));

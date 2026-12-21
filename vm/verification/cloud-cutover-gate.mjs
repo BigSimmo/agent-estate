@@ -305,7 +305,9 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
 
     const deadline = now() + flags.timeoutMin * 60 * 1000;
     const pending = new Set(probes);
-    watchedProbes = pending;
+    // Every probe of the round stays watched until the round is judged: a PC lease seen on a probe after the board
+    // shows it done still disqualifies it (Codex review on PR 326).
+    watchedProbes = new Set(probes);
     while (pending.size) {
       await checkSidecar();
       for (const e of [...pending]) {
@@ -367,9 +369,9 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         // missing line is retried until the probe deadline before it counts as a fail.
         // The sidecar is re-checked on every retry and once more before the log is accepted, so a PC claim (or a
         // stale cloud poll) that appears while waiting still aborts the gate (Hermes Cloud review JOSA-1501).
-        watchedProbes = new Set([e]); // keep recording leases on this probe while we wait
         for (;;) {
           await checkSidecar();
+          if (now() > deadline) break; // a line that only appears after the deadline never counts
           try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); e.telemetryError = undefined; }
           catch (err) { e.telemetryError = redact(err.message); }
           if (telemetryCloud || now() >= deadline) break;
@@ -377,7 +379,8 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         }
         if (telemetryCloud) {
           await checkSidecar();
-          if (e.ranOnPc) telemetryCloud = false;
+          if (e.ranOnPc || now() > deadline) telemetryCloud = false;
+          if (!telemetryCloud && !e.ranOnPc) e.telemetryError = "worker log line found only at or after the probe deadline";
         }
       }
       e.checks.origin = Boolean(e.origin) || sidecarCloud || telemetryCloud;
@@ -388,6 +391,13 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
           (flags.telemetryFile ? ` and no matching cloud worker log line${e.telemetryError ? ` (${e.telemetryError})` : ""}` : ""));
       }
       e.pass = e.checks.done && e.checks.gateOk && e.checks.origin && e.checks.location !== false;
+    }
+    // One last sidecar look with every probe still watched: any non-cloud lease seen at any point fails its probe.
+    if (flags.sidecarUrl && probes.length) {
+      await checkSidecar();
+      for (const e of probes) {
+        if (e.ranOnPc && e.pass) { e.pass = false; e.checks.location = false; e.reasons.push("probe was leased to the PC worker profile"); }
+      }
     }
     for (const e of roundSeats) if (!e.pass && !e.reasons.length) e.reasons.push("probe did not pass");
     report.rounds = round;
