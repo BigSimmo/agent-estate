@@ -116,7 +116,10 @@ export function topPaths(files, config) {
   return files.filter((f) => {
     const low = f.toLowerCase();
     const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
-    return words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
+    // any guard/protect code file is top level, docs about guards are not.
+    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
+    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }

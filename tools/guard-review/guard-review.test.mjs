@@ -391,7 +391,7 @@ test('top level matches underscore names and emergency/hard-stop files', () => {
   }
 });
 test('approval enforcement is top level; a newer unreadable bot state beats an older clean one', () => {
-  for (const f of ['approval_record.py', 'hermes-pc-control/_approve-cloud.py']) {
+  for (const f of ['approval_record.py', 'hermes-pc-control/_approve-cloud.py', 'pc/protect-ward-flow.mjs', 'pc/memory-guard.mjs']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
   }
   const newerBad = { ...codexState({ when: '2026-12-21T11:00:00Z' }), body: '<!-- codex-review-state:v1 {not json} -->' };
