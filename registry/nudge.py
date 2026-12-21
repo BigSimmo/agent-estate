@@ -1,4 +1,4 @@
-"""Dry-run owner nudges for expiring registry items (JOSA-1042). Never writes unless --write-state."""
+"""Preview registry expiry nudges or apply one reviewed Paperclip operation."""
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -28,9 +28,12 @@ def build_nudges(registry, as_of, state=None):
     owners = {
         f"{category}:{item['id']}": item.get("owner")
         for category in ("credentials", "connections", "renewals") for item in registry.get(category, [])
+        if not item.get("retired")
     }
     current, nudges, unassigned = {}, [], []
     for entry in expiries:
+        if entry["id"] not in owners:
+            continue
         stage = stage_for((date.fromisoformat(entry["expiresOn"]) - as_of).days)
         if stage is None:
             continue
@@ -47,6 +50,7 @@ def build_nudges(registry, as_of, state=None):
     reassign = [
         {"key": key, "owner": raised[key]["owner"], "raisedOn": raised[key]["raisedOn"]}
         for key in current if key in raised
+        and current[key] == raised[key]["owner"]
         and (as_of - date.fromisoformat(raised[key]["raisedOn"])).days > AGE_LIMIT_DAYS
     ]
     return {
@@ -71,16 +75,32 @@ def main():
     parser.add_argument("--as-of", type=date.fromisoformat, required=True, help="date in Perth (YYYY-MM-DD)")
     parser.add_argument("--state", type=Path, help="JSON state file of nudges already raised")
     parser.add_argument("--write-state", action="store_true", help="record new nudges in the state file")
+    parser.add_argument("--journal", type=Path, help="private SQLite live journal outside this checkout")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--apply", metavar="KEY", help="create one nudge, or reassign it with --to")
+    operation.add_argument("--undo", metavar="KEY", help="reverse the last live action for this key")
+    parser.add_argument("--to", metavar="AGENT", help="replacement agent name in the local registry")
     args = parser.parse_args()
     if args.write_state and args.state is None:
         parser.error("--write-state requires --state")
+    if args.to and not args.apply:
+        parser.error("--to requires --apply")
+    if (args.apply or args.undo) and (args.journal is None or args.state or args.write_state):
+        parser.error("live operations require --journal and cannot use simulated state")
+    if args.journal and (args.state or args.write_state):
+        parser.error("--journal cannot be combined with simulated state")
     try:
+        if args.journal:
+            import nudge_live
+
+            print(json.dumps(nudge_live.run(args, build.load_registry(), build_nudges), indent=2))
+            return
         state = build.read_json(args.state) if args.state and args.state.exists() else {}
         report = build_nudges(build.load_registry(), args.as_of, state)
         if args.write_state:
             args.state.write_text(json.dumps(record(report, state, args.as_of), indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         parser.exit(1, f"nudge: {exc}\n")
 
 

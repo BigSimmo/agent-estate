@@ -1,13 +1,20 @@
-from datetime import date
+from argparse import Namespace
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
 
 import build
 import nudge
+import nudge_live
 import retired
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "nudge" / "root"
@@ -109,8 +116,92 @@ class NudgeTests(unittest.TestCase):
             self.assertTrue(state.exists())
             again = json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)
             self.assertEqual(again["nudges"], [])
-            self.assertNotIn("--apply", subprocess.run(
-                [sys.executable, "-B", script, "--help"], capture_output=True, text=True).stdout)
+            gated = subprocess.run(cmd + ["--apply", "credentials:test:14-day:2027-01-01"],
+                                   capture_output=True, text=True)
+            self.assertEqual(gated.returncode, 2)
+            self.assertIn("cannot use simulated state", gated.stderr)
+
+
+class LiveNudgeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.company, self.issue_id, self.alice, self.bob = [str(uuid4()) for _ in range(4)]
+        env = patch.dict(os.environ, {"PAPERCLIP_COMPANY_ID": self.company, "PAPERCLIP_REGISTRY_NUDGE_LIVE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        today = datetime.now(timezone(timedelta(hours=8))).date()
+        expires = (today + timedelta(days=10)).isoformat()
+        self.key = f"credentials:fake-key:14-day:{expires}"
+        self.args = Namespace(journal=Path(tmp.name) / "live.sqlite", as_of=today, apply=None, to=None, undo=None)
+        self.registry = registry(credentials=[item("fake-key", expires)], agents=[
+            {"id": "alice-example", "paperclipId": self.alice}, {"id": "bob", "paperclipId": self.bob},
+        ])
+        self.issue = None
+        self.writes = []
+        self.comments = []
+        self.lose_response = False
+
+    def request(self, method, path, body=None):
+        if method == "GET":
+            if path.endswith("/agents"):
+                return [{"id": id_, "status": "idle"} for id_ in (self.alice, self.bob)]
+            if path.endswith("/comments"):
+                return self.comments
+            if path.endswith("/live-runs"):
+                return []
+            return dict(self.issue)
+        self.writes.append((method, path, body))
+        if method == "POST":
+            self.issue = {"id": self.issue_id, "companyId": self.company, "statusVersion": 0,
+                          **{field: body[field] for field in ("title", "status", "assigneeAgentId")}}
+        else:
+            self.issue.update({field: body[field] for field in ("status", "assigneeAgentId") if field in body})
+        self.issue["statusVersion"] += 1
+        self.issue["updatedAt"] = str(self.issue["statusVersion"])
+        if self.lose_response:
+            raise RuntimeError("simulated lost response")
+        return dict(self.issue)
+
+    def invoke(self, apply=None, to=None, undo=None):
+        self.args.apply, self.args.to, self.args.undo = apply, to, undo
+        return nudge_live.run(self.args, self.registry, nudge.build_nudges, self.request)
+
+    def test_create_reassign_and_undo_with_audit(self):
+        self.assertEqual(self.invoke()["nudges"][0]["key"], self.key)
+        self.assertFalse(self.args.journal.exists())
+        with patch.dict(os.environ, {"PAPERCLIP_REGISTRY_NUDGE_LIVE": "0"}):
+            with self.assertRaisesRegex(ValueError, "LIVE=1"):
+                self.invoke(apply=self.key)
+        self.assertEqual(self.invoke(apply=self.key)["action"], "create")
+        self.assertEqual(self.issue["assigneeAgentId"], self.alice)
+        with self.assertRaisesRegex(ValueError, "new nudge"):
+            self.invoke(apply=self.key)
+        with self.assertRaisesRegex(ValueError, "reassignment"):
+            self.invoke(apply=self.key, to="bob")
+        with closing(sqlite3.connect(self.args.journal)) as db, db:
+            db.execute("UPDATE operations SET raised_on=?", ((self.args.as_of - timedelta(days=8)).isoformat(),))
+        self.comments = [{"body": "acknowledged"}]
+        with self.assertRaisesRegex(ValueError, "response"):
+            self.invoke(apply=self.key, to="bob")
+        self.comments = []
+        self.assertEqual(self.invoke(apply=self.key, to="bob")["action"], "reassign")
+        self.assertEqual(self.issue["assigneeAgentId"], self.bob)
+        self.assertEqual(self.invoke(undo=self.key)["action"], "undo-reassign")
+        self.assertEqual(self.issue["assigneeAgentId"], self.alice)
+        self.assertEqual(self.invoke(undo=self.key)["action"], "undo-create")
+        self.assertEqual(self.issue["status"], "cancelled")
+        with closing(sqlite3.connect(self.args.journal)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE after IS NOT NULL").fetchone()[0], 4)
+        self.assertEqual(len(self.writes), 4)
+
+    def test_lost_write_response_blocks_replay(self):
+        self.lose_response = True
+        with self.assertRaisesRegex(RuntimeError, "write unconfirmed"):
+            self.invoke(apply=self.key)
+        with self.assertRaisesRegex(ValueError, "unconfirmed write"):
+            self.invoke(apply=self.key)
+        self.assertEqual(len(self.writes), 1)
 
 
 if __name__ == "__main__":
