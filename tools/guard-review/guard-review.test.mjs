@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -201,6 +201,22 @@ test('guard list catches the real guard files', () => {
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
 });
+test('repo config lists workflows and CODEOWNERS as top-level prefixes and paths', () => {
+  assert.deepEqual(config.topPrefixes, ['.github/workflows/']);
+  assert.ok((config.topPaths || []).map((p) => p.toLowerCase()).includes('.github/codeowners'));
+  assert.ok((config.prefixes || []).includes('.github/workflows/'));
+  assert.ok((config.paths || []).map((p) => p.toLowerCase()).includes('.github/codeowners'));
+});
+test('workflows and CODEOWNERS are top-level; nearby GitHub files are not', () => {
+  const top = [
+    '.github/workflows/estate-checks.yml',
+    '.github/workflows/guard-review.yml',
+    '.github/CODEOWNERS',
+    '.github/codeowners',
+  ];
+  assert.deepEqual(topPaths(top, config), [...top].sort());
+  assert.deepEqual(topPaths(['.github/dependabot.yml', 'docs/workflows.md', 'docs/codeowners-notes.md'], config), []);
+});
 
 // ---- I/O paths with a fake GitHub API (synthetic) ----
 const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null, current = {} } = {}) => {
@@ -299,7 +315,9 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   const { validateConfig } = await import('./guard-review.mjs');
   for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
     { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
-    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    { paths: ['x'], words: ['guard'], scope: 'none' }, { paths: ['x'], words: ['guard'], topPaths: [1] },
+    { paths: ['x'], words: ['guard'], topPrefixes: '.github/workflows/' },
+    { paths: ['x'], words: ['guard'], topWords: 'estop' }]) {
     assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
   }
   assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
@@ -343,7 +361,7 @@ const codexState = ({ commit = HEAD, unresolved = false, status = 'completed', l
   })} -->\n`,
   author_association: 'NONE', user: { login, type }, updated_at: when,
 });
-const MID = ['docs/readme.md', '.github/workflows/estate-checks.yml', 'AGENTS.md'];
+const MID = ['docs/readme.md', 'AGENTS.md', 'pc/bridges/paperclip-review-autoclose.py'];
 test('middle level: clean Codex review of the head + self-review passes; either alone fails', () => {
   const ok = evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config });
   assert.equal(ok.state, 'success');
@@ -367,7 +385,7 @@ test('middle level: a trusted CHANGES holds even with a clean Codex review', () 
 test('top level never passes on the Codex bot; any other agent approval does; RISK: top lifts a PR', () => {
   for (const f of ['vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
     'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/scripts/deploy-sidecar.sh', 'pc/estop/stop.ps1',
-    'pc/scripts/rotate-token.mjs', 'pc/keys/a.json']) {
+    'pc/scripts/rotate-token.mjs', 'pc/keys/a.json', '.github/workflows/estate-checks.yml', '.github/CODEOWNERS']) {
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
     const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: any-agent`);
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [approve], reviews: [], config }).state, 'success', f);
@@ -383,6 +401,16 @@ test('RISK: top or a top path outside the guard list is never low risk', () => {
   assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
   for (const f of ['docs/install-notes.md', 'notes/release-plan.md']) {
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});
+test('workflow and CODEOWNERS PRs stay top level even with a clean Codex review', () => {
+  for (const f of ['.github/workflows/estate-checks.yml', '.github/workflows/x.yml', '.github/CODEOWNERS']) {
+    assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+    const r = evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config });
+    assert.match(r.description, /top level/, f);
+    const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [approve], reviews: [], config }).state, 'success', f);
   }
 });
 test('Codex state: running security review, malformed JSON and an earlier quoted clean marker do not count', () => {

@@ -38,7 +38,7 @@ export function validateConfig(config) {
   for (const key of ['paths', 'words']) {
     if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
   }
-  for (const key of ['prefixes', 'basenames', 'exemptAuthors']) {
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'topPaths', 'topPrefixes', 'topWords', 'topSegments', 'topCodeWords']) {
     if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
   }
   if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
@@ -107,19 +107,22 @@ export function selfReviewed(comments, head, author, authorAgent) {
   });
 }
 
-// Two levels (Josh, 21 Dec 2026 18:02 AWST card "Two levels"): top-level files (config topWords/topSegments, or a
-// PR marked `RISK: top`) always need an agent approval; other guard files may pass on a clean automatic Codex
-// review of the exact head plus the author's self-review.
+// Two levels (Josh, 21 Dec 2026 18:02 AWST card "Two levels"): top-level files (config topWords/topSegments/
+// topPaths/topPrefixes, or a PR marked `RISK: top`) always need an agent approval; other guard files may pass
+// on a clean automatic Codex review of the exact head plus the author's self-review.
 export function topPaths(files, config) {
   const words = (config.topWords || []).map((w) => w.toLowerCase());
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
+  const exact = new Set((config.topPaths || []).map((p) => p.toLowerCase()));
+  const prefixes = (config.topPrefixes || []).map((p) => p.toLowerCase());
   return files.filter((f) => {
     const low = f.toLowerCase();
     const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
     const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
-    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    return exact.has(low) || prefixes.some((p) => low.startsWith(p))
+      || codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
