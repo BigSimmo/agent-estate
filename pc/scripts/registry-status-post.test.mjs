@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_URL, EXIT_BUILD, EXIT_ESTOP, EXIT_HUB, EXIT_OK, EXIT_TOKEN, TIMEOUT_MS,
+  assertHubContract, buildPayload, estopPath, main, parseArgs,
+  readToken, sendBody, summariseItems,
+} from './registry-status-post.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const TOKEN = 'synthetic-secret-token-do-not-print';
+
+const sampleView = (over = {}) => ({
+  generatedAt: '2026-12-20',
+  counts: { total: 4, expiring30: 2, expiring14: 1, expired: 1, retired: 0, stale: 1 },
+  items: [
+    { id: 'agents:ok-one', kind: 'agents', owner: 'josh', expectedVersion: '1', expiresOn: null, checkedOn: '2026-12-10', stale: false },
+    { id: 'connections:warn-one', kind: 'connections', owner: 'own', expectedVersion: null, expiresOn: '2026-12-25', checkedOn: '2026-12-01', stale: false },
+    { id: 'renewals:fail-one', kind: 'renewals', owner: null, expectedVersion: null, expiresOn: '2026-12-01', checkedOn: null, stale: true },
+    { id: 'docs:stale-one', kind: 'docs', owner: 'josh', expectedVersion: null, expiresOn: null, checkedOn: null, stale: true },
+  ],
+  ...over,
+});
+
+function capture() {
+  const out = []; const errs = [];
+  return { out, errs, io: { out: (s) => out.push(String(s)), err: (s) => errs.push(String(s)) } };
+}
+
+function stubBuild(view = sampleView()) {
+  return async () => view;
+}
+
+describe('payload', () => {
+  test('matches the hub contract and includes counts, generated time, repo commit and ok/warn/fail', () => {
+    const body = buildPayload(sampleView(), { repoCommit: 'a'.repeat(40) });
+    assertHubContract(body);
+    assert.equal(body.generatedAt, '2026-12-20');
+    assert.deepEqual(body.counts, sampleView().counts);
+    assert.equal(body.items.length, 4);
+    assert.equal(body.repoCommit, 'a'.repeat(40));
+    assert.deepEqual(body.summary, { ok: 1, warn: 2, fail: 1 });
+    assert.ok(Buffer.byteLength(JSON.stringify(body), 'utf8') < 256 * 1024);
+    for (const item of body.items) {
+      assert.match(item.id, /^[a-z0-9][a-z0-9._:-]{0,99}$/);
+      assert.equal(typeof item.stale, 'boolean');
+    }
+  });
+
+  test('accepts extra top-level keys the same way the hub drops them', () => {
+    const body = { ...buildPayload(sampleView(), { repoCommit: 'b'.repeat(40) }), extra: 'drop' };
+    assert.equal(assertHubContract(body), true);
+  });
+
+  test('summariseItems counts fail before warn', () => {
+    assert.deepEqual(summariseItems(sampleView().items, '2026-12-20'), { ok: 1, warn: 2, fail: 1 });
+  });
+});
+
+describe('token lookup', () => {
+  test('reads env, then token file, then injected CredMan, and never needs a new secret name', () => {
+    assert.equal(readToken({ EDGE_HUB_TOKEN: ' abc ' }), 'abc');
+    assert.equal(readToken({ EDGE_HUB_TOKEN_FILE: 'f' }, { read: () => 'filetok\nsecond\n' }), 'filetok');
+    assert.equal(readToken({}, { credMan: () => 'credman-tok', platform: 'win32' }), 'credman-tok');
+    assert.equal(readToken({}), '');
+  });
+});
+
+describe('CLI', () => {
+  test('dry run is the default, sends nothing, and prints no token', async () => {
+    let fetched = 0;
+    const { out, errs, io } = capture();
+    const code = await main([], {
+      ...io,
+      env: { EDGE_HUB_TOKEN: TOKEN, LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl: async () => { fetched += 1; return { ok: true, status: 200 }; },
+      buildStatus: stubBuild(),
+      repoCommit: async () => 'c'.repeat(40),
+    });
+    assert.equal(code, EXIT_OK);
+    assert.equal(fetched, 0);
+    const printed = JSON.parse(out.join('\n'));
+    assert.equal(printed.generatedAt, '2026-12-20');
+    assert.equal(printed.repoCommit, 'c'.repeat(40));
+    assert.ok(printed.summary);
+    const text = [...out, ...errs].join('\n');
+    assert.ok(!text.includes(TOKEN));
+    assert.match(errs.join('\n'), /dry run/);
+  });
+
+  test('--apply posts JSON with a bearer token to the default edge URL and never prints the token', async () => {
+    const seen = [];
+    const { out, errs, io } = capture();
+    const code = await main(['--apply'], {
+      ...io,
+      env: { EDGE_HUB_TOKEN: TOKEN, LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl: async (url, init) => { seen.push({ url, init }); return { ok: true, status: 200, body: null }; },
+      buildStatus: stubBuild(),
+      repoCommit: async () => 'd'.repeat(40),
+    });
+    assert.equal(code, EXIT_OK);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, DEFAULT_URL);
+    assert.equal(seen[0].init.method, 'POST');
+    assert.equal(seen[0].init.headers.authorization, `Bearer ${TOKEN}`);
+    const posted = JSON.parse(seen[0].init.body);
+    assertHubContract(posted);
+    assert.equal(posted.repoCommit, 'd'.repeat(40));
+    assert.ok(![...out, ...errs].join('\n').includes(TOKEN));
+  });
+
+  test('token never appears in output when the hub fails or the token is missing', async () => {
+    const { out, errs, io } = capture();
+    const envBase = { LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) };
+    const fail = await main(['--apply'], {
+      ...io, env: { ...envBase, EDGE_HUB_TOKEN: TOKEN },
+      fetchImpl: async () => ({ ok: false, status: 503, body: null }),
+      buildStatus: stubBuild(), repoCommit: async () => 'e'.repeat(40), timeoutMs: 50,
+    });
+    assert.equal(fail, EXIT_HUB);
+    const missing = await main(['--apply'], {
+      ...io, env: envBase, fetchImpl: async () => { throw new Error('should not fetch'); },
+      buildStatus: stubBuild(), repoCommit: async () => 'e'.repeat(40),
+      credMan: () => '',
+    });
+    assert.equal(missing, EXIT_TOKEN);
+    const text = [...out, ...errs].join('\n');
+    assert.ok(!text.includes(TOKEN));
+    assert.ok(!/Bearer\s+\S+/.test(text));
+  });
+
+  test('ESTOP file stops execution before build and before posting', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'regstat-estop-'));
+    writeFileSync(join(root, 'ESTOP'), 'stop');
+    let built = 0; let fetched = 0;
+    const { errs, io } = capture();
+    const code = await main(['--apply'], {
+      ...io,
+      env: { HERMES_ESTOP_PATH: join(root, 'ESTOP'), EDGE_HUB_TOKEN: TOKEN },
+      fetchImpl: async () => { fetched += 1; return { ok: true, status: 200 }; },
+      buildStatus: async () => { built += 1; return sampleView(); },
+      repoCommit: async () => 'f'.repeat(40),
+    });
+    assert.equal(code, EXIT_ESTOP);
+    assert.equal(built, 0);
+    assert.equal(fetched, 0);
+    assert.match(errs.join('\n'), /ESTOP/);
+    assert.ok(!errs.join('\n').includes(TOKEN));
+  });
+
+  test('LOCALAPPDATA override finds hermes/ESTOP on any platform', async () => {
+    const local = mkdtempSync(join(tmpdir(), 'regstat-local-'));
+    mkdirSync(join(local, 'hermes'), { recursive: true });
+    writeFileSync(join(local, 'hermes', 'ESTOP'), '');
+    assert.equal(estopPath({ LOCALAPPDATA: local }), join(local, 'hermes', 'ESTOP'));
+    let fetched = 0;
+    const code = await main(['--apply'], {
+      env: { LOCALAPPDATA: local, EDGE_HUB_TOKEN: TOKEN },
+      fetchImpl: async () => { fetched += 1; return {}; },
+      buildStatus: stubBuild(),
+      out: () => {}, err: () => {},
+    });
+    assert.equal(code, EXIT_ESTOP);
+    assert.equal(fetched, 0);
+  });
+
+  test('hub timeout retries once and exits with a clear code, without leaking the token', async () => {
+    let calls = 0;
+    const { errs, io } = capture();
+    const fetchImpl = (_url, init) => new Promise((_, reject) => {
+      calls += 1;
+      init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    });
+    const code = await main(['--apply'], {
+      ...io,
+      env: { EDGE_HUB_TOKEN: TOKEN, LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl, timeoutMs: 40,
+      buildStatus: stubBuild(), repoCommit: async () => '1'.repeat(40),
+    });
+    assert.equal(code, EXIT_HUB);
+    assert.equal(calls, 2);
+    assert.match(errs.join('\n'), /attempts 2/);
+    assert.ok(!errs.join('\n').includes(TOKEN));
+    assert.equal(TIMEOUT_MS, 10_000);
+  });
+
+  test('unreachable hub retries once and exits 3', async () => {
+    let calls = 0;
+    const res = await sendBody('https://edge.joshsimpson.me/api/registry-status', { ok: true }, TOKEN, {
+      timeoutMs: 50,
+      fetchImpl: async () => { calls += 1; throw Object.assign(new Error('connect'), { name: 'TypeError' }); },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 0);
+    assert.equal(res.attempts, 2);
+    assert.equal(calls, 2);
+    assert.ok(!JSON.stringify(res).includes(TOKEN));
+  });
+
+  test('invalid view fails closed without posting', async () => {
+    let fetched = 0;
+    const code = await main(['--apply'], {
+      env: { EDGE_HUB_TOKEN: TOKEN, LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl: async () => { fetched += 1; return { ok: true, status: 200 }; },
+      buildStatus: async () => ({ generatedAt: 'nope', counts: {}, items: [] }),
+      repoCommit: async () => '2'.repeat(40),
+      out: () => {}, err: () => {},
+    });
+    assert.equal(code, EXIT_BUILD);
+    assert.equal(fetched, 0);
+  });
+
+  test('parseArgs defaults to dry run', () => {
+    assert.equal(parseArgs([]).apply, false);
+    assert.equal(parseArgs(['--apply']).apply, true);
+    assert.equal(parseArgs(['--url', 'https://example.test/x']).url, 'https://example.test/x');
+  });
+});
+
+describe('live registry build', () => {
+  test('real build.py status output becomes a hub-valid compact body under 256 KB', () => {
+    const repoRoot = join(here, '..', '..');
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    const stdout = execFileSync(py, ['-B', join(repoRoot, 'registry', 'build.py'), 'status'], {
+      cwd: repoRoot, encoding: 'utf8', timeout: 60000,
+    });
+    const view = JSON.parse(stdout);
+    const body = buildPayload(view, { repoCommit: '3'.repeat(40) });
+    assertHubContract(body);
+    assert.equal(typeof body.counts.total, 'number');
+    assert.equal(body.summary.ok + body.summary.warn + body.summary.fail, body.items.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(body), 'utf8') < 256 * 1024);
+    const committed = JSON.parse(readFileSync(join(repoRoot, 'registry', 'views', 'status.json'), 'utf8'));
+    assert.deepEqual(Object.keys(committed).sort(), ['counts', 'generatedAt', 'items']);
+  });
+});
+
+describe('installer script', () => {
+  test('registers Estate_Registry_Status_Daily at 07:40, hidden, IgnoreNew, user-level, with -Uninstall undo', () => {
+    const src = readFileSync(join(here, 'install-registry-status-task.ps1'), 'utf8');
+    assert.match(src, /Estate_Registry_Status_Daily/);
+    assert.match(src, /07:40/);
+    assert.match(src, /MultipleInstances IgnoreNew/);
+    assert.match(src, /-Hidden/);
+    assert.match(src, /New-ScheduledTaskPrincipal/);
+    assert.match(src, /\[switch\]\$Uninstall/);
+    assert.match(src, /\[switch\]\$Apply/);
+    assert.match(src, /registry-status-post\.mjs/);
+    assert.match(src, /--apply/);
+    assert.match(src, /UNDO/);
+    assert.doesNotMatch(src, /CLOUDFLARE_EDGE_HUB_TOKEN\s*=/);
+  });
+});
