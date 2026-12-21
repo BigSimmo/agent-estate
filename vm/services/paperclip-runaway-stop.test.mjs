@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -24,7 +24,7 @@ test('config defaults to report mode and rejects junk values', () => {
 
 test('usageByAgent sums token kinds and skips rows without an agent', () => {
   const m = usageByAgent([{ agentId: A, inputTokens: 10, cachedInputTokens: 5, outputTokens: 1, costCents: 250 },
-    { agentId: A, inputTokens: 4 }, { inputTokens: 999 }, { agentId: B, inputTokens: -3, outputTokens: 'x' }]);
+    { agentId: A, inputTokens: 4, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }, { inputTokens: 999 }, { agentId: B, inputTokens: -3, outputTokens: 'x' }]);
   assert.deepEqual(m.get(A), { tokens: 20, usd: 2.5, unreadable: false });
   assert.deepEqual(m.get(B), { tokens: 0, usd: 0, unreadable: true }, 'negative and non-numeric counts are unreadable, not zero');
   assert.equal(m.size, 2);
@@ -100,7 +100,9 @@ function fakePaperclip({ short, base, agentRows, pauseStatus = 200, issueStatus 
     const reply = (status, json) => ({ status, json: async () => json });
     if (u.pathname.endsWith('/costs/by-agent')) {
       const isShort = Date.parse(u.searchParams.get('to')) - Date.parse(u.searchParams.get('from')) <= 2 * HOUR;
-      return reply(200, isShort ? short : base);
+      // Real Paperclip rows carry all four counts; fill zeros unless a test strips one on purpose ({ raw: true }).
+      const full = (rows) => rows.map((r) => (r.raw ? r : { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: 0, ...r }));
+      return reply(200, full(isShort ? short : base));
     }
     if (u.pathname.endsWith('/agents')) return reply(agentsStatus, agentRows);
     if (u.pathname.endsWith('/pause')) return reply(pauseStatus, {});
@@ -272,7 +274,7 @@ test('Codex P2: ESTOP arriving mid-pass stops the remaining writes', async () =>
 });
 
 test('Codex P1 (round 3): numeric strings are read; unreadable counts never lead to a pause', async () => {
-  const m = usageByAgent([{ agentId: A, inputTokens: '1670000000', outputTokens: ' 5 ' }]);
+  const m = usageByAgent([{ agentId: A, inputTokens: '1670000000', cachedInputTokens: 0, outputTokens: ' 5 ', costCents: '0' }]);
   assert.equal(m.get(A).tokens, 1_670_000_005);
   assert.equal(m.get(A).unreadable, false);
   assert.equal(usageByAgent([{ agentId: A, inputTokens: '1.6e9' }]).get(A).unreadable, true);
@@ -343,4 +345,38 @@ test('Codex P2 (round 4): switching report to pause pauses a flagged agent insid
   assert.equal(r2.trips[0].action, 'paused');
   assert.equal(paused.calls.filter((c) => c.path.endsWith('/pause')).length, 1);
   assert.equal(paused.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
+});
+
+test('Codex P1 (round 4): a baseline row missing a count is unreadable, never zero, so it cannot cause a pause', async () => {
+  assert.equal(usageByAgent([{ agentId: A, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }]).get(A).unreadable, true);
+  assert.equal(usageByAgent([{ agentId: A, inputTokens: null, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }]).get(A).unreadable, true);
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const stripped = fakePaperclip({ short: [{ agentId: A, inputTokens: 30_000_000 }],
+    base: [{ raw: true, agentId: A, cachedInputTokens: 0, outputTokens: 0, costCents: 0 }], agentRows: ROSTER });
+  const r = await runOnce({ env, fetcher: stripped.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(stripped.calls.some((c) => c.path.endsWith('/pause')), false);
+  assert.ok(r.trips.every((t) => t.action !== 'paused'));
+  // No row for the agent at all is still read as zero use (a valid, quiet baseline).
+  assert.equal(usageByAgent([]).size, 0);
+});
+
+test('Codex P2 (round 4): a pending pause comment stays with its own alert after a newer alert replaces it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const stateFile = join(dir, 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const burst = { short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER };
+  await runOnce({ env, fetcher: fakePaperclip({ ...burst, pauseStatus: 503 }).fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  const r2 = await runOnce({ env, fetcher: fakePaperclip({ ...burst, commentStatus: 503 }).fetcher, nowMs: NOW + 5 * 60_000,
+    estop: noEstop, stateFile });
+  assert.equal(r2.trips[0].alert, 'update pending');
+  // Past the cooldown a fresh alert replaces alertIssueId; simulate that, then let the comment land.
+  const s = JSON.parse(readFileSync(stateFile, 'utf8'));
+  s.trips[A].alertIssueId = 'issue-NEW';
+  writeFileSync(stateFile, JSON.stringify(s));
+  const later = fakePaperclip({ short: [], base: [], agentRows: ROSTER });
+  await runOnce({ env, fetcher: later.fetcher, nowMs: NOW + 7 * HOUR, estop: noEstop, stateFile });
+  const comment = later.calls.find((c) => c.path.endsWith('/comments'));
+  assert.equal(comment.path, '/api/issues/issue-1/comments');
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingComment, undefined);
 });

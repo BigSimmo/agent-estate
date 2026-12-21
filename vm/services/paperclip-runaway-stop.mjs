@@ -65,7 +65,8 @@ function rowsFrom(raw) {
   return null;
 }
 
-// A count is a finite non-negative number or a plain numeric string; missing/null counts as 0. Anything else is unreadable.
+// A count is a finite non-negative number or a plain numeric string; missing/null reads as 0 here, and
+// usageByAgent marks a row with a missing count unreadable. Anything else is unreadable.
 export function readCount(v) {
   if (v === undefined || v === null) return 0;
   const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
@@ -81,9 +82,11 @@ export function usageByAgent(raw) {
   for (const r of rows) {
     const id = typeof r?.agentId === 'string' ? r.agentId : typeof r?.agent_id === 'string' ? r.agent_id : null;
     if (!id) continue;
-    const counts = [r.inputTokens, r.cachedInputTokens, r.outputTokens, r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents]
-      .map(readCount);
-    const unreadable = counts.some((c) => c === null);
+    const raw = [r.inputTokens, r.cachedInputTokens, r.outputTokens, r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents];
+    const counts = raw.map(readCount);
+    // Paperclip returns all four counts on every row, so a missing one means a changed or broken response:
+    // never read it as zero (that could shrink the usual rate and pause an agent wrongly). No row at all is still 0 use.
+    const unreadable = counts.some((c) => c === null) || raw.some((v) => v === undefined || v === null);
     const [input, cached, output, cents] = counts.map((c) => c ?? 0);
     const prev = out.get(id) ?? { tokens: 0, usd: 0, unreadable: false };
     out.set(id, { tokens: prev.tokens + input + cached + output, usd: prev.usd + cents / 100,
@@ -245,12 +248,13 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   let changed = false;
   // A pause outcome that could not be added to its alert last time is retried on its own, every pass, until it lands.
   for (const [id, rec] of Object.entries(state.trips)) {
-    if (!rec?.pendingComment || !rec.alertIssueId) continue;
+    // The pending comment carries its own issue id, so it lands on the alert it belongs to even after a newer alert.
+    if (!rec?.pendingComment || !rec.pendingCommentIssueId) continue;
     if (estop().active) break;
-    const r = await call('POST', `/api/issues/${encodeURIComponent(rec.alertIssueId)}/comments`, { body: rec.pendingComment })
+    const r = await call('POST', `/api/issues/${encodeURIComponent(rec.pendingCommentIssueId)}/comments`, { body: rec.pendingComment })
       .catch(() => ({ status: 0 }));
     if (r.status >= 200 && r.status < 300) {
-      state.trips[id] = { ...rec, pendingComment: undefined };
+      state.trips[id] = { ...rec, pendingComment: undefined, pendingCommentIssueId: undefined };
       changed = true;
     }
   }
@@ -282,8 +286,9 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
         const { description } = alertText(trip, action, cfg);
         const r = estop().active ? { status: 0 } : await call('POST',
           `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => ({ status: 0 }));
-        if (r.status >= 200 && r.status < 300) { alert = 'updated'; record.pendingComment = undefined; }
-        else { alert = 'update pending'; record.pendingComment = description; }
+        if (r.status >= 200 && r.status < 300) {
+          alert = 'updated'; record.pendingComment = undefined; record.pendingCommentIssueId = undefined;
+        } else { alert = 'update pending'; record.pendingComment = description; record.pendingCommentIssueId = trip.alertIssueId; }
       }
       state.trips[trip.id] = record;
       changed = true;
