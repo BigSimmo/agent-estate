@@ -31,7 +31,6 @@ export const DEFAULT_STATE_FILE = '/var/lib/paperclip-spend/runaway-state.json';
 export const MARKER = '[runaway-stop F128]';
 
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
-const nonNeg = (v) => (finite(v) && v > 0 ? v : 0);
 const posNum = (raw, fallback) => {
   const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -66,7 +65,15 @@ function rowsFrom(raw) {
   return null;
 }
 
-// Paperclip costs/by-agent rows -> Map(agentId -> { tokens, usd }). Rows without an agent id are ignored.
+// A count is a finite non-negative number or a plain numeric string; missing/null counts as 0. Anything else is unreadable.
+export function readCount(v) {
+  if (v === undefined || v === null) return 0;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// Paperclip costs/by-agent rows -> Map(agentId -> { tokens, usd, unreadable }). Rows without an agent id are ignored.
+// An agent with any unreadable count is marked, so it is never paused on a number we could not read.
 export function usageByAgent(raw) {
   const rows = rowsFrom(raw);
   if (!rows) throw new Error('costs response was not a list of agent rows');
@@ -74,10 +81,13 @@ export function usageByAgent(raw) {
   for (const r of rows) {
     const id = typeof r?.agentId === 'string' ? r.agentId : typeof r?.agent_id === 'string' ? r.agent_id : null;
     if (!id) continue;
-    const tokens = nonNeg(r.inputTokens) + nonNeg(r.cachedInputTokens) + nonNeg(r.outputTokens);
-    const cents = nonNeg(r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents);
-    const prev = out.get(id) ?? { tokens: 0, usd: 0 };
-    out.set(id, { tokens: prev.tokens + tokens, usd: prev.usd + cents / 100 });
+    const counts = [r.inputTokens, r.cachedInputTokens, r.outputTokens, r.costCents ?? r.spendCents ?? r.cost_cents ?? r.spend_cents]
+      .map(readCount);
+    const unreadable = counts.some((c) => c === null);
+    const [input, cached, output, cents] = counts.map((c) => c ?? 0);
+    const prev = out.get(id) ?? { tokens: 0, usd: 0, unreadable: false };
+    out.set(id, { tokens: prev.tokens + input + cached + output, usd: prev.usd + cents / 100,
+      unreadable: prev.unreadable || unreadable });
   }
   return out;
 }
@@ -104,9 +114,10 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
   const trips = [];
   for (const [id, use] of short) {
     const agent = agents.get(id) ?? { id, name: `agent ${id.slice(0, 8)}`, status: 'unknown' };
-    const name = String(agent.name ?? '').slice(0, 60);
-    if (cfg.exempt.has(id.toLowerCase()) || cfg.exempt.has(name.toLowerCase())) continue;
-    const prior = base.get(id) ?? { tokens: 0, usd: 0 };
+    const fullName = String(agent.name ?? '');
+    const name = fullName.slice(0, 60);
+    if (cfg.exempt.has(id.toLowerCase()) || cfg.exempt.has(fullName.trim().toLowerCase())) continue;
+    const prior = base.get(id) ?? { tokens: 0, usd: 0, unreadable: false };
     const created = Date.parse(agent.createdAt ?? '');
     const hours = Number.isFinite(created) ? Math.max(0, Math.min(baseHours, (shortStart - created) / HOUR)) : baseHours;
     const enough = hours >= cfg.minBaselineHours;
@@ -124,7 +135,8 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
     const retry = cooling && cfg.mode === 'pause' && RETRY_ACTIONS.has(prev?.action);
     if (cooling && !retry) continue;
     // Only an agent the roster describes in full (name and creation time) may be paused.
-    const known = agents.has(id) && Number.isFinite(created) && typeof agent.name === 'string' && agent.name !== '';
+    const known = agents.has(id) && Number.isFinite(created) && typeof agent.name === 'string' && agent.name !== '' &&
+      !use.unreadable && !prior.unreadable;
     trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd, retry, known,
       alertIssueId: retry ? prev?.alertIssueId ?? null : null,
       usualTokens: Math.round(usualTokens), usualUsd, enoughHistory: enough, by: tokenTrip ? 'tokens' : 'spend' });
@@ -146,7 +158,7 @@ export function alertText(trip, action, cfg) {
       : action === 'pause_capped'
         ? `Pause mode is on but ${cfg.maxPausesPerPass} agents were already paused this pass, so this one was only flagged.`
         : action === 'pause_unknown_agent'
-          ? 'Pause mode is on but Paperclip did not return this agent\'s details, so it was only flagged.'
+          ? 'Pause mode is on but Paperclip did not return this agent\'s details or readable usage, so it was only flagged.'
           : 'Report mode: nothing was paused.';
   const description = [
     `${MARKER} ${trip.name} used ${fmt(trip.tokens)} tokens${trip.usd > 0 ? ` (USD ${trip.usd.toFixed(2)})` : ''} in the last ${cfg.windowMinutes} minutes.`,
@@ -228,7 +240,18 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   const state = loadState(stateFile);
   const trips = decide({ short, base, baseHours: w.baseHours, agents, state, nowMs, cfg });
   const result = { ran: true, mode: cfg.mode, baseHours: Number(w.baseHours.toFixed(1)), checked: short.size, trips: [] };
-  if (!trips.length) return result;
+  let changed = false;
+  // A pause outcome that could not be added to its alert last time is retried on its own, every pass, until it lands.
+  for (const [id, rec] of Object.entries(state.trips)) {
+    if (!rec?.pendingComment || !rec.alertIssueId) continue;
+    if (estop().active) break;
+    const r = await call('POST', `/api/issues/${encodeURIComponent(rec.alertIssueId)}/comments`, { body: rec.pendingComment })
+      .catch(() => ({ status: 0 }));
+    if (r.status >= 200 && r.status < 300) {
+      state.trips[id] = { ...rec, pendingComment: undefined };
+      changed = true;
+    }
+  }
   let attempts = 0;
   for (const trip of trips) {
     // ESTOP is checked before every write, so a stop that lands mid-pass halts the rest of the pass.
@@ -252,17 +275,22 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     const record = { ...prev, at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
     if (trip.retry && trip.alertIssueId) {
       // An alert already went out this cooldown: add the outcome to it instead of filing a second one.
-      if (action === 'paused' && !estop().active) {
+      let alert = 'already sent';
+      if (action === 'paused') {
         const { description } = alertText(trip, action, cfg);
-        await call('POST', `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => null);
+        const r = estop().active ? { status: 0 } : await call('POST',
+          `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => ({ status: 0 }));
+        if (r.status >= 200 && r.status < 300) { alert = 'updated'; record.pendingComment = undefined; }
+        else { alert = 'update pending'; record.pendingComment = description; }
       }
       state.trips[trip.id] = record;
-      result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action,
-        alert: action === 'paused' ? 'updated' : 'already sent' });
+      changed = true;
+      result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action, alert });
       continue;
     }
     if (estop().active) {
       state.trips[trip.id] = record;
+      changed = true;
       result.trips.push({ agent: trip.name, tokens: trip.tokens, action, alert: 'estop_hold' });
       break;
     }
@@ -277,10 +305,12 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       record.alertIssueId = typeof alert.json?.id === 'string' ? alert.json.id : null;
     }
     state.trips[trip.id] = record;
+    changed = true;
     result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action,
       alert: delivered ? alert.json?.identifier ?? 'created' : `failed ${alert.status}` });
   }
-  saveState(stateFile, state);
+  // Nothing done (for example ESTOP before the first write): leave the state file untouched.
+  if (changed) saveState(stateFile, state);
   return result;
 }
 

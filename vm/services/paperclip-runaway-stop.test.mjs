@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -25,8 +25,8 @@ test('config defaults to report mode and rejects junk values', () => {
 test('usageByAgent sums token kinds and skips rows without an agent', () => {
   const m = usageByAgent([{ agentId: A, inputTokens: 10, cachedInputTokens: 5, outputTokens: 1, costCents: 250 },
     { agentId: A, inputTokens: 4 }, { inputTokens: 999 }, { agentId: B, inputTokens: -3, outputTokens: 'x' }]);
-  assert.deepEqual(m.get(A), { tokens: 20, usd: 2.5 });
-  assert.deepEqual(m.get(B), { tokens: 0, usd: 0 });
+  assert.deepEqual(m.get(A), { tokens: 20, usd: 2.5, unreadable: false });
+  assert.deepEqual(m.get(B), { tokens: 0, usd: 0, unreadable: true }, 'negative and non-numeric counts are unreadable, not zero');
   assert.equal(m.size, 2);
   assert.throws(() => usageByAgent({ nope: 1 }), /not a list/);
 });
@@ -91,7 +91,7 @@ test('alert text gives numbers, what happened and the undo, without prompt text'
   assert.match(alertText(trip, 'flagged', cfg()).description, /Report mode: nothing was paused/);
 });
 
-function fakePaperclip({ short, base, agentRows, pauseStatus = 200, issueStatus = 201, agentsStatus = 200 }) {
+function fakePaperclip({ short, base, agentRows, pauseStatus = 200, issueStatus = 201, agentsStatus = 200, commentStatus = 201 }) {
   const calls = [];
   const fetcher = async (url, init = {}) => {
     const u = new URL(url);
@@ -104,7 +104,7 @@ function fakePaperclip({ short, base, agentRows, pauseStatus = 200, issueStatus 
     }
     if (u.pathname.endsWith('/agents')) return reply(agentsStatus, agentRows);
     if (u.pathname.endsWith('/pause')) return reply(pauseStatus, {});
-    if (u.pathname.endsWith('/comments')) return reply(201, {});
+    if (u.pathname.endsWith('/comments')) return reply(commentStatus, {});
     if (u.pathname.endsWith('/issues')) return reply(issueStatus, { id: 'issue-1', identifier: 'JOSA-9999' });
     return reply(404, {});
   };
@@ -269,4 +269,63 @@ test('Codex P2: ESTOP arriving mid-pass stops the remaining writes', async () =>
   assert.equal(fake.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no alert after the stop');
   assert.equal(r.trips.length, 1);
   assert.equal(r.trips[0].alert, 'estop_hold');
+});
+
+test('Codex P1 (round 3): numeric strings are read; unreadable counts never lead to a pause', async () => {
+  const m = usageByAgent([{ agentId: A, inputTokens: '1670000000', outputTokens: ' 5 ' }]);
+  assert.equal(m.get(A).tokens, 1_670_000_005);
+  assert.equal(m.get(A).unreadable, false);
+  assert.equal(usageByAgent([{ agentId: A, inputTokens: '1.6e9' }]).get(A).unreadable, true);
+  assert.equal(usageByAgent([{ agentId: A, inputTokens: { n: 1 } }]).get(A).unreadable, true);
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [{ agentId: A, inputTokens: 'lots' }], agentRows: ROSTER });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(r.trips[0].action, 'pause_unknown_agent');
+  assert.equal(fake.calls.some((c) => c.path.endsWith('/pause')), false);
+  // A string baseline is honoured: 1.67B over 167 h is 10M/h usual, so 30M is under 4x and does not trip.
+  const ok = fakePaperclip({ short: [{ agentId: A, inputTokens: 30_000_000 }], base: [{ agentId: A, inputTokens: '1670000000' }], agentRows: ROSTER });
+  const r2 = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: ok.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(r2.trips.length, 0);
+});
+
+test('Codex P1 (round 3): exemptions match the full roster name, not the 60-character label', () => {
+  const long = 'a'.repeat(61);
+  const roster = new Map([[A, { id: A, name: long, status: 'idle', createdAt: OLD }]]);
+  assert.deepEqual(decide({ short: new Map([[A, use(90_000_000)]]), base: new Map(), baseHours: 167, agents: roster,
+    state: { trips: {} }, nowMs: NOW, cfg: cfg({ PAPERCLIP_RUNAWAY_EXEMPT: long.toUpperCase() }) }), []);
+});
+
+test('Codex P2 (round 3): ESTOP before the first write leaves no state file; mid-pass saves only what was done', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const before = join(dir, 'before.json');
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
+  await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: () => ({ active: true }), stateFile: before });
+  assert.equal(existsSync(before), false);
+  let checks = 0;
+  const mid = join(dir, 'mid.json');
+  const two = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }, { agentId: B, inputTokens: 80_000_000 }], base: [], agentRows: ROSTER });
+  await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: two.fetcher, nowMs: NOW, estop: () => ({ active: ++checks > 1 }), stateFile: mid });
+  const saved = JSON.parse(readFileSync(mid, 'utf8')).trips;
+  assert.deepEqual(Object.keys(saved), [A]);
+  assert.equal(saved[A].action, 'paused');
+  assert.equal(saved[A].alertedAt, undefined, 'alert not sent, so it will be retried after the stop');
+});
+
+test('Codex P2 (round 3): a failed update comment is kept and retried on later passes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const stateFile = join(dir, 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const first = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, pauseStatus: 503 });
+  await runOnce({ env, fetcher: first.fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  const pausesNoComment = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, commentStatus: 503 });
+  const r2 = await runOnce({ env, fetcher: pausesNoComment.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r2.trips[0].alert, 'update pending');
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingComment);
+  // Next pass: the agent now shows paused and is cooling, so no trip, but the pending comment is still delivered.
+  const later = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [],
+    agentRows: [{ id: A, name: 'codex', status: 'paused', createdAt: OLD }] });
+  await runOnce({ env, fetcher: later.fetcher, nowMs: NOW + 10 * 60_000, estop: noEstop, stateFile });
+  assert.equal(later.calls.filter((c) => c.path === '/api/issues/issue-1/comments').length, 1);
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingComment, undefined);
 });
