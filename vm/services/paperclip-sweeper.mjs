@@ -1544,8 +1544,11 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
       let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
       if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id))) {
-        if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null; }
-        candidates = rota.filter((a) => !authors.has(a.id) && a.id !== current?.id && (dry || !askedNow().has(a.id)));
+        // A new round forgets every earlier ask, so each non-author (the current reviewer too, last) gets a fresh request;
+        // with only one non-author reviewer in the rota, that reviewer is re-asked instead of being stuck on no_answer.
+        if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = []; entry.acceptedBy = null; entry.reportedAt = null; }
+        candidates = rota.filter((a) => !authors.has(a.id))
+          .sort((a, b) => Number(a.id === current?.id) - Number(b.id === current?.id));
         rr.skipped.push({ issueId: issue.id, reason: 'new_round' });
       }
       let placed = false;

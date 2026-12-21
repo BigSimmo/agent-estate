@@ -3316,6 +3316,19 @@ test('review router report mode: the whole sweep never moves a "needs a reviewer
   assert.equal(on.issue().status, 'in_review', 'with the router on the block is moved into review');
 });
 
+test('review router: with one non-author reviewer in the rota, a new round re-asks that reviewer', async (t) => {
+  const m = await routerSweep(t, { routerOptions: { reviewRota: 'codex,hermes-cloud' } });
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  const first = m.patches().length;
+  await m.sweep(31 * RR_MIN);
+  await m.sweep(3 * 60 * RR_MIN);
+  assert.equal(m.patches().length, first, 'no re-ask inside the round');
+  await m.sweep(6 * 60 * RR_MIN + RR_MIN);
+  assert.equal(m.patches().length, first + 1, 'the same reviewer gets a fresh request in the new round');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+});
+
 test('review router: ESTOP blocks every write', async (t) => {
   const m = await routerSweep(t);
   writeFileSync(m.estopFile, 'ESTOP');
