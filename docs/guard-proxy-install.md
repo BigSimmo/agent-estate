@@ -1,7 +1,9 @@
 # Guard proxy: install, check, undo
 
 Use this for every change to `vm/services/paperclip-guard-proxy.mjs` or a file it imports (`paperclip-phi.mjs`,
-`paperclip-ops-common.mjs`, `paperclip-me-cache.mjs`, `vendor/`).
+`paperclip-ops-common.mjs`, `paperclip-me-cache.mjs`, `paperclip-upload-scan.mjs`, `vendor/`). Install every imported
+file the change needs before the restart: the proxy will not start if one is missing. Before restarting, check the
+staged copy loads: `node -e "import('/opt/paperclip/services/paperclip-guard-proxy.mjs')"` must exit without an error.
 
 On 20 December 2026 a new body check refused Claude's sign-in renewals and the web login. Nobody noticed until saved
 sign-ins ran out about three hours later. The sign-in check below shows that straight away.

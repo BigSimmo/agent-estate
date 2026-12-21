@@ -116,7 +116,10 @@ for (const [label, fields, code] of [
   });
 }
 
-for (const phase of ['register', 'poll', 'cancel']) {
+const stalledPhases = ['register', 'poll', 'cancel'];
+if (process.platform !== 'win32') stalledPhases.push('signal-cancel');
+
+for (const phase of stalledPhases) {
   test(`shim bounds stalled ${phase} response bodies`, async () => {
     let child;
     let registrations = 0;
@@ -126,10 +129,15 @@ for (const phase of ['register', 'poll', 'cancel']) {
       else if (req.method === 'POST') {
         registrations++;
         if (phase !== 'register') return queued(res);
-      } else if (phase === 'cancel') child.kill('SIGTERM');
+      } else if (phase === 'cancel') {
+        // A definitive poll failure enters cancellation on Windows and POSIX.
+        return res.writeHead(403).end('{}');
+      } else if (phase === 'signal-cancel') {
+        child.kill('SIGTERM');
+      }
       res.writeHead(200).write('{');
     }, (proc) => { child = proc; }, 300);
-    assert.equal(code, phase === 'cancel' ? 143 : 4);
+    assert.equal(code, phase === 'signal-cancel' ? 143 : 4);
     assert.equal(registrations, 1);
     assert.equal(cancellations, 1);
   });
