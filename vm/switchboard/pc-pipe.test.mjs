@@ -54,11 +54,64 @@ test('READY and a following frame in one chunk reach the desktop listener', with
   const pending = bridgeDial(input, output)({ version: 1 });
   const wire = Buffer.from('READY\n{"text":"✨"}\n');
   input.write(wire.subarray(0, wire.length - 5));
+  await turn();
   input.write(wire.subarray(wire.length - 5));
   const desktop = await pending;
   const first = await new Promise(resolve => desktop.addEventListener('message', event => resolve(event.data), { once: true }));
   assert.equal(first, '{"text":"✨"}');
   desktop.close();
+});
+
+test('desktop closes on malformed and oversize frames split across chunks', within, async () => {
+  for (const [head, tail] of [
+    [Buffer.concat([Buffer.from('{"text":"'), Buffer.from([0xe2, 0x9c])]), Buffer.from([0x28])],
+    ['{"value":', '}\n'],
+    [' '.repeat(16_384), ' '.repeat(16_385)],
+  ]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const pending = bridgeDial(input, output)({ version: 1 });
+    input.write('READY\n');
+    const desktop = await pending;
+    const closed = new Promise(resolve => desktop.addEventListener('close', resolve, { once: true }));
+    let errors = 0;
+    desktop.addEventListener('error', () => errors++);
+    desktop.addEventListener('message', () => assert.fail('invalid data was forwarded'));
+    input.write(head);
+    await turn();
+    assert.equal(desktop.readyState, 1);
+    input.write(tail);
+    await closed;
+    assert.equal(errors, 1);
+    assert.equal(desktop.readyState, 3);
+  }
+});
+
+test('relay closes a socket that resolves after abort without sending READY', within, async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks = [];
+  output.on('data', chunk => chunks.push(chunk));
+  const gateway = new Socket();
+  const parent = new AbortController();
+  let connect;
+  const pending = new Promise(resolve => { connect = resolve; });
+  let dialSignal;
+  const relay = runRelay(input, output, ({ signal }) => {
+    dialSignal = signal;
+    return pending;
+  }, parent.signal);
+  await turn();
+  assert(dialSignal);
+  parent.abort();
+  await relay;
+  assert(dialSignal.aborted);
+
+  const closed = new Promise(resolve => gateway.addEventListener('close', resolve, { once: true }));
+  connect(gateway);
+  await closed;
+  assert.equal(gateway.readyState, 3);
+  assert.deepEqual(chunks, []);
 });
 
 test('desktop rejects a missing or invalid handshake and closes malformed frames', within, async () => {
