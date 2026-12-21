@@ -106,11 +106,15 @@ export function assignmentEvidencePlan(issue, runId = issue?.checkoutRunId ?? is
 }
 
 function parseProof(line, checkoutAt) {
-  if (!PROOF_LINE.test(line) || /\[PROOF\]/i.test(line.replace(PROOF_LINE, ''))) return;
+  if (line.length > 4000 || !PROOF_LINE.test(line) || /\[PROOF\]/i.test(line.replace(PROOF_LINE, ''))) return;
   // Parse the command before the fields, so a flag or quoted filename cannot
   // manufacture a successful exit, a timestamp or a criterion.
-  const parsed = line.trim().match(/^\[PROOF\]\s+command\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^"']+?))\s+((?:exit_code|verified_at)\s*=.+)$/i);
-  if (!parsed) return;
+  // An unquoted executable may have balanced quoted arguments. Keep quotes
+  // out of the executable token so transport names cannot be disguised.
+  const parsed = line.trim().match(/^\[PROOF\]\s+command\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|[^"'\r\n])+?)?))\s+((?:exit_code|verified_at)\s*=.+)$/i);
+  // The composite form does not interpret shell escapes. A quote preceded by
+  // a backslash could be literal instead of separating an argument from proof.
+  if (!parsed || (/["']/.test(parsed[3] ?? '') && /\\(?:["']|\s*$)/.test(parsed[3]))) return;
   const command = (parsed[1] ?? parsed[2] ?? parsed[3]).trim().replace(/\s+/g, ' ');
   const executable = command.split(' ')[0].split(/[/\\]/).at(-1);
   if (!executable || executable === '...' || /\b(?:command|scope|exit_code|verified_at|criterion|assignment_sha256|reply_sha256|pr_merged_url)\s*=/i.test(command)) return;
