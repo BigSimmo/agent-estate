@@ -544,3 +544,18 @@ test('an agent already paused when it trips is reported as seen paused, not as p
   assert.match(d, /shows this agent as paused/);
   assert.doesNotMatch(d, /Paperclip paused this agent/);
 });
+
+test('Codex bot P2 (round 7): an ambiguous retried pause is added to the existing alert', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const burst = [{ agentId: A, inputTokens: 90_000_000 }];
+  const report = fakePaperclip({ short: burst, base: [], agentRows: ROSTER });
+  assert.equal((await runOnce({ env: ENV, fetcher: report.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'flagged');
+  const unclear = fakePaperclip({ short: burst, base: [], agentRows: ROSTER, pauseStatus: 503 });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: unclear.fetcher, nowMs: NOW + 5 * 60_000,
+    estop: noEstop, stateFile });
+  assert.equal(r.trips[0].action, 'pause_failed');
+  assert.equal(r.trips[0].alert, 'updated');
+  assert.equal(unclear.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
+  assert.match(unclear.calls.find((c) => c.path === '/api/issues/issue-1/comments').body.body, /no clear reply/);
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pausedAt);
+});

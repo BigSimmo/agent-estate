@@ -340,7 +340,8 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (trip.retry && trip.alertIssueId) {
       // An alert already went out this cooldown: add the outcome to it instead of filing a second one.
       let alert = 'already sent';
-      if (action === 'paused') {
+      // A pause, or one with no clear reply (which may have landed and now holds the cooldown), is added to the alert.
+      if (action === 'paused' || action === 'pause_failed') {
         const { description } = alertText(trip, textAction, cfg);
         const r = estop().active ? { status: 0 } : await call('POST',
           `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => ({ status: 0 }));
