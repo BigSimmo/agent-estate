@@ -1,8 +1,21 @@
 # Hub emergency stop relay
 
-The cloud hub (`https://edge.joshsimpson.me`) has a global emergency stop. This small service makes the Paperclip VM obey it. Every 60 seconds it reads `GET https://edge.joshsimpson.me/api/estop/state` (public, read-only, no credentials sent; the older `/api/estop` needs auth, so the relay would always be refused there) and mirrors the answer onto the VM's own stop marker, `/var/lib/paperclip-control/ESTOP`.
+Every 60 seconds the Paperclip VM reads `GET https://edge.joshsimpson.me/api/estop/state` (public, no credentials) and mirrors the global emergency stop onto `/var/lib/paperclip-control/ESTOP`. This remains the only poll until the authenticated read below is configured.
 
-This is a pull relay. It does not add a push endpoint, and it does not need a stored secret on the VM.
+## Individual stops
+
+Use the relay's dedicated environment file for the following bindings. Keep credentials out of source control, command lines and logs. Never load the full Paperclip environment.
+
+- `EDGE_HUB_TOKEN_FILE` enables the second poll. Point it at an existing protected, service-readable hub bearer file (mode 0600). Only `GET https://edge.joshsimpson.me/api/estop` receives that credential. URL overrides apply only to the public request. A check-in key cannot read this endpoint.
+- `PAPERCLIP_COMPANY_ID` and `PAPERCLIP_API_KEY` identify the company and an existing operator agent authorised to pause through the guard. Keep the operator credential separate from the hub bearer. The relay needs no board key. Verify the operator can read the roster and the existing guard allows the pause before relying on this route.
+
+The relay reads `agent_stops.agents[].agent`. With a nonempty list it reads `GET /api/companies/<company>/agents` on the local guard (`127.0.0.1:3101`). Supply an exact Paperclip ID or a unique display-name slug. Names ignore case and treat spaces, dots, underscores and hyphens as equivalent separators (`Codex Cloud` becomes `codex-cloud`). Use the exact Paperclip ID for irregular aliases such as `joshmail` for `Hermes Mail`. Any collision, including a name shadowing another ID, is refused.
+
+A matching agent already paused needs no write. Otherwise the relay sends one `POST /api/agents/<id>/pause` per target through that guard. Paperclip pauses can cancel running jobs and prevent new handouts. The next poll checks the roster again, including after a lost reply. A dry run only reads and reports the number planned.
+
+Only Josh can lift the individual hub stop and resume the agent in Paperclip. An empty list, expiry of a global stop or disabling the timer never resumes an agent. An unresolved name, missing local configuration or refused pause fails the run visibly. Other valid targets still get their pauses. The guard blocks writes during global ESTOP. If the global stop clears while a target still needs pausing, the relay holds its marker and reports `agent_pause_held_by_estop`. Josh must resolve the overlap before the relay can clear it. No guard is bypassed.
+
+Either fresh endpoint can impose a global stop. A missing, malformed or corrupt agent listing in a fresh authenticated response stops everyone immediately. An unavailable or stale authenticated response prevents a clear, fails the run and counts towards the optional outage timer when the public response does not already require a stop. A valid individual stop still applies if the public read fails.
 
 ## What it does
 
@@ -11,7 +24,7 @@ This is a pull relay. It does not add a push endpoint, and it does not need a st
 - A stop already active from someone else is never overwritten or relabelled (re-checked just before the write). An expired local marker is inert and does not block a hub stop.
 - A stop the relay already mirrored is rewritten only to strengthen it (the hub extended the expiry or made it permanent).
 - If the hub stops but the marker cannot be written (permissions, full disk), the run prints an `ERROR` line and exits 1, so `systemctl status` and the journal show a failure.
-- Hub unreachable, slow (10 s timeout), not 200, not JSON, missing fields, or a stale `server_time`: touches nothing and exits 0, unless the optional fail-closed setting below is on. It prints one line per run and never prints response bodies.
+- If the public read is unavailable (10 s timeout, non-200, invalid JSON, missing fields or stale timestamp), it cannot clear a marker. Public-only failures exit 0 unless a required stop write fails. No response bodies are printed.
 - `server_time` must parse and must sit within 120 seconds of the VM clock (`PAPERCLIP_HUB_ESTOP_MAX_SKEW_SEC`, default 120). A missing, invalid, stale, or future timestamp is treated as unavailable, so a replayed or cached answer cannot apply or clear a stop.
 - After 5 consecutive failed polls (`PAPERCLIP_HUB_ESTOP_FAIL_ALERT_AFTER`, default 5) the run prints one `WARNING HUB_UNREACHABLE` line. Later failed polls stay quiet until a good hub answer resets the counter. The count lives in `/var/lib/paperclip-control/hub-estop-relay.state` (same directory as the marker; no secret).
 - Optional fail-closed is **off by default**. Set `PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN` to a positive number of minutes only if you want the VM to write ESTOP after that long with no usable hub answer. The marker uses `by: "hub-relay"` and reason `hub-unreachable`, so a later good `stopped: false` / `corrupt: false` answer can clear it. A local stop is never overwritten. Leave this unset so a hub outage does not freeze every agent.

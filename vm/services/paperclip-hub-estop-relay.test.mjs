@@ -3,6 +3,7 @@ import test from 'node:test';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, checkServerTime, decideRelay, readMarker, readRelayState, relayOnce, relaySettings, relayStateFile, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
 import { readEstop } from './paperclip-ops-common.mjs';
 
@@ -20,6 +21,7 @@ function tmp(t) {
 }
 const jsonResponse = (body, status = 200) => async () => ({ status, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) });
 const run = (file, fetchImpl, extra = {}) => relayOnce({ env: {}, file, nowMs: NOW, fetchImpl, ...extra });
+const script = fileURLToPath(new URL('./paperclip-hub-estop-relay.mjs', import.meta.url));
 
 test('decide: a hub stop is mirrored', () => {
   const d = decideRelay({ hub: stoppedHub, marker: none, nowMs: NOW });
@@ -229,8 +231,8 @@ test('relay script exits 1 with a distinct ERROR line when the stop cannot be wr
   const loader = join(dir, 'fake-fetch.mjs');
   const liveStopped = { ...stoppedHub, server_time: new Date().toISOString() };
   writeFileSync(loader, `globalThis.fetch = async () => ({ status: 200, headers: new Map(), text: async () => ${JSON.stringify(JSON.stringify(liveStopped))} });\n`);
-  const res = spawnSync(process.execPath, ['--import', loader, new URL('./paperclip-hub-estop-relay.mjs', import.meta.url).pathname],
-    { env: { ...process.env, PAPERCLIP_ESTOP_FILE: join(dir, 'blocker', 'ESTOP') }, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, script],
+    { env: { PAPERCLIP_ESTOP_FILE: join(dir, 'blocker', 'ESTOP') }, encoding: 'utf8' });
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.match(res.stderr, /ERROR hub says stopped/);
 });
@@ -352,11 +354,10 @@ test('relay script logs HUB_UNREACHABLE once after the default five failed polls
   const { dir, file } = tmp(t);
   const loader = join(dir, 'fake-fetch-down.mjs');
   writeFileSync(loader, 'globalThis.fetch = async () => { throw new Error("down"); };\n');
-  const script = new URL('./paperclip-hub-estop-relay.mjs', import.meta.url).pathname;
-  const env = { ...process.env, PAPERCLIP_ESTOP_FILE: file };
+  const env = { PAPERCLIP_ESTOP_FILE: file };
   const outputs = [];
   for (let i = 0; i < 6; i++) {
-    const res = spawnSync(process.execPath, ['--import', loader, script], { env, encoding: 'utf8' });
+    const res = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, script], { env, encoding: 'utf8' });
     assert.equal(res.status, 0, res.stdout + res.stderr);
     outputs.push(res.stderr);
   }
@@ -389,4 +390,137 @@ test('run: fail-closed leaves a permanent hub-relay stop alone', async (t) => {
   const r = await relayOnce({ env, file, nowMs: NOW + 60_000, fetchImpl: down });
   assert.deepEqual([r.action, r.reason], ['none', 'already_mirrored']);
   assert.equal(readFileSync(file, 'utf8'), perm);
+});
+
+function agentFixture(t) {
+  const { dir, file } = tmp(t);
+  const env = { EDGE_HUB_TOKEN_FILE: join(dir, 'synthetic'), PAPERCLIP_API_KEY: 'local-test', PAPERCLIP_COMPANY_ID: 'company' };
+  writeFileSync(env.EDGE_HUB_TOKEN_FILE, 'hub-test\n');
+  const f = {
+    env, file, calls: [], public: clearHub, status: 200, pauseStatus: 200,
+    full: { ...clearHub, agent_stops: { ok: true, corrupt: false, agents: [{ agent: 'alpha' }] } },
+    roster: [{ id: 'id-1', name: 'alpha', status: 'running' }, { id: 'id-2', name: 'beta', status: 'idle' }],
+  };
+  f.poll = (extra = {}) => run(file, async (url, init) => {
+    f.calls.push([init.method, String(url), init.headers.authorization, init.redirect]);
+    if (String(url) === 'https://edge.joshsimpson.me/api/estop') return jsonResponse(f.full, f.status)();
+    if (init.method === 'POST') return { status: f.pauseStatus };
+    if (String(url).startsWith('http://127.0.0.1:3101/')) return { status: 200, json: async () => f.roster };
+    return jsonResponse(f.public)();
+  }, { env, ...extra });
+  return f;
+}
+
+test('agent stops: unique matches only, separated credentials, repeated polls and removals never resume', async t => {
+  const f = agentFixture(t);
+  f.env.PAPERCLIP_HUB_ESTOP_ALLOW_HOST = 'other.example';
+  f.env.PAPERCLIP_HUB_ESTOP_URL = 'https://other.example/public';
+  f.full.agent_stops.agents.push({ agent: 'id-1' }, { agent: 'alpha' });
+  assert.equal((await f.poll()).agents.paused, 1);
+  assert.deepEqual(f.calls, [
+    ['GET', 'https://other.example/public', undefined, 'manual'],
+    ['GET', 'https://edge.joshsimpson.me/api/estop', 'Bearer hub-test', 'manual'],
+    ['GET', 'http://127.0.0.1:3101/api/companies/company/agents', 'Bearer local-test', 'error'],
+    ['POST', 'http://127.0.0.1:3101/api/agents/id-1/pause', 'Bearer local-test', 'error'],
+  ]);
+  f.roster[0].status = 'paused';
+  assert.equal((await f.poll()).agents.paused, 0);
+  f.full.agent_stops.agents = [];
+  await f.poll();
+  assert.equal(f.calls.filter(([method]) => method !== 'GET').length, 1);
+  assert.equal(existsSync(f.file), false);
+});
+
+test('agent stops: tracked display names accept hub slugs, but collisions never select a target', async t => {
+  const f = agentFixture(t);
+  f.full.agent_stops.agents = [{ agent: 'codex-cloud' }, { agent: 'claude-ai' }];
+  f.roster[0].name = 'Codex Cloud';
+  f.roster[1].name = 'Claude.ai';
+  assert.equal((await f.poll()).agents.paused, 2);
+  f.roster[1].name = 'Codex_Cloud';
+  f.full.agent_stops.agents = [{ agent: 'codex-cloud' }];
+  assert.equal((await f.poll()).agents.error, 'agent_unresolved');
+  f.roster[1].id = 'codex-cloud';
+  f.roster[1].name = 'other';
+  assert.equal((await f.poll()).agents.error, 'agent_unresolved');
+  assert.equal(f.calls.filter(([method]) => method === 'POST').length, 2);
+});
+
+test('agent stops: dry run, ambiguous or unsafe targets, and refused pauses', async t => {
+  const f = agentFixture(t);
+  assert.equal((await f.poll({ dryRun: true })).agents.planned, 1);
+  f.roster[1].name = 'alpha';
+  assert.equal((await f.poll()).agents.error, 'agent_unresolved');
+  f.roster.pop();
+  f.roster[0].id = '../bad';
+  assert.equal((await f.poll()).agents.error, 'agent_unresolved');
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+  f.roster[0].id = 'id-1';
+  f.pauseStatus = 403;
+  const r = await f.poll();
+  assert.equal(r.agents.error, 'agent_pause_failed');
+  assert.equal(r.failed, true);
+  assert.equal(existsSync(f.file), false);
+});
+
+test('agent stops: either global stop wins, corrupt listings block everyone, local ownership survives', async t => {
+  const f = agentFixture(t);
+  f.public = stoppedHub;
+  f.status = 401;
+  assert.equal((await f.poll()).action, 'stop');
+  f.public = clearHub;
+  f.status = 200;
+  f.full.stopped = true;
+  assert.equal((await f.poll()).reason, 'already_mirrored');
+  f.full.stopped = false;
+  f.full.agent_stops.agents = [{ agent: '../bad' }];
+  assert.equal((await f.poll()).reason, 'already_mirrored');
+  f.full.agent_stops = { ok: false, corrupt: true, agents: [] };
+  assert.equal((await f.poll()).reason, 'already_mirrored');
+  writeFileSync(f.file, JSON.stringify({ by: 'josh' }));
+  assert.equal((await f.poll()).reason, 'local_stop_present');
+  assert.equal(readMarker(f.file).by, 'josh');
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+});
+
+test('agent stops: guard hold keeps the relay marker until all remaining targets are paused', async t => {
+  const f = agentFixture(t);
+  f.public = stoppedHub;
+  await f.poll();
+  f.public = clearHub;
+  assert.equal((await f.poll()).reason, 'agent_pause_held_by_estop');
+  assert.equal(readEstop(f.file).active, true);
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+  f.roster[0].status = 'paused';
+  assert.equal((await f.poll()).action, 'clear');
+});
+
+test('agent stops: private poll outages count toward the optional ten minutes and stale data cannot clear', async t => {
+  const f = agentFixture(t);
+  f.env.PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN = '10';
+  f.status = 401;
+  assert.equal((await f.poll()).reason, 'agent_http_401');
+  f.public = { ...clearHub, server_time: new Date(NOW + 600_000).toISOString() };
+  assert.equal((await f.poll({ nowMs: NOW + 599_999 })).action, 'none');
+  assert.equal((await f.poll({ nowMs: NOW + 600_000 })).action, 'stop');
+  f.status = 200;
+  assert.equal((await f.poll({ nowMs: NOW + 600_000 })).agents.error, 'agent_server_time_stale');
+  assert.equal(readEstop(f.file).active, true);
+  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+});
+
+test('agent stops: neither endpoint can shorten the other stop or clear with a missing credential', async t => {
+  const f = agentFixture(t);
+  f.public = { ...stoppedHub, effective_expiry: '2098-01-01T00:00:00Z' };
+  f.full.stopped = true;
+  f.full.effective_expiry = '2099-01-01T00:00:00Z';
+  await f.poll();
+  assert.equal(readMarker(f.file).expiresMs, Date.parse(f.full.effective_expiry));
+  f.public = stoppedHub;
+  await f.poll();
+  assert.equal(readMarker(f.file).expiresMs, null);
+  f.public = clearHub;
+  f.env.EDGE_HUB_TOKEN_FILE = '';
+  assert.equal((await f.poll()).agents.error, 'agent_token_unavailable');
+  assert.equal(readMarker(f.file).active, true);
 });

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Pull relay: mirrors the cloud hub's global emergency stop onto this VM's ESTOP marker.
+// Pull relay: mirrors the global emergency stop and, with EDGE_HUB_TOKEN_FILE, pauses named Paperclip agents.
 // Run by paperclip-hub-estop-relay.timer every 60 s. The hub endpoint (GET /api/estop/state) is public and read-only; no credentials are sent. Body: {stopped, corrupt, effective_expiry, server_time}; the stop reason is never read.
 //  - Hub stopped (or its state is corrupt): write the local marker with by="hub-relay" (writeEstop never weakens a stop).
 //  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept).
-//  - Anything unclear (network error, non-200, bad JSON, missing fields, stale server_time, unreadable marker): change nothing, exit 0.
+//  - An unavailable read never authorises a clear. A corrupt authenticated listing stops everyone.
 //  - A hub stop that could not be written (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
 //  - After N consecutive failed polls (default 5) log one WARNING HUB_UNREACHABLE line; later failed polls stay quiet until a good answer.
 //  - Optional, off by default: after M minutes of consecutive hub unreachability, write ESTOP (fail closed). A hub outage never freezes agents unless that setting is on.
@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { estopFile, readEstop, writeEstop } from './paperclip-ops-common.mjs';
 
 export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop/state';
+const AGENT_STOP_URL = 'https://edge.joshsimpson.me/api/estop';
 export const RELAY_BY = 'hub-relay';
 // The public state endpoint carries no reason (only stopped, corrupt, effective_expiry, server_time), and any extra field is ignored.
 export const HUB_STOP_REASON = 'hub-estop';
@@ -139,8 +140,8 @@ export function decideRelay({ hub, marker, nowMs = Date.now(), maxSkewMs = DEFAU
     // Never overwrite an ACTIVE stop set by anyone else (writeEstop would relabel its `by`). An expired marker is inert
     // (readEstop treats it as inactive), so it must not block a new hub stop.
     if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
-    const expMs = hub.effective_expiry ? Date.parse(String(hub.effective_expiry)) : NaN;
-    const expiresAt = Number.isFinite(expMs) && expMs > nowMs ? new Date(expMs).toISOString() : null;
+    const expMs = stopUntil(hub, nowMs);
+    const expiresAt = Number.isFinite(expMs) ? new Date(expMs).toISOString() : null;
     if (marker?.exists && marker.active && marker.by === RELAY_BY) {
       // Already mirrored. Strengthen it only when the hub now stops for longer (extended or permanent).
       const current = marker.expiresMs;
@@ -154,10 +155,17 @@ export function decideRelay({ hub, marker, nowMs = Date.now(), maxSkewMs = DEFAU
   return { action: 'clear', reason: 'hub_clear' };
 }
 
-export async function fetchHub(url, fetchImpl = globalThis.fetch) {
+function stopUntil(hub, nowMs) {
+  const expires = typeof hub.effective_expiry === 'string' ? Date.parse(hub.effective_expiry) : NaN;
+  return expires > nowMs ? expires : Infinity;
+}
+
+export async function fetchHub(url, fetchImpl = globalThis.fetch, token = '') {
   try {
+    const headers = { accept: 'application/json' };
+    if (token && url === AGENT_STOP_URL) headers.authorization = `Bearer ${token}`;
     const res = await fetchImpl(url, { method: 'GET', redirect: 'manual', credentials: 'omit',
-      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (res.status !== 200) return { hub: null, error: `http_${res.status}` };
     const declared = Number(res.headers?.get?.('content-length'));
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return { hub: null, error: 'body_too_large' };
@@ -182,6 +190,73 @@ export async function fetchHub(url, fetchImpl = globalThis.fetch) {
   } catch (error) {
     return { hub: null, error: error?.name === 'TimeoutError' ? 'timeout' : 'network_error' };
   }
+}
+
+// Never send the hub bearer to a configurable URL or to Paperclip. A corrupt listing
+// stops everyone, as on the hub. An unavailable listing cannot authorise a clear.
+async function pollAgents(env, fetchImpl, nowMs, maxSkewMs) {
+  if (env.EDGE_HUB_TOKEN_FILE === undefined) return {};
+  let token;
+  try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { /* unavailable */ }
+  if (!token) return { error: 'agent_token_unavailable' };
+  const { hub, error } = await fetchHub(AGENT_STOP_URL, fetchImpl, token);
+  if (!hub) return { error: `agent_${error || 'bad_json'}` };
+  const time = checkServerTime(hub.server_time, nowMs, maxSkewMs);
+  if (!time.ok) return { error: `agent_${time.reason}` };
+  const list = hub.agent_stops;
+  if (hub.ok !== true || hub.corrupt !== false || typeof hub.stopped !== 'boolean' ||
+      list?.ok !== true || list.corrupt !== false || !Array.isArray(list.agents) ||
+      !list.agents.every(a => typeof a?.agent === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(a.agent))) {
+    return { stop: { stopped: true, corrupt: true, server_time: hub.server_time } };
+  }
+  if (hub.stopped) return { stop: hub };
+  return { agents: new Set(list.agents.map(a => a.agent)) };
+}
+
+// Hub slugs include "codex-cloud" for "Codex Cloud" and "claude-ai" for "Claude.ai".
+// Refuse collisions, including a name that shadows another agent's exact ID.
+const rosterSlug = name => typeof name === 'string' ? name.toLowerCase().replace(/[ ._-]+/g, '-') : '';
+
+// Resolve only unique roster identities. A fresh roster also reconciles lost
+// POST replies without a pause cache. Never resume, even when a name disappears.
+async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fetch) {
+  const key = env.PAPERCLIP_API_KEY;
+  const company = env.PAPERCLIP_COMPANY_ID;
+  if (!key || !company || !/^[A-Za-z0-9_-]{1,128}$/.test(company)) return { error: 'agent_config_missing' };
+  const call = (method, route) => fetchImpl(`http://127.0.0.1:3101/api/${route}`, {
+    method, redirect: 'error', headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+    signal: AbortSignal.timeout(5_000),
+  });
+  let roster;
+  try {
+    const res = await call('GET', `companies/${company}/agents`);
+    if (res.status === 200) {
+      const body = await res.json();
+      roster = Array.isArray(body) ? body : body?.agents;
+    }
+  } catch { /* don't log error text, headers or bodies */ }
+  if (!Array.isArray(roster)) return { error: 'agent_roster_unavailable' };
+  const targets = new Set();
+  let error;
+  for (const agent of agents) {
+    const slug = rosterSlug(agent);
+    const matches = roster.filter(a => a?.id === agent || rosterSlug(a?.name) === slug);
+    const row = matches[0];
+    if (matches.length !== 1 || typeof row.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.id)) {
+      error = 'agent_unresolved';
+    } else if (row.status !== 'paused') targets.add(row.id);
+  }
+  if (dryRun) return { planned: targets.size, error: targets.size && readEstop(file).active ? 'agent_pause_held_by_estop' : error };
+  let paused = 0;
+  await Promise.all([...targets].map(async id => {
+    if (readEstop(file).active) { error = 'agent_pause_held_by_estop'; return; }
+    try {
+      const res = await call('POST', `agents/${id}/pause`);
+      if (res.status >= 200 && res.status < 300) { paused++; return; }
+    } catch { /* reconcile against the next roster */ }
+    error = 'agent_pause_failed';
+  }));
+  return { paused, error };
 }
 
 function applyStop(file, reason, expiresAt) {
@@ -215,7 +290,21 @@ export async function relayOnce({ env = process.env, file = estopFile(), dryRun 
   const url = checkHubUrl(env.PAPERCLIP_HUB_ESTOP_URL || DEFAULT_HUB_ESTOP_URL, env);
   if (!url) return { action: 'none', reason: 'hub_url_not_allowed', applied: false };
 
-  const { hub, error } = await fetchHub(url, fetchImpl);
+  const [global, agent] = await Promise.all([fetchHub(url, fetchImpl), pollAgents(env, fetchImpl, nowMs, settings.maxSkewMs)]);
+  let { hub, error } = global;
+  // Either endpoint can impose a stop. Require both configured reads for a clear.
+  const publicStop = checkServerTime(hub?.server_time, nowMs, settings.maxSkewMs).ok &&
+    (hub?.stopped === true || hub?.corrupt === true);
+  if (agent.stop && (!publicStop || stopUntil(agent.stop, nowMs) > stopUntil(hub, nowMs))) hub = agent.stop;
+  if (agent.error && !publicStop) { hub = null; error = agent.error; }
+  const pauses = agent.agents?.size && !publicStop ? await pauseAgents(agent.agents, env, file, dryRun, fetchImpl) : {};
+  const result = applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold: pauses.error });
+  if (agent.agents || agent.error) result.agents = { ...pauses, error: pauses.error || agent.error };
+  if (pauses.error || agent.error) result.failed = true;
+  return result;
+}
+
+function applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold }) {
   const decision = hub
     ? decideRelay({ hub, marker: readMarker(file), nowMs, maxSkewMs: settings.maxSkewMs })
     : { action: 'none', reason: error };
@@ -225,6 +314,9 @@ export async function relayOnce({ env = process.env, file = estopFile(), dryRun 
 
   if (usable) {
     if (!dryRun) clearRelayState(statePath);
+    // The guard deliberately blocks pause writes under ESTOP. Never clear a
+    // relay-owned stop while an individual pause is still outstanding.
+    if (hold && decision.action === 'clear') return { action: 'none', reason: hold, applied: false };
     if (dryRun || decision.action === 'none') return { ...decision, applied: false };
     try {
       if (decision.action === 'stop') {
@@ -271,13 +363,15 @@ export async function relayOnce({ env = process.env, file = estopFile(), dryRun 
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const dryRun = process.argv.includes('--dry-run');
-  const r = await relayOnce({ dryRun }).catch(() => ({ action: 'none', reason: 'unexpected_error', applied: false }));
+  const r = await relayOnce({ dryRun }).catch(() => ({ action: 'none', reason: 'unexpected_error', applied: false, failed: true }));
   console.log(`hub-estop-relay ${dryRun ? 'dry-run ' : ''}action=${r.action} applied=${r.applied} reason=${sanitiseReason(r.reason, 200)}`);
+  if (r.agents) console.log(`hub-estop-relay agents ${dryRun ? 'planned' : 'paused'}=${r.agents.planned ?? r.agents.paused ?? 0} result=${r.agents.error || 'ok'}`);
   if (r.alert) {
     console.error(`hub-estop-relay WARNING HUB_UNREACHABLE consecutive=${r.consecutiveFailures ?? '?'} reason=${sanitiseReason(r.pollReason || r.reason, 200)}`);
   }
   if (r.failed) {
-    console.error(`hub-estop-relay ERROR hub says stopped but the local ESTOP marker could not be written reason=${sanitiseReason(r.reason, 200)}`);
+    if (r.reason === 'write_failed') console.error('hub-estop-relay ERROR hub says stopped but the local ESTOP marker could not be written');
+    if (r.agents?.error) console.error(`hub-estop-relay ERROR ${r.agents.error}`);
     process.exit(1);
   }
   process.exit(0);
