@@ -117,7 +117,8 @@ export function windows(nowMs, cfg) {
 // scaled up by `multiple`, so a new agent is not paused on its first busy hour.
 // History is measured per agent: an agent created inside the baseline window only counts the hours since it existed.
 // In pause mode, an agent whose last trip was capped or failed is retried every pass (without a new alert).
-export const RETRY_ACTIONS = new Set(['pause_capped', 'pause_failed', 'pause_unknown_agent']);
+// pause_failed (no clear reply) is listed for older state files, but a fresh one starts the cooldown below.
+export const RETRY_ACTIONS = new Set(['pause_capped', 'pause_failed', 'pause_rejected', 'pause_unknown_agent']);
 export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
   const scale = cfg.windowMinutes / 60;
   const shortStart = nowMs - cfg.windowMinutes * 60_000;
@@ -167,14 +168,19 @@ const alertTrip = (t) => ({ name: t.name, tokens: t.tokens, usd: t.usd, usualTok
   enoughHistory: t.enoughHistory, by: t.by });
 
 export function alertText(trip, action, cfg) {
-  const title = `Runaway token stop: ${trip.name} ${action === 'paused' ? 'paused' : 'flagged'} (${fmt(trip.tokens)} tokens in ${cfg.windowMinutes} min)`;
+  const isPaused = action === 'paused' || action === 'paused_observed';
+  const title = `Runaway token stop: ${trip.name} ${isPaused ? 'paused' : 'flagged'} (${fmt(trip.tokens)} tokens in ${cfg.windowMinutes} min)`;
   const usual = trip.enoughHistory
     ? `Its usual rate is about ${fmt(trip.usualTokens)} tokens per ${cfg.windowMinutes} min (last ${cfg.baselineDays} days).`
     : `It has under ${cfg.minBaselineHours} hours of history, so only the raised floor applied.`;
   const did = action === 'paused'
     ? 'Paperclip paused this agent: its running jobs were cancelled and it takes no new runs.'
+    : action === 'paused_observed'
+      ? 'Paperclip shows this agent as paused. This job cannot confirm who paused it or whether any running jobs were cancelled.'
     : action === 'pause_failed'
-      ? 'Pause mode is on but the pause call failed, so the agent is still running. Pause it by hand if this looks wrong.'
+      ? 'Pause mode is on but the pause call got no clear reply, so the agent may still be running. Check it in Paperclip and pause it by hand if this looks wrong.'
+    : action === 'pause_rejected'
+      ? 'Pause mode is on but Paperclip refused the pause call, so the agent is still running. Pause it by hand if this looks wrong.'
       : action === 'pause_capped'
         ? `Pause mode is on but ${cfg.maxPausesPerPass} agents were already paused this pass, so this one was only flagged.`
         : action === 'pause_unknown_agent'
@@ -266,13 +272,13 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (!rec?.pendingAlert?.title) continue;
     if (estop().active) break;
     // Re-check the outcome against the fresh roster: a pause whose reply was lost shows up here as paused.
-    // Only an attempted pause (pause_failed) is upgraded: a report-only or withheld trip keeps its outcome even if
-    // someone paused the agent by hand. A confirmed pause is saved with its cooldown whether or not the alert lands.
+    // Only a pause with no clear reply (pause_failed) is upgraded: a refused, report-only or withheld trip keeps its
+    // outcome even if someone paused the agent by hand. The text states only what the roster shows.
     let pending = rec.pendingAlert;
     let action = rec.action;
     if (action === 'pause_failed' && agents.get(id)?.status === 'paused' && pending.trip) {
       action = 'paused';
-      const fresh = alertText(pending.trip, action, cfg);
+      const fresh = alertText(pending.trip, 'paused_observed', cfg);
       pending = { ...pending, title: fresh.title, description: fresh.description };
       state.trips[id] = { ...rec, action, pausedAt: rec.pausedAt ?? new Date(nowMs).toISOString(), pendingAlert: pending };
       changed = true;
@@ -311,24 +317,31 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     }
     const prev = state.trips[trip.id] ?? {};
     let action = 'flagged';
+    let observed = false;
     if (cfg.mode === 'pause') {
       // The roster is re-read every pass, so an earlier pause whose reply was lost shows up here as paused.
-      if (trip.status === 'paused') action = 'paused';
+      if (trip.status === 'paused') { action = 'paused'; observed = true; }
       else if (!trip.known) action = 'pause_unknown_agent';
       else if (attempts >= cfg.maxPausesPerPass) action = 'pause_capped';
       else {
         attempts += 1; // every attempt counts: a timeout may still have paused the agent.
         const r = await call('POST', `/api/agents/${encodeURIComponent(trip.id)}/pause`).catch(() => ({ status: 0 }));
-        action = r.status >= 200 && r.status < 300 ? 'paused' : 'pause_failed';
+        // A 4xx is a definite refusal (nothing changed); no reply or a 5xx may still have paused the agent.
+        action = r.status >= 200 && r.status < 300 ? 'paused'
+          : r.status >= 400 && r.status < 500 ? 'pause_rejected' : 'pause_failed';
       }
     }
+    // The alert text says only what this job knows: an agent already paused is reported as seen, not as paused by us.
+    const textAction = observed ? 'paused_observed' : action;
     const record = { ...prev, at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
-    if (action === 'paused') record.pausedAt = record.at;
+    // A pause, or an attempt with no clear reply, starts the cooldown, so a resume by Josh is never undone
+    // by a second pause on the same burst, whatever happens to the alert.
+    if (action === 'paused' || action === 'pause_failed') record.pausedAt = record.at;
     if (trip.retry && trip.alertIssueId) {
       // An alert already went out this cooldown: add the outcome to it instead of filing a second one.
       let alert = 'already sent';
       if (action === 'paused') {
-        const { description } = alertText(trip, action, cfg);
+        const { description } = alertText(trip, textAction, cfg);
         const r = estop().active ? { status: 0 } : await call('POST',
           `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => ({ status: 0 }));
         if (r.status >= 200 && r.status < 300) {
@@ -342,14 +355,14 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     }
     if (estop().active) {
       // Keep the alert so it is filed once ESTOP clears, even if the burst has left the window by then.
-      const held = alertText(trip, action, cfg);
+      const held = alertText(trip, textAction, cfg);
       record.pendingAlert = { title: held.title, description: held.description, trip: alertTrip(trip) };
       state.trips[trip.id] = record;
       changed = true;
       result.trips.push({ agent: trip.name, tokens: trip.tokens, action, alert: 'estop_hold' });
       break;
     }
-    const { title, description } = alertText(trip, action, cfg);
+    const { title, description } = alertText(trip, textAction, cfg);
     const alert = await call('POST', `${companyPath}/issues`, {
       title, description, status: 'todo', priority: 'high', projectId,
       assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
