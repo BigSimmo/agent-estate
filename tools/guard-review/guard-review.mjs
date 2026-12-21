@@ -131,19 +131,24 @@ export function declaredTopRisk(body, comments = []) {
 // Only the real GitHub App account counts: `[bot]` logins cannot be taken by people or other apps.
 export const CODEX_BOT = 'chatgpt-codex-connector[bot]';
 // Any state marker counts, well-formed or not, so a malformed newest state fails closed instead of being skipped.
-const CODEX_STATE_RE_G = /<!--\s*codex-review-state:v1([\s\S]*?)-->/g;
+const CODEX_STATE_PREFIX_G = /<!--\s*codex-review-state:v1/g;
 export function codexClean(comments, head) {
   if (!head) return false;
   let latest = null;
   for (const c of comments) {
     if (c.user?.login !== CODEX_BOT || c.user?.type !== 'Bot') continue;
     // The bot appends its state marker last; take the last match so text the bot quotes can't stand in for it.
-    const all = [...String(c.body || '').matchAll(CODEX_STATE_RE_G)];
-    if (!all.length) continue;
+    // The newest marker prefix is chosen before its end is checked, so a truncated newest state fails closed.
+    const body = String(c.body || '');
+    const starts = [...body.matchAll(CODEX_STATE_PREFIX_G)];
+    if (!starts.length) continue;
+    const last = starts[starts.length - 1];
+    const from = last.index + last[0].length;
+    const end = body.indexOf('-->', from);
     const when = effectiveAt(c);
-    if (!latest || when >= latest.when) latest = { when, raw: all[all.length - 1][1] };
+    if (!latest || when >= latest.when) latest = { when, raw: end < 0 ? null : body.slice(from, end) };
   }
-  if (!latest) return false;
+  if (!latest || latest.raw === null) return false;
   // The newest genuine state is chosen first; if it cannot be read, fail closed (an older clean state never counts).
   try { latest.st = JSON.parse(String(latest.raw).trim()); } catch { return false; }
   if (!latest.st || typeof latest.st !== 'object' || Array.isArray(latest.st)) return false;

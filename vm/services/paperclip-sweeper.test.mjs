@@ -3303,6 +3303,19 @@ test('review router: rota exhausted reports no reviewer and starts a new round a
   assert.equal(m.reviewerName(), 'hermes-cloud');
 });
 
+test('review router report mode: the whole sweep never moves a "needs a reviewer" block (freshness stays read-only)', async (t) => {
+  const blocked = rrIssue({ status: 'blocked', updatedAt: '2026-12-12T01:00:00Z', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'id-codex' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  const m = await routerSweep(t, { issue: blocked, routerOptions: { reviewRouter: 'report' } });
+  const r = await m.sweep(60 * RR_MIN);
+  assert.equal(m.patches().length, 0);
+  assert.equal(m.issue().status, 'blocked');
+  assert.ok((r.freshness?.skipped || []).some((x) => /review_router_report/.test(x)), JSON.stringify(r.freshness));
+  const on = await routerSweep(t, { issue: blocked, routerOptions: { reviewRouter: 'on' } });
+  await on.sweep(60 * RR_MIN);
+  assert.equal(on.issue().status, 'in_review', 'with the router on the block is moved into review');
+});
+
 test('review router: ESTOP blocks every write', async (t) => {
   const m = await routerSweep(t);
   writeFileSync(m.estopFile, 'ESTOP');

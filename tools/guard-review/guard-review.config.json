@@ -63,6 +63,7 @@
   ],
   "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments (or a PR marked RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review.",
   "topWords": [
+    "cloud-intake",
     "estop",
     "phi",
     "patient",

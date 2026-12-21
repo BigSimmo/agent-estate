@@ -2725,14 +2725,15 @@ export async function sweepOnce(options = {}) {
     const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
     const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
     const reviewRouter = reviewRouterMode(options);
-    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth, reviewRouter });
+    const estopActive = Boolean(readEstop(options.estopFile).active);
+    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth, reviewRouter, estopActive });
     if (!dryRun && !writerKey) {
       report.freshness = { planned: actions.map((a) => `${a.identifier}:${a.kind}`), applied: [], skipped: [],
         failed: actions.length ? [{ id: '*', kind: '*', reason: 'writer credential required' }] : [] };
     } else {
       const agentList = [...agentsById.values()];
       const replan = (fresh) => planFreshness({ issues: live.map((i) => (i.id === fresh.id ? fresh : i)), agents: agentList,
-        nowMs, state, pcHealth, reviewRouter, limits: { ...FRESHNESS_LIMITS, maxWritesPerSweep: Infinity } }).find((a) => a.issueId === fresh.id) || null;
+        nowMs, state, pcHealth, reviewRouter, estopActive, limits: { ...FRESHNESS_LIMITS, maxWritesPerSweep: Infinity } }).find((a) => a.issueId === fresh.id) || null;
       report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun, replan });
       for (const e of report.freshness.escalations || []) {
         newEscalations.push({ identifier: e.identifier, title: 'PC resume did not hold', reason: e.reason, firstAt: nowMs });

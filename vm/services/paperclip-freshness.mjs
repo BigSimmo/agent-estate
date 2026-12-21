@@ -243,7 +243,7 @@ export function snapshotOf(issue) {
  * Plan freshness writes. Pure: returns [{ issueId, identifier, kind, patch, snapshot, verify?, reportOnly?,
  * escalate? }] in issue order. `state.freshness[issueId][kind]` holds the last time a kind was applied.
  */
-export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS, reviewRouter = 'off' }) {
+export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS, reviewRouter = 'off', estopActive = false }) {
   // With the sweeper's review router on (or reporting), every reviewer assignment goes through its gate
   // (author and usage checks); this pass never adds a review stage itself.
   const routerOwnsReview = reviewRouter === 'on' || reviewRouter === 'report';
@@ -283,9 +283,15 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       const routerCanSee = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/.test(String(issue.description ?? '')) || Boolean(kv.reviewer);
       if (routerOwnsReview && routerCanSee) {
         // The router picks the reviewer; a "needs a reviewer" block is only moved into review so it can.
-        if (reviewerBlock && idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
-          push('review_path', { status: 'in_review', unblockDescriptor: null,
-            comment: 'Sweeper: the "needs a reviewer" block is cleared; the review router will ask a reviewer.' });
+        // Cases the router refuses (owner-only, needs josh, tracker, private) stay blocked.
+        const refused = String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh' ||
+          kv.kind === 'tracker' || issue.visibility === 'private';
+        if (reviewerBlock && !refused && idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
+          // Report mode and ESTOP keep this read-only: the move is planned and reported, never written.
+          const hold = reviewRouter !== 'on' ? 'review_router_report' : estopActive ? 'estop_active' : null;
+          push('review_path', hold ? {} : { status: 'in_review', unblockDescriptor: null,
+            comment: 'Sweeper: the "needs a reviewer" block is cleared; the review router will ask a reviewer.' },
+          hold ? { reportOnly: hold } : {});
         }
         continue;
       }

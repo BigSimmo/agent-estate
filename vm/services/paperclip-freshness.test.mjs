@@ -403,6 +403,13 @@ test('with the review router on, freshness never adds a review stage; human-only
   assert.equal(a.kind, 'review_path');
   assert.equal(a.patch.status, 'in_review');
   assert.equal(a.patch.executionPolicy, undefined);
-  assert.equal(planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' })[0].patch.executionPolicy, undefined);
+  const [rep] = planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' });
+  assert.equal(rep.reportOnly, 'review_router_report');
+  assert.deepEqual(rep.patch, {});
+  const [stop] = planFreshness({ issues: [blocked], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'on', estopActive: true });
+  assert.equal(stop.reportOnly, 'estop_active');
+  assert.deepEqual(stop.patch, {});
+  assert.deepEqual(routed([{ ...blocked, kvLabels: { needs: 'josh' } }]), []);
+  assert.deepEqual(routed([{ ...blocked, visibility: 'private' }]), []);
   assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
 });
