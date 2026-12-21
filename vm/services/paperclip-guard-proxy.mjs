@@ -923,13 +923,22 @@ export function createGuardProxyServer(userOptions = {}) {
       // Operator door: an allowed agent's run cancel or agent pause goes upstream with the operator key.
       const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
       if (operatorRoute && opts.operatorKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
-        const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
-          authorization: `Bearer ${opts.operatorKey}`,
-          'content-type': 'application/json',
-          'content-length': '2',
-        }, '{}');
-        console.log(`[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} ` +
-          `by agent ${caller.agentId}: upstream ${up.statusCode}`);
+        // Audit before forwarding: if core applies the stop but the reply is lost (timeout, reset), the attempt is
+        // still on record. The outcome line follows; neither line carries a key.
+        const auditTag = `[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} by agent ${caller.agentId}`;
+        console.log(`${auditTag}: sending`);
+        let up;
+        try {
+          up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
+            authorization: `Bearer ${opts.operatorKey}`,
+            'content-type': 'application/json',
+            'content-length': '2',
+          }, '{}');
+        } catch (err) {
+          console.log(`${auditTag}: upstream failed (${String(err?.message || err).slice(0, 120)}); outcome unknown`);
+          throw err;
+        }
+        console.log(`${auditTag}: upstream ${up.statusCode}`);
         res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
         return res.end(up.text);
       }
