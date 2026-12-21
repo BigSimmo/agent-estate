@@ -1289,7 +1289,7 @@ export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'clau
 const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated']);
 
 export function reviewRouterMode(options = {}, env = process.env) {
-  const raw = String(options.reviewRouter ?? env?.SWEEPER_REVIEW_ROUTER ?? 'on').trim().toLowerCase();
+  const raw = String(options.reviewRouter ?? env?.SWEEPER_REVIEW_ROUTER ?? 'report').trim().toLowerCase();
   if (raw === 'on') return 'on';
   if (/^(off|0|false|no)$/.test(raw)) return 'off';
   return 'report'; // 'report', and any unknown value, fail safe to dry-run

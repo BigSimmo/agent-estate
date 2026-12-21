@@ -3185,7 +3185,7 @@ async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [
     mock.clock.now = mock.options.nowMs + offsetMs;
     return sweepOnce({ ...mock.options, nowMs: mock.clock.now, writerKey: 'synthetic', estopFile, automationCheck: false,
       taskHygieneCheck: false, staleLockRelease: 'off', notify: async (text) => { notes.push(text); return { sent: true }; },
-      ...routerOptions, ...extra });
+      reviewRouter: 'on', ...routerOptions, ...extra });
   };
   const routerWrites = () => mock.writes().filter(([, url]) => url.startsWith(`/api/issues/${issue.id}`));
   const patches = () => mock.writes().filter(([m, url]) => m === 'PATCH' && url === `/api/issues/${issue.id}`);
@@ -3370,15 +3370,31 @@ test('review router: dry run and report mode make no writes', async (t) => {
   assert.equal(rep.reviewRouter.asked[0].to, 'hermes-cloud');
 });
 
-test('review router: flag off disables the pass; default is on and bad values fail safe to report', async (t) => {
+test('review router: flag off disables the pass; default is report and bad values fail safe to report', async (t) => {
   const off = await routerSweep(t, { routerOptions: { reviewRouter: 'off' } });
   const report = await off.sweep();
   assert.equal(Object.hasOwn(report, 'reviewRouter'), false);
   assert.deepEqual(off.routerWrites().filter(([method]) => method !== 'GET'), []);
-  assert.equal(reviewRouterMode({}, {}), 'on');
+  assert.equal(reviewRouterMode({}, {}), 'report');
+  assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'on' }), 'on');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'OFF' }), 'off');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'report' }), 'report');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'bogus' }), 'report');
+});
+
+test('review router: unset env uses the report default and makes no writes; SWEEPER_REVIEW_ROUTER=on still writes', async (t) => {
+  const prev = process.env.SWEEPER_REVIEW_ROUTER;
+  delete process.env.SWEEPER_REVIEW_ROUTER;
+  t.after(() => { if (prev === undefined) delete process.env.SWEEPER_REVIEW_ROUTER; else process.env.SWEEPER_REVIEW_ROUTER = prev; });
+  const unset = await routerSweep(t, { routerOptions: { reviewRouter: undefined } });
+  const unsetReport = await unset.sweep();
+  assert.equal(unsetReport.reviewRouter.mode, 'report');
+  assert.deepEqual(unset.routerWrites().filter(([method]) => method !== 'GET'), []);
+  process.env.SWEEPER_REVIEW_ROUTER = 'on';
+  const on = await routerSweep(t, { routerOptions: { reviewRouter: undefined } });
+  const onReport = await on.sweep();
+  assert.equal(onReport.reviewRouter.mode, 'on');
+  assert.equal(on.reviewerName(), 'hermes-cloud');
 });
 
 test('review router: owner_only and needs=josh issues are never routed to agents', async (t) => {
