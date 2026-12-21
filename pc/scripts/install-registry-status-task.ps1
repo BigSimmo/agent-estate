@@ -6,6 +6,7 @@
   as the current user, hidden, and ignores a second start while one is already running.
   The hub token is read at run time from the existing Credential Manager entry; it is never stored in the task.
   Safe by default: nothing changes unless you pass -Apply. Existing tasks are never replaced.
+  Registration starts disabled. The task is enabled after its undo receipt is saved and verified.
   -Uninstall removes only a matching task whose exported definition has not changed.
 .PARAMETER RepoPath
   agent-estate checkout. Default: two levels above this script.
@@ -48,18 +49,62 @@ function Find-RegistryStatusTask {
   Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq $taskPath -and $_.TaskName -eq $TaskName }
 }
 
-function Get-RegistryStatusTaskDefinitionSha256 {
+function Get-RegistryStatusTaskDefinition {
   # Export includes triggers, principals and settings, and excludes changing runtime state.
-  $definition = Export-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction Stop
-  if ($definition -isnot [string] -or [string]::IsNullOrWhiteSpace($definition)) {
+  $export = Export-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction Stop
+  if ($export -isnot [string] -or [string]::IsNullOrWhiteSpace($export)) {
     throw 'Could not verify the scheduled task definition.'
   }
+  $xml = [System.Xml.XmlDocument]::new()
+  $xml.XmlResolver = $null
+  $xml.LoadXml($export)
+  $namespaces = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+  $namespaces.AddNamespace('ts', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+  $settings = $xml.SelectSingleNode('/ts:Task/ts:Settings', $namespaces)
+  if (-not $settings) { throw 'The exported task definition has no Settings element.' }
+  $enabledNodes = $settings.SelectNodes('ts:Enabled', $namespaces)
+  if ($enabledNodes.Count -gt 1) { throw 'The exported task definition has ambiguous activation settings.' }
+  $enabled = $true
+  if ($enabledNodes.Count -eq 1) {
+    $enabled = [System.Xml.XmlConvert]::ToBoolean($enabledNodes[0].InnerText.Trim())
+    [void]$settings.RemoveChild($enabledNodes[0])
+  }
+  # Represent just the task-level Enabled setting separately to predict activation.
+  # All other XML, including each trigger's own Enabled setting, stays in the fingerprint.
+  [pscustomobject]@{ Xml = $xml.DocumentElement.OuterXml; Enabled = $enabled }
+}
+
+function Get-RegistryStatusTaskDefinitionSha256([string]$Xml, [bool]$Enabled) {
   $sha256 = [System.Security.Cryptography.SHA256]::Create()
   try {
-    $digest = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($definition))
+    $digest = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($Xml + [char]10 + "Enabled=$Enabled")))
     return [System.BitConverter]::ToString($digest).Replace('-', '')
   } finally {
     $sha256.Dispose()
+  }
+}
+
+function Save-RegistryStatusTaskUndo([string]$Directory, [string]$Receipt) {
+  [void][System.IO.Directory]::CreateDirectory($Directory)
+  $path = Join-Path $Directory ("registry-status-undo-{0}.txt" -f [guid]::NewGuid())
+  $data = [System.Text.Encoding]::UTF8.GetBytes($Receipt)
+  $file = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+  try {
+    $file.Write($data, 0, $data.Length)
+    $file.Flush($true)
+  } finally {
+    $file.Dispose()
+  }
+  if ([System.IO.File]::ReadAllText($path) -cne $Receipt) { throw 'Undo receipt could not be verified.' }
+  return $path
+}
+
+function Assert-RegistryStatusTaskOwnership($Task) {
+  $actions = @($Task.Actions)
+  if ($Task.Description -cne $taskDescription -or $actions.Count -ne 1 -or
+      $actions[0].Execute -ne $NodePath -or $actions[0].Arguments -cne $actionArgs -or
+      $actions[0].WorkingDirectory -ne $RepoPath) {
+    throw "Scheduled task '$TaskName' does not match this installer's recorded action. Its definition was left intact."
   }
 }
 
@@ -91,19 +136,15 @@ $nodeArg = Quote-Literal $NodePath
 $reinstall = "pwsh -File $entryPoint -Apply -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg"
 
 if ($Uninstall) {
-  $actions = @($existing.Actions)
-  if ($existing.Description -cne $taskDescription -or $actions.Count -ne 1 -or
-      $actions[0].Execute -ne $NodePath -or $actions[0].Arguments -cne $actionArgs -or
-      $actions[0].WorkingDirectory -ne $RepoPath) {
-    throw "Scheduled task '$TaskName' does not match this installer's recorded action. Its definition was left intact."
-  }
+  Assert-RegistryStatusTaskOwnership $existing
   if (-not $ExpectedDefinitionSha256) {
     if ($Apply) { throw 'Use the original undo command with ExpectedDefinitionSha256 from registration.' }
     Write-Output 'Dry run: the task action matches. Removal also requires the definition fingerprint from registration.'
     return
   }
   if ($Apply -and -not $PSCmdlet.ShouldProcess("$taskPath$TaskName", 'Unregister scheduled task')) { return }
-  if ((Get-RegistryStatusTaskDefinitionSha256) -ne $ExpectedDefinitionSha256) {
+  $definition = Get-RegistryStatusTaskDefinition
+  if ((Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $definition.Enabled) -ne $ExpectedDefinitionSha256) {
     throw "Scheduled task '$TaskName' definition changed after registration. Its definition was left intact."
   }
   if (-not $Apply) {
@@ -124,20 +165,39 @@ if (-not (Test-Path -LiteralPath $NodePath -PathType Leaf)) { throw "Node not fo
 
 $action = New-ScheduledTaskAction -Execute $NodePath -Argument $actionArgs -WorkingDirectory $RepoPath
 $trigger = New-ScheduledTaskTrigger -Daily -At '07:40'
-$settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+$settings = New-ScheduledTaskSettingsSet -Disable -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
 if ($PSCmdlet.ShouldProcess("$taskPath$TaskName", "Register daily 07:40 hidden user task: $NodePath `"$script`" --apply --repo `"$RepoPath`"")) {
+  if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA is required to save a verified undo receipt.' }
+  $receiptDirectory = Join-Path $env:LOCALAPPDATA 'AgentEstate\RegistryStatusUndo'
   Register-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Description $taskDescription -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
-  Write-Output "Registered '$TaskName' (daily 07:40, user-level, hidden, IgnoreNew)."
   try {
-    $definitionSha256 = Get-RegistryStatusTaskDefinitionSha256
+    Assert-RegistryStatusTaskOwnership (Find-RegistryStatusTask)
+    $definition = Get-RegistryStatusTaskDefinition
+    if ($definition.Enabled) { throw 'The registered task is not disabled.' }
+    $stagedSha = Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $false
+    $enabledSha = Get-RegistryStatusTaskDefinitionSha256 $definition.Xml $true
+    $undo = "pwsh -File $entryPoint -Uninstall -Apply -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg -ExpectedDefinitionSha256"
+    $receipt = @(
+      'If the task is still disabled after incomplete activation:'
+      "$undo $stagedSha"
+      'After successful activation:'
+      "$undo $enabledSha"
+    ) -join [System.Environment]::NewLine
+    $receiptPath = Save-RegistryStatusTaskUndo $receiptDirectory $receipt
+    $current = Get-RegistryStatusTaskDefinition
+    if ((Get-RegistryStatusTaskDefinitionSha256 $current.Xml $current.Enabled) -ne $stagedSha) {
+      throw 'The staged task definition changed.'
+    }
   } catch {
-    throw "Scheduled task '$taskName' was registered, but its definition could not be verified. No undo command was issued."
+    throw "Could not verify the undo receipt for '$TaskName'. The installer did not enable or remove the registered task."
   }
-  Write-Output 'UNDO (save this command; it removes only the unchanged task):'
-  Write-Output "  pwsh -File $entryPoint -Uninstall -Apply -TaskName $taskNameArg -RepoPath $repoArg -NodePath $nodeArg -ExpectedDefinitionSha256 $definitionSha256"
+  Write-Output "Verified undo receipt: $receiptPath"
+  Enable-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction Stop | Out-Null
+  Write-Output "Registered and enabled '$TaskName' (daily 07:40, user-level, hidden, IgnoreNew)."
+  Write-Output "UNDO: $undo $enabledSha"
 } else {
   Write-Output "WhatIf: would register '$TaskName' daily at 07:40 running: $NodePath `"$script`" --apply --repo `"$RepoPath`""
   Write-Output 'Dry run only. Nothing was changed. Add -Apply to install.'

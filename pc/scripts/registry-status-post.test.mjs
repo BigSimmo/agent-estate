@@ -377,7 +377,7 @@ describe('installer script', () => {
     assert.doesNotMatch(src, /CLOUDFLARE_EDGE_HUB_TOKEN\s*=/);
   });
 
-  test('registration and undo preserve unrelated tasks', { skip: process.platform !== 'win32' }, () => {
+  test('registration stays disabled until verified undo and preserves unrelated tasks', { skip: process.platform !== 'win32' }, () => {
     const fixture = join(here, 'test-registry-status-task-ownership.ps1');
     execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', fixture], {
       env: {
@@ -385,6 +385,7 @@ describe('installer script', () => {
         REGISTRY_INSTALLER_FIXTURE: join(here, 'install-registry-status-task.ps1'),
         REGISTRY_REPO_FIXTURE: join(here, '..', '..'),
         REGISTRY_NODE_FIXTURE: process.execPath,
+        LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-scheduler-')),
       },
       stdio: 'pipe',
     });

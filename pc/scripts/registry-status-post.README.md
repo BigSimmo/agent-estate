@@ -62,9 +62,9 @@ The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath
 
 ## Uninstall (one-step undo)
 
-Save and run the undo command printed after registration. It includes the task name, checkout, Node path and the SHA-256 fingerprint of the task definition exported immediately after registration.
+The installer registers the task disabled. It exports the scheduler definition, saves an undo receipt under %LOCALAPPDATA%\AgentEstate\RegistryStatusUndo, checks the saved receipt and rechecks the disabled definition before enabling the task.
 
-The installer requires its ownership marker, the expected action and a matching full definition before removal. Changes to triggers, principals or settings leave the task in place. A task registered without a fingerprint needs separate verification before removal.
+Save the printed receipt location. The file has one undo command for an unchanged enabled task and one for an unchanged disabled task left by an interrupted activation. Each includes the task name, checkout, Node path and definition fingerprint. An export or receipt verification failure leaves the task disabled for inspection. The installer requires its ownership marker, expected action and matching full definition before removal.
 
 ## Tests
 
