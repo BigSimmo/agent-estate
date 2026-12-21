@@ -3108,3 +3108,23 @@ test('close request: an agent comment does not count unless that agent is listed
   const r3 = await sweepOnce(old.options);
   assert.deepEqual(r3.closeRequests.requested, []);
 });
+
+test('close request: a request already fulfilled by the sweeper does not close a reopened task', () => {
+  const done = { id: 'n1', authorUserId: 'u1', authorAgentId: null, createdAt: '2026-12-12T05:15:00Z',
+    body: 'Closed as cancelled by the sweeper on a close request (comment cr1, 2026-12-12T05:10:00Z).' };
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: cancelled'), done]), null);
+  const again = crNote('CLOSE-REQUEST: done', { id: 'cr3', createdAt: '2026-12-12T05:20:00Z' });
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: cancelled'), done, again]).status, 'done');
+});
+
+test('close request: ESTOP raised during a 409 stops the cancel and the retry', async (t) => {
+  let m;
+  m = await closeSweep(t, {
+    patch: () => { writeFileSync(join(m.dir, 'estop'), JSON.stringify({ active: true })); return { statusCode: 409 }; },
+    runs: [{ runId: 'run-c1', status: 'running', startedAt: '2026-12-12T05:00:00Z' }],
+  });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.closeRequests.closed, []);
+  assert.deepEqual(report.closeRequests.failures, [{ issueId: 'C1', reason: 'estop_active' }]);
+  assert.deepEqual(m.crWrites().map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
+});

@@ -949,6 +949,7 @@ export const CLOSE_REQUEST_MARKER = /^\s*CLOSE-REQUEST:\s*(done|cancelled|cancel
 export const CLOSE_REQUEST_MAX_PER_PASS = 10;
 export const CLOSE_REQUEST_MAX_COMMENT_READS = 120;
 export const CLOSE_REQUEST_WINDOW_MS = 2 * DAY_MS;
+export const CLOSE_REQUEST_DONE_NOTE = /^Closed as (done|cancelled) by the sweeper on a close request/;
 
 export function closeRequestEnabled(options = {}, env = process.env) {
   const raw = options.closeRequest ?? env.PAPERCLIP_CLOSE_REQUEST ?? 'on';
@@ -965,8 +966,16 @@ export function closeRequestAgentIds(options = {}, env = process.env) {
 export function latestCloseRequest(comments, allowedAgents = new Set()) {
   const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
   let newest = null;
+  let consumedMs = -Infinity;
   for (const c of list) {
     if (c?.deletedAt || typeof c?.body !== 'string') continue;
+    // The sweeper's own close note marks every earlier request as fulfilled, so a task reopened after a close is
+    // not closed again by the same old request.
+    if (CLOSE_REQUEST_DONE_NOTE.test(c.body)) {
+      const doneMs = Date.parse(c.createdAt);
+      if (Number.isFinite(doneMs)) consumedMs = Math.max(consumedMs, doneMs);
+      continue;
+    }
     const board = Boolean(c.authorUserId) && !c.authorAgentId;
     const agent = Boolean(c.authorAgentId) && allowedAgents.has(c.authorAgentId);
     if (!board && !agent) continue;
@@ -977,7 +986,7 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
     if (!Number.isFinite(ms)) continue;
     if (!newest || ms > newest.ms) newest = { ms, word: m[1].toLowerCase(), commentId: c.id ?? null, createdAt: c.createdAt };
   }
-  if (!newest || newest.word === 'keep') return null;
+  if (!newest || newest.word === 'keep' || newest.ms <= consumedMs) return null;
   return { status: newest.word === 'done' ? 'done' : 'cancelled', commentId: newest.commentId, createdAt: newest.createdAt };
 }
 
@@ -1023,6 +1032,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       attempted += 1;
       const note = redactForStoreSend(`Closed as ${request.status} by the sweeper on a close request ` +
         `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`);
+      const estopNow = () => readEstop(estopFile).active;
       const patch = () => call('PATCH', route, { status: request.status, comment: note }).catch(() => null);
       let result = await patch();
       const cancelledRuns = [];
@@ -1032,6 +1042,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
         let cancelOk = true;
         for (const run of runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status))) {
           const runId = run.runId ?? run.id;
+          if (estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; break; }
           const c = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
           if (!c || c.statusCode < 200 || c.statusCode >= 300) {
             fail(issue, c ? `cancel HTTP ${c.statusCode}` : 'cancel request failed');
@@ -1040,6 +1051,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
           }
           cancelledRuns.push(runId);
         }
+        if (cancelOk && estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; }
         if (!cancelOk) {
           if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
             runId: cancelledRuns.join(','), reason: 'partial_cancel', nextStep: 'Some runs were cancelled but the status was not changed.' });
