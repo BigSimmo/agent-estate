@@ -295,18 +295,15 @@ async function listFiles(dir, exclude = []) {
       for (const entry of entries) {
         const nextRel = cur.rel ? join(cur.rel, entry.name) : entry.name;
         const childAbs = join(cur.abs, entry.name);
-        // Match excludes by name before lstat. Some Windows sockets refuse lstat,
-        // and an exclude must still be able to skip them.
-        const namedExclude = cur.excluded
-          || isExcluded(nextRel, false, exclude)
-          || isExcluded(nextRel, true, exclude);
         let info;
         try {
           info = handle
             ? await lstat(`/proc/self/fd/${handle.fd}/${entry.name}`)
             : await lstatPath(childAbs);
-        } catch (err) {
-          if (namedExclude) {
+        } catch {
+          // Sockets can fail lstat on Windows. A filename exclusion still applies,
+          // but a subtree-root exclusion requires a known directory or link.
+          if (cur.excluded || isExcluded(nextRel, entry.isDirectory() || entry.isSymbolicLink(), exclude)) {
             excludedBytesComplete = false;
             continue;
           }

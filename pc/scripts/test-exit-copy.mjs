@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
+import fsPromises, { chmod, mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -346,6 +347,43 @@ test('a unix socket is listed as unsupported, and **/*.sock can exclude it', { t
     assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'socks', 'agent.sock')), false);
   } finally {
     await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('failed stat of a regular file needs a filename exclusion, not a subtree exclusion', async t => {
+  const f = await fixture();
+  const src = join(f.src, 'folder');
+  const lstat = fsPromises.lstat;
+  const stat = t.mock.method(fsPromises, 'lstat', async (path, ...args) => {
+    if (basename(path) === 'b.bin') throw Object.assign(new Error('fixture stat failure'), { code: 'EACCES' });
+    return lstat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const config = join(f.root, 'regular-stat-failure.json');
+    const args = ['--config', config, '--drive-root', f.drive, '--year', '2026'];
+    const destination = join(f.drive, 'Exit copies', '2026', 'folder');
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'folder', kind: 'folder', path: src, exclude: ['sub/b.bin/**'] },
+    ] }));
+    const dry = await run(args);
+    assert.deepEqual(dry.json.items[0].unsupported, ['sub/b.bin']);
+    const applied = await run([...args, '--apply']);
+    assert.equal(applied.code, 1);
+    assert.equal(await exists(destination), false);
+
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'folder', kind: 'folder', path: src, exclude: ['sub/b.bin'] },
+    ] }));
+    const explicit = await run(args);
+    assert.deepEqual(explicit.json.items[0].unsupported, []);
+    assert.equal(explicit.json.items[0].excludedBytesComplete, false);
+    assert.equal((await run([...args, '--apply'])).code, 0);
+    assert.equal(await readFile(join(destination, 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await exists(join(destination, 'sub', 'b.bin')), false);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 
