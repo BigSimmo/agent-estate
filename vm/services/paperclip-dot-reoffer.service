@@ -1,0 +1,23 @@
+[Unit]
+Description=Re-offer Paperclip tasks Dot missed or stalled on
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-dot-reoffer.mjs --apply
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/paperclip-control
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+TimeoutStartSec=120
