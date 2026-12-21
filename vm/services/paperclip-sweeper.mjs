@@ -1500,9 +1500,11 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   }
   if (commentPosted(posted)) {
     delete entry.commentFailed;
+    delete entry.commentFlagged;
     return 'pending';
   }
   entry.commentFailed = nowMs;
+  delete entry.commentFlagged; // a new missed request needs its own flag delivery
   // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
   await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
   entry.commentFlagged = true;

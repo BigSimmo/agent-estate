@@ -3633,6 +3633,25 @@ test('review router: a successful needs=josh flag is not reapplied after the fla
   assert.equal(state.reviewRouter['rv-1'].commentFlagged, true);
 });
 
+test('review router: a later failed review request resets flag delivery and retries a failed flag', async (t) => {
+  let flagAttempts = 0;
+  const m = await routerSweep(t, {
+    onCommentPost: () => ({ statusCode: 503 }),
+    onIssuePatch: (body) => (body?.kvLabels?.needs === 'josh' && ++flagAttempts === 2 ? { statusCode: 503 } : null),
+  });
+  await m.sweep();
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  Object.assign(m.issue(), { kvLabels: { reviewer: 'hermes-cloud' } });
+  const second = await m.sweep(30 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.ok(second.reviewRouter.failures.some((f) => f.reason === 'flag HTTP 503'), JSON.stringify(second.reviewRouter.failures));
+  const third = await m.sweep(31 * RR_MIN);
+  assert.equal(flagAttempts, 3);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.deepEqual(third.reviewRouter.failures, []);
+});
+
 test('review router report mode posts no review-request comments and does not flag the task', async (t) => {
   const m = await routerSweep(t, {
     routerOptions: { reviewRouter: 'report' },
