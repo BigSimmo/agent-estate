@@ -60,5 +60,50 @@
     "agents.md",
     "claude.md",
     "gemini.md"
+  ],
+  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments (or a PR marked RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review.",
+  "topWords": [
+    "cloud-intake",
+    "estop",
+    "phi",
+    "patient",
+    "privacy",
+    "redact",
+    "sensitive",
+    "secret",
+    "credential",
+    "token",
+    "onepassword",
+    "agentvault",
+    "signer",
+    "clinical",
+    "deploy",
+    "install",
+    "release",
+    "hard-line",
+    "hardline",
+    ".pem",
+    "owner-approval",
+    "approv",
+    "guard-proxy",
+    "emergency-stop",
+    "hardstop",
+    "hard-stop",
+    "shell-gate",
+    "shell-guard",
+    "guard-adapter",
+    "shared-guard"
+  ],
+  "topSegments": [
+    "key",
+    "keys",
+    "pem",
+    "env",
+    "oauth"
+  ],
+  "topCodeWords": [
+    "guard",
+    "protect",
+    "hook"
   ]
 }
