@@ -474,3 +474,34 @@ test('Codex P2 (round 5): a retried alert is rebuilt as paused when the roster s
   assert.doesNotMatch(filed[0].body.description, /still running/);
   assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].action, 'paused');
 });
+
+test('Codex P1 (round 6): a pause confirmed from the roster keeps its cooldown even while alerts keep failing', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const burst = [{ agentId: A, inputTokens: 90_000_000 }];
+  const lost = fakePaperclip({ short: burst, base: [], agentRows: ROSTER, pauseStatus: 503, issueStatus: 503 });
+  assert.equal((await runOnce({ env, fetcher: lost.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'pause_failed');
+  // Next pass: roster shows paused, no usage row, issues still down.
+  const seen = fakePaperclip({ short: [], base: [], agentRows: ROSTER.map((a) => (a.id === A ? { ...a, status: 'paused' } : a)), issueStatus: 503 });
+  await runOnce({ env, fetcher: seen.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  const s = JSON.parse(readFileSync(stateFile, 'utf8')).trips[A];
+  assert.equal(s.action, 'paused');
+  assert.ok(s.pausedAt);
+  // Josh resumes; the same burst is read again inside the window; issues still down: no second pause.
+  const again = fakePaperclip({ short: burst, base: [], agentRows: ROSTER, issueStatus: 503 });
+  await runOnce({ env, fetcher: again.fetcher, nowMs: NOW + 10 * 60_000, estop: noEstop, stateFile });
+  assert.equal(again.calls.filter((c) => c.path.endsWith('/pause')).length, 0);
+});
+
+test('Codex P2 (round 6): report mode never claims a pause when someone paused the agent by hand', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const down = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, issueStatus: 503 });
+  assert.equal((await runOnce({ env: ENV, fetcher: down.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'flagged');
+  const manual = fakePaperclip({ short: [], base: [], agentRows: ROSTER.map((a) => (a.id === A ? { ...a, status: 'paused' } : a)) });
+  await runOnce({ env: ENV, fetcher: manual.fetcher, nowMs: NOW + HOUR, estop: noEstop, stateFile });
+  const filed = manual.calls.filter((c) => c.path.endsWith('/issues'));
+  assert.equal(filed.length, 1);
+  assert.match(filed[0].body.description, /Report mode: nothing was paused/);
+  assert.doesNotMatch(filed[0].body.description, /cancelled/);
+  assert.equal(manual.calls.filter((c) => c.path.endsWith('/pause')).length, 0);
+});

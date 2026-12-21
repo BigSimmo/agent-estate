@@ -266,19 +266,24 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     if (!rec?.pendingAlert?.title) continue;
     if (estop().active) break;
     // Re-check the outcome against the fresh roster: a pause whose reply was lost shows up here as paused.
+    // Only an attempted pause (pause_failed) is upgraded: a report-only or withheld trip keeps its outcome even if
+    // someone paused the agent by hand. A confirmed pause is saved with its cooldown whether or not the alert lands.
     let pending = rec.pendingAlert;
     let action = rec.action;
-    if (agents.get(id)?.status === 'paused' && action !== 'paused' && pending.trip) {
+    if (action === 'pause_failed' && agents.get(id)?.status === 'paused' && pending.trip) {
       action = 'paused';
       const fresh = alertText(pending.trip, action, cfg);
       pending = { ...pending, title: fresh.title, description: fresh.description };
+      state.trips[id] = { ...rec, action, pausedAt: rec.pausedAt ?? new Date(nowMs).toISOString(), pendingAlert: pending };
+      changed = true;
     }
+    const current = state.trips[id];
     const r = await call('POST', `${companyPath}/issues`, {
       title: pending.title, description: pending.description, status: 'todo', priority: 'high', projectId,
       assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
     }).catch(() => ({ status: 0 }));
     if (r.status >= 200 && r.status < 300) {
-      state.trips[id] = { ...rec, action, pendingAlert: undefined, alertedAt: new Date(nowMs).toISOString(),
+      state.trips[id] = { ...current, action, pendingAlert: undefined, alertedAt: new Date(nowMs).toISOString(),
         alertIssueId: typeof r.json?.id === 'string' ? r.json.id : null };
       changed = true;
     }
