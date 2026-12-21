@@ -293,13 +293,16 @@ async function postOnce(url, body, token, fetchImpl, timeoutMs) {
 
 /** POST with a 10 s timeout and one retry. Token and response body are never returned. */
 export async function sendBody(url, body, token, {
-  fetchImpl = fetch, timeoutMs = TIMEOUT_MS,
+  fetchImpl = fetch, timeoutMs = TIMEOUT_MS, beforeAttempt = () => false,
 } = {}) {
   if (!token) return { ok: false, status: 0, error: 'token not set', attempts: 0 };
   if (!isSendUrl(url)) return { ok: false, status: 0, error: 'url must be https', attempts: 0 };
-  let last = await postOnce(url, body, token, fetchImpl, timeoutMs);
-  if (last.ok) return { ...last, attempts: 1 };
-  last = await postOnce(url, body, token, fetchImpl, timeoutMs);
+  let last = { ok: false, status: 0, error: 'not_attempted' };
+  for (let attempts = 1; attempts <= 2; attempts += 1) {
+    if (beforeAttempt()) return { ok: false, status: 0, error: 'estop', attempts: attempts - 1, estop: true };
+    last = await postOnce(url, body, token, fetchImpl, timeoutMs);
+    if (last.ok) return { ...last, attempts };
+  }
   return { ...last, attempts: 2 };
 }
 
@@ -366,10 +369,16 @@ export async function main(argv, io = {}) {
   const token = readToken(env, { read, credMan });
   if (token) secrets.push(token);
   const url = o.url ?? env.EDGE_HUB_REGISTRY_STATUS_URL ?? DEFAULT_URL;
-  const res = await sendBody(url, body, token, { fetchImpl, timeoutMs });
+  const res = await sendBody(url, body, token, {
+    fetchImpl, timeoutMs, beforeAttempt: () => estopActive(env, exists),
+  });
   if (!token) {
     say(err, 'registry-status-post: token not set');
     return EXIT_TOKEN;
+  }
+  if (res.estop) {
+    say(err, 'registry-status-post: ESTOP is active, nothing sent');
+    return EXIT_ESTOP;
   }
   if (!res.ok) {
     say(err, `registry-status-post: hub unreachable or refused (status ${res.status}${res.error ? `, ${res.error}` : ''}, attempts ${res.attempts})`);

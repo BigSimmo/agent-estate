@@ -31,7 +31,7 @@ Options: `--url` (or env `EDGE_HUB_REGISTRY_STATUS_URL`), `--repo`. The URL must
 
 Exit codes: `0` ok, `2` bad arguments, `3` hub down, timeout or refused, `4` ESTOP, `5` registry build or payload invalid, `6` token missing on `--apply`.
 
-A timeout waits 10 seconds, retries once, then exits `3` with a short line. It does not print a stack trace.
+A timeout waits 10 seconds, retries once, then exits `3` with a short line. It does not print a stack trace. ESTOP is checked again before each POST, including the retry.
 
 ## Token (Credential Manager)
 
@@ -58,7 +58,7 @@ pwsh -File pc/scripts/install-registry-status-task.ps1
 pwsh -File pc/scripts/install-registry-status-task.ps1 -Apply
 ```
 
-The task runs `node pc/scripts/registry-status-post.mjs --apply` from the repo root. Node and Python must be on PATH for that user.
+The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath>` from that checkout. Node and Python must be on PATH for that user.
 
 ## Uninstall (one-step undo)
 

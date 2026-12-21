@@ -67,17 +67,17 @@ if (-not $NodePath) {
 }
 if (-not (Test-Path -LiteralPath $NodePath -PathType Leaf)) { throw "Node not found: $NodePath" }
 
-$action = New-ScheduledTaskAction -Execute $NodePath -Argument ('"{0}" --apply' -f $script) -WorkingDirectory $RepoPath
+$action = New-ScheduledTaskAction -Execute $NodePath -Argument ('"{0}" --apply --repo "{1}"' -f $script, $RepoPath) -WorkingDirectory $RepoPath
 $trigger = New-ScheduledTaskTrigger -Daily -At '07:40'
 $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-if ($PSCmdlet.ShouldProcess($TaskName, "Register daily 07:40 hidden user task: $NodePath `"$script`" --apply")) {
+if ($PSCmdlet.ShouldProcess($TaskName, "Register daily 07:40 hidden user task: $NodePath `"$script`" --apply --repo `"$RepoPath`"")) {
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
   Write-Output "Registered '$TaskName' (daily 07:40, user-level, hidden, IgnoreNew)."
 } else {
-  Write-Output "WhatIf: would register '$TaskName' daily at 07:40 running: $NodePath `"$script`" --apply"
+  Write-Output "WhatIf: would register '$TaskName' daily at 07:40 running: $NodePath `"$script`" --apply --repo `"$RepoPath`""
   Write-Output 'Dry run only. Nothing was changed. Add -Apply to install.'
 }
 

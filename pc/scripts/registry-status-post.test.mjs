@@ -188,6 +188,28 @@ describe('CLI', () => {
     assert.equal(TIMEOUT_MS, 10_000);
   });
 
+  test('ESTOP raised after the first failed POST skips the retry and exits 4', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'regstat-retry-estop-'));
+    const marker = join(root, 'ESTOP');
+    let calls = 0;
+    const { errs, io } = capture();
+    const code = await main(['--apply'], {
+      ...io,
+      env: { HERMES_ESTOP_PATH: marker, EDGE_HUB_TOKEN: TOKEN },
+      fetchImpl: async () => {
+        calls += 1;
+        writeFileSync(marker, 'stop');
+        throw Object.assign(new Error('connect'), { name: 'TypeError' });
+      },
+      buildStatus: stubBuild(),
+      repoCommit: async () => '4'.repeat(40),
+    });
+    assert.equal(code, EXIT_ESTOP);
+    assert.equal(calls, 1);
+    assert.match(errs.join('\n'), /ESTOP/);
+    assert.ok(!errs.join('\n').includes(TOKEN));
+  });
+
   test('unreachable hub retries once and exits 3', async () => {
     let calls = 0;
     const res = await sendBody('https://edge.joshsimpson.me/api/registry-status', { ok: true }, TOKEN, {
@@ -250,7 +272,7 @@ describe('installer script', () => {
     assert.match(src, /\[switch\]\$Uninstall/);
     assert.match(src, /\[switch\]\$Apply/);
     assert.match(src, /registry-status-post\.mjs/);
-    assert.match(src, /--apply/);
+    assert.match(src, /--apply --repo/);
     assert.match(src, /UNDO/);
     assert.doesNotMatch(src, /CLOUDFLARE_EDGE_HUB_TOKEN\s*=/);
   });
