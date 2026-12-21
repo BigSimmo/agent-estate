@@ -262,7 +262,7 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   return ctx;
 }
 
-function checkIssueWideProofAndChildren(context, requestBody, caller) {
+function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false } = {}) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
 
@@ -300,7 +300,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     if (res.forgedWebhookProof) sawForgedWebhook = true;
   }
 
-  if (!hasValidProof) {
+  if (!hasValidProof && (!allowMissingProof || sawForgedWebhook)) {
     return {
       ok: false,
       error: sawForgedWebhook ? 'forged_pr_merged_url_proof' : 'missing_issue_wide_proof',
@@ -833,7 +833,9 @@ export function createGuardProxyServer(userOptions = {}) {
           return null;
         } else {
           await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
-          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
+          // The shared board key also resolves to role=board. Only the configured owner's web session qualifies.
+          const allowMissingProof = caller.webSession === true && caller.userId === opts.boardUserId;
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
       }

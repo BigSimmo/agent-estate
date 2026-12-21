@@ -1096,7 +1096,7 @@ test('device sign-in and password change reach Paperclip with only their own fie
   assert.deepEqual(seen, []);
 });
 
-test('agent close reads open children through the company list and fails closed when it cannot', {
+test('only the configured owner web session can close without proof, and open children still block closure', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   // Paperclip 2026.1207.0 has no GET /api/issues/{id}/children (it answers 404). Reading that 404 as
@@ -1115,6 +1115,10 @@ test('agent close reads open children through the company list and fails closed 
       for await (const chunk of req) chunks.push(chunk);
       writes.push({ method: req.method, path: url.pathname });
       body = issue;
+    } else if (url.pathname === '/api/me' && req.headers.cookie === 'session=other-user') {
+      body = { actorType: 'user', userId: 'other-user' };
+    } else if (url.pathname === '/api/auth/get-session' && req.headers.cookie === 'session=owner') {
+      body = { user: { id: 'owner' } };
     } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
       body = { id: 'agent' };
     } else if (url.pathname === '/api/issues/issue/activity' || url.pathname === '/api/issues/issue/comments') {
@@ -1133,14 +1137,30 @@ test('agent close reads open children through the company list and fails closed 
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: 'board-key-fixture', estopFile: null,
+  });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => proxy.close());
   t.mock.method(console, 'warn', () => {});
-  const send = (body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
-    method, headers: { authorization: 'Bearer agent-key', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  const agent = { authorization: 'Bearer agent-key' };
+  const owner = { cookie: 'session=owner' };
+  const sharedBoard = { authorization: 'Bearer board-key-fixture' };
+  const send = (body, path = '/api/issues/issue', method = 'PATCH', headers = agent) => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
   });
-  const close = { status: 'done', proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+  const done = { status: 'done' };
+  const close = { ...done, proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+
+  for (const headers of [agent, sharedBoard, { ...owner, ...sharedBoard }, { cookie: 'session=other-user' }]) {
+    const missing = await send(done, undefined, undefined, headers);
+    assert.equal(missing.status, 422);
+    assert.equal((await missing.json()).error, 'missing_issue_wide_proof');
+  }
+  const resolve = '/api/issues/issue/recovery-actions/resolve';
+  const recoveryNoProof = await send({ outcome: 'resolved' }, resolve, 'POST', owner);
+  assert.equal(recoveryNoProof.status, 422);
+  assert.equal((await recoveryNoProof.json()).error, 'missing_issue_wide_proof');
 
   // An open child refuses the close, even though the legacy children route answers 404.
   childList = [{ id: 'child', parentId: 'issue', status: 'todo' }];
@@ -1150,13 +1170,19 @@ test('agent close reads open children through the company list and fails closed 
   assert.deepEqual(childQueries.at(-1), {
     view: 'rows', parentIds: 'issue', status: 'backlog,todo,in_progress,in_review,blocked',
   });
+  const ownerOpen = await send(done, undefined, undefined, owner);
+  assert.equal(ownerOpen.status, 422);
+  assert.equal((await ownerOpen.json()).error, 'open_child_issues');
 
   // The child list cannot be read: refused, never read as "no children".
   childStatus = 500;
   const unreadable = await send(close);
   assert.equal(unreadable.status, 422);
   assert.equal((await unreadable.json()).error, 'issue_children_unavailable');
-  const recovery = await send({ outcome: 'resolved', proof: close.proof }, '/api/issues/issue/recovery-actions/resolve', 'POST');
+  const ownerUnreadable = await send(done, undefined, undefined, owner);
+  assert.equal(ownerUnreadable.status, 422);
+  assert.equal((await ownerUnreadable.json()).error, 'issue_children_unavailable');
+  const recovery = await send({ outcome: 'resolved', proof: close.proof }, resolve, 'POST');
   assert.equal(recovery.status, 422);
   assert.equal((await recovery.json()).error, 'issue_children_unavailable');
 
@@ -1169,6 +1195,8 @@ test('agent close reads open children through the company list and fails closed 
   childList = [];
   assert.equal((await send(close)).status, 200);
   assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
+  assert.equal((await send(done, undefined, undefined, owner)).status, 200);
+  assert.equal(writes.length, 2);
 });
 
 test('G31: an agent may reopen a cancelled/done issue with a reason; closing still needs proof; off-switch restores board-only', {
