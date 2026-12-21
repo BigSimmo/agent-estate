@@ -26,11 +26,24 @@ function charsetSupported(contentType) {
   return !cs || ['utf-8', 'utf8', 'us-ascii', 'ascii'].includes(cs);
 }
 
+// Disposition parameters, or null when they are ambiguous or unreadable (Codex review of PR 293): a repeated
+// parameter, both `filename` and `filename*`, or an RFC 5987 value that is not valid percent-encoded UTF-8.
+// The receiver could pick a different value from the one scanned, so those uploads are refused.
 function parseDisposition(value) {
   const out = {};
   for (const m of String(value || '').matchAll(/(\w+\*?)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/g)) {
-    out[m[1].toLowerCase()] = (m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1');
+    const key = m[1].toLowerCase();
+    if (Object.hasOwn(out, key)) return null;
+    let v = (m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1');
+    if (key.endsWith('*')) {
+      const ext = /^([^']*)'[^']*'(.*)$/.exec(v);
+      if (!ext || !['utf-8', 'utf8', 'us-ascii', ''].includes(ext[1].toLowerCase())) return null;
+      try { v = decodeURIComponent(ext[2]); } catch { return null; }
+    }
+    out[key] = v;
   }
+  if (Object.hasOwn(out, 'filename') && Object.hasOwn(out, 'filename*')) return null;
+  if (Object.hasOwn(out, 'name') && Object.hasOwn(out, 'name*')) return null;
   return out;
 }
 
@@ -65,16 +78,24 @@ export function parseMultipart(buf, boundary) {
     let headText; let body;
     if (chunk.subarray(0, 2).toString('latin1') === '\r\n') { headText = ''; body = chunk.subarray(2); }
     else if (headEnd === -1) return null;
-    else { headText = chunk.subarray(0, headEnd).toString('utf8'); body = chunk.subarray(headEnd + 4); }
+    else {
+      headText = strictText(chunk.subarray(0, headEnd)); // part headers must be valid UTF-8, never decoded lossily
+      if (headText === null) return null;
+      body = chunk.subarray(headEnd + 4);
+    }
     const headers = {};
     for (const line of headText ? headText.split('\r\n') : []) {
       const i = line.indexOf(':');
       if (i <= 0) return null; // not a header line
-      headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+      const key = line.slice(0, i).trim().toLowerCase();
+      if (Object.hasOwn(headers, key)) return null; // a repeated header is ambiguous
+      headers[key] = line.slice(i + 1).trim();
     }
     const disp = parseDisposition(headers['content-disposition']);
+    if (disp === null) return null;
     parts.push({
-      headers, name: disp.name || '', filename: disp['filename'] || '', contentType: (headers['content-type'] || '').toLowerCase(), body,
+      headers, disp, name: disp['name*'] ?? disp.name ?? '', filename: disp['filename*'] ?? disp.filename ?? '',
+      contentType: (headers['content-type'] || '').toLowerCase(), body,
     });
     state = afterDelimiter(next + crlfDash.length);
   }
@@ -221,17 +242,22 @@ export function scanUploadBody({
     return refuse('attachment_unscannable', 'Compressed upload bodies cannot be scanned', ['content_encoding']);
   }
   const ct = String(contentType || '').toLowerCase();
-  const meta = [String(pathname || ''), String(urlFilename || ''), String(parseDisposition(disposition).filename || '')];
+  const topDisp = parseDisposition(disposition);
+  if (topDisp === null) return refuse('attachment_unscannable', 'The upload has ambiguous file details', ['disposition_ambiguous']);
+  const meta = [String(pathname || ''), String(urlFilename || ''), String(topDisp['filename*'] ?? topDisp.filename ?? ''), ...Object.values(topDisp)];
   const texts = [];
   const reasons = [];
   const files = [];
 
   if (ct.startsWith('multipart/form-data')) {
+    if ((String(contentType || '').match(/boundary\s*=/gi) || []).length !== 1) {
+      return refuse('attachment_unscannable', 'Multipart upload could not be parsed', ['multipart_malformed']);
+    }
     const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType || ""))?.slice(1).find(Boolean);
     const parts = boundary ? parseMultipart(rawBody, boundary) : null;
     if (!parts) return refuse('attachment_unscannable', 'Multipart upload could not be parsed', ['multipart_malformed']);
     for (const p of parts) {
-      meta.push(p.name, p.filename, ...Object.entries(p.headers).filter(([k]) => k !== 'content-disposition').map(([k, v]) => `${k}: ${v}`));
+      meta.push(p.name, p.filename, ...Object.values(p.disp), ...Object.entries(p.headers).map(([k, v]) => `${k}: ${v}`));
       if (p.filename || p.contentType.startsWith('application/') || (p.contentType && !p.contentType.startsWith('text/'))) {
         files.push({ filename: p.filename, contentType: p.contentType, body: p.body });
       } else {

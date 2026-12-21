@@ -1276,6 +1276,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
     ['bytes after the close delimiter', Buffer.concat([Buffer.from(`${okPart}--XB--\r\n`), hidden])],
     ['delimiter line with trailing bytes', Buffer.concat([Buffer.from(okPart), Buffer.from('--XBjunk\r\n'), hidden, Buffer.from('\r\n--XB--\r\n')])],
     ['header line without a colon', Buffer.from('--XB\r\nnot a header\r\n\r\nok\r\n--XB--\r\n')],
+    ['repeated header', Buffer.from('--XB\r\nContent-Type: text/plain\r\nContent-Type: image/png\r\n\r\nok\r\n--XB--\r\n')],
+    ['repeated disposition parameter', Buffer.from('--XB\r\nContent-Disposition: form-data; name="f"; filename="a.txt"; filename="b.txt"\r\n\r\nok\r\n--XB--\r\n')],
+    ['filename and filename*', Buffer.from("--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; filename*=UTF-8''b.txt\r\n\r\nok\r\n--XB--\r\n")],
+    ['invalid UTF-8 in part headers', Buffer.concat([Buffer.from('--XB\r\nContent-Disposition: form-data; name="f"; filename="a'), Buffer.from([0xff, 0xfe]), Buffer.from('.txt"\r\n\r\nok\r\n--XB--\r\n')])],
   ]) {
     const r = await send(body, mpType2);
     assert.equal(r.status, 422, label);
@@ -1299,6 +1303,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await send(Buffer.from('plain notes'), 'text/plain; charset=utf-16le')).status, 422);
   const [mpBad, mpBadType] = multipart('notes.txt', 'text/plain', badUtf8);
   assert.equal((await send(mpBad, mpBadType)).status, 422);
+  // An RFC 5987 encoded file name is decoded and scanned.
+  { const r = await send(Buffer.from("--XB\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''Patient%3A%20Jane%20Citizen%20UMRN%3A%20A1234567.txt\r\n\r\nok\r\n--XB--\r\n"), mpType2);
+    assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
+  assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), 'multipart/form-data; boundary=XB; boundary=YB')).status, 422, 'two boundary parameters');
   assert.equal(received.length, before, 'refused uploads never reach upstream');
   assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), mpType2)).status, 200, 'a well-formed multipart still passes');
   assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
