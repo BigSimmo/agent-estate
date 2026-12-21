@@ -3458,3 +3458,12 @@ test('review router: a new round starts when the only unasked agents are unavail
   await m.sweep(6 * 60 * RR_MIN + 2 * RR_MIN);
   assert.ok(m.patches().length > patches, 'a reviewer asked earlier is tried again');
 });
+
+test('review router: the fresh assignee is never asked to review (fresh author check)', async (t) => {
+  const issue = rrIssue();
+  const fresh = { ...issue, assigneeAgentId: 'id-hermes-cloud' };
+  const call = async (method) => (method === 'GET' ? { statusCode: 200, json: fresh } : { statusCode: 200, json: {} });
+  const agentsById = new Map(rrAgents().map((a) => [a.id, a]));
+  await assert.rejects(askReviewer({ reviewer: agentsById.get('id-hermes-cloud'), issue, call, state: {}, nowMs: at('05:20:00'),
+    writerKey: 'synthetic', estopFile: join(tmpdir(), 'no-such-estop-rr'), agentsById }), /issue_changed/);
+});

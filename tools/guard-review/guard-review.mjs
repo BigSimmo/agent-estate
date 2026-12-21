@@ -136,13 +136,13 @@ export function codexClean(comments, head) {
     // The bot appends its state marker last; take the last match so text the bot quotes can't stand in for it.
     const all = [...String(c.body || '').matchAll(CODEX_STATE_RE_G)];
     if (!all.length) continue;
-    let st;
-    try { st = JSON.parse(all[all.length - 1][1]); } catch { continue; }
-    if (!st || typeof st !== 'object' || Array.isArray(st)) continue;
     const when = effectiveAt(c);
-    if (!latest || when >= latest.when) latest = { when, st };
+    if (!latest || when >= latest.when) latest = { when, raw: all[all.length - 1][1] };
   }
   if (!latest) return false;
+  // The newest genuine state is chosen first; if it cannot be read, fail closed (an older clean state never counts).
+  try { latest.st = JSON.parse(latest.raw); } catch { return false; }
+  if (!latest.st || typeof latest.st !== 'object' || Array.isArray(latest.st)) return false;
   const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
   const str = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
   const code = obj(latest.st.code_review);

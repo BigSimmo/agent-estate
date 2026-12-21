@@ -1438,7 +1438,8 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
   if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh)) throw new Error('issue_changed');
   // Re-check authorship on the fresh copy: the author may have changed since the sweep's snapshot.
-  const freshAuthors = reviewAuthorIds(fresh, agentsById, entry, reviewer.id);
+  // Reviewer identity comes from the fresh issue, so a candidate who is now the fresh assignee counts as an author.
+  const freshAuthors = reviewAuthorIds(fresh, agentsById, entry, stagedReviewerId(fresh));
   if (!freshAuthors.size || freshAuthors.has(reviewer.id)) throw new Error('issue_changed');
   const freshReviewer = stagedReviewerId(fresh);
   if (freshReviewer && freshReviewer !== (previousReviewer?.id ?? null) && freshReviewer !== reviewer.id) throw new Error('issue_changed');
@@ -1574,7 +1575,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       // Nobody left: report, and escalate once per day per issue through the existing alert path.
       rr.noReviewer.push({ issueId: issue.id, identifier, reason: lastWhy, rotaExhausted: !candidates.length });
       // Report mode and dry runs only report; they never send an alert.
-      if (!dry && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
+      if (!dry && !readEstop(estopFile).active && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
         newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
         entry.escalatedAt = nowMs;
       }
