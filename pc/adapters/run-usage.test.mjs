@@ -532,6 +532,17 @@ test("Antigravity: a rewritten caller log still identifies the launched session"
   writeFileSync(logFile, current + "longer replacement\n");
 
   assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, SESSION);
+
+  writeFileSync(logFile, "new header\n" + prior + "current diagnostics only\n");
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, undefined);
+
+  const created = `I1220 16:00:00.000000 1 session.go:221] Created conversation ${SESSION}\n`;
+  writeFileSync(logFile, "new header\n" + prior + created);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, SESSION);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before, maxBytes: 100 }) }).sessionId, SESSION);
+
+  writeFileSync(logFile, "new header\n" + prior + prior.replace("15:00:00", "16:00:00"));
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, PEER_SESSION);
 });
 
 test("Antigravity: caller log snapshots isolate appended metadata and recover after truncation", (t) => {
