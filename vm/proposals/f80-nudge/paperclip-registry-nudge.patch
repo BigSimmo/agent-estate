@@ -1,14 +1,70 @@
+diff --git a/packages/db/src/migrations/meta/_journal.json b/packages/db/src/migrations/meta/_journal.json
+index 2258adff6de37b1b60f34aa49ea938153c4c76c5..3949666eee570f36571be1aee87a0aaecb6e57dd 100644
+GIT binary patch
+delta 88
+zcmcb1i{<NWmWC~i0lJeFWW^^>6xOt~G&3|ev@|j{GqKR&QUC*`lEic+D+MJ3Q$v&Z
+pqSW-v;*z4u_`K4T^wjv&yu#Ad($x60)X4(JRi_8&GO{sp0RYWX8$SR5
+
+delta 16
+Ycmex*o8{UqmWC~i0lL%Q=`ykb07ruc^Z)<=
+
 diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
-index 47762806..b42fe196 100644
+index 47762806..a733116e 100644
 --- a/server/src/routes/issues.ts
 +++ b/server/src/routes/issues.ts
-@@ -15099,6 +15099,44 @@ export function issueRoutes(
+@@ -13679,6 +13679,11 @@ export function issueRoutes(
+       );
+       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
+         null;
++      const registryNudgeId = req.get("x-paperclip-registry-nudge-creation");
++      if (registryNudgeId && (actor.runId || !z.string().uuid().safeParse(registryNudgeId).success ||
++          registryNudgeId !== createBody.idempotencyKey)) {
++        throw unprocessable("Invalid registry nudge creation request");
++      }
+       assertActorMayWriteIssueScope(req, createBody.scope);
+       const {
+         channelPublications: createChannelPublications,
+@@ -13693,6 +13698,7 @@ export function issueRoutes(
+       const createInput = {
+         ...createBody,
+         ...structuredCreatePatch,
++        ...(registryNudgeId ? { registryNudgeCreation: { id: registryNudgeId, actorType: actor.actorType, actorId: actor.actorId } } : {}),
+         workspaceSelectionActor: req.actor,
+         projectId: createAssignmentScope.projectId,
+         ...(taskBridgeOriginForActor(req) ?? {}),
+@@ -13743,6 +13749,8 @@ export function issueRoutes(
+       for (const pub of createChannelPublications) {
+         publishActivity(pub);
+       }
++      const registryNudgeReceipt = registryNudgeId
++        ? await svc.nudgeCreationReceipt(companyId, issue.id, registryNudgeId) : null;
+       if (deduplicationReason) {
+       const referenceSummary = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+       const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
+@@ -13751,6 +13759,7 @@ export function issueRoutes(
+           channelPath: await resolveVisibleChannelPathForIssue(req, issue),
+           deduplicated: true,
+           deduplicationReason,
++          ...(registryNudgeReceipt ? { registryNudgeReceipt } : {}),
+         relatedWork: visibleReferenceSummary,
+         referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
+         });
+@@ -13964,6 +13973,7 @@ export function issueRoutes(
+     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
+       res.status(201).json({
+         ...stripIssueClaimTokenHash(issue),
++        ...(registryNudgeReceipt ? { registryNudgeReceipt } : {}),
+         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
+       relatedWork: visibleReferenceSummary,
+       referencedIssueIdentifiers: visibleReferenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
+@@ -15099,6 +15109,45 @@ export function issueRoutes(
      return lock;
    }
  
 +  const nudgeAssignmentParams = z.object({ id: z.string().uuid(), operationId: z.string().uuid() });
 +  const nudgeAssignmentBody = z.object({
 +    fromAgentId: z.string().uuid(), toAgentId: z.string().uuid(),
++    creationId: z.string().uuid(), undoOf: z.string().uuid().optional(),
 +    expectedVersion: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1),
 +    expectedUpdatedAt: z.string().datetime(),
 +  }).strict();
@@ -48,12 +104,25 @@ index 47762806..b42fe196 100644
      "/issues/:id",
      (req, _res, next) => {
 diff --git a/server/src/services/issues.ts b/server/src/services/issues.ts
-index 38c6afc0..52d7b1a5 100644
+index 38c6afc0..f38ab088 100644
 --- a/server/src/services/issues.ts
 +++ b/server/src/services/issues.ts
-@@ -7223,6 +7223,98 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
+@@ -2107,6 +2107,7 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
+   actorResponsibleUserId?: string | null;
+   trustExplicitResponsibleUserId?: boolean;
+   idempotencyKey?: string | null;
++  registryNudgeCreation?: { id: string; actorType: string; actorId: string };
+   allowDuplicate?: boolean;
+   assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
+   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
+@@ -7222,7 +7223,139 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
+   return Boolean(issue);
  }
  
++const registryNudgeCreatedAction = "issue.registry_nudge_created";
++const registryNudgeDescription = "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item.";
++const registryNudgeTitle = /^Registry expiry nudge \[(?:credentials|connections|renewals):[a-zA-Z0-9_.-]{1,120}:(?:expired|14-day|30-day):\d{4}-\d{2}-\d{2}\]$/;
++
  export function issueService(db: Db) {
 +  const nudgeAssignmentAction = "issue.registry_nudge_assignment";
 +
@@ -61,6 +130,14 @@ index 38c6afc0..52d7b1a5 100644
 +    const [row] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
 +      eq(activityLog.id, operationId), eq(activityLog.companyId, companyId),
 +      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, id), eq(activityLog.action, nudgeAssignmentAction),
++    ));
++    return row?.details ?? null;
++  }
++
++  async function nudgeCreationReceipt(companyId: string, id: string, requestId: string) {
++    const [row] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
++      eq(activityLog.id, requestId), eq(activityLog.companyId, companyId),
++      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, id), eq(activityLog.action, registryNudgeCreatedAction),
 +    ));
 +    return row?.details ?? null;
 +  }
@@ -73,6 +150,8 @@ index 38c6afc0..52d7b1a5 100644
 +    toAgentId: string;
 +    expectedVersion: number;
 +    expectedUpdatedAt: string;
++    creationId: string;
++    undoOf?: string;
 +    actorType: string;
 +    actorId: string;
 +  }) {
@@ -81,24 +160,51 @@ index 38c6afc0..52d7b1a5 100644
 +        eq(issues.companyId, input.companyId), eq(issues.id, input.id),
 +      )).for("update");
 +      if (!issue) throw conflict("The nudge is unavailable");
++      const [creation] = await tx.select().from(activityLog).where(and(
++        eq(activityLog.id, input.creationId), eq(activityLog.companyId, input.companyId),
++        eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.id), eq(activityLog.action, registryNudgeCreatedAction),
++      ));
++      if (!creation?.details) throw conflict("The issue has no verified registry creation receipt");
++      const [fence] = await tx.execute<{ active: boolean }>(sql`
++        select count(*) = 2 as active from pg_trigger where not tgisinternal and tgenabled in ('O', 'A') and (
++          (tgrelid = 'agent_wakeup_requests'::regclass and tgname = 'paperclip_registry_nudge_wake_fence') or
++          (tgrelid = 'heartbeat_runs'::regclass and tgname = 'paperclip_registry_nudge_run_fence')
++        )
++      `);
++      if (!fence?.active) throw conflict("The registry wake fence is unavailable");
 +      const [prior] = await tx.select().from(activityLog).where(eq(activityLog.id, input.operationId));
 +      if (prior) {
 +        const details = prior.details;
 +        if (prior.companyId !== input.companyId || prior.entityType !== "issue" || prior.entityId !== input.id ||
 +            prior.action !== nudgeAssignmentAction || prior.actorId !== input.actorId || prior.actorType !== input.actorType ||
 +            details?.fromAgentId !== input.fromAgentId || details?.toAgentId !== input.toAgentId ||
-+            details?.expectedVersion !== input.expectedVersion || details?.expectedUpdatedAt !== input.expectedUpdatedAt) {
++            details?.expectedVersion !== input.expectedVersion || details?.expectedUpdatedAt !== input.expectedUpdatedAt ||
++            details?.creationId !== input.creationId || (details?.undoOf ?? null) !== (input.undoOf ?? null)) {
 +          throw conflict("The operation ID belongs to a different request");
 +        }
 +        return details;
++      }
++      if (input.undoOf) {
++        const [forward] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
++          eq(activityLog.id, input.undoOf), eq(activityLog.companyId, input.companyId),
++          eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.id), eq(activityLog.action, nudgeAssignmentAction),
++        ));
++        const original = forward?.details;
++        if (!original || original.undoOf || original.creationId !== input.creationId ||
++            original.fromAgentId !== input.toAgentId || original.toAgentId !== input.fromAgentId ||
++            original.statusVersion !== input.expectedVersion || original.updatedAt !== input.expectedUpdatedAt) {
++          throw conflict("Undo must match the original registry assignment receipt");
++        }
++      } else if (creation.details.assigneeAgentId !== input.fromAgentId ||
++                 creation.details.statusVersion !== input.expectedVersion || creation.details.updatedAt !== input.expectedUpdatedAt) {
++        throw conflict("Reassignment must match the verified registry creation revision");
 +      }
 +      if (issue.status !== "backlog" || issue.statusVersion !== input.expectedVersion ||
 +          issue.updatedAt.toISOString() !== input.expectedUpdatedAt || issue.assigneeAgentId !== input.fromAgentId ||
 +          issue.assigneeUserId || issue.checkoutRunId || issue.executionRunId || issue.executionLockedAt ||
 +          issue.parentId || issue.projectId || issue.hiddenAt || issue.executionPolicy ||
 +          issue.priority !== "low" || issue.visibility !== "open" ||
-+          issue.description !== "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item." ||
-+          !/^Registry expiry nudge \[(?:credentials|connections|renewals):[a-zA-Z0-9_.-]{1,120}:(?:expired|14-day|30-day):\d{4}-\d{2}-\d{2}\]$/.test(issue.title)) {
++          issue.description !== registryNudgeDescription || !registryNudgeTitle.test(issue.title)) {
 +        throw conflict("The nudge is changed, locked, or outside the supported backlog scope");
 +      }
 +      // The issue's FOR UPDATE lock conflicts with the comment foreign key's KEY SHARE lock.
@@ -110,9 +216,7 @@ index 38c6afc0..52d7b1a5 100644
 +        inArray(agents.status, ["active", "idle", "running"]),
 +      )).for("share", { noWait: true });
 +      if (!target || input.fromAgentId === input.toAgentId) throw conflict("The replacement agent is unavailable");
-+      // Some wake producers can insert without taking the issue row lock. Fence inserts until
-+      // commit, but fail immediately if a queue writer is already in flight.
-+      await tx.execute(sql`lock table ${heartbeatRuns}, ${agentWakeupRequests} in share mode nowait`);
++      // The registry enqueue triggers take this same issue lock and recheck the selected owner.
 +      const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
 +        eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
 +        sql`(${heartbeatRuns.nativeIssueId} = ${input.id}::uuid
@@ -130,6 +234,7 @@ index 38c6afc0..52d7b1a5 100644
 +      }).where(eq(issues.id, input.id)).returning({ statusVersion: issues.statusVersion, updatedAt: issues.updatedAt });
 +      const receipt = {
 +        operationId: input.operationId, id: input.id, companyId: input.companyId, status: "backlog",
++        creationId: input.creationId, ...(input.undoOf ? { undoOf: input.undoOf } : {}),
 +        fromAgentId: input.fromAgentId, toAgentId: input.toAgentId,
 +        expectedVersion: input.expectedVersion, expectedUpdatedAt: input.expectedUpdatedAt,
 +        statusVersion: updated.statusVersion, updatedAt: updated.updatedAt.toISOString(),
@@ -150,21 +255,51 @@ index 38c6afc0..52d7b1a5 100644
    const instanceSettings = instanceSettingsService(db);
    const treeControlSvc = issueTreeControlService(db);
  
-@@ -9352,6 +9444,8 @@ export function issueService(db: Db) {
+@@ -9352,6 +9485,9 @@ export function issueService(db: Db) {
        };
      },
  
 +    changeNudgeAssignment,
 +    nudgeAssignmentReceipt,
++    nudgeCreationReceipt,
      getById: async (raw: string) => {
        const id = raw.trim();
        const identifier = normalizeIssueReferenceIdentifier(id);
+@@ -10721,6 +10857,7 @@ export function issueService(db: Db) {
+         actorResponsibleUserId,
+         trustExplicitResponsibleUserId,
+         idempotencyKey: rawIdempotencyKey,
++        registryNudgeCreation,
+         allowDuplicate,
+         assertCanReuseIssue,
+         onDeduplicated,
+@@ -11381,6 +11518,20 @@ export function issueService(db: Db) {
+         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
+         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
+         const [issue] = await tx.insert(issues).values(values).returning();
++        if (registryNudgeCreation) {
++          if (!issue.assigneeAgentId || issue.assigneeUserId || issue.status !== "backlog" || issue.priority !== "low" ||
++              issue.parentId || issue.projectId || issue.visibility !== "open" || issue.executionPolicy ||
++              issue.description !== registryNudgeDescription || !registryNudgeTitle.test(issue.title)) {
++            throw unprocessable("Invalid registry nudge creation");
++          }
++          await tx.insert(activityLog).values({
++            id: registryNudgeCreation.id, companyId, entityType: "issue", entityId: issue.id,
++            action: registryNudgeCreatedAction, actorType: registryNudgeCreation.actorType, actorId: registryNudgeCreation.actorId,
++            details: { id: issue.id, companyId, title: issue.title, status: issue.status,
++              assigneeAgentId: issue.assigneeAgentId, statusVersion: issue.statusVersion,
++              updatedAt: issue.updatedAt.toISOString(), creationId: registryNudgeCreation.id },
++          });
++        }
+         emitTaskCreatedAfterCommit(issue);
+         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
+         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
 diff --git a/server/src/__tests__/registry-nudge-assignment.test.ts b/server/src/__tests__/registry-nudge-assignment.test.ts
 new file mode 100644
-index 00000000..3a9c3fdb
+index 00000000..7936a165
 --- /dev/null
 +++ b/server/src/__tests__/registry-nudge-assignment.test.ts
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,162 @@
 +import { randomUUID } from "node:crypto";
 +import express from "express";
 +import request from "supertest";
@@ -186,17 +321,12 @@ index 00000000..3a9c3fdb
 +  });
 +  afterAll(async () => { await temporary?.cleanup(); });
 +
-+  async function fixture() {
++  async function fixture(nativeReceipt = true) {
 +    const companyId = randomUUID();
 +    await db.insert(companies).values({ id: companyId, name: "Registry sample", issuePrefix: `N${companyId.slice(0, 6)}` });
 +    const [from, to] = await db.insert(agents).values(["From", "To"].map(name => ({
 +      companyId, name, role: "engineer", adapterType: "process", status: "idle",
 +    }))).returning();
-+    const [issue] = await db.insert(issues).values({
-+      companyId, title: "Registry expiry nudge [credentials:fixture:14-day:2030-12-01]", status: "backlog",
-+      priority: "low", assigneeAgentId: from!.id,
-+      description: "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item.",
-+    }).returning();
 +    const app = express();
 +    app.use(express.json());
 +    app.use((req, _res, next) => {
@@ -205,10 +335,22 @@ index 00000000..3a9c3fdb
 +    });
 +    app.use("/api", issueRoutes(db, {} as any));
 +    app.use(errorHandler);
++    const creationId = randomUUID();
++    const createBody = { title: "Registry expiry nudge [credentials:fixture:14-day:2030-12-01]", status: "backlog",
++      priority: "low", assigneeAgentId: from!.id, idempotencyKey: creationId,
++      description: "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item." };
++    const createPath = `/api/companies/${companyId}/issues`;
++    const create = request(app).post(createPath);
++    if (nativeReceipt) create.set("X-Paperclip-Registry-Nudge-Creation", creationId);
++    const response = await create.send(createBody);
++    expect(response.status, JSON.stringify(response.body)).toBe(201);
++    if (nativeReceipt) expect(response.body.registryNudgeReceipt).toMatchObject({ creationId, id: response.body.id });
++    else expect(response.body.registryNudgeReceipt).toBeUndefined();
++    const [issue] = await db.select().from(issues).where(eq(issues.id, response.body.id));
 +    const path = (operationId: string) => `/api/issues/${issue!.id}/registry-nudge-assignment/${operationId}`;
-+    const body = { fromAgentId: from!.id, toAgentId: to!.id, expectedVersion: issue!.statusVersion,
++    const body = { fromAgentId: from!.id, toAgentId: to!.id, creationId, expectedVersion: issue!.statusVersion,
 +      expectedUpdatedAt: issue!.updatedAt.toISOString() };
-+    return { app, issue: issue!, body, path };
++    return { app, issue: issue!, body, path, createBody, createPath };
 +  }
 +
 +  it("allows one competing assignment, replays its receipt, and inverts at the new revision without dispatch", async () => {
@@ -222,12 +364,15 @@ index 00000000..3a9c3fdb
 +    expect(replay.body).toEqual(applied);
 +    const lookup = await request(app).get(path(applied.operationId));
 +    expect(lookup.body).toEqual(applied);
-+    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId,
++    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId, creationId: body.creationId,
 +      expectedVersion: applied.statusVersion, expectedUpdatedAt: applied.updatedAt };
-+    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(200);
++    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(409);
++    expect((await request(app).post(path(randomUUID())).send({ ...inverse, undoOf: body.creationId })).status).toBe(409);
++    expect((await request(app).post(path(randomUUID())).send({ ...inverse, undoOf: applied.operationId })).status).toBe(200);
 +    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
 +    expect(saved).toMatchObject({ ...issue, statusVersion: body.expectedVersion + 2, updatedAt: expect.any(Date) });
-+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id))).toHaveLength(2);
++    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
++      .filter(row => row.action === "issue.registry_nudge_assignment")).toHaveLength(2);
 +    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual([]);
 +    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, issue.companyId))).toEqual([]);
 +    expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
@@ -244,30 +389,64 @@ index 00000000..3a9c3fdb
 +    expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
 +    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
 +    expect(saved).toEqual(issue);
-+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id))).toEqual([]);
++    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, issue.id)))
++      .filter(row => row.action === "issue.registry_nudge_assignment")).toEqual([]);
 +  });
 +
-+  it("refuses while another transaction inserts an as-yet invisible wake", async () => {
++  it("refuses a wake selected for the old agent before reassignment and accepts the current agent", async () => {
 +    const { app, issue, body, path } = await fixture();
 +    let ready!: () => void;
 +    let release!: () => void;
-+    const wakeInserted = new Promise<void>(resolve => { ready = resolve; });
++    const oldOwnerSelected = new Promise<void>(resolve => { ready = resolve; });
 +    const finish = new Promise<void>(resolve => { release = resolve; });
 +    const producer = db.transaction(async tx => {
-+      await tx.insert(agentWakeupRequests).values({
-+        companyId: issue.companyId, agentId: body.fromAgentId, source: "assignment", payload: { issueId: issue.id },
-+      });
++      const [selected] = await tx.select({ agent: issues.assigneeAgentId }).from(issues).where(eq(issues.id, issue.id));
++      expect(selected?.agent).toBe(body.fromAgentId);
 +      ready();
 +      await finish;
-+    });
-+    await Promise.race([producer, wakeInserted]);
++      await tx.insert(agentWakeupRequests).values({
++        companyId: issue.companyId, agentId: selected!.agent!, source: "assignment", reason: "issue_assigned", payload: { issueId: issue.id },
++      });
++    }, { isolationLevel: "read committed" });
++    const refused = expect(producer).rejects.toMatchObject({ cause: { code: "23514" } });
++    await oldOwnerSelected;
 +    try {
-+      expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(409);
++      expect((await request(app).post(path(randomUUID())).send(body)).status).toBe(200);
++      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue.id));
 +    } finally {
 +      release();
-+      await producer;
 +    }
-+    expect(await db.select().from(issues).where(eq(issues.id, issue.id))).toEqual([issue]);
++    await refused;
++    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, issue.companyId))).toEqual([]);
++    await db.insert(agentWakeupRequests).values({
++      companyId: issue.companyId, agentId: body.toAgentId, source: "assignment", reason: "issue_status_changed", payload: { issueId: issue.id },
++    });
++    await expect(db.insert(heartbeatRuns).values({ companyId: issue.companyId,
++      agentId: body.fromAgentId, issueId: issue.id, status: "queued", invocationSource: "assignment",
++      contextSnapshot: { wakeReason: "issue_assigned" } }))
++      .rejects.toMatchObject({ cause: { code: "23514" } });
++    await db.insert(heartbeatRuns).values({ companyId: issue.companyId,
++      agentId: body.toAgentId, issueId: issue.id, status: "queued", invocationSource: "assignment",
++      contextSnapshot: { wakeReason: "issue_status_changed" } });
++    await db.insert(agentWakeupRequests).values({
++      companyId: issue.companyId, agentId: body.fromAgentId, source: "on_demand", reason: "issue_mentioned", payload: { issueId: issue.id },
++    });
++  });
++
++  it("does not promote an identical legacy issue or its deduplication mapping to native provenance", async () => {
++    const { app, issue, body, path, createBody, createPath } = await fixture(false);
++    const attemptId = randomUUID();
++    const collided = await request(app).post(createPath).set("X-Paperclip-Registry-Nudge-Creation", attemptId)
++      .send({ ...createBody, idempotencyKey: attemptId, allowDuplicate: false });
++    expect(collided.body).toMatchObject({ id: issue.id, deduplicationReason: "recent_open_title" });
++    expect(collided.body.registryNudgeReceipt).toBeUndefined();
++    const replay = await request(app).post(createPath).set("X-Paperclip-Registry-Nudge-Creation", attemptId)
++      .send({ ...createBody, idempotencyKey: attemptId, allowDuplicate: false });
++    expect(replay.body.registryNudgeReceipt).toBeUndefined();
++    expect((await request(app).post(path(randomUUID())).send({ ...body, creationId: attemptId })).status).toBe(409);
++    await db.insert(agentWakeupRequests).values({
++      companyId: issue.companyId, agentId: body.toAgentId, source: "assignment", payload: { issueId: issue.id },
++    });
 +  });
 +
 +  it("refuses to undo a nudge that someone has answered", async () => {
@@ -276,9 +455,71 @@ index 00000000..3a9c3fdb
 +    expect(applied.status).toBe(200);
 +    await db.insert(issueComments).values({ companyId: issue.companyId, issueId: issue.id, body: "Synthetic reply." });
 +    const inverse = { fromAgentId: body.toAgentId, toAgentId: body.fromAgentId,
++      creationId: body.creationId, undoOf: applied.body.operationId,
 +      expectedVersion: applied.body.statusVersion, expectedUpdatedAt: applied.body.updatedAt };
 +    expect((await request(app).post(path(randomUUID())).send(inverse)).status).toBe(409);
 +    const [saved] = await db.select().from(issues).where(eq(issues.id, issue.id));
 +    expect(saved?.assigneeAgentId).toBe(body.toAgentId);
 +  });
 +});
+diff --git a/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql b/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql
+new file mode 100644
+index 00000000..abd9902a
+--- /dev/null
++++ b/packages/db/src/migrations/0514_registry_nudge_enqueue_fence.sql
+@@ -0,0 +1,55 @@
++CREATE OR REPLACE FUNCTION paperclip_registry_nudge_check_enqueue() RETURNS trigger
++LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
++DECLARE
++  refs text[];
++  ref text;
++  current_owner uuid;
++  wake_reason text;
++BEGIN
++  IF TG_TABLE_NAME = 'heartbeat_runs' THEN
++    IF NEW.status NOT IN ('queued', 'running', 'scheduled_retry') THEN RETURN NEW; END IF;
++    refs := ARRAY[NEW.issue_id::text, NEW.native_issue_id::text,
++      NEW.context_snapshot->>'issueId', NEW.context_snapshot->>'taskId'];
++    wake_reason := NEW.context_snapshot->>'wakeReason';
++    IF wake_reason IS NULL AND NEW.wakeup_request_id IS NOT NULL THEN
++      SELECT reason INTO wake_reason FROM agent_wakeup_requests WHERE id = NEW.wakeup_request_id;
++    END IF;
++  ELSE
++    IF NEW.finished_at IS NOT NULL THEN RETURN NEW; END IF;
++    refs := ARRAY[NEW.payload->>'issueId', NEW.payload->>'taskId',
++      NEW.payload->'_paperclipWakeContext'->>'issueId', NEW.payload->'_paperclipWakeContext'->>'taskId'];
++    wake_reason := NEW.reason;
++  END IF;
++
++  FOR ref IN SELECT DISTINCT candidate FROM unnest(refs) AS candidate
++    WHERE candidate ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
++    ORDER BY candidate
++  LOOP
++    SELECT i.assignee_agent_id INTO current_owner
++      FROM issues i
++      WHERE i.company_id = NEW.company_id AND i.id = ref::uuid
++        AND EXISTS (SELECT 1 FROM activity_log a WHERE a.company_id = i.company_id
++          AND a.entity_type = 'issue' AND a.entity_id = i.id::text AND a.action = 'issue.registry_nudge_created')
++      FOR UPDATE OF i;
++
++    IF FOUND AND current_owner IS DISTINCT FROM NEW.agent_id
++      AND wake_reason IN ('issue_assigned', 'issue_status_changed', 'issue_assignment_recovery', 'issue_blockers_resolved')
++      AND EXISTS (SELECT 1 FROM activity_log a WHERE a.company_id = NEW.company_id
++        AND a.entity_type = 'issue' AND a.entity_id = ref::uuid::text AND a.action = 'issue.registry_nudge_assignment')
++    THEN
++      RAISE EXCEPTION 'Registry nudge assignment changed before the assignment wake was saved' USING ERRCODE = 'check_violation';
++    END IF;
++  END LOOP;
++  RETURN NEW;
++END;
++$$;
++--> statement-breakpoint
++DROP TRIGGER IF EXISTS paperclip_registry_nudge_wake_fence ON agent_wakeup_requests;
++--> statement-breakpoint
++CREATE TRIGGER paperclip_registry_nudge_wake_fence BEFORE INSERT OR UPDATE OF agent_id, company_id, payload, reason, status, finished_at
++ON agent_wakeup_requests FOR EACH ROW EXECUTE FUNCTION paperclip_registry_nudge_check_enqueue();
++--> statement-breakpoint
++DROP TRIGGER IF EXISTS paperclip_registry_nudge_run_fence ON heartbeat_runs;
++--> statement-breakpoint
++CREATE TRIGGER paperclip_registry_nudge_run_fence BEFORE INSERT OR UPDATE OF agent_id, company_id, issue_id, native_issue_id, context_snapshot, status, wakeup_request_id
++ON heartbeat_runs FOR EACH ROW EXECUTE FUNCTION paperclip_registry_nudge_check_enqueue();

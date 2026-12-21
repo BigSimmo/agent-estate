@@ -146,6 +146,7 @@ class LiveNudgeTests(unittest.TestCase):
         self.title_collision = False
         self.receipts = {}
         self.legacy = False
+        self.mutate_after_commit = False
 
     def request(self, method, path, body=None):
         if method == "GET":
@@ -153,10 +154,10 @@ class LiveNudgeTests(unittest.TestCase):
                 db.execute("BEGIN IMMEDIATE")  # HTTP reads must not hold the journal writer lock.
             if path.endswith("/agents"):
                 return [{"id": id_, "status": "idle"} for id_ in (self.alice, self.bob)]
-            if self.fail_read:
-                raise RuntimeError("simulated read failure")
             if "/registry-nudge-assignment/" in path:
                 return self.receipts[path]
+            if self.fail_read:
+                raise RuntimeError("simulated issue read failure")
             return dict(self.issue)
         self.assertEqual(method, "POST")
         self.writes.append((method, path, body))
@@ -174,6 +175,8 @@ class LiveNudgeTests(unittest.TestCase):
             self.receipts[path] = {**body, "operationId": path.rsplit("/", 1)[1], "id": self.issue_id,
                                    "companyId": self.company, "status": "backlog",
                                    "statusVersion": self.issue["statusVersion"], "updatedAt": self.issue["updatedAt"]}
+            if self.mutate_after_commit:
+                self.issue["updatedAt"] = "edited-after-assignment"
             if self.lose_response:
                 raise RuntimeError("simulated lost response")
             return self.receipts[path]
@@ -184,6 +187,10 @@ class LiveNudgeTests(unittest.TestCase):
         response = dict(self.issue)
         if self.title_collision:
             response["deduplicationReason"] = "recent_open_title"
+        elif not self.legacy:
+            response["registryNudgeReceipt"] = {**self.issue, "creationId": body["idempotencyKey"]}
+        if self.mutate_after_commit:
+            self.issue["updatedAt"] = "edited-after-create"
         return response
 
     def invoke(self, apply=None, to=None, undo=None, reconcile=None):
@@ -210,13 +217,16 @@ class LiveNudgeTests(unittest.TestCase):
             self.invoke(apply=self.key)
         self.age_nudge()
         self.assertEqual(self.invoke()["reassign"][0]["key"], self.key)
-        self.assertEqual(self.invoke(apply=self.key, to="bob")["action"], "reassign")
+        forward = self.invoke(apply=self.key, to="bob")
+        self.assertEqual(forward["action"], "reassign")
         self.assertEqual(self.issue["assigneeAgentId"], self.bob)
         self.assertEqual(self.invoke(undo=self.key)["action"], "undo-reassign")
         self.assertEqual((self.issue["assigneeAgentId"], self.issue["status"], self.issue["statusVersion"]),
                          (self.alice, "backlog", 2))
         self.assertEqual(self.writes[-1][2]["expectedVersion"], 1)
         self.assertEqual(self.writes[-1][2]["fromAgentId"], self.bob)
+        self.assertEqual(self.writes[-1][2]["undoOf"], forward["operationId"])
+        self.assertEqual(self.writes[-1][2]["creationId"], body["idempotencyKey"])
         self.assertEqual(len(self.writes), 3)
         self.args.journal = self.args.journal.with_name("second.sqlite")
         self.invoke(apply=self.key)
@@ -273,14 +283,46 @@ class LiveNudgeTests(unittest.TestCase):
         self.invoke(apply=self.key)
         self.assertEqual(self.writes[0][2], self.writes[1][2])
 
-    def test_known_response_survives_failed_confirmation_and_reconciles_with_get(self):
+    def test_known_create_closes_when_current_issue_cannot_be_read(self):
         self.fail_read = True
-        with self.assertRaisesRegex(RuntimeError, self.issue_id):
-            self.invoke(apply=self.key)
-        self.assertEqual(self.invoke()["pending"][0]["issueId"], self.issue_id)
-        self.fail_read = False
-        self.assertEqual(self.invoke(reconcile=self.key)["issueId"], self.issue_id)
+        self.assertEqual(self.invoke(apply=self.key)["currentState"], "unverified")
         self.assertEqual(self.invoke()["pending"], [])
+        self.age_nudge()
+        self.assertEqual(self.invoke()["reassign"], [])
+        self.assertEqual(len(self.writes), 1)
+
+    def test_known_create_closes_when_issue_changed_after_commit(self):
+        self.mutate_after_commit = True
+        result = self.invoke(apply=self.key)
+        self.assertEqual(result["currentState"], "changed")
+        self.assertEqual(result["creationId"], self.writes[0][2]["idempotencyKey"])
+        self.age_nudge()
+        self.assertEqual(self.invoke()["pending"], [])
+        self.assertEqual(self.invoke()["reassign"], [])
+        with self.assertRaisesRegex(ValueError, "new nudge"):
+            self.invoke(apply=self.key)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_known_assignment_closes_when_issue_changed_and_disables_undo(self):
+        self.invoke(apply=self.key)
+        self.age_nudge()
+        self.mutate_after_commit = True
+        self.lose_response = True
+        with self.assertRaisesRegex(RuntimeError, "write unconfirmed for reassign"):
+            self.invoke(apply=self.key, to="bob")
+        self.assertEqual(self.invoke(reconcile=self.key)["currentState"], "changed")
+        self.assertEqual(self.invoke()["pending"], [])
+        with self.assertRaisesRegex(ValueError, "unchanged, verified revision"):
+            self.invoke(undo=self.key)
+        self.assertEqual(len(self.writes), 2)
+
+    def test_legacy_create_closes_but_can_never_be_reassigned(self):
+        self.legacy = True
+        self.assertEqual(self.invoke(apply=self.key)["currentState"], "matched")
+        self.age_nudge()
+        self.assertEqual(self.invoke()["reassign"], [])
+        with self.assertRaisesRegex(ValueError, "not eligible"):
+            self.invoke(apply=self.key, to="bob")
         self.assertEqual(len(self.writes), 1)
 
     def test_title_collision_remains_visible_without_confirming_ownership(self):

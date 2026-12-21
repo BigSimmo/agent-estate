@@ -30,16 +30,19 @@ python -B registry/nudge.py --as-of DATE --journal JOURNAL --reconcile KEY
   This puts the nudge on their Paperclip board without starting a worker.
 - A confirmed nudge becomes eligible for reassignment after seven days. `--to`
   selects a different registry agent in the same company. `--undo` restores the
-  previous agent of a confirmed reassignment if its resulting revision still
-  matches. Both operations require the [Paperclip overlay](../vm/proposals/f80-nudge/README.md).
-  An older server refuses the dedicated request. The issue stays in backlog and
+  previous agent of a confirmed reassignment if its native receipt and resulting
+  revision still match. Both operations require the [Paperclip overlay](../vm/proposals/f80-nudge/README.md)
+  and a native creation receipt. Older servers can still create backlog nudges.
+  Those nudges are ineligible for assignment through this command. The issue stays in backlog and
   the operation leaves execution and wake requests untouched.
 - The journal records intent before writing, the returned issue ID before
   confirmation, and the time of verification. A definite refusal is retained in
   the audit history and the same key can be retried. An uncertain result appears
   under `pending` and blocks further writes for that key. Use `--reconcile KEY`
-  to verify a recorded create response or to fetch an assignment receipt and
-  verify the current issue by read. If a create response was lost or matched a
+  to verify a recorded create response or to fetch an assignment receipt. A known
+  commit closes even if the issue has since changed or current readback is unavailable.
+  The journal reports `currentState` and disables assignment or inverse undo from
+  an overwritten or unverified revision. If a create response was lost or matched a
   different issue by title, inspect the task and activity
   with the board operator. Keep using the original journal, including after a
   refusal or lost response. Paperclip retains create idempotency keys for seven

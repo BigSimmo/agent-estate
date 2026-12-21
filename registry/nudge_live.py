@@ -38,6 +38,8 @@ def api_client():
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode()
+        if method == "POST" and re.fullmatch(r"/companies/[^/]+/issues", path):
+            headers["X-Paperclip-Registry-Nudge-Creation"] = body["idempotencyKey"]
         try:
             with opener.open(Request(GUARD_API + path, data, headers, method=method), timeout=15) as response:
                 return json.load(response)
@@ -89,8 +91,12 @@ def live_report(db, company, registry, as_of, build_nudges):
     attempted_keys = {key for key, *_ in attempts}
     reassigned_or_pending = {key for key, action, finished, *_ in attempts
                              if action == "reassign" or finished is None}
+    verified_creates = {key for key, action, finished, _, after in attempts if action == "create" and finished
+                        and (saved := json.loads(after or "{}")).get("creationId")
+                        and saved.get("currentState") == "matched"}
     report["nudges"] = [item for item in report["nudges"] if item["key"] not in attempted_keys]
-    report["reassign"] = [item for item in report["reassign"] if item["key"] not in reassigned_or_pending]
+    report["reassign"] = [item for item in report["reassign"] if item["key"] in verified_creates
+                          and item["key"] not in reassigned_or_pending]
     report["pending"] = [
         {"key": key, "action": action, "issueId": json.loads(after or before or "{}").get("id")}
         for key, action, finished, before, after in attempts if finished is None
@@ -102,20 +108,44 @@ def title_for(key):
     return f"Registry expiry nudge [{key}]"
 
 
+def finish_commit(db, company, key, action, expected, authority, request):
+    issue_id = expected["id"]
+    recorded = {**expected, **authority, "currentState": "unverified"}
+    with db:
+        db.execute("""UPDATE operations SET after=?, finished_at=? WHERE company=? AND key=?
+                      AND action=? AND finished_at IS NULL""",
+                   (json.dumps(recorded), datetime.now(timezone.utc).isoformat(), company, key, action))
+    try:
+        issue = request("GET", f"/issues/{issue_id}")
+        latest = snapshot(issue, company, expected["title"], "backlog", expected["assigneeAgentId"])
+        recorded["currentState"] = "matched" if latest == expected else "changed"
+    except (KeyError, TypeError, ValueError):
+        recorded["currentState"] = "changed"
+    except (RuntimeError, OSError):
+        pass  # The independent committed receipt still closes the operation.
+    with db:
+        db.execute("UPDATE operations SET after=? WHERE company=? AND key=? AND action=?",
+                   (json.dumps(recorded), company, key, action))
+    return {"action": action, "key": key, "issueId": issue_id, "status": "backlog",
+            "currentState": recorded["currentState"], **authority}
+
+
 def confirm_create(db, company, key, body, observed, request):
     issue_id = observed["id"]
     if observed.get("titleCollision"):
         raise ValueError(f"Paperclip matched a different request by title (issue {issue_id})")
-    expected = snapshot(observed, company, title_for(key), "backlog", body["assigneeAgentId"])
-    verified = snapshot(request("GET", f"/issues/{issue_id}"), company, title_for(key),
-                        "backlog", body["assigneeAgentId"])
-    if verified != expected:
-        raise ValueError("issue changed before the write could be verified")
-    with db:
-        db.execute("""UPDATE operations SET finished_at=? WHERE company=? AND key=?
-                      AND action='create' AND finished_at IS NULL""",
-                   (datetime.now(timezone.utc).isoformat(), company, key))
-    return {"action": "create", "key": key, "issueId": issue_id, "status": "backlog"}
+    receipt = observed.get("registryNudgeReceipt")
+    if receipt is not None:
+        if not isinstance(receipt, dict) or receipt.get("creationId") != body["idempotencyKey"] or receipt.get("id") != issue_id:
+            raise ValueError("Paperclip creation receipt does not match the journal intent")
+        expected = snapshot(receipt, company, title_for(key), "backlog", body["assigneeAgentId"])
+        authority = {"creationId": receipt["creationId"]}
+    else:
+        if observed.get("deduplicationReason"):
+            raise ValueError("a deduplicated create response requires a native creation receipt")
+        expected = snapshot(observed, company, title_for(key), "backlog", body["assigneeAgentId"])
+        authority = {}
+    return finish_commit(db, company, key, "create", expected, authority, request)
 
 
 def assignment_path(before, operation_id):
@@ -129,18 +159,14 @@ def confirm_assignment(db, company, key, action, before, intent, request):
                 "companyId": company, "status": "backlog", "statusVersion": before["statusVersion"] + 1}
     if not isinstance(receipt, dict) or any(receipt.get(field) != value for field, value in expected.items()):
         raise ValueError("Paperclip assignment receipt does not match the journal intent")
-    issue = request("GET", f"/issues/{before['id']}")
-    after = snapshot(issue, company, title_for(key), "backlog", body["toAgentId"])
     expected_issue = {**before, "assigneeAgentId": body["toAgentId"],
                       "statusVersion": receipt["statusVersion"], "updatedAt": receipt["updatedAt"]}
-    if after != expected_issue:
-        raise ValueError("issue changed before the assignment could be verified")
-    with db:
-        db.execute("""UPDATE operations SET after=?, finished_at=? WHERE company=? AND key=?
-                      AND action=? AND finished_at IS NULL""",
-                   (json.dumps(after), datetime.now(timezone.utc).isoformat(), company, key, action))
-    return {"action": action, "key": key, "issueId": before["id"], "status": "backlog",
-            "operationId": intent["operationId"]}
+    if not isinstance(receipt.get("updatedAt"), str) or not receipt["updatedAt"]:
+        raise ValueError("Paperclip assignment receipt lacks the result revision")
+    authority = {"operationId": intent["operationId"]}
+    if body.get("creationId"):
+        authority["creationId"] = body["creationId"]
+    return finish_commit(db, company, key, action, expected_issue, authority, request)
 
 
 def assign(db, company, key, args, registry, report, request):
@@ -151,13 +177,18 @@ def assign(db, company, key, args, registry, report, request):
     if not prior or (not args.undo and not any(item["key"] == key for item in report["reassign"])):
         raise ValueError("key is not eligible for this backlog assignment")
     owner, prior_before, prior_after = prior
-    before = json.loads(prior_after)
+    committed = json.loads(prior_after)
+    if committed.get("currentState") != "matched" or not committed.get("creationId") or (args.undo and not committed.get("operationId")):
+        raise ValueError("the prior commit lacks an unchanged, verified revision for this assignment")
+    before = {field: committed.get(field) for field in FIELDS}
     target = (json.loads(prior_before)["assigneeAgentId"] if args.undo else
               agent_id(registry, request("GET", f"/companies/{company}/agents"), args.to))
     if target == before["assigneeAgentId"]:
         raise ValueError("replacement must differ from the existing owner")
-    body = {"fromAgentId": before["assigneeAgentId"], "toAgentId": target,
+    body = {"fromAgentId": before["assigneeAgentId"], "toAgentId": target, "creationId": committed["creationId"],
             "expectedVersion": before["statusVersion"], "expectedUpdatedAt": before["updatedAt"]}
+    if args.undo:
+        body["undoOf"] = committed["operationId"]
     operation_id = str(uuid5(NAMESPACE_URL, f"{GUARD_API}/{company}/registry-nudge/{key}/{action}/{target}"))
     intent = {"operationId": operation_id, "body": body}
     started = datetime.now(timezone.utc).isoformat()
@@ -255,6 +286,10 @@ def run(args, registry, build_nudges, request=None):
             observed["id"] = issue_id
             if response.get("deduplicationReason") == "recent_open_title":
                 observed["titleCollision"] = True
+            if response.get("deduplicationReason"):
+                observed["deduplicationReason"] = response["deduplicationReason"]
+            if "registryNudgeReceipt" in response:
+                observed["registryNudgeReceipt"] = response["registryNudgeReceipt"]
             with db:
                 db.execute("UPDATE operations SET after=? WHERE company=? AND key=? AND action='create'",
                            (json.dumps(observed), company, key))
