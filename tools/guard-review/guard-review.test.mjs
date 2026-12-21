@@ -24,7 +24,8 @@ test('repo config: plain PR passes without review, high-risk paths still need on
   assert.equal(run({ files: PLAIN }).state, 'success');
   for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
     'vm/scripts/deploy-sidecar.sh', 'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
-    'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md']) {
+    'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md',
+    'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs']) {
     assert.equal(run({ files: ['docs/readme.md', f] }).state, 'failure', f);
   }
 });

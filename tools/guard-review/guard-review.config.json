@@ -31,11 +31,17 @@
     "hardline",
     "install",
     "owner-approval",
-    ".pem"
+    ".pem",
+    "hook",
+    "key",
+    "gate",
+    "enforce",
+    "policy"
   ],
   "phiBasenameWord": true,
   "prefixes": [
-    ".github/workflows/"
+    ".github/workflows/",
+    ".githooks/"
   ],
   "paths": [
     "vm/services/paperclip-phi.mjs",
