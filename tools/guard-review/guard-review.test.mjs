@@ -274,3 +274,14 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   assert.equal(await main(env, ['--scan'], sc.api, empty), 1);
   assert.deepEqual(sc.posts.map((p) => p.state), ['failure']);
 }));
+
+test('RISK: high in the body or a trusted comment makes a plain PR need review', () => {
+  const flaggedPr = pr('AUTHOR-AGENT: agent-one\nRISK: high\nsummary');
+  assert.equal(evaluate({ pr: flaggedPr, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('RISK: high')], reviews: [], config }).state, 'failure');
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  assert.equal(evaluate({ pr: flaggedPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
+  // Untrusted or quoted markers do not count.
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('> RISK: high')], reviews: [], config }).state, 'success');
+});

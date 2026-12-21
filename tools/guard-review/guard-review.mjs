@@ -89,6 +89,15 @@ export function declared(text, re) {
 
 export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 
+// Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
+// (author or reviewer) makes the PR need an independent approval even when no guard path matched.
+// Path lists miss behaviour risk (deleting branches, live reassignment); nothing lowers a PR's risk.
+const RISK_HIGH_RE = /^RISK:[ \t]*high$/i;
+export function declaredHighRisk(body, comments = []) {
+  if (lines(body).some((l) => RISK_HIGH_RE.test(l))) return true;
+  return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_HIGH_RE.test(l)));
+}
+
 // Returns the reviewer label (string) for a valid independent approval comment that no later trusted
 // `REVIEW: CHANGES` comment cancels, else null. Comments are ordered by when they were last written.
 // With no author login the PR cannot prove independence by login, so every approval needs the declarations.
@@ -170,7 +179,8 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   // Exempt only a real GitHub bot account (type Bot) whose login is listed; a user named like a bot is not exempt.
   const exempt = pr.user?.type === 'Bot'
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
-  if (!guards.length && (!all || exempt)) {
+  const flagged = !guards.length && declaredHighRisk(pr.body, comments);
+  if (!guards.length && !flagged && (!all || exempt)) {
     return { state: 'success', description: exempt ? `author ${authorLogin} exempt; no guard files changed` : 'no guard files changed' };
   }
   const author = pr.user?.login || '';
@@ -181,7 +191,7 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
-  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : 'every PR needs review';
+  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? 'RISK: high declared' : 'every PR needs review';
   return { state: 'failure', description: clip(`${what}; ${why}`) };
 }
 
