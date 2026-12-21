@@ -1414,7 +1414,8 @@ function boardCadenceEligible(issue, nowMs) {
   const kv = issue?.kvLabels || {};
   return BOARD_CADENCE_STATUSES.has(issue?.status) && issue.visibility !== 'private' &&
     !trackingOnly(issue) && kv.kind !== 'tracker' && !kv.revisit && !expiredTest(issue, nowMs) && !isCanary(issue) &&
-    !executionLocked(issue) && (issue.status === 'blocked' || !issueReplayHold(issue));
+    !executionLocked(issue) && !issue.activeRecoveryAction && !issue.scheduledRetry &&
+    (issue.status === 'blocked' || !issueReplayHold(issue));
 }
 
 function needsReviewStage(issue) {
@@ -1515,13 +1516,13 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
       if (!stale(fresh)) continue;
       // A board comment can wake (and on some Paperclip builds reopen) an issue. The task document
       // stores the same one-line update with revision history and no dispatch side effects.
-      const documentRoute = `${route}/documents/24-hour-state`;
+      const documentRoute = `${route}/documents/sweeper-24-hour-state`;
       const existing = await call('GET', documentRoute);
       const doc = existing.statusCode === 200 ? existing.json : null;
       if (existing.statusCode !== 404 && (!doc?.latestRevisionId || !Number.isFinite(Date.parse(doc.updatedAt)))) {
         throw new Error('status_document_unavailable');
       }
-      if (doc && (doc.lockedAt || Date.parse(doc.updatedAt) > nowMs - DAY_MS)) continue;
+      if (doc && (doc.lockedAt || !doc.body?.startsWith('Sweeper 24-hour state: ') || Date.parse(doc.updatedAt) > nowMs - DAY_MS)) continue;
       const comments = completeProofList(await call('GET', `${route}/comments`), 'comments');
       if (!comments) throw new Error('comments_unavailable');
       if (comments.some((c) => !c.deletedAt && Date.parse(c.createdAt) > nowMs - DAY_MS)) continue;

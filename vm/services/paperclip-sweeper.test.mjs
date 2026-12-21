@@ -60,7 +60,7 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
   assert.equal(writes.length, 3);
 });
 
-test('board cadence re-reads ESTOP before a stage or comment write', async () => {
+test('board cadence re-reads ESTOP before a stage or status document write', async () => {
   const nowMs = Date.parse('2026-12-21T00:00:00Z');
   const dir = mkdtempSync(join(tmpdir(), 'board-cadence-estop-'));
   const estopFile = join(dir, 'ESTOP');
@@ -76,7 +76,7 @@ test('board cadence re-reads ESTOP before a stage or comment write', async () =>
         options: { boardCadence: 'auto', reviewRota: ['reviewer'] }, call: async (method, route) => {
           seen.push(method);
           if (seen.length === (kind === 'stage' ? 2 : 4)) writeFileSync(estopFile, JSON.stringify({ active: true }));
-          if (route.endsWith('/documents/24-hour-state')) return { statusCode: 404 };
+          if (route.endsWith('/documents/sweeper-24-hour-state')) return { statusCode: 404 };
           return { statusCode: 200, json: route.endsWith('/comments') ? [] : issue };
         } });
       assert.ok(seen.every((verb) => verb === 'GET'));
