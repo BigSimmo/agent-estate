@@ -110,7 +110,7 @@ export function windows(nowMs, cfg) {
 // scaled up by `multiple`, so a new agent is not paused on its first busy hour.
 // History is measured per agent: an agent created inside the baseline window only counts the hours since it existed.
 // In pause mode, an agent whose last trip was capped or failed is retried every pass (without a new alert).
-export const RETRY_ACTIONS = new Set(['pause_capped', 'pause_failed']);
+export const RETRY_ACTIONS = new Set(['pause_capped', 'pause_failed', 'pause_unknown_agent']);
 export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
   const scale = cfg.windowMinutes / 60;
   const shortStart = nowMs - cfg.windowMinutes * 60_000;
@@ -135,7 +135,7 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
     // Cooldown runs from the last delivered alert, so a failed alert is retried on the next pass.
     const last = Date.parse(prev?.alertedAt ?? '');
     const cooling = Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR;
-    // In pause mode, a trip that was only flagged (report mode, a capped or a failed pause) gets
+    // In pause mode, a trip that was only flagged (report mode, a capped, failed or withheld pause) gets
     // a pause attempt inside the cooldown, with an update on the same alert instead of a new one.
     const retry = cooling && cfg.mode === 'pause' && (RETRY_ACTIONS.has(prev?.action) || prev?.action === 'flagged');
     if (cooling && !retry) continue;

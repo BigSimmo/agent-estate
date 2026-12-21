@@ -380,3 +380,16 @@ test('Codex P2 (round 4): a pending pause comment stays with its own alert after
   assert.equal(comment.path, '/api/issues/issue-1/comments');
   assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).trips[A].pendingComment, undefined);
 });
+
+test('Codex bot P2: a pause withheld for missing agent details is retried once the details recover, without a second alert', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const short = [{ agentId: A, inputTokens: 90_000_000 }];
+  const missing = fakePaperclip({ short, base: [], agentRows: [{ id: A, name: 'codex', status: 'idle' }] });
+  const r1 = await runOnce({ env, fetcher: missing.fetcher, nowMs: NOW, estop: noEstop, stateFile });
+  assert.equal(r1.trips[0].action, 'pause_unknown_agent');
+  const recovered = fakePaperclip({ short, base: [], agentRows: ROSTER });
+  const r2 = await runOnce({ env, fetcher: recovered.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r2.trips[0].action, 'paused');
+  assert.equal(recovered.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
+});
