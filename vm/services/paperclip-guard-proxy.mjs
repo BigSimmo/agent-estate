@@ -258,7 +258,10 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   } catch {
     return ctx;
   }
-  if (res.statusCode === 200 && Array.isArray(res.json)) ctx.children = res.json;
+  if (res.statusCode === 200 && Array.isArray(res.json) && res.json.every(
+    (child) => typeof child?.id === 'string' && child.id.trim() &&
+      typeof child.status === 'string' && child.status.trim(),
+  )) ctx.children = res.json;
   return ctx;
 }
 
@@ -318,7 +321,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMis
     };
   }
   const openChildren = context.children.filter(
-    (ch) => ch && !['done', 'cancelled'].includes(String(ch.status || '').toLowerCase()),
+    (ch) => !['done', 'cancelled'].includes(ch.status.toLowerCase()),
   );
   if (openChildren.length > 0) {
     return {

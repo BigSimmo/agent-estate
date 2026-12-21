@@ -1186,10 +1186,15 @@ test('only the configured owner web session can close without proof, and open ch
   assert.equal(recovery.status, 422);
   assert.equal((await recovery.json()).error, 'issue_children_unavailable');
 
-  // A non-list answer is refused too.
+  // Malformed child responses cannot establish that the issue has no open children.
   childStatus = 200;
-  childList = { rows: [] };
-  assert.equal((await send(close)).status, 422);
+  for (const malformed of [{ rows: [] }, [null], [{ id: 'child' }]]) {
+    childList = malformed;
+    for (const response of [await send(close), await send(done, undefined, undefined, owner)]) {
+      assert.equal(response.status, 422);
+      assert.equal((await response.json()).error, 'issue_children_unavailable');
+    }
+  }
 
   // No open children: the close goes through.
   childList = [];
