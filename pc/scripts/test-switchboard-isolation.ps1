@@ -36,6 +36,9 @@ Assert-TrialTest (!(Test-TrialIdentity $ids[1] @($ids[0],$ids[1]))) 'Multiple ta
 Assert-TrialTest (!(Test-TrialIdentity $ids[0] @('S-1-5-19'))) 'Shared service identity accepted'
 foreach ($i in 0..2) {
     $s = New-TrialAction $i $ids
-    Assert-TrialTest ($s -match 'powershell.exe' -and $s -match "-Index $i " -and $s -notmatch 'EncodedCommand|Bypass|OP_SERVICE_ACCOUNT_TOKEN|op://') 'Unexpected launch action'
+    Assert-TrialTest ($s -match 'node.exe' -and $s -match " $i " -and $s -notmatch 'EncodedCommand|Bypass|OP_SERVICE_ACCOUNT_TOKEN|op://') 'Unexpected launch action'
+    $exec = Get-TrialExec $i $ids
+    Assert-TrialTest (('"{0}" {1}' -f $exec.Execute,$exec.Arguments) -ceq $s) 'Action changed during registration'
+    Assert-TrialTest ((Get-OldTrialAction $i $ids) -match "-Index $i ") 'Legacy ownership lost'
 }
 Write-Output 'PASS: 3 unique task SIDs, protected ACLs, read-only grants, identity checks and pinned actions. Synthetic only.'

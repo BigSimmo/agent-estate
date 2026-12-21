@@ -9,6 +9,9 @@ $ErrorActionPreference = 'Stop'
 $TrialRoot = 'C:\Program Files\SwitchboardTrial'
 $TrialScript = "$TrialRoot\switchboard-isolation.ps1"
 $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$ProbeNode = 'C:\Program Files\nodejs\node.exe'
+$ProbePath = "$TrialRoot\switchboard-probe.mjs"
+$ProbeDigest = '212705A804D12D640A9C27161418C83406A595DF551DC6ABF64816DD4FD6093E'
 $TrialNames = @('Estate_Switchboard_Reader_Host','Estate_Switchboard_Reader_Hermes','Estate_Switchboard_Reader_OpenClaw')
 $TrialTag = 'Switchboard restricted reader v1, synthetic isolation only'
 
@@ -38,8 +41,28 @@ function New-TrialAcl([string]$Reader, [switch]$Directory) {
     return $acl
 }
 
-function New-TrialAction([int]$Number,[string[]]$Ids) {
+function Get-OldTrialAction([int]$Number,[string[]]$Ids) {
     '"{0}" -NoLogo -NoProfile -NonInteractive -File "{1}" -Mode Probe -Index {2} -Sids {3}' -f $TrialShell,$TrialScript,$Number,($Ids -join ',')
+}
+
+function New-TrialAction([int]$Number,[string[]]$Ids) {
+    '"{0}" --no-addons "{1}" {2} {3}' -f $ProbeNode,$ProbePath,$Number,($Ids -join ',')
+}
+
+function Get-TrialExec([int]$Number,[string[]]$Ids) {
+    $cmd = New-TrialAction $Number $Ids
+    New-ScheduledTaskAction -Execute $ProbeNode -Argument $cmd.Substring($ProbeNode.Length + 3) -WorkingDirectory $TrialRoot
+}
+
+function Install-TrialProbe {
+    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -ne '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237') { throw 'Unexpected Node runtime' }
+    if (!(Test-Path -LiteralPath $ProbePath)) {
+        [IO.File]::Copy((Join-Path $PSScriptRoot 'switchboard-probe.mjs'),$ProbePath,$false)
+        Set-Acl -LiteralPath $ProbePath -AclObject (New-TrialAcl -Reader 'S-1-5-19')
+    }
+    Assert-TrialPath $ProbePath
+    if ((Get-FileHash -LiteralPath $ProbePath).Hash -ne $ProbeDigest -or
+        !(Test-TrialAcl (Get-Acl -LiteralPath $ProbePath) 'S-1-5-19')) { throw 'Untrusted diagnostic' }
 }
 
 function Test-TrialProbe {
@@ -67,7 +90,7 @@ function Get-TrialTask([int]$Number, [string[]]$Ids) {
     if (!$t) { return }
     $cmd = '"{0}" {1}' -f $t.Actions[0].Execute,$t.Actions[0].Arguments
     if ($t.Description -cne $TrialTag -or $t.Actions.Count -ne 1 -or $t.Triggers -or
-        $cmd -cne (New-TrialAction $Number $Ids) -or $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
+        $cmd -cnotin @((New-TrialAction $Number $Ids),(Get-OldTrialAction $Number $Ids)) -or $t.Actions[0].WorkingDirectory -ine $TrialRoot -or
         $t.Principal.UserId -notin @('S-1-5-19','LOCAL SERVICE','NT AUTHORITY\LOCAL SERVICE') -or
         $t.Principal.ProcessTokenSidType -ne 'Unrestricted') { throw 'Existing task does not match the approved action' }
     $t
@@ -111,9 +134,10 @@ function Assert-TrialFiles([string[]]$Ids) {
 
 function Confirm-TrialProof([string[]]$Ids) {
     Assert-TrialFiles $Ids
+    Install-TrialProbe
     foreach ($i in 0..2) {
         $t = Get-TrialTask $i $Ids
-        if (!$t -or $t.State -ne 'Ready') { throw 'Expected an idle reader' }
+        if (!$t -or $t.State -ne 'Ready' -or $t.Actions[0].Execute -cne $ProbeNode) { throw 'Expected an idle Node reader' }
         $before = ($t | Get-ScheduledTaskInfo).LastRunTime
         Start-ScheduledTask -InputObject $t
         $until = [DateTime]::UtcNow.AddSeconds(60)
@@ -158,11 +182,24 @@ if ($Mode -eq 'Resume') {
         if (!$t -or $t.State -ne 'Disabled') { throw 'Expected the three disabled diagnostic tasks' }
         $t
     }
+    Install-TrialProbe
     try {
-        foreach ($t in $tasks) { Enable-ScheduledTask -InputObject $t | Out-Null }
+        foreach ($i in 0..2) {
+            if ($tasks[$i].Actions[0].Execute -cne $ProbeNode) {
+                Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i] -Action (Get-TrialExec $i $ids) | Out-Null
+            }
+            $owned = Get-TrialTask $i $ids
+            if (!$owned -or $owned.Actions[0].Execute -cne $ProbeNode) { throw 'Incorrect probe' }
+            Enable-ScheduledTask -InputObject $owned | Out-Null
+        }
         Confirm-TrialProof $ids
     } finally {
-        foreach ($t in $tasks) { Disable-ScheduledTask -InputObject $t | Out-Null }
+        $failures = 0
+        foreach ($i in 0..2) {
+            try { Disable-ScheduledTask -InputObject (Get-TrialTask $i $ids) | Out-Null }
+            catch { $failures++ }
+        }
+        if ($failures) { throw 'Could not disable every owned task' }
     }
     return
 }
@@ -174,14 +211,14 @@ $null = [IO.Directory]::CreateDirectory($TrialRoot,(New-TrialAcl -Directory -Rea
 Assert-TrialPath $TrialRoot
 [IO.File]::Copy($PSCommandPath,$TrialScript,$false)
 Set-Acl -LiteralPath $TrialScript -AclObject (New-TrialAcl -Reader 'S-1-5-19')
+Install-TrialProbe
 $created = @()
 try {
     foreach ($i in 0..2) {
         $file = "$TrialRoot\reader-$i.marker"
         [IO.File]::WriteAllText($file,"synthetic-$i")
         Set-Acl -LiteralPath $file -AclObject (New-TrialAcl -Reader $ids[$i])
-        $cmd = New-TrialAction $i $ids
-        $act = New-ScheduledTaskAction -Execute $TrialShell -Argument $cmd.Substring($TrialShell.Length + 3) -WorkingDirectory $TrialRoot
+        $act = Get-TrialExec $i $ids
         $who = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited -ProcessTokenSidType Unrestricted
         $opt = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         $task = New-ScheduledTask -Description $TrialTag -Action $act -Principal $who -Settings $opt
