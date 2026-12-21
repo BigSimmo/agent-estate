@@ -26,6 +26,8 @@ jobs:
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
         run: node --test pc/scripts/save-this/test-save-this.mjs
+      - name: Yearly exit-copy (synthetic folders, Windows and Ubuntu)
+        run: node --test pc/scripts/test-exit-copy.mjs
       - name: B16 library gate (fake local server, made-up data)
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
