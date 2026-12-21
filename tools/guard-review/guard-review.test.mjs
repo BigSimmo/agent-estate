@@ -313,3 +313,15 @@ test('RISK: high in the body or a trusted comment makes a plain PR need review',
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('> RISK: high')], reviews: [], config }).state, 'success');
 });
+
+test('exempt bot: low-risk PR passes without self-review, but a trusted CHANGES still holds it', () => {
+  const bot = { head: { sha: HEAD }, user: { login: (config.exemptAuthors || ['dependabot[bot]'])[0], type: 'Bot' }, body: '' };
+  const cfg = { ...config, exemptAuthors: [bot.user.login] };
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: [], config: cfg }).state, 'success');
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T01:00:00Z' });
+  const r = evaluate({ pr: bot, files: PLAIN, comments: [changes], reviews: [], config: cfg });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /CHANGES/);
+  const formal = [{ state: 'CHANGES_REQUESTED', author_association: 'OWNER', user: { login: 'reviewer' }, submitted_at: '2026-12-21T01:00:00Z', commit_id: HEAD }];
+  assert.equal(evaluate({ pr: bot, files: PLAIN, comments: [], reviews: formal, config: { ...cfg, scope: 'all' } }).state, 'failure');
+});

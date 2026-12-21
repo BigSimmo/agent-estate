@@ -199,16 +199,18 @@ export function evaluate({ pr, files, comments, reviews, config }) {
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
   const flagged = !guards.length && declaredHighRisk(pr.body, comments);
   const lowRisk = !guards.length && !flagged;
-  if (lowRisk && exempt) {
-    return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
-  }
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
+  // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
+  if (lowRisk && cutoff && !reviewer) {
+    return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
+  }
+  if (lowRisk && exempt) {
+    return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
+  }
   if (lowRisk && !all) {
-    // A trusted REVIEW: CHANGES holds even a low-risk PR until an independent approval comes after it.
-    if (cutoff && !reviewer) return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
     if (selfReviewed(comments, head, author, authorAgent)) {
       return { state: 'success', description: clip(`low risk; SELF-REVIEW: PASS ${head.slice(0, 12)} by ${authorAgent}`) };
     }
