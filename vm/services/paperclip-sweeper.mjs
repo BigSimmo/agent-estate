@@ -936,6 +936,162 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
   }
 }
 
+// Close requests (21 Dec 2026). The claude.ai Paperclip connector and agent keys get 409 MCP_ACTIVE_EXECUTION
+// (or 403) when they try to close a task that has a queued or running run, so a task the owner wants closed can
+// stay open for days. A board user (or an agent named in PAPERCLIP_CLOSE_REQUEST_AGENT_IDS) asks for a close by
+// posting a comment whose first line starts `CLOSE-REQUEST: done` or `CLOSE-REQUEST: cancelled`, with a reason.
+// The sweeper's board key then sets that status. The board itself stops the issue's active run when the status
+// changes; if the PATCH is still refused with 409, live runs are cancelled once and the PATCH retried once.
+// A later `CLOSE-REQUEST: keep` from an allowed author withdraws the request. Bounds: issues updated in the last
+// 48 h only, at most 120 comment reads and 10 closes per pass, ESTOP stops writes, tracking-only issues are held.
+// Switch: PAPERCLIP_CLOSE_REQUEST=off (or options.closeRequest). Results: report.closeRequests.
+export const CLOSE_REQUEST_MARKER = /^\s*CLOSE-REQUEST:\s*(done|cancelled|canceled|keep)\b/i;
+export const CLOSE_REQUEST_MAX_PER_PASS = 10;
+export const CLOSE_REQUEST_MAX_COMMENT_READS = 120;
+export const CLOSE_REQUEST_WINDOW_MS = 2 * DAY_MS;
+export const CLOSE_REQUEST_DONE_NOTE = /^Closed as (done|cancelled) by the sweeper on a close request/;
+
+export function closeRequestEnabled(options = {}, env = process.env) {
+  const raw = options.closeRequest ?? env.PAPERCLIP_CLOSE_REQUEST ?? 'on';
+  return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+export function closeRequestAgentIds(options = {}, env = process.env) {
+  const raw = options.closeRequestAgentIds ?? env.PAPERCLIP_CLOSE_REQUEST_AGENT_IDS ?? '';
+  return new Set(String(raw).split(',').map((s) => s.trim()).filter(Boolean));
+}
+
+// The newest close request from an allowed author (board user, or a listed agent), or null.
+// Returns { status: 'done'|'cancelled', commentId, createdAt } unless the newest request is `keep`.
+export function latestCloseRequest(comments, allowedAgents = new Set()) {
+  const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
+  let newest = null;
+  let consumedMs = -Infinity;
+  for (const c of list) {
+    if (c?.deletedAt || typeof c?.body !== 'string') continue;
+    // The sweeper's own close note marks every earlier request as fulfilled, so a task reopened after a close is
+    // not closed again by the same old request.
+    const board = Boolean(c.authorUserId) && !c.authorAgentId && !c.derivedAuthorAgentId;
+    if (CLOSE_REQUEST_DONE_NOTE.test(c.body)) {
+      if (!board) continue;
+      const doneMs = Date.parse(c.createdAt);
+      if (Number.isFinite(doneMs)) consumedMs = Math.max(consumedMs, doneMs);
+      continue;
+    }
+    const agent = Boolean(c.authorAgentId) && allowedAgents.has(c.authorAgentId) &&
+      (!c.derivedAuthorAgentId || c.derivedAuthorAgentId === c.authorAgentId);
+    if (!board && !agent) continue;
+    const firstLine = c.body.split('\n', 1)[0];
+    const m = CLOSE_REQUEST_MARKER.exec(firstLine);
+    if (!m) continue;
+    const ms = Date.parse(c.createdAt);
+    if (!Number.isFinite(ms)) continue;
+    if (!newest || ms > newest.ms) newest = { ms, word: m[1].toLowerCase(), commentId: c.id ?? null, createdAt: c.createdAt };
+  }
+  if (!newest || newest.word === 'keep' || newest.ms <= consumedMs) return null;
+  return { status: newest.word === 'done' ? 'done' : 'cancelled', commentId: newest.commentId, createdAt: newest.createdAt };
+}
+
+export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
+  const cr = report.closeRequests = { enabled: closeRequestEnabled(options), requested: [], closed: [], held: [], failures: [] };
+  if (!cr.enabled) return;
+  try {
+    const allowedAgents = closeRequestAgentIds(options);
+    const cap = Number.isInteger(options.closeRequestMaxPerPass) && options.closeRequestMaxPerPass >= 0
+      ? options.closeRequestMaxPerPass : CLOSE_REQUEST_MAX_PER_PASS;
+    const recent = issues
+      .filter((i) => OPEN_STATUSES.includes(i.status) && nowMs - Date.parse(i.updatedAt) <= CLOSE_REQUEST_WINDOW_MS)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, CLOSE_REQUEST_MAX_COMMENT_READS);
+    const responses = await mapLimit(recent, READ_CONCURRENCY, async (issue) => {
+      const cached = commentCache?.get(issue.id);
+      if (cached?.statusCode === 200) return cached;
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
+      if (res && commentCache) commentCache.set(issue.id, res);
+      return res;
+    });
+    const held = (issue, reason) => cr.held.push({ issueId: issue.id, reason });
+    const fail = (issue, reason) => cr.failures.push({ issueId: issue.id, reason });
+    let attempted = 0;
+    let stopped = false;
+    for (const [index, issue] of recent.entries()) {
+      if (stopped) break;
+      const res = responses[index];
+      if (res?.statusCode !== 200) continue;
+      const rows = completeProofList(res, 'comments');
+      if (!rows) {
+        // A partial comment list could hide a later keep or a fulfilled-request note: hold if any request shows.
+        if (latestCloseRequest(res.json, allowedAgents)) held(issue, 'comments_incomplete');
+        continue;
+      }
+      const request = latestCloseRequest(rows, allowedAgents);
+      if (!request) continue;
+      cr.requested.push({ issueId: issue.id, status: request.status });
+      if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
+      if (dryRun) { held(issue, 'dry_run'); continue; }
+      if (attempted >= cap) { held(issue, 'close_cap_reached'); continue; }
+      if (!writerKey) { fail(issue, 'writer credential required'); continue; }
+      if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const reread = await call('GET', route).catch(() => null);
+      const fresh = reread?.json?.issue ?? reread?.json;
+      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
+      if (!OPEN_STATUSES.includes(fresh.status)) { held(issue, 'already_closed'); continue; }
+      if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
+      if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
+      attempted += 1;
+      const note = redactForStoreSend(`Closed as ${request.status} by the sweeper on a close request ` +
+        `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`);
+      const estopNow = () => readEstop(estopFile).active;
+      const patch = () => call('PATCH', route, { status: request.status, comment: note }).catch(() => null);
+      let result = await patch();
+      const cancelledRuns = [];
+      if (result?.statusCode === 409) {
+        const runs = runListOf(await call('GET', `${route}/runs`).catch(() => null));
+        if (!runs) { fail(issue, 'runs_unavailable_after_409'); continue; }
+        let cancelOk = true;
+        const liveIds = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status)).map((r) => r?.runId ?? r?.id);
+        if (liveIds.some((id) => typeof id !== 'string' || !id)) { fail(issue, 'run_id_missing'); continue; }
+        for (const runId of [...new Set(liveIds)]) {
+          if (estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; break; }
+          const c = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
+          if (!c || c.statusCode < 200 || c.statusCode >= 300) {
+            fail(issue, c ? `cancel HTTP ${c.statusCode}` : 'cancel request failed');
+            if (c?.statusCode === 401 || c?.statusCode === 403) stopped = true;
+            cancelOk = false; break;
+          }
+          cancelledRuns.push(runId);
+        }
+        if (cancelOk && estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; }
+        if (!cancelOk) {
+          if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+            runId: cancelledRuns.join(','), reason: 'partial_cancel', nextStep: 'Some runs were cancelled but the status was not changed.' });
+          continue;
+        }
+        result = await patch();
+      }
+      if (!result || result.statusCode < 200 || result.statusCode >= 300) {
+        fail(issue, result ? `status HTTP ${result.statusCode}` : 'status request failed');
+        if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+          runId: cancelledRuns.join(','), reason: 'cancelled_but_not_closed', nextStep: 'Runs were cancelled; set the status manually.' });
+        if (result?.statusCode === 401 || result?.statusCode === 403) stopped = true;
+        continue;
+      }
+      const saved = await call('GET', route).catch(() => null);
+      const after = saved?.json?.issue ?? saved?.json;
+      if (saved?.statusCode !== 200 || after?.status !== request.status) {
+        fail(issue, 'status_not_saved');
+        if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+          runId: cancelledRuns.join(','), reason: 'cancelled_but_close_unconfirmed', nextStep: 'Runs were cancelled; confirm the status.' });
+        continue;
+      }
+      cr.closed.push({ issueId: issue.id, status: request.status, cancelledRuns });
+    }
+  } catch (error) {
+    cr.error = String(error?.message || error).slice(0, 200);
+  }
+}
+
 // Plan issue I87: Paperclip core can post "disposition repair exhausted" system comments over and over
 // (7 in 2 hours on one task). After 3 in 24 hours the issue can be blocked once with a note to the assigned agent.
 // Never asks anyone to press Retry and never reassigns.
@@ -1702,6 +1858,7 @@ export async function sweepOnce(options = {}) {
   const commentCache = new Map();
   await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
@@ -1775,6 +1932,9 @@ export async function sweepOnce(options = {}) {
   // non-error for 30+ minutes across sweeps. The first non-error sighting is kept in sweeper state; any error
   // sighting resets it. Needs the writer credential; never touches tracking-only issues; dry runs write nothing.
   const alertClosed = new Set();
+  // Issues the close-request pass closed this sweep are treated like auto-closed alerts: no later pass touches them
+  // (a comment on a closed issue would reopen it).
+  for (const c of report.closeRequests?.closed ?? []) alertClosed.add(c.issueId);
   state.alertClear = state.alertClear || {};
   for (const issue of issues) {
     const named = AGENT_ERROR_TITLE.exec(issue.title || '');
@@ -2796,7 +2956,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     let failed = false;
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);
