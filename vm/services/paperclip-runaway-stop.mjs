@@ -118,11 +118,15 @@ export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
     const usdTrip = use.usd >= floorUsd && use.usd >= cfg.multiple * usualUsd;
     if (!tokenTrip && !usdTrip) continue;
     const prev = state.trips?.[id];
-    const last = Date.parse(prev?.at ?? '');
+    // Cooldown runs from the last delivered alert, so a failed alert is retried on the next pass.
+    const last = Date.parse(prev?.alertedAt ?? '');
     const cooling = Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR;
     const retry = cooling && cfg.mode === 'pause' && RETRY_ACTIONS.has(prev?.action);
     if (cooling && !retry) continue;
-    trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd, retry,
+    // Only an agent the roster describes in full (name and creation time) may be paused.
+    const known = agents.has(id) && Number.isFinite(created) && typeof agent.name === 'string' && agent.name !== '';
+    trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd, retry, known,
+      alertIssueId: retry ? prev?.alertIssueId ?? null : null,
       usualTokens: Math.round(usualTokens), usualUsd, enoughHistory: enough, by: tokenTrip ? 'tokens' : 'spend' });
   }
   return trips.sort((a, b) => b.tokens - a.tokens || b.usd - a.usd);
@@ -136,12 +140,14 @@ export function alertText(trip, action, cfg) {
     ? `Its usual rate is about ${fmt(trip.usualTokens)} tokens per ${cfg.windowMinutes} min (last ${cfg.baselineDays} days).`
     : `It has under ${cfg.minBaselineHours} hours of history, so only the raised floor applied.`;
   const did = action === 'paused'
-    ? 'Paperclip paused this agent, so it takes no new runs. Runs already going may finish.'
+    ? 'Paperclip paused this agent: its running jobs were cancelled and it takes no new runs.'
     : action === 'pause_failed'
       ? 'Pause mode is on but the pause call failed, so the agent is still running. Pause it by hand if this looks wrong.'
       : action === 'pause_capped'
         ? `Pause mode is on but ${cfg.maxPausesPerPass} agents were already paused this pass, so this one was only flagged.`
-        : 'Report mode: nothing was paused.';
+        : action === 'pause_unknown_agent'
+          ? 'Pause mode is on but Paperclip did not return this agent\'s details, so it was only flagged.'
+          : 'Report mode: nothing was paused.';
   const description = [
     `${MARKER} ${trip.name} used ${fmt(trip.tokens)} tokens${trip.usd > 0 ? ` (USD ${trip.usd.toFixed(2)})` : ''} in the last ${cfg.windowMinutes} minutes.`,
     usual,
@@ -212,40 +218,67 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     return usageByAgent(r.json);
   };
   const [short, base, agentsRes] = await Promise.all([read(w.short), read(w.base), call('GET', `${companyPath}/agents`)]);
+  const roster = agentsRes.status === 200 ? rowsFrom(agentsRes.json) : null;
+  // No roster means no names, creation times or exemptions: never act on guesses.
+  if (!roster) throw new Error(`agents read failed (HTTP ${agentsRes.status})`);
   const agents = new Map();
-  for (const a of rowsFrom(agentsRes.json) ?? []) {
+  for (const a of roster) {
     if (typeof a?.id === 'string') agents.set(a.id, { id: a.id, name: a.name, status: a.status, createdAt: a.createdAt });
   }
   const state = loadState(stateFile);
   const trips = decide({ short, base, baseHours: w.baseHours, agents, state, nowMs, cfg });
   const result = { ran: true, mode: cfg.mode, baseHours: Number(w.baseHours.toFixed(1)), checked: short.size, trips: [] };
   if (!trips.length) return result;
-  if (estop().active) return { ...result, trips: trips.map((t) => ({ agent: t.name, tokens: t.tokens, action: 'estop_hold' })) };
-  let paused = 0;
+  let attempts = 0;
   for (const trip of trips) {
+    // ESTOP is checked before every write, so a stop that lands mid-pass halts the rest of the pass.
+    if (estop().active) {
+      result.trips.push({ agent: trip.name, tokens: trip.tokens, action: 'estop_hold' });
+      break;
+    }
+    const prev = state.trips[trip.id] ?? {};
     let action = 'flagged';
     if (cfg.mode === 'pause') {
+      // The roster is re-read every pass, so an earlier pause whose reply was lost shows up here as paused.
       if (trip.status === 'paused') action = 'paused';
-      else if (paused >= cfg.maxPausesPerPass) action = 'pause_capped';
+      else if (!trip.known) action = 'pause_unknown_agent';
+      else if (attempts >= cfg.maxPausesPerPass) action = 'pause_capped';
       else {
+        attempts += 1; // every attempt counts: a timeout may still have paused the agent.
         const r = await call('POST', `/api/agents/${encodeURIComponent(trip.id)}/pause`).catch(() => ({ status: 0 }));
-        if (r.status >= 200 && r.status < 300) { action = 'paused'; paused += 1; } else action = 'pause_failed';
+        action = r.status >= 200 && r.status < 300 ? 'paused' : 'pause_failed';
       }
     }
-    // A retried pause that still did not land stays quiet: its alert already went out this cooldown.
-    if (trip.retry && action !== 'paused') {
-      result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action, alert: 'already sent' });
-      state.trips[trip.id] = { ...state.trips[trip.id], action };
+    const record = { ...prev, at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
+    if (trip.retry && trip.alertIssueId) {
+      // An alert already went out this cooldown: add the outcome to it instead of filing a second one.
+      if (action === 'paused' && !estop().active) {
+        const { description } = alertText(trip, action, cfg);
+        await call('POST', `/api/issues/${encodeURIComponent(trip.alertIssueId)}/comments`, { body: description }).catch(() => null);
+      }
+      state.trips[trip.id] = record;
+      result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action,
+        alert: action === 'paused' ? 'updated' : 'already sent' });
       continue;
+    }
+    if (estop().active) {
+      state.trips[trip.id] = record;
+      result.trips.push({ agent: trip.name, tokens: trip.tokens, action, alert: 'estop_hold' });
+      break;
     }
     const { title, description } = alertText(trip, action, cfg);
     const alert = await call('POST', `${companyPath}/issues`, {
       title, description, status: 'todo', priority: 'high', projectId,
       assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'runaway-stop' },
     }).catch(() => ({ status: 0 }));
-    state.trips[trip.id] = { at: new Date(nowMs).toISOString(), action, tokens: trip.tokens };
+    const delivered = alert.status >= 200 && alert.status < 300;
+    if (delivered) {
+      record.alertedAt = record.at;
+      record.alertIssueId = typeof alert.json?.id === 'string' ? alert.json.id : null;
+    }
+    state.trips[trip.id] = record;
     result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action,
-      alert: alert.status >= 200 && alert.status < 300 ? alert.json?.identifier ?? 'created' : `failed ${alert.status}` });
+      alert: delivered ? alert.json?.identifier ?? 'created' : `failed ${alert.status}` });
   }
   saveState(stateFile, state);
   return result;

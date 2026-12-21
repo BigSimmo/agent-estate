@@ -74,9 +74,9 @@ test('short history raises the floor by the multiple', () => {
 
 test('cooldown and exemptions suppress repeat trips', () => {
   const short = new Map([[A, use(90_000_000)]]);
-  const recent = { trips: { [A]: { at: new Date(NOW - 2 * HOUR).toISOString() } } };
+  const recent = { trips: { [A]: { alertedAt: new Date(NOW - 2 * HOUR).toISOString() } } };
   assert.deepEqual(decide({ short, base: new Map(), baseHours: 167, agents, state: recent, nowMs: NOW, cfg: cfg() }), []);
-  const old = { trips: { [A]: { at: new Date(NOW - 7 * HOUR).toISOString() } } };
+  const old = { trips: { [A]: { alertedAt: new Date(NOW - 7 * HOUR).toISOString() } } };
   assert.equal(decide({ short, base: new Map(), baseHours: 167, agents, state: old, nowMs: NOW, cfg: cfg() }).length, 1);
   assert.deepEqual(decide({ short, base: new Map(), baseHours: 167, agents, state: { trips: {} }, nowMs: NOW,
     cfg: cfg({ PAPERCLIP_RUNAWAY_EXEMPT: 'Codex' }) }), []);
@@ -91,7 +91,7 @@ test('alert text gives numbers, what happened and the undo, without prompt text'
   assert.match(alertText(trip, 'flagged', cfg()).description, /Report mode: nothing was paused/);
 });
 
-function fakePaperclip({ short, base, agentRows, pauseStatus = 200 }) {
+function fakePaperclip({ short, base, agentRows, pauseStatus = 200, issueStatus = 201, agentsStatus = 200 }) {
   const calls = [];
   const fetcher = async (url, init = {}) => {
     const u = new URL(url);
@@ -102,9 +102,10 @@ function fakePaperclip({ short, base, agentRows, pauseStatus = 200 }) {
       const isShort = Date.parse(u.searchParams.get('to')) - Date.parse(u.searchParams.get('from')) <= 2 * HOUR;
       return reply(200, isShort ? short : base);
     }
-    if (u.pathname.endsWith('/agents')) return reply(200, agentRows);
+    if (u.pathname.endsWith('/agents')) return reply(agentsStatus, agentRows);
     if (u.pathname.endsWith('/pause')) return reply(pauseStatus, {});
-    if (u.pathname.endsWith('/issues')) return reply(201, { identifier: 'JOSA-9999' });
+    if (u.pathname.endsWith('/comments')) return reply(201, {});
+    if (u.pathname.endsWith('/issues')) return reply(issueStatus, { id: 'issue-1', identifier: 'JOSA-9999' });
     return reply(404, {});
   };
   return { calls, fetcher };
@@ -113,9 +114,11 @@ function fakePaperclip({ short, base, agentRows, pauseStatus = 200 }) {
 const ENV = { PAPERCLIP_SWEEPER_WRITER_KEY: 'k'.repeat(32), PAPERCLIP_COMPANY_ID: 'c1', PAPERCLIP_AGENT_OPS_PROJECT_ID: 'p1',
   PAPERCLIP_RUNAWAY_BASELINE_SINCE: '2026-12-01T00:00:00Z' };
 const noEstop = () => ({ active: false });
+const OLD = '2026-11-01T00:00:00Z';
+const ROSTER = [{ id: A, name: 'codex', status: 'idle', createdAt: OLD }, { id: B, name: 'claude-cli', status: 'idle', createdAt: OLD }];
 
 test('runOnce: off mode and missing settings make no calls', async () => {
-  const { calls, fetcher } = fakePaperclip({ short: [], base: [], agentRows: [] });
+  const { calls, fetcher } = fakePaperclip({ short: [], base: [], agentRows: ROSTER });
   assert.deepEqual(await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'off' }, fetcher, nowMs: NOW, estop: noEstop }), { ran: false, reason: 'off' });
   const r = await runOnce({ env: { PAPERCLIP_COMPANY_ID: 'c1' }, fetcher, nowMs: NOW, estop: noEstop });
   assert.equal(r.reason, 'missing setting');
@@ -145,7 +148,7 @@ test('runOnce pause mode pauses at most maxPausesPerPass agents and never resume
   const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
   const ids = [A, B, '33333333-3333-4333-8333-333333333333'];
   const fake = fakePaperclip({ short: ids.map((id, i) => ({ agentId: id, inputTokens: 90_000_000 - i })), base: [],
-    agentRows: ids.map((id, i) => ({ id, name: `agent${i}`, status: 'idle' })) });
+    agentRows: ids.map((id, i) => ({ id, name: `agent${i}`, status: 'idle', createdAt: OLD })) });
   const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
     stateFile: join(dir, 's.json') });
   assert.deepEqual(r.trips.map((t) => t.action), ['paused', 'paused', 'pause_capped']);
@@ -156,7 +159,7 @@ test('runOnce pause mode pauses at most maxPausesPerPass agents and never resume
 
 test('runOnce reports a failed pause honestly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
-  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 403 });
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, pauseStatus: 403 });
   const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
     stateFile: join(dir, 's.json') });
   assert.equal(r.trips[0].action, 'pause_failed');
@@ -165,7 +168,7 @@ test('runOnce reports a failed pause honestly', async () => {
 
 test('runOnce under ESTOP makes no writes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
-  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [] });
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
   const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW,
     estop: () => ({ active: true }), stateFile: join(dir, 's.json') });
   assert.equal(r.trips[0].action, 'estop_hold');
@@ -191,20 +194,79 @@ test('pause mode retries a capped or failed pause inside the cooldown without a 
   const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
   const stateFile = join(dir, 's.json');
   const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
-  const failing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 503 });
+  const failing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, pauseStatus: 503 });
   assert.equal((await runOnce({ env, fetcher: failing.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'pause_failed');
-  const stillFailing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 503 });
+  const stillFailing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, pauseStatus: 503 });
   const r2 = await runOnce({ env, fetcher: stillFailing.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
   assert.equal(r2.trips[0].alert, 'already sent');
   assert.equal(stillFailing.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
-  const works = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [] });
+  const works = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
   const r3 = await runOnce({ env, fetcher: works.fetcher, nowMs: NOW + 10 * 60_000, estop: noEstop, stateFile });
   assert.equal(r3.trips[0].action, 'paused');
-  assert.equal(works.calls.filter((c) => c.path.endsWith('/issues')).length, 1);
+  assert.equal(r3.trips[0].alert, 'updated');
+  assert.equal(works.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no second issue inside the cooldown');
+  assert.match(works.calls.find((c) => c.path === '/api/issues/issue-1/comments').body.body, /running jobs were cancelled/);
   // Report mode never retries inside the cooldown.
 
-  const s = { trips: { [B]: { at: new Date(NOW).toISOString(), action: 'pause_failed' } } };
+  const s = { trips: { [B]: { alertedAt: new Date(NOW).toISOString(), action: 'pause_failed' } } };
   assert.deepEqual(decide({ short: new Map([[B, use(90_000_000)]]), base: new Map(), baseHours: 167, agents, state: s,
     nowMs: NOW + 60_000, cfg: cfg() }), []);
 
+});
+
+test('Codex P1: a failed roster read stops the pass before any write', async () => {
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: {}, agentsStatus: 503 });
+  await assert.rejects(runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW,
+    estop: noEstop, stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') }), /agents read failed \(HTTP 503\)/);
+  assert.equal(fake.calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('Codex P1: an agent missing from the roster is flagged, never paused', async () => {
+  const other = '44444444-4444-4444-8444-444444444444';
+  const fake = fakePaperclip({ short: [{ agentId: other, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(r.trips[0].action, 'pause_unknown_agent');
+  assert.equal(fake.calls.some((c) => c.path.endsWith('/pause')), false);
+});
+
+test('Codex P2: failed pause attempts count toward the cap', async () => {
+  const ids = [A, B, '33333333-3333-4333-8333-333333333333', '55555555-5555-4555-8555-555555555555'];
+  const fake = fakePaperclip({ short: ids.map((id) => ({ agentId: id, inputTokens: 90_000_000 })), base: [],
+    agentRows: ids.map((id, i) => ({ id, name: `agent${i}`, status: 'idle', createdAt: OLD })), pauseStatus: 504 });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/pause')).length, 2);
+  assert.deepEqual(r.trips.map((t) => t.action), ['pause_failed', 'pause_failed', 'pause_capped', 'pause_capped']);
+});
+
+test('Codex P2: a pause reported as failed but actually applied is reconciled from the roster, not re-sent', async () => {
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [],
+    agentRows: [{ id: A, name: 'codex', status: 'paused', createdAt: OLD }] });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop: noEstop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(r.trips[0].action, 'paused');
+  assert.equal(fake.calls.some((c) => c.path.endsWith('/pause')), false);
+});
+
+test('Codex P2: a failed alert is retried on the next pass', async () => {
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json');
+  const down = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER, issueStatus: 503 });
+  assert.equal((await runOnce({ env: ENV, fetcher: down.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].alert, 'failed 503');
+  const up = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: ROSTER });
+  const r = await runOnce({ env: ENV, fetcher: up.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r.trips[0].alert, 'JOSA-9999');
+});
+
+test('Codex P2: ESTOP arriving mid-pass stops the remaining writes', async () => {
+  let checks = 0;
+  const estop = () => ({ active: ++checks > 1 });
+  const fake = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }, { agentId: B, inputTokens: 80_000_000 }],
+    base: [], agentRows: ROSTER });
+  const r = await runOnce({ env: { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' }, fetcher: fake.fetcher, nowMs: NOW, estop,
+    stateFile: join(mkdtempSync(join(tmpdir(), 'runaway-')), 's.json') });
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/pause')).length, 1, 'first pause went out before the stop');
+  assert.equal(fake.calls.filter((c) => c.path.endsWith('/issues')).length, 0, 'no alert after the stop');
+  assert.equal(r.trips.length, 1);
+  assert.equal(r.trips[0].alert, 'estop_hold');
 });
