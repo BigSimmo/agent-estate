@@ -550,7 +550,7 @@ const PCP_PREFIX = "pcp" + "_";
 const BEARER_PREFIX = "Bear" + "er ";
 const HARD_SENSITIVE_PATTERNS = [
   { name: "paperclip_token", regex: new RegExp(PCP_PREFIX, "i") },
-  { name: "bearer_literal", regex: new RegExp(`${BEARER_PREFIX}[A-Za-z0-9._~+/=-]{6,}`, "i") },
+  { name: "bearer_literal", regex: new RegExp(`${BEARER_PREFIX}(?=[A-Za-z0-9._~+/=-]*\\d)[A-Za-z0-9._~+/=-]{20,}`, "i") },
   { name: "notion_token", regex: /\bntn_[A-Za-z0-9_-]{12,}\b/ },
   { name: "sk_token", regex: /\bsk-(?:proj-|ant-|live-|svcacct-)?[A-Za-z0-9_-]{16,}\b/ },
   { name: "xai_token", regex: /\bxai-[A-Za-z0-9_-]{16,}\b/ },

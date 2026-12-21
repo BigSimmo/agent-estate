@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // guard-review: commit status `guard-review` on a PR head sha.
-//   success: no guard files changed and the author agent self-reviewed the exact head (scope "guard", the default),
+//   success: no guard files changed and no RISK: high/top line (scope "guard", the default; no self-review needed),
 //   or an independent `REVIEW: APPROVE <exact head sha>` exists.
 //   With config scope "all", every PR needs that approval except authors listed in exemptAuthors (bots), unless guard files changed.
 //   failure: guard files changed and no valid independent approval for the current head.
@@ -53,6 +53,17 @@ export function validateConfig(config) {
   return config;
 }
 
+// Whole-segment matching (Josh, 21 Dec 2026, friction item 22): a path is split into tokens on `/`, `.`, `_` and `-`,
+// and an entry matches only when its own hyphen-separated tokens appear as a contiguous run of whole tokens
+// ("guard-proxy" matches paperclip-guard-proxy.mjs; "key" no longer matches monkey.mjs or keyboard.md).
+export const pathTokens = (low) => low.replace(/_/g, '-').split(/[/.-]+/).filter(Boolean);
+export function hasPhrase(tokens, phrase) {
+  const want = pathTokens(phrase.toLowerCase());
+  if (!want.length) return false;
+  for (let i = 0; i + want.length <= tokens.length; i++) if (want.every((w, j) => tokens[i + j] === w)) return true;
+  return false;
+}
+
 export function guardPaths(files, config) {
   const words = (config.words || []).map((w) => w.toLowerCase());
   const prefixes = (config.prefixes || []).map((p) => p.toLowerCase());
@@ -66,7 +77,7 @@ export function guardPaths(files, config) {
       paths.has(low) ||
       basenames.has(base) ||
       prefixes.some((p) => low.startsWith(p)) ||
-      words.some((w) => low.includes(w)) ||
+      words.some((w) => hasPhrase(pathTokens(low), w)) ||
       (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))
     ) hit.add(f);
   }
@@ -170,11 +181,11 @@ export function topPaths(files, config) {
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
   return files.filter((f) => {
     const low = f.toLowerCase();
-    const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
+    const tokens = pathTokens(low); // owner_approval.py and owner-approval.mjs are the same thing
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
-    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
-    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => hasPhrase(tokens, w));
+    return codeGuard || words.some((w) => hasPhrase(tokens, w)) || tokens.some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
@@ -326,18 +337,9 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
   }
   if (lowRisk && !all) {
-    // An independent approval of the exact head is stronger than the author's self-review, so it also passes a
-    // low-risk PR (e.g. a bot-authored PR whose self-review comment comes from a different login).
-    if (reviewer) return { state: 'success', description: clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
-    if (selfReviewed(comments, head, author, authorAgent)) {
-      return { state: 'success', description: clip(`low risk; SELF-REVIEW: PASS ${headSha.slice(0, 12)} by ${authorAgent}`) };
-    }
-    return {
-      state: 'failure',
-      description: clip(authorAgent
-        ? `low risk; needs SELF-REVIEW: PASS <full 40-char head sha> + REVIEWER: ${authorAgent}`
-        : 'low risk; PR body needs AUTHOR-AGENT: <name>, then that agent\'s SELF-REVIEW: PASS <head sha>'),
-    };
+    // Friction item 23 (Josh, 21 Dec 2026): a low-risk PR (no high-risk path, no RISK: high/top line) needs no
+    // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
+    return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
