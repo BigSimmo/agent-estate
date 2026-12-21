@@ -232,6 +232,27 @@ test('symlink loops are not followed and are recorded as unsupported', { timeout
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links', 'keep.txt')), false);
 });
 
+test('an excluded symlink is skipped and does not block apply', async () => {
+  const f = await fixture();
+  const src = join(f.src, 'links-excluded');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  await makeDirLink(src, join(src, 'loop'));
+  const config = join(f.root, 'links-excluded.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'links-excluded', kind: 'folder', path: src, exclude: ['loop'] },
+  ] }));
+  const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(dry.code, 0);
+  assert.equal(dry.json.items[0].bytes, 7);
+  assert.deepEqual(dry.json.items[0].unsupported, []);
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 0);
+  assert.equal(applied.json.items[0].ok, true);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'keep.txt')), true);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'loop')), false);
+});
+
 test('exclude globs skip matching files and dry-run reports excluded bytes per source', async () => {
   const f = await fixture();
   const src = join(f.src, 'bulk');

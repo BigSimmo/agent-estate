@@ -295,14 +295,15 @@ async function listFiles(dir, exclude = []) {
         const info = handle
           ? await lstat(`/proc/self/fd/${handle.fd}/${entry.name}`)
           : await lstatPath(childAbs);
+        const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory() && !info.isSymbolicLink(), exclude);
         if (info.isSymbolicLink()) {
-          if (!cur.excluded) {
+          if (excluded) excludedBytes += info.size;
+          else {
             files.push({ rel: nextRel, unsupported: true, bytes: 0 });
             unsupported.push(posixRel(nextRel));
           }
           continue;
         }
-        const excluded = cur.excluded || isExcluded(nextRel, info.isDirectory(), exclude);
         if (info.isDirectory()) {
           stack.push({ abs: childAbs, rel: nextRel, excluded });
           continue;
@@ -333,6 +334,9 @@ async function expand(source, destDir) {
   const path = resolve(source.path);
   const info = await lstatPath(path);
   if (info.isSymbolicLink()) {
+    if (isExcluded(basename(path), false, exclude)) {
+      return { pairs: [], excludedBytes: info.size, unsupported: [] };
+    }
     return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }], excludedBytes: 0, unsupported: [basename(path)] };
   }
   if (info.isFile()) {
