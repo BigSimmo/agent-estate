@@ -45,3 +45,15 @@ A 401/403 on the release stops further releases in that pass.
 Then the sweeper (writer key, which must be a board key) calls `POST /api/heartbeat-runs/:runId/cancel`, `PATCH /api/issues/:id` with `assigneeAgentId: null` (status kept), and posts a short PHI-checked comment naming the cancelled run id. At most 10 issues have cancels attempted per pass (failed unassigns count toward the cap); the sweeper's own comment never contains the marker; a 401/403 stops further releases and is listed under `queuedHolds.failures`. If the runs were cancelled but the unassign failed, it is added to `pendingReconciliation`.
 
 **Switch.** `PAPERCLIP_QUEUED_HOLD_RELEASE=off` (or the `queuedHoldRelease: 'off'` option) disables the writes; the report stays on. Results are under `queuedHolds: {report, released, held, failures}` in the sweep report. A dry run writes nothing.
+
+## Close requests (21 Dec 2026)
+
+**Why.** The claude.ai Paperclip connector and agent keys get `409 MCP_ACTIVE_EXECUTION` (or a 403) when they try to close a task that has a queued or running run. On 21 Dec 15 tasks the owner had approved closing stayed open for this reason alone.
+
+**How to ask.** On an open task only (any comment on a closed task reopens it), post a comment whose **first line** starts `CLOSE-REQUEST: done` or `CLOSE-REQUEST: cancelled`, followed by the reason. A later `CLOSE-REQUEST: keep` from an allowed author withdraws it. Allowed authors: board users (`authorUserId` set, `authorAgentId` null: Josh, and Claude threads writing through the connector) and agents whose ids are in `PAPERCLIP_CLOSE_REQUEST_AGENT_IDS` (comma list).
+
+**What the sweeper does** (`runCloseRequestPass`, each 5-minute pass): reads comments only on open issues updated in the last 48 h (at most 120 reads, cached reads reused), takes the newest allowed request, re-reads the issue, then `PATCH /api/issues/:id {status, comment}` with its board key. The board stops the issue's active run when the status changes. If the PATCH still returns 409, it cancels each non-terminal run once (`POST /api/heartbeat-runs/:id/cancel`) and retries the PATCH once, then reads the issue back to confirm. Partial cancels go to `pendingReconciliation`.
+
+**Limits.** At most 10 closes per pass; ESTOP stops all writes; tracking-only issues are held; dry run writes nothing; no writer key = no writes. Results: `report.closeRequests` (`requested`, `closed`, `held`, `failures`) and one log field.
+
+**Switch.** `PAPERCLIP_CLOSE_REQUEST=off` (default on). Undo: set it off, or restore the previous `paperclip-sweeper.mjs`; a closed task is reopened by setting its status back.
