@@ -7,11 +7,12 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
-  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, TERMINAL_ISSUE_STATUSES,
+  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 import { createMeCache } from './paperclip-me-cache.mjs';
+import { scanUploadBody } from './paperclip-upload-scan.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -86,6 +87,28 @@ export function parseOperatorAgentIds(value) {
 
 const ATTACHMENT_PATH_RE =
   /^\/(?:api\/)?(?:(?:companies\/[^/]+\/)?(?:issues\/[^/]+\/)?attachments|cases\/[^/]+\/attachments|assets)(?:\/|$)/i;
+
+// Off-switches for the 20 Dec 2026 loosenings (G31, G32). Each is on unless its variable is 0/off/false/no.
+function switchOn(value) {
+  return !['0', 'off', 'false', 'no'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+// Opt-in switch: on only when set to 1/on/true/yes.
+function switchOnExplicit(value) {
+  return ['1', 'on', 'true', 'yes'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+// G31 (josh, 19 Dec 2026): an agent may reopen a cancelled/done issue when the request carries a reason.
+// Only explicit fields count: a run report's ordinary `comment` must not reopen an issue (JOSA-804).
+const REOPEN_REASON_FIELDS = ['reason', 'reopenReason'];
+const REOPEN_TARGET_STATUSES = new Set(['backlog', 'todo', 'in_progress', 'in_review']);
+export function reopenReason(body) {
+  if (!body || typeof body !== 'object') return '';
+  for (const key of REOPEN_REASON_FIELDS) {
+    if (typeof body[key] === 'string' && body[key].trim()) return body[key].trim();
+  }
+  return '';
+}
 
 const AUTOMATION_ALLOWED_FIELDS = new Set(['assigneeAgentId', 'assigneeUserId', 'status']);
 
@@ -399,7 +422,7 @@ function passwordChangeBody(rawBody) {
   return ok ? Buffer.from(JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }), 'utf8') : null;
 }
 
-function forwardToUpstream(req, rawBody, res, opts) {
+function forwardToUpstream(req, rawBody, res, opts, onWritten) {
   const isSse =
     String(req.headers.accept || '').includes('text/event-stream') ||
     /\/(?:events|stream)(?:$|\?)/i.test(req.url || '');
@@ -432,6 +455,7 @@ function forwardToUpstream(req, rawBody, res, opts) {
         res.setTimeout(SSE_TIMEOUT_MS);
       }
       res.writeHead(upRes.statusCode || 502, upRes.headers);
+      if (onWritten) upRes.on('end', () => { onWritten(upRes.statusCode || 502); });
       upRes.pipe(res);
     },
   );
@@ -459,6 +483,13 @@ export function createGuardProxyServer(userOptions = {}) {
     boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
       userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+    // PAPERCLIP_GUARD_AGENT_REOPEN=0 restores board-only reopening of cancelled/done issues.
+    // G31 agent reopen is OFF unless PAPERCLIP_GUARD_AGENT_REOPEN=1 (Codex review of PR 293): Paperclip has no
+    // conditional status write, so the owner-decision check cannot be made atomic with the reopen. The re-read
+    // and after-write repair below narrow the race but do not close it.
+    agentReopen: userOptions.agentReopen ?? switchOnExplicit(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
+    // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
+    uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
@@ -557,28 +588,98 @@ export function createGuardProxyServer(userOptions = {}) {
     console.warn(`[paperclip-guard-proxy] refused ${who} status change on issue ${issueId}: ${reason} ` +
       `(current=${currentStatus ?? 'unknown'}, requested=${requested})`);
     const messages = {
-      issue_terminal_status: 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
+      issue_terminal_status: opts.agentReopen
+        ? 'This issue is cancelled or done. To reopen it, include a non-empty `reason` field with the status change.'
+        : 'This issue is cancelled or done. Only a board user can reopen it; post a comment instead.',
       human_terminal_status: 'A board user last set this issue to cancelled or done. Only a board user can change its status now; post a comment instead.',
       issue_status_unverified: 'The issue status could not be verified, so the status change was not applied. Retry or post a comment instead.',
+      issue_changed_during_reopen: 'The issue changed while the reopen was being checked, so it was not applied. Retry or post a comment instead.',
     };
     return { status: 409, payload: { error: 'status_change_refused', reason, currentStatus: currentStatus ?? null, message: messages[reason] } };
   }
 
-  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller) {
-    let reason = terminalStatusRefusal(issue, requestedStatus);
-    if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
-      // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
-      const fwd = {};
-      if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
-      else {
-        if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
-        if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
+  // Read activity with the board key when configured, so agent-key read scope cannot turn this into a refusal.
+  // Returns the event list, or null when it could not be read (callers fail closed).
+  async function readIssueActivity(issueId, reqHeaders) {
+    const fwd = {};
+    if (opts.boardKey) fwd.authorization = `Bearer ${opts.boardKey}`;
+    else {
+      if (reqHeaders.authorization) fwd.authorization = reqHeaders.authorization;
+      if (reqHeaders.cookie) fwd.cookie = reqHeaders.cookie;
+    }
+    const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+      `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
+    return res?.statusCode === 200
+      ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
+      : null;
+  }
+
+  // G31 reopens waiting for their after-write check, keyed by the request's headers object.
+  const pendingReopens = new WeakMap();
+
+  // After an agent reopen is written: if a human cancelled/done decision landed between the check and the
+  // write, put the issue back to the human's status with the board key. Never throws.
+  async function verifyReopenAfterWrite({ issueId, seenHumanAt }) {
+    try {
+      const events = await readIssueActivity(issueId, {});
+      if (events === null) {
+        console.warn(`[paperclip-guard-proxy] could not re-check owner decision after reopen of issue ${issueId}`);
+        return;
       }
-      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-        `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
-      const events = res?.statusCode === 200
-        ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
-        : null;
+      const human = latestHumanStatusChange(events);
+      if (!human || !TERMINAL_ISSUE_STATUSES.has(human.status) || human.createdAt === seenHumanAt) return;
+      const auth = { authorization: `Bearer ${opts.boardKey}` };
+      const now = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}`, auth);
+      if (now.statusCode === 200 && String(now.json?.status || '').toLowerCase() === human.status) return;
+      const body = JSON.stringify({ status: human.status });
+      const put = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'PATCH',
+        `/api/issues/${encodeURIComponent(issueId)}`,
+        { ...auth, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) }, body);
+      console.warn(`[paperclip-guard-proxy] restored owner's ${human.status} on issue ${issueId} after a racing agent reopen ` +
+        `(PATCH ${put.statusCode})`);
+    } catch (err) {
+      console.warn(`[paperclip-guard-proxy] after-reopen check failed for issue ${issueId}: ${err.message}`);
+    }
+  }
+
+  async function nonBoardStatusRefusal(issueId, issue, requestedStatus, reqHeaders, caller, body) {
+    let reason = terminalStatusRefusal(issue, requestedStatus);
+    // G31: an agent (never automation) may move a cancelled/done issue back to an open status, with a reason.
+    // A board user's own cancelled/done decision still wins: the latest human status change is read
+    // first, and an unreadable activity log refuses the reopen (fail closed).
+    if (reason === 'issue_terminal_status' && opts.agentReopen && caller.role === 'agent' &&
+        REOPEN_TARGET_STATUSES.has(String(requestedStatus ?? '').toLowerCase()) && reopenReason(body)) {
+      const events = await readIssueActivity(issueId, reqHeaders);
+      if (events === null) {
+        return terminalStatusResponse(issueId, caller, 'issue_status_unverified', issue?.status, requestedStatus);
+      }
+      const human = latestHumanStatusChange(events);
+      if (human && TERMINAL_ISSUE_STATUSES.has(human.status)) {
+        return terminalStatusResponse(issueId, caller, 'human_terminal_status', issue?.status, requestedStatus);
+      }
+      // Paperclip has no conditional write for this transition, so the owner-decision check cannot be atomic
+      // with the reopen (Codex review of PR 293). Two guards close the gap: the issue is re-read as the last
+      // step before forwarding and must be unchanged, and after the write the activity log is read again; a
+      // human cancelled/done decision that landed in between is restored with the board key. Without a board
+      // key that repair is impossible, so the reopen is refused (fail closed).
+      if (!opts.boardKey) {
+        return terminalStatusResponse(issueId, caller, 'issue_status_unverified', issue?.status, requestedStatus);
+      }
+      const recheck = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/issues/${encodeURIComponent(issueId)}`, { authorization: `Bearer ${opts.boardKey}` }).catch(() => null);
+      const fresh = recheck?.statusCode === 200 ? recheck.json : null;
+      if (!fresh || !['status', 'statusVersion', 'updatedAt']
+        .every((key) => (fresh[key] ?? null) === (issue?.[key] ?? null))) {
+        return terminalStatusResponse(issueId, caller, 'issue_changed_during_reopen', issue?.status, requestedStatus);
+      }
+      pendingReopens.set(reqHeaders, { issueId, seenHumanAt: human?.createdAt ?? null });
+      console.log(`[paperclip-guard-proxy] agent ${caller.agentId} reopened issue ${issueId} ` +
+        `(${issue?.status} -> ${requestedStatus}) with a reason`);
+      return null;
+    }
+    if (!reason && issue && String(requestedStatus ?? '').toLowerCase() !== String(issue.status || '').toLowerCase()) {
+      const events = await readIssueActivity(issueId, reqHeaders);
       reason = terminalStatusRefusal(issue, requestedStatus, events);
     }
     return reason ? terminalStatusResponse(issueId, caller, reason, issue?.status, requestedStatus) : null;
@@ -703,7 +804,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
       if (caller.role !== 'board' && Object.hasOwn(bodyObj, 'status')) {
-        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller);
+        const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
       }
     }
@@ -766,6 +867,9 @@ export function createGuardProxyServer(userOptions = {}) {
         return forwardToUpstream(req, Buffer.alloc(0), res, opts);
       }
 
+      // G32 (josh, 19 Dec 2026): PDF and file uploads go through once the shared filter has scanned them (below).
+      // PAPERCLIP_GUARD_UPLOADS=0 restores the old blanket refusal.
+      let isUpload = false;
       if (['POST', 'PUT'].includes(method) && ATTACHMENT_PATH_RE.test(pathname)) {
         const ct = String(req.headers['content-type'] || '').toLowerCase();
         if (
@@ -774,11 +878,14 @@ export function createGuardProxyServer(userOptions = {}) {
           ct.includes('application/octet-stream') ||
           !ct.includes('application/json')
         ) {
-          req.resume();
-          return sendJson(res, 422, {
-            error: 'attachment_upload_blocked',
-            message: 'Unvetted binary/PDF attachment uploads are blocked at :3101',
-          });
+          if (!opts.uploads) {
+            req.resume();
+            return sendJson(res, 422, {
+              error: 'attachment_upload_blocked',
+              message: 'Unvetted binary/PDF attachment uploads are blocked at :3101',
+            });
+          }
+          isUpload = true;
         }
       }
 
@@ -827,13 +934,13 @@ export function createGuardProxyServer(userOptions = {}) {
         return res.end(up.text);
       }
 
-      const signIn = signInBody(method, req, rawBody, caller);
+      const signIn = isUpload ? null : signInBody(method, req, rawBody, caller);
       if (signIn) return forwardToUpstream(req, signIn, res, opts);
 
       let parsedBody = null;
       let forwardBody = rawBody;
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
-      if (rawBody.length > 0) {
+      if (rawBody.length > 0 && !isUpload) {
         if (contentType.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) {
           return sendJson(res, 415, { error: 'json_required' });
         }
@@ -865,6 +972,23 @@ export function createGuardProxyServer(userOptions = {}) {
             message: 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
           });
         }
+      }
+
+      // 2b. Attachment upload: scan the extractable text with the shared secret and patient filters, refuse if it
+      // cannot be scanned or holds patient details (a binary cannot be masked), otherwise forward the bytes untouched.
+      if (isUpload) {
+        const verdict = scanUploadBody({
+          rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'], pathname,
+          urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '',
+          disposition: String(req.headers['content-disposition'] || ''),
+          checkers: { checkSecrets, redactObjectPatientData, checkPaperclipPhi },
+        });
+        if (!verdict.ok) {
+          console.warn(`[paperclip-guard-proxy] refused attachment upload on ${pathname}: ${verdict.error}`);
+          return sendJson(res, 422, { error: verdict.error, message: verdict.message, reasons: verdict.reasons || [] });
+        }
+        res.setHeader('x-paperclip-upload-scanned', verdict.scanned);
+        return forwardToUpstream(req, rawBody, res, opts);
       }
 
       // 3. /mcp JSON-RPC inspection (PHI, secrets, route 403s, and [PROOF] 422s)
@@ -986,7 +1110,11 @@ export function createGuardProxyServer(userOptions = {}) {
         if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
       }
 
-      return forwardToUpstream(req, forwardBody, res, opts);
+      const reopen = pendingReopens.get(req.headers);
+      pendingReopens.delete(req.headers);
+      return forwardToUpstream(req, forwardBody, res, opts, reopen
+        ? (code) => { if (code >= 200 && code < 300) return verifyReopenAfterWrite(reopen); return undefined; }
+        : undefined);
     } catch (err) {
       if (!res.headersSent) {
         sendJson(res, err.statusCode || 500, {

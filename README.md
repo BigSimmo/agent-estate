@@ -49,6 +49,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/scripts/test-paperclip-restart-locking.ps1` | `C:\Users\joshs\.paperclip\scripts\test-paperclip-restart-locking.ps1` |
 | `pc/scripts/win32-wsl-dot-runner.mjs` | `C:\Users\joshs\.paperclip\scripts\win32-wsl-dot-runner.mjs` |
 | `vm/services/paperclip-guard-proxy.mjs` | `/opt/paperclip/services/paperclip-guard-proxy.mjs` |
+| `vm/services/paperclip-upload-scan.mjs` | `/opt/paperclip/services/paperclip-upload-scan.mjs` (imported by the guard proxy; required at startup) |
+| `vm/services/paperclip-me-cache.mjs` | `/opt/paperclip/services/paperclip-me-cache.mjs` (imported by the guard proxy) |
 | `vm/services/paperclip-lease-sidecar.mjs` | `/opt/paperclip/services/paperclip-lease-sidecar.mjs` |
 | `vm/services/paperclip-ops-common.mjs` | `/opt/paperclip/services/paperclip-ops-common.mjs` |
 | `vm/services/paperclip-orphan-reconciler.mjs` | `/opt/paperclip/services/paperclip-orphan-reconciler.mjs` |
@@ -138,7 +140,18 @@ the issue to `in_progress` for that run, and the run report set it back to `bloc
 
 - **Guard proxy** (`vm/services/paperclip-guard-proxy.mjs`): a non-board key (agent or automation) cannot change
   the `status` of a `cancelled`/`done` issue, cannot override a board user's latest `cancelled`/`done` decision
-  (read from the issue activity with the board key), and cannot check out a `cancelled`/`done` issue. Refusals are HTTP 409
+  (read from the issue activity with the board key), and cannot check out a `cancelled`/`done` issue.
+  G31 agent reopen is built but OFF by default: Paperclip has no conditional status write, so the owner-decision
+  check cannot be atomic with the reopen. With `PAPERCLIP_GUARD_AGENT_REOPEN=1` an agent key may move a
+  `cancelled`/`done` issue back to `backlog`, `todo`, `in_progress` or `in_review` when the PATCH carries a non-empty
+  `reason` (or `reopenReason`) field (a `comment` alone does not count); the issue is re-read last and must be
+  unchanged, and a human cancelled/done decision that lands during the write is restored with the board key. Leave it
+  off until the upstream transition can be made conditional. Closing still needs the `[PROOF]` checks.
+  Attachment uploads (G32): plain text files (strict UTF-8) and multipart text parts are scanned (text and file names)
+  with the shared secret and patient filters and forwarded untouched. Every PDF is refused for now
+  (`pdf_coverage_unverified`: the scanner cannot prove it read every page), as are patient details, secrets and other
+  content that cannot be read (images, archives), all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
+  refusal; there is no name-only exception for unreadable files. Status-change refusals are HTTP 409
   `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
   change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
 - **Run reports** (`pc/adapters/paperclip-run-helper.mjs` `reportRunResult`): before writing `blocked`, `done` or
