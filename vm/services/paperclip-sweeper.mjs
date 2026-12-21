@@ -1413,6 +1413,7 @@ async function flagReviewCommentFailure({ call, route, estopFile, issue, fallbac
     ? fresh.kvLabels
     : (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : fallbackLabels);
   if (String(labels?.needs ?? '').toLowerCase() === 'josh') return;
+  if (readEstop(estopFile).active) throw new Error('estop_active');
   const flagged = await call('PATCH', route, { kvLabels: { ...labels, needs: 'josh' } }).catch(() => null);
   if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
     throw new Error(flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed');
@@ -1430,9 +1431,10 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
 
   if (existing) {
     // A missed review-request comment is flagged needs=josh. If that PATCH failed, retry it on later sweeps.
-    if (!dryRun && entry.commentFailed) {
+    if (!dryRun && entry.commentFailed && !entry.commentFlagged) {
       if (!writerKey) throw new Error('writer credential required');
       await flagReviewCommentFailure({ call, route: `/api/issues/${encodeURIComponent(issue.id)}`, estopFile, issue });
+      entry.commentFlagged = true;
     }
     const comments = deps.comments ?? null;
     const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
@@ -1503,6 +1505,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   entry.commentFailed = nowMs;
   // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
   await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
+  entry.commentFlagged = true;
   return 'pending';
 }
 

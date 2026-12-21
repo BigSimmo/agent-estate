@@ -3605,6 +3605,34 @@ test('review router: a failed needs=josh flag is retried on the next sweep', asy
   assert.deepEqual(second.reviewRouter.failures, []);
 });
 
+test('review router: ESTOP raised during the flag re-read stops the needs=josh PATCH', async (t) => {
+  let posts = 0;
+  let estopFile = null;
+  const m = await routerSweep(t, {
+    onCommentPost: () => { posts += 1; return { statusCode: 503 }; },
+    onIssueGet: () => { if (posts >= 2 && estopFile) writeFileSync(estopFile, 'ESTOP'); },
+  });
+  estopFile = m.estopFile;
+  const report = await m.sweep();
+  assert.equal(posts, 2);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().filter(([, , body]) => body?.kvLabels?.needs === 'josh').length, 0);
+  assert.ok(report.reviewRouter.failures.some((f) => f.reason === 'estop_active'), JSON.stringify(report.reviewRouter.failures));
+});
+
+test('review router: a successful needs=josh flag is not reapplied after the flag is cleared', async (t) => {
+  const m = await routerSweep(t, { onCommentPost: () => ({ statusCode: 503 }) });
+  await m.sweep();
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  Object.assign(m.issue(), { kvLabels: { reviewer: 'hermes-cloud' } });
+  const patches = m.patches().length;
+  await m.sweep(RR_MIN);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().length, patches);
+  const state = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFlagged, true);
+});
+
 test('review router report mode posts no review-request comments and does not flag the task', async (t) => {
   const m = await routerSweep(t, {
     routerOptions: { reviewRouter: 'report' },
