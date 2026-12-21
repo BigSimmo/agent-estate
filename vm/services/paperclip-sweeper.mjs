@@ -1468,8 +1468,17 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
     ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
     : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
   if (readEstop(estopFile).active) throw new Error('estop_active');
-  const posted = await call('POST', `${route}/comments`, { body: `${body}${prLink ? ` PR: ${prLink}` : ''}` }).catch(() => null);
-  if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) entry.commentFailed = nowMs;
+  const commentBody = `${body}${prLink ? ` PR: ${prLink}` : ''}`;
+  const commentPosted = (res) => Boolean(res && res.statusCode >= 200 && res.statusCode < 300);
+  const postReviewComment = () => call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
+  let posted = await postReviewComment();
+  if (!commentPosted(posted)) {
+    // One retry: a transient comment POST must not leave the reviewer unnotified.
+    if (readEstop(estopFile).active) throw new Error('estop_active');
+    posted = await postReviewComment();
+  }
+  if (!commentPosted(posted)) entry.commentFailed = nowMs;
+  else delete entry.commentFailed;
   return 'pending';
 }
 
@@ -1530,12 +1539,19 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       }
       const shared = { call, state, nowMs, dryRun: dry, writerKey, estopFile, agentsById, latestRunByAgent, activeRunIssuesByAgent,
         runsForIssue: runHistoryByIssue.get(issue.id) ?? [] };
+      const noteCommentFailure = () => {
+        // askReviewer keeps its fixed return values; a failed comment is recorded on the entry and read here.
+        if (!dry && entry.commentFailed === nowMs) {
+          rr.failures.push({ issueId: issue.id, identifier, reason: 'comment request failed' });
+        }
+      };
       let outcome = 'no_reviewer';
       if (current && authors.has(current.id)) outcome = 'reviewer_is_author';
       else if (current && (dry ? entry.asked.at(-1)?.agentId === current.id : true)) {
         const cRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
         const comments = cRes?.statusCode === 200 ? (Array.isArray(cRes.json) ? cRes.json : Array.isArray(cRes.json?.comments) ? cRes.json.comments : null) : null;
         outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+        noteCommentFailure();
       } else if (current) outcome = 'pending'; // dry run on a reviewer with no ask on record yet
       if (outcome === 'accepted') { if (!dry) entry.acceptedBy = current.id; rr.accepted.push(identifier); continue; }
       if (outcome === 'pending') { rr.pending.push(identifier); continue; }
@@ -1559,6 +1575,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
         try {
           result = await askReviewer({ reviewer: candidate, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
             previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+          noteCommentFailure();
         } catch (error) {
           const why = String(error?.message || error).slice(0, 80);
           rr.failures.push({ issueId: issue.id, identifier, reason: why });
