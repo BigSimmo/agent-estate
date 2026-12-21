@@ -1563,6 +1563,7 @@ _CODE_ONLY_SENSITIVE_DOMAINS = (
     "health.wa.gov.au",
     "outlook.office.com", "outlook.office365.com", "login.microsoftonline.com", "login.live.com",
     "account.microsoft.com", "portal.office.com", "sharepoint.com",
+    "login.microsoft.com", "login.windows.net", "myaccount.microsoft.com",
 )
 # Brand-style hosts: substring match on each host label (and hyphen token) for these stems.
 # "pay" is the exception: it only matches as a label prefix or suffix (paypal, applepay,
