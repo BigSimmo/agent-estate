@@ -39,12 +39,12 @@ function Assert-OwnerStopClear {
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($Action -eq 'Preview') { 'Preview only. No setup or credentials.'; return }
 $root = 'C:\Program Files\SwitchboardTrial'
-$target = "$root\owner-v1"
+$target = "$root\owner-v2"
 $op = "$target\op.exe"
 $pins = [ordered]@{
     'switchboard-isolation.ps1' = '01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
     'switchboard-store.ps1' = '3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
-    'switchboard-provision.ps1' = '88691B9A0FB4474127470636C196FC2867BB58CFD0A78C883308FAA680B6216E'
+    'switchboard-provision.ps1' = '20AB6D1F075224F75FE0EF6D3F815510A421E57D2D095ABD3067182C5380B43D'
     'hardstops.mjs' = 'AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
     'protect-ward-flow.mjs' = 'E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
     'save-before-delete.mjs' = 'B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'

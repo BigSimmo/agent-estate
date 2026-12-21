@@ -45,6 +45,7 @@ function Invoke-SwitchboardProvisionProcess($Info, $Payload) {
     Assert-Condition (!$child.ContainsKey('OP_CONNECT_TOKEN') -and !$child.ContainsKey('OP_SESSION') -and !$child.ContainsKey('OP_DEBUG')) 'inherited authentication'
     $index = $script:created
     if ($child.ContainsKey('OP_SERVICE_ACCOUNT_TOKEN')) {
+        Assert-Condition ($Info.CreateNoWindow -and $child['OP_BIOMETRIC_UNLOCK_ENABLED'] -ceq 'false') 'reader desktop integration'
         $index--
         Assert-Condition ($script:saves -eq $index -and $child['OP_SERVICE_ACCOUNT_TOKEN'] -ceq "ops_synthetic_$index") 'unverified reader persisted'
         Assert-Condition ($child['OP_LOAD_DESKTOP_APP_SETTINGS'] -ceq 'false' -and !$child.ContainsKey('OP_ACCOUNT')) 'reader can fall back to owner'
@@ -53,6 +54,8 @@ function Invoke-SwitchboardProvisionProcess($Info, $Payload) {
             if ($script:scenario -eq 'object-reader') { return ConvertTo-Json -InputObject $rows[0] -Compress }
             if ($script:scenario -eq 'empty-reader') { return '[]' }
             if ($script:scenario -eq 'broad-reader') { $rows += @{id=$vaults[1];name=$names[1]} }
+            if ($script:scenario -eq 'repeated-reader') { $rows += $rows[0] }
+            if ($script:scenario -eq 'nested-reader') { return '['+(ConvertTo-Json -InputObject $rows -Compress)+']' }
             if ($script:scenario -eq 'wrong-reader') { $rows[0].id = $vaults[1] }
             return ConvertTo-Json -InputObject $rows -Compress
         }
@@ -62,8 +65,10 @@ function Invoke-SwitchboardProvisionProcess($Info, $Payload) {
         return $script:keys[$index]
     }
     Assert-Condition ($child['OP_ACCOUNT'] -ceq 'my.1password.com' -and $child['OP_LOAD_DESKTOP_APP_SETTINGS'] -ceq 'true') 'owner authentication mismatch'
+    Assert-Condition (!$Info.CreateNoWindow -and $child['OP_BIOMETRIC_UNLOCK_ENABLED'] -ceq 'true') 'missing owner console'
     if ($command -like 'vault get *') {
         $n = $script:checked
+        if ($script:scenario -eq 'desktop-refused') { throw 'synthetic-private-error' }
         Assert-Condition ($command -ceq "vault get $($names[$n]) --format=json") 'incorrect vault order'
         $row = @{id=$vaults[$n]; name=$names[$n]}
         if ($n -eq 2 -and $script:scenario -eq 'array-vault') { return ConvertTo-Json -InputObject @($row) -Compress }
@@ -97,7 +102,7 @@ function Invoke-SwitchboardProvisionProcess($Info, $Payload) {
     return "ops_synthetic_$index`r`n"
 }
 
-foreach ($scenario in 'success','stopped','wrong-name','duplicate','occupied','malformed','array-vault','previous-run','create-unknown','token-unknown','save-failed','broad-reader','wrong-reader','object-reader','empty-reader','bad-read') {
+foreach ($scenario in 'success','repeated-reader','nested-reader','desktop-refused','stopped','wrong-name','duplicate','occupied','malformed','array-vault','previous-run','create-unknown','token-unknown','save-failed','broad-reader','wrong-reader','object-reader','empty-reader','bad-read') {
     $checks = 0
     $checked = $markers = $created = $saves = $reads = 0
     $keys = @()
@@ -120,7 +125,9 @@ foreach ($scenario in 'success','stopped','wrong-name','duplicate','occupied','m
         if ($scenario -eq 'previous-run') { Assert-Condition ($keys.Count -eq 0) 'replayed partial run' }
         if ($scenario -eq 'stopped') { Assert-Condition ($keys.Count -eq 1 -and !$created) 'stop ignored' }
         if ($scenario -in 'broad-reader','wrong-reader','object-reader','empty-reader','bad-read') { Assert-Condition ($saves -eq 0) 'reader verification order' }
-        if ($scenario -in 'broad-reader','wrong-reader','object-reader','empty-reader') { Assert-Condition ($reads -eq 0) 'read attempted with unproven scope' }
+        if ($scenario -in 'broad-reader','wrong-reader','object-reader','empty-reader','repeated-reader','nested-reader') { Assert-Condition ($reads -eq 0 -and $saves -eq 0) 'read attempted with unproven scope' }
+        if ($scenario -eq 'desktop-refused') { Assert-Condition ($markers -eq 0 -and $transcript -match 'Vault check 111$') 'unexpected desktop diagnostic' }
+        if ($scenario -eq 'occupied') { Assert-Condition ($transcript -match 'Vault check 137$') 'unexpected occupied diagnostic' }
         Assert-Condition ($keys.Count -le 1 -and $created -le 1) 'duplicate retry'
     }
     Write-Output "PASS $scenario"

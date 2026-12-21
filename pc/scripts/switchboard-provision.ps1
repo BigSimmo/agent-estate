@@ -13,8 +13,18 @@ function Invoke-SwitchboardProvisionProcess {
             finally { [Array]::Clear($buffer, 0, $buffer.Length) }
         }
         $process.StandardInput.BaseStream.Close()
-        if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) { throw 'CLI failed' }
+        if (!$process.WaitForExit(120000)) { throw 'CLI timeout' }
         if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'CLI output incomplete' }
+        if ($process.ExitCode -ne 0) {
+            # Only classify failures from the two read-only preflight commands. Never relay CLI text.
+            if ($Info.Arguments -match '^"(vault" "get|item" "list)" ') {
+                $detail = $stderr.Result
+                if ($detail -match 'desktop app|biometric|Windows Hello|app integration') { throw 'CLI desktop' }
+                if ($detail -match 'account|sign in|signed in|signin|authentication') { throw 'CLI account' }
+                if ($detail -match 'not found|isn.t a vault|not a vault|permission|access denied') { throw 'CLI access' }
+            }
+            throw 'CLI failed'
+        }
         return $stdout.Result
     } finally {
         try { if (!$process.HasExited) { $process.Kill() } } catch {}
@@ -45,9 +55,13 @@ function Invoke-SwitchboardProvisionOp {
     if ($PSBoundParameters.ContainsKey('Reader')) {
         if (!$Reader) { throw 'missing reader' }
         $childEnv['OP_LOAD_DESKTOP_APP_SETTINGS'] = 'false'
+        $childEnv['OP_BIOMETRIC_UNLOCK_ENABLED'] = 'false'
         $childEnv['OP_SERVICE_ACCOUNT_TOKEN'] = $Reader
     } else {
+        # Keep the interactive owner's console identity. All three streams stay redirected.
+        $info.CreateNoWindow = $false
         $childEnv['OP_LOAD_DESKTOP_APP_SETTINGS'] = 'true'
+        $childEnv['OP_BIOMETRIC_UNLOCK_ENABLED'] = 'true'
         $childEnv['OP_ACCOUNT'] = 'my.1password.com'
     }
     try { Invoke-SwitchboardProvisionProcess -Info $info -Payload $Payload }
@@ -67,18 +81,25 @@ function Invoke-TrialProvision {
     $roles = @('PC Host','Hermes Local','OpenClaw Cloud')
     $vaultIds = @()
     $stage = 'vault preflight'
+    $code = 110
     try {
         if (!$OpPath -or !$Ids) { throw 'missing inputs' }
         foreach ($role in $roles) {
+            $code = 110 + 10 * $vaultIds.Count
             $vaultName = "Switchboard - $role"
             $raw = Invoke-SwitchboardProvisionOp $OpPath @('vault','get',$vaultName,'--format=json')
+            $code += 2
             if ($raw -notmatch '^\s*\{') { throw 'invalid response' }
             $vault = ConvertFrom-Json -InputObject $raw
-            if ($vault.name -cne $vaultName -or $vault.id -cnotmatch '^[a-z0-9]{26}$' -or $vaultIds -contains $vault.id) {
+            if ($vault.name -isnot [string] -or $vault.id -isnot [string] -or
+                $vault.name -cne $vaultName -or $vault.id -cnotmatch '^[a-z0-9]{26}$' -or $vaultIds -contains $vault.id) {
                 throw 'unexpected vault'
             }
             $vaultIds += $vault.id
+            $code += 2
             $list = Invoke-SwitchboardProvisionOp $OpPath @('item','list','--vault',$vault.id,'--include-archive','--format=json')
+            $code += 2
+            if ($list -notmatch '^\s*\[') { throw 'invalid response' }
             if ($list -notmatch '^\s*\[\s*\]\s*$') { throw 'vault not empty' }
         }
 
@@ -123,8 +144,12 @@ function Invoke-TrialProvision {
             $stage = "$role reader verification"
             $raw = Invoke-SwitchboardProvisionOp $OpPath @('vault','list','--format=json') -Reader $token
             if ($raw -notmatch '^\s*\[') { throw 'invalid response' }
-            $visible = @(ConvertFrom-Json -InputObject $raw)
-            if ($visible.Count -ne 1 -or $visible[0].id -cne $vaultId -or $visible[0].name -cne $vaultName) {
+            # PowerShell 5.1 emits one array object. Wrapping the pipeline counts arrays, not vaults.
+            $parsed = ConvertFrom-Json -InputObject $raw
+            $visible = @($parsed)
+            if ($visible.Count -ne 1 -or $visible[0] -isnot [pscustomobject] -or
+                $visible[0].id -isnot [string] -or $visible[0].name -isnot [string] -or
+                $visible[0].id -cne $vaultId -or $visible[0].name -cne $vaultName) {
                 throw 'unexpected visibility'
             }
             $readback = Invoke-SwitchboardProvisionOp $OpPath @('read',"op://$vaultId/$itemId/password",'--no-newline') -Reader $token
@@ -136,6 +161,17 @@ function Invoke-TrialProvision {
             Write-Host "$role reader verified."
         }
     } catch {
+        if ($stage -eq 'vault preflight') {
+            # 11x/12x/13x identify the role. Never use exception text in a diagnostic.
+            $result = switch ($_.Exception.Message) {
+                'CLI desktop' { 41 }
+                'CLI account' { 42 }
+                'CLI access' { 43 }
+                'CLI timeout' { 44 }
+                default { $code + 1 }
+            }
+            throw "Vault check $result"
+        }
         throw "Trial provisioning stopped during $stage. Reconcile existing records before another attempt."
     } finally {
         $token = $readback = $raw = $item = $body = $payload = $key = $null
