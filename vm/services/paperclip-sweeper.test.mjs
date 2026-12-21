@@ -7,6 +7,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  latestCloseRequest,
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
@@ -2627,7 +2628,8 @@ test('retry cap: env PAPERCLIP_RETRY_CAP=report writes nothing even with a write
 
 test('retry cap: off mode makes no comment reads and no writes', async (t) => {
   const m = await retryCapSweep(t, { mode: 'off' });
-  const report = await sweepOnce(m.options);
+  // The close-request pass reads comments too; switch it off so this test checks the retry cap alone.
+  const report = await sweepOnce({ ...m.options, closeRequest: 'off' });
   assert.equal(report.retryCap.mode, 'off');
   assert.deepEqual(report.retryCap.candidates, []);
   assert.deepEqual(m.writes(), []);
@@ -2998,4 +3000,111 @@ test('F111: a repair followed by a run that already failed is proven and not esc
   assert.deepEqual(later.repairSelfcheck.checked.map((c) => [c.outcome, c.evidence]), [['proven', 'run_started']]);
   assert.deepEqual(later.repairSelfcheck.escalated, []);
   assert.equal(mock.current['stuck-1'].kvLabels?.needs, undefined);
+});
+
+// Close requests: a board user (or a listed agent) asks the sweeper to close a task the connector cannot.
+const crIssue = { id: 'C1', identifier: 'JOSA-C1', title: 'Synthetic', status: 'in_progress', assigneeAgentId: 'a1', assigneeUserId: null,
+  createdAt: '2026-12-12T03:00:00Z', updatedAt: '2026-12-12T05:00:00Z' };
+const crNote = (body, extra = {}) => ({ id: 'cr1', authorUserId: 'u1', authorAgentId: null, body, createdAt: '2026-12-12T05:10:00Z', ...extra });
+
+async function closeSweep(t, { issue = crIssue, comments = [crNote('CLOSE-REQUEST: cancelled\nduplicate of another task')], patch, runs = [], cancel } = {}) {
+  let current = { ...issue };
+  const routes = {
+    '/api/companies/company/issues': [issue],
+    '/api/companies/company/agents': [{ id: 'a1', name: 'hermes-cloud', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    '/api/issues/C1': (req, body) => {
+      if (req.method === 'PATCH') {
+        const r = patch ? patch(body) : null;
+        if (r) return r;
+        current = { ...current, status: body.status };
+        return current;
+      }
+      return current;
+    },
+    '/api/issues/C1/comments': (req) => req.method === 'POST' ? { id: 'c9' } : comments,
+    '/api/issues/C1/runs': runs,
+    '/api/heartbeat-runs/run-c1/cancel': cancel ?? (() => ({ id: 'run-c1', status: 'cancelled' })),
+  };
+  const mock = await mockSweep(t, routes);
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mock.options = { ...mock.options, writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }),
+    queuedHoldRelease: 'off', retryCap: 'off', automationCheck: false };
+  mock.dir = dir;
+  mock.crWrites = () => mock.writes().filter(([, url]) => url.startsWith('/api/issues/C1') || url.includes('run-c1'));
+  return mock;
+}
+
+test('close request: parses only allowed authors, first line, and a later keep withdraws', () => {
+  assert.deepEqual(latestCloseRequest([crNote('CLOSE-REQUEST: done - PR merged')]), { status: 'done', commentId: 'cr1', createdAt: '2026-12-12T05:10:00Z' });
+  assert.equal(latestCloseRequest([crNote('see below\nCLOSE-REQUEST: done')]), null);
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })]), null);
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })], new Set(['a2'])).status, 'done');
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: done'), crNote('CLOSE-REQUEST: keep', { id: 'cr2', createdAt: '2026-12-12T05:11:00Z' })]), null);
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: done', { deletedAt: '2026-12-12T05:12:00Z' })]), null);
+  assert.equal(latestCloseRequest([crNote('Cancelling this: CLOSE-REQUEST: done')]), null);
+});
+
+test('close request: sets the requested status with a note and verifies it saved', async (t) => {
+  const m = await closeSweep(t);
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.closeRequests.closed, [{ issueId: 'C1', status: 'cancelled', cancelledRuns: [] }]);
+  const w = m.crWrites();
+  assert.deepEqual(w.map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
+  assert.equal(w[0][2].status, 'cancelled');
+  assert.match(w[0][2].comment, /close request/);
+  assert.doesNotMatch(w[0][2].comment, /^\s*CLOSE-REQUEST:/i);
+});
+
+test('close request: on 409 cancels live runs once and retries the status once', async (t) => {
+  let tries = 0;
+  const m = await closeSweep(t, {
+    patch: () => (++tries === 1 ? { statusCode: 409, error: 'MCP_ACTIVE_EXECUTION' } : null),
+    runs: [{ runId: 'run-c1', status: 'running', startedAt: '2026-12-12T05:00:00Z' }, { runId: 'run-old', status: 'succeeded' }],
+  });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.closeRequests.closed, [{ issueId: 'C1', status: 'cancelled', cancelledRuns: ['run-c1'] }]);
+  assert.deepEqual(m.crWrites().map(([method, url]) => `${method} ${url}`),
+    ['PATCH /api/issues/C1', 'POST /api/heartbeat-runs/run-c1/cancel', 'PATCH /api/issues/C1']);
+});
+
+test('close request: off switch, dry run, ESTOP, missing key and tracking-only make no writes', async (t) => {
+  const off = await closeSweep(t);
+  const r1 = await sweepOnce({ ...off.options, closeRequest: 'off' });
+  assert.equal(r1.closeRequests.enabled, false);
+  assert.deepEqual(off.crWrites(), []);
+
+  const dry = await closeSweep(t);
+  const r2 = await sweepOnce({ ...dry.options, dryRun: true });
+  assert.deepEqual(r2.closeRequests.held, [{ issueId: 'C1', reason: 'dry_run' }]);
+  assert.deepEqual(dry.crWrites(), []);
+
+  const stop = await closeSweep(t);
+  writeFileSync(join(stop.dir, 'estop'), JSON.stringify({ active: true }));
+  const r3 = await sweepOnce(stop.options);
+  assert.deepEqual(r3.closeRequests.closed, []);
+  assert.deepEqual(stop.crWrites().filter(([method]) => method === 'PATCH'), []);
+
+  const nokey = await closeSweep(t);
+  const r4 = await sweepOnce({ ...nokey.options, writerKey: undefined });
+  assert.deepEqual(r4.closeRequests.failures, [{ issueId: 'C1', reason: 'writer credential required' }]);
+
+  const track = await closeSweep(t, { issue: { ...crIssue, kvLabels: { 'tracking-only': 'true' } } });
+  const r5 = await sweepOnce(track.options);
+  assert.deepEqual(r5.closeRequests.held, [{ issueId: 'C1', reason: 'tracking_only' }]);
+  assert.deepEqual(track.crWrites().filter(([method]) => method === 'PATCH'), []);
+});
+
+test('close request: an agent comment does not count unless that agent is listed; old issues are not read', async (t) => {
+  const agentNote = [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })];
+  const plain = await closeSweep(t, { comments: agentNote });
+  const r1 = await sweepOnce(plain.options);
+  assert.deepEqual(r1.closeRequests.requested, []);
+  const listed = await closeSweep(t, { comments: agentNote });
+  const r2 = await sweepOnce({ ...listed.options, closeRequestAgentIds: 'a2' });
+  assert.deepEqual(r2.closeRequests.closed, [{ issueId: 'C1', status: 'done', cancelledRuns: [] }]);
+  const old = await closeSweep(t, { issue: { ...crIssue, updatedAt: '2026-12-09T05:00:00Z' } });
+  const r3 = await sweepOnce(old.options);
+  assert.deepEqual(r3.closeRequests.requested, []);
 });
