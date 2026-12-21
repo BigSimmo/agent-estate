@@ -1276,6 +1276,268 @@ export async function runRetryCapUndo({ report, issues, call, apply, writerKey, 
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Review router (owner decision, 21 Dec 2026): any agent except the author may review; a request goes to the
+// first agent in a rota that is active and not out of usage, and moves to the next agent when nobody
+// acknowledges it within 30 minutes. Replaces the fixed author -> reviewer table for cases the router sees.
+// ---------------------------------------------------------------------------------------------------------
+export const REVIEW_ACK_MS = 30 * 60 * 1000;
+export const REVIEW_ROUND_MS = 6 * HOUR_MS;
+export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
+// Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
+export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'grokbot', 'claude-duet']);
+const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated']);
+
+export function reviewRouterMode(options = {}, env = process.env) {
+  const raw = String(options.reviewRouter ?? env?.SWEEPER_REVIEW_ROUTER ?? 'on').trim().toLowerCase();
+  if (raw === 'on') return 'on';
+  if (/^(off|0|false|no)$/.test(raw)) return 'off';
+  return 'report'; // 'report', and any unknown value, fail safe to dry-run
+}
+
+export function reviewRota(options = {}, env = process.env) {
+  const raw = options.reviewRota ?? env?.SWEEPER_REVIEW_ROTA;
+  const list = (Array.isArray(raw) ? raw : String(raw ?? '').split(','))
+    .map((n) => String(n).trim().toLowerCase()).filter(Boolean);
+  return list.length ? [...new Set(list)] : [...REVIEW_ROTA_DEFAULT];
+}
+
+/** Rota names -> agent objects, in rota order; names with no agent are skipped. */
+function resolveRota(rota, agentsById) {
+  const byName = new Map();
+  for (const agent of agentsById.values()) {
+    const name = String(agent?.name || '').trim().toLowerCase();
+    if (name && agent.id && agent.type !== 'user' && agent.kind !== 'user' && agent.isHuman !== true && !byName.has(name)) byName.set(name, agent);
+  }
+  return rota.map((name) => byName.get(name)).filter(Boolean);
+}
+
+/** True when the agent cannot take a review: paused/error/terminated, or its newest run hit a usage limit that has not reset. */
+function reviewerOutOfUsage(agent, latestRun, nowMs) {
+  if (REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
+  return Boolean(latestRun) && decideUsageRetry(latestRun, null, nowMs, agent?.name) === 'waiting';
+}
+
+function reviewPolicyReplacing(issue, oldReviewerId, reviewer) {
+  const current = issue?.executionPolicy && typeof issue.executionPolicy === 'object' ? issue.executionPolicy : {};
+  const stages = Array.isArray(current.stages) ? current.stages : [];
+  const participant = { type: 'agent', agentId: reviewer.id };
+  let replaced = false;
+  const next = stages.map((stage) => {
+    if (!stage || stage.type !== 'review' || !Array.isArray(stage.participants) ||
+        !stage.participants.some((p) => oldReviewerId && p?.agentId === oldReviewerId)) return stage;
+    replaced = true;
+    return { ...stage, participants: stage.participants.map((p) => (p?.agentId === oldReviewerId ? participant : p)) };
+  });
+  if (!replaced) next.push({ type: 'review', participants: [participant] });
+  return { mode: 'normal', commentRequired: true, ...current, stages: next };
+}
+
+function stagedReviewerId(issue) {
+  for (const stage of issue?.executionPolicy?.stages || []) {
+    if (stage?.type !== 'review') continue;
+    for (const p of stage.participants || []) if (p?.agentId) return p.agentId;
+  }
+  return null;
+}
+
+function reviewCaseIsRoutable(issue) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
+  if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
+  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
+  return issue.status === 'in_review' || (Boolean(kv.reviewer) && String(kv.risk).toLowerCase() === 'high' &&
+    ['todo', 'in_progress', 'blocked'].includes(issue.status));
+}
+
+const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
+const reviewPrLink = (issue) => PR_LINK.exec(String(issue?.description ?? ''))?.[0] ?? null;
+
+/** Ids of agents that did the work: assignee, handoff_from, AUTHOR-AGENT line, plus assignees remembered in state. */
+function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
+  const byName = new Map([...agentsById.values()].map((a) => [String(a?.name || '').trim().toLowerCase(), a.id]));
+  const ids = new Set(Array.isArray(entry?.authors) ? entry.authors : []);
+  const addRef = (ref) => {
+    const text = String(ref ?? '').trim().toLowerCase();
+    if (!text) return;
+    if (byName.has(text)) ids.add(byName.get(text));
+    else for (const a of agentsById.values()) if (String(a.id).toLowerCase() === text) ids.add(a.id);
+  };
+  addRef(issue?.kvLabels?.handoff_from);
+  addRef(/^\s*AUTHOR-AGENT:\s*([A-Za-z0-9._-]+)/im.exec(String(issue?.description ?? ''))?.[1]);
+  const askedIds = new Set((entry?.asked || []).map((a) => a.agentId));
+  // Once review starts the board may move the assignee to the reviewer; never count a reviewer as the author.
+  if (issue?.assigneeAgentId && issue.assigneeAgentId !== reviewerId && !askedIds.has(issue.assigneeAgentId)) ids.add(issue.assigneeAgentId);
+  return ids;
+}
+
+/**
+ * The single place every reviewer ask goes through. Returns 'accepted' | 'busy' | 'out_of_usage' | 'no_answer',
+ * or 'pending' while an ask is still inside its 30-minute window (nothing was or should be done).
+ *
+ * INTERFACE IS FIXED: the Switchboard messaging service will later replace the BODY of this function (a real
+ * message to the reviewer and a real acknowledgement) without changing its name, inputs or return values.
+ *
+ * Today's body: status (paused/error/terminated) and the newest-run usage-limit signal give 'out_of_usage'; a
+ * live run on another issue gives 'busy' for a new ask; otherwise the agent is made the reviewer (review stage
+ * participant + kvLabel reviewer=<name>), the ask time is kept in state, and 'accepted' is returned only once
+ * that agent has commented on the issue or started a run on it after the ask.
+ *   deps: { call, state, nowMs, dryRun, writerKey, estopFile, agentsById, comments, runsForIssue,
+ *           activeRunIssuesByAgent, latestRunByAgent, previousReviewer, reason, attempt, maxAttempts }
+ * Throws Error('estop_active' | 'writer credential required' | ...) when a needed write cannot be made.
+ */
+export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
+  const { call, state, nowMs, dryRun = false, writerKey, estopFile, agentsById = new Map(),
+    runsForIssue = [], activeRunIssuesByAgent = new Map(), latestRunByAgent = new Map(),
+    previousReviewer = null, reason = 'review_requested', attempt = 1, maxAttempts = 1 } = deps;
+  const fresh0 = { round: 1, roundStartedAt: nowMs, asked: [], authors: [] };
+  const entry = (state.reviewRouter ||= {})[issue.id] ?? (dryRun ? fresh0 : (state.reviewRouter[issue.id] = fresh0));
+  const ask = entry.asked.at(-1);
+  const existing = ask && ask.agentId === reviewer.id ? ask : null;
+
+  if (existing) {
+    const comments = deps.comments ?? null;
+    const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
+      runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
+    if (acted) return 'accepted';
+    if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
+    if (comments === null) return 'pending'; // cannot prove silence, so never time out
+    return nowMs - existing.at >= REVIEW_ACK_MS ? 'no_answer' : 'pending';
+  }
+
+  if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
+  const liveElsewhere = [...(activeRunIssuesByAgent.get(reviewer.id) || [])].some((id) => id !== issue.id);
+  if (liveElsewhere) return 'busy';
+  if (dryRun) return 'pending';
+  if (!writerKey) throw new Error('writer credential required');
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+
+  const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+  const reread = await call('GET', route).catch(() => null);
+  const fresh = reread?.json?.issue ?? reread?.json;
+  if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
+  if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh)) throw new Error('issue_changed');
+  const freshReviewer = stagedReviewerId(fresh);
+  if (freshReviewer && freshReviewer !== (previousReviewer?.id ?? null) && freshReviewer !== reviewer.id) throw new Error('issue_changed');
+
+  const name = String(reviewer.name || '').trim().toLowerCase();
+  const kvLabels = { ...(fresh.kvLabels || {}), reviewer: name };
+  const executionPolicy = reviewPolicyReplacing(fresh, previousReviewer?.id ?? freshReviewer, reviewer);
+  const patched = await call('PATCH', route, { executionPolicy, kvLabels }).catch(() => null);
+  if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+    throw new Error(patched ? `HTTP ${patched.statusCode}` : 'request failed');
+  }
+  const back = await call('GET', route).catch(() => null);
+  const saved = back?.json?.issue ?? back?.json;
+  const stages = saved?.executionPolicy?.stages || [];
+  if (back?.statusCode !== 200 || saved?.id !== issue.id || String(saved.kvLabels?.reviewer) !== name ||
+      !stages.some((st) => st?.type === 'review' && (st.participants || []).some((p) => p?.agentId === reviewer.id))) {
+    throw new Error('review_assignment_unconfirmed');
+  }
+  entry.asked.push({ agentId: reviewer.id, name, at: nowMs });
+  entry.acceptedBy = null;
+  const body = previousReviewer
+    ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
+    : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
+  const posted = await call('POST', `${route}/comments`, { body: `${body}${prLink ? ` PR: ${prLink}` : ''}` }).catch(() => null);
+  if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) entry.commentFailed = nowMs;
+  return 'pending';
+}
+
+export async function runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, state, agentsById,
+  runHistoryByIssue = new Map(), companyRuns = [], newEscalations = [], skipIds = new Set(), options = {} }) {
+  const mode = reviewRouterMode(options);
+  if (mode === 'off') return;
+  const rr = report.reviewRouter = { mode, rota: [], pending: [], accepted: [], asked: [], reassigned: [], noReviewer: [], skipped: [], failures: [] };
+  try {
+    const rotaNames = reviewRota(options);
+    rr.rota = rotaNames;
+    const rota = resolveRota(rotaNames, agentsById);
+    const dry = dryRun || mode === 'report';
+    const latestRunByAgent = new Map();
+    const activeRunIssuesByAgent = new Map();
+    for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
+    for (const [issueId, history] of runHistoryByIssue) for (const r of history) {
+      if (!r?.agentId || TERMINAL_RUN_STATUSES.has(r.status)) continue;
+      if (!activeRunIssuesByAgent.has(r.agentId)) activeRunIssuesByAgent.set(r.agentId, new Set());
+      activeRunIssuesByAgent.get(r.agentId).add(issueId);
+    }
+    state.reviewRouter ||= {};
+    let asks = 0;
+    let stopped = false;
+    const cases = issues.filter((i) => !skipIds.has(i.id) && reviewCaseIsRoutable(i) && !executionLocked(i) && !issueReplayHold(i));
+    for (const issue of cases) {
+      if (stopped) break;
+      const identifier = issue.identifier || issue.id;
+      const kv = issue.kvLabels || {};
+      const labelled = kv.reviewer ? [...agentsById.values()].find((a) => String(a?.name || '').trim().toLowerCase() === String(kv.reviewer).trim().toLowerCase()) : null;
+      if (kv.reviewer && !labelled) { rr.skipped.push({ issueId: issue.id, reason: 'human_reviewer' }); continue; }
+      const current = labelled ?? agentsById.get(stagedReviewerId(issue)) ?? null;
+      const blank = { round: 1, roundStartedAt: nowMs, asked: [], authors: [] };
+      const entry = state.reviewRouter[issue.id] ?? (dry ? blank : (state.reviewRouter[issue.id] = blank));
+      const authors = reviewAuthorIds(issue, agentsById, entry, current?.id);
+      if (!dry) entry.authors = [...authors];
+      if (entry.acceptedBy && current && entry.acceptedBy === current.id) { rr.accepted.push(identifier); continue; }
+      // A reviewer found on the board with no ask on record starts its 30 minutes now (no stampede on first run).
+      if (current && !authors.has(current.id) && entry.asked.at(-1)?.agentId !== current.id) {
+        if (!dry) entry.asked.push({ agentId: current.id, name: String(current.name).toLowerCase(), at: nowMs, adopted: true });
+      }
+      const shared = { call, state, nowMs, dryRun: dry, writerKey, estopFile, agentsById, latestRunByAgent, activeRunIssuesByAgent,
+        runsForIssue: runHistoryByIssue.get(issue.id) ?? [] };
+      let outcome = 'no_reviewer';
+      if (current && authors.has(current.id)) outcome = 'reviewer_is_author';
+      else if (current && (dry ? entry.asked.at(-1)?.agentId === current.id : true)) {
+        const cRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
+        const comments = cRes?.statusCode === 200 ? (Array.isArray(cRes.json) ? cRes.json : Array.isArray(cRes.json?.comments) ? cRes.json.comments : null) : null;
+        outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+      } else if (current) outcome = 'pending'; // dry run on a reviewer with no ask on record yet
+      if (outcome === 'accepted') { if (!dry) entry.acceptedBy = current.id; rr.accepted.push(identifier); continue; }
+      if (outcome === 'pending') { rr.pending.push(identifier); continue; }
+
+      // Needs a (new) reviewer: no reviewer yet, author-as-reviewer, busy, out of usage, or no answer in 30 minutes.
+      const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
+      let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
+      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id))) {
+        if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null; }
+        candidates = rota.filter((a) => !authors.has(a.id) && a.id !== current?.id && (dry || !askedNow().has(a.id)));
+        rr.skipped.push({ issueId: issue.id, reason: 'new_round' });
+      }
+      let placed = false;
+      let lastWhy = outcome;
+      for (const candidate of candidates) {
+        if (!dry && asks >= REVIEW_MAX_ASKS_PER_SWEEP) { rr.skipped.push({ issueId: issue.id, reason: 'ask_cap_reached' }); placed = true; break; }
+        let result;
+        try {
+          result = await askReviewer({ reviewer: candidate, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
+            previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+        } catch (error) {
+          const why = String(error?.message || error).slice(0, 80);
+          rr.failures.push({ issueId: issue.id, identifier, reason: why });
+          if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+          placed = true;
+          break;
+        }
+        if (result === 'pending') {
+          asks += 1;
+          (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: candidate.name, reason: outcome, dryRun: dry || undefined });
+          placed = true;
+          break;
+        }
+        lastWhy = result; // busy or out_of_usage: try the next agent in the rota
+      }
+      if (placed) continue;
+      // Nobody left: report, and escalate once per day per issue through the existing alert path.
+      rr.noReviewer.push({ issueId: issue.id, identifier, reason: lastWhy, rotaExhausted: !candidates.length });
+      if (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS) {
+        newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
+        if (!dry) entry.escalatedAt = nowMs;
+      }
+    }
+  } catch (error) {
+    rr.failures.push({ reason: String(error?.message || error).slice(0, 120) });
+  }
+}
+
 const TEST_EXPIRY_COMMENT = 'Cancelled by the sweeper after 24 hours because this is a test issue.';
 
 function issueLabels(issue) {
@@ -2401,6 +2663,11 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  // 2c-quater. Review router: any agent but the author reviews; a silent reviewer is replaced after 30 minutes.
+  // Runs before the freshness pass so its fixed-table review path only fills cases the router left empty.
+  await runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, state, agentsById,
+    runHistoryByIssue, companyRuns, newEscalations, skipIds: new Set([...held, ...alertClosed]), options });
+
   // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
   if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
     const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
@@ -2567,7 +2834,7 @@ export async function sweepOnce(options = {}) {
 
   // Forget state for issues that closed or moved (a status change resets the clock).
   if (!dryRun) {
-    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}, state.handoffRefusals || {}]) {
+    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}, state.handoffRefusals || {}, state.reviewRouter || {}]) {
       for (const id of Object.keys(map)) if (!openIds.has(id)) delete map[id];
     }
   }

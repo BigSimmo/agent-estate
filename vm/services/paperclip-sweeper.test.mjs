@@ -11,6 +11,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
+  askReviewer, REVIEW_ROTA_DEFAULT, reviewRota, reviewRouterMode,
   mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
 
@@ -3149,4 +3150,210 @@ test('close request: a live run with no id fails closed before any cancel', asyn
   const report = await sweepOnce(m.options);
   assert.deepEqual(report.closeRequests.failures, [{ issueId: 'C1', reason: 'run_id_missing' }]);
   assert.deepEqual(m.crWrites().map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
+});
+
+// ---- Review router -------------------------------------------------------------------------------------
+const RR_MIN = 60_000;
+const rrAgent = (name, extra = {}) => ({ id: `id-${name}`, name, status: 'idle', lastHeartbeatAt: '2026-12-12T05:19:00Z', ...extra });
+const RR_ROTA_NAMES = [...REVIEW_ROTA_DEFAULT];
+const rrAgents = (overrides = {}) => RR_ROTA_NAMES.map((name) => rrAgent(name, overrides[name] || {}));
+const rrIssue = (fields = {}) => ({ id: 'rv-1', identifier: 'JOSA-1', title: 'Synthetic review', status: 'in_review', projectId: 'p',
+  assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic.', createdAt: '2026-12-12T04:00:00Z',
+  updatedAt: '2026-12-12T05:19:00Z', ...fields });
+
+async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {} } = {}) {
+  let current = issue;
+  const comments = [...seedComments];
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : [current]),
+    '/api/companies/company/agents': () => agents,
+    '/api/companies/company/heartbeat-runs': () => runs,
+    [`/api/issues/${issue.id}`]: ({ method }, body) => (method === 'PATCH' ? (current = { ...current, ...body }) : current),
+    [`/api/issues/${issue.id}/comments`]: ({ method }, body) => {
+      if (method === 'POST') comments.push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.clock.now).toISOString() });
+      return comments;
+    },
+  });
+  mock.clock = { now: mock.options.nowMs };
+  const notes = [];
+  const estopFile = join(mock.options.stateFile, '..', 'estop');
+  const sweep = (offsetMs = 0, extra = {}) => {
+    mock.clock.now = mock.options.nowMs + offsetMs;
+    return sweepOnce({ ...mock.options, nowMs: mock.clock.now, writerKey: 'synthetic', estopFile, automationCheck: false,
+      taskHygieneCheck: false, staleLockRelease: 'off', notify: async (text) => { notes.push(text); return { sent: true }; },
+      ...routerOptions, ...extra });
+  };
+  const routerWrites = () => mock.writes().filter(([, url]) => url.startsWith(`/api/issues/${issue.id}`));
+  const patches = () => mock.writes().filter(([m, url]) => m === 'PATCH' && url === `/api/issues/${issue.id}`);
+  const reviewerName = () => current.kvLabels?.reviewer ?? null;
+  return { ...mock, sweep, routerWrites, patches, reviewerName, comments, notes, estopFile, issue: () => current };
+}
+
+test('review router: the first available agent in the rota becomes the reviewer', async (t) => {
+  const m = await routerSweep(t);
+  const report = await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  const stages = m.issue().executionPolicy.stages;
+  assert.deepEqual(stages.at(-1), { type: 'review', participants: [{ type: 'agent', agentId: 'id-hermes-cloud' }] });
+  assert.equal(report.reviewRouter.asked[0].to, 'hermes-cloud');
+  assert.equal(m.patches().length, 1);
+  assert.equal(m.comments.length, 1);
+});
+
+test('review router: the author is never picked (assignee, handoff_from, AUTHOR-AGENT)', async (t) => {
+  for (const issue of [
+    rrIssue({ assigneeAgentId: 'id-hermes-cloud' }),
+    rrIssue({ assigneeAgentId: null, kvLabels: { handoff_from: 'hermes-cloud' } }),
+    rrIssue({ assigneeAgentId: null, description: 'Work done.\nAUTHOR-AGENT: hermes-cloud\n' }),
+  ]) {
+    const m = await routerSweep(t, { issue });
+    await m.sweep();
+    assert.equal(m.reviewerName(), 'codex', JSON.stringify(issue.kvLabels) + issue.description);
+  }
+});
+
+test('review router: paused, errored and usage-limited agents are skipped as out of usage', async (t) => {
+  const limited = { id: 'run-q', agentId: 'id-claude-cli', status: 'failed', error: 'usage limit reached, resets in 5 hours',
+    finishedAt: '2026-12-12T05:00:00Z', issueId: 'other' };
+  const m = await routerSweep(t, { agents: rrAgents({ 'hermes-cloud': { status: 'paused' }, codex: { status: 'error' } }), runs: [limited] });
+  const report = await m.sweep();
+  assert.equal(m.reviewerName(), 'antigravity');
+  assert.equal(report.reviewRouter.asked[0].to, 'antigravity');
+  // askReviewer reports the reason directly for each skipped agent.
+  const state = {};
+  const common = { issue: rrIssue(), state, nowMs: at('05:20:00'), dryRun: true, latestRunByAgent: new Map([['id-claude-cli', limited]]) };
+  assert.equal(await askReviewer({ reviewer: rrAgent('codex', { status: 'error' }), ...common }), 'out_of_usage');
+  assert.equal(await askReviewer({ reviewer: rrAgent('x', { status: 'terminated' }), ...common }), 'out_of_usage');
+  assert.equal(await askReviewer({ reviewer: rrAgent('claude-cli'), ...common }), 'out_of_usage');
+  assert.equal(await askReviewer({ reviewer: rrAgent('hermes-cloud'), ...common,
+    activeRunIssuesByAgent: new Map([['id-hermes-cloud', new Set(['elsewhere'])]]) }), 'busy');
+});
+
+test('review router: a busy agent (live run on another issue) is passed over', async (t) => {
+  const live = { id: 'run-b', agentId: 'id-hermes-cloud', status: 'running', issueId: 'other-issue' };
+  const m = await routerSweep(t, { runs: [live] });
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'claude-cli', 'codex is the author, so the rota moves past the busy agent to claude-cli');
+});
+
+test('review router: no reassignment inside 30 minutes, reassignment to the next agent after', async (t) => {
+  const m = await routerSweep(t);
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  const writesAfterAsk = m.writes().length;
+  const early = await m.sweep(29 * RR_MIN);
+  assert.equal(m.writes().length, writesAfterAsk);
+  assert.deepEqual(early.reviewRouter.pending, ['JOSA-1']);
+  const late = await m.sweep(30 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli', 'codex is the author so the rota moves on to claude-cli');
+  assert.equal(late.reviewRouter.reassigned[0].from, 'hermes-cloud');
+  assert.equal(late.reviewRouter.reassigned[0].to, 'claude-cli');
+  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/7\): reassigned from hermes-cloud to claude-cli/);
+  // The replaced reviewer's stage participant is swapped, not duplicated.
+  assert.deepEqual(m.issue().executionPolicy.stages.map((s) => s.participants.map((p) => p.agentId)), [['id-claude-cli']]);
+});
+
+test('review router: accepted once the reviewer comments, and then left alone', async (t) => {
+  const m = await routerSweep(t);
+  await m.sweep();
+  m.comments.push({ authorAgentId: 'id-hermes-cloud', body: 'Looking now.', createdAt: new Date(m.options.nowMs + 5 * RR_MIN).toISOString() });
+  const writes = m.writes().length;
+  const report = await m.sweep(45 * RR_MIN);
+  assert.deepEqual(report.reviewRouter.accepted, ['JOSA-1']);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.writes().length, writes);
+  // A comment from before the ask, or from someone else, does not count.
+  const old = await routerSweep(t, { comments: [{ authorAgentId: 'id-hermes-cloud', body: 'old', createdAt: '2026-12-12T01:00:00Z' }] });
+  await old.sweep();
+  await old.sweep(31 * RR_MIN);
+  assert.equal(old.reviewerName(), 'claude-cli');
+});
+
+test('review router: a run of the reviewer on the issue started after the ask also counts as acting', async (t) => {
+  const m = await routerSweep(t);
+  await m.sweep();
+  const run = { id: 'run-r', agentId: 'id-hermes-cloud', issueId: 'rv-1', status: 'running', startedAt: new Date(m.options.nowMs + 3 * RR_MIN).toISOString() };
+  const again = await routerSweepWithRuns(t, m, [run]);
+  assert.deepEqual(again.reviewRouter.accepted, ['JOSA-1']);
+});
+async function routerSweepWithRuns(t, m, runs) {
+  // Re-run against the same state file with the runs feed replaced.
+  const second = await routerSweep(t, { issue: m.issue(), runs });
+  const fs = await import('node:fs');
+  fs.copyFileSync(m.options.stateFile, second.options.stateFile);
+  return second.sweep(40 * RR_MIN);
+}
+
+test('review router: rota exhausted reports no reviewer and starts a new round at most every 6 hours', async (t) => {
+  const m = await routerSweep(t, { routerOptions: { reviewRota: 'hermes-cloud,claude-cli' } });
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  await m.sweep(31 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli');
+  const exhausted = await m.sweep(62 * RR_MIN);
+  assert.equal(exhausted.reviewRouter.noReviewer.length, 1);
+  assert.equal(exhausted.reviewRouter.noReviewer[0].rotaExhausted, true);
+  assert.deepEqual(m.notes.filter((n) => /no reviewer available/.test(n)).length, 1);
+  const patches = m.patches().length;
+  await m.sweep(5 * 60 * RR_MIN);
+  assert.equal(m.patches().length, patches, 'no new round inside 6 hours of the round start');
+  const next = await m.sweep(6 * 60 * RR_MIN + RR_MIN);
+  assert.equal(m.patches().length, patches + 1, 'a new round re-asks');
+  assert.equal(next.reviewRouter.reassigned.length, 1);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+});
+
+test('review router: ESTOP blocks every write', async (t) => {
+  const m = await routerSweep(t);
+  writeFileSync(m.estopFile, 'ESTOP');
+  const report = await m.sweep();
+  assert.deepEqual(m.routerWrites().filter(([method]) => method !== 'GET'), []);
+  assert.deepEqual(report.reviewRouter.failures.map((f) => f.reason), ['estop_active']);
+});
+
+test('review router: dry run and report mode make no writes', async (t) => {
+  const dry = await routerSweep(t);
+  const dryReport = await dry.sweep(0, { dryRun: true });
+  assert.deepEqual(dry.routerWrites().filter(([method]) => method !== 'GET'), []);
+  assert.equal(dryReport.reviewRouter.asked[0].to, 'hermes-cloud');
+  const report = await routerSweep(t, { routerOptions: { reviewRouter: 'report' } });
+  const rep = await report.sweep();
+  assert.deepEqual(report.routerWrites().filter(([method]) => method !== 'GET'), []);
+  assert.equal(rep.reviewRouter.mode, 'report');
+  assert.equal(rep.reviewRouter.asked[0].to, 'hermes-cloud');
+});
+
+test('review router: flag off disables the pass; default is on and bad values fail safe to report', async (t) => {
+  const off = await routerSweep(t, { routerOptions: { reviewRouter: 'off' } });
+  const report = await off.sweep();
+  assert.equal(Object.hasOwn(report, 'reviewRouter'), false);
+  assert.deepEqual(off.routerWrites().filter(([method]) => method !== 'GET'), []);
+  assert.equal(reviewRouterMode({}, {}), 'on');
+  assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'OFF' }), 'off');
+  assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'report' }), 'report');
+  assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'bogus' }), 'report');
+});
+
+test('review router: owner_only and needs=josh issues are never routed to agents', async (t) => {
+  for (const kvLabels of [{ owner_only: 'true' }, { needs: 'josh' }]) {
+    const m = await routerSweep(t, { issue: rrIssue({ kvLabels }) });
+    const report = await m.sweep();
+    assert.deepEqual(m.patches(), []);
+    assert.equal(report.reviewRouter.asked.length, 0);
+  }
+});
+
+test('review router: rota is overridable and names with no agent are skipped', async (t) => {
+  assert.deepEqual(reviewRota({}, {}), [...REVIEW_ROTA_DEFAULT]);
+  assert.deepEqual(reviewRota({}, { SWEEPER_REVIEW_ROTA: ' Codex, ghost ,claude-cli' }), ['codex', 'ghost', 'claude-cli']);
+  const m = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: 'id-grokbot' }), routerOptions: { reviewRota: 'ghost,claude-cli,codex' } });
+  await m.sweep();
+  assert.equal(m.reviewerName(), 'claude-cli');
+});
+
+test('review router: a person-reviewed case (reviewer label that is not an agent) is left alone', async (t) => {
+  const m = await routerSweep(t, { issue: rrIssue({ kvLabels: { reviewer: 'josh' } }) });
+  const report = await m.sweep();
+  assert.deepEqual(m.patches(), []);
+  assert.deepEqual(report.reviewRouter.skipped, [{ issueId: 'rv-1', reason: 'human_reviewer' }]);
 });
