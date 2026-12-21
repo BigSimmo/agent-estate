@@ -1373,7 +1373,7 @@ function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
   addRef(issue?.kvLabels?.handoff_from);
   // The board records who gets the work back after review: that is the author.
   const back = issue?.executionState?.returnAssignee?.agentId;
-  if (back && back !== reviewerId) ids.add(back);
+  if (back) ids.add(back); // even when it is also the staged reviewer: the author never reviews their own work
   addRef(/^\s*AUTHOR-AGENT:\s*([A-Za-z0-9._-]+)/im.exec(String(issue?.description ?? ''))?.[1]);
   const askedIds = new Set((entry?.asked || []).map((a) => a.agentId));
   // Once review starts the board may move the assignee to the reviewer; never count a reviewer as the author.
@@ -1481,6 +1481,8 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
     state.reviewRouter ||= {};
     let asks = 0;
     let stopped = false;
+    // Remember when a tracked issue leaves review (rework), so its return starts a fresh round.
+    if (!dry) for (const i of issues) if (state.reviewRouter[i?.id] && i.status !== 'in_review') state.reviewRouter[i.id].lastStatus = i.status;
     const cases = issues.filter((i) => !skipIds.has(i.id) && reviewCaseIsRoutable(i) && !executionLocked(i) && !issueReplayHold(i));
     for (const issue of cases) {
       if (stopped) break;
@@ -1496,7 +1498,12 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       // No durable record of who did the work: leave it alone rather than risk the author reviewing their own PR.
       if (!authors.size) { rr.skipped.push({ issueId: issue.id, reason: 'author_unknown' }); continue; }
       // Back in review after rework (or seen for the first time in review): any earlier acceptance is stale.
-      if (!dry && entry.lastStatus && entry.lastStatus !== 'in_review' && issue.status === 'in_review') entry.acceptedBy = null;
+      if (!dry && entry.lastStatus && entry.lastStatus !== 'in_review' && issue.status === 'in_review') {
+        entry.acceptedBy = null;
+        // A new review round: only acknowledgements from now on count, and the 30 minutes start again.
+        const lastAsk = entry.asked.at(-1);
+        if (lastAsk) lastAsk.at = nowMs;
+      }
       if (!dry) entry.lastStatus = issue.status;
       // An accepted reviewer who is now paused or out of usage is replaced like any other.
       if (entry.acceptedBy && current && entry.acceptedBy === current.id &&

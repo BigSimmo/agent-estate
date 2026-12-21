@@ -3418,3 +3418,21 @@ test('review router: ESTOP that starts during an ask stops the write', async (t)
     writerKey: 'synthetic', estopFile, agentsById }), /estop_active/);
   assert.deepEqual(calls, ['GET']);
 });
+
+test('review router: return-assignee who is also the staged reviewer is replaced; a new round needs a new acknowledgement', async (t) => {
+  const staged = { stages: [{ type: 'review', participants: [{ type: 'agent', agentId: 'id-hermes-cloud' }] }] };
+  const m = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: 'id-hermes-cloud', executionPolicy: staged,
+    executionState: { returnAssignee: { type: 'agent', agentId: 'id-hermes-cloud' } } }) });
+  await m.sweep();
+  assert.notEqual(m.reviewerName(), 'hermes-cloud');
+  const r = await routerSweep(t);
+  await r.sweep();
+  r.comments.push({ authorAgentId: 'id-hermes-cloud', body: 'Looking now.', createdAt: new Date(r.options.nowMs + 5 * RR_MIN).toISOString() });
+  await r.sweep(10 * RR_MIN);
+  assert.equal(r.reviewerName(), 'hermes-cloud');
+  Object.assign(r.issue(), { status: 'in_progress' });
+  await r.sweep(20 * RR_MIN);
+  Object.assign(r.issue(), { status: 'in_review' });
+  const again = await r.sweep(30 * RR_MIN);
+  assert.deepEqual(again.reviewRouter.accepted, []);
+});
