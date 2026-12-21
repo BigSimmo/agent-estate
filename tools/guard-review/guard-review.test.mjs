@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -300,7 +300,8 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   const { validateConfig } = await import('./guard-review.mjs');
   for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
     { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
-    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    { paths: ['x'], words: ['guard'], scope: 'none' }, { paths: ['x'], words: ['guard'], topPaths: [1] },
+    { paths: ['x'], words: ['guard'], topPrefixes: 'tools/' }]) {
     assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
   }
   assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
@@ -514,6 +515,33 @@ test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candid
     { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
   const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
   assert.deepEqual(got, [OLD]);
+});
+// After #365 dropped deploy/install words, these real deploy and install tools stay top level
+// only through explicit topPaths/topPrefixes. Ordinary deployment docs stay low risk.
+test('explicit deploy and install tools stay top level without restoring dropped words', () => {
+  const top = [
+    'tools/deployment-receipt/verify.py',
+    'tools/deployment-receipt/test_verify.py',
+    'tools/deployment-receipt/README.md',
+    'pc/scripts/deployed-vs-repo-check.mjs',
+    'pc/scripts/test-deployed-vs-repo-check.mjs',
+    'pc/scripts/uninstall-pc-door-service.ps1',
+  ];
+  assert.deepEqual(topPaths(top, config), [...top].sort());
+  for (const f of top) {
+    assert.equal(run({ files: [f], comments: [] }).state, 'failure', f);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+    const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [approve], reviews: [], config }).state, 'success', f);
+  }
+  for (const f of ['docs/deployment-handbook.md', 'docs/installation-guide.md', 'deployment-layout.test.mjs', 'vm/scripts/deploy-sidecar.sh']) {
+    assert.deepEqual(topPaths([f], config), [], f);
+    assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
+  }
+  for (const word of ['token', 'hook', 'gate', 'deploy', 'auth', 'approv', 'install', 'release']) {
+    assert.equal((config.words || []).includes(word), false, word);
+    assert.equal((config.topWords || []).includes(word), false, word);
+  }
 });
 test('carry-over never applies to a Codex state (security review is per head)', () => {
   const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
