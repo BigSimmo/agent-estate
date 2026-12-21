@@ -308,14 +308,31 @@ test('run: the failure alert threshold is configurable', async (t) => {
   assert.equal((await relayOnce({ env, file, nowMs: NOW + 180_000, fetchImpl: down })).alert, false);
 });
 
-test('run: fail-closed after unreachability is off by default', async (t) => {
+test('run: the default stops the VM at ten minutes and clears on a fresh healthy reply', async (t) => {
   const { file } = tmp(t);
-  assert.equal(relaySettings({}).failClosedAfterMin, 0);
+  assert.equal(relaySettings({}).failClosedAfterMin, 10);
+  assert.equal(relaySettings({ PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: 'bad' }).failClosedAfterMin, 10);
   const down = async () => { throw new Error('down'); };
-  for (let i = 0; i < 10; i++) {
-    const r = await run(file, down, { nowMs: NOW + i * 60_000 });
-    assert.deepEqual([r.action, r.applied], ['none', false]);
-  }
+  assert.equal((await run(file, down)).action, 'none');
+  assert.equal((await run(file, down, { nowMs: NOW + 599_999 })).action, 'none');
+  assert.equal(readEstop(file).active, false);
+  const stopped = await run(file, down, { nowMs: NOW + 600_000 });
+  assert.deepEqual([stopped.action, stopped.reason, stopped.applied], ['stop', 'hub-unreachable', true]);
+  assert.equal(readEstop(file).active, true);
+  const recoveredAt = NOW + 660_000;
+  const healthy = { ...clearHub, server_time: new Date(recoveredAt).toISOString() };
+  assert.equal((await run(file, jsonResponse(healthy), { nowMs: recoveredAt })).action, 'clear');
+  assert.equal(readEstop(file).active, false);
+  assert.equal((await run(file, down, { nowMs: recoveredAt + 60_000 })).action, 'none');
+});
+
+test('run: an explicit zero retains the existing outage timer override', async (t) => {
+  const { file } = tmp(t);
+  const env = { PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN: '0' };
+  const down = async () => { throw new Error('down'); };
+  assert.equal(relaySettings(env).failClosedAfterMin, 0);
+  assert.equal((await run(file, down, { env })).action, 'none');
+  assert.equal((await run(file, down, { env, nowMs: NOW + 3_600_000 })).action, 'none');
   assert.equal(existsSync(file), false);
 });
 
@@ -503,9 +520,8 @@ test('agent stops: guard hold keeps the relay marker until all remaining targets
   assert.equal((await f.poll()).action, 'clear');
 });
 
-test('agent stops: private poll outages count toward the optional ten minutes and stale data cannot clear', async t => {
+test('agent stops: private poll outages count toward the default ten minutes and stale data cannot clear', async t => {
   const f = agentFixture(t);
-  f.env.PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN = '10';
   f.status = 401;
   assert.equal((await f.poll()).reason, 'agent_http_401');
   f.public = { ...clearHub, server_time: new Date(NOW + 600_000).toISOString() };

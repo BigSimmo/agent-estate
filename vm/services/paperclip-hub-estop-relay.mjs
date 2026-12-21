@@ -6,7 +6,7 @@
 //  - An unavailable read never authorises a clear. A corrupt authenticated listing stops everyone.
 //  - A hub stop that could not be written (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
 //  - After N consecutive failed polls (default 5) log one WARNING HUB_UNREACHABLE line; later failed polls stay quiet until a good answer.
-//  - Optional, off by default: after M minutes of consecutive hub unreachability, write ESTOP (fail closed). A hub outage never freezes agents unless that setting is on.
+//  - After 10 minutes of consecutive hub unreachability, write ESTOP (fail closed).
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +20,7 @@ export const HUB_STOP_REASON = 'hub-estop';
 export const HUB_UNREACHABLE_REASON = 'hub-unreachable';
 export const DEFAULT_MAX_SKEW_MS = 120_000;
 export const DEFAULT_FAIL_ALERT_AFTER = 5;
-export const DEFAULT_FAIL_CLOSED_AFTER_MIN = 0;
+export const DEFAULT_FAIL_CLOSED_AFTER_MIN = 10;
 const ALLOWED_HOSTS = new Set(['edge.joshsimpson.me', 'hub.joshsimpson.me']);
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -48,7 +48,7 @@ function parsePositiveInt(raw, fallback, { min = 1, max = 1_000_000 } = {}) {
   return n;
 }
 
-/** Relay settings from env. Fail-closed stays off unless PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN is a positive integer. */
+/** Relay settings from env. An explicit zero disables the outage timer. */
 export function relaySettings(env = process.env) {
   return {
     maxSkewMs: parsePositiveInt(env?.PAPERCLIP_HUB_ESTOP_MAX_SKEW_SEC, DEFAULT_MAX_SKEW_MS / 1000, { min: 1, max: 86_400 }) * 1000,
