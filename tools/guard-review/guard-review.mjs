@@ -107,6 +107,62 @@ export function selfReviewed(comments, head, author, authorAgent) {
   });
 }
 
+// Two levels (Josh, 21 Dec 2026 18:02 AWST card "Two levels"): top-level files (config topWords/topSegments, or a
+// PR marked `RISK: top`) always need an agent approval; other guard files may pass on a clean automatic Codex
+// review of the exact head plus the author's self-review.
+export function topPaths(files, config) {
+  const words = (config.topWords || []).map((w) => w.toLowerCase());
+  const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
+  return files.filter((f) => {
+    const low = f.toLowerCase();
+    const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
+    // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
+    // any guard/protect code file is top level, docs about guards are not.
+    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
+    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+      || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
+  }).sort();
+}
+const RISK_TOP_RE = /^RISK:[ \t]*top$/i;
+export function declaredTopRisk(body, comments = []) {
+  if (lines(body).some((l) => RISK_TOP_RE.test(l))) return true;
+  return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_TOP_RE.test(l)));
+}
+// Only the real GitHub App account counts: `[bot]` logins cannot be taken by people or other apps.
+export const CODEX_BOT = 'chatgpt-codex-connector[bot]';
+// Any state marker counts, well-formed or not, so a malformed newest state fails closed instead of being skipped.
+const CODEX_STATE_PREFIX_G = /<!--\s*codex-review-state:v1/g;
+export function codexClean(comments, head) {
+  if (!head) return false;
+  let latest = null;
+  for (const c of comments) {
+    if (c.user?.login !== CODEX_BOT || c.user?.type !== 'Bot') continue;
+    // The bot appends its state marker last; take the last match so text the bot quotes can't stand in for it.
+    // The newest marker prefix is chosen before its end is checked, so a truncated newest state fails closed.
+    const body = String(c.body || '');
+    const starts = [...body.matchAll(CODEX_STATE_PREFIX_G)];
+    if (!starts.length) continue;
+    const last = starts[starts.length - 1];
+    const from = last.index + last[0].length;
+    const end = body.indexOf('-->', from);
+    const when = effectiveAt(c);
+    if (!latest || when >= latest.when) latest = { when, raw: end < 0 ? null : body.slice(from, end) };
+  }
+  if (!latest || latest.raw === null) return false;
+  // The newest genuine state is chosen first; if it cannot be read, fail closed (an older clean state never counts).
+  try { latest.st = JSON.parse(String(latest.raw).trim()); } catch { return false; }
+  if (!latest.st || typeof latest.st !== 'object' || Array.isArray(latest.st)) return false;
+  const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+  const str = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+  const code = obj(latest.st.code_review);
+  const sec = obj(latest.st.security_review);
+  if (str(code.commit_sha) !== head.toLowerCase() || code.status !== 'completed') return false;
+  if (code.has_unresolved_findings !== false) return false;
+  // A security review on this head must have finished clean; one still running or failed holds the PR.
+  if (str(sec.commit_sha) === head.toLowerCase() && (sec.status !== 'completed' || sec.has_unresolved_findings !== false)) return false;
+  return true;
+}
+
 // Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
 // (author or reviewer) makes the PR need an independent approval even when no guard path matched.
 // Path lists miss behaviour risk (deleting branches, live reassignment); nothing lowers a PR's risk.
@@ -197,7 +253,10 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   // Exempt only a real GitHub bot account (type Bot) whose login is listed; a user named like a bot is not exempt.
   const exempt = pr.user?.type === 'Bot'
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
-  const flagged = !guards.length && declaredHighRisk(pr.body, comments);
+  // The top level is worked out first: a top path or `RISK: top` is always high risk, even outside the guard list.
+  const top = topPaths(files, config);
+  const topLevel = top.length > 0 || declaredTopRisk(pr.body, comments);
+  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, comments));
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
@@ -222,11 +281,16 @@ export function evaluate({ pr, files, comments, reviews, config }) {
     };
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
+  if (!topLevel && !all && !cutoff && codexClean(comments, head) && selfReviewed(comments, head, author, authorAgent)) {
+    return { state: 'success', description: clip(`clean automatic Codex review of ${head.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
+  }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
-  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? 'RISK: high declared' : 'every PR needs review';
-  return { state: 'failure', description: clip(`${what}; ${why}`) };
+  const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? (topLevel ? 'top level' : 'RISK: high declared') : 'every PR needs review';
+  if (cutoff) return { state: 'failure', description: clip(`${what}; REVIEW: CHANGES holds it; ${why}`) };
+  if (!topLevel && !all) return { state: 'failure', description: clip(`${what}; needs any other agent's REVIEW: APPROVE, or a clean Codex review (@codex review) + SELF-REVIEW`) };
+  return { state: 'failure', description: clip(`${top.length ? `top level (${top[0]})` : what}; ${why}`) };
 }
 
 // ---- GitHub I/O ----
