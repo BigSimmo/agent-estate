@@ -46,13 +46,18 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 
 ## Least access (F129)
 
-Each agent should hold only the keys its job needs. Everything here is optional, report-only data; nothing is invented, so most agents show `unknown` until someone records it.
+Each agent should hold only the keys its job needs. To report verified holdings, run locally with an evidence directory outside the repository:
+
+```sh
+python registry/build.py least-access --holdings-dir /path/to/private/holdings
+```
 
 - Agent records may carry `allowedServices`: a list of distinct lowercase labels (connection IDs or coarse service labels) the agent's job needs. `[]` means it needs no keys; leaving it out means unknown. No digit runs of six or more, `@`, URLs or vault references.
 - Credential records may carry a coarse `service` label, in the same style, so a held key can be matched to a service.
-- `registry/holdings/<agent-id>.json` (optional folder) records which credentials an agent actually holds: `name`, `source`, optional `checkedOn` and `holds`, a list of pseudonymous IDs that exist in `registry/credentials/`. Only add a holding you can source from a file or check; otherwise leave it out. Holdings are not part of the `dashboard`, `paperclip`, `status` or `manual` views.
-- `python registry/build.py least-access [--strict]` lists, per agent, `allowed`, `held`, `extra` (held, service known, not in `allowedServices`), `unclassified` (held, credential has no `service`) and a `status` of `ok`, `extra`, `unclassified` or `unknown` (allowed or held not recorded). It exits 0 by default; `--strict` exits 1 if any agent has an extra or unclassified key. The weekly run (`weekly.sh`) writes it to `least_access.json` in report-only mode and never fails on it.
-- Undo: delete the `holdings/` folder and the new optional fields; the view then reports every agent as `unknown`.
+- Each `<agent-id>.json` contains `name`, `source`, optional `checkedOn` and `holds`, a list of existing pseudonymous IDs from `registry/credentials/`. Use a current, complete binding inventory for that agent and match bindings to IDs using provisioning or rotation records. A binding name or a registry owner alone cannot establish access. Record `[]` only after confirming an empty inventory. If coverage is incomplete, omit the agent and keep `held` as `unknown`. Keep snapshots, binding names, vault references and values out of Git and shared logs. Omitting the flag retains compatibility with `registry/holdings/`.
+- `vaultAttribution` lists credential IDs attributed to the agent in the 19 December 2026 vault metadata audit (JOSA-1157). These records identify who a credential serves and may include shared or historical bindings. They are excluded from the access comparison. An empty list means the audit has no attribution for the agent.
+- The comparison lists `allowed`, `held`, `extra` (a held credential whose service is outside `allowedServices`) and `unclassified` (a held credential without a service label). It reports `unknown` if either the allowed set or holdings are unavailable. The default is report-only. `--strict` exits 1 when the comparison finds an extra or unclassified credential.
+- The weekly run writes aggregate counts only to `least_access.json` using `--summary-only`. The private report provides the per-agent detail.
 
 ## Incidents
 

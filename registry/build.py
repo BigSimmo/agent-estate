@@ -237,15 +237,16 @@ def rehearse(kind, item):
     return True
 
 
-def load_holdings(registry):
+def load_holdings(registry, folder=None):
     """Optional registry/holdings/<agent-id>.json: which credentials an agent actually holds.
 
     Only pseudonymous credential IDs already in registry/credentials. Absent folder or agent means unknown.
     """
-    folder = REGISTRY / "holdings"
     holdings = {}
-    if not folder.exists():
-        return holdings
+    if folder is None:
+        folder = REGISTRY / "holdings"
+        if not folder.exists():
+            return holdings
     agents = {item["id"] for item in registry["agents"]}
     credentials = {item["id"] for item in registry["credentials"]}
     for path in sorted(folder.iterdir()):
@@ -259,7 +260,8 @@ def load_holdings(registry):
         if not all(isinstance(item.get(key), str) and item[key].strip() for key in ("name", "source")):
             raise ValueError(f"{path}: missing name or source")
         holds = item.get("holds")
-        if not isinstance(holds, list) or len(set(map(str, holds))) != len(holds):
+        if (not isinstance(holds, list) or not all(isinstance(value, str) for value in holds)
+                or len(set(holds)) != len(holds)):
             raise ValueError(f"{path}: holds must be a list of distinct credential IDs")
         unknown = [value for value in holds if value not in credentials]
         if unknown:
@@ -271,12 +273,18 @@ def load_holdings(registry):
 def least_access_view(registry, holdings):
     """Per agent: credentials held vs services its job needs. Missing data is "unknown", never a guess."""
     services = {item["id"]: item.get("service") for item in registry["credentials"]}
+    attributed = {}
+    for item in registry["credentials"]:
+        if item.get("source") == "1Password agent-vault metadata, 2026-12-19 AWST":
+            attributed.setdefault(item.get("owner"), []).append(item["id"])
     rows = []
     for agent in sorted(registry["agents"], key=lambda item: item["id"]):
         allowed = agent.get("allowedServices")
         held = holdings.get(agent["id"])
         row = {"id": agent["id"], "allowed": allowed if allowed is not None else "unknown",
-               "held": held if held is not None else "unknown", "extra": [], "unclassified": []}
+               "held": held if held is not None else "unknown",
+               "vaultAttribution": sorted(attributed.get(agent["id"], [])),
+               "extra": [], "unclassified": []}
         if held is None or allowed is None:
             row["status"] = "unknown"
         else:
@@ -286,7 +294,10 @@ def least_access_view(registry, holdings):
             row["status"] = "extra" if row["extra"] else ("unclassified" if row["unclassified"] else "ok")
         rows.append(row)
     counts = {status: sum(row["status"] == status for row in rows) for status in ("ok", "extra", "unclassified", "unknown")}
-    return {"agents": rows, "summary": {**counts, "extraKeys": sum(len(row["extra"]) for row in rows),
+    return {"agents": rows, "summary": {**counts,
+                                        "agentsWithHoldings": len(holdings),
+                                        "agentsWithVaultAttribution": sum(bool(row["vaultAttribution"]) for row in rows),
+                                        "extraKeys": sum(len(row["extra"]) for row in rows),
                                         "unclassifiedKeys": sum(len(row["unclassified"]) for row in rows)}}
 
 
@@ -473,9 +484,14 @@ def perth_today():
     return datetime.now(timezone(timedelta(hours=8))).date()
 
 
-def build(view, registry, rules_root=None, as_of=None):
+def build(view, registry, rules_root=None, as_of=None, holdings_dir=None):
     if view == "least-access":
-        return least_access_view(registry, load_holdings(registry))
+        try:
+            holdings = load_holdings(registry, holdings_dir)
+        except (OSError, ValueError):
+            # Inventory paths and malformed fields must never reach report logs.
+            raise ValueError("invalid or unreadable holdings inventory") from None
+        return least_access_view(registry, holdings)
     if view in ('check-keys', 'check-retirements'):
         report = lifecycle(registry)
         fields = (('keys', 'dryRuns', 'invalidKeys') if view == 'check-keys'
@@ -526,13 +542,19 @@ def main():
     parser.add_argument("--output", type=Path, help="write the JSON to a file")
     parser.add_argument("--as-of", type=date.fromisoformat, help="date in Perth (YYYY-MM-DD)")
     parser.add_argument("--strict", action="store_true", help="least-access: exit 1 if any agent holds an extra or unclassified key")
+    parser.add_argument("--holdings-dir", type=Path, help="least-access: read a private directory of verified holdings")
+    parser.add_argument("--summary-only", action="store_true", help="least-access: print aggregate counts")
     args = parser.parse_args()
     if args.view == "fingerprints" and args.rules_root is None:
         parser.error("fingerprints requires --rules-root pointing at ai-rules")
     if args.view == "credential-expiries" and args.as_of is None:
         parser.error("credential-expiries requires --as-of")
+    if args.view != "least-access" and (args.holdings_dir is not None or args.summary_only):
+        parser.error("--holdings-dir and --summary-only require least-access")
     try:
-        payload = build(args.view, load_registry(), args.rules_root, args.as_of)
+        payload = build(args.view, load_registry(), args.rules_root, args.as_of, args.holdings_dir)
+        if args.summary_only:
+            payload = {"summary": payload["summary"]}
         content = payload if isinstance(payload, str) else json.dumps(payload, indent=2) + "\n"
         if args.output:
             args.output.write_bytes(content.encode("utf-8"))
