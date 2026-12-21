@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_URL, EXIT_BUILD, EXIT_ESTOP, EXIT_HUB, EXIT_OK, EXIT_TOKEN, TIMEOUT_MS,
-  assertHubContract, buildPayload, estopPath, main, parseArgs,
+  DEFAULT_URL, EXIT_BUILD, EXIT_ESTOP, EXIT_HUB, EXIT_OK, EXIT_TOKEN, EXIT_USAGE, TIMEOUT_MS,
+  assertHubContract, buildPayload, estopActive, estopPath, main, parseArgs,
   readToken, sendBody, summariseItems,
 } from './registry-status-post.mjs';
 
@@ -207,7 +207,81 @@ describe('CLI', () => {
     assert.equal(code, EXIT_ESTOP);
     assert.equal(calls, 1);
     assert.match(errs.join('\n'), /ESTOP/);
+    assert.match(errs.join('\n'), /may already have reached the hub/);
     assert.ok(!errs.join('\n').includes(TOKEN));
+  });
+
+  test('owner-released ESTOP does not stop; expired and unreadable markers still stop', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'regstat-life-'));
+    const released = join(root, 'released');
+    writeFileSync(released, JSON.stringify({ active: false, reason: 'released' }));
+    assert.equal(estopActive({ HERMES_ESTOP_PATH: released }), false);
+
+    const expired = join(root, 'expired');
+    writeFileSync(expired, JSON.stringify({ active: true, expires_at: '2020-01-01T00:00:00Z' }));
+    assert.equal(estopActive({ HERMES_ESTOP_PATH: expired }), true);
+
+    const unreadable = join(root, 'unreadable');
+    mkdirSync(unreadable);
+    assert.equal(estopActive({ HERMES_ESTOP_PATH: unreadable }), true);
+
+    let fetched = 0;
+    const code = await main(['--apply'], {
+      env: { HERMES_ESTOP_PATH: expired, EDGE_HUB_TOKEN: TOKEN },
+      fetchImpl: async () => { fetched += 1; return { ok: true, status: 200 }; },
+      buildStatus: stubBuild(),
+      out: () => {}, err: () => {},
+    });
+    assert.equal(code, EXIT_ESTOP);
+    assert.equal(fetched, 0);
+  });
+
+  test('401 is not retried; 503 is retried once', async () => {
+    let calls401 = 0;
+    const denied = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
+      fetchImpl: async () => { calls401 += 1; return { ok: false, status: 401, body: null }; },
+    });
+    assert.equal(denied.attempts, 1);
+    assert.equal(calls401, 1);
+
+    let calls503 = 0;
+    const busy = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
+      fetchImpl: async () => { calls503 += 1; return { ok: false, status: 503, body: null }; },
+    });
+    assert.equal(busy.attempts, 2);
+    assert.equal(calls503, 2);
+  });
+
+  test('non-approved URL is refused before the bearer is read or attached', async () => {
+    let fetched = 0; let cred = 0;
+    const { errs, io } = capture();
+    const code = await main(['--apply', '--url', 'https://evil.example/api/registry-status'], {
+      ...io,
+      env: { EDGE_HUB_TOKEN: TOKEN, LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl: async () => { fetched += 1; return { ok: true, status: 200 }; },
+      credMan: () => { cred += 1; return TOKEN; },
+      buildStatus: stubBuild(),
+      repoCommit: async () => '5'.repeat(40),
+    });
+    assert.equal(code, EXIT_USAGE);
+    assert.equal(fetched, 0);
+    assert.equal(cred, 0);
+    assert.ok(!errs.join('\n').includes(TOKEN));
+  });
+
+  test('dry run leaves registry/views/status.json unchanged', async () => {
+    const repoRoot = join(here, '..', '..');
+    const viewPath = join(repoRoot, 'registry', 'views', 'status.json');
+    const before = readFileSync(viewPath);
+    const beforeStat = statSync(viewPath);
+    const code = await main(['--repo', repoRoot], {
+      env: { LOCALAPPDATA: mkdtempSync(join(tmpdir(), 'regstat-')) },
+      fetchImpl: async () => { throw new Error('dry run must not fetch'); },
+      out: () => {}, err: () => {},
+    });
+    assert.equal(code, EXIT_OK);
+    assert.deepEqual(readFileSync(viewPath), before);
+    assert.equal(statSync(viewPath).mtimeMs, beforeStat.mtimeMs);
   });
 
   test('unreachable hub retries once and exits 3', async () => {

@@ -20,18 +20,18 @@ The hub ignores extra top-level keys. The poster also sends `repoCommit`, `summa
 
 ## Dry run and `--apply`
 
-Default is a dry run: it still runs `python registry/build.py status --output registry/views/status.json`, prints the JSON body, and sends nothing.
+Default is a dry run: it runs `python registry/build.py status` and reads stdout, prints the JSON body, and sends nothing. It does not rewrite `registry/views/status.json`. `--apply` writes that file, then posts.
 
 ```
 node pc/scripts/registry-status-post.mjs
 node pc/scripts/registry-status-post.mjs --apply
 ```
 
-Options: `--url` (or env `EDGE_HUB_REGISTRY_STATUS_URL`), `--repo`. The URL must be https, except `http://127.0.0.1` or `http://localhost` for local tests.
+Options: `--url` (or env `EDGE_HUB_REGISTRY_STATUS_URL`), `--repo`. `--apply` attaches the bearer only to `https://edge.joshsimpson.me/api/registry-status`. Tests inject the transport instead of pointing the live poster at another host.
 
 Exit codes: `0` ok, `2` bad arguments, `3` hub down, timeout or refused, `4` ESTOP, `5` registry build or payload invalid, `6` token missing on `--apply`.
 
-A timeout waits 10 seconds, retries once, then exits `3` with a short line. It does not print a stack trace. ESTOP is checked again before each POST, including the retry.
+A timeout waits 10 seconds. Only transient failures (timeout, unreachable, 408, 429, 5xx) are retried once. 401/403 are not retried. ESTOP is checked again before each POST. If ESTOP appears after the first attempt, the retry is skipped and the log says the first POST may already have reached the hub.
 
 ## Token (Credential Manager)
 
@@ -45,7 +45,7 @@ Do not create a new key or token. Do not put the token on the scheduled task com
 
 ## ESTOP
 
-If the ESTOP marker exists, the script stops immediately, builds nothing extra after the check, posts nothing, and exits `4`.
+The script stops when the ESTOP marker is present and not owner-released (`active: false`). Lookup or read failures fail closed. An expired timestamp does not clear the stop. Exit `4`.
 
 Default path: `%LOCALAPPDATA%\hermes\ESTOP`. Override with env `HERMES_ESTOP_PATH`, or set `LOCALAPPDATA` in tests.
 

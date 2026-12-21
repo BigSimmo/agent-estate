@@ -5,15 +5,17 @@
 //   node pc/scripts/registry-status-post.mjs           # dry run (default): build the view, print the body, send nothing
 //   node pc/scripts/registry-status-post.mjs --apply   # POST to /api/registry-status
 //
-// Runs `python registry/build.py status --output registry/views/status.json`, then POSTs generatedAt, counts and items
+// Dry run reads `python registry/build.py status` from stdout and leaves the checkout unchanged.
+// --apply writes registry/views/status.json, then POSTs generatedAt, counts and items
 // (the hub contract in edge-platform src/registryStatus.ts) plus extra keys the hub ignores: repoCommit and an
 // ok/warn/fail summary. Default URL is the edge host, not hub.joshsimpson.me.
 //
 // Token: env EDGE_HUB_TOKEN, else the first line of EDGE_HUB_TOKEN_FILE (same as pc-health-metrics.mjs), else the
 // existing Windows Credential Manager entry HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN. Never printed.
-// Stops immediately when the ESTOP marker exists. Hub timeout 10 s, one retry. Unreachable hub: exit 3, no stack dump.
+// Stops on an active ESTOP marker (owner-released markers pass; expiry does not clear the stop).
+// Hub timeout 10 s, one retry of transient failures only. Unreachable hub: exit 3, no stack dump.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -51,8 +53,40 @@ export function estopPath(env = process.env) {
   return join(String(env.HOME ?? ''), '.local', 'share', 'hermes', 'ESTOP');
 }
 
-export function estopActive(env = process.env, exists = existsSync) {
-  try { return exists(estopPath(env)); } catch { return true; } // unreadable marker still stops (fail closed)
+function ownerReleased(text) {
+  try {
+    const obj = JSON.parse(String(text ?? '').replace(/^\uFEFF/, ''));
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    const v = obj.active;
+    if (v === false || v === 0) return true;
+    if (typeof v === 'string' && ['false', 'no', 'n', '0', 'off', 'inactive', 'released'].includes(v.trim().toLowerCase())) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marker lifecycle reconciled with ai-rules estopStatus, except expiry:
+ * missing file (ENOENT) is clear; lookup/read failures fail closed; owner `active: false` is released;
+ * any other present marker stays stopped, including an expired timestamp. This poster does not clear a stop on expiry.
+ */
+export function estopActive(env = process.env, {
+  lstat = lstatSync, read = readFileSync,
+} = {}) {
+  const path = estopPath(env);
+  try {
+    lstat(path);
+  } catch (err) {
+    return err?.code !== 'ENOENT';
+  }
+  let text;
+  try {
+    text = String(read(path, 'utf8'));
+  } catch {
+    return true;
+  }
+  return !ownerReleased(text);
 }
 
 function readTokenFile(path, read = readFileSync) {
@@ -124,7 +158,8 @@ export function readToken(env = process.env, {
   return credMan({ platform });
 }
 
-export const isSendUrl = (u) => /^https:\/\//.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(u);
+/** Live POSTs may attach the bearer only to the approved edge route. Tests inject fetch instead of pointing elsewhere. */
+export const isApprovedPostUrl = (u) => u === DEFAULT_URL;
 
 function dateOrNull(v) {
   if (v === null || v === undefined) return null;
@@ -251,17 +286,25 @@ function runFile(cmd, args, { cwd, timeoutMs = 60000 } = {}) {
   }
 }
 
-export function defaultBuildStatus({ repoRoot, python, run = runFile } = {}) {
+export function defaultBuildStatus({ repoRoot, python, run = runFile, writeView = true } = {}) {
   const script = join(repoRoot, 'registry', 'build.py');
   const output = join(repoRoot, 'registry', 'views', 'status.json');
   const py = python ?? defaultPython();
-  const r = run(py, ['-B', script, 'status', '--output', output], { cwd: repoRoot, timeoutMs: 60000 });
+  const args = writeView ? ['-B', script, 'status', '--output', output] : ['-B', script, 'status'];
+  let r = run(py, args, { cwd: repoRoot, timeoutMs: 60000 });
   if (!r.ok) {
     const alt = py === 'python' ? 'python3' : 'python';
-    const r2 = run(alt, ['-B', script, 'status', '--output', output], { cwd: repoRoot, timeoutMs: 60000 });
-    if (!r2.ok) throw new Error('registry status build failed');
+    r = run(alt, args, { cwd: repoRoot, timeoutMs: 60000 });
+    if (!r.ok) throw new Error('registry status build failed');
   }
-  return JSON.parse(readFileSync(output, 'utf8'));
+  if (writeView) return JSON.parse(readFileSync(output, 'utf8'));
+  return JSON.parse(r.stdout);
+}
+
+export function isTransientFailure(res) {
+  if (!res || res.ok) return false;
+  if (res.status === 0) return true;
+  return res.status === 408 || res.status === 429 || res.status >= 500;
 }
 
 export function defaultRepoCommit({ repoRoot, run = runFile } = {}) {
@@ -296,12 +339,13 @@ export async function sendBody(url, body, token, {
   fetchImpl = fetch, timeoutMs = TIMEOUT_MS, beforeAttempt = () => false,
 } = {}) {
   if (!token) return { ok: false, status: 0, error: 'token not set', attempts: 0 };
-  if (!isSendUrl(url)) return { ok: false, status: 0, error: 'url must be https', attempts: 0 };
+  if (!isApprovedPostUrl(url)) return { ok: false, status: 0, error: 'url is not the approved registry-status route', attempts: 0 };
   let last = { ok: false, status: 0, error: 'not_attempted' };
   for (let attempts = 1; attempts <= 2; attempts += 1) {
     if (beforeAttempt()) return { ok: false, status: 0, error: 'estop', attempts: attempts - 1, estop: true };
     last = await postOnce(url, body, token, fetchImpl, timeoutMs);
     if (last.ok) return { ...last, attempts };
+    if (!isTransientFailure(last)) return { ...last, attempts };
   }
   return { ...last, attempts: 2 };
 }
@@ -313,7 +357,7 @@ export async function main(argv, io = {}) {
     out = (s) => console.log(s),
     err = (s) => console.error(s),
     read = readFileSync,
-    exists = existsSync,
+    lstat = lstatSync,
     credMan = readCredManToken,
     buildStatus = defaultBuildStatus,
     repoCommit = defaultRepoCommit,
@@ -331,7 +375,8 @@ export async function main(argv, io = {}) {
     return EXIT_USAGE;
   }
 
-  if (estopActive(env, exists)) {
+  const stop = () => estopActive(env, { lstat, read });
+  if (stop()) {
     say(err, 'registry-status-post: ESTOP is active, nothing built or sent');
     return EXIT_ESTOP;
   }
@@ -339,7 +384,9 @@ export async function main(argv, io = {}) {
   const repoRoot = resolve(o.repo ?? env.REGISTRY_STATUS_REPO ?? DEFAULT_REPO_ROOT);
   let view;
   try {
-    view = await buildStatus({ repoRoot, python: python ?? env.REGISTRY_STATUS_PYTHON ?? defaultPython() });
+    view = await buildStatus({
+      repoRoot, python: python ?? env.REGISTRY_STATUS_PYTHON ?? defaultPython(), writeView: o.apply,
+    });
   } catch {
     say(err, 'registry-status-post: registry status build failed');
     return EXIT_BUILD;
@@ -361,23 +408,29 @@ export async function main(argv, io = {}) {
     return EXIT_OK;
   }
 
-  if (estopActive(env, exists)) {
+  if (stop()) {
     say(err, 'registry-status-post: ESTOP is active, nothing sent');
     return EXIT_ESTOP;
   }
 
+  const url = o.url ?? env.EDGE_HUB_REGISTRY_STATUS_URL ?? DEFAULT_URL;
+  if (!isApprovedPostUrl(url)) {
+    say(err, 'registry-status-post: refusing to attach the bearer to a non-approved URL');
+    return EXIT_USAGE;
+  }
+
   const token = readToken(env, { read, credMan });
   if (token) secrets.push(token);
-  const url = o.url ?? env.EDGE_HUB_REGISTRY_STATUS_URL ?? DEFAULT_URL;
   const res = await sendBody(url, body, token, {
-    fetchImpl, timeoutMs, beforeAttempt: () => estopActive(env, exists),
+    fetchImpl, timeoutMs, beforeAttempt: stop,
   });
   if (!token) {
     say(err, 'registry-status-post: token not set');
     return EXIT_TOKEN;
   }
   if (res.estop) {
-    say(err, 'registry-status-post: ESTOP is active, nothing sent');
+    const reached = res.attempts > 0 ? 'first POST may already have reached the hub' : 'nothing sent';
+    say(err, `registry-status-post: ESTOP is active, retry skipped (${reached})`);
     return EXIT_ESTOP;
   }
   if (!res.ok) {
