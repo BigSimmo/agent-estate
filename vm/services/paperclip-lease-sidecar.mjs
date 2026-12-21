@@ -457,6 +457,12 @@ export class LeaseStore {
       this.state.revokedLeases[leaseId] = revocation;
       this.persist();
     }
+    // Revocations used to leave no trace outside memory (21 Dec: openclaw-cloud run_cancelled 409s). Log the reason
+    // and the ids only; never a token, a summary or task text.
+    try {
+      this.onRevoke?.({ leaseId, reason, kind: existing?.kind || null, agentSlug: existing?.agentSlug || null,
+        issueId: revocation.issueId });
+    } catch { /* logging must never change the fence */ }
     return existing || null;
   }
 
@@ -520,6 +526,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
     companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
     maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
+    // How long after Paperclip cancels a leased run the worker's successful completion for that lease is still
+    // acknowledged (only when the board shows the run itself finished the task). Zero turns the branch off.
+    lateCompletionGraceMs: userOptions.lateCompletionGraceMs ?? 5 * 60 * 1000,
     maxRemoteRunFences: Math.min(userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES, MAX_REMOTE_RUN_FENCES),
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
@@ -662,6 +671,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
   let inFlightAdmissions = 0;
   const REMOTE_ENV_KEYS = /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
   const store = new LeaseStore(opts.stateFile);
+  store.onRevoke = ({ leaseId, reason, kind, agentSlug, issueId }) =>
+    opts.log(`[sidecar] lease ${leaseId} revoked reason=${reason} kind=${kind || 'none'} agent=${agentSlug || 'none'} issue=${issueId || 'none'}`);
+  // Leases revoked because Paperclip cancelled the run (POST /remote-runs/:id/cancel), kept briefly in memory so the
+  // worker's own completion for that exact lease can still be acknowledged (see the late-completion branch below).
+  const cancelledLeases = new Map();
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
 
@@ -806,6 +820,45 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   function requireDurableOutcome(rec) {
     if (rec.outcomeKind && remoteRuns.get(rec.runId) === rec) throw runStateUnavailable();
+  }
+
+  function rememberCancelledLease(lease) {
+    if (!(opts.lateCompletionGraceMs > 0) || lease?.kind !== 'remote_run') return;
+    cancelledLeases.set(lease.leaseId, { lease: { ...lease }, cancelledAt: opts.nowFn() });
+    while (cancelledLeases.size > opts.maxRemoteRuns) cancelledLeases.delete(cancelledLeases.keys().next().value);
+  }
+
+  // Paperclip cancels a run's heartbeat as soon as the run marks its own task done, so a worker whose adapter
+  // finished (exit 0) can lose the race to report it: 21 Dec openclaw-cloud, JOSA-1620/1621/1624. Acknowledge that
+  // one completion only when it is the same lease, the same worker seat, exit 0, inside the grace window, and the
+  // board shows this run's own write made the task terminal (the same ownsResult proof a normal completion uses).
+  // Nothing is reopened: the run stays cancelled in the ledger, the lease stays revoked, and the entry is consumed.
+  async function acceptLateCompletion(leaseId, worker, body) {
+    const entry = cancelledLeases.get(leaseId);
+    if (!entry) return null;
+    const { lease, cancelledAt } = entry;
+    if (opts.nowFn() - cancelledAt > opts.lateCompletionGraceMs) {
+      cancelledLeases.delete(leaseId);
+      return null;
+    }
+    if (!workerMayUseLease(worker, lease)) return null;
+    if (body?.exitCode !== 0 || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
+    cancelledLeases.delete(leaseId); // One answer per lease, whatever the proof says.
+    let owned = false;
+    try { owned = await ownsResult(lease, { terminalOnly: true }); } catch { owned = false; }
+    if (!owned) return null;
+    cancelledLeases.set(leaseId, entry);
+    return settleLateCompletion(leaseId);
+  }
+
+  function settleLateCompletion(leaseId) {
+    const { lease } = cancelledLeases.get(leaseId);
+    cancelledLeases.delete(leaseId);
+    // Paperclip started the cancel itself and the board shows the run's own terminal write, so the outcome is
+    // known on both sides: stop counting it as an uncollected terminal run (it would block drain forever).
+    unservedTerminal.delete(lease.runId);
+    opts.log(`[sidecar] lease ${leaseId} late completion accepted after run_cancelled (agent=${lease.agentSlug || 'none'} issue=${lease.issueId || 'none'})`);
+    return { ok: true, action: 'complete', lease, lateAfterCancel: true };
   }
 
   function revokeRunLease(leaseId, reason) {
@@ -1215,13 +1268,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   // The adapter may already have released ownership in a terminal update. In that case
   // require the actual transition by this run. A transport success is not task proof.
-  async function ownsResult(lease) {
+  // terminalOnly: the run must already have released the task with its own terminal write (late completions).
+  async function ownsResult(lease, { terminalOnly = false } = {}) {
     const endpoint = `/api/issues/${encodeURIComponent(lease.issueId)}`;
     const res = await boardRead(endpoint);
     const issue = res?.issue ?? res;
     if (issue?.id !== lease.issueId || issue.assigneeAgentId !== lease.agentId) return false;
     const owners = [issue.executionRunId, issue.checkoutRunId].filter(Boolean);
-    if (owners.length) return owners.every(id => id === lease.runId);
+    if (owners.length) return !terminalOnly && owners.every(id => id === lease.runId);
     if (!['done', 'blocked', 'in_review'].includes(issue.status)) return false;
     const result = await boardRead(`${endpoint}/activity`);
     const events = Array.isArray(result) ? result : result?.items;
@@ -1634,9 +1688,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (method === 'POST' && m[2]) {
           expireQueued(rec);
           if (rec.status === 'queued' || rec.status === 'leased') {
+            const liveLease = rec.status === 'leased' && rec.leaseId ? store.getLease(rec.leaseId) : null;
             stopRun(rec, 'cancelled', 143, 'cancelled');
             try {
-              if (rec.leaseId && store.getLease(rec.leaseId)) store.revokeLease(rec.leaseId, 'run_cancelled');
+              if (liveLease) {
+                store.revokeLease(rec.leaseId, 'run_cancelled');
+                rememberCancelledLease(liveLease);
+              }
             } finally {
               if (!archiveRun(rec)) throw runStateUnavailable();
             }
@@ -1841,6 +1899,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
         return await withLock(async () => {
           if (store.isRevoked(leaseId)) {
+            if (action === 'complete') {
+              const late = await acceptLateCompletion(leaseId, worker, body);
+              if (late) return sendJson(res, 200, late);
+            }
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           }
           const lease = store.getLease(leaseId);
@@ -1859,7 +1921,16 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const code = body?.exitCode;
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
-            if (action === 'complete' && (!await ownsResult(lease) || stopped() || rec.status !== 'leased' || !store.getLease(leaseId))) return rejectStale();
+            if (action === 'complete') {
+              const owned = await ownsResult(lease);
+              // Paperclip cancelled the run while this completion was proving ownership (the cancel route does not
+              // take this lock). Same rule as a completion that arrives after the cancel.
+              if (owned && code === 0 && rec.status === 'cancelled' && cancelledLeases.has(leaseId)) {
+                const late = await acceptLateCompletion(leaseId, worker, body);
+                if (late) return sendJson(res, 200, late);
+              }
+              if (!owned || stopped() || rec.status !== 'leased' || !store.getLease(leaseId)) return rejectStale();
+            }
             const done = action === 'complete' && code === 0;
             if (!archiveRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,
               'worker', String(body?.summary || body?.reason || '').slice(-4000))) throw runStateUnavailable();
