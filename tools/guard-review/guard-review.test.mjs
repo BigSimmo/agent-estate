@@ -27,7 +27,8 @@ test('repo config: plain PR passes on self-review, high-risk paths still need an
   for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
     'vm/scripts/deploy-sidecar.sh', 'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
     'pc/scripts/rotate-token.mjs', '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md',
-    'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs']) {
+    'pc/scripts/paperclip-key-consumers.mjs', '.githooks/pre-commit', 'pc/hooks/pre-tool.mjs',
+    'CLAUDE.md', 'GEMINI.md', 'pc/CLAUDE.md', 'pc/bridges/paperclip-review-autoclose.py', 'pc/bridges/test_paperclip_review_autoclose.py']) {
     assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
   }
 });

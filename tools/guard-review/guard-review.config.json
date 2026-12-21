@@ -36,7 +36,8 @@
     "key",
     "gate",
     "enforce",
-    "policy"
+    "policy",
+    "autoclose"
   ],
   "phiBasenameWord": true,
   "prefixes": [
@@ -49,9 +50,15 @@
     "pc/adapters/owner-approval.mjs",
     "pc/worker/phi-filter.mjs",
     ".github/codeowners",
-    "agents.md"
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "pc/bridges/paperclip-review-autoclose.py"
   ],
   "basenames": [
-    "sensitive-patterns.json"
+    "sensitive-patterns.json",
+    "agents.md",
+    "claude.md",
+    "gemini.md"
   ]
 }
