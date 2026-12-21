@@ -846,7 +846,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     cancelledLeases.delete(leaseId); // One answer per lease, whatever the proof says.
     let owned = false;
     try { owned = await ownsResult(lease, { terminalOnly: true }); } catch { owned = false; }
-    if (!owned) return null;
+    // The board reads can take seconds; an ESTOP or shutdown in that time keeps the fence (same as stopped()).
+    if (!owned || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
     cancelledLeases.set(leaseId, entry);
     return settleLateCompletion(leaseId);
   }

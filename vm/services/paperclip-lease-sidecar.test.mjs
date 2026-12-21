@@ -1966,10 +1966,10 @@ test('a run whose worker never heartbeated is not saved for adoption: counted in
 // 21 Dec 2026 (JOSA-1620/1621/1624): the openclaw-cloud adapter marks its own task done, Paperclip then cancels the
 // run's heartbeat, the shim cancels the remote run and the sidecar revokes the lease, all before the worker's
 // completion lands. That completion must still be acknowledged, and only when the run's own write closed the task.
-async function withSelfClosedRun(fn, { activityRunId, status = 'done' } = {}) {
+async function withSelfClosedRun(fn, { activityRunId, status = 'done', estopFile } = {}) {
   const logs = [];
   let now = Date.now();
-  const options = { log: (line) => logs.push(line), nowFn: () => now };
+  const options = { log: (line) => logs.push(line), nowFn: () => now, ...(estopFile ? { estopFile } : {}) };
   let closed = false;
   let onIssueRead = null;
   await withFakePaperclip(async (paperclipPort) => {
@@ -2069,4 +2069,18 @@ test('a cancel that lands while a completion is proving ownership still lets tha
     setOnIssueRead(async () => { await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' }); });
     assert.equal((await completeLease(call, lease.leaseId)).status, 409);
   });
+});
+
+test('an ESTOP raised while a late completion proves ownership keeps the fence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const estopFile = join(dir, 'ESTOP');
+  try {
+    await withSelfClosedRun(async ({ call, lease, closeTask, setOnIssueRead }) => {
+      closeTask();
+      await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' });
+      setOnIssueRead(async () => { writeFileSync(estopFile, 'synthetic test stop'); });
+      assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+      assert.equal((await drain(call)).json.terminalUncollected, 1);
+    }, { estopFile });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
