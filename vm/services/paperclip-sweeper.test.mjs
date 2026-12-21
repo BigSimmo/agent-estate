@@ -2262,6 +2262,8 @@ test('queued hold: partial or unreadable run history prevents cancellation', asy
   for (const [initial, fresh, reason] of [
     [{ runs: [qhRun()], hasMore: true }, null, 'runs_unavailable'],
     [[null, qhRun()], null, 'runs_unavailable'],
+    [[qhRun({ startedAt: undefined })], null, 'run_started_or_other_hold'],
+    [[qhRun()], [qhRun({ startedAt: undefined })], 'run_state_changed'],
     [[qhRun()], { statusCode: 503 }, 'run_state_changed'],
   ]) {
     let reads = 0;

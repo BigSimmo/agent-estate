@@ -781,7 +781,7 @@ export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
   return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
 }
 
-const isNeverStartedQueued = (run) => run?.status === 'queued' && !run.startedAt;
+const isNeverStartedQueued = (run) => run?.status === 'queued' && run.startedAt === null;
 const isAtCapacityRun = (run) => isNeverStartedQueued(run) && run.execution?.cause === 'agent_at_capacity';
 
 // Read-only per-agent summary. Ids and numbers only, never titles.
