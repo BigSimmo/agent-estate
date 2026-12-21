@@ -26,7 +26,12 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
     if (method === 'GET') return suffix === 'comments'
       ? { statusCode: fail ? 503 : 200, json: [] } : { statusCode: 200, json: issue };
     writes.push({ method, id, body });
-    if (method === 'PATCH') Object.assign(issue, body, { updatedAt: new Date(nowMs).toISOString() });
+    if (method === 'PATCH' && body.executionPolicy) {
+      assert.deepEqual(body.expectedExecutionPolicy, issue.executionPolicy);
+      assert.equal(body.kvLabels, undefined);
+      Object.assign(issue, { executionPolicy: body.executionPolicy, updatedAt: new Date(nowMs).toISOString() });
+    }
+    if (method === 'PATCH' && body.kvLabels) Object.assign(issue.kvLabels, body.kvLabels);
     if (method === 'PUT') documents.set(id, { body: body.body, updatedAt: new Date(nowMs).toISOString(), latestRevisionId: 'revision' });
     return { statusCode: 200 };
   };
@@ -51,13 +56,14 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
   assert.deepEqual(writes, []);
   nowMs += hour;
   assert.equal((await sweep()).mode, 'on');
-  assert.deepEqual(writes.map(({ method, id }) => [method, id]), [['PATCH', 'high'], ['PATCH', 'linked'], ['PUT', 'stale']]);
+  assert.deepEqual(writes.map(({ method, id }) => [method, id]),
+    [['PATCH', 'high'], ['PATCH', 'high'], ['PATCH', 'linked'], ['PATCH', 'linked'], ['PUT', 'stale']]);
   assert.deepEqual(high.executionPolicy, { mode: 'normal', commentRequired: false,
     stages: [stage, { type: 'review', participants: [{ type: 'agent', agentId: 'reviewer' }] }] });
   assert.deepEqual(high.kvLabels, { risk: 'high', keep: 'yes', reviewer: 'reviewer' });
-  assert.match(writes[2].body.body, /Done .* Next .* Waiting on .* Josh\./);
+  assert.match(writes[4].body.body, /Done .* Next .* Waiting on .* Josh\./);
   await sweep();
-  assert.equal(writes.length, 3);
+  assert.equal(writes.length, 5);
 });
 
 test('board cadence re-reads ESTOP before a stage or status document write', async () => {
