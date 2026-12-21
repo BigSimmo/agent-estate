@@ -31,13 +31,14 @@ $here = $PSScriptRoot
 if ([string]::IsNullOrEmpty($here)) { $here = Split-Path -Parent $MyInvocation.MyCommand.Path }
 if ([string]::IsNullOrEmpty($RepoPath)) { $RepoPath = [System.IO.Path]::GetFullPath((Join-Path $here '..\..')) }
 
-$undo = "pwsh -File `"$here\install-registry-status-task.ps1`" -Uninstall -Apply"
+$undo = "pwsh -File `"$here\install-registry-status-task.ps1`" -Uninstall -Apply -TaskName `"$TaskName`" -RepoPath `"$RepoPath`""
+$reinstall = "pwsh -File `"$here\install-registry-status-task.ps1`" -Apply -TaskName `"$TaskName`" -RepoPath `"$RepoPath`""
 
 if ($Uninstall) {
   $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if (-not $existing) {
     Write-Output "Scheduled task '$TaskName' is not installed; nothing to remove."
-    Write-Output "UNDO (already absent). Re-install: pwsh -File `"$here\install-registry-status-task.ps1`" -Apply"
+    Write-Output "UNDO (already absent). Re-install: $reinstall"
     exit 0
   }
   if (-not $Apply) {
@@ -49,7 +50,7 @@ if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     Write-Output "Removed scheduled task '$TaskName'."
   }
-  Write-Output "UNDO of this uninstall (re-install): pwsh -File `"$here\install-registry-status-task.ps1`" -Apply"
+  Write-Output "UNDO of this uninstall (re-install): $reinstall"
   exit 0
 }
 

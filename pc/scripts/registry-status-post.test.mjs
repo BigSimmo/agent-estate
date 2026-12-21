@@ -373,6 +373,7 @@ describe('installer script', () => {
     assert.match(src, /registry-status-post\.mjs/);
     assert.match(src, /--apply --repo/);
     assert.match(src, /UNDO/);
+    assert.match(src, /-Uninstall -Apply -TaskName/);
     assert.doesNotMatch(src, /CLOUDFLARE_EDGE_HUB_TOKEN\s*=/);
   });
 });

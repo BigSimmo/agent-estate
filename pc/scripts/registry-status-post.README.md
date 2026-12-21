@@ -66,7 +66,7 @@ The task runs `node pc/scripts/registry-status-post.mjs --apply --repo <RepoPath
 pwsh -File pc/scripts/install-registry-status-task.ps1 -Uninstall -Apply
 ```
 
-That removes only `Estate_Registry_Status_Daily`. The poster script and the hub's last stored view are left as they are.
+That removes only `Estate_Registry_Status_Daily`. If you installed with a custom `-TaskName` or `-RepoPath`, use the undo line the installer printed; it includes those values. The poster script and the hub's last stored view are left as they are.
 
 ## Tests
 
