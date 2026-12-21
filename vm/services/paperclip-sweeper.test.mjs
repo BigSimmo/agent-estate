@@ -3384,3 +3384,37 @@ test('review router: an accepted reviewer who goes paused is replaced', async (t
   await m.sweep(20 * RR_MIN);
   assert.equal(m.reviewerName(), 'claude-cli');
 });
+
+test('review router: no author on record, human-only issue policy: left alone', async (t) => {
+  const unknown = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: null }) });
+  await unknown.sweep();
+  assert.deepEqual(unknown.routerWrites(), []);
+  const human = await routerSweep(t, { issue: rrIssue({ reviewPolicy: 'human_only' }) });
+  await human.sweep();
+  assert.deepEqual(human.routerWrites(), []);
+});
+
+test('review router: report mode never queues an alert', async (t) => {
+  const agents = rrAgents(Object.fromEntries(RR_ROTA_NAMES.map((n) => [n, { status: 'paused' }])));
+  const m = await routerSweep(t, { agents, routerOptions: { reviewRouter: 'report' } });
+  await m.sweep();
+  assert.deepEqual(m.notes, []);
+  assert.deepEqual(m.routerWrites(), []);
+});
+
+test('review router: ESTOP that starts during an ask stops the write', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rr-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const estopFile = join(dir, 'estop');
+  const issue = rrIssue();
+  const calls = [];
+  const call = async (method, url) => {
+    calls.push(method);
+    if (method === 'GET') { writeFileSync(estopFile, 'ESTOP'); return { statusCode: 200, json: issue }; }
+    return { statusCode: 200, json: {} };
+  };
+  const agentsById = new Map(rrAgents().map((a) => [a.id, a]));
+  await assert.rejects(askReviewer({ reviewer: agentsById.get('id-hermes-cloud'), issue, call, state: {}, nowMs: Date.parse('2026-12-12T05:20:00Z'),
+    writerKey: 'synthetic', estopFile, agentsById }), /estop_active/);
+  assert.deepEqual(calls, ['GET']);
+});

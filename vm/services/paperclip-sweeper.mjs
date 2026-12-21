@@ -1346,6 +1346,8 @@ function reviewCaseIsRoutable(issue) {
   if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
   if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
   if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
+  const policy = issue?.reviewPolicy;
+  if (String(typeof policy === 'object' && policy ? policy.mode ?? policy.type ?? '' : policy ?? '').toLowerCase() === 'human_only') return false;
   // A review stage with any person in it is that person's to run; the router never adds an agent beside them.
   if ((issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
       (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)))) return false;
@@ -1426,12 +1428,16 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const fresh = reread?.json?.issue ?? reread?.json;
   if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
   if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh)) throw new Error('issue_changed');
+  // Re-check authorship on the fresh copy: the author may have changed since the sweep's snapshot.
+  const freshAuthors = reviewAuthorIds(fresh, agentsById, entry, reviewer.id);
+  if (!freshAuthors.size || freshAuthors.has(reviewer.id)) throw new Error('issue_changed');
   const freshReviewer = stagedReviewerId(fresh);
   if (freshReviewer && freshReviewer !== (previousReviewer?.id ?? null) && freshReviewer !== reviewer.id) throw new Error('issue_changed');
 
   const name = String(reviewer.name || '').trim().toLowerCase();
   const kvLabels = { ...(fresh.kvLabels || {}), reviewer: name };
   const executionPolicy = reviewPolicyReplacing(fresh, previousReviewer?.id ?? freshReviewer, reviewer);
+  if (readEstop(estopFile).active) throw new Error('estop_active');
   const patched = await call('PATCH', route, { executionPolicy, kvLabels }).catch(() => null);
   if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
     throw new Error(patched ? `HTTP ${patched.statusCode}` : 'request failed');
@@ -1448,6 +1454,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const body = previousReviewer
     ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
     : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
+  if (readEstop(estopFile).active) throw new Error('estop_active');
   const posted = await call('POST', `${route}/comments`, { body: `${body}${prLink ? ` PR: ${prLink}` : ''}` }).catch(() => null);
   if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) entry.commentFailed = nowMs;
   return 'pending';
@@ -1486,6 +1493,8 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       const entry = state.reviewRouter[issue.id] ?? (dry ? blank : (state.reviewRouter[issue.id] = blank));
       const authors = reviewAuthorIds(issue, agentsById, entry, current?.id);
       if (!dry) entry.authors = [...authors];
+      // No durable record of who did the work: leave it alone rather than risk the author reviewing their own PR.
+      if (!authors.size) { rr.skipped.push({ issueId: issue.id, reason: 'author_unknown' }); continue; }
       // Back in review after rework (or seen for the first time in review): any earlier acceptance is stale.
       if (!dry && entry.lastStatus && entry.lastStatus !== 'in_review' && issue.status === 'in_review') entry.acceptedBy = null;
       if (!dry) entry.lastStatus = issue.status;
@@ -1543,9 +1552,10 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       if (placed) continue;
       // Nobody left: report, and escalate once per day per issue through the existing alert path.
       rr.noReviewer.push({ issueId: issue.id, identifier, reason: lastWhy, rotaExhausted: !candidates.length });
-      if (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS) {
+      // Report mode and dry runs only report; they never send an alert.
+      if (!dry && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
         newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
-        if (!dry) entry.escalatedAt = nowMs;
+        entry.escalatedAt = nowMs;
       }
     }
   } catch (error) {

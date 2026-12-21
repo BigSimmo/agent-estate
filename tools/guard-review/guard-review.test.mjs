@@ -385,3 +385,8 @@ test('Codex state: running security review, malformed JSON and an earlier quoted
   const two = { ...codexState(), body: codexState().body + codexState({ unresolved: true }).body };
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, two], reviews: [], config }).state, 'failure');
 });
+test('top level matches underscore names and emergency/hard-stop files', () => {
+  for (const f of ['hermes-pc-control/owner_approval.py', 'vm/guard_proxy.mjs', 'pc/emergency_stop_holds.py', 'pc/hooks/hardstops.mjs']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});

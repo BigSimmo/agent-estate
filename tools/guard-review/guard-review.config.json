@@ -83,7 +83,10 @@
     "hardline",
     ".pem",
     "owner-approval",
-    "guard-proxy"
+    "guard-proxy",
+    "emergency-stop",
+    "hardstop",
+    "hard-stop"
   ],
   "topSegments": [
     "key",

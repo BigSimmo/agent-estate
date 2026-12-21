@@ -115,7 +115,8 @@ export function topPaths(files, config) {
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
   return files.filter((f) => {
     const low = f.toLowerCase();
-    return words.some((w) => low.includes(w)) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
+    return words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
