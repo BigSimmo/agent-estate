@@ -32,18 +32,26 @@ internal static class Reader
     // Only the configuration subtree inherits. All other descriptors are explicit.
     internal static bool Acl(RawSecurityDescriptor sd, string sid, bool config, bool directory, bool inherited)
     {
-        if ((!inherited && (sd.Owner == null || sd.Owner.Value != Admin)) ||
+        const string OwnerRights = "S-1-3-4";
+        if (sd.Owner == null || (!inherited && sd.Owner.Value != Admin) ||
+            (inherited && (!config || (sd.Owner.Value != Local && sd.Owner.Value != Admin &&
+                sd.Owner.Value != SystemSid && sd.Owner.Value != sid))) ||
             ((sd.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0) == inherited ||
-            sd.DiscretionaryAcl == null || sd.DiscretionaryAcl.Count != 3) return false;
+            sd.DiscretionaryAcl == null || sd.DiscretionaryAcl.Count != (config ? 4 : 3)) return false;
         AceFlags flags = inherited ? AceFlags.Inherited : AceFlags.None;
         if (config && directory) flags |= AceFlags.ContainerInherit | AceFlags.ObjectInherit;
         var expected = new HashSet<string> { Admin, SystemSid, sid };
+        // LocalService can own new children. An inheritable OWNER RIGHTS entry
+        // replaces its implicit WRITE_DAC without granting it access to contents.
+        if (config) expected.Add(OwnerRights);
         foreach (GenericAce entry in sd.DiscretionaryAcl)
         {
             var ace = entry as CommonAce;
             if (ace == null || ace.AceType != AceType.AccessAllowed || ace.AceFlags != flags ||
                 !expected.Remove(ace.SecurityIdentifier.Value)) return false;
-            var rights = ace.SecurityIdentifier.Value == sid
+            var rights = ace.SecurityIdentifier.Value == OwnerRights
+                ? FileSystemRights.ReadPermissions
+                : ace.SecurityIdentifier.Value == sid
                 ? (config ? FileSystemRights.Modify : FileSystemRights.ReadAndExecute) | FileSystemRights.Synchronize
                 : FileSystemRights.FullControl;
             if (ace.AccessMask != (int)rights) return false;

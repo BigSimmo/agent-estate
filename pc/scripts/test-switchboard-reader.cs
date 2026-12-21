@@ -7,7 +7,7 @@ internal static class TestReader
 {
     const string Role = "S-1-5-87-100-101-102-103-104";
     const string Admin = "O:BAG:SYD:P(A;;FA;;;BA)(A;;FA;;;SY)";
-    const string Config = "O:BAG:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;" + Role + ")";
+    const string Config = "O:BAG:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;" + Role + ")(A;OICI;RC;;;S-1-3-4)";
     static int checks;
 
     static void Check(bool ok)
@@ -39,6 +39,11 @@ internal static class TestReader
             Check(!Reader.Acl(new RawSecurityDescriptor(Config), Role, true, true, true));
             string file = Config.Replace("D:P", "D:").Replace("OICI", "ID").Replace("O:BA", "O:LS");
             Check(Reader.Acl(new RawSecurityDescriptor(file), Role, true, false, true));
+            Check(!Reader.Acl(new RawSecurityDescriptor(file.Replace("(A;ID;RC;;;S-1-3-4)", "")), Role, true, false, true));
+            Check(!Reader.Acl(new RawSecurityDescriptor(file.Replace(";RC;", ";WD;")), Role, true, false, true));
+            Check(!Reader.Acl(new RawSecurityDescriptor(file.Replace("O:LS", "O:BU")), Role, true, false, true));
+            Check(!Reader.Acl(new RawSecurityDescriptor(Config.Replace("(A;OICI;RC;;;S-1-3-4)", "")), Role, true, true, false));
+            Check(Reader.Acl(new RawSecurityDescriptor(file.Replace(";ID;", ";OICIID;")), Role, true, true, true));
             Check(!Reader.Acl(new RawSecurityDescriptor(file.Replace(";ID;", ";;")), Role, true, false, true));
 
             string key = new string('K', 43), vault = new string('v', 26), item = new string('i', 26);
