@@ -6,13 +6,19 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 GUARD_API = "https://paperclip-mcp.joshsimpson.me/api"
 FIELDS = ("id", "companyId", "title", "status", "assigneeAgentId", "assigneeUserId",
-          "checkoutRunId", "executionRunId", "executionLockedAt", "statusVersion", "updatedAt")
+          "checkoutRunId", "executionRunId", "executionLockedAt", "parentId", "statusVersion", "updatedAt")
+
+
+class WriteRefused(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"Paperclip refused the write (HTTP {code})")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -35,9 +41,12 @@ def api_client():
         try:
             with opener.open(Request(GUARD_API + path, data, headers, method=method), timeout=15) as response:
                 return json.load(response)
-        except (URLError, TimeoutError, ValueError) as exc:
-            code = getattr(exc, "code", None)
-            raise RuntimeError(f"Paperclip {method} failed" + (f" (HTTP {code})" if code else "")) from None
+        except HTTPError as exc:
+            if method == "POST" and exc.code in {400, 401, 403, 422, 423}:
+                raise WriteRefused(exc.code) from None
+            raise RuntimeError(f"Paperclip {method} failed (HTTP {exc.code})") from None
+        except (URLError, TimeoutError, ValueError):
+            raise RuntimeError(f"Paperclip {method} failed") from None
 
     return request
 
@@ -55,7 +64,7 @@ def agent_id(registry, agents, name):
 def snapshot(issue, company, title, status, owner):
     if (issue["companyId"] != company or issue["title"] != title or issue["status"] != status
             or issue.get("assigneeAgentId") != owner
-            or any(issue.get(field) for field in FIELDS[5:9])
+            or any(issue.get(field) for field in FIELDS[5:10])
             or not isinstance(issue.get("statusVersion"), int) or not issue.get("updatedAt")):
         raise ValueError("issue is changed, locked, or outside this nudge operation")
     str(UUID(issue["id"]))
@@ -65,17 +74,47 @@ def snapshot(issue, company, title, status, owner):
 def raised_from_journal(db, company):
     return {key: {"owner": owner, "raisedOn": raised_on} for key, owner, raised_on in db.execute(
         """SELECT key, owner, raised_on FROM operations AS created
-           WHERE company = ? AND action = 'create' AND after IS NOT NULL
+           WHERE company = ? AND action = 'create' AND finished_at IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM operations AS undo WHERE undo.company = created.company
-             AND undo.key = created.key AND undo.action = 'undo-create' AND undo.after IS NOT NULL)""", (company,))}
+             AND undo.key = created.key AND undo.action = 'undo-create' AND undo.finished_at IS NOT NULL)""", (company,))}
 
 
 def live_report(db, company, registry, as_of, build_nudges):
     report = build_nudges(registry, as_of, {"raised": raised_from_journal(db, company)})
-    attempted = set(db.execute("SELECT key, action FROM operations WHERE company=?", (company,)))
-    report["nudges"] = [item for item in report["nudges"] if (item["key"], "create") not in attempted]
-    report["reassign"] = [item for item in report["reassign"] if (item["key"], "reassign") not in attempted]
+    attempts = db.execute(
+        "SELECT key, action, finished_at, before, after FROM operations WHERE company=? ORDER BY key, rowid",
+        (company,),
+    ).fetchall()
+    attempted_keys = {key for key, *_ in attempts}
+    reassigned_or_pending = {key for key, action, finished, *_ in attempts
+                             if action == "reassign" or finished is None}
+    report["nudges"] = [item for item in report["nudges"] if item["key"] not in attempted_keys]
+    report["reassign"] = [item for item in report["reassign"] if item["key"] not in reassigned_or_pending]
+    report["pending"] = [
+        {"key": key, "action": action, "issueId": json.loads(after or before or "{}").get("id")}
+        for key, action, finished, before, after in attempts if finished is None
+    ]
     return report
+
+
+def title_for(key):
+    return f"Registry expiry nudge [{key}]"
+
+
+def confirm_create(db, company, key, body, observed, request):
+    issue_id = observed["id"]
+    if observed.get("titleCollision"):
+        raise ValueError(f"Paperclip matched a different request by title (issue {issue_id})")
+    expected = snapshot(observed, company, title_for(key), "backlog", body["assigneeAgentId"])
+    verified = snapshot(request("GET", f"/issues/{issue_id}"), company, title_for(key),
+                        "backlog", body["assigneeAgentId"])
+    if verified != expected:
+        raise ValueError("issue changed before the write could be verified")
+    with db:
+        db.execute("""UPDATE operations SET finished_at=? WHERE company=? AND key=?
+                      AND action='create' AND finished_at IS NULL""",
+                   (datetime.now(timezone.utc).isoformat(), company, key))
+    return {"action": "create", "key": key, "issueId": issue_id, "status": "backlog"}
 
 
 def run(args, registry, build_nudges, request=None):
@@ -83,100 +122,83 @@ def run(args, registry, build_nudges, request=None):
     journal = args.journal.resolve()
     if journal.is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("keep the live journal outside the repository")
-    key = args.apply or args.undo
-    if key:
-        if os.environ.get("PAPERCLIP_REGISTRY_NUDGE_LIVE") != "1":
-            raise ValueError("live operations require PAPERCLIP_REGISTRY_NUDGE_LIVE=1")
-        if args.as_of != datetime.now(timezone(timedelta(hours=8))).date():
-            raise ValueError("live operations require today's Perth date")
-        if not re.fullmatch(r"(?:credentials|connections|renewals):[a-zA-Z0-9_.-]{1,120}:"
-                            r"(?:expired|14-day|30-day):\d{4}-\d{2}-\d{2}", key):
-            raise ValueError("use an exact nudge key from the preview")
-        request = request or api_client()
-    elif not journal.exists():
-        return build_nudges(registry, args.as_of)
-    else:
+    key = args.apply or args.undo or args.reconcile
+    if not key:
+        if not journal.exists():
+            return build_nudges(registry, args.as_of)
         with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
             return live_report(db, company, registry, args.as_of, build_nudges)
+
+    if os.environ.get("PAPERCLIP_REGISTRY_NUDGE_LIVE") != "1":
+        raise ValueError("live operations require PAPERCLIP_REGISTRY_NUDGE_LIVE=1")
+    if args.as_of != datetime.now(timezone(timedelta(hours=8))).date():
+        raise ValueError("live operations require today's Perth date")
+    if not re.fullmatch(r"(?:credentials|connections|renewals):[a-zA-Z0-9_.-]{1,120}:"
+                        r"(?:expired|14-day|30-day):\d{4}-\d{2}-\d{2}", key):
+        raise ValueError("use an exact nudge key from the preview")
+    if args.to or args.undo:
+        raise ValueError("live reassignment and undo require an atomic Paperclip issue precondition and silent cancellation")
+    if args.reconcile and not journal.is_file():
+        raise ValueError("reconciliation requires the existing journal")
+    request = request or api_client()
 
     with closing(sqlite3.connect(journal, timeout=5)) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS operations (
             company TEXT, key TEXT, action TEXT, owner TEXT, raised_on TEXT,
             started_at TEXT, finished_at TEXT, before TEXT, desired TEXT, after TEXT,
             UNIQUE(company, key, action))""")
-        db.execute("BEGIN IMMEDIATE")
+        if args.reconcile:
+            pending = db.execute("""SELECT desired, after FROM operations WHERE company=? AND key=?
+                                    AND action='create' AND finished_at IS NULL""", (company, key)).fetchone()
+            if not pending or not pending[1]:
+                raise ValueError("no pending create response in this journal; inspect Paperclip activity before any retry")
+            return confirm_create(db, company, key, json.loads(pending[0]), json.loads(pending[1]), request)
+
         report = live_report(db, company, registry, args.as_of, build_nudges)
-        rows = db.execute("SELECT action, before, after FROM operations WHERE company=? AND key=? ORDER BY rowid",
-                          (company, key)).fetchall()
-        if db.execute("SELECT 1 FROM operations WHERE after IS NULL").fetchone():
-            raise ValueError("journal has an unconfirmed write. Reconcile with Paperclip before further writes")
-        action, owner, before, path, body, status, target = plan(args, registry, report, rows, company, key, request)
-        db.execute("INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)",
-                   (company, key, action, owner, args.as_of.isoformat(), datetime.now(timezone.utc).isoformat(),
-                    json.dumps(before), json.dumps(body)))
-        db.commit()
-
-        method = "PATCH" if before else "POST"
-        try:
-            result = snapshot(request(method, path, body), company, title_for(key), status, target)
-            if before and result["id"] != before["id"]:
-                raise ValueError("write returned a different issue")
-            confirmed = snapshot(request("GET", f"/issues/{result['id']}"), company, title_for(key), status, target)
-            if confirmed != result:
-                raise ValueError("issue changed before the write could be verified")
-        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
-            raise RuntimeError(f"write unconfirmed for {action} {key}; inspect Paperclip and the journal ({exc})") from None
-        with db:
-            db.execute("UPDATE operations SET after=?, finished_at=? WHERE company=? AND key=? AND action=?",
-                       (json.dumps(confirmed), datetime.now(timezone.utc).isoformat(), company, key, action))
-        return {"action": action, "key": key, "issueId": confirmed["id"], "status": status}
-
-
-def title_for(key):
-    # The exact key and request ID are stable across invocations and journals.
-    return f"Registry expiry nudge [{key}]"
-
-
-def plan(args, registry, report, rows, company, key, request):
-    title = title_for(key)
-    company_path = f"/companies/{company}"
-    if not args.undo and not args.to:
+        if any(item["key"] == key for item in report["pending"]):
+            raise ValueError("key has an unconfirmed write; inspect the pending receipt before retrying")
         entry = next((item for item in report["nudges"] if item["key"] == key), None)
-        if not entry or rows:
+        if entry is None:
             raise ValueError("key is not eligible for a new nudge")
         owner = entry["owner"]
+        company_path = f"/companies/{company}"
         target = agent_id(registry, request("GET", company_path + "/agents"), owner)
-        body = {"title": title, "status": "backlog", "priority": "low", "assigneeAgentId": target,
-                "description": "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item.",
-                "clientRequestId": str(uuid5(NAMESPACE_URL, f"{GUARD_API}/{company}/registry-nudge/{key}"))}
-        return "create", owner, None, company_path + "/issues", body, "backlog", target
+        body = {
+            "title": title_for(key), "status": "backlog", "priority": "low", "assigneeAgentId": target,
+            "description": "Verify the registry expiry and record the outcome here. This task does not authorize changes to the underlying item.",
+            "idempotencyKey": str(uuid5(NAMESPACE_URL, f"{GUARD_API}/{company}/registry-nudge/{key}")),
+        }
+        started = datetime.now(timezone.utc).isoformat()
+        with db:
+            reserved = db.execute(
+                """INSERT OR IGNORE INTO operations
+                   (company, key, action, owner, raised_on, started_at, desired)
+                   VALUES (?, ?, 'create', ?, ?, ?, ?)""",
+                (company, key, owner, args.as_of.isoformat(), started, json.dumps(body)),
+            ).rowcount
+        if reserved != 1:
+            raise ValueError("key was already reserved in this journal")
 
-    if not rows or rows[-1][0] == "undo-create":
-        raise ValueError("key has no reversible live nudge")
-    last_action, last_before, last_after = rows[-1]
-    current = json.loads(last_after)
-    path = f"/issues/{current['id']}"
-    if args.undo and last_action == "reassign":
-        action, status, target = "undo-reassign", "backlog", json.loads(last_before)["assigneeAgentId"]
-        body = {"assigneeAgentId": target, "deferWakeForGoal": True}
-    elif args.undo:
-        action, status, target = "undo-create", "cancelled", current["assigneeAgentId"]
-        body = {"status": status}
-    else:
-        entry = next((item for item in report["reassign"] if item["key"] == key), None)
-        if not entry or last_action != "create":
-            raise ValueError("key is not eligible for reassignment")
-        agents = request("GET", company_path + "/agents")
-        target = agent_id(registry, agents, args.to)
-        if target == current["assigneeAgentId"]:
-            raise ValueError("choose a different replacement agent")
-        action, status = "reassign", "backlog"
-        body = {"assigneeAgentId": target, "deferWakeForGoal": True}
-
-    if request("GET", path + "/comments") != [] or request("GET", path + "/live-runs") != []:
-        raise ValueError("nudge has a response or active run")
-    # Paperclip has no conditional assignment PATCH. Verify the exact receipt immediately before writing.
-    before = snapshot(request("GET", path), company, title, "backlog", current["assigneeAgentId"])
-    if before != current:
-        raise ValueError("nudge changed since its last verified receipt")
-    return action, None, before, path, body, status, target
+        issue_id = None
+        try:
+            response = request("POST", company_path + "/issues", body)
+            issue_id = str(UUID(str(response["id"])))
+            observed = {field: response.get(field) for field in FIELDS}
+            observed["id"] = issue_id
+            if response.get("deduplicationReason") == "recent_open_title":
+                observed["titleCollision"] = True
+            with db:
+                db.execute("UPDATE operations SET after=? WHERE company=? AND key=? AND action='create'",
+                           (json.dumps(observed), company, key))
+            return confirm_create(db, company, key, body, observed, request)
+        except WriteRefused as exc:
+            with db:
+                db.execute("""CREATE TABLE IF NOT EXISTS refusals (
+                    company TEXT, key TEXT, started_at TEXT, refused_at TEXT, http_status INTEGER)""")
+                db.execute("INSERT INTO refusals VALUES (?, ?, ?, ?, ?)",
+                           (company, key, started, datetime.now(timezone.utc).isoformat(), exc.code))
+                db.execute("DELETE FROM operations WHERE company=? AND key=? AND action='create'", (company, key))
+            raise
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+            known_issue = f" (issue {issue_id})" if issue_id else ""
+            raise RuntimeError(f"write unconfirmed for create {key}{known_issue}; inspect the pending journal receipt") from None

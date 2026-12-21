@@ -8,10 +8,11 @@ Run from the repository root with Python 3.10 or later. For fingerprints, point 
 
 The weekly registry report remains a simulation. For live operations, use one
 private SQLite journal shared by all invocations on the same operator host.
-Set `PAPERCLIP_COMPANY_ID` and provide the scoped `PAPERCLIP_API_KEY` via the
-environment. The script uses the guarded Paperclip API. It sends only the task
-metadata and the stable registry key. Keep the journal outside the checkout and
-back it up with the operator's private state.
+Set `PAPERCLIP_COMPANY_ID` and supply `PAPERCLIP_API_KEY` in the environment.
+Use a Paperclip agent credential with permission to create issues and assign the
+selected agent, or an authorized board credential. The guard proxy's
+`paperclip-automation` credential has read access here and refuses issue creation.
+Keep the journal outside the checkout and back it up with the operator's private state.
 
 Use today's Perth date for `DATE` and an absolute private path for `JOURNAL`.
 Preview the exact key before applying. For a write, enable
@@ -20,25 +21,25 @@ Preview the exact key before applying. For a write, enable
 ```sh
 python -B registry/nudge.py --as-of DATE --journal JOURNAL
 python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY
-python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY --to AGENT
-python -B registry/nudge.py --as-of DATE --journal JOURNAL --undo KEY
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --reconcile KEY
 ```
 
 - Apply creates one low-priority backlog task assigned to the registered owner.
   This puts the nudge on their Paperclip board without starting a worker.
-- Reassignment changes only that task, once per key, after it has aged more
-  than seven days and appears in the preview. `AGENT` is the replacement's
-  registry agent ID, for example `claude-cli`. A response, active run, lock, or
-  changed issue blocks reassignment and undo. The registry owner is unaffected.
-- Undo restores the previous assignee or cancels the backlog task. After
-  undoing an assignment, run the same command again to cancel the original task.
-- The journal records intent before writing and saves the verified issue state
-  and timestamps afterward. If a write is unconfirmed, stop and inspect the
-  pending journal entry against the Paperclip issue and activity. Look up a
-  creation by the exact title `Registry expiry nudge [KEY]`. Record the outcome
-  and reconcile the pending entry with the operator before resuming. Never
-  retry an uncertain write using another journal. Paperclip assignment has no
-  atomic version precondition, so avoid concurrent manual edits to the target.
+- Reassignment remains in the preview once the nudge has aged more than seven
+  days. Apply with `--to` and automated `--undo` refuse before calling Paperclip.
+  Both need a server-side atomic check for changes to the issue. Cancellation
+  also needs to suppress wakeups for dependent issues or parent work. A board
+  operator can inspect the recorded issue ID and handle cancellation in Paperclip.
+- The journal records intent before writing, the returned issue ID before
+  confirmation, and the time of verification. A definite refusal is retained in
+  the audit history and the same key can be retried. An uncertain result appears
+  under `pending` and blocks further writes for that key. Use `--reconcile KEY`
+  to verify a recorded create response with a Paperclip read. If the response
+  was lost or matched a different issue by title, inspect the task and activity
+  with the board operator. Keep using the original journal, including after a
+  refusal or lost response. Paperclip retains create idempotency keys for seven
+  days, and the journal is the long-term record.
 
 | Command | Output |
 | --- | --- |

@@ -133,41 +133,45 @@ class LiveNudgeTests(unittest.TestCase):
         today = datetime.now(timezone(timedelta(hours=8))).date()
         expires = (today + timedelta(days=10)).isoformat()
         self.key = f"credentials:fake-key:14-day:{expires}"
-        self.args = Namespace(journal=Path(tmp.name) / "live.sqlite", as_of=today, apply=None, to=None, undo=None)
-        self.registry = registry(credentials=[item("fake-key", expires)], agents=[
+        self.args = Namespace(journal=Path(tmp.name) / "live.sqlite", as_of=today,
+                              apply=None, to=None, undo=None, reconcile=None)
+        self.registry = registry(credentials=[item("fake-key", expires), item("other-key", expires)], agents=[
             {"id": "alice-example", "paperclipId": self.alice}, {"id": "bob", "paperclipId": self.bob},
         ])
         self.issue = None
         self.writes = []
-        self.comments = []
         self.lose_response = False
+        self.fail_read = False
+        self.refuse_write = False
+        self.title_collision = False
 
     def request(self, method, path, body=None):
         if method == "GET":
+            with closing(sqlite3.connect(self.args.journal, timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")  # HTTP reads must not hold the journal writer lock.
             if path.endswith("/agents"):
                 return [{"id": id_, "status": "idle"} for id_ in (self.alice, self.bob)]
-            if path.endswith("/comments"):
-                return self.comments
-            if path.endswith("/live-runs"):
-                return []
+            if self.fail_read:
+                raise RuntimeError("simulated read failure")
             return dict(self.issue)
+        self.assertEqual(method, "POST")
         self.writes.append((method, path, body))
-        if method == "POST":
-            self.issue = {"id": self.issue_id, "companyId": self.company, "statusVersion": 0,
-                          **{field: body[field] for field in ("title", "status", "assigneeAgentId")}}
-        else:
-            self.issue.update({field: body[field] for field in ("status", "assigneeAgentId") if field in body})
-        self.issue["statusVersion"] += 1
-        self.issue["updatedAt"] = str(self.issue["statusVersion"])
+        if self.refuse_write:
+            raise nudge_live.WriteRefused(423)
+        self.issue = {"id": self.issue_id, "companyId": self.company, "statusVersion": 0,
+                      "updatedAt": "created", **{field: body[field] for field in ("title", "status", "assigneeAgentId")}}
         if self.lose_response:
             raise RuntimeError("simulated lost response")
-        return dict(self.issue)
+        response = dict(self.issue)
+        if self.title_collision:
+            response["deduplicationReason"] = "recent_open_title"
+        return response
 
-    def invoke(self, apply=None, to=None, undo=None):
-        self.args.apply, self.args.to, self.args.undo = apply, to, undo
+    def invoke(self, apply=None, to=None, undo=None, reconcile=None):
+        self.args.apply, self.args.to, self.args.undo, self.args.reconcile = apply, to, undo, reconcile
         return nudge_live.run(self.args, self.registry, nudge.build_nudges, self.request)
 
-    def test_create_reassign_and_undo_with_audit(self):
+    def test_create_and_preview_reassignment_but_refuse_unsafe_writes(self):
         self.assertEqual(self.invoke()["nudges"][0]["key"], self.key)
         self.assertFalse(self.args.journal.exists())
         with patch.dict(os.environ, {"PAPERCLIP_REGISTRY_NUDGE_LIVE": "0"}):
@@ -175,33 +179,66 @@ class LiveNudgeTests(unittest.TestCase):
                 self.invoke(apply=self.key)
         self.assertEqual(self.invoke(apply=self.key)["action"], "create")
         self.assertEqual(self.issue["assigneeAgentId"], self.alice)
+        body = self.writes[0][2]
+        self.assertEqual(body["status"], "backlog")
+        self.assertNotIn("clientRequestId", body)
+        self.assertTrue(body["idempotencyKey"])
         with self.assertRaisesRegex(ValueError, "new nudge"):
             self.invoke(apply=self.key)
-        with self.assertRaisesRegex(ValueError, "reassignment"):
-            self.invoke(apply=self.key, to="bob")
         with closing(sqlite3.connect(self.args.journal)) as db, db:
             db.execute("UPDATE operations SET raised_on=?", ((self.args.as_of - timedelta(days=8)).isoformat(),))
-        self.comments = [{"body": "acknowledged"}]
-        with self.assertRaisesRegex(ValueError, "response"):
+        self.assertEqual(self.invoke()["reassign"][0]["key"], self.key)
+        with self.assertRaisesRegex(ValueError, "atomic Paperclip"):
             self.invoke(apply=self.key, to="bob")
-        self.comments = []
-        self.assertEqual(self.invoke(apply=self.key, to="bob")["action"], "reassign")
-        self.assertEqual(self.issue["assigneeAgentId"], self.bob)
-        self.assertEqual(self.invoke(undo=self.key)["action"], "undo-reassign")
-        self.assertEqual(self.issue["assigneeAgentId"], self.alice)
-        self.assertEqual(self.invoke(undo=self.key)["action"], "undo-create")
-        self.assertEqual(self.issue["status"], "cancelled")
-        with closing(sqlite3.connect(self.args.journal)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM operations WHERE after IS NOT NULL").fetchone()[0], 4)
-        self.assertEqual(len(self.writes), 4)
+        with self.assertRaisesRegex(ValueError, "silent cancellation"):
+            self.invoke(undo=self.key)
+        self.assertEqual(len(self.writes), 1)
+        self.args.journal = self.args.journal.with_name("second.sqlite")
+        self.invoke(apply=self.key)
+        self.assertEqual(self.writes[1][2]["idempotencyKey"], body["idempotencyKey"])
 
-    def test_lost_write_response_blocks_replay(self):
+    def test_lost_write_response_blocks_only_its_key(self):
         self.lose_response = True
         with self.assertRaisesRegex(RuntimeError, "write unconfirmed"):
             self.invoke(apply=self.key)
+        report = self.invoke()
+        self.assertEqual(report["pending"], [{"key": self.key, "action": "create", "issueId": None}])
         with self.assertRaisesRegex(ValueError, "unconfirmed write"):
             self.invoke(apply=self.key)
+        with self.assertRaisesRegex(ValueError, "no pending create response"):
+            self.invoke(reconcile=self.key)
+        self.lose_response = False
+        self.invoke(apply=report["nudges"][0]["key"])
+        self.assertEqual(len(self.writes), 2)
+
+    def test_definite_refusal_is_audited_and_can_be_retried(self):
+        self.refuse_write = True
+        with self.assertRaisesRegex(nudge_live.WriteRefused, "HTTP 423"):
+            self.invoke(apply=self.key)
+        self.assertEqual(self.invoke()["pending"], [])
+        with closing(sqlite3.connect(self.args.journal)) as db:
+            self.assertEqual(db.execute("SELECT key, http_status FROM refusals").fetchone(), (self.key, 423))
+        self.refuse_write = False
+        self.invoke(apply=self.key)
+        self.assertEqual(self.writes[0][2], self.writes[1][2])
+
+    def test_known_response_survives_failed_confirmation_and_reconciles_with_get(self):
+        self.fail_read = True
+        with self.assertRaisesRegex(RuntimeError, self.issue_id):
+            self.invoke(apply=self.key)
+        self.assertEqual(self.invoke()["pending"][0]["issueId"], self.issue_id)
+        self.fail_read = False
+        self.assertEqual(self.invoke(reconcile=self.key)["issueId"], self.issue_id)
+        self.assertEqual(self.invoke()["pending"], [])
         self.assertEqual(len(self.writes), 1)
+
+    def test_title_collision_remains_visible_without_confirming_ownership(self):
+        self.title_collision = True
+        with self.assertRaisesRegex(RuntimeError, self.issue_id):
+            self.invoke(apply=self.key)
+        with self.assertRaisesRegex(ValueError, "different request by title"):
+            self.invoke(reconcile=self.key)
+        self.assertEqual(self.invoke()["pending"][0]["issueId"], self.issue_id)
 
 
 if __name__ == "__main__":
