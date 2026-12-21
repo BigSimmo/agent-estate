@@ -1405,6 +1405,20 @@ function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
  *           activeRunIssuesByAgent, latestRunByAgent, previousReviewer, reason, attempt, maxAttempts }
  * Throws Error('estop_active' | 'writer credential required' | ...) when a needed write cannot be made.
  */
+async function flagReviewCommentFailure({ call, route, estopFile, issue, fallbackLabels = {} }) {
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const reread = await call('GET', route).catch(() => null);
+  const fresh = reread?.json?.issue ?? reread?.json;
+  const labels = (reread?.statusCode === 200 && fresh?.kvLabels && typeof fresh.kvLabels === 'object')
+    ? fresh.kvLabels
+    : (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : fallbackLabels);
+  if (String(labels?.needs ?? '').toLowerCase() === 'josh') return;
+  const flagged = await call('PATCH', route, { kvLabels: { ...labels, needs: 'josh' } }).catch(() => null);
+  if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
+    throw new Error(flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed');
+  }
+}
+
 export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const { call, state, nowMs, dryRun = false, writerKey, estopFile, agentsById = new Map(),
     runsForIssue = [], activeRunIssuesByAgent = new Map(), latestRunByAgent = new Map(),
@@ -1415,6 +1429,11 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const existing = ask && ask.agentId === reviewer.id ? ask : null;
 
   if (existing) {
+    // A missed review-request comment is flagged needs=josh. If that PATCH failed, retry it on later sweeps.
+    if (!dryRun && entry.commentFailed) {
+      if (!writerKey) throw new Error('writer credential required');
+      await flagReviewCommentFailure({ call, route: `/api/issues/${encodeURIComponent(issue.id)}`, estopFile, issue });
+    }
     const comments = deps.comments ?? null;
     const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
       runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
@@ -1483,12 +1502,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   }
   entry.commentFailed = nowMs;
   // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
-  if (readEstop(estopFile).active) throw new Error('estop_active');
-  const labels = (saved?.kvLabels && typeof saved.kvLabels === 'object') ? saved.kvLabels : kvLabels;
-  const flagged = await call('PATCH', route, { kvLabels: { ...labels, needs: 'josh' } }).catch(() => null);
-  if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
-    throw new Error(flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed');
-  }
+  await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
   return 'pending';
 }
 

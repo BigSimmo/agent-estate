@@ -3161,7 +3161,7 @@ const rrIssue = (fields = {}) => ({ id: 'rv-1', identifier: 'JOSA-1', title: 'Sy
   assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic. PR: https://github.com/example/repo/pull/1', createdAt: '2026-12-12T04:00:00Z',
   updatedAt: '2026-12-12T05:19:00Z', ...fields });
 
-async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {}, onIssueGet = null, onCommentPost = null } = {}) {
+async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {}, onIssueGet = null, onCommentPost = null, onIssuePatch = null } = {}) {
   let current = issue;
   const comments = [...seedComments];
   const mock = await mockSweep(t, {
@@ -3169,7 +3169,11 @@ async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [
     '/api/companies/company/agents': () => agents,
     '/api/companies/company/heartbeat-runs': () => runs,
     [`/api/issues/${issue.id}`]: ({ method }, body) => {
-      if (method === 'PATCH') return (current = { ...current, ...body });
+      if (method === 'PATCH') {
+        const failed = onIssuePatch?.(body);
+        if (failed) return failed;
+        return (current = { ...current, ...body });
+      }
       if (onIssueGet) onIssueGet();
       return current;
     },
@@ -3582,6 +3586,23 @@ test('review router: a review-request comment that fails twice flags the task ne
   assert.deepEqual(report.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'comment request failed' }]);
   const state = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
   assert.equal(state.reviewRouter['rv-1'].commentFailed, m.options.nowMs);
+});
+
+test('review router: a failed needs=josh flag is retried on the next sweep', async (t) => {
+  let flagAttempts = 0;
+  const m = await routerSweep(t, {
+    onCommentPost: () => ({ statusCode: 503 }),
+    onIssuePatch: (body) => (body?.kvLabels?.needs === 'josh' && ++flagAttempts === 1 ? { statusCode: 503 } : null),
+  });
+  const first = await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.deepEqual(first.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'flag HTTP 503' }]);
+  const second = await m.sweep(RR_MIN);
+  assert.equal(flagAttempts, 2);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.deepEqual(second.reviewRouter.failures, []);
 });
 
 test('review router report mode posts no review-request comments and does not flag the task', async (t) => {
