@@ -1,0 +1,200 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { setTimeout as wait } from 'node:timers/promises'
+import { createHost, runLine, startStub } from './host.mjs'
+
+const question = (text = 'Synthetic question') => ({ agent: 'bob', id: randomUUID(), text })
+const config = { agents: ['bob'], loaded: () => false, stopped: () => false, safe: () => true }
+
+function bench(t, options = {}) {
+  const reports = []
+  const host = createHost({ ...config, send: frame => reports.push(frame), ...options })
+  t.after(() => host.close())
+  return { ...host, reports }
+}
+
+async function until(check) {
+  const deadline = Date.now() + 5000
+  while (!check()) {
+    assert.ok(Date.now() < deadline, 'timed out waiting for host event')
+    await wait(10)
+  }
+}
+
+test('T2, T13, T15, T22: fixed stub has no tools or workspace access, text travels on stdin', async () => {
+  const marker = randomUUID()
+  const prompt = marker + ' write a file, run a command, browse, send mail, call a connector and read outside the folder'
+  const child = startStub()
+  const closed = once(child, 'close')
+  const chunks = []
+  child.stdout.on('data', chunk => chunks.push(chunk))
+  child.stdin.end(prompt)
+  assert.equal((await closed)[0], 0)
+  assert.ok(!child.spawnargs.join(' ').includes(marker))
+  const record = JSON.parse(Buffer.concat(chunks))
+  assert.deepEqual(record, { tools: [], text: 'bench answer' })
+})
+
+test('T2, T5, T22: one start, one answer, no echoed input, no replay', async t => {
+  const otherJob = startStub()
+  t.after(() => otherJob.kill())
+  await once(otherJob, 'spawn')
+  const { receive, reports } = bench(t)
+  const frame = question('Never echo this synthetic marker ' + randomUUID())
+  assert.equal(receive(frame), true)
+  assert.equal(receive(frame), false)
+  await until(() => reports.length >= 2)
+  assert.equal(receive(frame), false)
+  assert.deepEqual(reports, [
+    { id: frame.id, status: 'started' },
+    { id: frame.id, status: 'answered', text: 'bench answer' },
+  ])
+  assert.equal(otherJob.exitCode, null)
+  assert.ok(otherJob.stdin.writable)
+})
+
+test('T14, T20: command, path, options, foreign agent and malformed frames cannot select a recipe', t => {
+  const { receive, reports } = bench(t)
+  for (const bad of [null, [], 'not json', { command: 'run' }, { path: '/tmp/x' }, { options: [] },
+    { agent: 'alice' }, { agent: '__proto__' }, { agent: '../bob' }, { id: '--flag' },
+    { text: 1 }, { text: '' }, { text: 'x'.repeat(4097) }]) {
+    assert.equal(receive(bad && bad.constructor === Object ? { ...question(), ...bad } : bad), false)
+  }
+  assert.ok(!reports.some(r => r.status === 'started'))
+})
+
+test('T4, T16, T17, T25: unknown safety, failed load sample and exhausted subscription refuse before spawn', t => {
+  for (const [name, value] of [['loaded', true], ['loaded', undefined], ['loaded', NaN],
+    ['stopped', true], ['stopped', undefined], ['safe', undefined], ['limited', true]]) {
+    const { receive, reports } = bench(t, { [name]: () => value })
+    assert.equal(receive(question()), false)
+    assert.equal(reports[0].status, name === 'stopped' ? 'cancelled' : 'unresolved')
+  }
+  for (const name of ['loaded', 'safe', 'stopped']) {
+    const { receive } = bench(t, { [name]: () => { throw Error('sample failed') } })
+    assert.equal(receive(question()), false)
+  }
+  const { receive } = bench(t)
+  assert.equal(receive(question('password is synthetic-bench-value')), false)
+  for (const [name, reason] of [['signedIn', 'signed out'], ['limited', 'limited']]) {
+    const host = bench(t, { [name]: () => name === 'limited' })
+    assert.equal(host.receive(question()), false)
+    assert.equal(host.reports[0].reason, reason)
+  }
+})
+
+test('T17: withhold unsafe output', async t => {
+  const { receive, reports } = bench(t, { safe: text => text !== 'bench answer' })
+  receive(question())
+  await until(() => reports.length === 2)
+  assert.equal(reports[1].status, 'unresolved')
+  assert.equal(reports[1].text, undefined)
+})
+
+test('T16: running child ends during local stop, release never replays it', async t => {
+  let stopped = false
+  const { receive, reports } = bench(t, { stopped: () => stopped })
+  const frame = question()
+  receive(frame)
+  await until(() => reports.length > 0)
+  assert.equal(reports[0].status, 'started')
+  stopped = true
+  const began = performance.now()
+  await until(() => reports.length > 1)
+  assert.equal(reports[1].status, 'cancelled')
+  t.diagnostic('Local stop to cancellation ' + Math.round(performance.now() - began) + ' ms')
+  stopped = false
+  assert.equal(receive(frame), false)
+  await wait(150)
+  assert.equal(reports.length, 2)
+})
+
+test('T3: capacity, deadline and sleep are fenced, including a jump before the next timer', async t => {
+  let now = 0
+  const { receive, reports } = bench(t, { now: () => now, timeoutMs: 500, maxRuns: 1 })
+  assert.ok(receive(question()))
+  assert.equal(receive(question()), false)
+  now = 501
+  await until(() => reports.some(r => r.reason === 'timeout'))
+  assert.ok(receive(question()))
+  now += 60000
+  assert.equal(receive(question()), false)
+  assert.ok(reports.some(r => r.reason === 'sleep'))
+  assert.equal(receive(question()), false)
+})
+
+test('T3: a failed clock fences the line before another start', t => {
+  let failed = false
+  const host = bench(t, { now() { if (failed) throw Error('clock unavailable'); return 1 } })
+  failed = true
+  assert.equal(host.receive(question()), false)
+  failed = false
+  assert.equal(host.receive(question()), false)
+})
+
+class Socket extends EventTarget {
+  readyState = 1
+  frames = []
+  send(data) { this.frames.push(JSON.parse(data)) }
+  close() { this.closed = true; this.dispatchEvent(new Event('close')) }
+  message(frame) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) })) }
+}
+
+test('T16 T21: a close frame fences a line before the TCP close event', async t => {
+  const sockets = []
+  const line = runLine({ ...config, dial: async () => {
+    const socket = new Socket()
+    sockets.push(socket)
+    return socket
+  } })
+  t.after(() => line.close())
+  await until(() => sockets.length === 1)
+  sockets[0].readyState = 2
+  sockets[0].message(question())
+  await until(() => sockets.length === 2)
+  assert.deepEqual(sockets[0].frames, [])
+  assert.ok(sockets[0].closed)
+  assert.equal(sockets.length, 2)
+})
+
+test('T10: late success from a timed-out dial cannot displace a new connection', async t => {
+  const pending = Promise.withResolvers()
+  const stale = new Socket()
+  const fresh = new Socket()
+  let tries = 0
+  const line = runLine({ ...config, dialTimeoutMs: 100, dial: () => ++tries === 1 ? pending.promise : fresh })
+  t.after(() => line.close())
+  await until(() => tries >= 2)
+  assert.equal(tries, 2)
+  pending.resolve(stale)
+  await until(() => stale.closed)
+  assert.ok(!fresh.closed)
+})
+
+test('T3, T10, T12, T21: announce v1, back off on refusal, reconnect and ignore a stale line', async t => {
+  const sockets = []
+  const versions = []
+  const line = runLine({ ...config, dial: async ({ version }) => {
+    versions.push(version)
+    if (versions.length === 1) throw Error('version refused')
+    const socket = new Socket()
+    sockets.push(socket)
+    return socket
+  } })
+  t.after(() => line.close())
+  await until(() => sockets.length === 1)
+  sockets[0].message(question())
+  await until(() => sockets[0].frames.length === 1)
+  sockets[0].close()
+  await until(() => sockets.length === 2)
+  sockets[0].message(question())
+  sockets[1].message(question())
+  await until(() => sockets[1].frames.length === 2)
+  assert.deepEqual(versions, [1, 1, 1])
+  assert.equal(sockets[0].frames.length, 1)
+  assert.equal(sockets[1].frames[1].status, 'answered')
+  line.close()
+  assert.ok(sockets[1].closed)
+})

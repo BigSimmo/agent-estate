@@ -1,0 +1,181 @@
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
+
+const recipe = fileURLToPath(new URL('./stub.mjs', import.meta.url))
+const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission'
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+export function startStub() {
+  return spawn(process.execPath, [permission, '--disallow-code-generation-from-strings', recipe], {
+    shell: false, windowsHide: true, detached: true, env: {}, stdio: ['pipe', 'pipe', 'ignore'],
+  })
+}
+
+function confirmed(check, value, arg) {
+  try { return check(arg) === value } catch { return false }
+}
+
+// One host per authenticated line. Every predicate is synchronous and host-owned.
+export function createHost({
+  agents, send, stopped, loaded, safe, limited = () => false, signedIn = () => true,
+  now = Date.now, maxRuns = 2, timeoutMs = 90000, onDrop = () => {}, connected = () => true,
+}) {
+  if (!Array.isArray(agents) || !agents.length || agents.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(a)) ||
+      !Number.isSafeInteger(maxRuns) || maxRuns < 1 || !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1 || timeoutMs > 90000 || typeof send !== 'function') throw Error('invalid host configuration')
+  const allowed = new Set(agents)
+  const active = new Map()
+  const seen = new Set()
+  let closed = false
+  function clock() {
+    try { return now() } catch { return NaN }
+  }
+  let last = clock()
+  const timer = setInterval(poll, 100)
+  timer.unref()
+
+  function report(frame) {
+    if (closed) return
+    try { send(frame) } catch { close(); onDrop() }
+  }
+
+  function close() {
+    closed = true
+    clearInterval(timer)
+    for (const run of active.values()) run.finish('unresolved', 'line down')
+  }
+
+  function poll() {
+    if (closed) return false
+    // The peer's close frame can precede the TCP close event by several seconds.
+    if (!confirmed(connected, true)) {
+      close()
+      onDrop()
+      return false
+    }
+    const time = clock()
+    if (!Number.isSafeInteger(time) || !Number.isSafeInteger(last) || time < last || time - last > 5000) {
+      for (const run of active.values()) run.finish('unresolved', 'sleep')
+      close()
+      onDrop()
+      return false
+    }
+    last = time
+    for (const run of active.values()) {
+      if (!confirmed(stopped, false, run.agent)) run.finish('cancelled', 'stopped')
+      else if (time >= run.deadline) run.finish('unresolved', 'timeout')
+    }
+    return !closed
+  }
+
+  function clean(text) {
+    return typeof text === 'string' && text.length <= 4096 && text.trim().length > 0 &&
+      confirmed(safe, true, text) && confirmed(value => {
+        const verdict = checkObjectCoreContent(value)
+        return verdict.blocked === false && verdict.degraded === false
+      }, true, text)
+  }
+
+  function receive(frame) {
+    if (!poll() || !frame || Object.getPrototypeOf(frame) !== Object.prototype ||
+        Object.keys(frame).length !== 3 || !['agent', 'id', 'text'].every(k => Object.hasOwn(frame, k))) return false
+    const { agent, id, text } = frame
+    if (typeof agent !== 'string' || !allowed.has(agent) || typeof id !== 'string' || !uuid.test(id) || seen.has(id)) return false
+    // Bound the replay cache without forgetting any claim on a live line.
+    if (seen.size >= 4096) { close(); onDrop(); return false }
+    seen.add(id)
+    function refuse(reason) {
+      report({ id, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
+      return false
+    }
+    if (!clean(text)) return refuse('refused by filter')
+    if (!confirmed(signedIn, true, agent)) return refuse('signed out')
+    if (!confirmed(limited, false, agent)) return refuse('limited')
+    if (active.size >= maxRuns || !confirmed(loaded, false)) return refuse('host full')
+    if (!confirmed(stopped, false, agent)) return refuse('stopped')
+    let child
+    try { child = startStub() } catch { return refuse('did not start') }
+    const failed = () => finish('unresolved', 'did not start')
+    let output = ''
+    function finish(status, reason, answer) {
+      if (!active.delete(id)) return
+      // Node denies subprocesses in the stub, so the Windows group has exactly one process.
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        if (process.platform === 'win32') child.kill('SIGKILL')
+        else {
+          try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+        }
+      }
+      report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
+    }
+    active.set(id, { agent, deadline: last + timeoutMs, finish })
+    child.once('error', failed)
+    child.stdin.on('error', failed)
+    child.stdout.on('error', failed)
+    child.once('spawn', () => {
+      if (!poll() || !active.has(id)) return
+      report({ id, status: 'started' })
+      if (active.has(id)) child.stdin.end(text)
+    })
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      output += chunk
+      if (output.length > 8192) failed()
+    })
+    child.once('close', code => {
+      if (!poll() || !active.has(id)) return
+      if (code !== 0) return failed()
+      let result
+      try { result = JSON.parse(output) } catch { return failed() }
+      if (!Array.isArray(result?.tools) || result.tools.length) return failed()
+      if (!clean(result.text)) return finish('unresolved', 'refused by filter')
+      if (poll()) finish('answered', null, result.text)
+    })
+    return true
+  }
+  return { receive, close }
+}
+
+// dial resolves only once the exchange has accepted the version and the socket is open.
+export function runLine({ dial, dialTimeoutMs = 5000, ...options }) {
+  if (typeof dial !== 'function' || !Number.isSafeInteger(dialTimeoutMs) ||
+      dialTimeoutMs < 1 || dialTimeoutMs > 60000) throw Error('invalid dial configuration')
+  let retry, socket, host, controller, ended = false, delay = 100
+  function drop() {
+    const old = socket
+    socket = null
+    controller?.abort()
+    host?.close()
+    try { old?.close() } catch {}
+    if (!ended && !retry) {
+      retry = setTimeout(connect, delay)
+      delay = Math.min(10000, delay * 2)
+    }
+  }
+  async function connect() {
+    retry = null
+    controller = new AbortController()
+    const { signal } = controller
+    const timeout = setTimeout(drop, dialTimeoutMs)
+    signal.addEventListener('abort', () => clearTimeout(timeout), { once: true })
+    try {
+      const ws = await dial({ version: 1, signal })
+      clearTimeout(timeout)
+      if (signal.aborted) return ws.close()
+      socket = ws
+      host = createHost({
+        ...options, onDrop: drop, connected: () => ws === socket && ws.readyState === 1,
+        send: frame => ws.send(JSON.stringify(frame)),
+      })
+      for (const type of ['error', 'close']) ws.addEventListener(type, () => { if (ws === socket) drop() })
+      ws.addEventListener('message', ({ data }) => {
+        if (ws !== socket) return
+        if (typeof data !== 'string' || data.length > 32768) return drop()
+        try { host.receive(JSON.parse(data)) } catch { drop() }
+      })
+      delay = 100
+    } catch { if (!signal.aborted) drop() }
+  }
+  connect()
+  return { close() { ended = true; clearTimeout(retry); drop() } }
+}
