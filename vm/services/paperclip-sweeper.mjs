@@ -1405,6 +1405,21 @@ function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
  *           activeRunIssuesByAgent, latestRunByAgent, previousReviewer, reason, attempt, maxAttempts }
  * Throws Error('estop_active' | 'writer credential required' | ...) when a needed write cannot be made.
  */
+async function flagReviewCommentFailure({ call, route, estopFile, issue, fallbackLabels = {} }) {
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const reread = await call('GET', route).catch(() => null);
+  const fresh = reread?.json?.issue ?? reread?.json;
+  const labels = (reread?.statusCode === 200 && fresh?.kvLabels && typeof fresh.kvLabels === 'object')
+    ? fresh.kvLabels
+    : (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : fallbackLabels);
+  if (String(labels?.needs ?? '').toLowerCase() === 'josh') return;
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const flagged = await call('PATCH', route, { kvLabels: { ...labels, needs: 'josh' } }).catch(() => null);
+  if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
+    throw new Error(flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed');
+  }
+}
+
 export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const { call, state, nowMs, dryRun = false, writerKey, estopFile, agentsById = new Map(),
     runsForIssue = [], activeRunIssuesByAgent = new Map(), latestRunByAgent = new Map(),
@@ -1415,6 +1430,12 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const existing = ask && ask.agentId === reviewer.id ? ask : null;
 
   if (existing) {
+    // A missed review-request comment is flagged needs=josh. If that PATCH failed, retry it on later sweeps.
+    if (!dryRun && entry.commentFailed && !entry.commentFlagged) {
+      if (!writerKey) throw new Error('writer credential required');
+      await flagReviewCommentFailure({ call, route: `/api/issues/${encodeURIComponent(issue.id)}`, estopFile, issue });
+      entry.commentFlagged = true;
+    }
     const comments = deps.comments ?? null;
     const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
       runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
@@ -1467,9 +1488,36 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const body = previousReviewer
     ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
     : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
-  if (readEstop(estopFile).active) throw new Error('estop_active');
-  const posted = await call('POST', `${route}/comments`, { body: `${body}${prLink ? ` PR: ${prLink}` : ''}` }).catch(() => null);
-  if (!posted || posted.statusCode < 200 || posted.statusCode >= 300) entry.commentFailed = nowMs;
+  const noteMissedComment = () => {
+    // Assignment is already recorded; keep the miss so a later sweep can flag once writes are allowed.
+    entry.commentFailed = nowMs;
+    delete entry.commentFlagged;
+  };
+  if (readEstop(estopFile).active) {
+    noteMissedComment();
+    throw new Error('estop_active');
+  }
+  const commentBody = `${body}${prLink ? ` PR: ${prLink}` : ''}`;
+  const commentPosted = (res) => Boolean(res && res.statusCode >= 200 && res.statusCode < 300);
+  const postReviewComment = () => call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
+  let posted = await postReviewComment();
+  if (!commentPosted(posted)) {
+    // One retry: a transient comment POST must not leave the reviewer unnotified.
+    if (readEstop(estopFile).active) {
+      noteMissedComment();
+      throw new Error('estop_active');
+    }
+    posted = await postReviewComment();
+  }
+  if (commentPosted(posted)) {
+    delete entry.commentFailed;
+    delete entry.commentFlagged;
+    return 'pending';
+  }
+  noteMissedComment(); // a new missed request needs its own flag delivery
+  // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
+  await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
+  entry.commentFlagged = true;
   return 'pending';
 }
 
@@ -1530,12 +1578,30 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       }
       const shared = { call, state, nowMs, dryRun: dry, writerKey, estopFile, agentsById, latestRunByAgent, activeRunIssuesByAgent,
         runsForIssue: runHistoryByIssue.get(issue.id) ?? [] };
+      const noteCommentFailure = () => {
+        // askReviewer keeps its fixed return values; a failed comment is recorded on the entry and read here.
+        if (!dry && entry.commentFailed === nowMs) {
+          rr.failures.push({ issueId: issue.id, identifier, reason: 'comment request failed' });
+        }
+      };
+      const noteAskFailure = (error) => {
+        const why = String(error?.message || error).slice(0, 80);
+        rr.failures.push({ issueId: issue.id, identifier, reason: why });
+        if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+      };
       let outcome = 'no_reviewer';
       if (current && authors.has(current.id)) outcome = 'reviewer_is_author';
       else if (current && (dry ? entry.asked.at(-1)?.agentId === current.id : true)) {
         const cRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
         const comments = cRes?.statusCode === 200 ? (Array.isArray(cRes.json) ? cRes.json : Array.isArray(cRes.json?.comments) ? cRes.json.comments : null) : null;
-        outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+        try {
+          outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+          noteCommentFailure();
+        } catch (error) {
+          // A failed flag retry must stay on this issue; ESTOP and auth failures still halt the pass.
+          noteAskFailure(error);
+          continue;
+        }
       } else if (current) outcome = 'pending'; // dry run on a reviewer with no ask on record yet
       if (outcome === 'accepted') { if (!dry) entry.acceptedBy = current.id; rr.accepted.push(identifier); continue; }
       if (outcome === 'pending') { rr.pending.push(identifier); continue; }
@@ -1556,13 +1622,15 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       for (const candidate of candidates) {
         if (!dry && asks >= REVIEW_MAX_ASKS_PER_SWEEP) { rr.skipped.push({ issueId: issue.id, reason: 'ask_cap_reached' }); placed = true; break; }
         let result;
+        const askedBefore = entry.asked.length;
         try {
           result = await askReviewer({ reviewer: candidate, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
             previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+          noteCommentFailure();
         } catch (error) {
-          const why = String(error?.message || error).slice(0, 80);
-          rr.failures.push({ issueId: issue.id, identifier, reason: why });
-          if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+          noteAskFailure(error);
+          // Assignment can finish before the comment or flag write fails; still count it toward the sweep cap.
+          if (!dry && entry.asked.length > askedBefore) asks += 1;
           placed = true;
           break;
         }
