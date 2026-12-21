@@ -55,6 +55,12 @@ function Get-TrialExec([int]$Number,[string[]]$Ids) {
     New-ScheduledTaskAction -Execute $ProbeNode -Argument $cmd.Substring($ProbeNode.Length + 3) -WorkingDirectory $TrialRoot
 }
 
+function Set-ProbePriority($Settings) {
+    # Diagnostic only. Normal Windows priority avoids starving the one-minute proof.
+    if ($Settings.Priority -notin 6,7) { throw 'Unexpected probe priority' }
+    $Settings.Priority = 6
+}
+
 function Install-TrialProbe {
     if ((Get-FileHash -LiteralPath $ProbeNode).Hash -ne '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237') { throw 'Unexpected Node runtime' }
     if (!(Test-Path -LiteralPath $ProbePath)) {
@@ -192,11 +198,13 @@ if ($Mode -eq 'Resume') {
     Install-TrialProbe
     try {
         foreach ($i in 0..2) {
-            if (!(Test-CurrentAction $tasks[$i] $i $ids)) {
-                Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i] -Action (Get-TrialExec $i $ids) | Out-Null
+            $settings = $tasks[$i].Settings
+            if (!(Test-CurrentAction $tasks[$i] $i $ids) -or $settings.Priority -ne 6) {
+                Set-ProbePriority $settings
+                Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i] -Action (Get-TrialExec $i $ids) -Settings $settings | Out-Null
             }
             $owned = Get-TrialTask $i $ids
-            if (!$owned -or !(Test-CurrentAction $owned $i $ids)) { throw 'Incorrect probe' }
+            if (!$owned -or $owned.Settings.Priority -ne 6 -or !(Test-CurrentAction $owned $i $ids)) { throw 'Incorrect probe' }
             Enable-ScheduledTask -InputObject $owned | Out-Null
         }
         Confirm-TrialProof $ids
@@ -228,6 +236,7 @@ try {
         $act = Get-TrialExec $i $ids
         $who = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited -ProcessTokenSidType Unrestricted
         $opt = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Set-ProbePriority $opt
         $task = New-ScheduledTask -Description $TrialTag -Action $act -Principal $who -Settings $opt
         $null = Register-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i] -InputObject $task
         $created += $i

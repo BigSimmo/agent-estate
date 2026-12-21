@@ -3,6 +3,14 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\switchboard-isolation.ps1"
 function Assert-TrialTest($test, $message) { if (!$test) { throw $message } }
 $ids = @(Get-TrialSids)
+foreach ($priority in 7,6) {
+    $s = @{Priority=$priority;ExecutionTimeLimit='PT1M'}
+    Set-ProbePriority $s
+    Assert-TrialTest ($s.Priority -eq 6 -and $s.ExecutionTimeLimit -eq 'PT1M') 'Unexpected diagnostic settings'
+}
+$rejected = $false
+try { Set-ProbePriority @{Priority=2} } catch { $rejected = $true }
+Assert-TrialTest $rejected 'Unexpected elevated priority accepted'
 Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.mjs").Hash -ceq $ProbeDigest) 'Unpinned source'
 $good = New-TrialAcl -Reader $ids[0]
 $expected = $good.GetSecurityDescriptorSddlForm('Owner,Access')
