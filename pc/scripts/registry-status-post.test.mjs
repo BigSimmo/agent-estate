@@ -236,20 +236,23 @@ describe('CLI', () => {
     assert.equal(fetched, 0);
   });
 
-  test('401 is not retried; 503 is retried once', async () => {
-    let calls401 = 0;
-    const denied = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
-      fetchImpl: async () => { calls401 += 1; return { ok: false, status: 401, body: null }; },
-    });
-    assert.equal(denied.attempts, 1);
-    assert.equal(calls401, 1);
-
-    let calls503 = 0;
-    const busy = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
-      fetchImpl: async () => { calls503 += 1; return { ok: false, status: 503, body: null }; },
-    });
-    assert.equal(busy.attempts, 2);
-    assert.equal(calls503, 2);
+  test('401/403 are not retried; 408/429/5xx are retried once', async () => {
+    for (const status of [401, 403]) {
+      let calls = 0;
+      const denied = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
+        fetchImpl: async () => { calls += 1; return { ok: false, status, body: null }; },
+      });
+      assert.equal(denied.attempts, 1, `status ${status}`);
+      assert.equal(calls, 1, `status ${status}`);
+    }
+    for (const status of [408, 429, 503]) {
+      let calls = 0;
+      const busy = await sendBody(DEFAULT_URL, { ok: true }, TOKEN, {
+        fetchImpl: async () => { calls += 1; return { ok: false, status, body: null }; },
+      });
+      assert.equal(busy.attempts, 2, `status ${status}`);
+      assert.equal(calls, 2, `status ${status}`);
+    }
   });
 
   test('non-approved URL is refused before the bearer is read or attached', async () => {
