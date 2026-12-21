@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   agySessionFromArgs, agySessionFromRun, claudeSessionFromArgs, codexSessionId, readAgyLogText, readAgyUsage,
-  readClaudeUsage, readCodexUsage, readLines, reportRunUsage,
+  MAX_FILE_BYTES, readClaudeUsage, readCodexUsage, readLines, reportRunUsage, snapshotAgyLog,
 } from "./run-usage.mjs";
 
 const START = Date.parse("2026-12-19T10:00:00Z");
@@ -520,23 +520,57 @@ test("Antigravity: CRLF files, case-insensitive session dedupe, missing step_ind
   assert.deepEqual(posted, ["gemini-4-neon-high"]);
 });
 
-test("Antigravity: readAgyLogText respects startOffset, recovers on truncation, and scans oversized logs for late subagents", (t) => {
+test("Antigravity: a rewritten caller log still identifies the launched session", (t) => {
   const f = fixture();
   t.after(f.done);
   const logFile = path.join(f.home, "caller.log");
+  const prior = `I1220 15:00:00.000000 1 session.go:221] Print mode: conversation=${PEER_SESSION}\n`;
+  const current = `I1220 16:00:00.000000 1 session.go:221] Print mode: conversation=${SESSION}\n`;
+  writeFileSync(logFile, prior);
+  const before = snapshotAgyLog(logFile);
+
+  writeFileSync(logFile, current + "longer replacement\n");
+
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, SESSION);
+
+  writeFileSync(logFile, "new header\n" + prior + "current diagnostics only\n");
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, undefined);
+
+  const created = `I1220 16:00:00.000000 1 session.go:221] Created conversation ${SESSION}\n`;
+  writeFileSync(logFile, "new header\n" + prior + created);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, SESSION);
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before, maxBytes: 100 }) }).sessionId, SESSION);
+
+  writeFileSync(logFile, "new header\n" + prior + prior.replace("15:00:00", "16:00:00"));
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, PEER_SESSION);
+});
+
+test("Antigravity: caller log snapshots isolate appended metadata and recover after truncation", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const logFile = path.join(f.home, "caller.log");
+  const missing = snapshotAgyLog(logFile);
   const prior = `I1220 15:00:00.000000 1 session.go:221] Print mode: conversation=${PEER_SESSION}, sending message\n`;
   writeFileSync(logFile, prior);
-  const preSize = Buffer.byteLength(prior, "utf8");
-  // Nothing new appended: must not return stale prior session
-  assert.equal(readAgyLogText(logFile, { startOffset: preSize }), "");
-  // New run appended after preSize: returns only the new run
+  assert.equal(readAgyLogText(logFile, { before: missing }), prior);
+  const before = snapshotAgyLog(logFile);
+  assert.equal(readAgyLogText(logFile, { before }), "");
   const current = `I1220 16:00:00.000000 1 session.go:221] Print mode: conversation=${SESSION}, sending message\n`;
   writeFileSync(logFile, prior + current);
-  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { startOffset: preSize }) }).sessionId, SESSION);
-  // Truncated/recreated file (size < preSize): reads from offset 0
+  assert.equal(readAgyLogText(logFile, { before }), current);
   writeFileSync(logFile, `I1220 16:01:00.000000 1 session.go:221] Print mode: conversation=${SESSION}\n`);
-  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { startOffset: preSize + 500 }) }).sessionId, SESSION);
-  // Oversized log (> maxBytes): chunked scan retains primary + late subagent metadata lines
+  assert.equal(agySessionFromRun({ logText: readAgyLogText(logFile, { before }) }).sessionId, SESSION);
+
+  truncateSync(logFile, MAX_FILE_BYTES + 1);
+  const oversized = snapshotAgyLog(logFile);
+  assert.equal(oversized, null);
+  assert.equal(readAgyLogText(logFile, { before: oversized }), "");
+});
+
+test("Antigravity: oversized fresh logs retain primary and late subagent metadata", (t) => {
+  const f = fixture();
+  t.after(f.done);
+  const logFile = path.join(f.home, "fresh.log");
   const filler = "I1220 16:02:00.000000 1 noise.go:1] " + "x".repeat(200) + "\n";
   const big = [
     `I1220 16:01:00.000000 1 session.go:221] Print mode: conversation=${SESSION}, sending message\n`,

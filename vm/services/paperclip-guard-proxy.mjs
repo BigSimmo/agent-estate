@@ -258,11 +258,14 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   } catch {
     return ctx;
   }
-  if (res.statusCode === 200 && Array.isArray(res.json)) ctx.children = res.json;
+  if (res.statusCode === 200 && Array.isArray(res.json) && res.json.every(
+    (child) => typeof child?.id === 'string' && child.id.trim() &&
+      typeof child.status === 'string' && child.status.trim(),
+  )) ctx.children = res.json;
   return ctx;
 }
 
-function checkIssueWideProofAndChildren(context, requestBody, caller) {
+function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false } = {}) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
 
@@ -300,7 +303,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     if (res.forgedWebhookProof) sawForgedWebhook = true;
   }
 
-  if (!hasValidProof) {
+  if (!hasValidProof && (!allowMissingProof || sawForgedWebhook)) {
     return {
       ok: false,
       error: sawForgedWebhook ? 'forged_pr_merged_url_proof' : 'missing_issue_wide_proof',
@@ -318,7 +321,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     };
   }
   const openChildren = context.children.filter(
-    (ch) => ch && !['done', 'cancelled'].includes(String(ch.status || '').toLowerCase()),
+    (ch) => !['done', 'cancelled'].includes(ch.status.toLowerCase()),
   );
   if (openChildren.length > 0) {
     return {
@@ -833,7 +836,9 @@ export function createGuardProxyServer(userOptions = {}) {
           return null;
         } else {
           await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
-          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
+          // The shared board key also resolves to role=board. Only the configured owner's web session qualifies.
+          const allowMissingProof = caller.webSession === true && caller.userId === opts.boardUserId;
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
       }
