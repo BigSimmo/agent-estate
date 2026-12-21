@@ -99,7 +99,7 @@ function fakePaperclip({ short, base, agentRows, pauseStatus = 200 }) {
     calls.push({ method: init.method, path: u.pathname, body: init.body ? JSON.parse(init.body) : undefined });
     const reply = (status, json) => ({ status, json: async () => json });
     if (u.pathname.endsWith('/costs/by-agent')) {
-      const isShort = Date.parse(u.searchParams.get('to')) === NOW;
+      const isShort = Date.parse(u.searchParams.get('to')) - Date.parse(u.searchParams.get('from')) <= 2 * HOUR;
       return reply(200, isShort ? short : base);
     }
     if (u.pathname.endsWith('/agents')) return reply(200, agentRows);
@@ -175,4 +175,36 @@ test('runOnce under ESTOP makes no writes', async () => {
 test('runOnce fails loudly when the costs read fails', async () => {
   const fetcher = async () => ({ status: 401, json: async () => ({}) });
   await assert.rejects(runOnce({ env: ENV, fetcher, nowMs: NOW, estop: noEstop, stateFile: '/nonexistent/x.json' }), /costs read failed \(HTTP 401\)/);
+});
+
+test('a new agent gets the raised floor even when the global baseline is long', () => {
+  const young = new Map([[A, { id: A, name: 'codex', status: 'idle', createdAt: new Date(NOW - 3 * HOUR).toISOString() }]]);
+  const short = new Map([[A, use(30_000_000)]]);
+  assert.deepEqual(decide({ short, base: new Map(), baseHours: 167, agents: young, state: { trips: {} }, nowMs: NOW, cfg: cfg() }), []);
+  // A two-day-old agent's usual rate is spread over its own 47 hours, not the whole week.
+  const twoDays = new Map([[A, { id: A, name: 'codex', status: 'idle', createdAt: new Date(NOW - 48 * HOUR).toISOString() }]]);
+  const base = new Map([[A, use(10_000_000 * 47)]]);
+  assert.deepEqual(decide({ short, base, baseHours: 167, agents: twoDays, state: { trips: {} }, nowMs: NOW, cfg: cfg() }), []);
+});
+
+test('pause mode retries a capped or failed pause inside the cooldown without a second alert', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runaway-'));
+  const stateFile = join(dir, 's.json');
+  const env = { ...ENV, PAPERCLIP_RUNAWAY_STOP: 'pause' };
+  const failing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 503 });
+  assert.equal((await runOnce({ env, fetcher: failing.fetcher, nowMs: NOW, estop: noEstop, stateFile })).trips[0].action, 'pause_failed');
+  const stillFailing = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [], pauseStatus: 503 });
+  const r2 = await runOnce({ env, fetcher: stillFailing.fetcher, nowMs: NOW + 5 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r2.trips[0].alert, 'already sent');
+  assert.equal(stillFailing.calls.filter((c) => c.path.endsWith('/issues')).length, 0);
+  const works = fakePaperclip({ short: [{ agentId: A, inputTokens: 90_000_000 }], base: [], agentRows: [] });
+  const r3 = await runOnce({ env, fetcher: works.fetcher, nowMs: NOW + 10 * 60_000, estop: noEstop, stateFile });
+  assert.equal(r3.trips[0].action, 'paused');
+  assert.equal(works.calls.filter((c) => c.path.endsWith('/issues')).length, 1);
+  // Report mode never retries inside the cooldown.
+
+  const s = { trips: { [B]: { at: new Date(NOW).toISOString(), action: 'pause_failed' } } };
+  assert.deepEqual(decide({ short: new Map([[B, use(90_000_000)]]), base: new Map(), baseHours: 167, agents, state: s,
+    nowMs: NOW + 60_000, cfg: cfg() }), []);
+
 });

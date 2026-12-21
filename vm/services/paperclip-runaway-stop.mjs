@@ -95,25 +95,34 @@ export function windows(nowMs, cfg) {
 // Pure decision. An agent trips only when the last window is above BOTH its absolute floor and
 // `multiple` times its usual rate. With under minBaselineHours of history only the floor applies,
 // scaled up by `multiple`, so a new agent is not paused on its first busy hour.
+// History is measured per agent: an agent created inside the baseline window only counts the hours since it existed.
+// In pause mode, an agent whose last trip was capped or failed is retried every pass (without a new alert).
+export const RETRY_ACTIONS = new Set(['pause_capped', 'pause_failed']);
 export function decide({ short, base, baseHours, agents, state, nowMs, cfg }) {
   const scale = cfg.windowMinutes / 60;
+  const shortStart = nowMs - cfg.windowMinutes * 60_000;
   const trips = [];
   for (const [id, use] of short) {
     const agent = agents.get(id) ?? { id, name: `agent ${id.slice(0, 8)}`, status: 'unknown' };
     const name = String(agent.name ?? '').slice(0, 60);
     if (cfg.exempt.has(id.toLowerCase()) || cfg.exempt.has(name.toLowerCase())) continue;
     const prior = base.get(id) ?? { tokens: 0, usd: 0 };
-    const enough = baseHours >= cfg.minBaselineHours;
-    const usualTokens = enough ? (prior.tokens / baseHours) * scale : 0;
-    const usualUsd = enough ? (prior.usd / baseHours) * scale : 0;
+    const created = Date.parse(agent.createdAt ?? '');
+    const hours = Number.isFinite(created) ? Math.max(0, Math.min(baseHours, (shortStart - created) / HOUR)) : baseHours;
+    const enough = hours >= cfg.minBaselineHours;
+    const usualTokens = enough ? (prior.tokens / hours) * scale : 0;
+    const usualUsd = enough ? (prior.usd / hours) * scale : 0;
     const floorTokens = cfg.floorTokens * scale * (enough ? 1 : cfg.multiple);
     const floorUsd = cfg.floorUsd * scale * (enough ? 1 : cfg.multiple);
     const tokenTrip = use.tokens >= floorTokens && use.tokens >= cfg.multiple * usualTokens;
     const usdTrip = use.usd >= floorUsd && use.usd >= cfg.multiple * usualUsd;
     if (!tokenTrip && !usdTrip) continue;
-    const last = Date.parse(state.trips?.[id]?.at ?? '');
-    if (Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR) continue;
-    trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd,
+    const prev = state.trips?.[id];
+    const last = Date.parse(prev?.at ?? '');
+    const cooling = Number.isFinite(last) && nowMs - last < cfg.cooldownHours * HOUR;
+    const retry = cooling && cfg.mode === 'pause' && RETRY_ACTIONS.has(prev?.action);
+    if (cooling && !retry) continue;
+    trips.push({ id, name, status: agent.status, tokens: use.tokens, usd: use.usd, retry,
       usualTokens: Math.round(usualTokens), usualUsd, enoughHistory: enough, by: tokenTrip ? 'tokens' : 'spend' });
   }
   return trips.sort((a, b) => b.tokens - a.tokens || b.usd - a.usd);
@@ -205,7 +214,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   const [short, base, agentsRes] = await Promise.all([read(w.short), read(w.base), call('GET', `${companyPath}/agents`)]);
   const agents = new Map();
   for (const a of rowsFrom(agentsRes.json) ?? []) {
-    if (typeof a?.id === 'string') agents.set(a.id, { id: a.id, name: a.name, status: a.status });
+    if (typeof a?.id === 'string') agents.set(a.id, { id: a.id, name: a.name, status: a.status, createdAt: a.createdAt });
   }
   const state = loadState(stateFile);
   const trips = decide({ short, base, baseHours: w.baseHours, agents, state, nowMs, cfg });
@@ -222,6 +231,12 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
         const r = await call('POST', `/api/agents/${encodeURIComponent(trip.id)}/pause`).catch(() => ({ status: 0 }));
         if (r.status >= 200 && r.status < 300) { action = 'paused'; paused += 1; } else action = 'pause_failed';
       }
+    }
+    // A retried pause that still did not land stays quiet: its alert already went out this cooldown.
+    if (trip.retry && action !== 'paused') {
+      result.trips.push({ agent: trip.name, tokens: trip.tokens, usualTokens: trip.usualTokens, action, alert: 'already sent' });
+      state.trips[trip.id] = { ...state.trips[trip.id], action };
+      continue;
     }
     const { title, description } = alertText(trip, action, cfg);
     const alert = await call('POST', `${companyPath}/issues`, {
