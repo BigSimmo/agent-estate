@@ -1558,7 +1558,13 @@ _CODE_ONLY_SENSITIVE_LABELS = frozenset((
     "bank", "banking", "pay", "payment", "payments", "paypal", "checkout", "health",
     "hospital", "clinic", "medicare", "mygov", "webmail", "mail", "1password", "ato", "centrelink",
 ))
-_CODE_ONLY_SENSITIVE_DOMAINS = ("health.wa.gov.au",)
+# Microsoft sign-in and work-content surfaces (work webmail, SharePoint): host or any subdomain.
+_CODE_ONLY_SENSITIVE_DOMAINS = (
+    "health.wa.gov.au",
+    "outlook.office.com", "outlook.office365.com", "login.microsoftonline.com", "login.live.com",
+    "account.microsoft.com", "portal.office.com", "sharepoint.com",
+    "login.microsoft.com", "login.windows.net", "myaccount.microsoft.com",
+)
 # Brand-style hosts: substring match on each host label (and hyphen token) for these stems.
 # "pay" is the exception: it only matches as a label prefix or suffix (paypal, applepay,
 # payments) so mid-word hits such as "display" are not refused.
