@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
@@ -15,7 +15,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { agySessionFromRun, readAgyLogText, reportRunUsage } from "./run-usage.mjs";
+import { agySessionFromRun, readAgyLogText, reportRunUsage, snapshotAgyLog } from "./run-usage.mjs";
 
 const AGY_CANDIDATES = [
   "C:\\Users\\joshs\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\agy.exe",
@@ -207,14 +207,7 @@ if (!isPaperclipMode) {
     const logFile = userLogFile
       ? path.resolve(brief.projectCwd || process.cwd(), userLogFile)
       : tempLogFile;
-    let preLogSize = 0;
-    if (userLogFile && logFile) {
-      try {
-        preLogSize = statSync(logFile).size;
-      } catch {
-        preLogSize = 0;
-      }
-    }
+    const before = userLogFile ? snapshotAgyLog(logFile) : undefined;
     const agyArgs = buildAgyArgs(prompt, forwardedArgs, tempLogFile || "");
     try {
       res = await execChecked({
@@ -225,7 +218,7 @@ if (!isPaperclipMode) {
         defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
       });
       agySession = agySessionFromRun({
-        logText: readAgyLogText(logFile, { startOffset: preLogSize }),
+        logText: readAgyLogText(logFile, { before }),
         stdout: res.stdout,
         args: agyArgs,
         ownLogFile: Boolean(tempLogFile),

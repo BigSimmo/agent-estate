@@ -3,6 +3,7 @@
 // started, then POST one cost event per model. Real money is measured separately by the spend meter, so
 // costCents is "0" and costStatus "unpriced". Fails open: nothing here may change an adapter's exit code or output.
 // Prompt and response text are not included in cost events or usage logs.
+import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -85,19 +86,38 @@ function parse(line) {
   }
 }
 
-export function readAgyLogText(file, opts = MAX_LOG_BYTES) {
-  if (!file) return "";
-  const maxBytes = typeof opts === "number" ? opts : (opts?.maxBytes ?? MAX_LOG_BYTES);
-  const startOffset = typeof opts === "object" && opts && Number.isFinite(opts.startOffset) && opts.startOffset > 0
-    ? Math.floor(opts.startOffset) : 0;
+function agyLogPrefixDigest(fd, size) {
+  const prefix = Buffer.alloc(size);
+  if (readSync(fd, prefix, 0, size, 0) !== size) throw new Error("Incomplete agy log prefix");
+  return createHash("sha256").update(prefix).digest("hex");
+}
+
+export function snapshotAgyLog(file) {
+  let fd;
+  try {
+    fd = openSync(file, "r");
+    const log = fstatSync(fd);
+    if (!log.isFile() || log.size > MAX_FILE_BYTES) return null;
+    return { size: log.size, digest: agyLogPrefixDigest(fd, log.size) };
+  } catch (error) {
+    return error.code === "ENOENT" ? undefined : null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function readAgyLogText(file, { before, maxBytes = MAX_LOG_BYTES } = {}) {
+  if (!file || before === null || maxBytes <= 0) return "";
   let fd;
   try {
     fd = openSync(file, "r");
     const size = fstatSync(fd).size;
-    // If agy truncated/recreated the log file, read from the start; otherwise read only bytes appended since startOffset.
-    const offset = size < startOffset ? 0 : startOffset;
+    // A caller log can be rewritten and grow beyond its old size. Only skip a verified prefix.
+    const prefixPreserved = before?.size > 0 && size >= before.size &&
+      agyLogPrefixDigest(fd, before.size) === before.digest;
+    const offset = prefixPreserved ? before.size : 0;
     const remaining = size - offset;
-    if (remaining <= 0 || maxBytes <= 0) return "";
+    if (remaining <= 0) return "";
     if (remaining <= maxBytes) {
       const buf = Buffer.alloc(remaining);
       readSync(fd, buf, 0, remaining, offset);
