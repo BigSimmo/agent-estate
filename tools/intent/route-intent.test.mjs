@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -15,6 +16,10 @@ const env = {
 const cli = fileURLToPath(new URL('./route-intent.mjs', import.meta.url));
 const ordinary = 'Research how Ward Flow displays synthetic referral records.';
 
+function digestFor(body) {
+  return createHash('sha256').update(JSON.stringify([body.title, body.description]), 'utf8').digest('hex');
+}
+
 function issueResponse(body, overrides = {}) {
   return Response.json({
     ...body,
@@ -23,6 +28,7 @@ function issueResponse(body, overrides = {}) {
     originKind: 'plain_english_intake',
     originId: body.requestId,
     originRunId: env.PAPERCLIP_RUN_ID,
+    intakeDigest: digestFor(body),
     visibility: 'private',
     status: 'backlog',
     parentId: null,
@@ -42,6 +48,7 @@ test('files private unassigned backlog in the registry project through the guard
     assert.equal(options.headers.Authorization, 'Bearer synthetic');
     assert.equal(options.headers['X-Paperclip-Run-Id'], env.PAPERCLIP_RUN_ID);
     const body = JSON.parse(options.body);
+    assert.equal(options.headers['X-Paperclip-Intake-Digest'], digestFor(body));
     assert.deepEqual(Object.keys(body).sort(), ['description', 'projectId', 'requestId', 'title']);
     assert.equal(body.projectId, '07976035-0a97-4810-87b0-881335717f2b');
     assert.equal(body.requestId, requestId);
@@ -144,7 +151,7 @@ test('reconciles a lost receipt through one authenticated GET and never creates 
     assert.ok(url.endsWith('/plain-english-intake/' + requestId + '?projectId=' + projectId));
     assert.equal(options.body, undefined);
     assert.equal(options.headers.Authorization, 'Bearer synthetic');
-    return issueResponse({ projectId, requestId });
+    return issueResponse({ projectId, requestId }, { intakeDigest: options.headers['X-Paperclip-Intake-Digest'] });
   };
   assert.equal((await routeIntent(ordinary, requestId, { env, fetchIssue })).outcome, 'filed');
   assert.deepEqual(methods, ['POST', 'GET']);
@@ -165,10 +172,39 @@ test('reconciliation requires matching origin, project and private unassigned ba
       env, reconcileOnly: true,
       fetchIssue(_url, options) {
         assert.equal(options.method, 'GET');
-        return issueResponse({ projectId, requestId }, overrides);
+        return issueResponse({ projectId, requestId }, { intakeDigest: options.headers['X-Paperclip-Intake-Digest'], ...overrides });
       },
     });
     assert.deepEqual(result, { outcome: 'unconfirmed', requestId });
+  }
+});
+
+test('an existing UUID with different text fails automatic and manual reconciliation', async () => {
+  const projectId = '07976035-0a97-4810-87b0-881335717f2b';
+  let originalDigest;
+  const filed = await routeIntent(ordinary, requestId, {
+    env,
+    fetchIssue(_url, options) {
+      originalDigest = options.headers['X-Paperclip-Intake-Digest'];
+      return issueResponse(JSON.parse(options.body));
+    },
+  });
+  assert.equal(filed.outcome, 'filed');
+
+  const changed = 'Research how Ward Flow displays synthetic discharge records.';
+  for (const reconcileOnly of [false, true]) {
+    const methods = [];
+    const result = await routeIntent(changed, requestId, {
+      env, reconcileOnly,
+      fetchIssue(_url, options) {
+        methods.push(options.method);
+        assert.notEqual(options.headers['X-Paperclip-Intake-Digest'], originalDigest);
+        if (options.method === 'POST') throw new Error('response lost');
+        return issueResponse({ projectId, requestId }, { intakeDigest: originalDigest });
+      },
+    });
+    assert.deepEqual(result, { outcome: 'unconfirmed', requestId });
+    assert.deepEqual(methods, reconcileOnly ? ['GET'] : ['POST', 'GET']);
   }
 });
 

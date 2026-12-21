@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { checkSecrets } from '../../vm/services/paperclip-phi.mjs';
@@ -60,18 +61,20 @@ export async function routeIntent(text, requestId, { env = process.env, fetchIss
     projectId,
     requestId: clientRequestId,
   };
+  const digest = createHash('sha256').update(JSON.stringify([body.title, body.description]), 'utf8').digest('hex');
   const unconfirmed = { outcome: 'unconfirmed', requestId: clientRequestId };
   const endpoint = GUARDED_API + '/companies/' + companyId + '/plain-english-intake';
   const headers = {
     Accept: 'application/json',
     Authorization: 'Bearer ' + apiKey,
     'X-Paperclip-Run-Id': runId,
+    'X-Paperclip-Intake-Digest': digest,
   };
   const receipt = (issue) => {
     if (!UUID.test(issue?.id ?? '') || issue.companyId !== companyId || issue.projectId !== projectId ||
         issue.originKind !== 'plain_english_intake' || issue.originId !== clientRequestId ||
         issue.originRunId !== runId || issue.visibility !== 'private' || issue.status !== 'backlog' ||
-        issue.parentId !== null || issue.assigneeAgentId !== null || issue.assigneeUserId !== null) return unconfirmed;
+        issue.intakeDigest !== digest || issue.parentId !== null || issue.assigneeAgentId !== null || issue.assigneeUserId !== null) return unconfirmed;
     return { outcome: 'filed', issueId: issue.id, project: projectKey, requestId: clientRequestId };
   };
   if (!reconcileOnly) {

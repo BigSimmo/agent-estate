@@ -11,6 +11,11 @@ Paperclip upstream listener is reachable only through those enforced routes.
   and retains the normal company and issue-create authorization. It creates
   a standalone private backlog issue with no assignees. The issue service
   checks the final values inside the transaction before inserting.
+  The client sends the lowercase hexadecimal SHA-256 of the UTF-8 bytes of
+  `JSON.stringify([title, description])` in `X-Paperclip-Intake-Digest`. Hash
+  the canonical title and description after the CLI formatting and mention
+  escaping. The native route recomputes the digest before creating and saves it
+  in the existing issue origin fingerprint.
 - The native `f103-intake:<request UUID>` idempotency key serializes creates.
   A repeat with the same actor, run, project and text returns the existing
   receipt only while its original private backlog state is intact. The origin
@@ -18,8 +23,10 @@ Paperclip upstream listener is reachable only through those enforced routes.
   key expires. The ordinary issue path cannot claim the reserved key.
 - `GET /api/companies/:companyId/plain-english-intake/:requestId?projectId=…`
   reuses authenticated company access and issue-read authorization and returns
-  only receipt metadata. It requires the same signed origin run and fails
-  closed for missing, inaccessible, changed or ambiguous state.
+  only receipt metadata, including the digest, with no title or description.
+  It requires the same signed origin run and digest. Both the saved fingerprint
+  and the persisted title and description must match it. Missing, inaccessible,
+  changed or ambiguous state yields no receipt.
 
 ## Verification before activation
 
