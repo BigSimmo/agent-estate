@@ -120,6 +120,8 @@ internal static class Reader
         env["USERPROFILE"] = env["HOME"] = env["APPDATA"] = env["LOCALAPPDATA"] = config;
         env["TEMP"] = env["TMP"] = env["OP_CONFIG_DIR"] = config;
         env["OP_LOAD_DESKTOP_APP_SETTINGS"] = "false";
+        env["OP_BIOMETRIC_UNLOCK_ENABLED"] = "false";
+        env["OP_CACHE"] = "false";
         env["OP_SERVICE_ACCOUNT_TOKEN"] = token;
         using (var process = new Process { StartInfo = start })
         {
@@ -138,10 +140,12 @@ internal static class Reader
         }
     }
 
-    internal static string Read(int n, string[] ids)
+    internal static string Read(int n, string[] ids, Action<int> progress = null)
     {
+        Action<int> stage = progress ?? delegate(int code) {};
         try
         {
+            stage(61);
             Require(n >= 0 && n < Roles.Length && ids != null && ids.Length == Roles.Length);
             string sid = ids[n], config = Path.Combine(Root, "op-" + n);
             using (var impersonation = WindowsIdentity.GetCurrent(true)) Require(impersonation == null);
@@ -151,26 +155,36 @@ internal static class Reader
                 Require(current.User.Value == Local && groups.Count(g => g.StartsWith("S-1-5-87-", StringComparison.Ordinal)) == 1 &&
                     groups.Contains(sid) && Probe.Identity(n, ids, current.User.Value, groups));
             }
+            stage(62);
             foreach (string ancestor in new[] { @"C:\", @"C:\Program Files" })
                 Require((File.GetAttributes(ancestor) & FileAttributes.ReparsePoint) == 0);
             Check(Root, Local, true);
             Check(Op, Local, false);
             Check(Bin(n), sid, false);
+            stage(63);
             Check(config, sid, true, true);
+            stage(64);
             Require(Probe.Rights(n, (i, access) => {
                 using (File.Open(Bin(i), FileMode.Open, access, FileShare.Read)) { }
             }));
             // Keep the checked executable open without write/delete sharing for both calls.
+            stage(65);
             using (var binary = File.Open(Op, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 using (var sha = SHA256.Create()) Require(Hex(sha.ComputeHash(binary)) == OpHash);
+                stage(66);
                 byte[] clear = ProtectedData.Unprotect(File.ReadAllBytes(Bin(n)), null, DataProtectionScope.LocalMachine);
                 try
                 {
+                    stage(67);
                     return Verify(n, Utf8.GetString(clear), (token, command) => {
+                        bool list = command == "vault list --format=json";
                         Check(config, sid, true, true);
+                        stage(list ? 68 : 71);
                         string result = Run(config, token, command);
+                        stage(list ? 69 : 72);
                         Check(config, sid, true, true);
+                        stage(list ? 70 : 73);
                         return result;
                     });
                 }

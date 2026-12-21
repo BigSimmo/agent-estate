@@ -1,0 +1,128 @@
+# Run one short read-only diagnostic per existing identity. No messages, schedules or token output.
+[CmdletBinding()]
+param([ValidateSet('Preview','Check','Restore')][string]$Operation='Preview')
+$ErrorActionPreference='Stop'
+function Install-VerifiedFile($Source,$Destination,$Digest) {
+    if (!(Test-Path -LiteralPath $Destination)) {
+        Assert-TrialPath $Source
+        $stream=[IO.File]::Open($Source,'Open','Read','Read')
+        try {
+            if ((Get-FileHash -LiteralPath $Source).Hash -cne $Digest) { throw 'Wrong source' }
+            New-ReaderFile $Destination (New-TrialAcl 'S-1-5-19') ([IO.File]::ReadAllBytes($Source))
+        } finally { $stream.Dispose() }
+    }
+    Assert-TrialPath $Destination
+    if (!(Test-TrialAcl (Get-Acl -LiteralPath $Destination) 'S-1-5-19') -or
+        (Get-FileHash -LiteralPath $Destination).Hash -cne $Digest) { throw 'Unexpected binary' }
+}
+function Get-ProofTask([int]$Number,[string]$ProbePath) {
+    $job=Get-TrialTask $Number $ids
+    if (!$job -or !(Test-CurrentAction $job $Number $ids)) {throw 'Unexpected task'}
+    return $job
+}
+function Get-ProofAction([int]$Number,[string]$ProbePath) {
+    Get-TrialExec $Number $ids
+}
+function Restore-Probe([int]$Number) {
+    $job=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
+    if ($job.Actions[0].Execute -ceq $ProbePath) {
+        if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') { throw 'Original task was not disabled' }
+        return
+    }
+    $owned=Get-ProofTask $Number $proofExe
+    Disable-ScheduledTask -InputObject $owned | Out-Null
+    if ($owned.State -eq 'Running') { Stop-ScheduledTask -InputObject $owned }
+    Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number] -Action (Get-ProofAction $Number $ProbePath) | Out-Null
+    Disable-ScheduledTask -InputObject (Get-ProofTask $Number $ProbePath) | Out-Null
+    if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') { throw 'Rollback not verified' }
+}
+function Invoke-OneProof([int]$Number) {
+    Assert-OwnerStopClear
+    if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') {throw 'Not idle'}
+    try {
+        Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number] -Action (Get-ProofAction $Number $proofExe) | Out-Null
+        $job=Get-ProofTask $Number $proofExe
+        $before=($job | Get-ScheduledTaskInfo).LastRunTime
+        Enable-ScheduledTask -InputObject $job | Out-Null
+        $job=Get-ProofTask $Number $proofExe
+        if ($job.State -ne 'Ready') {throw 'Not ready'}
+        Assert-OwnerStopClear
+        Start-ScheduledTask -InputObject $job
+        $end=[DateTime]::UtcNow.AddSeconds(75)
+        do {
+            Start-Sleep -Milliseconds 550
+            $now=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
+            $info=$now | Get-ScheduledTaskInfo
+            if ([DateTime]::UtcNow -gt $end) {throw 'Diagnostic timeout'}
+        } until ($info.LastRunTime -gt $before -and $now.State -eq 'Ready' -and $info.LastTaskResult -ne 267009)
+        if ($info.LastTaskResult -ne 0) {
+            if ($info.LastTaskResult -in (60..73)) {throw ('Proof status '+$info.LastTaskResult)}
+            throw 'Reader did not complete'
+        }
+    } finally { Restore-Probe $Number }
+}
+if ($MyInvocation.InvocationName -eq '.') {return}
+if ($Operation -eq 'Preview') { 'Preview only. No task or network operations.';return }
+if (![Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 40}
+$target='C:\Program Files\SwitchboardTrial\owner-v3'
+$pins=@{
+    'switchboard-isolation.ps1'='01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
+    'switchboard-store.ps1'='3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
+    'switchboard-owner.ps1'='25EAB82C33F13ABBD8AF89D8B442D0B599FC2960057850B6B7CDC283BD077B0E'
+    'switchboard-reader-config.ps1'='DBDBBD399061D88680855978CF7EB93B6D27937BDCB6579AEFF4741F6E06532A'
+    'hardstops.mjs'='AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
+    'protect-ward-flow.mjs'='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
+    'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
+}
+$held=@()
+$phase=41
+try {
+    foreach ($fileName in $pins.Keys) {
+        $location=if ($fileName -eq 'switchboard-reader-config.ps1') { $PSScriptRoot } else { $target }
+        $file=Join-Path $location $fileName
+        $held+=[IO.File]::Open($file,'Open','Read','Read')
+        if ((Get-FileHash -LiteralPath $file).Hash -cne $pins[$fileName]) {throw 'Dependency mismatch'}
+        if ($fileName -like '*.ps1') { . $file }
+    }
+    $ids=@(Get-TrialSids)
+    $proofExe="$TrialRoot\reader-diagnostic-v1.exe"
+    Assert-TrialFiles $ids
+    if ($Operation -eq 'Restore') {
+        foreach ($number in 0..2) { Restore-Probe $number }
+        Assert-ReaderSetup $ids
+        exit 0
+    }
+    $phase=42
+    Assert-ReaderSetup $ids
+    Assert-OwnerStopClear
+    foreach ($number in 0..2) {
+        $record="$TrialRoot\reader-$number.bin"
+        Assert-TrialPath $record
+        if (!(Test-TrialAcl (Get-Acl -LiteralPath $record) $ids[$number])) {throw 'Record ACL'}
+    }
+    $phase=43
+    Install-VerifiedFile "$TrialRoot\cli-v3\op.exe" "$TrialRoot\op.exe" '09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
+    Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\reader-diagnostic-v1.exe' $proofExe '8ACB257CE878FFEF5A635B034F1A79ADA376F7510132815613C442D3F3468BBC'
+    $phase=44
+    foreach ($number in 0..2) {
+        $config="$TrialRoot\op-$number"
+        $acl=New-ReaderConfigAcl $ids[$number]
+        if (!(Test-Path -LiteralPath $config)) { $null=[IO.Directory]::CreateDirectory($config,$acl) }
+        Assert-TrialPath $config
+        if ((Get-Acl -LiteralPath $config).GetSecurityDescriptorSddlForm('Owner,Access').Replace('D:PAI(', 'D:P(') -cne
+            $acl.GetSecurityDescriptorSddlForm('Owner,Access')) {throw 'Config ACL'}
+    }
+    foreach ($number in 0..2) {
+        $phase=50+$number
+        Invoke-OneProof $number
+    }
+    $phase=55
+    Assert-ReaderSetup $ids
+    exit 0
+} catch {
+    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-3])$') {exit (100*($number+1)+[int]$Matches[1])}
+    exit $phase
+} finally {
+    foreach ($holder in $held) { $holder.Dispose() }
+}
