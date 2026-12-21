@@ -1,0 +1,14 @@
+[Unit]
+Description=Private roster and pause socket for the Paperclip ESTOP relay
+
+[Socket]
+ListenStream=/run/paperclip-estop-relay.sock
+SocketUser=root
+SocketGroup=paperclip-estop-relay
+SocketMode=0660
+FileDescriptorName=paperclip-estop-relay
+Service=paperclip-guard-proxy.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

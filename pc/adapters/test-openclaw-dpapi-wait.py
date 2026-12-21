@@ -22,26 +22,51 @@ class FakeGW:
     uptime_in_health = False
     archived = set()
     sent_keys = []
+    send_attempts = []
+    admitted = set()
+    fail_send_ack = False
+    wait_response = None
+    history_session = None
+    history_active = False
+    history_at = None
 
     def __init__(self):
         self.red = lambda text: text
 
     def connect(self, _deadline):
+        payload = {}
         if FakeGW.uptime_ms is not None and not FakeGW.uptime_in_health:
-            return {"ok": True, "type": "res", "payload": {"type": "hello-ok", "snapshot": {"uptimeMs": FakeGW.uptime_ms}}}
-        return {"ok": True}
+            payload["snapshot"] = {"uptimeMs": FakeGW.uptime_ms}
+        if FakeGW.wait_response is not None:
+            payload["features"] = {"methods": ["agent.wait"]}
+        return {"ok": True, "type": "res", "payload": payload}
 
     def call(self, method, params, _deadline):
         if method == "chat.history":
-            return {"ok": True, "payload": {"messages": list(FakeGW.history[-params.get("limit", 50):])}}
+            history = FakeGW.history_at() if FakeGW.history_at else FakeGW.history
+            payload = {"messages": list(history[-params.get("limit", 50):])}
+            if FakeGW.history_session:
+                payload["sessionKey"] = FakeGW.history_session
+            if FakeGW.history_active:
+                payload["sessionInfo"] = {"hasActiveRun": True}
+            return {"ok": True, "payload": payload}
+        if method == "agent.wait" and FakeGW.wait_response is not None:
+            return {"ok": True, "payload": FakeGW.wait_response}
         if method in ("health", "status"):
             return {"ok": True, "payload": {"uptimeMs": FakeGW.uptime_ms}} if FakeGW.uptime_in_health and FakeGW.uptime_ms is not None else {"ok": True}
         if method == "chat.send":
+            FakeGW.send_attempts.append(params.copy())
             if params["sessionKey"] in FakeGW.archived:
                 return {"ok": False, "error": {"message": f"Session {params['sessionKey']} is archived. Restore it before starting new work."}}
-            FakeGW.sent.append(params["message"])
-            FakeGW.sent_keys.append(params["sessionKey"])
-            return {"ok": True}
+            run_id = params["idempotencyKey"]
+            if run_id not in FakeGW.admitted:
+                FakeGW.admitted.add(run_id)
+                FakeGW.sent.append(params["message"])
+                FakeGW.sent_keys.append(params["sessionKey"])
+                if FakeGW.fail_send_ack:
+                    FakeGW.fail_send_ack = False
+                    raise TimeoutError("synthetic lost send acknowledgement")
+            return {"ok": True, "payload": {"runId": run_id}}
         return {"ok": False}
 
     def close(self):
@@ -56,15 +81,19 @@ def load_module():
     return mod
 
 
-def run(mod, argv):
+def run(mod, argv, clock=None):
+    if clock is None:
+        clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
     out = io.BytesIO()
     fake_stdout = types.SimpleNamespace(buffer=out)
     with mock.patch.object(sys, "argv", ["x", *argv]), mock.patch.object(sys, "stdout", fake_stdout), \
-            mock.patch.object(mod.time, "sleep", lambda _s: None):
-        clock = iter(range(0, 10_000, 5))
-        with mock.patch.object(mod.time, "monotonic", lambda: next(clock)):
-            with self_raises() as ctx:
-                mod.main()
+            mock.patch.object(mod.time, "sleep", sleep), mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
+        with self_raises() as ctx:
+            mod.main()
     return ctx.code, json.loads(out.getvalue().decode().strip().splitlines()[-1])
 
 
@@ -107,6 +136,13 @@ class WaitModeTests(unittest.TestCase):
         FakeGW.uptime_in_health = False
         FakeGW.archived = set()
         FakeGW.sent_keys = []
+        FakeGW.send_attempts = []
+        FakeGW.admitted = set()
+        FakeGW.fail_send_ack = False
+        FakeGW.wait_response = None
+        FakeGW.history_session = None
+        FakeGW.history_active = False
+        FakeGW.history_at = None
 
     def test_send_tags_message_with_run_token_and_reports_it_when_pending(self):
         code, out = run(self.mod, ["send", "do the thing", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
@@ -115,6 +151,119 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(out["runToken"], "abc123")
         self.assertIn("[run:abc123]", FakeGW.sent[0])
 
+    def test_same_token_retry_deduplicates_lost_ack_and_new_run_has_new_key(self):
+        args = ["send", "synthetic work", "--session", "josa-1", "--token", "abc123", "--wait", "10"]
+        FakeGW.fail_send_ack = True
+        code, out = run(self.mod, args)
+        self.assertEqual(code, 1)
+        self.assertIn("lost send acknowledgement", out["error"])
+        code, out = run(self.mod, args)
+        self.assertEqual(code, 1)
+        self.assertTrue(out["pending"])
+        self.assertEqual(len(FakeGW.sent), 1)
+        first, retry = [params["idempotencyKey"] for params in FakeGW.send_attempts]
+        self.assertEqual(first, retry)
+        self.assertNotIn("abc123", first)
+
+        args[5] = "abc124"
+        run(self.mod, args)
+        self.assertEqual(len(FakeGW.sent), 2)
+        self.assertNotEqual(first, FakeGW.send_attempts[-1]["idempotencyKey"])
+
+    def test_retry_of_recorded_run_does_not_resend_after_chat_archives(self):
+        FakeGW.archived = {"agent:main:peer-josa-1"}
+        FakeGW.history = [user("[From x] [run:abc123] synthetic work", 1), assistant("Finished.", 1)]
+        code, out = run(self.mod, ["send", "synthetic work", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out["reply"], "Finished.")
+        self.assertEqual(FakeGW.send_attempts, [])
+
+    def test_terminal_match_returns_in_one_poll_and_legacy_waits_for_stability(self):
+        text = "Finished. STATUS: done"
+        FakeGW.history = [user("[From x] [run:abc123] task", 1), assistant(text, 1)]
+        args = ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"]
+        legacy_clock = [0.0]
+        self.assertEqual(run(self.mod, args, legacy_clock)[1]["reply"], text)
+        self.assertEqual(legacy_clock[0], 15)
+
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
+                                "status": "ok", "terminalReply": {"disposition": "visible", "text": text}}
+        fast_clock = [0.0]
+        self.assertEqual(run(self.mod, args, fast_clock)[1]["reply"], text)
+        self.assertEqual(fast_clock[0], 3)
+
+    def test_mismatched_terminal_reply_waits_for_late_history_commit(self):
+        args = ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"]
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
+                                "status": "ok", "terminalReply": {"disposition": "visible", "text": "Finished."}}
+        clock = [0.0]
+
+        def history():
+            reply = assistant("Progress update.", 1) if clock[0] < 21 else assistant("Finished.", 2)
+            return [user("[run:abc123] task", 1), reply]
+
+        FakeGW.history_at = history
+        self.assertEqual(run(self.mod, args, clock)[1]["reply"], "Finished.")
+        self.assertEqual(clock[0], 21)
+
+    def test_truncated_terminal_preview_uses_legacy_stability(self):
+        text = "x" * 5000
+        FakeGW.history = [user("[run:abc123] task", 1), assistant(text, 1)]
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"), "status": "ok",
+                                "terminalReply": {"disposition": "visible", "text": text[:4095] + "…"}}
+        clock = [0.0]
+        _, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"], clock)
+        self.assertEqual(out["reply"], text)
+        self.assertEqual(clock[0], 15)
+
+    def test_truncated_preview_never_accepts_stale_progress_or_the_preview_itself(self):
+        text = "x" * 5000
+        preview = text[:4095] + "…"
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"), "status": "ok",
+                                "terminalReply": {"disposition": "visible", "text": preview}}
+        clock = [0.0]
+
+        def history():
+            reply = "Progress update." if clock[0] < 21 else preview if clock[0] < 42 else text
+            return [user("[run:abc123] task", 1), assistant(reply, 1)]
+
+        FakeGW.history_at = history
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"], clock)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["reply"], text)
+        self.assertEqual(clock[0], 54)
+
+    def test_terminal_error_does_not_emit_old_progress_as_done(self):
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("Progress update.", 1)]
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
+                                "status": "error"}
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["gatewayError"])
+        self.assertEqual(out["status"], "blocked")
+        self.assertNotIn("reply", out)
+
+    def test_fast_path_checks_for_a_new_prompt_after_terminal_confirmation(self):
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
+                                "status": "ok", "terminalReply": {"disposition": "visible", "text": "Finished."}}
+        first = [user("[run:abc123] task", 1), assistant("Finished.", 1)]
+        FakeGW.history_at = mock.Mock(side_effect=[first] + [first + [user("[run:other] newer", 2)]] * 10)
+        _, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "21"])
+        self.assertTrue(out["pending"])
+        self.assertNotIn("lastSig", out)
+
+    def test_active_yielded_wrong_session_and_unowned_replies_stay_pending(self):
+        args = ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "21"]
+        FakeGW.history = [user("[run:abc123] task", 1), assistant("Finished.", 1)]
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
+                                "status": "ok", "terminalReply": {"disposition": "visible", "text": "Finished."}}
+        for changed in ({"history_active": True}, {"history_session": "agent:main:peer-other"},
+                        {"history": [user("[run:other] quoted [run:abc123]", 1), assistant("Finished.", 1)]},
+                        {"wait_response": {**FakeGW.wait_response, "yielded": True}},
+                        {"wait_response": {**FakeGW.wait_response, "runId": "unrelated-run"}}):
+            with self.subTest(changed=changed), mock.patch.multiple(FakeGW, **changed):
+                self.assertTrue(run(self.mod, args)[1]["pending"])
+
     def test_send_moves_to_follow_on_chat_when_task_chat_is_archived(self):
         FakeGW.archived = {"agent:main:peer-josa-9"}
         code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "t1", "--wait", "10"])
@@ -122,6 +271,9 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["pending"])
         self.assertEqual(out["sessionKey"], "agent:main:peer-josa-9-r2")
         self.assertEqual(FakeGW.sent_keys, ["agent:main:peer-josa-9-r2"])
+        keys = [params["idempotencyKey"] for params in FakeGW.send_attempts]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 2)
 
     def test_send_skips_several_archived_follow_on_chats(self):
         FakeGW.archived = {"agent:main:peer-josa-9", "agent:main:peer-josa-9-r2", "agent:main:peer-josa-9-r3"}

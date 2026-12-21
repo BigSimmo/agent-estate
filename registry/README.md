@@ -4,6 +4,50 @@ This is the GitHub inventory for the central hub (JOSA-930). Each JSON file in a
 
 Run from the repository root with Python 3.10 or later. For fingerprints, point at a clean checkout of the exact published ai-rules revision.
 
+### Paperclip expiry nudges
+
+The weekly registry report remains a simulation. For live operations, use one
+private SQLite journal shared by all invocations on the same operator host.
+Set `PAPERCLIP_COMPANY_ID` and supply `PAPERCLIP_API_KEY` in the environment.
+Use a Paperclip agent credential with permission to create issues and assign the
+selected agent, or an authorized board credential. The guard proxy's
+`paperclip-automation` credential has read access here and refuses issue creation.
+Keep the journal outside the checkout and back it up with the operator's private state.
+
+Use today's Perth date for `DATE` and an absolute private path for `JOURNAL`.
+Preview the exact key before applying. For a write, enable
+`PAPERCLIP_REGISTRY_NUDGE_LIVE=1` in the operator's environment.
+
+```sh
+python -B registry/nudge.py --as-of DATE --journal JOURNAL
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY --to AGENT
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --undo KEY
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --reconcile KEY
+```
+
+- Apply creates one low-priority backlog task assigned to the registered owner.
+  This puts the nudge on their Paperclip board without starting a worker.
+- A confirmed nudge becomes eligible for reassignment after seven days. `--to`
+  selects a different registry agent in the same company. `--undo` restores the
+  previous agent of a confirmed reassignment if its native receipt and resulting
+  revision still match. Both operations require the [Paperclip overlay](../vm/proposals/f80-nudge/README.md)
+  and a native creation receipt. Older servers can still create backlog nudges.
+  Those nudges are ineligible for assignment through this command. The issue stays in backlog and
+  the operation leaves execution and wake requests untouched.
+- The journal records intent before writing, the returned issue ID before
+  confirmation, and the time of verification. A definite refusal is retained in
+  the audit history and the same key can be retried. An uncertain result appears
+  under `pending` and blocks further writes for that key. Use `--reconcile KEY`
+  to verify a recorded create response or to fetch an assignment receipt. A known
+  commit closes even if the issue has since changed or current readback is unavailable.
+  The journal reports `currentState` and disables assignment or inverse undo from
+  an overwritten or unverified revision. If a create response was lost or matched a
+  different issue by title, inspect the task and activity
+  with the board operator. Keep using the original journal, including after a
+  refusal or lost response. Paperclip retains create idempotency keys for seven
+  days, and the journal is the long-term record.
+
 | Command | Output |
 | --- | --- |
 | `python registry/build.py dashboard` | Inventory for the authenticated Hub. Each category has item IDs and names. Mailbox visibility is enforced here. |

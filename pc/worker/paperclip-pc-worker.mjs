@@ -1432,6 +1432,7 @@ export class PaperclipPcWorker {
 // One shared sample across polling loops. Never spawn a process for telemetry.
 const PRESSURE_SAMPLE_MS = 5000;
 const PRESSURE_STALE_MS = 60000;
+const PRESSURE_SAMPLE_FAILURE_MS = 15_000;
 
 function sampleWorkerLoad() {
   let total = 0, idle = 0;
@@ -1443,24 +1444,42 @@ function sampleWorkerLoad() {
   return { total, idle, cores: cpus.length, free: os.freemem() };
 }
 
-export function createPressureCheck(read = sampleWorkerLoad, clock = () => performance.now()) {
-  let last, at = -Infinity, hot = 0, cool = 0, limited = false;
+export function createPressureCheck(read = sampleWorkerLoad, clock = () => performance.now(), log = () => {}) {
+  let last, at, failedAt, hot = 0, cool = 0, limited = false;
+  const isLimited = (now) => failedAt === undefined ? limited : now - failedAt < PRESSURE_SAMPLE_FAILURE_MS;
   const check = () => {
     const now = clock();
-    if (now - at < PRESSURE_SAMPLE_MS) return limited;
-    const gap = now - at;
+    const gap = at === undefined ? 0 : now - at;
+    if (at !== undefined && gap < PRESSURE_SAMPLE_MS) return isLimited(now);
     at = now;
-    let next;
-    try { next = read(); } catch { next = null; }
+    let next, reason;
+    try { next = read(); } catch { reason = "read failed"; }
     const old = last;
+    if (!Number.isInteger(next?.cores) || next.cores < 1 ||
+        !Number.isFinite(next.total) || !Number.isFinite(next.idle) ||
+        !Number.isFinite(next.free) || next.free < 0) {
+      reason ??= "invalid metrics";
+      next = undefined;
+    }
     last = next;
     const elapsed = next?.total - old?.total;
     const idle = next?.idle - old?.idle;
-    if (gap > PRESSURE_STALE_MS || !next?.cores || next.cores !== old?.cores ||
-        !(elapsed > 0 && idle >= 0 && idle <= elapsed) || !Number.isFinite(next.free) || next.free < 0) {
-      hot = cool = 0;
-      return limited = false;
+    if (!reason && gap > PRESSURE_STALE_MS) reason = "stale sample";
+    if (!reason && old && next.cores !== old.cores) reason = "core count changed";
+    if (!reason && old && !(Number.isFinite(elapsed) && elapsed > 0 && idle >= 0 && idle <= elapsed)) {
+      reason = "invalid CPU delta";
     }
+    if (reason) {
+      hot = cool = 0;
+      if (failedAt === undefined) {
+        failedAt = now;
+        log(`[pc-worker] Pressure sampling ${reason}; deferring extra claims for up to ${PRESSURE_SAMPLE_FAILURE_MS / 1000}s`);
+      }
+      return isLimited(now);
+    }
+    if (!old) return isLimited(now); // A baseline alone cannot establish valid load.
+    if (failedAt !== undefined && !isLimited(now)) limited = false;
+    failedAt = undefined;
     const busy = 1 - idle / elapsed;
     const gib = next.free / 2 ** 30;
     hot = busy >= 0.95 || gib < 1 ? hot + 1 : 0;
@@ -1469,9 +1488,8 @@ export function createPressureCheck(read = sampleWorkerLoad, clock = () => perfo
     if (cool >= 2) limited = false;
     return limited;
   };
-  // Claim decisions must read this. Sampling from a slot that just finished a long
-  // lease sees a gap over PRESSURE_STALE_MS and would clear the limit.
-  check.limited = () => limited;
+  // Claim decisions read the shared state without sampling from individual slots.
+  check.limited = () => isLimited(clock());
   return check;
 }
 
@@ -1571,7 +1589,7 @@ async function main() {
   // Continuous poll loops. 12 Dec 2026: several slots, so one long run (up to 30 min) no longer
   // holds every other PC agent's task in the queue. PAPERCLIP_PC_WORKER_SLOTS=1 restores the old serial worker.
   const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_PC_WORKER_SLOTS) || 4));
-  const underPressure = createPressureCheck();
+  const underPressure = createPressureCheck(undefined, undefined, (message) => worker.logFn(message));
   // PAPERCLIP_PC_WORKER_CLOUD_SLOTS=0 is the one-step undo for the cloud lane.
   const rawCloud = Number(process.env.PAPERCLIP_PC_WORKER_CLOUD_SLOTS ?? 1);
   const cloudSlots = Number.isFinite(rawCloud) ? Math.max(0, Math.min(4, Math.trunc(rawCloud))) : 1;

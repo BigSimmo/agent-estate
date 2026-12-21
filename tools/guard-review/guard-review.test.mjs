@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -419,4 +419,80 @@ test('cloud intake is top level; a truncated newest marker (no closing delimiter
   const tail = { ...codexState(), body: codexState().body + '\n<!-- codex-review-state:v1 {"code_review"' };
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, tail], reviews: [], config }).state, 'failure');
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [SELF, codexState()], reviews: [], config }).state, 'success');
+});
+
+// ---- Owner override + same-diff carry-over (Josh, 21 Dec 2026 20:39 / 21:00 AWST) ----
+const WORDS = 'JOSH-WORDS: "override review on PR 7" (21:05 AWST)';
+test('owner override + self-review replaces the agent review on guard and top-level files', () => {
+  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  for (const files of [GUARD, ['pc/adapters/owner-approval.mjs']]) {
+    const r = run({ files, comments: [ov, SELF] });
+    assert.equal(r.state, 'success', files[0]);
+    assert.match(r.description, /OWNER-OVERRIDE/);
+  }
+});
+test('owner override fails without words, self-review, exact sha, author login, or with a standing CHANGES', () => {
+  const fail = (comments) => assert.equal(run({ comments }).state, 'failure', comments.map((c) => c.body).join(' | '));
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`)]);
+  fail([comment(`OWNER-OVERRIDE: ${OLD}\n${WORDS}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: override (21:05 AWST)`), SELF]);
+  fail([comment(`  OWNER-OVERRIDE: ${HEAD}\n${WORDS}`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } }), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { author_association: 'NONE' }), SELF]);
+  const changes = comment(`REVIEW: CHANGES\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
+  fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { updated_at: '2026-12-21T02:00:00Z' }), SELF]);
+});
+test('carry-over: an approval or self-review of an earlier same-diff head counts; others do not', () => {
+  const approveOld = comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`);
+  assert.equal(run({ comments: [approveOld] }).state, 'failure');
+  assert.equal(run({ comments: [approveOld], sameDiff: [OLD] }).state, 'success');
+  const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
+  assert.equal(run({ files: PLAIN, comments: [selfOld], sameDiff: [OLD] }).state, 'success');
+  assert.equal(run({ files: PLAIN, comments: [selfOld], sameDiff: ['c'.repeat(40)] }).state, 'failure');
+  assert.equal(run({ files: PLAIN, comments: [selfOld], sameDiff: ['not-a-sha'] }).state, 'failure');
+});
+test('diffSignature: order-free, fails closed on a missing patch or 300+ files', () => {
+  const a = { filename: 'a.mjs', status: 'modified', sha: '1', patch: '@@ -1 +1 @@\n-x\n+y' };
+  const b = { filename: 'b.md', status: 'added', sha: '2', patch: '@@ +1 @@\n+z' };
+  assert.equal(diffSignature([a, b]), diffSignature([b, a]));
+  assert.notEqual(diffSignature([a, b]), diffSignature([a, { ...b, sha: '3' }]));
+  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, patch: '@@ -2 +2 @@\n-x\n+y' }]));
+  assert.equal(diffSignature([{ filename: 'bin.png', status: 'modified', sha: '4' }]), null);
+  assert.equal(diffSignature(Array.from({ length: 300 }, (_, i) => ({ ...a, filename: `f${i}` }))), null);
+  assert.equal(diffSignature(undefined), null);
+});
+test('sameDiffHeads: keeps only cited shas whose compare matches the head; errors leave a sha out', async () => {
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const C = 'c'.repeat(40), D = 'd'.repeat(40);
+  const files = { [HEAD]: same, [OLD]: same, [C]: [{ ...same[0], sha: '9' }] };
+  const api = { async call(_m, path) {
+    const m = /compare\/base1\.\.\.([0-9a-f]{40})$/.exec(path);
+    if (!m || !files[m[1]]) throw new Error('404');
+    return { files: files[m[1]] };
+  } };
+  const comments = [
+    comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`),
+    comment(`SELF-REVIEW: PASS ${C}\nREVIEWER: agent-one`),
+    comment(`REVIEW: APPROVE ${D}\nREVIEWER: agent-two`),
+    comment(`REVIEW: APPROVE ${'e'.repeat(40)}\nREVIEWER: x`, { author_association: 'NONE' }),
+  ];
+  const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments });
+  assert.deepEqual(got, [OLD]);
+  assert.deepEqual(await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD } }, comments }), []);
+});
+test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candidate', async () => {
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const api = { async call(_m, path) { if (/compare\/base1\.\.\.[0-9a-f]{40}$/.test(path)) return { files: same }; throw new Error('404'); } };
+  const reviews = [{ state: 'APPROVED', author_association: 'MEMBER', commit_id: OLD, user: { login: 'reviewer' } },
+    { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
+  const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
+  assert.deepEqual(got, [OLD]);
+});
+test('carry-over never applies to a Codex state (security review is per head)', () => {
+  const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
+    author_association: 'NONE', user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' } };
+  const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
+  const r = run({ files: GUARD, comments: [codexOld, selfOld], sameDiff: [OLD] });
+  assert.equal(r.state, 'failure');
 });
