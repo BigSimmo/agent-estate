@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -294,6 +295,57 @@ test('an unreadable excluded subtree leaves copy usable and marks byte accountin
     assert.equal(await exists(join(destination, 'sub')), false);
   } finally {
     await chmod(excluded, 0o700);
+  }
+});
+
+async function listenUnix(path) {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, resolve);
+  });
+  return server;
+}
+
+test('a unix socket is listed as unsupported, and **/*.sock can exclude it', { timeout: 15000 }, async t => {
+  const f = await fixture();
+  const src = join(f.src, 'socks');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  const sock = join(src, 'agent.sock');
+  let server;
+  try {
+    server = await listenUnix(sock);
+  } catch (err) {
+    t.skip('unix sockets are not available: ' + (err.code ?? err.message));
+    return;
+  }
+  try {
+    const blocked = join(f.root, 'socks.json');
+    await writeFile(blocked, JSON.stringify({ sources: [
+      { name: 'socks', kind: 'folder', path: src },
+    ] }));
+    const dry = await run(['--config', blocked, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(dry.code, 0);
+    assert.equal(dry.json.items[0].error, undefined);
+    assert.equal(dry.json.items[0].bytes, 7);
+    assert.ok(dry.json.items[0].unsupported.includes('agent.sock'));
+    const refused = await run(['--config', blocked, '--drive-root', f.drive, '--year', '2026', '--apply']);
+    assert.equal(refused.code, 1);
+    assert.match(refused.json.items[0].reason, /unsupported/);
+
+    const skipped = join(f.root, 'socks-exclude.json');
+    await writeFile(skipped, JSON.stringify({ sources: [
+      { name: 'socks', kind: 'folder', path: src, exclude: ['**/*.sock'] },
+    ] }));
+    const drySkip = await run(['--config', skipped, '--drive-root', f.drive, '--year', '2026']);
+    assert.deepEqual(drySkip.json.items[0].unsupported, []);
+    const applied = await run(['--config', skipped, '--drive-root', f.drive, '--year', '2026', '--apply']);
+    assert.equal(applied.code, 0);
+    assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'socks', 'keep.txt')), true);
+    assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'socks', 'agent.sock')), false);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });
 
