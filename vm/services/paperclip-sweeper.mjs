@@ -971,13 +971,15 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
     if (c?.deletedAt || typeof c?.body !== 'string') continue;
     // The sweeper's own close note marks every earlier request as fulfilled, so a task reopened after a close is
     // not closed again by the same old request.
+    const board = Boolean(c.authorUserId) && !c.authorAgentId && !c.derivedAuthorAgentId;
     if (CLOSE_REQUEST_DONE_NOTE.test(c.body)) {
+      if (!board) continue;
       const doneMs = Date.parse(c.createdAt);
       if (Number.isFinite(doneMs)) consumedMs = Math.max(consumedMs, doneMs);
       continue;
     }
-    const board = Boolean(c.authorUserId) && !c.authorAgentId;
-    const agent = Boolean(c.authorAgentId) && allowedAgents.has(c.authorAgentId);
+    const agent = Boolean(c.authorAgentId) && allowedAgents.has(c.authorAgentId) &&
+      (!c.derivedAuthorAgentId || c.derivedAuthorAgentId === c.authorAgentId);
     if (!board && !agent) continue;
     const firstLine = c.body.split('\n', 1)[0];
     const m = CLOSE_REQUEST_MARKER.exec(firstLine);
@@ -1016,7 +1018,13 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       if (stopped) break;
       const res = responses[index];
       if (res?.statusCode !== 200) continue;
-      const request = latestCloseRequest(res.json, allowedAgents);
+      const rows = completeProofList(res, 'comments');
+      if (!rows) {
+        // A partial comment list could hide a later keep or a fulfilled-request note: hold if any request shows.
+        if (latestCloseRequest(res.json, allowedAgents)) held(issue, 'comments_incomplete');
+        continue;
+      }
+      const request = latestCloseRequest(rows, allowedAgents);
       if (!request) continue;
       cr.requested.push({ issueId: issue.id, status: request.status });
       if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
@@ -1029,6 +1037,8 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       const fresh = reread?.json?.issue ?? reread?.json;
       if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
       if (!OPEN_STATUSES.includes(fresh.status)) { held(issue, 'already_closed'); continue; }
+      if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
+      if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
       attempted += 1;
       const note = redactForStoreSend(`Closed as ${request.status} by the sweeper on a close request ` +
         `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`);
@@ -1040,8 +1050,9 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
         const runs = runListOf(await call('GET', `${route}/runs`).catch(() => null));
         if (!runs) { fail(issue, 'runs_unavailable_after_409'); continue; }
         let cancelOk = true;
-        for (const run of runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status))) {
-          const runId = run.runId ?? run.id;
+        const liveIds = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status)).map((r) => r?.runId ?? r?.id);
+        if (liveIds.some((id) => typeof id !== 'string' || !id)) { fail(issue, 'run_id_missing'); continue; }
+        for (const runId of [...new Set(liveIds)]) {
           if (estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; break; }
           const c = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
           if (!c || c.statusCode < 200 || c.statusCode >= 300) {
@@ -1068,7 +1079,12 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       }
       const saved = await call('GET', route).catch(() => null);
       const after = saved?.json?.issue ?? saved?.json;
-      if (saved?.statusCode !== 200 || after?.status !== request.status) { fail(issue, 'status_not_saved'); continue; }
+      if (saved?.statusCode !== 200 || after?.status !== request.status) {
+        fail(issue, 'status_not_saved');
+        if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+          runId: cancelledRuns.join(','), reason: 'cancelled_but_close_unconfirmed', nextStep: 'Runs were cancelled; confirm the status.' });
+        continue;
+      }
       cr.closed.push({ issueId: issue.id, status: request.status, cancelledRuns });
     }
   } catch (error) {
@@ -1916,6 +1932,9 @@ export async function sweepOnce(options = {}) {
   // non-error for 30+ minutes across sweeps. The first non-error sighting is kept in sweeper state; any error
   // sighting resets it. Needs the writer credential; never touches tracking-only issues; dry runs write nothing.
   const alertClosed = new Set();
+  // Issues the close-request pass closed this sweep are treated like auto-closed alerts: no later pass touches them
+  // (a comment on a closed issue would reopen it).
+  for (const c of report.closeRequests?.closed ?? []) alertClosed.add(c.issueId);
   state.alertClear = state.alertClear || {};
   for (const issue of issues) {
     const named = AGENT_ERROR_TITLE.exec(issue.title || '');

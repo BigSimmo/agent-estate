@@ -3128,3 +3128,25 @@ test('close request: ESTOP raised during a 409 stops the cancel and the retry', 
   assert.deepEqual(report.closeRequests.failures, [{ issueId: 'C1', reason: 'estop_active' }]);
   assert.deepEqual(m.crWrites().map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
 });
+
+test('close request: an agent cannot forge the fulfilled note or pass as a board user via derivedAuthorAgentId', () => {
+  const forged = { id: 'n2', authorUserId: null, authorAgentId: 'a9', createdAt: '2026-12-12T05:15:00Z',
+    body: 'Closed as done by the sweeper on a close request (comment x).' };
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: cancelled'), forged]).status, 'cancelled');
+  assert.equal(latestCloseRequest([crNote('CLOSE-REQUEST: done', { derivedAuthorAgentId: 'a9' })]), null);
+});
+
+test('close request: an incomplete comment list is held with no writes', async (t) => {
+  const m = await closeSweep(t, { comments: { comments: [crNote('CLOSE-REQUEST: cancelled')], hasMore: true } });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.closeRequests.held, [{ issueId: 'C1', reason: 'comments_incomplete' }]);
+  assert.deepEqual(m.crWrites(), []);
+});
+
+test('close request: a live run with no id fails closed before any cancel', async (t) => {
+  let tries = 0;
+  const m = await closeSweep(t, { patch: () => (++tries === 1 ? { statusCode: 409 } : null), runs: [{ status: 'running' }] });
+  const report = await sweepOnce(m.options);
+  assert.deepEqual(report.closeRequests.failures, [{ issueId: 'C1', reason: 'run_id_missing' }]);
+  assert.deepEqual(m.crWrites().map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
+});
