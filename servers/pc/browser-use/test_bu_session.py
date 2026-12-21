@@ -1683,6 +1683,19 @@ class FillCodeTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertFalse(bu_session._is_code_sensitive_host(host))
 
+    def test_microsoft_work_webmail_hosts_refused(self):
+        for host in ("outlook.office.com", "outlook.office365.com", "login.microsoftonline.com",
+                     "login.live.com", "account.microsoft.com", "portal.office.com",
+                     "contoso.sharepoint.com", "contoso-my.sharepoint.com", "eu.outlook.office.com",
+                     "tenant.login.microsoftonline.com", "login.microsoft.com", "login.windows.net",
+                     "myaccount.microsoft.com", "tenant.login.windows.net"):
+            with self.subTest(host=host):
+                self.assertTrue(bu_session._is_code_sensitive_host(host))
+        for host in ("example.com", "github.com", "outlook.office.com.evil.com", "evilsharepoint.com",
+                     "sharepoint.com.attacker.net", "notoutlook.office.com"):
+            with self.subTest(host=host):
+                self.assertFalse(bu_session._is_code_sensitive_host(host))
+
     def test_site_env_must_be_registrable(self):
         for site in ("com", "localhost", "co.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au", "co.nz",
                      "io", "10.0.0.1", "192.168.1.5", "::1"):

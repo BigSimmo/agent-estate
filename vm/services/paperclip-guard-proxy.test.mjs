@@ -680,6 +680,7 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
       return res.end(JSON.stringify({ id }));
     }
     if (req.method === 'GET') return res.writeHead(404).end('{}');
+    if (req.url.includes('run-drop')) return req.socket.destroy();
     seen.push({ url: req.url, auth, body: Buffer.concat(chunks).toString('utf8'), extra: req.headers['x-evil'] });
     if (auth !== `Bearer ${'w'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
     res.end(JSON.stringify({ ok: true, url: req.url }));
@@ -719,7 +720,16 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
     { url: '/api/heartbeat-runs/run-1/cancel', body: '{}', extra: undefined },
     { url: '/api/agents/agent-x-123/pause', body: '{}', extra: undefined },
   ]);
-  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: sending$/);
+  assert.match(log.mock.calls.at(1).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+
+  // Lost reply: the attempt is already logged before forwarding, then the failure; no key in either line.
+  const before = log.mock.calls.length;
+  assert.notEqual((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-drop/cancel')).status, 200);
+  const dropLines = log.mock.calls.slice(before).map((c) => String(c.arguments[0]));
+  assert.ok(dropLines.some((l) => /operator cancel_run run-drop by agent agent-allowed-1: sending$/.test(l)), dropLines.join('\n'));
+  assert.ok(dropLines.some((l) => /operator cancel_run run-drop by agent agent-allowed-1: upstream failed .*outcome unknown/.test(l)), dropLines.join('\n'));
+  assert.ok(dropLines.every((l) => !l.includes('w'.repeat(32))), 'operator key never logged');
 
   // Unlisted agent, unknown caller, other routes, or no operator key: passes through unchanged (core refuses).
   seen.length = 0;

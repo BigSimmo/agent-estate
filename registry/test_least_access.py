@@ -31,6 +31,21 @@ class ViewTests(unittest.TestCase):
         _, row = self.row({}, {"a1": ["api-vault-item-aaa"]})
         self.assertEqual(row["status"], "unknown")
 
+    def test_vault_attribution_is_not_verified_access(self):
+        catalog = registry([{"id": "a1", "allowedServices": []}])
+        audit = "1Password agent-vault metadata, 2026-12-19 AWST"
+        catalog["credentials"] = [
+            dict(CREDS[0], source=audit, owner="a1"),
+            dict(CREDS[1], source="renewal assignment", owner="a1"),
+            dict(CREDS[2], source=audit, owner="josh"),
+        ]
+        report = build.least_access_view(catalog, {})
+        row = report["agents"][0]
+        self.assertEqual(row["vaultAttribution"], [CREDS[0]["id"]])
+        self.assertEqual((row["held"], row["status"], row["extra"]), ("unknown", "unknown", []))
+        self.assertEqual(report["summary"]["agentsWithHoldings"], 0)
+        self.assertEqual(report["summary"]["agentsWithVaultAttribution"], 1)
+
     def test_extra_held_is_listed(self):
         view, row = self.row({"allowedServices": ["paperclip"]}, {"a1": ["api-vault-item-aaa", "api-vault-item-bbb"]})
         self.assertEqual((row["status"], row["extra"]), ("extra", ["api-vault-item-bbb"]))
@@ -83,7 +98,7 @@ class LoaderTests(unittest.TestCase):
         (holdings / f"{self.agent.stem}.json").write_text(json.dumps(record), encoding="utf-8")
         self.assertEqual(build.load_holdings(reg), {self.agent.stem: [self.cred.stem]})
         for bad in (dict(record, holds=["api-vault-item-nope"]), dict(record, holds=[self.cred.stem] * 2),
-                    dict(record, extra=1), dict(record, holds="x")):
+                    dict(record, extra=1), dict(record, holds="x"), dict(record, holds=[{}])):
             (holdings / f"{self.agent.stem}.json").write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaises(ValueError):
                 build.load_holdings(reg)
@@ -123,6 +138,38 @@ class CliTests(unittest.TestCase):
             self.assertEqual(json.loads(report.stdout)["summary"]["extraKeys"], 1)
             strict = subprocess.run(cmd + ["--strict"], capture_output=True, text=True)
             self.assertEqual(strict.returncode, 1)
+
+    def test_private_inventory_is_read_only_and_summary_omits_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            catalog = build.load_registry()
+            agent = catalog["agents"][0]["id"]
+            cred = catalog["credentials"][0]["id"]
+            record = folder / f"{agent}.json"
+            content = json.dumps({"name": "test", "source": "private-marker", "holds": [cred]})
+            record.write_text(content, encoding="utf-8")
+            args = ("--holdings-dir", str(folder))
+            detail = self.run_cli(*args)
+            self.assertEqual(detail.returncode, 0, detail.stderr)
+            rows = {row["id"]: row for row in json.loads(detail.stdout)["agents"]}
+            self.assertEqual(rows[agent]["held"], [cred])
+            self.assertNotIn("private-marker", detail.stdout)
+            self.assertEqual(record.read_text(encoding="utf-8"), content)
+
+            summary = self.run_cli(*args, "--summary-only")
+            self.assertEqual(summary.returncode, 0, summary.stderr)
+            self.assertEqual(set(json.loads(summary.stdout)), {"summary"})
+            self.assertEqual(json.loads(summary.stdout)["summary"]["agentsWithHoldings"], 1)
+            self.assertNotIn(cred, summary.stdout)
+
+            record.write_text('{"private-marker": null, "private-marker": null}', encoding="utf-8")
+            invalid = self.run_cli(*args)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertEqual(invalid.stdout, "")
+            self.assertNotIn("private-marker", invalid.stderr)
+            self.assertNotIn(str(folder), invalid.stderr)
+            missing = self.run_cli("--holdings-dir", str(folder / "missing"))
+            self.assertEqual(missing.returncode, 1)
 
 
 if __name__ == "__main__":
