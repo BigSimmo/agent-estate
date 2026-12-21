@@ -24,6 +24,7 @@ export const DEFAULT_FAIL_CLOSED_AFTER_MIN = 0;
 const ALLOWED_HOSTS = new Set(['edge.joshsimpson.me', 'hub.joshsimpson.me']);
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_AGENT_BODY_BYTES = 256 * 1024; // The authenticated list can contain 100 multi-byte reasons.
 
 /** Returns the URL when it is https and on an allowed host; otherwise null. Env PAPERCLIP_HUB_ESTOP_ALLOW_HOST adds one host. */
 export function checkHubUrl(raw, env = process.env) {
@@ -163,12 +164,14 @@ function stopUntil(hub, nowMs) {
 export async function fetchHub(url, fetchImpl = globalThis.fetch, token = '') {
   try {
     const headers = { accept: 'application/json' };
-    if (token && url === AGENT_STOP_URL) headers.authorization = `Bearer ${token}`;
+    const agentRead = Boolean(token && url === AGENT_STOP_URL);
+    const maxBodyBytes = agentRead ? MAX_AGENT_BODY_BYTES : MAX_BODY_BYTES;
+    if (agentRead) headers.authorization = `Bearer ${token}`;
     const res = await fetchImpl(url, { method: 'GET', redirect: 'manual', credentials: 'omit',
       headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (res.status !== 200) return { hub: null, error: `http_${res.status}` };
     const declared = Number(res.headers?.get?.('content-length'));
-    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return { hub: null, error: 'body_too_large' };
+    if (Number.isFinite(declared) && declared > maxBodyBytes) return { hub: null, error: 'body_too_large' };
     let text;
     if (res.body?.getReader) {
       const reader = res.body.getReader();
@@ -178,14 +181,14 @@ export async function fetchHub(url, fetchImpl = globalThis.fetch, token = '') {
         const { done, value } = await reader.read();
         if (done) break;
         total += value.byteLength;
-        if (total > MAX_BODY_BYTES) { await reader.cancel().catch(() => {}); return { hub: null, error: 'body_too_large' }; }
+        if (total > maxBodyBytes) { await reader.cancel().catch(() => {}); return { hub: null, error: 'body_too_large' }; }
         chunks.push(value);
       }
       text = Buffer.concat(chunks).toString('utf8');
     } else {
       text = await res.text();
     }
-    if (Buffer.byteLength(text) > MAX_BODY_BYTES) return { hub: null, error: 'body_too_large' };
+    if (Buffer.byteLength(text) > maxBodyBytes) return { hub: null, error: 'body_too_large' };
     try { return { hub: JSON.parse(text), error: null }; } catch { return { hub: null, error: 'bad_json' }; }
   } catch (error) {
     return { hub: null, error: error?.name === 'TimeoutError' ? 'timeout' : 'network_error' };

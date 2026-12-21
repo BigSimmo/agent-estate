@@ -446,6 +446,14 @@ test('agent stops: tracked display names accept hub slugs, but collisions never 
   assert.equal(f.calls.filter(([method]) => method === 'POST').length, 2);
 });
 
+test('agent stops: a valid large hub list still reaches the guarded pause route', async t => {
+  const f = agentFixture(t);
+  f.full.agent_stops.agents = Array.from({ length: 100 }, (_, i) => ({ agent: `agent-${i}`, reason: '界'.repeat(300) }));
+  f.roster = f.full.agent_stops.agents.map(({ agent }, i) => ({ id: agent, name: agent, status: i ? 'paused' : 'running' }));
+  assert.ok(Buffer.byteLength(JSON.stringify(f.full)) > 64 * 1024);
+  assert.equal((await f.poll()).agents.paused, 1);
+});
+
 test('agent stops: dry run, ambiguous or unsafe targets, and refused pauses', async t => {
   const f = agentFixture(t);
   assert.equal((await f.poll({ dryRun: true })).agents.planned, 1);

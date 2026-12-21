@@ -502,11 +502,21 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                         candidate = None
                         continue
                     text = snapshot.get("text")
-                    # The preview is capped at 4096 UTF-16 units and may end in an ellipsis.
-                    if isinstance(text, str) and not text.endswith("…") and len(text.encode("utf-16-le", "surrogatepass")) < 8192:
-                        if text != reply_text.strip():
-                            candidate = None
-                            continue
+                    if not isinstance(text, str) or not text:
+                        candidate = None
+                        continue
+                    reply = reply_text.strip()
+                    preview = text.endswith("…")
+                    text_units = len(text.encode("utf-16-le", "surrogatepass")) // 2
+                    # A capped snapshot cannot prove a long reply is complete, but it can
+                    # rule out stale history or a history row that is itself just the preview.
+                    exact = reply == text and (not preview or text_units < 4095)
+                    matching_long_reply = (preview and reply.startswith(text[:-1])
+                                           and len(reply.encode("utf-16-le", "surrogatepass")) > 8192)
+                    if not exact and not matching_long_reply:
+                        candidate = None
+                        continue
+                    if exact and not preview and text_units < 4096:
                         fresh = call_read_with_retry(state, "chat.history", params, timeout_s=2.0, attempts=1)
                         fresh_history = scoped_history(fresh, session_key)
                         latest = select_new(unwrap_messages(fresh)) if fresh_history is not None else None

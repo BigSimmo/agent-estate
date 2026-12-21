@@ -29,7 +29,7 @@ Either fresh endpoint can impose a global stop. A missing, malformed or corrupt 
 - After 5 consecutive failed polls (`PAPERCLIP_HUB_ESTOP_FAIL_ALERT_AFTER`, default 5) the run prints one `WARNING HUB_UNREACHABLE` line. Later failed polls stay quiet until a good hub answer resets the counter. The count lives in `/var/lib/paperclip-control/hub-estop-relay.state` (same directory as the marker; no secret).
 - Optional fail-closed is **off by default**. Set `PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN` to a positive number of minutes only if you want the VM to write ESTOP after that long with no usable hub answer. The marker uses `by: "hub-relay"` and reason `hub-unreachable`, so a later good `stopped: false` / `corrupt: false` answer can clear it. A local stop is never overwritten. Leave this unset so a hub outage does not freeze every agent.
 - Only `https` on `edge.joshsimpson.me` or `hub.joshsimpson.me` is accepted. `PAPERCLIP_HUB_ESTOP_URL` changes the URL; `PAPERCLIP_HUB_ESTOP_ALLOW_HOST=<host>` allows one more host. Redirects are not followed.
-- A URL with a port other than 443 is refused. A response over 64 KB (by `Content-Length` or while reading) is dropped.
+- A URL with a port other than 443 is refused. The public response is capped at 64 KiB. The authenticated response is capped at 256 KiB to fit the hub's list even with multibyte reasons. Both caps apply to `Content-Length` and the body read.
 - `--dry-run` prints the decision and writes nothing (including the failure-counter state file).
 
 ## Limits you should know

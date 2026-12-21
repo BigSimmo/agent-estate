@@ -216,6 +216,23 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(out["reply"], text)
         self.assertEqual(clock[0], 15)
 
+    def test_truncated_preview_never_accepts_stale_progress_or_the_preview_itself(self):
+        text = "x" * 5000
+        preview = text[:4095] + "…"
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"), "status": "ok",
+                                "terminalReply": {"disposition": "visible", "text": preview}}
+        clock = [0.0]
+
+        def history():
+            reply = "Progress update." if clock[0] < 21 else preview if clock[0] < 42 else text
+            return [user("[run:abc123] task", 1), assistant(reply, 1)]
+
+        FakeGW.history_at = history
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"], clock)
+        self.assertEqual(code, 0)
+        self.assertEqual(out["reply"], text)
+        self.assertEqual(clock[0], 54)
+
     def test_terminal_error_does_not_emit_old_progress_as_done(self):
         FakeGW.history = [user("[run:abc123] task", 1), assistant("Progress update.", 1)]
         FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
