@@ -1189,9 +1189,11 @@ for (const failure of ['503', 'malformed', 'partial', 'missing-scope-proof', 'ba
 
 test('readiness does not expire a queued run, but a real poll does and leaves a terminal receipt', async () => {
   let now = Date.now();
-  await withSidecar({ nowFn: () => now, maxQueueMs: 10 }, async (call) => {
+  // Advance the fixture clock without racing the automatic wall-clock expiry timer.
+  const maxQueueMs = 60_000;
+  await withSidecar({ nowFn: () => now, maxQueueMs }, async (call) => {
     assert.equal((await register(call, 'hermes-cloud', 'r-expire')).status, 202);
-    now += 11;
+    now += maxQueueMs + 1;
     const before = (await drain(call)).json;
     assert.equal(before.queued, 1);
     assert.equal(before.terminalUncollected, 0);
