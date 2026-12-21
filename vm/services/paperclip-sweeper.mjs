@@ -1574,13 +1574,24 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
           rr.failures.push({ issueId: issue.id, identifier, reason: 'comment request failed' });
         }
       };
+      const noteAskFailure = (error) => {
+        const why = String(error?.message || error).slice(0, 80);
+        rr.failures.push({ issueId: issue.id, identifier, reason: why });
+        if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+      };
       let outcome = 'no_reviewer';
       if (current && authors.has(current.id)) outcome = 'reviewer_is_author';
       else if (current && (dry ? entry.asked.at(-1)?.agentId === current.id : true)) {
         const cRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
         const comments = cRes?.statusCode === 200 ? (Array.isArray(cRes.json) ? cRes.json : Array.isArray(cRes.json?.comments) ? cRes.json.comments : null) : null;
-        outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
-        noteCommentFailure();
+        try {
+          outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+          noteCommentFailure();
+        } catch (error) {
+          // A failed flag retry must stay on this issue; ESTOP and auth failures still halt the pass.
+          noteAskFailure(error);
+          continue;
+        }
       } else if (current) outcome = 'pending'; // dry run on a reviewer with no ask on record yet
       if (outcome === 'accepted') { if (!dry) entry.acceptedBy = current.id; rr.accepted.push(identifier); continue; }
       if (outcome === 'pending') { rr.pending.push(identifier); continue; }
@@ -1606,9 +1617,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
             previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
           noteCommentFailure();
         } catch (error) {
-          const why = String(error?.message || error).slice(0, 80);
-          rr.failures.push({ issueId: issue.id, identifier, reason: why });
-          if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+          noteAskFailure(error);
           placed = true;
           break;
         }

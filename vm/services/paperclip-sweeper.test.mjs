@@ -3605,6 +3605,56 @@ test('review router: a failed needs=josh flag is retried on the next sweep', asy
   assert.deepEqual(second.reviewRouter.failures, []);
 });
 
+test('review router: a failed escalation flag retry stays on that issue and later reviews still run', async (t) => {
+  const issues = {
+    'rv-1': rrIssue(),
+    'rv-2': rrIssue({ id: 'rv-2', identifier: 'JOSA-2' }),
+  };
+  const comments = { 'rv-1': [], 'rv-2': [] };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : [issues['rv-1'], issues['rv-2']]),
+    '/api/companies/company/agents': () => rrAgents(),
+    '/api/companies/company/heartbeat-runs': () => [],
+    '/api/issues/rv-1': ({ method }, body) => {
+      if (method === 'PATCH') {
+        if (body?.kvLabels?.needs === 'josh') return { statusCode: 503 };
+        return (issues['rv-1'] = { ...issues['rv-1'], ...body });
+      }
+      return issues['rv-1'];
+    },
+    '/api/issues/rv-2': ({ method }, body) => {
+      if (method === 'PATCH') return (issues['rv-2'] = { ...issues['rv-2'], ...body });
+      return issues['rv-2'];
+    },
+    '/api/issues/rv-1/comments': ({ method }) => {
+      if (method === 'POST') return { statusCode: 503 };
+      return comments['rv-1'];
+    },
+    '/api/issues/rv-2/comments': ({ method }, body) => {
+      if (method === 'POST') comments['rv-2'].push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.options.nowMs).toISOString() });
+      return comments['rv-2'];
+    },
+  });
+  const estopFile = join(mock.options.stateFile, '..', 'estop');
+  const sweep = (offsetMs = 0) => sweepOnce({ ...mock.options, nowMs: mock.options.nowMs + offsetMs, writerKey: 'synthetic',
+    estopFile, automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off',
+    notify: async () => ({ sent: true }) });
+  await sweep();
+  assert.equal(issues['rv-1'].kvLabels?.reviewer, 'hermes-cloud');
+  assert.equal(issues['rv-1'].kvLabels?.needs, undefined);
+  assert.equal(issues['rv-2'].kvLabels?.reviewer, 'hermes-cloud');
+  mock.requests.length = 0;
+  const second = await sweep(RR_MIN);
+  assert.deepEqual(second.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'flag HTTP 503' }]);
+  const state = JSON.parse(readFileSync(mock.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFailed, mock.options.nowMs);
+  assert.equal(state.reviewRouter['rv-1'].commentFlagged, undefined);
+  assert.equal(issues['rv-1'].kvLabels?.needs, undefined);
+  assert.ok(second.reviewRouter.pending.includes('JOSA-2'), JSON.stringify(second.reviewRouter));
+  assert.equal(issues['rv-2'].kvLabels?.reviewer, 'hermes-cloud');
+  assert.ok(mock.requests.some(([, url]) => url.startsWith('/api/issues/rv-2')), JSON.stringify(mock.requests));
+});
+
 test('review router: ESTOP raised during the flag re-read stops the needs=josh PATCH', async (t) => {
   let posts = 0;
   let estopFile = null;
