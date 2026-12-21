@@ -108,9 +108,13 @@ export const diffSignature = (files) => {
   return rows.sort().join('\u0001');
 };
 
-// Every 40-char sha named by a verdict line (approval, self-review or owner override) in a trusted comment.
-export function citedShas(comments) {
+// Every 40-char sha named by a verdict line (approval, self-review or owner override) in a trusted comment,
+// plus the commit of each trusted formal APPROVED review.
+export function citedShas(comments, reviews = []) {
   const out = new Set();
+  for (const r of reviews) {
+    if (r.state === 'APPROVED' && TRUSTED_ASSOCIATIONS.has(r.author_association) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
+  }
   for (const c of comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     for (const l of lines(c.body)) {
@@ -387,11 +391,11 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // config replaces any earlier success with `failure` instead of leaving a stale green status.
 // Earlier heads named by trusted verdicts whose diff against the current base equals the current head's.
 // Any API error or unreadable compare leaves that sha out (exact-head only). At most 10 cited shas are checked.
-export async function sameDiffHeads({ repo, token, api, pr, comments }) {
+export async function sameDiffHeads({ repo, token, api, pr, comments, reviews = [] }) {
   const head = (pr.head?.sha || '').toLowerCase();
   const base = pr.base?.sha;
   if (!head || !base) return [];
-  const cited = citedShas(comments).filter((s) => s !== head).slice(-10);
+  const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
   if (!cited.length) return [];
   const sig = async (sha) => {
     try {
@@ -428,7 +432,7 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
     const cfg = typeof config === 'function' ? config() : config;
-    const sameDiff = await sameDiffHeads({ repo, token, api, pr, comments });
+    const sameDiff = await sameDiffHeads({ repo, token, api, pr, comments, reviews });
     const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;

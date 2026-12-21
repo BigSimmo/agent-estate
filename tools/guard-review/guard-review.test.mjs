@@ -481,3 +481,11 @@ test('sameDiffHeads: keeps only cited shas whose compare matches the head; error
   assert.deepEqual(got, [OLD]);
   assert.deepEqual(await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD } }, comments }), []);
 });
+test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candidate', async () => {
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const api = { async call(_m, path) { if (/compare\/base1\.\.\.[0-9a-f]{40}$/.test(path)) return { files: same }; throw new Error('404'); } };
+  const reviews = [{ state: 'APPROVED', author_association: 'MEMBER', commit_id: OLD, user: { login: 'reviewer' } },
+    { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
+  const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
+  assert.deepEqual(got, [OLD]);
+});
