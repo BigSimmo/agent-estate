@@ -3161,14 +3161,18 @@ const rrIssue = (fields = {}) => ({ id: 'rv-1', identifier: 'JOSA-1', title: 'Sy
   assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic. PR: https://github.com/example/repo/pull/1', createdAt: '2026-12-12T04:00:00Z',
   updatedAt: '2026-12-12T05:19:00Z', ...fields });
 
-async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {} } = {}) {
+async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {}, onIssueGet = null } = {}) {
   let current = issue;
   const comments = [...seedComments];
   const mock = await mockSweep(t, {
     '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : [current]),
     '/api/companies/company/agents': () => agents,
     '/api/companies/company/heartbeat-runs': () => runs,
-    [`/api/issues/${issue.id}`]: ({ method }, body) => (method === 'PATCH' ? (current = { ...current, ...body }) : current),
+    [`/api/issues/${issue.id}`]: ({ method }, body) => {
+      if (method === 'PATCH') return (current = { ...current, ...body });
+      if (onIssueGet) onIssueGet();
+      return current;
+    },
     [`/api/issues/${issue.id}/comments`]: ({ method }, body) => {
       if (method === 'POST') comments.push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.clock.now).toISOString() });
       return comments;
@@ -3327,6 +3331,23 @@ test('review router: with one non-author reviewer in the rota, a new round re-as
   await m.sweep(6 * 60 * RR_MIN + RR_MIN);
   assert.equal(m.patches().length, first + 1, 'the same reviewer gets a fresh request in the new round');
   assert.equal(m.reviewerName(), 'hermes-cloud');
+});
+
+test('freshness review writes: report mode holds the legacy no-PR-link path too; ESTOP set mid-read stops the move', async (t) => {
+  const blocked = (fields = {}) => rrIssue({ status: 'blocked', updatedAt: '2026-12-12T01:00:00Z', executionPolicy: null,
+    unblockDescriptor: { owner: { agentId: 'id-codex' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' }, ...fields });
+  const rep = await routerSweep(t, { issue: blocked({ description: 'Synthetic, no PR link.' }), routerOptions: { reviewRouter: 'report' } });
+  const r = await rep.sweep(60 * RR_MIN);
+  assert.equal(rep.patches().length, 0, 'no review stage is written in report mode');
+  assert.ok((r.freshness?.skipped || []).some((x) => /review_router_report/.test(x)), JSON.stringify(r.freshness));
+  let estopFile = null;
+  const mid = await routerSweep(t, { issue: blocked(), routerOptions: { reviewRouter: 'on' },
+    onIssueGet: () => { if (estopFile) writeFileSync(estopFile, 'ESTOP'); } });
+  estopFile = mid.estopFile;
+  const r2 = await mid.sweep(60 * RR_MIN);
+  assert.equal(mid.patches().length, 0, 'ESTOP set during the re-read stops the review write');
+  assert.equal(mid.issue().status, 'blocked');
+  assert.ok((r2.freshness?.skipped || []).some((x) => /estop_active/.test(x)), JSON.stringify(r2.freshness));
 });
 
 test('review router: ESTOP blocks every write', async (t) => {

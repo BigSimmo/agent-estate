@@ -243,6 +243,8 @@ export function snapshotOf(issue) {
  * Plan freshness writes. Pure: returns [{ issueId, identifier, kind, patch, snapshot, verify?, reportOnly?,
  * escalate? }] in issue order. `state.freshness[issueId][kind]` holds the last time a kind was applied.
  */
+const REVIEW_KINDS = new Set(['review_path', 'reviewer_label']);
+
 export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = null, limits = FRESHNESS_LIMITS, reviewRouter = 'off', estopActive = false }) {
   // With the sweeper's review router on (or reporting), every reviewer assignment goes through its gate
   // (author and usage checks); this pass never adds a review stage itself.
@@ -266,8 +268,14 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     const idle = nowMs - ms(issue.updatedAt || issue.createdAt);
     const text = descriptorText(issue);
     const id = issue.id;
-    const push = (kind, patch, extra = {}) => actions.push({ issueId: id, identifier: issue.identifier || id, kind,
-      patch, snapshot: snapshotOf(issue), ...extra });
+    // Review writes (moves into review, review stages, reviewer labels) are report-only while the review router is
+    // reporting or ESTOP is active, whichever branch planned them.
+    const reviewHold = reviewRouter === 'report' ? 'review_router_report' : estopActive ? 'estop_active' : null;
+    const push = (kind, patch, extra = {}) => {
+      const held = reviewHold && REVIEW_KINDS.has(kind) && !extra.reportOnly;
+      actions.push({ issueId: id, identifier: issue.identifier || id, kind, patch: held ? {} : patch,
+        snapshot: snapshotOf(issue), ...extra, ...(held ? { reportOnly: reviewHold } : {}) });
+    };
 
     // 1. Review path, only for the aged review cases.
     const reviewerBlock = issue.status === 'blocked' && NEEDS_REVIEWER.test(text);
@@ -287,11 +295,9 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
         const refused = String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh' ||
           kv.kind === 'tracker' || issue.visibility === 'private';
         if (reviewerBlock && !refused && idle >= limits.reviewCaseAfterMs && !recently(id, 'review_path', 24 * HOUR_MS)) {
-          // Report mode and ESTOP keep this read-only: the move is planned and reported, never written.
-          const hold = reviewRouter !== 'on' ? 'review_router_report' : estopActive ? 'estop_active' : null;
-          push('review_path', hold ? {} : { status: 'in_review', unblockDescriptor: null,
-            comment: 'Sweeper: the "needs a reviewer" block is cleared; the review router will ask a reviewer.' },
-          hold ? { reportOnly: hold } : {});
+          // Report mode and ESTOP keep this read-only (see reviewHold): the move is planned and reported, never written.
+          push('review_path', { status: 'in_review', unblockDescriptor: null,
+            comment: 'Sweeper: the "needs a reviewer" block is cleared; the review router will ask a reviewer.' });
         }
         continue;
       }
@@ -437,7 +443,7 @@ function readBackMatches(after, patch) {
  * (dependencies, ACKs), and a read-back receipt. A write whose outcome is unknown holds that issue for an hour.
  * The remaining GET-to-PATCH window is milliseconds; tasks under a live run lock are never written.
  */
-export async function applyFreshness({ actions, call, nowMs, state, dryRun, replan = null }) {
+export async function applyFreshness({ actions, call, nowMs, state, dryRun, replan = null, estopNow = null }) {
   const report = { planned: actions.map((a) => `${a.identifier}:${a.kind}${a.reportOnly ? ' (report only)' : ''}`),
     applied: [], skipped: [], failed: [], escalations: [] };
   if (dryRun) {
@@ -487,6 +493,10 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
         if (c.statusCode !== 200) throw new Error(`HTTP ${c.statusCode}`);
         const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
         if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
+      }
+      // ESTOP can be set while the issue was being re-read: check it again right before a review write.
+      if (REVIEW_KINDS.has(todo.kind) && typeof estopNow === 'function' && estopNow()) {
+        report.skipped.push(`${action.identifier}:${action.kind}:estop_active`); continue;
       }
       let result;
       try {

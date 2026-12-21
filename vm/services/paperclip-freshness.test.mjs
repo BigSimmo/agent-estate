@@ -411,5 +411,9 @@ test('with the review router on, freshness never adds a review stage; human-only
   assert.deepEqual(stop.patch, {});
   assert.deepEqual(routed([{ ...blocked, kvLabels: { needs: 'josh' } }]), []);
   assert.deepEqual(routed([{ ...blocked, visibility: 'private' }]), []);
+  // Report mode holds the legacy stage-adding path as well (no PR link, no reviewer label).
+  const [legacy] = planFreshness({ issues: [{ ...blocked, description: '' }], agents: AGENTS, nowMs: NOW, state: {}, pcHealth: PC_OK, reviewRouter: 'report' });
+  assert.equal(legacy.reportOnly, 'review_router_report');
+  assert.deepEqual(legacy.patch, {});
   assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
 });
