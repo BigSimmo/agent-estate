@@ -46,6 +46,39 @@ export function validateConfig(config) {
   return config;
 }
 
+const DOC_EXT_RE = /\.(md|txt|rst)$/;
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Split a repo-relative path into whole tokens on /, ., _ and -. Substring checks
+// (`token` in tokenizer, `auth` in oauth, `gate` in gateway) must not escalate a file.
+export function pathTokens(path) {
+  return String(path || '').toLowerCase().split(/[/._-]+/).filter(Boolean);
+}
+
+// Match a config word as a whole path segment, a bounded hyphen/underscore phrase
+// (`hard-line`, `owner-approval`), or an extension token (`.pem`).
+export function matchesPathWord(path, word) {
+  const low = String(path || '').toLowerCase();
+  const raw = String(word || '').toLowerCase();
+  if (!low || !raw) return false;
+  if (raw.startsWith('.')) {
+    const ext = raw.slice(1);
+    return Boolean(ext) && (low.endsWith(raw) || pathTokens(low).includes(ext));
+  }
+  const dashedWord = raw.replace(/_/g, '-');
+  if (dashedWord.includes('-') || raw.includes('.')) {
+    const dashed = low.replace(/_/g, '-');
+    return new RegExp(`(^|[/.-])${escapeRegExp(dashedWord)}([/.-]|$)`).test(dashed);
+  }
+  return pathTokens(low).includes(raw);
+}
+
+const isDocPath = (path) => DOC_EXT_RE.test(String(path || '').toLowerCase());
+
+// oauth is real auth code, but a markdown note named oauth.md is not the `auth` substring bug
+// and is ordinary documentation unless another high-risk rule matches.
+const skipOauthDoc = (file, word) => isDocPath(file) && String(word || '').toLowerCase() === 'oauth';
+
 export function guardPaths(files, config) {
   const words = (config.words || []).map((w) => w.toLowerCase());
   const prefixes = (config.prefixes || []).map((p) => p.toLowerCase());
@@ -59,7 +92,7 @@ export function guardPaths(files, config) {
       paths.has(low) ||
       basenames.has(base) ||
       prefixes.some((p) => low.startsWith(p)) ||
-      words.some((w) => low.includes(w)) ||
+      words.some((w) => !skipOauthDoc(f, w) && matchesPathWord(f, w)) ||
       (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))
     ) hit.add(f);
   }
@@ -115,11 +148,12 @@ export function topPaths(files, config) {
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
   return files.filter((f) => {
     const low = f.toLowerCase();
-    const dashed = low.replace(/_/g, '-'); // owner_approval.py and owner-approval.mjs are the same thing
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
-    const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => dashed.includes(w));
-    return codeGuard || words.some((w) => dashed.includes(w.replace(/_/g, '-'))) || low.split(/[/._-]+/).some((p) => segs.has(p))
+    const codeGuard = !isDocPath(low) && (config.topCodeWords || []).some((w) => matchesPathWord(f, w));
+    const oauthDoc = isDocPath(low);
+    return codeGuard || words.some((w) => !skipOauthDoc(f, w) && matchesPathWord(f, w))
+      || pathTokens(low).some((p) => segs.has(p) && !(oauthDoc && p === 'oauth'))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }

@@ -14,7 +14,7 @@ Triggers: `pull_request_target` (push/open/edit), `issue_comment` (created, edit
 
 Limit: any workflow in a same-repo PR can post a status with the same name, so this is an accident guard (like ai-rules' honour names), not a forgery guard; the schedule re-posts the real result.
 
-The guard-file list lives in `tools/guard-review/guard-review.config.json`. The workflow runs the script from the default branch only and never runs PR code.
+The guard-file list lives in `tools/guard-review/guard-review.config.json`. Words match whole path segments (split on `/`, `.`, `_` and `-`) or explicit paths and prefixes, so ordinary docs whose names merely contain letters such as `token`, `hook`, `gate`, `deploy`, `install`, `release` or `auth` inside `oauth` are not treated as high-risk. Genuine guard, hook, workflow, CODEOWNERS, auth, security and deploy paths stay high-risk. The workflow runs the script from the default branch only and never runs PR code.
 
 Tests: `node --test tools/guard-review/guard-review.test.mjs`.
 

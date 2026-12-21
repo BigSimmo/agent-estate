@@ -1,7 +1,7 @@
 {
   "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
   "scope": "guard",
-  "_scope": "guard = only high-risk PRs need an independent REVIEW: APPROVE <head sha> (Josh, 21 Dec 2026: \"only require a review for high risk PRs\"); all = every PR. Words match anywhere in the lower-cased path; a false positive only adds a review.",
+  "_scope": "guard = only high-risk PRs need an independent REVIEW: APPROVE <head sha> (Josh, 21 Dec 2026: \"only require a review for high risk PRs\"); all = every PR. Words match whole path segments (split on /, ., _ and -) or explicit paths/prefixes, not loose substrings, so ordinary docs such as tokenizer.md or oauth.md are not pulled in. A remaining false positive only adds a review.",
   "exemptAuthors": [
     "dependabot[bot]",
     "github-actions[bot]"
@@ -16,16 +16,25 @@
     "clinical",
     "privacy",
     "redact",
+    "redactor",
     "sensitive",
     "secret",
+    "secrets",
     "credential",
+    "credentials",
     "token",
+    "tokens",
     "onepassword",
     "agentvault",
     "signer",
-    "approv",
+    "approve",
+    "approval",
+    "approved",
+    "approvals",
+    "approver",
     "deploy",
     "auth",
+    "oauth",
     "safety",
     "hard-line",
     "hardline",
@@ -33,7 +42,9 @@
     "owner-approval",
     ".pem",
     "hook",
+    "hooks",
     "key",
+    "keys",
     "gate",
     "enforce",
     "policy",
@@ -42,7 +53,9 @@
   "phiBasenameWord": true,
   "prefixes": [
     ".github/workflows/",
-    ".githooks/"
+    ".githooks/",
+    "registry/credentials/",
+    "tools/deployment-receipt/"
   ],
   "paths": [
     "vm/services/paperclip-phi.mjs",
@@ -53,7 +66,11 @@
     "agents.md",
     "claude.md",
     "gemini.md",
-    "pc/bridges/paperclip-review-autoclose.py"
+    "pc/bridges/paperclip-review-autoclose.py",
+    "deployment-layout.test.mjs",
+    "pc/scripts/deployed-vs-repo-check.mjs",
+    "pc/scripts/test-deployed-vs-repo-check.mjs",
+    "pc/scripts/uninstall-pc-door-service.ps1"
   ],
   "basenames": [
     "sensitive-patterns.json",
@@ -61,7 +78,7 @@
     "claude.md",
     "gemini.md"
   ],
-  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments (or a PR marked RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review.",
+  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments (or a PR marked RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review. topWords use the same whole-segment matching as words.",
   "topWords": [
     "cloud-intake",
     "estop",
@@ -69,10 +86,14 @@
     "patient",
     "privacy",
     "redact",
+    "redactor",
     "sensitive",
     "secret",
+    "secrets",
     "credential",
+    "credentials",
     "token",
+    "tokens",
     "onepassword",
     "agentvault",
     "signer",
@@ -84,7 +105,11 @@
     "hardline",
     ".pem",
     "owner-approval",
-    "approv",
+    "approve",
+    "approval",
+    "approved",
+    "approvals",
+    "approver",
     "guard-proxy",
     "emergency-stop",
     "hardstop",
@@ -99,11 +124,13 @@
     "keys",
     "pem",
     "env",
-    "oauth"
+    "oauth",
+    "githooks"
   ],
   "topCodeWords": [
     "guard",
     "protect",
-    "hook"
+    "hook",
+    "hooks"
   ]
 }

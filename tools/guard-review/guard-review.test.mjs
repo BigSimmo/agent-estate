@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, topPaths, matchesPathWord } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -200,6 +200,99 @@ test('guard list catches the real guard files', () => {
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'pc/scripts/philosophy.mjs', 'README.md', 'vm/services/paperclip-mcp.mjs'], config), []);
+});
+
+// JOSA-1589 #4: substring matches (`token` in tokenizer, `auth` in oauth, `gate` in gateway)
+// must not pull ordinary docs into high-risk review. Whole path segments still do.
+const ORDINARY_SUBSTRING_DOCS = [
+  'docs/tokenizer.md',
+  'docs/tokenizer-habits-cheat-sheet.md',
+  'docs/sender-guide.md',
+  'docs/send-off-notes.md',
+  'docs/webhook.md',
+  'docs/hooked-on-markdown.md',
+  'docs/aggregate-report.md',
+  'docs/gateway-notes.md',
+  'docs/delegate-list.md',
+  'docs/deployment-handbook.md',
+  'docs/installation-guide.md',
+  'docs/prerelease-checklist.md',
+  'docs/oauth.md',
+  'docs/oauth-glossary.md',
+  'docs/author-notes.md',
+  'notes/keyboard-shortcuts.md',
+  'docs/monkey-patch.md',
+];
+test('ordinary docs with high-risk substrings are not guard or top paths', () => {
+  assert.equal(matchesPathWord('docs/tokenizer.md', 'token'), false);
+  assert.equal(matchesPathWord('docs/oauth.md', 'auth'), false);
+  assert.equal(matchesPathWord('docs/gateway-notes.md', 'gate'), false);
+  assert.equal(matchesPathWord('docs/webhook.md', 'hook'), false);
+  assert.equal(matchesPathWord('docs/deployment-handbook.md', 'deploy'), false);
+  assert.equal(matchesPathWord('docs/installation-guide.md', 'install'), false);
+  assert.equal(matchesPathWord('docs/prerelease-checklist.md', 'release'), false);
+  assert.equal(matchesPathWord('docs/author-notes.md', 'auth'), false);
+  assert.deepEqual(guardPaths(ORDINARY_SUBSTRING_DOCS, config), []);
+  assert.deepEqual(topPaths(ORDINARY_SUBSTRING_DOCS, config), []);
+  for (const f of ORDINARY_SUBSTRING_DOCS) {
+    const r = run({ files: [f], comments: [SELF] });
+    assert.equal(r.state, 'success', f);
+    assert.match(r.description, /SELF-REVIEW: PASS/, f);
+  }
+});
+test('whole-segment and explicit high-risk paths still need review', () => {
+  const high = [
+    'vm/services/paperclip-guard-proxy.mjs',
+    'vm/services/paperclip-phi.mjs',
+    'pc/worker/phi-filter.mjs',
+    '.githooks/pre-commit',
+    '.githooks/pre-push',
+    '.github/workflows/estate-checks.yml',
+    '.github/CODEOWNERS',
+    'pc/hooks/pre-tool.mjs',
+    'pc/scripts/rotate-token.mjs',
+    'pc/scripts/ensure-windows-codex-auth-patch.mjs',
+    'pc/scripts/ensure-oauth-reliability-patch.mjs',
+    'pc/scripts/ensure-mcp-oauth-resource-patch.mjs',
+    'servers/pc/browser-use/cf_access_browser_auth.py',
+    'vm/scripts/deploy-sidecar.sh',
+    'tools/deployment-receipt/verify.py',
+    'pc/scripts/deployed-vs-repo-check.mjs',
+    'deployment-layout.test.mjs',
+    'vm/worker/install-worker.sh',
+    'pc/scripts/secret-scan.mjs',
+    'vm/worker/fetch-cloud-secrets.sh',
+    'registry/credentials/api-vault-item-019ef770798d9c4aff5d.json',
+    'pc/adapters/owner-approval.mjs',
+    'hermes-pc-control/owner_approval.py',
+    'docs/record-deploy.md',
+    'docs/install-notes.md',
+    'docs/clinical-notes.md',
+    'AGENTS.md',
+    'certs/server.pem',
+    'pc/scripts/log-pipe-redactor.mjs',
+    'pc/scripts/paperclip-key-consumers.mjs',
+  ];
+  assert.deepEqual(guardPaths(high, config), [...high].sort());
+  for (const f of high) {
+    assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
+  }
+  // Auth scripts stay high-risk (independent review or Codex + self-review). Top-level
+  // oauth/deploy/hook/credential paths still refuse a Codex-only pass.
+  assert.equal(evaluate({ pr: pr(), files: ['pc/scripts/ensure-windows-codex-auth-patch.mjs'], comments: [SELF], reviews: [], config }).state, 'failure');
+  for (const f of ['pc/scripts/ensure-oauth-reliability-patch.mjs',
+    'vm/scripts/deploy-sidecar.sh', 'pc/hooks/pre-tool.mjs',
+    '.githooks/pre-push', 'vm/services/paperclip-guard-proxy.mjs', 'registry/credentials/login-vault-item-0445273622752ff5fcad.json']) {
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+  }
+});
+test('segment matcher accepts hyphen and underscore phrases and .pem extensions', () => {
+  assert.equal(matchesPathWord('pc/adapters/owner-approval.mjs', 'owner-approval'), true);
+  assert.equal(matchesPathWord('hermes-pc-control/owner_approval.py', 'owner-approval'), true);
+  assert.equal(matchesPathWord('docs/hard-line.md', 'hard-line'), true);
+  assert.equal(matchesPathWord('certs/server.pem', '.pem'), true);
+  assert.equal(matchesPathWord('docs/readme.md', 'token'), false);
+  assert.equal(matchesPathWord('pc/scripts/rotate-token.mjs', 'token'), true);
 });
 
 // ---- I/O paths with a fake GitHub API (synthetic) ----
