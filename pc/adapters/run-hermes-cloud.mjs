@@ -5,6 +5,7 @@ import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  checkFreezeMarker,
   completionProof,
   execChecked,
   hasSensitiveContent,
@@ -22,21 +23,21 @@ import {
   setIssueMonitor,
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
-import { defaultLedgerPath, findCoveringApproval, loadUsed, promptPair, recordUsed } from "./owner-approval.mjs";
+import { approvalTarget, defaultLedgerPath, findCoveringApproval, loadUsed, recordUsed } from "./owner-approval.mjs";
 import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
 import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
+import { evidenceComment, readHermesEvidence, reportHermesEvidence } from "./hermes-cloud-evidence.mjs";
 
 // JOSA-560: this adapter also runs on the Linux cloud VM. There the "shell" is node itself, the dispatch script is
-// dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), and there is no inbox fallback (ask-cloud) or approval relay
-// script, so those two paths report as unavailable. The Windows values are unchanged.
+// dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), with no inbox fallback. Linux relays through its SSH transport.
 const IS_WINDOWS = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POWERSHELL_EXE = IS_WINDOWS ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : process.execPath;
 const DISPATCH_CLOUD_SCRIPT = process.env.PAPERCLIP_DISPATCH_CLOUD_SCRIPT ||
   (IS_WINDOWS ? "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\dispatch-cloud.ps1" : path.join(HERE, "dispatch-cloud.mjs"));
 const ASK_CLOUD_SCRIPT = IS_WINDOWS ? "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\ask-cloud.ps1" : path.join(HERE, "ask-cloud.unavailable");
-const APPROVE_CLOUD_SCRIPT = IS_WINDOWS ? "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\approve-cloud.ps1" : path.join(HERE, "approve-cloud.unavailable");
+const APPROVE_CLOUD_SCRIPT = "C:\\Users\\joshs\\AppData\\Local\\hermes\\pc-control\\approve-cloud.ps1";
 const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
@@ -354,7 +355,7 @@ export async function reportCloudResult(brief, {
       (waiting ? waitingNote(pendingApproval(receipt), brief.issue?.identifier, relayRefusal) : "")
     : received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
-      `${relayed ? ` (${relayed} approval(s) relayed from Josh's Claude chat)` : ""}:\n` +
+      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n` +
       (evidence ? reply :
         (stale ? "Collected from an earlier or unknown issue version; not completion evidence for this wake.\n" : "") +
         withoutCompletionProof(reply).slice(0, 3000))
@@ -487,24 +488,86 @@ export function admittedCloudRunFromComments(comments, planId, agentId = current
   return null;
 }
 
-// The pending approval event of a run that is waiting (Hermes run status carries it as `approval`).
+// Authority runs expose generation-bound controls; older runs have one approval event.
 export function pendingApproval(receipt) {
   if (receipt?.status !== "waiting_for_approval") return null;
-  const ev = receipt.approval || receipt.pending_approval || null;
-  return ev && typeof ev === "object" ? ev : null;
+  const controls = receipt.pending_controls;
+  if (controls != null && !Array.isArray(controls)) return null;
+  const approvals = controls?.filter(c => c?.kind === "approval") ?? [];
+  if (controls?.length && approvals.length !== 1) return null;
+  const ev = approvals[0] ?? receipt.approval ?? receipt.pending_approval;
+  if (!ev || typeof ev !== "object" || (ev.kind && ev.kind !== "approval")) return null;
+  if (ev.run_id && ev.run_id !== receipt.run_id) return null;
+  const id = ev.prompt_id ?? ev.request_id;
+  const generation = ev.execution_generation ?? receipt.execution_generation;
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(id) ||
+      (ev.request_id != null && ev.request_id !== id) ||
+      (receipt.execution_generation != null && generation !== receipt.execution_generation) ||
+      ((approvals.length || generation != null) && (!Number.isSafeInteger(generation) || generation < 0))) return null;
+  return { ...ev, request_id: id, ...(generation != null ? { execution_generation: generation } : {}) };
 }
 
-// One line for the issue: what the run is waiting for, and how Josh approves it from his Claude chat.
+// Hermes already masks credentials. Apply the shared guard again and suppress any residual credential assignments.
+function displayCommand(command) {
+  const safe = command.replace(/((?:password|passwd|secret|token|api[_-]?key)\b["']?\s*(?:[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, "$1[redacted]");
+  if (hasSensitiveContent(command).blocked || hasSensitiveContent(safe).blocked ||
+      /:\/\/[^/\s]+:[^/\s]+@|\b(?:authorization|cookie)\s*[:=]|\bcurl\b.*\s(?:-u|--user)\b/i.test(safe))
+    return "[command redacted by the secret/PHI guard]";
+  return safe;
+}
+
 export function waitingNote(event, issueIdentifier, reason) {
-  const pair = promptPair(event);
-  const what = pair ? `the MCP tool ${pair}` : "an approval prompt that is not an MCP tool call (not relayable; ask in a Claude chat)";
-  const how = pair
-    ? ` To approve it, Josh says yes in his Claude chat, which adds a comment on this issue as Josh:\n` +
+  const pair = approvalTarget(event);
+  if (!pair) return " No single relayable prompt. Check this run on Hermes Cloud.";
+  const what = pair.startsWith("cmd:") ? "this command" : "the MCP tool " + pair;
+  const display = pair.startsWith("cmd:") ? "\n\n    " + displayCommand(event.command).replace(/\n/g, "\n    ") + "\n\n" : " ";
+  const how = "Josh can type yes in any agent chat. Record his exact words on this issue from his Paperclip account:\n" +
       `[JOSH-APPROVAL v1]\nplan: ${issueIdentifier || "<issue id>"}\nallow: ${pair}\nscope: <one line>\n` +
-      `words: "<Josh's exact words>"\nsaid_in: <app, project, thread>\nsaid_at: <ISO time +08:00>\n` +
-      "and then re-runs this issue."
-    : "";
-  return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${how}`;
+      `words: "<Josh's exact words>"\nsaid_in: <app or agent, project, thread>\nsaid_at: <ISO time +08:00>`;
+  return ` It is waiting for Josh's approval for ${what}${reason ? ` (${reason})` : ""}.${display}${how}`;
+}
+
+// Consume the comment before sending. A timeout can mean the server already acted.
+export async function relayApproval(receipt, issue, comments, env, {
+  windows = IS_WINDOWS, execute = execChecked, ssh, ledger = defaultLedgerPath(env), freeze = checkFreezeMarker,
+} = {}) {
+  const event = pendingApproval(receipt);
+  const runId = recheckableCloudRunId(receipt);
+  if (!event || !runId || !issue?.id) return { ok: false, reason: "missing exact approval request" };
+  if (freeze({ env }).frozen) return { ok: false, reason: "emergency stop active" };
+  try {
+    const found = findCoveringApproval(comments, {
+      issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
+    });
+    if (!found.ok) return found;
+    if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
+      request_id: event.request_id, issue: issue.identifier, used_at: new Date().toISOString() }))
+      return { ok: false, reason: "approval already used" };
+  } catch { return { ok: false, reason: "approval ledger unavailable" }; }
+  const { request_id, execution_generation: generation } = event;
+  let result;
+  try {
+    if (windows) {
+      const answer = await execute({
+        executable: POWERSHELL_EXE,
+        args: [...POWERSHELL_ARGS, APPROVE_CLOUD_SCRIPT, "-RunId", runId, "-Choice", "once", "-RequestId", request_id,
+          ...(generation != null ? ["-Generation", String(generation)] : []), "-From", "paperclip-chat-relay", "-Json"],
+        env, defaultTimeoutMs: 30_000, allowEnvTimeoutOverride: false, streamOutput: false,
+      });
+      if (!answer.timedOut && answer.exitCode === 0) result = parseReceipt(answer.stdout);
+    } else {
+      const send = ssh ?? (await import(existsSync(join(HERE, "dispatch-cloud.mjs"))
+        ? "./dispatch-cloud.mjs" : "../../vm/worker/adapters/dispatch-cloud.mjs")).sshRun;
+      const answer = await send({ mode: "approve_run", run_id: runId, request_id, generation, choice: "once" },
+        { timeoutSec: 30, env });
+      if (!answer.timedOut && answer.rc === 0) result = parseReceipt(answer.lines.at(-1));
+    }
+  } catch { /* Treat transport errors as uncertain. Never retry the same approval. */ }
+  const response = result?.response;
+  if (result?.ok === true && result.run_id === runId && result.kind === "approval" && response?.run_id === runId &&
+      ((response?.prompt_id === request_id && response.status === "resolved") ||
+       (response?.request_id === request_id && response.choice === "once" && response.resolved === 1))) return { ok: true };
+  return { ok: false, reason: "approval response unverified, check the existing run" };
 }
 
 // Retry only reads. Once the journal admits a submission its outcome may
@@ -701,6 +764,35 @@ export async function runHermesCloud() {
 
   }
   const pendingDispatch = pendingCloudDispatchFromComments(recentComments);
+  const {
+    PAPERCLIP_API_KEY: _runKey,
+    HERMES_ROUTE_HOPS: _rHops,
+    HERMES_ROUTE_VISITED: _rVisited,
+    HERMES_ROUTE_MODE: _rMode,
+    ...cloudEnv
+  } = process.env;
+  const executionPlan = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
+  if (brief.issue && !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
+      !admittedCloudRunFromComments(recentComments, executionPlan)) {
+    const content = await readHermesEvidence(brief.issue.identifier, { env: cloudEnv });
+    if (content) {
+      const evidence = evidenceComment(content);
+      if (!evidence) {
+        process.stderr.write("[run-hermes-cloud] Recorded evidence could not pass the output checks. No work dispatched.\n");
+        process.exit(1);
+      }
+      await reserve("evidence", brief.issue.id);
+      const outcome = await reportHermesEvidence(brief.issue, evidence, readCloudHistory);
+      if (outcome === "uncertain") park();
+      try { releaseReservation(); } catch { park(); }
+      if (outcome === "recorded") {
+        process.stdout.write("[hermes-cloud] Hermes Cloud's own recorded evidence is on the task.\n");
+      } else {
+        process.stderr.write("[run-hermes-cloud] Recorded evidence could not be published. No work dispatched.\n");
+      }
+      process.exit(outcome === "recorded" ? 0 : 1);
+    }
+  }
   const routed = !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason)
     ? await tryRouteLocalCodingSpecialist({
         issue: brief.issue,
@@ -729,17 +821,9 @@ export async function runHermesCloud() {
     process.exit(0);
   }
 
-  const executionPlan = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
   const planId = reviewWake ? `PAPERCLIP-REVIEW-${createHash("sha256")
     .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
     .digest("hex")}` : executionPlan;
-  const {
-    PAPERCLIP_API_KEY: _runKey,
-    HERMES_ROUTE_HOPS: _rHops,
-    HERMES_ROUTE_VISITED: _rVisited,
-    HERMES_ROUTE_MODE: _rMode,
-    ...cloudEnv
-  } = process.env;
   const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
       "Use the assignment's [PROOF] format below. An acknowledgement, preflight or dispatch receipt is diagnostic only. " +
@@ -920,32 +1004,14 @@ export async function runHermesCloud() {
   const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
-  // Josh's approval relayed from his Claude chat (13 Dec 2026): answer a waiting MCP prompt once when a comment he
-  // wrote on this issue covers it. Hermes's own prompt timeout still applies, so this happens while we are polling.
+  // Hermes's own prompt timeout still applies, so relay while polling.
   const relayIfCovered = async () => {
     const event = pendingApproval(receipt);
     if (!event || !matchesCloudDispatch(receipt, acceptedRunId, planId) || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
-    const ledger = defaultLedgerPath();
-    const found = findCoveringApproval(Array.isArray(list?.body) ? list.body : [], {
-      issueId: brief.issue.id, issueIdentifier: brief.issue.identifier, event, used: loadUsed(ledger),
-    });
-    if (!found.ok) { relayRefusal = found.reason; return false; }
-    const requestId = typeof event.request_id === "string" ? event.request_id : "";
-    const answer = await execChecked({
-      executable: POWERSHELL_EXE,
-      args: [...POWERSHELL_ARGS, APPROVE_CLOUD_SCRIPT, "-RunId", acceptedRunId, "-Choice", "once",
-        ...(requestId ? ["-RequestId", requestId] : []), "-From", "claude-chat-relay",
-        "-Words", found.approval.words.slice(0, 300), "-Json"],
-      env: cloudEnv,
-      defaultTimeoutMs: 30_000,
-      allowEnvTimeoutOverride: false,
-      streamOutput: false,
-    });
-    const ok = answer.exitCode === 0 && parseReceipt(answer.stdout)?.ok !== false;
-    recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: acceptedRunId,
-      issue: brief.issue.identifier || brief.issue.id, ok, used_at: new Date().toISOString() });
-    if (!ok) { relayRefusal = `approve-cloud exit ${answer.exitCode}`; return false; }
+    const answer = await relayApproval(receipt, brief.issue, list?.body, cloudEnv);
+    if (!answer.ok) { relayRefusal = answer.reason; return false; }
+    relayRefusal = "";
     relayed += 1;
     return true;
   };

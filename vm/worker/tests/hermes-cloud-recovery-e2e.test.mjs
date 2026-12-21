@@ -26,6 +26,7 @@ function fakeSsh(dir, { health = `echo '{"ok":true,"status":"ok"}'`, run, status
   const ssh = join(dir, "ssh");
   writeFileSync(ssh, [
     "#!/bin/sh",
+    'case "$*" in *paperclip-evidence*) exit 0;; esac',
     `IN=$(mktemp ${join(dir, "req.XXXXXX")})`,
     'cat > "$IN"',
     `cat "$IN" >> ${join(dir, "ssh.all")}; echo >> ${join(dir, "ssh.all")}`,

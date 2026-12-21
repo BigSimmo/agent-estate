@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  JOSH_USER_ID, MARKER, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed,
+  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed,
 } from "../owner-approval.mjs";
-import { pendingApproval, waitingNote } from "../run-hermes-cloud.mjs";
+import { pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
 
 const ISSUE = "issue-uuid-1";
 const NOW = Date.parse("2026-12-13T03:00:00Z");
@@ -35,6 +36,8 @@ test("prompt pair is read from the Hermes MCP prompt, namespaced tool names incl
     "outlook-local/outlook_send_draft");
   assert.equal(promptPair({ command: "rm -rf /tmp/x", description: "dangerous command" }), null);
   assert.equal(promptPair(null), null);
+  assert.equal(approvalTarget({ command: EVENT.command + " ; echo test", description: "shell" }), null);
+  assert.equal(approvalTarget({ command: EVENT.command + " ; echo test" }), null);
 });
 
 test("Josh's own comment covering the prompt is accepted", () => {
@@ -81,10 +84,10 @@ test("single use per comment and tool, via the ledger", () => {
   }
 });
 
-test("newest valid approval wins; non-MCP prompts are never relayed", () => {
+test("newest valid approval wins and an MCP approval never covers a command", () => {
   const older = comment({ id: "c0", createdAt: "2026-12-13T02:20:00.000Z", body: body({ allow: "crosswalk/read" }) });
   assert.equal(findCoveringApproval([older, comment()], opts).approval.commentId, "c1");
-  assert.match(findCoveringApproval([comment()], { ...opts, event: { command: "git push" } }).reason, /not an MCP/);
+  assert.match(findCoveringApproval([comment()], { ...opts, event: { command: "git push", description: EVENT.command } }).reason, /does not cover/);
 });
 
 test("adapter helpers: pending approval and the waiting note", () => {
@@ -93,5 +96,75 @@ test("adapter helpers: pending approval and the waiting note", () => {
   const note = waitingNote(EVENT, "JOSA-500", "no approval from Josh on this issue");
   assert.match(note, /crosswalk\/post/);
   assert.match(note, /\[JOSH-APPROVAL v1\]\nplan: JOSA-500\nallow: crosswalk\/post/);
-  assert.match(waitingNote({ command: "git push" }, "JOSA-500", ""), /not relayable/);
+  assert.match(waitingNote({ command: "git push" }, "JOSA-500", ""), /allow: cmd:[a-f0-9]{64}/);
+});
+
+const command = "printf 'a  b'\nwhoami";
+const allow = "cmd:" + createHash("sha256").update(command).digest("hex");
+const control = { kind: "approval", prompt_id: "p1", execution_generation: 7, command, choices: ["once", "deny"] };
+const receipt = { run_id: "run_" + "a".repeat(32), execution_generation: 7,
+  status: "waiting_for_approval", pending_controls: [control] };
+
+test("command approval covers exact text across line endings, typed in any agent chat", () => {
+  const event = pendingApproval(receipt);
+  assert.equal(event.request_id, "p1");
+  assert.equal(approvalTarget(event), allow);
+  assert.equal(approvalTarget({ command: command.replace("\n", "\r\n") }), allow);
+  assert.notEqual(approvalTarget({ command: command.replace("  ", " ") }), allow);
+  for (const said_in of ["Codex, thread 1", "Claude app", "Hermes Local", "Dot", "OpenClaw", "Grok"]) {
+    const c = comment({ body: body({ allow, said_in }) });
+    assert.equal(findCoveringApproval([c], { ...opts, event }).ok, true);
+    assert.equal(findCoveringApproval([c], { ...opts, event: { command: command + "x" } }).ok, false);
+    assert.equal(findCoveringApproval([c], opts).ok, false);
+  }
+  const note = waitingNote(event, "JOSA-500");
+  assert.ok(note.includes(allow));
+  assert.ok(note.includes("printf 'a  b'\n    whoami"));
+  assert.match(note, /any agent chat/);
+  for (const sensitive of ["curl --password syntheticDummy", "echo TOKEN='syntheticDummy'", "curl -H 'Bearer syntheticDummy'",
+    "curl -H 'Authorization: Basic syntheticDummy'", "curl -u user:syntheticDummy"]) {
+    assert.doesNotMatch(waitingNote({ command: sensitive }, "JOSA-500"), /syntheticDummy/);
+  }
+});
+
+test("missing, ambiguous, mismatched and owner-only requests fail closed", () => {
+  for (const pending_controls of [[control, control], [{ ...control, kind: "clarify" }],
+    [{ ...control, prompt_id: "" }], [{ ...control, execution_generation: 6 }]]) {
+    assert.equal(pendingApproval({ ...receipt, pending_controls }), null);
+  }
+  for (const event of [{ command: " " }, { command, choices: ["deny"] }, { command: "agent-unpause" }, { command: "estop" }]) {
+    assert.equal(approvalTarget(event), null);
+  }
+  for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
+    { words: "yes, wait" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
+  }
+});
+
+test("relay binds the run, generation and prompt, claims before sending, and never retries an uncertain result", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "approval-relay-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const issue = { id: ISSUE, identifier: opts.issueIdentifier };
+  const createdAt = new Date().toISOString();
+  const c = comment({ createdAt, body: body({ allow, said_at: createdAt, said_in: "Codex" }) });
+  const sent = [];
+  const answer = { ok: true, kind: "approval", run_id: receipt.run_id,
+    response: { run_id: receipt.run_id, status: "resolved", prompt_id: "p1" } };
+  const options = { windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
+    ssh: async payload => { sent.push(payload); return { rc: 0, lines: [JSON.stringify(answer)] }; } };
+  const relay = (over = {}, id = "c1") => relayApproval(receipt, issue, [{ ...c, id }], {}, { ...options, ...over });
+  assert.equal((await relay({ freeze: () => ({ frozen: true }) })).ok, false);
+  assert.equal((await relay()).ok, true);
+  assert.equal((await relay()).ok, false);
+  assert.deepEqual(sent, [{ mode: "approve_run", run_id: receipt.run_id, request_id: "p1", generation: 7, choice: "once" }]);
+  let args;
+  assert.equal((await relay({ windows: true, execute: async req => {
+    args = req.args;
+    return { timedOut: true, exitCode: 0, stdout: JSON.stringify(answer) };
+  } }, "c2")).ok, false);
+  assert.match(args.join(" "), /-Choice once -RequestId p1 -Generation 7/);
+  assert.equal((await relay({}, "c2")).ok, false);
+  assert.equal(sent.length, 1);
+  answer.response.prompt_id = "other";
+  assert.equal((await relay({}, "c3")).ok, false);
 });

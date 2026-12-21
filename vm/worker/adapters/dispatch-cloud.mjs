@@ -451,7 +451,7 @@ export async function dispatch(args, {
       result.https_health = httpsHealth ? "ok" : "fail";
       if (!httpsHealth) { result.ok = false; result.cloud_health = "fail"; }
     }
-    if (result.status === "waiting_for_approval" || result.pending_controls) {
+    if (result.status === "waiting_for_approval" || (Array.isArray(result.pending_controls) && result.pending_controls.length > 0)) {
       return finish({ ...result, ok: true, needs_approval: true, waiting_for_approval: true, status: "waiting_for_approval" }, 0);
     }
     return finish(result, result.ok ? 0 : 1);

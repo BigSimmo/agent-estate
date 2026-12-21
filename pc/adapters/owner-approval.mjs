@@ -1,29 +1,24 @@
-// Josh's relayed approval for a Hermes Cloud run, from his Claude chat only (Josh, 13 Dec 2026:
-// "remove for all agents this cloud message issue", "you just send directly"; five-day review "yes to all":
-// one approval route, his Claude chat, never any agent).
-//
-// Josh says yes in his Claude chat. That chat writes a comment on the Paperclip issue, signed in as Josh's own
+// Josh types yes in the agent chat he is using. The relay is a comment on the Paperclip issue from Josh's own
 // Paperclip user (authorUserId set, authorAgentId null). Agent keys cannot write such a comment. When the cloud run
 // for that issue stops at an approval prompt that the comment covers, the adapter answers it ONCE. Anything else stays
 // unanswered and the issue says exactly what is waiting. Same block as hermes-pc-control/owner_approval.py (ai-rules):
 //
 //   [JOSH-APPROVAL v1]
 //   plan: JOSA-123                 <- the issue identifier
-//   allow: crosswalk/post, outlook-local/outlook_send_draft   <- server/tool pairs the run may use once each
+//   allow: server/tool, cmd:<sha256>   <- exact prompts the run may answer once each
 //   scope: <one line>
 //   words: "<Josh's exact words>"
-//   said_in: <app, project, thread>
+//   said_in: <app or agent, project, thread>
 //   said_at: 2026-12-13T10:23:21+08:00
 //
 // (This file also holds the v2 signed owner approval record, below: one Ed25519-signed record, verified with the
 // public key only, relayed as a one-line comment. v2 is what run-openclaw uses. A v2 *card* record can never pass in
 // the run path, because the run supplies no question, so card-question-mismatch refuses it; only typed records do.)
 //
-// Never answers "always" or "session", never an ESTOP release, never a terminal (dangerous-command) prompt: only
-// MCP tool prompts whose server and tool are both named in allow. The vital set is still enforced by Hermes Cloud's
+// Never answers "always" or "session", never an ESTOP release. The vital set is still enforced by Hermes Cloud's
 // own deny list and the PC hardstops; this only carries Josh's yes to the prompt.
-import { createPublicKey, randomBytes, verify as edVerify } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash, createPublicKey, randomBytes, verify as edVerify } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import path from "node:path";
 
 export const MARKER = "[JOSH-APPROVAL v1]";
@@ -33,6 +28,7 @@ const SKEW_MS = 5 * 60 * 1000;
 const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at)\s*:\s*(.*)$/i;
 const ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
 const PAIR_RE = /^[a-z0-9_.-]{1,64}\/[a-z0-9_.-]{1,96}$/i;
+const COMMAND_RE = /^cmd:[a-f0-9]{64}$/i;
 
 export function defaultLedgerPath(env = process.env) {
   const base = env.LOCALAPPDATA || env.HOME || ".";
@@ -45,17 +41,20 @@ export function parseBlock(body) {
   const fields = {};
   for (const raw of text.split(MARKER)[1].split(/\r?\n/)) {
     const m = FIELD_RE.exec(raw.trim());
-    if (!m) continue;
+    if (!m) {
+      if (raw.trim()) return { error: "unexpected field in approval block" };
+      continue;
+    }
     const key = m[1].toLowerCase();
     if (key in fields) return { error: `field repeated: ${key}` };
     let val = m[2].trim();
-    if (key === "words") val = val.replace(/^["'“]/, "").replace(/["'”]$/, "");
+    if (key === "words") val = val.replace(/^"(.*)"$|^'(.*)'$|^“(.*)”$/, "$1$2$3");
     fields[key] = val;
   }
   const missing = ["plan", "allow", "scope", "words", "said_in", "said_at"].filter(k => !fields[k]);
   if (missing.length) return { error: `missing fields: ${missing.join(", ")}` };
   const allow = fields.allow.split(",").map(s => s.trim()).filter(Boolean);
-  if (!allow.length || !allow.every(p => PAIR_RE.test(p))) return { error: "allow must list server/tool pairs" };
+  if (!allow.length || !allow.every(p => PAIR_RE.test(p) || COMMAND_RE.test(p))) return { error: "allow must list server/tool pairs or cmd:<sha256>" };
   return { fields: { ...fields, allow } };
 }
 
@@ -70,7 +69,9 @@ export function loadUsed(ledgerPath) {
   if (ledgerPath && existsSync(ledgerPath)) {
     for (const line of readFileSync(ledgerPath, "utf8").split(/\r?\n/)) {
       if (!line.trim()) continue;
-      try { used.add(`${JSON.parse(line).comment_id}|${JSON.parse(line).pair}`); } catch { /* skip bad line */ }
+      const entry = JSON.parse(line);
+      if (!entry?.comment_id || !entry.pair) throw new Error("invalid approval ledger");
+      used.add(entry.comment_id + "|" + entry.pair);
     }
   }
   return used;
@@ -78,7 +79,16 @@ export function loadUsed(ledgerPath) {
 
 export function recordUsed(ledgerPath, entry) {
   mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  appendFileSync(ledgerPath, `${JSON.stringify(entry)}\n`, "utf8");
+  // Serialize the check and append across overlapping wakes. A stale lock fails closed.
+  const lock = ledgerPath + ".lock";
+  mkdirSync(lock);
+  try {
+    if (loadUsed(ledgerPath).has(entry.comment_id + "|" + entry.pair)) return false;
+    appendFileSync(ledgerPath, JSON.stringify(entry) + "\n", "utf8");
+    return true;
+  } finally {
+    rmdirSync(lock);
+  }
 }
 
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
@@ -87,7 +97,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (!String(comment.body || "").includes(MARKER)) return { ok: false, reason: "no approval block" };
   if (comment.authorAgentId) return { ok: false, reason: "written by an agent key" };
   if (comment.authorUserId !== JOSH_USER_ID) return { ok: false, reason: "not written by Josh's Paperclip account" };
-  if (issueId && comment.issueId && comment.issueId !== issueId) return { ok: false, reason: "comment is on another issue" };
+  if (!comment.id || !issueId || comment.issueId !== issueId) return { ok: false, reason: "missing comment ID or comment is on another issue" };
   const parsed = parseBlock(comment.body);
   if (parsed.error) return { ok: false, reason: parsed.error };
   const f = parsed.fields;
@@ -96,6 +106,14 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   }
   if (ESTOP_RE.test(`${f.scope} ${f.words}`)) return { ok: false, reason: "an ESTOP release is Josh-only" };
   const created = parseTime(comment.createdAt);
+  if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
+  const words = v2Norm(f.words);
+  const source = v2Norm(f.said_in);
+  if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
+      /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
+      !(CARD_YES_RE.test(words) || /^i (?:approve|confirm)\b/.test(words)) || CARD_NO_RE.test(words) || f.words.includes("?")) {
+    return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
+  }
   const said = parseTime(f.said_at);
   if (!Number.isFinite(created) || !Number.isFinite(said)) return { ok: false, reason: "time without a timezone" };
   if (said > created + SKEW_MS || created > now + SKEW_MS) return { ok: false, reason: "times are in the future" };
@@ -107,20 +125,34 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
 // Hermes words it "MCP tool '<tool>' on UNTRUSTED server '<server>' ..." and surfaces "mcp-trust/<server>".
 export function promptPair(event) {
   if (!event || typeof event !== "object") return null;
-  const text = [event.command, event.description, event.title, event.surface, event.pattern_key]
-    .filter(v => typeof v === "string").join("\n");
-  const m = /MCP tool '([^']{1,160})' on (?:UNTRUSTED |untrusted )?server '([^']{1,96})'/.exec(text);
+  // Never mistake a string quoted in a shell script or a description for a tool approval.
+  const m = /^MCP tool '([a-z0-9_.-]{1,160})' on (?:UNTRUSTED )?server '([a-z0-9_.-]{1,64})' (?:wants to run|would take this chat past its spend limit)\.(?: |$)/i.exec(event.command);
   if (!m) return null;
   const server = m[2];
+  if (event.surface && event.surface !== "mcp-trust/" + server) return null;
+  if (event.description && !String(event.description).startsWith("Server '" + server + "' ")) return null;
+  if (!event.surface && !event.description && /[;&|$\x60\r\n]/.test(event.command)) return null;
   // Hermes may name the tool with its namespaced form mcp__<server>__<tool>.
   const tool = m[1].replace(new RegExp(`^mcp__${server.replace(/[-.]/g, "[-_.]")}__`, "i"), "");
-  return `${server}/${tool}`.toLowerCase();
+  const pair = (server + "/" + tool).toLowerCase();
+  return PAIR_RE.test(pair) ? pair : null;
+}
+
+export function approvalTarget(event) {
+  if (typeof event?.command !== "string" || !event.command.trim() || event.edit ||
+      (event.choices && (!Array.isArray(event.choices) || !event.choices.includes("once"))) ||
+      ownerOnlyV2([], [event.command])) return null;
+  const pair = promptPair(event);
+  if (pair) return pair;
+  if (/^MCP tool /i.test(event.command) || /^mcp-trust\//.test(event.surface)) return null;
+  // Normalize transport line endings only. Quoted spaces, case and heredoc boundaries matter.
+  return "cmd:" + createHash("sha256").update(event.command.replace(/\r\n/g, "\n")).digest("hex");
 }
 
 // Pick the newest valid approval covering the pending prompt, skipping pairs already used for that comment.
 export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now() }) {
-  const pair = promptPair(event);
-  if (!pair) return { ok: false, reason: "not an MCP tool prompt" };
+  const pair = approvalTarget(event);
+  if (!pair) return { ok: false, reason: "prompt is not relayable" };
   const list = (Array.isArray(comments) ? comments : [])
     .slice()
     .sort((a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0));
