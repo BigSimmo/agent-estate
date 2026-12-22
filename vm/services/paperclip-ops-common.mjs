@@ -25,6 +25,43 @@ export function estopFile() {
   return process.env.PAPERCLIP_ESTOP_FILE || DEFAULT_ESTOP_FILE;
 }
 
+const STRICT_ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Parses a strict ISO-8601 timestamp string (YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM))
+ * with exact calendar, time, and offset range validation. Returns NaN for any non-string,
+ * non-ISO, timezone-less, or calendar-invalid input so callers fail closed.
+ */
+export function parseStrictIsoTimestampMs(value) {
+  if (typeof value !== 'string') return NaN;
+  const m = STRICT_ISO_8601_RE.exec(value);
+  if (!m) return NaN;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return NaN;
+  if (hour > 23 || minute > 59 || second > 59) return NaN;
+  const checkUtc = new Date(0);
+  checkUtc.setUTCFullYear(year, month - 1, day);
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    return NaN;
+  }
+  if (m[8] !== 'Z') {
+    const offHour = Number(m[10]);
+    const offMin = Number(m[11]);
+    if (offHour > 23 || offMin > 59) return NaN;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
 /** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable marker => active (fail closed). */
 export function readEstop(file = estopFile()) {
   try {
@@ -36,11 +73,13 @@ export function readEstop(file = estopFile()) {
       const raw = readFileSync(file, 'utf8').trim();
       if (raw.startsWith('{')) {
         const j = JSON.parse(raw);
-        reason = String(j.reason || reason).slice(0, 200);
-        since = j.since || null;
-        // Optional expiry (temporary stop relayed from a PC). Missing/invalid => permanent (fail closed).
-        const e = j.expires_at ? Date.parse(String(j.expires_at)) : NaN;
-        if (Number.isFinite(e)) expiresMs = e;
+        if (j && typeof j === 'object' && !Array.isArray(j)) {
+          reason = String(j.reason || reason).slice(0, 200);
+          since = j.since || null;
+          // Optional expiry (temporary stop relayed from a PC). Missing/invalid => permanent (fail closed).
+          const e = parseStrictIsoTimestampMs(j.expires_at);
+          if (Number.isFinite(e)) expiresMs = e;
+        }
       } else if (raw) {
         reason = raw.slice(0, 200);
       }
@@ -72,13 +111,13 @@ export function writeEstop(reason, by, file = estopFile(), expiresAt = null) {
     by: String(by || 'unknown').slice(0, 80),
     since: new Date().toISOString(),
   };
-  let expMs = expiresAt ? Date.parse(String(expiresAt)) : NaN;
+  let expMs = parseStrictIsoTimestampMs(expiresAt);
   // Never weaken a stop that is already active: a permanent stop stays permanent,
   // and a temporary one keeps whichever expiry is later.
   const prev = readEstop(file);
   if (prev.active) {
     if (!prev.expires_at) expMs = NaN;
-    else if (Number.isFinite(expMs)) expMs = Math.max(expMs, Date.parse(prev.expires_at));
+    else if (Number.isFinite(expMs)) expMs = Math.max(expMs, parseStrictIsoTimestampMs(prev.expires_at));
   }
   if (Number.isFinite(expMs) && expMs > Date.now()) payload.expires_at = new Date(expMs).toISOString();
   writeFileSync(tmp, JSON.stringify(payload) + '\n', { mode: 0o664 });
