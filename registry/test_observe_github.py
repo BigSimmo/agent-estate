@@ -1,0 +1,66 @@
+import base64
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import observe_github as og
+
+WORKFLOW = """name: x
+on:
+  push:
+  schedule:
+    # - cron: '9 9 9 9 9'
+    - cron: '0 1 * * *' # nightly
+    - cron: "5 2 * * 1"
+  workflow_dispatch:
+jobs:
+  a:
+    steps:
+      - cron: 'not a trigger'
+"""
+
+
+def fake(files, runs=(), fail=None):
+    def get(path):
+        if fail and fail in path:
+            raise og.Unreadable("HTTP 403")
+        if "/runs?" in path:
+            return {"workflow_runs": list(runs)}
+        if "/contents/" in path:
+            name = path.rsplit("/", 1)[1]
+            if files[name] is None:
+                raise og.Unreadable("HTTP 404")
+            return {"content": base64.b64encode(files[name].encode()).decode()}
+        return {"workflows": [{"id": i, "path": f".github/workflows/{name}", "state": "active"} for i, name in enumerate(files)]}
+    return get
+
+
+class ObserveGithub(unittest.TestCase):
+    def test_reads_only_real_schedule_lines(self):
+        self.assertEqual(og.crons(WORKFLOW), ["0 1 * * *", "5 2 * * 1"])
+        self.assertEqual(og.crons("on:\n  schedule:\n  - cron: '1 1 * * *'\n"), ["1 1 * * *"])
+        self.assertEqual(og.crons("on: push\njobs: {}\n"), [])
+
+    def test_result_is_worked_failed_or_unknown(self):
+        for conclusion, expected in (("success", "worked"), ("failure", "failed"), ("cancelled", "unknown"), ("skipped", "unknown")):
+            [job] = og.observe_repo("o/r", fake({"a.yml": WORKFLOW}, [{"conclusion": conclusion, "created_at": "2026-12-22T00:00:00Z"}]))
+            self.assertEqual(job["lastResult"], expected)
+        [never] = og.observe_repo("o/r", fake({"a.yml": WORKFLOW}))
+        self.assertEqual((never["lastRunAt"], never["lastResult"]), (None, "unknown"))
+
+    def test_unlisted_and_vanished_jobs_are_reported(self):
+        out = og.observe(["o/r"], fake({"a.yml": WORKFLOW, "b.yml": WORKFLOW, "gone.yml": None}),
+                         {("r", "a"): "rec-a", ("r", "old"): "rec-old", ("other", "x"): "rec-x"})
+        self.assertEqual((out["unclaimed"], out["vanished"]), (["r/b"], ["rec-old"]))
+        out = og.observe(["o/r"], fake({"b.yml": WORKFLOW}), {("", "gha-r-b"): "gha-r-b"})
+        self.assertEqual(out["unclaimed"], [])
+
+    def test_an_unreadable_repo_never_makes_jobs_vanish(self):
+        for part in ("/workflows?", "/contents/", "/runs?"):
+            out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}, fail=part), {("r", "old"): "rec-old"})
+            self.assertEqual((out["jobs"], out["vanished"], out["unreadable"]), ([], [], {"o/r": "HTTP 403"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

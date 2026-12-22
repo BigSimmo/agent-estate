@@ -67,7 +67,27 @@ Credentials and renewals are shown as counts only.
 | PR 1872 Merge Watch | - | not checked |
 | estate-settings-notion-refresh | - | not checked |
 | deferred-ledger-review | - | not checked |
+| Claude scheduled task jiqs8g | - | 2026-12-22 |
+| Claude scheduled task xotitk | - | 2026-12-22 |
+| Claude scheduled task luwutd | - | 2026-12-22 |
+| Claude scheduled task zj7e5h | - | 2026-12-22 |
+| Claude scheduled task sohuna | - | 2026-12-22 |
+| Claude scheduled task uw268q | - | 2026-12-22 |
+| Claude scheduled task 5tjyed | - | 2026-12-22 |
+| Claude scheduled task 9sbwse | - | 2026-12-22 |
+| Claude scheduled task pgqhtr | - | 2026-12-22 |
+| Claude scheduled task 6ifkkc | - | 2026-12-22 |
+| Claude scheduled task 5qse54 | - | 2026-12-22 |
+| Claude scheduled task qrm6ea | - | 2026-12-22 |
+| Claude scheduled task m1blni | - | 2026-12-22 |
+| Claude scheduled task lrrgtx | - | 2026-12-22 |
+| Claude scheduled task mky7av | - | 2026-12-22 |
+| Claude scheduled task q9lc55 | - | 2026-12-22 |
+| Claude scheduled task ankk7w | - | 2026-12-22 |
+| Claude scheduled task rhv3mr | - | 2026-12-22 |
+| Claude scheduled task uyou97 | - | 2026-12-22 |
 | 90-day rule reference scan and single private ai-rules PR proposal; no automatic publication | - | not checked |
+| Daily cloud census of scheduled jobs | - | not checked |
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
 | josh-edge-hub daily | - | not checked |
 | josh-edge-hub interval | - | not checked |
@@ -91,12 +111,26 @@ Credentials and renewals are shown as counts only.
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
 | Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
+| hermes-config-checks | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| backup-freshness | - | 2026-12-22 |
+| docs-freshness | - | 2026-12-22 |
+| guard-review | - | 2026-12-22 |
+| registry-weekly | - | 2026-12-22 |
+| cloud-rules-freshness | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| guard-review | - | 2026-12-22 |
 | skills-index-freshness | - | not checked |
 | docs-search-monitor | - | not checked |
 | canary-release | - | not checked |
 | skills-index | - | not checked |
 | osv-scanner | - | not checked |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
 | pwa-installability | - | not checked |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
 | daily-health-summary | - | not checked |
 | answer-feedback-weekly | - | not checked |
 | sentry-alerts | - | not checked |
@@ -118,11 +152,13 @@ Credentials and renewals are shown as counts only.
 | ward-flow-nightly-browsers | - | not checked |
 | workflow-keepalive | - | not checked |
 | prune-receipts | - | not checked |
+| secret-scan | - | 2026-12-22 |
 | docs-freshness | - | not checked |
 | daily-release | - | not checked |
 | ward-flow | - | not checked |
 | dependency-audit | - | not checked |
 | backend-uptime | - | not checked |
+| secret-scan | - | 2026-12-22 |
 | Cloud error collector | - | not checked |
 | OpenClaw Cloud Phone Relay keep-alive | - | not checked |
 | Cloud health watch | - | not checked |

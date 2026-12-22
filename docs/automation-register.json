@@ -339,7 +339,8 @@
       "id": "gha-openclaw-hermes-backup-checks",
       "aliases": [
         "077a9f6bb5ff1a55",
-        "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+        "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55",
+        "gha-openclaw-hermes-config-backups-backup-checks"
       ],
       "owner": "github-actions",
       "host": "github-actions",
@@ -636,6 +637,25 @@
       "status": "paused",
       "undo": "install-weekly-sync-check.ps1 -Uninstall (or Unregister-ScheduledTask 'File-tidy weekly sync check')",
       "source": "Not installed: the scheduled task is registered in a later PC step, after sync-check.json exists"
+    },
+    {
+      "id": "cloud-schedule-census",
+      "aliases": [
+        "claude-task-trig_01kvmnx8g1zdz2twyezioxye"
+      ],
+      "owner": "claude",
+      "host": "claude-routine",
+      "schedule": {
+        "cron": "10 9 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Reads the schedules GitHub and Claude really hold and compares them with this registry",
+      "maxGapMinutes": 1800,
+      "firstEvidenceDueAt": "2026-12-24T12:00:00+08:00",
+      "evidence": "Read time inside the JOSA-770 schedule-census document, accepted only when its digest matches",
+      "status": "active",
+      "undo": "Set this record to paused and switch off the Claude scheduled task",
+      "source": "registry/census.py"
     }
   ]
 }

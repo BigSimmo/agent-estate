@@ -5,7 +5,8 @@
     "id": "gha-openclaw-hermes-backup-checks",
     "aliases": [
       "077a9f6bb5ff1a55",
-      "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+      "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55",
+      "gha-openclaw-hermes-config-backups-backup-checks"
     ],
     "owner": "github-actions",
     "host": "github-actions",
