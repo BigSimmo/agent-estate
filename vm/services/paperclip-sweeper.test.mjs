@@ -1,4 +1,124 @@
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
+import { runBoardCadence } from './paperclip-sweeper.mjs';
+
+test('board cadence previews for 24 clean hours, keeps policy fields, and deduplicates status lines', async () => {
+  const hour = 3_600_000;
+  const start = Date.parse('2026-12-21T00:00:00Z');
+  const updatedAt = new Date(start - 30 * hour).toISOString();
+  const stage = { type: 'approval', participants: [{ type: 'user', userId: 'owner' }] };
+  const high = { id: 'high', status: 'in_progress', assigneeAgentId: 'author', updatedAt,
+    kvLabels: { risk: 'high', keep: 'yes', reviewer: 'paused' }, executionPolicy: { commentRequired: false, stages: [stage] } };
+  const stale = { id: 'stale', status: 'blocked', assigneeAgentId: 'author', updatedAt,
+    kvLabels: { needs: 'josh' }, unblockDescriptor: { owner: 'board', action: 'approve release' } };
+  const linked = { ...high, id: 'linked', kvLabels: {}, description: 'https://github.com/example/project/pull/27' };
+  const issues = [high, stale, linked];
+  const agentsById = new Map(['author', 'paused', 'reviewer'].map((id) => [id,
+    { id, name: id, status: id === 'paused' ? 'paused' : 'idle' }]));
+  const state = {};
+  const writes = [];
+  const documents = new Map();
+  let nowMs = start;
+  let fail = false;
+  const call = async (method, route, body) => {
+    const [, , , id, suffix] = route.split('/');
+    const issue = issues.find((task) => task.id === id);
+    if (method === 'GET' && suffix === 'documents') return { statusCode: documents.has(id) ? 200 : 404, json: documents.get(id) };
+    if (method === 'GET') return suffix === 'comments'
+      ? { statusCode: fail ? 503 : 200, json: [] } : { statusCode: 200, json: issue };
+    writes.push({ method, id, body });
+    if (method === 'PATCH' && body.executionPolicy) {
+      assert.deepEqual(body.expectedExecutionPolicy, issue.executionPolicy);
+      assert.equal(body.kvLabels, undefined);
+      Object.assign(issue, { executionPolicy: body.executionPolicy, updatedAt: new Date(nowMs).toISOString() });
+    }
+    if (method === 'PUT') {
+      assert.equal(body.baseRevisionId, documents.get(id)?.latestRevisionId ?? null);
+      documents.set(id, { body: body.body, updatedAt: new Date(nowMs).toISOString(), latestRevisionId: 'revision' });
+    }
+    return { statusCode: 200 };
+  };
+  const sweep = async () => {
+    const report = {};
+    await runBoardCadence({ report, issues, call, writerKey: 'fixture', nowMs, state, agentsById, companyRuns: [],
+      options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['author', 'paused', 'reviewer'], githubRequest: async (url) => {
+        assert.equal(url, 'https://api.github.com/repos/example/project/pulls/27');
+        return { ok: true, json: async () => ({ state: 'open', body: 'RISK: high\nAUTHOR-AGENT: author' }) };
+      } } });
+    return report.boardCadence;
+  };
+  const preview = await sweep();
+  assert.equal(preview.mode, 'report');
+  assert.deepEqual(preview.reviewStages.map(({ id }) => id), ['high', 'linked']);
+  assert.deepEqual(preview.statusLines, ['stale']);
+  for (let h = 1; h <= 26; h++) {
+    nowMs = start + h * hour;
+    fail = h === 1;
+    assert.equal((await sweep()).mode, 'report');
+  }
+  assert.deepEqual(writes, []);
+  nowMs += 2 * hour;
+  assert.equal((await sweep()).mode, 'report');
+  assert.deepEqual(writes, []);
+  for (let h = 1; h <= 24; h++) {
+    nowMs += hour;
+    assert.equal((await sweep()).mode, 'report');
+  }
+  assert.deepEqual(writes, []);
+  nowMs += hour;
+  assert.equal((await sweep()).mode, 'on');
+  assert.deepEqual(writes.map(({ method, id }) => [method, id]),
+    [['PATCH', 'high'], ['PATCH', 'linked'], ['PUT', 'stale']]);
+  assert.deepEqual(high.executionPolicy, { mode: 'normal', commentRequired: false,
+    stages: [stage, { type: 'review', participants: [{ type: 'agent', agentId: 'reviewer' }] }] });
+  assert.deepEqual(high.kvLabels, { risk: 'high', keep: 'yes', reviewer: 'paused' });
+  assert.deepEqual(linked.kvLabels, {});
+  assert.match(writes[2].body.body, /Done .* Next .* Waiting on .* Josh\./);
+  await sweep();
+  assert.equal(writes.length, 3);
+});
+
+test('board cadence leaves review stages unwritten while the review router is report-only', async () => {
+  const nowMs = Date.parse('2026-12-22T00:00:00Z');
+  const issue = { id: 'high', status: 'in_progress', assigneeAgentId: 'author',
+    updatedAt: new Date(nowMs - 3_600_000).toISOString(), kvLabels: { risk: 'high' } };
+  const report = {};
+  const writes = [];
+  await runBoardCadence({ report, issues: [issue], writerKey: 'fixture', nowMs, companyRuns: [],
+    state: { boardCadence: { active: true, lastAt: nowMs - 3_600_000 } },
+    agentsById: new Map(['author', 'reviewer'].map((id) => [id, { id, name: id, status: 'idle' }])),
+    options: { boardCadence: 'auto', reviewRouter: 'report', reviewRota: ['reviewer'] },
+    call: async (method) => { if (method !== 'GET') writes.push(method); return { statusCode: 200, json: issue }; } });
+  assert.deepEqual(report.boardCadence.reviewStages.map(({ id }) => id), ['high']);
+  assert.deepEqual(writes, []);
+});
+
+test('board cadence re-reads ESTOP before a stage or status document write', async () => {
+  const nowMs = Date.parse('2026-12-21T00:00:00Z');
+  const dir = mkdtempSync(join(tmpdir(), 'board-cadence-estop-'));
+  const estopFile = join(dir, 'ESTOP');
+  try {
+    for (const kind of ['stage', 'document']) {
+      const issue = { id: 'issue', status: 'todo', assigneeAgentId: 'author',
+        updatedAt: new Date(nowMs - 25 * 3_600_000).toISOString(), kvLabels: kind === 'stage' ? { risk: 'high' } : {} };
+      const report = {};
+      const seen = [];
+      await runBoardCadence({ report, issues: [issue], writerKey: 'fixture', nowMs, estopFile,
+        state: { boardCadence: { active: true, lastAt: nowMs - 3_600_000 } }, agentsById: new Map([['author', { id: 'author', name: 'author' }],
+          ['reviewer', { id: 'reviewer', name: 'reviewer' }]]), companyRuns: [],
+        options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['reviewer'] }, call: async (method, route) => {
+          seen.push(method);
+          if (seen.length === (kind === 'stage' ? 2 : 4)) writeFileSync(estopFile, JSON.stringify({ active: true }));
+          if (route.endsWith('/documents/sweeper-24-hour-state')) return { statusCode: 404 };
+          return { statusCode: 200, json: route.endsWith('/comments') ? [] : issue };
+        } });
+      assert.ok(seen.every((verb) => verb === 'GET'));
+      assert.equal(report.boardCadence.failures[0].reason, 'estop_active');
+      rmSync(estopFile);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -2676,7 +2796,7 @@ test('retry cap: only issues updated in the last 24 h are read', async (t) => {
     '/api/companies/company/heartbeat-runs': [],
     ...Object.fromEntries([fresh, stale].flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
   });
-  const report = await sweepOnce({ ...mock.options, retryCap: 'report', automationCheck: false });
+  const report = await sweepOnce({ ...mock.options, retryCap: 'report', automationCheck: false, boardCadence: 'off' });
   assert.equal(report.retryCap.scanned, 1);
   assert.deepEqual(report.retryCap.candidates.map((c) => c.issueId), ['F1']);
   assert.equal(mock.requests.filter(([, route]) => route === '/api/issues/S1/comments').length, 0);
@@ -3867,4 +3987,20 @@ test('review router: a future revisit date parks the review; today or past still
   const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
+});
+
+test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {
+  const head = 'c'.repeat(40);
+  const issue = rrIssue({ status: 'todo', assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
+    kvLabels: { kind: 'review', handover: 'auto', author: 'codex', head, size: 'small', reviewer: 'hermes-cloud', risk: 'high' } });
+  const m = await routerSweep(t, { issue, routerOptions: { reviewHandover: 'on' } });
+  const first = await m.sweep();
+  assert.deepEqual(first.reviewHandover.failures, []);
+  assert.deepEqual(first.reviewHandover.onTime, ['JOSA-1']);
+  assert.deepEqual([first.reviewRouter.pending, first.reviewRouter.asked], [[], []]);
+  const later = await m.sweep(31 * RR_MIN);
+  assert.deepEqual(later.reviewHandover.held.concat(later.reviewHandover.failures), []);
+  assert.equal(later.reviewHandover.moved[0].to, 'openclaw-cloud');
+  assert.equal(m.issue().assigneeAgentId, 'id-openclaw-cloud');
+  assert.equal(m.reviewerName(), 'openclaw-cloud');
 });

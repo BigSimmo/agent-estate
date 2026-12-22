@@ -22,6 +22,7 @@ import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
 
@@ -1351,19 +1352,21 @@ function stagedReviewerId(issue) {
   return null;
 }
 
-function reviewCaseIsRoutable(issue, nowMs = Date.now()) {
+function agentReviewAllowed(issue, nowMs = Date.now()) {
   const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
   // A future revisit=YYYY-MM-DD (Perth date) parks the task: same rule as freshness parkedUntilLater().
   const revisit = String(kv.revisit || '');
   if (/^\d{4}-\d{2}-\d{2}$/.test(revisit) && revisit > new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10)) return false;
   if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
+  if (usesReviewHandover(issue)) return false; // handled by runReviewHandoverPass
   if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
-  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
-  const policy = issue?.reviewPolicy;
-  if (String(typeof policy === 'object' && policy ? policy.mode ?? policy.type ?? '' : policy ?? '').toLowerCase() === 'human_only') return false;
-  // A review stage with any person in it is that person's to run; the router never adds an agent beside them.
-  if ((issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
-      (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)))) return false;
+  if (humanReviewOnly(issue)) return false; // a person in the review stage runs it; no agent is added beside them
+  return true;
+}
+
+function reviewCaseIsRoutable(issue, nowMs = Date.now()) {
+  if (!agentReviewAllowed(issue, nowMs)) return false;
+  const kv = issue.kvLabels || {};
   // Only real review cases: a PR link, a reviewer label or an agent already staged as reviewer.
   if (!reviewPrLink(issue) && !kv.reviewer && !stagedReviewerId(issue)) return false;
   return issue.status === 'in_review' || (Boolean(kv.reviewer) && String(kv.risk).toLowerCase() === 'high' &&
@@ -1372,6 +1375,182 @@ function reviewCaseIsRoutable(issue, nowMs = Date.now()) {
 
 const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
 const reviewPrLink = (issue) => PR_LINK.exec(String(issue?.description ?? ''))?.[0] ?? null;
+
+// Only read GitHub API metadata for a linked PR. Never fetch a URL supplied by the task.
+async function linkedReviewRisk(link, request = fetch) {
+  const [, , , owner, repo, , number] = link.split('/');
+  if (!/^[\w.-]+$/.test(owner) || !/^[\w.-]+$/.test(repo) ||
+      [owner, repo].some((part) => part === '.' || part === '..') || !/^\d+$/.test(number)) return {};
+  const base = `https://api.github.com/repos/${owner}/${repo}`;
+  const read = async (route) => {
+    const res = await request(`${base}${route}`, {
+      redirect: 'error', signal: AbortSignal.timeout(4000),
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'paperclip-sweeper' },
+    });
+    if (res.status === 404) return null; // Unavailable to the public reader. An explicit task label still works.
+    if (!res.ok) throw new Error(`github_http_${res.status}`);
+    return res.json();
+  };
+  const pr = await read(`/pulls/${number}`);
+  if (!pr) return { unavailable: true };
+  if (pr.state !== 'open') return {};
+  const author = /^AUTHOR-AGENT:[ \t]*([\w.-]+)[ \t]*$/im.exec(pr.body || '')?.[1]?.toLowerCase();
+  if (/^RISK:[ \t]*(?:high|top)[ \t]*$/im.test(pr.body || '') ||
+      pr.labels?.some(({ name }) => /^(?:(?:high|top)-risk|risk[:=-][ \t]*(?:high|top))$/i.test(name))) {
+    return { high: true, author };
+  }
+  if (!/^[a-f0-9]{40}$/i.test(pr.head?.sha || '')) throw new Error('github_head_unavailable');
+  const statuses = await read(`/commits/${pr.head.sha}/statuses?per_page=100`);
+  if (!Array.isArray(statuses)) throw new Error('github_statuses_unavailable');
+  const high = statuses.some((status) => status.context === 'guard-review' &&
+    /^(?:\d+ guard files? changed|RISK: high declared|top level(?:[ (;]|$))/i.test(status.description || ''));
+  return { high, author };
+}
+
+const BOARD_CADENCE_STATUSES = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
+const BOARD_CADENCE_BATCH = 10;
+const BOARD_CADENCE_MAX_GAP_MS = 90 * 60 * 1000; // VM timer is every 30 minutes; missed runs break the clean window.
+
+function boardCadenceEligible(issue, nowMs) {
+  const kv = issue?.kvLabels || {};
+  return BOARD_CADENCE_STATUSES.has(issue?.status) && issue.visibility !== 'private' &&
+    !trackingOnly(issue) && kv.kind !== 'tracker' && !kv.revisit && !expiredTest(issue, nowMs) && !isCanary(issue) &&
+    !executionLocked(issue) && !issue.activeRecoveryAction && !issue.scheduledRetry &&
+    (issue.status === 'blocked' || !issueReplayHold(issue));
+}
+
+function needsReviewStage(issue) {
+  return agentReviewAllowed(issue) && !(issue.executionPolicy?.stages || []).some((stage) => stage?.type === 'review') &&
+    (/^(high|top)$/i.test(String(issue.kvLabels?.risk ?? '').trim()) || reviewPrLink(issue));
+}
+
+function staleStateLine(issue, comments, agentsById) {
+  const proof = proofReference(comments, issue, Date.parse(issue.startedAt || issue.createdAt), Infinity);
+  const done = proof ? 'completion evidence is recorded' : 'completion is unconfirmed';
+  const { status, unblockDescriptor, kvLabels } = issue;
+  const next = { todo: 'pick up the task', in_progress: 'resume work and record the result',
+    in_review: 'record the review verdict', blocked: briefText(unblockDescriptor?.action) || 'recheck the recorded blocker' }[status];
+  const assigned = agentsById.get(issue.assigneeAgentId)?.name;
+  const reviewer = stagedReviewerId(issue);
+  const blocker = unblockDescriptor?.owner;
+  const blockerAgent = typeof blocker === 'object' ? agentsById.get(blocker?.agentId)?.name : undefined;
+  const owner = kvLabels?.needs === 'josh' ? 'Josh' :
+    (status === 'blocked' && (blockerAgent || (blocker === 'board' && 'the board') ||
+      (blocker?.userId && 'the recorded blocker owner'))) ||
+    (status === 'in_review' && agentsById.get(reviewer)?.name) || assigned ||
+    (issue.assigneeUserId ? 'the assigned board user' : 'an owner to be assigned');
+  return `Sweeper 24-hour state: Done — ${done}. Next — ${next}. Waiting on — ${sanitizeAgentLabel(owner, 'the recorded owner')}.`;
+}
+
+export async function runBoardCadence({ report, issues, call, dryRun, writerKey, estopFile, nowMs, state, agentsById,
+  companyRuns, skipIds = new Set(), options = {} }) {
+  const setting = options.boardCadence ?? process.env.SWEEPER_BOARD_CADENCE ?? 'auto';
+  const saved = state.boardCadence || {};
+  if (setting === 'off') {
+    if (!dryRun) delete state.boardCadence;
+    return;
+  }
+  const contiguous = nowMs >= saved.lastAt && nowMs - saved.lastAt <= BOARD_CADENCE_MAX_GAP_MS;
+  const cleanSince = contiguous ? saved.cleanSince ?? nowMs : nowMs;
+  const active = setting === 'auto' && !dryRun && writerKey && contiguous && saved.active === true;
+  // Review writes stay report-only unless the review router itself is on.
+  const stageWrites = active && reviewRouterMode(options) === 'on';
+  const result = report.boardCadence = { mode: active ? 'on' : 'report', cleanSince, reviewStages: [], statusLines: [], failures: [] };
+  const healthy = agentsById.size > 0 && Array.isArray(companyRuns);
+  const latest = new Map();
+  const busy = new Set();
+  for (const run of healthy ? companyRuns : []) {
+    if (!latest.has(run.agentId)) latest.set(run.agentId, run);
+    if (!TERMINAL_RUN_STATUSES.has(run.status)) busy.add(run.agentId);
+  }
+  const rota = resolveRota(reviewRota(options), agentsById);
+  const stale = (issue) => (issue.assigneeAgentId || issue.assigneeUserId) &&
+    nowMs - Date.parse(issue.updatedAt ?? issue.createdAt) >= DAY_MS;
+  const candidates = issues.filter((i) => !skipIds.has(i.id) && boardCadenceEligible(i, nowMs) &&
+    (stale(i) || needsReviewStage(i))).sort((a, b) => a.id.localeCompare(b.id));
+  const first = candidates.findIndex((i) => i.id.localeCompare(saved.cursor || '') > 0);
+  const ordered = first < 0 ? candidates : [...candidates.slice(first), ...candidates.slice(0, first)];
+  const prRisks = new Map();
+  let cursor = saved.cursor;
+  if (!healthy) result.failures.push({ reason: 'paperclip_agent_or_run_feed_unavailable' });
+  for (const issue of healthy ? ordered.slice(0, BOARD_CADENCE_BATCH) : []) {
+    if (readEstop(estopFile).active) { result.failures.push({ reason: 'estop_active' }); break; }
+    cursor = issue.id;
+    const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+    const readFresh = async () => {
+      const res = await call('GET', route);
+      const fresh = res.json?.issue ?? res.json;
+      if (res.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
+      return fresh;
+    };
+    const mutate = async (method, url, body) => {
+      if (readEstop(estopFile).active) throw new Error('estop_active');
+      const res = await call(method, url, body);
+      if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`paperclip_http_${res.statusCode}`);
+    };
+    try {
+      const fresh = await readFresh();
+      if (!boardCadenceEligible(fresh, nowMs)) continue;
+      if (needsReviewStage(fresh)) {
+        const kv = fresh.kvLabels || {};
+        const labelled = /^(?:high|top)$/i.test(String(kv.risk ?? '').trim());
+        const link = reviewPrLink(fresh);
+        if (!labelled && !prRisks.has(link)) prRisks.set(link, linkedReviewRisk(link, options.githubRequest));
+        const risk = labelled ? { high: true } : await prRisks.get(link);
+        if (risk.unavailable) (result.unavailablePrs ||= []).push(issue.id);
+        const authors = reviewAuthorIds(fresh, agentsById, state.reviewRouter?.[issue.id], null);
+        if (risk.author) for (const agent of agentsById.values()) if (agent.name?.toLowerCase() === risk.author) authors.add(agent.id);
+        const available = (a) => !authors.has(a.id) && !busy.has(a.id) && !reviewerOutOfUsage(a, latest.get(a.id), nowMs);
+        const [named] = kv.reviewer ? resolveRota([String(kv.reviewer).trim().toLowerCase()], agentsById) : [];
+        // A human label remains authoritative. An unavailable agent can fall back to the router's rota.
+        const reviewer = kv.reviewer && !named ? null : [named, ...rota].find((a) => a && available(a));
+        if (risk.high && authors.size && reviewer) {
+          if (stageWrites) {
+            const current = await readFresh();
+            if (JSON.stringify(current) !== JSON.stringify(fresh)) continue;
+            // Paperclip compares and sets the policy independently of task labels.
+            await mutate('PATCH', route, { executionPolicy: reviewPolicyReplacing(current, null, reviewer),
+              expectedExecutionPolicy: current.executionPolicy ?? null });
+            const saved = await readFresh();
+            if (stagedReviewerId(saved) !== reviewer.id) throw new Error('stage_unconfirmed');
+          }
+          result.reviewStages.push({ id: issue.id, reviewer: reviewer.name });
+          // The stage patch refreshes the task. A preview should also leave its status line for a later sweep.
+          // A live pass with the router held back still records the status line now.
+          if (!active || stageWrites) continue;
+        }
+      }
+      if (!stale(fresh)) continue;
+      // A board comment can wake (and on some Paperclip builds reopen) an issue. The task document
+      // stores the same one-line update with revision history and no dispatch side effects.
+      const documentRoute = `${route}/documents/sweeper-24-hour-state`;
+      const existing = await call('GET', documentRoute);
+      const doc = existing.statusCode === 200 ? existing.json : null;
+      if (existing.statusCode !== 404 && (!doc?.latestRevisionId || !Number.isFinite(Date.parse(doc.updatedAt)))) {
+        throw new Error('status_document_unavailable');
+      }
+      if (doc && (doc.lockedAt || !doc.body?.startsWith('Sweeper 24-hour state: ') || Date.parse(doc.updatedAt) > nowMs - DAY_MS)) continue;
+      const comments = completeProofList(await call('GET', `${route}/comments`), 'comments');
+      if (!comments) throw new Error('comments_unavailable');
+      if (comments.some((c) => !c.deletedAt && Date.parse(c.createdAt) > nowMs - DAY_MS)) continue;
+      if (active) {
+        const current = await readFresh();
+        if (current.updatedAt !== fresh.updatedAt || current.status !== fresh.status || !boardCadenceEligible(current, nowMs)) continue;
+        await mutate('PUT', documentRoute, { title: '24-hour state', format: 'markdown', body: staleStateLine(current, comments, agentsById),
+          baseRevisionId: doc?.latestRevisionId ?? null });
+      }
+      result.statusLines.push(issue.id);
+    } catch (error) {
+      result.failures.push({ id: issue.id, reason: String(error?.message || error).slice(0, 100) });
+      if (error.message === 'estop_active') break;
+    }
+  }
+  if (!dryRun) {
+    const clean = setting === 'auto' && writerKey && !result.failures.length;
+    state.boardCadence = { cursor, lastAt: nowMs, active: Boolean(active || (clean && nowMs - cleanSince >= DAY_MS)),
+      cleanSince: clean ? cleanSince : null };
+  }
+}
 
 /** Ids of agents that did the work: assignee, handoff_from, AUTHOR-AGENT line, plus assignees remembered in state. */
 function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
@@ -2794,6 +2973,12 @@ export async function sweepOnce(options = {}) {
   // Runs before the freshness pass so its fixed-table review path only fills cases the router left empty.
   await runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, state, agentsById,
     runHistoryByIssue, companyRuns, newEscalations, skipIds: new Set([...held, ...alertClosed]), options });
+  const latestRunByAgent = new Map();
+  for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
+  await runReviewHandoverPass({ report, issues, call, readLeases, dryRun, writerKey, estopFile: options.estopFile, nowMs, state, agentsById,
+    companyRuns, outOfUsage: (agent) => reviewerOutOfUsage(agent, latestRunByAgent.get(agent.id), nowMs), newEscalations, options });
+  if (!options.closeOnly) await runBoardCadence({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile,
+    nowMs, state, agentsById, companyRuns, skipIds: new Set([...held, ...alertClosed]), options });
 
   // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
   if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
@@ -3392,7 +3577,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     let withheld = false;
     return sweepOnce(sweepOptions)
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter) })}`))
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);

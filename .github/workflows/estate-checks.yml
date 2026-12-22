@@ -32,6 +32,8 @@ jobs:
           python-version: '3.12'
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: Check OpenClaw PC branch naming (synthetic fixture)
+        run: python -B -m unittest discover -s pc/adapters/tests/openclaw-pc-fixture -v
       - name: File-tidy tools (B13/B16, made-up files)
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
@@ -44,6 +46,8 @@ jobs:
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
         run: node --test tools/intent/*.test.mjs
+      - name: PR labels and merge gate (made-up PRs)
+        run: node --test tools/pr-gate/pr-gate.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
@@ -57,6 +61,10 @@ jobs:
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
         run: node --test vm/services/paperclip-runaway-stop.test.mjs
+      - name: Run the review handover tests (synthetic, no network)
+        run: node --test vm/services/paperclip-review-handover.test.mjs
+      - name: Run the alert routes tests (synthetic, no network)
+        run: node --test vm/services/paperclip-alert-routes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py

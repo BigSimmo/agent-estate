@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Installs the alert routes job on the Paperclip server. Run as root: bash -s <check|install|verify|block-telegram|unblock-telegram|undo>
+# Holds no secrets. /etc/paperclip/alert-routes.env must already exist (see docs/alert-routes.md).
+set -euo pipefail
+SHA=fb45fa7821a52bf6eef1b9ca7527c139912be820
+RAW="${RAW:-https://raw.githubusercontent.com/BigSimmo/agent-estate/$SHA/vm/services}"
+R="${ROOT:-}"                       # test prefix only
+SVC=$R/opt/paperclip/services; UNIT=$R/etc/systemd/system; ENVD=$R/etc/paperclip
+BK=$R/root/audit-fix-backups/alert-routes
+NAME=paperclip-alert-routes; OWNER="${OWNER:-root:root}"
+DROP=$UNIT/$NAME.service.d
+FILES="
+858fe81229d48342cf35d8e8d6a37217437f4531c8c06a2b3c42b37ab8af0250 $NAME.mjs $SVC
+e3d35f089402506db41b9572afc4824bbb7c7562ac2c29690453c87d525a33c7 quiet-hours.mjs $SVC
+e5f6ad5e92f609d83382f75304ae73c156da49653f6b739a31fbe1e7971ddaf5 quiet-hours.json $SVC
+89e4700965fdf01aa5327e5ac90ece6f0771d0dd329ecef9d7687ee890fa79e5 $NAME.service $UNIT
+74c737a0935e6fb79633ed635237444834042704e53c3ecfc37c9647c92fd40e $NAME.timer $UNIT
+"
+die() { echo "STOP: $*" >&2; exit 1; }
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+
+# Any doubt about the emergency stop counts as "on".
+stopcheck() {
+  local p
+  [ "$(grep -cE '^[[:space:]]*PAPERCLIP_ESTOP_FILE[[:space:]]*=' "$ENVD/paperclip.env")" = 1 ] || die "the emergency stop path isn't set exactly once"
+  ! grep -qE '^[[:space:]]*PAPERCLIP_ESTOP_FILE[[:space:]]*=' "$ENVD/notify.env" || die "notify.env also sets the emergency stop path"
+  p=$(sed -nE 's/^PAPERCLIP_ESTOP_FILE=//p' "$ENVD/paperclip.env" | tr -d '\r')
+  if [[ $p =~ ^\"([^\"]*)\"[[:space:]]*$ || $p =~ ^\'([^\']*)\'[[:space:]]*$ ]]; then p=${BASH_REMATCH[1]}; fi
+  [[ $p =~ ^/[A-Za-z0-9._/-]+$ ]] || die "can't read the emergency stop path"
+  [ -d "$(dirname "$p")" ] || die "the emergency stop folder is missing"
+  [ ! -e "$p" ] && [ ! -L "$p" ] || die "the emergency stop is on; installing now would send a loud alert"
+}
+
+check() {
+  local hm; hm=$((10#$(TZ=Australia/Perth date +%H%M)))
+  if (( hm >= 2030 || hm < 330 )); then [ "${1:-}" = readonly ] || die "no server changes 20:30-03:30 AWST"; fi
+  [ -f "$SVC/paperclip-ops-common.mjs" ] || die "ops-common missing"
+  grep -q 'export function readEstop' "$SVC/paperclip-ops-common.mjs" || die "readEstop missing"
+  stopcheck
+  for k in PAPERCLIP_NOTIFY_TELEGRAM_TOKEN PAPERCLIP_NOTIFY_TELEGRAM_CHAT; do grep -qE "^$k=.+" "$ENVD/notify.env" || die "$k missing"; done
+  while read -r want f dir; do [ -n "$want" ] || continue
+    if [ -e "$dir/$f" ] && [ "$(sum "$dir/$f")" != "$want" ]; then die "a different $f is already there"; fi
+  done <<<"$FILES"
+  echo "check ok"
+}
+
+envcheck() {
+  local e=$ENVD/alert-routes.env k
+  [ -f "$e" ] || die "alert-routes.env missing"
+  [ "$(stat -c '%a %U:%G' "$e")" = "600 $OWNER" ] || die "alert-routes.env must be 600 $OWNER"
+  for k in PUSHOVER_APP_TOKEN PUSHOVER_USER_KEY HEALTHCHECKS_ALERT_ROUTES_PING_URL; do [ "$(grep -cE "^$k=.+" "$e")" = 1 ] || die "$k missing or repeated"; done
+}
+
+run() { systemd-run --quiet --pipe --wait --collect -p User=paperclip-auto -p EnvironmentFile=/etc/paperclip/paperclip.env \
+  -p EnvironmentFile=/etc/paperclip/notify.env -p EnvironmentFile=/etc/paperclip/alert-routes.env \
+  /usr/bin/node /opt/paperclip/services/$NAME.mjs "$1"; }
+
+# Removes only this script's own test drop-in.
+unblock() { rm -f "$DROP/blocked.conf" "$DROP/blocked.env"; rmdir "$DROP" 2>/dev/null || true; }
+
+undo() {
+  systemctl disable --now $NAME.timer 2>/dev/null || true
+  systemctl stop $NAME.service 2>/dev/null || true
+  unblock
+  # Remove only files this script added and nothing has changed since.
+  if [ -f "$BK/added" ]; then
+    while read -r want f dir; do [ -n "$want" ] || continue
+      if grep -qxF "$dir/$f" "$BK/added" && [ -f "$dir/$f" ] && [ "$(sum "$dir/$f")" = "$want" ]; then
+        case $f in quiet-hours.*) grep -lE "quiet-hours\.mjs" "$SVC"/*.mjs 2>/dev/null | grep -vqE "/($NAME|quiet-hours)\.mjs$" && { echo "kept $f: another job uses it"; continue; };; esac
+        rm "$dir/$f"; echo "removed $f"
+      fi
+    done <<<"$FILES"
+    rm "$BK/added"
+  fi
+  systemctl daemon-reload
+  echo "UNDONE. Now pause the alert-routes check in Healthchecks, or it will alert."
+}
+
+install_all() {
+  check; envcheck
+  local tmp; tmp=$(mktemp -d); mkdir -p "$BK"; chmod 700 "$BK"; touch "$BK/added"
+  while read -r want f dir; do [ -n "$want" ] || continue
+    curl -fsS -m 30 -o "$tmp/$f" "$RAW/$f" || die "download failed: $f"
+    [ "$(sum "$tmp/$f")" = "$want" ] || die "hash mismatch: $f"
+  done <<<"$FILES"
+  trap 'echo "failed, undoing" >&2; trap - ERR; undo; exit 1' ERR
+  while read -r want f dir; do [ -n "$want" ] || continue
+    [ -e "$dir/$f" ] && continue
+    echo "$dir/$f" >> "$BK/added"
+    install -m 0644 "$tmp/$f" "$dir/$f"
+  done <<<"$FILES"
+  rm -rf "$tmp"
+  systemctl daemon-reload
+  systemd-analyze verify "$UNIT/$NAME.service" "$UNIT/$NAME.timer"
+  local out; out=$(run --dry-run); echo "$out"
+  grep -q '"up":{"telegram":true,"pushover":true}' <<<"$out"
+  grep -q '"sent":\[\]' <<<"$out"
+  (stopcheck)
+  local from; from=$(date +%s)
+  systemctl enable --now $NAME.timer
+  systemctl start $NAME.service
+  # One more try, so a single dropped ping doesn't undo a good install.
+  if ! verify "$from"; then sleep "${RETRY_WAIT:-30}"; from=$(date +%s); systemctl start $NAME.service; verify "$from"; fi
+  trap - ERR
+  echo "INSTALLED"
+}
+
+# Healthy means: a report since the given time (default: the last 10 minutes) that saved its state, reached both routes and
+# pinged the outside watcher.
+verify() {
+  local from=${1:-$(( $(date +%s) - 600 ))} report
+  [ "$(systemctl is-active $NAME.timer)" = active ] || { echo "NOT HEALTHY: timer is not running" >&2; return 1; }
+  report=$(journalctl -u $NAME.service --since "@$from" --no-pager -o cat | grep '"event":"alert_routes"' | tail -1) || true
+  echo "${report:-no report}"
+  REPORT=$report node -e '
+    let r; try { r = JSON.parse(process.env.REPORT); } catch { process.exit(1); }
+    process.exit(r.dryRun === false && r.ok === true && r.stateSaved === true && r.up?.telegram === true && r.up?.pushover === true && r.pinged === true ? 0 : 1);
+  ' || { echo "NOT HEALTHY: see the report above" >&2; return 1; }
+  echo "HEALTHY"
+}
+
+case "${1:-}" in
+  check) check readonly ;;
+  install) install_all ;;
+  verify) verify ;;
+  # EnvironmentFile beats Environment=, so the wrong chat has to come from a later file.
+  block-telegram) mkdir -p "$DROP"; echo 'PAPERCLIP_NOTIFY_TELEGRAM_CHAT=1' > "$DROP/blocked.env"; printf '[Service]\nEnvironmentFile=/etc/systemd/system/%s.service.d/blocked.env\n' $NAME > "$DROP/blocked.conf"; systemctl daemon-reload; echo blocked ;;
+  unblock-telegram) unblock; systemctl daemon-reload; echo unblocked ;;
+  loud-test) run --loud-test ;;
+  undo) undo ;;
+  *) echo "usage: check|install|verify|loud-test|block-telegram|unblock-telegram|undo" >&2; exit 2 ;;
+esac
