@@ -1,4 +1,5 @@
 import base64
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -70,6 +71,22 @@ class ObserveGithub(unittest.TestCase):
         # An unreadable repository keeps its own jobs; they are never blamed on a shorter name.
         out = og.observe(["o/r", "o/r-x"], fake({"b.yml": WORKFLOW}, fail="/o/r-x/"), keys)
         self.assertEqual((out["vanished"], out["unreadable"]), ([], {"o/r-x": "HTTP 403"}))
+
+    def test_a_private_job_is_listed_without_naming_it(self):
+        keys = {("", og.private_id("R", "A")): "private-a", ("", og.private_id("r", "old")): "private-old"}
+        out = og.observe(["o/r"], fake({"a.yml": WORKFLOW, "b.yml": WORKFLOW}), keys)
+        self.assertEqual((out["unclaimed"], out["vanished"]), (["r/b"], ["private-old"]))
+        # Its repository is unknown, so it never vanishes while any repository is unreadable.
+        out = og.observe(["o/r", "o/x"], fake({"a.yml": WORKFLOW}, fail="/o/x/"), keys)
+        self.assertEqual((out["unclaimed"], out["vanished"]), ([], []))
+
+    def test_only_known_public_repositories_are_named(self):
+        public = {"agent-estate", "ai-rules", "edge-platform", "hermes-agent", "psychsift", "ward-flow"}
+        allowed = public | {"private repository", "medications"}  # medications: listed earlier, visibility not checked
+        for file in (og.ROOT / "automations").glob("*.json"):
+            host = json.loads(file.read_text(encoding="utf-8")).get("host") or ""
+            if host.startswith("GitHub · "):
+                self.assertIn(host[len("GitHub · "):].lower(), allowed, f"{file.name}: use observe_github.private_id for a private repository")
 
     def test_jobs_listed_in_an_archived_repo_have_vanished(self):
         out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}), {("r", "a"): "rec-a"}, archived={"o/r"})

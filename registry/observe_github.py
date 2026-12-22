@@ -10,6 +10,7 @@ Uses GH_TOKEN or GITHUB_TOKEN when set. A repository that cannot be read is list
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -105,13 +106,20 @@ def observe_repo(repo, get=github_get):
     return sorted(jobs, key=lambda job: job["workflow"])
 
 
+def private_id(repo, workflow):
+    """Record name for a job in a private repository. This registry is public, so such a record names neither."""
+    return "github-private-" + hashlib.sha256(f"{repo}/{workflow}".lower().encode()).hexdigest()[:16]
+
+
 def registered(root=ROOT):
     """{ (repo name, workflow): record id } for GitHub records, from `host`/`name` or the checker's workflow file."""
     keys = {}
     for file in sorted((root / "automations").glob("*.json")):
         record = json.loads(file.read_text(encoding="utf-8"))
         match = re.match(r"GitHub · (.+)$", record.get("host") or "")
-        if match:
+        if file.stem.startswith("github-private-"):
+            keys[("", file.stem)] = file.stem
+        elif match:
             keys[(match[1].lower(), record["name"].lower())] = file.stem
         checker = record.get("checker") or {}
         if checker.get("host") == "github-actions" and checker.get("status") != "retired":
@@ -133,11 +141,15 @@ def compare(jobs, repos, unreadable, keys):
         if owners:
             owner = max(owners, key=len)
             keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
+    private = {private_id(*job) for job in seen}
+    # A private record does not say which repository it is in, so it has vanished only when every one was read.
+    gone = {name for (repo, label), name in keys.items()
+            if not repo and label.startswith("github-private-") and label not in private} if read == known else set()
     return {
         "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
-                            if ("", f"gha-{repo}-{workflow}") not in keys),
-        "vanished": sorted({name for (repo, workflow), name in keys.items()
-                           if (repo, workflow) not in seen and repo in read}),
+                            if ("", f"gha-{repo}-{workflow}") not in keys and ("", private_id(repo, workflow)) not in keys),
+        "vanished": sorted(gone | {name for (repo, workflow), name in keys.items()
+                                   if (repo, workflow) not in seen and repo in read}),
     }
 
 
