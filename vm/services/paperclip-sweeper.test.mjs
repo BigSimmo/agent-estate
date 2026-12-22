@@ -40,7 +40,7 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
   const sweep = async () => {
     const report = {};
     await runBoardCadence({ report, issues, call, writerKey: 'fixture', nowMs, state, agentsById, companyRuns: [],
-      options: { boardCadence: 'auto', reviewRota: ['author', 'paused', 'reviewer'], githubRequest: async (url) => {
+      options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['author', 'paused', 'reviewer'], githubRequest: async (url) => {
         assert.equal(url, 'https://api.github.com/repos/example/project/pulls/27');
         return { ok: true, json: async () => ({ state: 'open', body: 'RISK: high\nAUTHOR-AGENT: author' }) };
       } } });
@@ -77,6 +77,21 @@ test('board cadence previews for 24 clean hours, keeps policy fields, and dedupl
   assert.equal(writes.length, 3);
 });
 
+test('board cadence leaves review stages unwritten while the review router is report-only', async () => {
+  const nowMs = Date.parse('2026-12-22T00:00:00Z');
+  const issue = { id: 'high', status: 'in_progress', assigneeAgentId: 'author',
+    updatedAt: new Date(nowMs - 3_600_000).toISOString(), kvLabels: { risk: 'high' } };
+  const report = {};
+  const writes = [];
+  await runBoardCadence({ report, issues: [issue], writerKey: 'fixture', nowMs, companyRuns: [],
+    state: { boardCadence: { active: true, lastAt: nowMs - 3_600_000 } },
+    agentsById: new Map(['author', 'reviewer'].map((id) => [id, { id, name: id, status: 'idle' }])),
+    options: { boardCadence: 'auto', reviewRouter: 'report', reviewRota: ['reviewer'] },
+    call: async (method) => { if (method !== 'GET') writes.push(method); return { statusCode: 200, json: issue }; } });
+  assert.deepEqual(report.boardCadence.reviewStages.map(({ id }) => id), ['high']);
+  assert.deepEqual(writes, []);
+});
+
 test('board cadence re-reads ESTOP before a stage or status document write', async () => {
   const nowMs = Date.parse('2026-12-21T00:00:00Z');
   const dir = mkdtempSync(join(tmpdir(), 'board-cadence-estop-'));
@@ -90,7 +105,7 @@ test('board cadence re-reads ESTOP before a stage or status document write', asy
       await runBoardCadence({ report, issues: [issue], writerKey: 'fixture', nowMs, estopFile,
         state: { boardCadence: { active: true, lastAt: nowMs - 3_600_000 } }, agentsById: new Map([['author', { id: 'author', name: 'author' }],
           ['reviewer', { id: 'reviewer', name: 'reviewer' }]]), companyRuns: [],
-        options: { boardCadence: 'auto', reviewRota: ['reviewer'] }, call: async (method, route) => {
+        options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['reviewer'] }, call: async (method, route) => {
           seen.push(method);
           if (seen.length === (kind === 'stage' ? 2 : 4)) writeFileSync(estopFile, JSON.stringify({ active: true }));
           if (route.endsWith('/documents/sweeper-24-hour-state')) return { statusCode: 404 };
@@ -3266,7 +3281,7 @@ const rrIssue = (fields = {}) => ({ id: 'rv-1', identifier: 'JOSA-1', title: 'Sy
   assigneeAgentId: 'id-codex', kvLabels: {}, description: 'Synthetic. PR: https://github.com/example/repo/pull/1', createdAt: '2026-12-12T04:00:00Z',
   updatedAt: '2026-12-12T05:19:00Z', ...fields });
 
-async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {}, onIssueGet = null } = {}) {
+async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [], comments: seedComments = [], routerOptions = {}, onIssueGet = null, onCommentPost = null, onIssuePatch = null } = {}) {
   let current = issue;
   const comments = [...seedComments];
   const mock = await mockSweep(t, {
@@ -3274,12 +3289,20 @@ async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [
     '/api/companies/company/agents': () => agents,
     '/api/companies/company/heartbeat-runs': () => runs,
     [`/api/issues/${issue.id}`]: ({ method }, body) => {
-      if (method === 'PATCH') return (current = { ...current, ...body });
+      if (method === 'PATCH') {
+        const failed = onIssuePatch?.(body);
+        if (failed) return failed;
+        return (current = { ...current, ...body });
+      }
       if (onIssueGet) onIssueGet();
       return current;
     },
     [`/api/issues/${issue.id}/comments`]: ({ method }, body) => {
-      if (method === 'POST') comments.push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.clock.now).toISOString() });
+      if (method === 'POST') {
+        const failed = onCommentPost?.(body);
+        if (failed) return failed;
+        comments.push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.clock.now).toISOString() });
+      }
       return comments;
     },
   });
@@ -3290,7 +3313,7 @@ async function routerSweep(t, { agents = rrAgents(), issue = rrIssue(), runs = [
     mock.clock.now = mock.options.nowMs + offsetMs;
     return sweepOnce({ ...mock.options, nowMs: mock.clock.now, writerKey: 'synthetic', estopFile, automationCheck: false,
       taskHygieneCheck: false, staleLockRelease: 'off', notify: async (text) => { notes.push(text); return { sent: true }; },
-      ...routerOptions, ...extra });
+      reviewRouter: 'on', ...routerOptions, ...extra });
   };
   const routerWrites = () => mock.writes().filter(([, url]) => url.startsWith(`/api/issues/${issue.id}`));
   const patches = () => mock.writes().filter(([m, url]) => m === 'PATCH' && url === `/api/issues/${issue.id}`);
@@ -3475,15 +3498,31 @@ test('review router: dry run and report mode make no writes', async (t) => {
   assert.equal(rep.reviewRouter.asked[0].to, 'hermes-cloud');
 });
 
-test('review router: flag off disables the pass; default is on and bad values fail safe to report', async (t) => {
+test('review router: flag off disables the pass; default is report and bad values fail safe to report', async (t) => {
   const off = await routerSweep(t, { routerOptions: { reviewRouter: 'off' } });
   const report = await off.sweep();
   assert.equal(Object.hasOwn(report, 'reviewRouter'), false);
   assert.deepEqual(off.routerWrites().filter(([method]) => method !== 'GET'), []);
-  assert.equal(reviewRouterMode({}, {}), 'on');
+  assert.equal(reviewRouterMode({}, {}), 'report');
+  assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'on' }), 'on');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'OFF' }), 'off');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'report' }), 'report');
   assert.equal(reviewRouterMode({}, { SWEEPER_REVIEW_ROUTER: 'bogus' }), 'report');
+});
+
+test('review router: unset env uses the report default and makes no writes; SWEEPER_REVIEW_ROUTER=on still writes', async (t) => {
+  const prev = process.env.SWEEPER_REVIEW_ROUTER;
+  delete process.env.SWEEPER_REVIEW_ROUTER;
+  t.after(() => { if (prev === undefined) delete process.env.SWEEPER_REVIEW_ROUTER; else process.env.SWEEPER_REVIEW_ROUTER = prev; });
+  const unset = await routerSweep(t, { routerOptions: { reviewRouter: undefined } });
+  const unsetReport = await unset.sweep();
+  assert.equal(unsetReport.reviewRouter.mode, 'report');
+  assert.deepEqual(unset.routerWrites().filter(([method]) => method !== 'GET'), []);
+  process.env.SWEEPER_REVIEW_ROUTER = 'on';
+  const on = await routerSweep(t, { routerOptions: { reviewRouter: undefined } });
+  const onReport = await on.sweep();
+  assert.equal(onReport.reviewRouter.mode, 'on');
+  assert.equal(on.reviewerName(), 'hermes-cloud');
 });
 
 test('review router: owner_only and needs=josh issues are never routed to agents', async (t) => {
@@ -3642,6 +3681,241 @@ test('review router: an accepted reviewer later named as the author is replaced'
   assert.notEqual(m.reviewerName(), 'hermes-cloud');
 });
 
+test('review router: a review-request comment that succeeds on the first attempt is not retried or flagged', async (t) => {
+  let posts = 0;
+  const m = await routerSweep(t, { onCommentPost: () => { posts += 1; return null; } });
+  const report = await m.sweep();
+  assert.equal(posts, 1);
+  assert.equal(m.comments.length, 1);
+  assert.match(m.comments[0].body, /Sweeper: review requested from hermes-cloud/);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().length, 1);
+  assert.deepEqual(report.reviewRouter.failures, []);
+  assert.equal(report.reviewRouter.asked[0].to, 'hermes-cloud');
+});
+
+test('review router: a failed review-request comment is retried once and then succeeds', async (t) => {
+  let posts = 0;
+  const m = await routerSweep(t, { onCommentPost: () => (++posts === 1 ? { statusCode: 503 } : null) });
+  const report = await m.sweep();
+  assert.equal(posts, 2);
+  assert.equal(m.comments.length, 1);
+  assert.match(m.comments[0].body, /Sweeper: review requested from hermes-cloud/);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().length, 1);
+  assert.deepEqual(report.reviewRouter.failures, []);
+  assert.equal(report.reviewRouter.asked[0].to, 'hermes-cloud');
+  const state = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFailed, undefined);
+});
+
+test('review router: a review-request comment that fails twice flags the task needs=josh', async (t) => {
+  let posts = 0;
+  const m = await routerSweep(t, { onCommentPost: () => { posts += 1; return { statusCode: 503 }; } });
+  const report = await m.sweep();
+  assert.equal(posts, 2);
+  assert.equal(m.comments.length, 0);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.equal(m.patches().length, 2);
+  assert.deepEqual(m.patches().at(-1)[2].kvLabels, { reviewer: 'hermes-cloud', needs: 'josh' });
+  assert.deepEqual(report.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'comment request failed' }]);
+  const state = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFailed, m.options.nowMs);
+});
+
+test('review router: a failed needs=josh flag is retried on the next sweep', async (t) => {
+  let flagAttempts = 0;
+  const m = await routerSweep(t, {
+    onCommentPost: () => ({ statusCode: 503 }),
+    onIssuePatch: (body) => (body?.kvLabels?.needs === 'josh' && ++flagAttempts === 1 ? { statusCode: 503 } : null),
+  });
+  const first = await m.sweep();
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.deepEqual(first.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'flag HTTP 503' }]);
+  const second = await m.sweep(RR_MIN);
+  assert.equal(flagAttempts, 2);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.deepEqual(second.reviewRouter.failures, []);
+});
+
+test('review router: a failed escalation flag retry stays on that issue and later reviews still run', async (t) => {
+  const issues = {
+    'rv-1': rrIssue(),
+    'rv-2': rrIssue({ id: 'rv-2', identifier: 'JOSA-2' }),
+  };
+  const comments = { 'rv-1': [], 'rv-2': [] };
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : [issues['rv-1'], issues['rv-2']]),
+    '/api/companies/company/agents': () => rrAgents(),
+    '/api/companies/company/heartbeat-runs': () => [],
+    '/api/issues/rv-1': ({ method }, body) => {
+      if (method === 'PATCH') {
+        if (body?.kvLabels?.needs === 'josh') return { statusCode: 503 };
+        return (issues['rv-1'] = { ...issues['rv-1'], ...body });
+      }
+      return issues['rv-1'];
+    },
+    '/api/issues/rv-2': ({ method }, body) => {
+      if (method === 'PATCH') return (issues['rv-2'] = { ...issues['rv-2'], ...body });
+      return issues['rv-2'];
+    },
+    '/api/issues/rv-1/comments': ({ method }) => {
+      if (method === 'POST') return { statusCode: 503 };
+      return comments['rv-1'];
+    },
+    '/api/issues/rv-2/comments': ({ method }, body) => {
+      if (method === 'POST') comments['rv-2'].push({ authorUserId: 'board', body: body.body, createdAt: new Date(mock.options.nowMs).toISOString() });
+      return comments['rv-2'];
+    },
+  });
+  const estopFile = join(mock.options.stateFile, '..', 'estop');
+  const sweep = (offsetMs = 0) => sweepOnce({ ...mock.options, nowMs: mock.options.nowMs + offsetMs, writerKey: 'synthetic',
+    estopFile, automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', reviewRouter: 'on',
+    notify: async () => ({ sent: true }) });
+  await sweep();
+  assert.equal(issues['rv-1'].kvLabels?.reviewer, 'hermes-cloud');
+  assert.equal(issues['rv-1'].kvLabels?.needs, undefined);
+  assert.equal(issues['rv-2'].kvLabels?.reviewer, 'hermes-cloud');
+  mock.requests.length = 0;
+  const second = await sweep(RR_MIN);
+  assert.deepEqual(second.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: 'flag HTTP 503' }]);
+  const state = JSON.parse(readFileSync(mock.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFailed, mock.options.nowMs);
+  assert.equal(state.reviewRouter['rv-1'].commentFlagged, undefined);
+  assert.equal(issues['rv-1'].kvLabels?.needs, undefined);
+  assert.ok(second.reviewRouter.pending.includes('JOSA-2'), JSON.stringify(second.reviewRouter));
+  assert.equal(issues['rv-2'].kvLabels?.reviewer, 'hermes-cloud');
+  assert.ok(mock.requests.some(([, url]) => url.startsWith('/api/issues/rv-2')), JSON.stringify(mock.requests));
+});
+
+test('review router: a completed assignment still counts toward the ask cap when comment and flag both fail', async (t) => {
+  const issues = Object.fromEntries(Array.from({ length: 7 }, (_, i) => {
+    const n = i + 1;
+    return [`rv-${n}`, rrIssue({ id: `rv-${n}`, identifier: `JOSA-${n}` })];
+  }));
+  const comments = Object.fromEntries(Object.keys(issues).map((id) => [id, []]));
+  const routes = {
+    '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : Object.values(issues)),
+    '/api/companies/company/agents': () => rrAgents(),
+    '/api/companies/company/heartbeat-runs': () => [],
+  };
+  for (const id of Object.keys(issues)) {
+    routes[`/api/issues/${id}`] = ({ method }, body) => {
+      if (method === 'PATCH') {
+        if (body?.kvLabels?.needs === 'josh') return { statusCode: 503 };
+        return (issues[id] = { ...issues[id], ...body });
+      }
+      return issues[id];
+    };
+    routes[`/api/issues/${id}/comments`] = ({ method }) => {
+      if (method === 'POST') return { statusCode: 503 };
+      return comments[id];
+    };
+  }
+  const mock = await mockSweep(t, routes);
+  const estopFile = join(mock.options.stateFile, '..', 'estop');
+  const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', estopFile, automationCheck: false,
+    taskHygieneCheck: false, staleLockRelease: 'off', reviewRouter: 'on', notify: async () => ({ sent: true }) });
+  const assigned = Object.values(issues).filter((issue) => issue.kvLabels?.reviewer === 'hermes-cloud');
+  assert.equal(assigned.length, 5);
+  assert.equal(issues['rv-6'].kvLabels?.reviewer, undefined);
+  assert.equal(issues['rv-7'].kvLabels?.reviewer, undefined);
+  assert.deepEqual(report.reviewRouter.skipped.filter((s) => s.reason === 'ask_cap_reached').map((s) => s.issueId), ['rv-6', 'rv-7']);
+});
+
+test('review router: ESTOP after a failed comment POST records the miss so a later sweep can flag', async (t) => {
+  let posts = 0;
+  let estopFile = null;
+  const m = await routerSweep(t, {
+    onCommentPost: () => {
+      posts += 1;
+      if (estopFile) writeFileSync(estopFile, 'ESTOP');
+      return { statusCode: 503 };
+    },
+  });
+  estopFile = m.estopFile;
+  const first = await m.sweep();
+  assert.equal(posts, 1);
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.ok(first.reviewRouter.failures.some((f) => f.reason === 'estop_active'), JSON.stringify(first.reviewRouter.failures));
+  const stopped = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(stopped.reviewRouter['rv-1'].commentFailed, m.options.nowMs);
+  assert.equal(stopped.reviewRouter['rv-1'].commentFlagged, undefined);
+  rmSync(m.estopFile);
+  const second = await m.sweep(RR_MIN);
+  assert.equal(posts, 1);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.deepEqual(second.reviewRouter.failures, []);
+  const recovered = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(recovered.reviewRouter['rv-1'].commentFlagged, true);
+});
+
+test('review router: ESTOP raised during the flag re-read stops the needs=josh PATCH', async (t) => {
+  let posts = 0;
+  let estopFile = null;
+  const m = await routerSweep(t, {
+    onCommentPost: () => { posts += 1; return { statusCode: 503 }; },
+    onIssueGet: () => { if (posts >= 2 && estopFile) writeFileSync(estopFile, 'ESTOP'); },
+  });
+  estopFile = m.estopFile;
+  const report = await m.sweep();
+  assert.equal(posts, 2);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().filter(([, , body]) => body?.kvLabels?.needs === 'josh').length, 0);
+  assert.ok(report.reviewRouter.failures.some((f) => f.reason === 'estop_active'), JSON.stringify(report.reviewRouter.failures));
+});
+
+test('review router: a successful needs=josh flag is not reapplied after the flag is cleared', async (t) => {
+  const m = await routerSweep(t, { onCommentPost: () => ({ statusCode: 503 }) });
+  await m.sweep();
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  Object.assign(m.issue(), { kvLabels: { reviewer: 'hermes-cloud' } });
+  const patches = m.patches().length;
+  await m.sweep(RR_MIN);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(m.patches().length, patches);
+  const state = JSON.parse(readFileSync(m.options.stateFile, 'utf8'));
+  assert.equal(state.reviewRouter['rv-1'].commentFlagged, true);
+});
+
+test('review router: a later failed review request resets flag delivery and retries a failed flag', async (t) => {
+  let flagAttempts = 0;
+  const m = await routerSweep(t, {
+    onCommentPost: () => ({ statusCode: 503 }),
+    onIssuePatch: (body) => (body?.kvLabels?.needs === 'josh' && ++flagAttempts === 2 ? { statusCode: 503 } : null),
+  });
+  await m.sweep();
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  Object.assign(m.issue(), { kvLabels: { reviewer: 'hermes-cloud' } });
+  const second = await m.sweep(30 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-cli');
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.ok(second.reviewRouter.failures.some((f) => f.reason === 'flag HTTP 503'), JSON.stringify(second.reviewRouter.failures));
+  const third = await m.sweep(31 * RR_MIN);
+  assert.equal(flagAttempts, 3);
+  assert.equal(m.issue().kvLabels?.needs, 'josh');
+  assert.deepEqual(third.reviewRouter.failures, []);
+});
+
+test('review router report mode posts no review-request comments and does not flag the task', async (t) => {
+  const m = await routerSweep(t, {
+    routerOptions: { reviewRouter: 'report' },
+    onCommentPost: () => assert.fail('report mode posted a review-request comment'),
+  });
+  const report = await m.sweep();
+  assert.deepEqual(m.routerWrites().filter(([method]) => method !== 'GET'), []);
+  assert.equal(m.comments.length, 0);
+  assert.equal(m.issue().kvLabels?.needs, undefined);
+  assert.equal(report.reviewRouter.mode, 'report');
+  assert.equal(report.reviewRouter.asked[0].to, 'hermes-cloud');
+  assert.deepEqual(report.reviewRouter.failures, []);
+});
+
 test('reviewRouterLog: ids-only summary for the sweep log line (JOSA-1582)', async () => {
   const { reviewRouterLog } = await import('./paperclip-sweeper.mjs');
   assert.equal(reviewRouterLog(undefined), undefined);
@@ -3654,4 +3928,23 @@ test('reviewRouterLog: ids-only summary for the sweep log line (JOSA-1582)', asy
   assert.deepEqual(out, { mode: 'report', rota: ['codex', 'grokbot'], pending: ['JOSA-1'], accepted: ['JOSA-2'],
     asked: ['JOSA-3'], reassigned: [], noReviewer: ['JOSA-4'], skipped: ['i5:author_unknown'], failures: 1 });
   assert.ok(!JSON.stringify(out).includes('secret title'));
+});
+
+test('review router: pending_approval agents are skipped (Codex P2 on PR 344)', async (t) => {
+  const m = await routerSweep(t, { agents: rrAgents({ 'hermes-cloud': { status: 'pending_approval' } }) });
+  const report = await m.sweep();
+  // codex is the default author (assignee), so the next eligible rota member is claude-cli.
+  assert.equal(m.reviewerName(), 'claude-cli');
+  assert.equal(report.reviewRouter.asked[0].to, 'claude-cli');
+});
+
+test('review router: a future revisit date parks the review; today or past still routes (Codex P2 on PR 344)', async (t) => {
+  const parked = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-20' } }) });
+  const report = await parked.sweep();
+  assert.equal(parked.reviewerName(), null);
+  assert.equal(parked.patches().length, 0);
+  assert.deepEqual(report.reviewRouter.asked, []);
+  const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
+  await due.sweep();
+  assert.equal(due.reviewerName(), 'hermes-cloud');
 });

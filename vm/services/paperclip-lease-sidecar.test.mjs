@@ -915,12 +915,15 @@ test('a worker available after 61 seconds claims the original run only once', as
   });
 });
 
-test('queue deadline is checked at status and claim, independently of execution timeout', async () => {
+test('queue deadline is checked at status and claim, independently of execution timeout', async (t) => {
+  // Exercise request-time expiry without the background queue timer racing the injected clock.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 1000;
   // TTL is long in real time too: the sidecar also arms a real setTimeout for the deadline, and a 30 ms TTL let
   // that timer expire the run on slow Windows runners before the injected-clock check ran.
   await withSidecar({ nowFn: () => now, queueTtlMs: 60_000 }, async (call) => {
     for (const runId of ['status-first', 'claim-first']) {
+      registeredRuns.set(runId, 'codex');
       assert.equal((await call('POST', '/remote-runs', {
         token: 'codex', body: { runId, timeoutMs: 600_000 },
       })).status, 202);

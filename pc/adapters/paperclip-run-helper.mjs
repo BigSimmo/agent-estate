@@ -267,7 +267,24 @@ export function formatRouteEnvelope({ correlationId, hops = 0, visited = [], mod
   return `[HERMES_ROUTE cid=${cid} hops=${Math.max(0, Number.parseInt(String(hops), 10) || 0)} visited=${visitedCsv} mode=${normMode}]`;
 }
 
-export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) {
+/**
+ * True only when the cloud ESTOP marker is JSON with a valid expires_at at or before nowMs (same rule as
+ * vm/services/paperclip-ops-common.mjs readEstop). Every other case, including read or parse errors, is false,
+ * so the caller keeps the stop.
+ */
+function cloudEstopExpired(file, nowMs) {
+  try {
+    const raw = readFileSync(file, "utf8").trim();
+    if (!raw.startsWith("{")) return false;
+    const j = JSON.parse(raw);
+    const e = j && j.expires_at ? Date.parse(String(j.expires_at)) : NaN;
+    return Number.isFinite(e) && nowMs >= e;
+  } catch {
+    return false;
+  }
+}
+
+export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs = Date.now() } = {}) {
   const envMap = env && typeof env === "object" ? env : {};
   const overrideDir = String(envMap.HERMES_FREEZE_DIR ?? "").trim();
   const baseDir = freezeDir ? String(freezeDir) : overrideDir || DEFAULT_HERMES_FREEZE_DIR;
@@ -278,11 +295,15 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   const estopPath = path.join(baseDir, "ESTOP");
   const reasonCode = existsSync(estopPath) ? "estop_freeze_active" : "stop_all_agents_freeze_active";
   if (!IS_WINDOWS) {
-    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker is a plain file (paperclip-ops-common.mjs
-    // readEstop): any file there, readable or not, is a stop. HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
+    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker follows paperclip-ops-common.mjs readEstop:
+    // any file there is a stop, except a JSON marker whose valid expires_at has passed (a temporary stop the
+    // sidecar and guard already treat as over). Unreadable, unparsable or no/invalid expiry => stop (fail closed).
+    // HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
     const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
     try {
-      if (existsSync(cloudEstop)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      if (existsSync(cloudEstop) && !cloudEstopExpired(cloudEstop, nowMs)) {
+        return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      }
     } catch (err) {
       return { frozen: true, reason: "estop_freeze_active", detail: `estop check failed: ${err?.message ?? err}` };
     }

@@ -7,6 +7,8 @@
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
+// AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insensitively and allow trailing text
+// on the marker line. REVIEW: APPROVE stays exact (full sha, no trailing text); CHANGES still cancels approvals.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
@@ -20,7 +22,7 @@ import { dirname, join } from 'node:path';
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
-const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})$/;
+const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
 // and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
@@ -30,8 +32,9 @@ const JOSH_WORDS_RE = /^JOSH-WORDS: "[^"]{3,}" \(.+AWST\)$/;
 // `REVIEW: CHANGES` with no sha, or with any sha (a reviewer flagging the head or an older head) cancels approvals posted before it.
 const CHANGES_RE = /^REVIEW(?:ER)?: (?:CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 export const PAGE_LIMIT = 30;
-const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
-const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
+// Case-insensitive; trailing commentary on the marker line is ignored. The name is still a single token.
+const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
+const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
 
 export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
   return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
@@ -45,7 +48,7 @@ export function validateConfig(config) {
   for (const key of ['paths', 'words']) {
     if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
   }
-  for (const key of ['prefixes', 'basenames', 'exemptAuthors']) {
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'topPaths', 'topPrefixes']) {
     if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
   }
   if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
@@ -179,13 +182,16 @@ export function ownerOverride(comments, head, author) {
 export function topPaths(files, config) {
   const words = (config.topWords || []).map((w) => w.toLowerCase());
   const segs = new Set((config.topSegments || []).map((w) => w.toLowerCase()));
+  const explicit = new Set((config.topPaths || []).map((p) => p.toLowerCase()));
+  const prefixes = (config.topPrefixes || []).map((p) => p.toLowerCase());
   return files.filter((f) => {
     const low = f.toLowerCase();
     const tokens = pathTokens(low); // owner_approval.py and owner-approval.mjs are the same thing
     // Guard code is where ESTOP, the patient filter and hard lines are enforced, often under generic names;
     // any guard/protect code file is top level, docs about guards are not.
     const codeGuard = !/\.(md|txt|rst)$/.test(low) && (config.topCodeWords || []).some((w) => hasPhrase(tokens, w));
-    return codeGuard || words.some((w) => hasPhrase(tokens, w)) || tokens.some((p) => segs.has(p))
+    return codeGuard || explicit.has(low) || prefixes.some((p) => low.startsWith(p))
+      || words.some((w) => hasPhrase(tokens, w)) || tokens.some((p) => segs.has(p))
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
@@ -232,7 +238,7 @@ export function codexClean(comments, head) {
 // Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
 // (author or reviewer) makes the PR need an independent approval even when no guard path matched.
 // Path lists miss behaviour risk (deleting branches, live reassignment); nothing lowers a PR's risk.
-const RISK_HIGH_RE = /^RISK:[ \t]*high$/i;
+const RISK_HIGH_RE = /^RISK:[ \t]*high\b/i;
 export function declaredHighRisk(body, comments = []) {
   if (lines(body).some((l) => RISK_HIGH_RE.test(l))) return true;
   return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_HIGH_RE.test(l)));

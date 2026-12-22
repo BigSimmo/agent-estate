@@ -97,5 +97,13 @@
   ],
   "topCodeWords": [
     "guard"
+  ],
+  "topPrefixes": [
+    "tools/deployment-receipt/"
+  ],
+  "topPaths": [
+    "pc/scripts/deployed-vs-repo-check.mjs",
+    "pc/scripts/test-deployed-vs-repo-check.mjs",
+    "pc/scripts/uninstall-pc-door-service.ps1"
   ]
 }

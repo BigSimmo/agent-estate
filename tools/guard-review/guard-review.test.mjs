@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -300,7 +300,8 @@ test('structurally invalid config fails closed (empty object, wrong types) in ev
   const { validateConfig } = await import('./guard-review.mjs');
   for (const bad of [{}, [], null, { paths: [], words: ['guard'] }, { paths: ['x'], words: 'guard' },
     { paths: ['x'], words: ['guard'], prefixes: [1] }, { paths: ['x'], words: ['guard'], phiBasenameWord: 'yes' },
-    { paths: ['x'], words: ['guard'], scope: 'none' }]) {
+    { paths: ['x'], words: ['guard'], scope: 'none' }, { paths: ['x'], words: ['guard'], topPaths: [1] },
+    { paths: ['x'], words: ['guard'], topPrefixes: 'tools/' }]) {
     assert.throws(() => validateConfig(bad), /guard-review config/, JSON.stringify(bad));
   }
   assert.deepEqual(validateConfig(config), config, 'the shipped config is valid');
@@ -322,6 +323,33 @@ test('RISK: high in the body or a trusted comment makes a plain PR need review',
   // Untrusted or quoted markers do not count.
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('RISK: high', { author_association: 'NONE' })], reviews: [], config }).state, 'success');
   assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [SELF, comment('> RISK: high')], reviews: [], config }).state, 'success');
+});
+
+test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insensitively with trailing text', () => {
+  const lowerAuthor = pr('author-agent: agent-one (cloud)\nsummary');
+  const approveTrail = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent cloud subagent)`);
+  assert.equal(evaluate({ pr: lowerAuthor, files: GUARD, comments: [approveTrail], reviews: [], config }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nreviewer: agent-two`)] }).state, 'success');
+  const mixedSelf = comment(`Self-Review: PASS ${HEAD} after local tests\nReviewer: Agent-One`);
+  assert.equal(evaluate({ pr: lowerAuthor, files: MID, comments: [mixedSelf, codexState()], reviews: [], config }).state, 'success');
+  const flagged = pr('AUTHOR-AGENT: agent-one\nrisk: HIGH because hooks\nsummary');
+  assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: PLAIN, comments: [comment('Risk: high — live reassignment')], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [approveTrail], reviews: [], config }).state, 'success');
+});
+
+test('conditional REVIEW: APPROVE and CHANGES still block after marker parsing is loosened', () => {
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} if tests pass\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent)`, { updated_at: '2026-12-21T01:00:00Z' });
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three`, { updated_at: '2026-12-21T02:00:00Z' });
+  assert.equal(run({ comments: [ok, changes] }).state, 'failure');
+  const laterSelf = { ...comment(`self-review: pass ${HEAD}\nreviewer: agent-one`), updated_at: '2026-12-21T03:00:00Z' };
+  assert.equal(run({ files: PLAIN, comments: [changes, laterSelf] }).state, 'failure');
+  const indented = comment(`REVIEW: APPROVE ${HEAD}\n    REVIEWER: agent-two`);
+  assert.equal(run({ comments: [indented] }).state, 'failure');
 });
 
 test('exempt bot: low-risk PR passes without self-review, but a trusted CHANGES still holds it', () => {
@@ -487,6 +515,33 @@ test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candid
     { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
   const got = await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments: [], reviews });
   assert.deepEqual(got, [OLD]);
+});
+// After #365 dropped deploy/install words, these real deploy and install tools stay top level
+// only through explicit topPaths/topPrefixes. Ordinary deployment docs stay low risk.
+test('explicit deploy and install tools stay top level without restoring dropped words', () => {
+  const top = [
+    'tools/deployment-receipt/verify.py',
+    'tools/deployment-receipt/test_verify.py',
+    'tools/deployment-receipt/README.md',
+    'pc/scripts/deployed-vs-repo-check.mjs',
+    'pc/scripts/test-deployed-vs-repo-check.mjs',
+    'pc/scripts/uninstall-pc-door-service.ps1',
+  ];
+  assert.deepEqual(topPaths(top, config), [...top].sort());
+  for (const f of top) {
+    assert.equal(run({ files: [f], comments: [] }).state, 'failure', f);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
+    const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+    assert.equal(evaluate({ pr: pr(), files: [f], comments: [approve], reviews: [], config }).state, 'success', f);
+  }
+  for (const f of ['docs/deployment-handbook.md', 'docs/installation-guide.md', 'deployment-layout.test.mjs', 'vm/scripts/deploy-sidecar.sh']) {
+    assert.deepEqual(topPaths([f], config), [], f);
+    assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
+  }
+  for (const word of ['token', 'hook', 'gate', 'deploy', 'auth', 'approv', 'install', 'release']) {
+    assert.equal((config.words || []).includes(word), false, word);
+    assert.equal((config.topWords || []).includes(word), false, word);
+  }
 });
 test('carry-over never applies to a Codex state (security review is per head)', () => {
   const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
