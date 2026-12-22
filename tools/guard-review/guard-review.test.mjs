@@ -581,6 +581,13 @@ test('item 14: trusts exact bigsimmo-agents[bot] only, enforces REVIEWER != AUTH
   // A User login masquerading as the App fails closed.
   const spoof = { body: approve, author_association: 'CONTRIBUTOR', user: { login: AGENTS_BOT, type: 'User' } };
   assert.equal(evaluate({ pr: byBigSimmo, files: GUARD, comments: [spoof], reviews: [], config }).state, 'failure');
+  // Non-allowlisted bots with OWNER/COLLABORATOR association never pass trustedCommenter (cannot set RISK or CHANGES).
+  const evilRisk = botComment('RISK: high', 'untrusted-helper[bot]', { author_association: 'OWNER' });
+  const evilChanges = botComment(`REVIEW: CHANGES ${HEAD}`, 'untrusted-helper[bot]', { author_association: 'OWNER' });
+  const evilUserSuffix = { body: 'RISK: top', author_association: 'OWNER', user: { login: 'spoofed[bot]', type: 'User' } };
+  assert.equal(evaluate({ pr: byBigSimmo, files: ['docs/note.md'], comments: [evilRisk], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: byBigSimmo, files: GUARD, comments: [botComment(approve), evilChanges], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: byBigSimmo, files: ['docs/note.md'], comments: [evilUserSuffix], reviews: [], config }).state, 'success');
   // bigsimmo-agents[bot] COMMENTED PR review counts on current head; PENDING/DISMISSED/other-head do not.
   const rev = (over = {}) => botComment(approve, AGENTS_BOT, { state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T01:00:00Z', ...over });
   assert.equal(evaluate({ pr: byBigSimmo, files: GUARD, comments: [], reviews: [rev()], config }).state, 'success');
