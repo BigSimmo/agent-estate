@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,7 +28,7 @@ import { approvalTarget, defaultLedgerPath, findCoveringApproval, loadUsed, reco
 import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
 import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
-import { claimDecision, unsafeEvidence, evidenceComment, readHermesEvidence, reportHermesEvidence } from "./hermes-cloud-evidence.mjs";
+import { claimDecision, notifyApprovalUsed, unsafeEvidence, evidenceComment, readHermesEvidence, reportHermesEvidence } from "./hermes-cloud-evidence.mjs";
 
 // JOSA-560: this adapter also runs on the Linux cloud VM. There the "shell" is node itself, the dispatch script is
 // dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), with no inbox fallback. Linux relays through its SSH transport.
@@ -336,10 +336,19 @@ export function approvalWait(comments, runId, now = Date.now(), env = process.en
   return { seen: first !== Infinity, blocked, remaining: limit * 60000 - (first === Infinity ? 0 : now - first) };
 }
 
+const UNTOLD = "A relayed yes from Josh was used, but no notice to him is confirmed yet.";
+
+// True only when every notice is confirmed within the wait. A late one keeps going.
+export async function noticeOutcome(told, waitMs) {
+  let timer;
+  try { return await Promise.race([told, new Promise(resolve => { timer = setTimeout(resolve, waitMs, false); })]); }
+  finally { clearTimeout(timer); }
+}
+
 // A successful launcher/receipt only says Cloud returned. Only a reply from the
 // accepted API run can carry work proof; a fallback text receipt cannot.
 export async function reportCloudResult(brief, {
-  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed, envelope, recentComments, readBack = false,
+  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed, untold, envelope, recentComments, readBack = false,
 }) {
   const runId = pendingDispatch ? pendingDispatch.runId : acceptedRunId;
   const originalPlan = pendingDispatch ? pendingDispatch.planId : planId;
@@ -419,11 +428,15 @@ export async function reportCloudResult(brief, {
     : settled ? `${reference} finished and its reply is posted, without accepted completion proof. Check the reply against ` +
       "the assignment: close the task if it is satisfied, or say what is missing before resuming."
     : undefined;
-  const published = scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note;
+  const published = (scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note) +
+    (untold ? `\n\n${UNTOLD}` : "");
   const comment = envelope ? `${envelope}\n${published}` : published;
   // The deadline note is already on the task. Only a task that someone resumed since then is still active here, and it is
   // blocked again rather than left with nothing watching the run.
   const quietWake = !brief.issue?.id || isMentionWakeReason(brief.wakeReason);
+  // These two paths post no report, so the warning goes out on its own.
+  const silent = Boolean((wait?.blocked && quietWake) || (wait?.seen && !expired && !wait.blocked));
+  if (untold && silent && brief.issue?.id) await postRunComment(brief.issue.id, `[hermes-cloud] ${UNTOLD}`).catch(() => {});
   if (wait?.blocked && quietWake) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
   const delay = waiting ? Math.max(30, Math.ceil(wait.remaining / 1000)) : cloudRewakeDelaySeconds();
   const parked = parkable && !parkExpired
@@ -590,13 +603,15 @@ export function waitingNote(event, issueIdentifier, reason) {
 
 export async function relayApproval(receipt, issue, comments, env, {
   claim = claimDecision, windows = IS_WINDOWS, execute = execChecked, ssh, ledger = defaultLedgerPath(env), freeze = checkFreezeMarker,
+  notify = notifyApprovalUsed,
 } = {}) {
   const event = pendingApproval(receipt);
   const runId = recheckableCloudRunId(receipt);
+  let found;
   if (!event || !runId || !issue?.id) return { ok: false, reason: "missing exact approval request" };
   if (freeze({ env }).frozen) return { ok: false, reason: "emergency stop active" };
   try {
-    const found = findCoveringApproval(comments, {
+    found = findCoveringApproval(comments, {
       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
     });
     if (!found.ok) return found;
@@ -606,6 +621,20 @@ export async function relayApproval(receipt, issue, comments, env, {
     if (!await claim(issue, found, env) || freeze({ env }).frozen) return { ok: false, reason: "shared decision reservation unavailable or used" };
   } catch { return { ok: false, reason: "approval ledger unavailable" }; }
   const { request_id, execution_generation: generation } = event;
+  // Sent whatever the answer below turns out to be: from here the yes has been used.
+  // Never awaited here, so a slow notice cannot hold up the run. The caller waits for it before it exits.
+  // "sending" is written first, so a run that stops early still leaves a record. Only "told" closes it.
+  const record = state => {
+    try {
+      appendFileSync(`${ledger}.notices`, JSON.stringify({ state, comment_id: found.approval.commentId, pair: found.pair,
+        issue: issue.identifier, run_id: runId, at: new Date().toISOString() }) + "\n", "utf8");
+    } catch { process.stderr.write(`[run-hermes-cloud] Could not record the notice to Josh (${state}) for ${issue.identifier}.\n`); }
+  };
+  record("sending");
+  const notified = Promise.resolve().then(() => notify(issue, found, env)).catch(() => false).then(told => {
+    record(told === true ? "told" : "not confirmed");
+    return told === true;
+  });
   let result;
   try {
     if (windows) {
@@ -627,8 +656,8 @@ export async function relayApproval(receipt, issue, comments, env, {
   const response = result?.response;
   if (result?.ok === true && result.run_id === runId && result.kind === "approval" && response?.run_id === runId &&
       ((response?.prompt_id === request_id && response.status === "resolved") ||
-       (response?.request_id === request_id && response.choice === "once" && response.resolved === 1))) return { ok: true };
-  return { ok: false, reason: "approval response unverified, check the existing run" };
+       (response?.request_id === request_id && response.choice === "once" && response.resolved === 1))) return { ok: true, notified };
+  return { ok: false, notified, reason: "approval response unverified, check the existing run" };
 }
 
 // Retry only reads. Once the journal admits a submission its outcome may
@@ -1068,12 +1097,14 @@ export async function runHermesCloud() {
   const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
+  const notices = [];
   // Hermes's own prompt timeout still applies, so relay while polling.
   const relayIfCovered = async () => {
     const event = pendingApproval(receipt);
     if (!event || !matchesCloudDispatch(receipt, acceptedRunId, planId) || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
     const answer = await relayApproval(receipt, brief.issue, list?.body, cloudEnv);
+    if (answer.notified) notices.push(answer.notified);
     if (!answer.ok) { relayRefusal = answer.reason; return false; }
     relayRefusal = "";
     relayed += 1;
@@ -1099,9 +1130,10 @@ export async function runHermesCloud() {
       if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
+  const told = Promise.all(notices).then(results => results.every(Boolean));
   const { note, transport, exitCode: reportExitCode, outcome, reported, parked } = await reportCloudResult(brief, {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed,
-    recentComments, readBack, envelope: route.routePresent ? route.envelope : undefined,
+    untold: !await noticeOutcome(told, 5000), recentComments, readBack, envelope: route.routePresent ? route.envelope : undefined,
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
     (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
@@ -1137,6 +1169,7 @@ export async function runHermesCloud() {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  await noticeOutcome(told, 45_000);
   const output = brief.issue ? note.split("\n", 1)[0] : note;
   const sanitized = hasSensitiveContent(output).blocked
     ? "[hermes-cloud] Cloud result redacted by the secret/PHI guard."
