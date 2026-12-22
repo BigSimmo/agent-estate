@@ -298,7 +298,7 @@ export function codexClean(comments, head) {
   return true;
 }
 
-// Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
+// Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment or review
 // (author or reviewer) makes the PR need an independent approval even when no guard path matched.
 // Path lists miss behaviour risk (deleting branches, live reassignment); nothing lowers a PR's risk.
 const RISK_HIGH_RE = /^RISK:[ \t]*high\b/i;
@@ -439,8 +439,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   // The top level is worked out first: a top path or `RISK: top` is always high risk, even outside the guard list.
   const top = topPaths(files, config);
   const needsOwnerWords = ownerWordsPaths(files, config);
-  const topLevel = top.length > 0 || needsOwnerWords.length > 0 || declaredTopRisk(pr.body, comments);
-  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, comments));
+  // RISK lines also count in submitted review bodies, so the formal-review route cannot skip the escalation.
+  const riskSources = [...comments, ...reviews.filter((r) => r.state !== 'PENDING')];
+  const topLevel = top.length > 0 || needsOwnerWords.length > 0 || declaredTopRisk(pr.body, riskSources);
+  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, riskSources));
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);

@@ -663,3 +663,13 @@ test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WO
   assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalMissing], config }).state, 'failure');
   assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalDiff], config }).state, 'success');
 });
+
+test('item 14: RISK lines in a trusted bot review body escalate; pending and untrusted reviews do not', () => {
+  const rev = (body, over = {}) => botComment(body, AGENTS_BOT, { state: 'COMMENTED', commit_id: HEAD, ...over });
+  for (const line of ['RISK: high', 'RISK: top']) {
+    assert.equal(run({ files: PLAIN, reviews: [rev(line)] }).state, 'failure', line);
+    assert.equal(run({ files: PLAIN, reviews: [rev(line, { commit_id: OLD, state: 'DISMISSED' })] }).state, 'failure', `${line} dismissed`);
+    assert.equal(run({ files: PLAIN, reviews: [rev(line, { state: 'PENDING' })] }).state, 'success', `${line} pending`);
+    assert.equal(run({ files: PLAIN, reviews: [rev(line, { author_association: 'NONE' })] }).state, 'success', `${line} untrusted`);
+  }
+});
