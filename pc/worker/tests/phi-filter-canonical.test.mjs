@@ -274,3 +274,19 @@ test("Item 8: touchLease refreshes verifiedCallerAuth.expiresAt within deadlineA
   assert.equal(typeof rIso.verifiedCallerAuth.expiresAt, "string");
   assert.equal(rIso.verifiedCallerAuth.expiresAt, new Date(deadlineAt).toISOString());
 });
+
+test("Item 8: every Paperclip agent in the registry is on both own-agent allowlists, and the two lists match", async () => {
+  const vm = await import("../../../vm/services/paperclip-phi.mjs");
+  const { PC_AGENT_SLUGS } = await import("../paperclip-pc-worker.mjs");
+  const dir = new URL("../../../registry/agents/", import.meta.url);
+  const roster = fs.readdirSync(dir)
+    .map((file) => JSON.parse(fs.readFileSync(new URL(file, dir), "utf8")))
+    .filter((agent) => agent.paperclipId)
+    .map((agent) => agent.name.toLowerCase());
+  assert.ok(roster.includes("claude-cli"));
+  for (const slug of new Set([...roster, ...PC_AGENT_SLUGS])) {
+    assert.ok(OWN_AGENT_ALLOWLIST.includes(slug), `${slug} missing from the PC list`);
+    assert.ok(vm.OWN_AGENT_ALLOWLIST.includes(slug), `${slug} missing from the VM list`);
+  }
+  assert.deepEqual(OWN_AGENT_ALLOWLIST, vm.OWN_AGENT_ALLOWLIST);
+});

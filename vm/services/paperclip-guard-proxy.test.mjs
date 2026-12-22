@@ -1542,3 +1542,55 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal((await medRes.json()).error, 'phi_blocked');
   assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
 });
+
+test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {
+  const patient = { description: 'Patient: Test Person, UMRN: Z9999999. Follow up plan unchanged.' };
+  for (const boardUserId of ['owner-1', '']) {
+    const { base, forwarded } = await item8BoardHarness(t, boardUserId);
+    const send = (path, payload, headers) => fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(payload),
+    });
+    const key = { authorization: `Bearer ${'b'.repeat(32)}` };
+    const mcp = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'noop_note', arguments: patient } };
+    for (const [path, payload] of [['/api/issues', patient], ['/mcp', mcp]]) {
+      const res = await send(path, payload, key);
+      assert.equal(res.status, 200, `${path} boardUserId=${boardUserId || 'unset'}`);
+      assert.equal(res.headers.get('x-paperclip-patient-masked'), '1');
+      const sent = forwarded.pop();
+      assert.ok(sent.includes('Follow up plan unchanged.'));
+      assert.ok(!sent.includes('Test Person') && !sent.includes('Z9999999'));
+    }
+    // Identity numbers stay refused for the board key; a wrong key or another user's session (even one named
+    // "board") gets nothing through.
+    assert.equal((await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, key)).status, 422);
+    for (const headers of [{ authorization: `Bearer ${'c'.repeat(32)}` }, { cookie: 'someone-else' }, { cookie: 'board' }]) {
+      assert.equal((await send('/api/issues', patient, headers)).status, 422, JSON.stringify(headers));
+    }
+    assert.equal(forwarded.length, 0);
+  }
+});
+
+async function item8BoardHarness(t, boardUserId) {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const forwarded = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      if (req.url === '/api/me' && req.headers.cookie) {
+        return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+      }
+      return res.writeHead(401).end('{}');
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    forwarded.push(Buffer.concat(chunks).toString('utf8'));
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    host: '127.0.0.1', port: 0, upstreamHost: '127.0.0.1', upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32), boardKey: 'b'.repeat(32), boardUserId,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  return { base: `http://127.0.0.1:${proxy.address().port}`, forwarded };
+}

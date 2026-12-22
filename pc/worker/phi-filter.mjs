@@ -251,6 +251,7 @@ export const OWN_AGENT_ALLOWLIST = Object.freeze([
   "antigravity",
   "antigravity-local",
   "claude",
+  "claude-cli",
   "claude-code",
   "claude-desktop",
   "claude-duet",

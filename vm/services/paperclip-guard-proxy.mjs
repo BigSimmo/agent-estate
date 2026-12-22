@@ -569,9 +569,11 @@ export function createGuardProxyServer(userOptions = {}) {
   }
 
   function item8OptionsFor(caller) {
-    const allowedBoardUserIds = opts.boardUserId
-      ? new Set([opts.boardUserId])
-      : (caller?.verificationMethod === 'bearer_token' ? new Set(['board']) : undefined);
+    // Only a matched static board key sets verificationMethod 'bearer_token'; its userId is the literal 'board', never
+    // the owner id. Session callers must still be the configured owner.
+    const allowedBoardUserIds = caller?.verificationMethod === 'bearer_token'
+      ? new Set(['board'])
+      : (opts.boardUserId ? new Set([opts.boardUserId]) : undefined);
     return {
       ...(allowedBoardUserIds ? { allowedBoardUserIds } : {}),
       ...(opts.ownAgentAllowlist ? { allowlist: opts.ownAgentAllowlist } : {}),
