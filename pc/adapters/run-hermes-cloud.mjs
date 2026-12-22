@@ -357,7 +357,7 @@ export async function reportCloudResult(brief, {
   const prompt = event?.request_id ? createHash("sha256").update(event.request_id).digest("hex") : "";
   const tag = prompt ? "\n[hermes-prompt] " + prompt + "\n" : "";
   const wait = waiting && approvalWait(recentComments, runId, Date.now(), process.env, currentCloudSeat(), prompt);
-  const expired = waiting && wait.remaining <= 0;
+  const expired = waiting && (wait.remaining <= 0 || wait.blocked);
   const apiReason = dispatchAvailable === false ? "the API dispatch script is unavailable"
     : dispatchAvailable === true ? "the API health check failed twice" : "the API is unavailable";
   const diagnostic = Number.isInteger(receipt?.http)
@@ -408,7 +408,10 @@ export async function reportCloudResult(brief, {
     : undefined;
   const published = scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note;
   const comment = envelope ? `${envelope}\n${published}` : published;
-  if (wait?.blocked) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
+  // The deadline note is already on the task. Only a task that someone resumed since then is still active here, and it is
+  // blocked again rather than left with nothing watching the run.
+  const quietWake = !brief.issue?.id || isMentionWakeReason(brief.wakeReason);
+  if (wait?.blocked && quietWake) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
   const delay = waiting ? Math.max(30, Math.ceil(wait.remaining / 1000)) : cloudRewakeDelaySeconds();
   const parked = parkable && !parkExpired
     ? await setIssueMonitor(brief.issue.id, wait?.seen ? null : comment, delay, {
@@ -418,8 +421,7 @@ export async function reportCloudResult(brief, {
   if (parked) process.stderr.write(`[run-hermes-cloud] ${parked.ok
     ? `Long run parked with a Paperclip monitor (next check ${parked.nextCheckAt})` : `Monitor park failed (${parked.reason}); blocking instead`}.\n`);
   // A repeated wait is quiet only while a monitor holds it, or on a mention, which never owns the assignment's monitor.
-  const quietWait = wait?.seen && !expired && (parked || !brief.issue?.id || isMentionWakeReason(brief.wakeReason));
-  const reported = parked?.ok || (quietWait ? !parked : await reportRunResult(brief.issue, comment, disposition, {
+  const reported = parked?.ok || (wait?.seen && !expired && quietWake) || (await reportRunResult(brief.issue, comment, disposition, {
     ...(unblockAction ? { unblockAction } : {}),
     ...(evidence ? { dispatchedAssignment: sentText } : {}),
     wakeReason: brief.wakeReason,

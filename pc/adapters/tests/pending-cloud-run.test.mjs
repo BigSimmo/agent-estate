@@ -67,7 +67,8 @@ async function withBoard(issue, writeStatus, run) {
     for await (const chunk of req) data += chunk;
     if (req.method !== "GET") writes.push({ method: req.method, body: JSON.parse(data) });
     const issuePath = `/api/issues/${issue.id}`;
-    const [status, body] = req.method !== "GET" ? [writeStatus, {}] :
+    const [status, body] = req.method !== "GET" ?
+      [typeof writeStatus === "function" ? writeStatus(writes.at(-1).body) : writeStatus, {}] :
       req.url === issuePath ? [200, issue] : [200, []];
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
@@ -107,7 +108,12 @@ test("approval and running notes retain the original dispatch identity across is
     assert.match(writes[2].body.unblockDescriptor.action, /Josh/);
     opts.recentComments.unshift(c(writes[2].body.comment));
     await reportCloudResult({ issue: ISSUE }, opts);
-    assert.equal(writes.length, 3);
+    // Still active after the deadline note means someone resumed it, so it is blocked again; a mention stays silent.
+    assert.equal(writes.length, 4);
+    assert.equal(writes[3].body.status, "blocked");
+    await reportCloudResult({ issue: ISSUE, wakeReason: "issue_comment_mentioned" }, opts);
+    await reportCloudResult({ issue: { ...ISSUE, status: "blocked" } }, opts);
+    assert.equal(writes.length, 4);
     const pendingDispatch = pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME);
     assert.deepEqual(pendingDispatch, { runId: RUN, planId: PLAN, statusVersion: 9 });
     const resumed = { ...ISSUE, statusVersion: 11 };
@@ -426,4 +432,19 @@ test("a waiting run on a task whose version moved is blocked for a decision, nev
     await reportCloudResult({ issue: moved, wakeReason: "issue_comment_mentioned" }, opts);
     assert.equal(writes.length, 1);
   });
+});
+
+test("a repeated approval wait whose monitor cannot be written is blocked, not left silent", async () => {
+  const note = await waitingNoteFor(FIRST);
+  for (const monitorStatus of [500, 200]) {
+    await withBoard(FIRST, (body) => body.executionPolicy ? monitorStatus : 200, async (writes) => {
+      const result = await reportCloudResult({ issue: FIRST, wakeReason: "issue_monitor_due" }, {
+        useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 }, receipt: WAITING,
+        pendingDispatch: pendingCloudDispatchFromComments([note], ME), recentComments: [note],
+      });
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.parked, monitorStatus === 200);
+      assert.equal(writes.at(-1).body.status, monitorStatus === 200 ? undefined : "blocked");
+    });
+  }
 });
