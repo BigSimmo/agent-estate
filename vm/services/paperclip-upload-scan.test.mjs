@@ -456,3 +456,82 @@ test('Item 17c: a long run of newlines does not stall the parser', () => {
   scanPdf(pdf);
   assert.ok(Date.now() - started < 4000, `${Date.now() - started} ms`);
 });
+
+test('Item 17c: embedded font program without validated ToUnicode CMap fails closed', () => {
+  for (const key of ['FontFile', 'FontFile2', 'FontFile3']) {
+    const pdf = buildPdf([
+      [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+      [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+      [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>'],
+      [6, `<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /${key} 7 0 R >>`],
+      [7, streamObj('', 'fake-font-program', { compress: false })],
+      [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+      [5, streamObj('', 'BT /F1 12 Tf (Clean summary) Tj ET')],
+    ]);
+    const res = scanPdf(pdf);
+    assert.equal(res.ok, false, key);
+    assert.equal(res.error, 'attachment_unscannable', `${key}: ${JSON.stringify(res)}`);
+    assert.ok(res.reasons.includes('pdf_custom_font_encoding'), `${key}: ${JSON.stringify(res)}`);
+  }
+
+  // Malformed or unresolved FontDescriptor reference also fails closed.
+  const badDesc = buildTextPdf(['Clean summary'], {
+    fontDict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FontDescriptor 99 0 R >>',
+  });
+  const badDescRes = scanPdf(badDesc);
+  assert.equal(badDescRes.ok, false);
+  assert.ok(badDescRes.reasons.includes('pdf_custom_font_encoding') || badDescRes.reasons.includes('pdf_malformed'));
+
+  // Metrics-only FontDescriptor without embedded font program still passes.
+  const metricsOnly = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>'],
+    [6, '<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean summary) Tj ET')],
+  ]);
+  assert.equal(scanPdf(metricsOnly).ok, true);
+});
+
+test('Item 17c: malformed text-show operations fail closed; valid Tj/TJ/quote/double-quote pass', () => {
+  const badOps = {
+    tjMissingArg: 'BT /F1 12 Tf (ok) Tj Tj ET',
+    tjWrongType: 'BT /F1 12 Tf (ok) Tj 123 Tj ET',
+    tjExtraArg: 'BT /F1 12 Tf (a) (b) Tj ET',
+    tjArrayArg: 'BT /F1 12 Tf (ok) Tj [(a)] Tj ET',
+    singleQuoteMissing: "BT /F1 12 Tf (ok) Tj ' ET",
+    singleQuoteWrongType: "BT /F1 12 Tf (ok) Tj /bad ' ET",
+    doubleQuoteMissingCounts: 'BT /F1 12 Tf (ok) Tj (only-string) " ET',
+    doubleQuoteBadCount: 'BT /F1 12 Tf (ok) Tj (bad) 0 (text) " ET',
+    doubleQuoteBadText: 'BT /F1 12 Tf (ok) Tj 0 0 123 " ET',
+    tjArrMissing: 'BT /F1 12 Tf (ok) Tj TJ ET',
+    tjArrWrongType: 'BT /F1 12 Tf (ok) Tj (not-array) TJ ET',
+    tjArrExtraArg: 'BT /F1 12 Tf (a) [(b)] TJ ET',
+    tjArrBadElement: 'BT /F1 12 Tf (ok) Tj [(hi) /bad (there)] TJ ET',
+  };
+  for (const [name, stream] of Object.entries(badOps)) {
+    const pdf = buildPdf([
+      [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+      [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+      [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+      [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+      [5, streamObj('', stream)],
+    ]);
+    const res = scanPdf(pdf);
+    assert.equal(res.ok, false, name);
+    assert.equal(res.error, 'attachment_unscannable', `${name}: ${JSON.stringify(res)}`);
+    assert.ok(res.reasons.includes('pdf_invalid_text_op'), `${name}: ${JSON.stringify(res)}`);
+  }
+
+  // Valid Tj, TJ, single-quote, and double-quote operations still pass.
+  const validOps = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean) Tj [(ward) -200 (summary)] TJ (line) \' 0 0 (end) " ET')],
+  ]);
+  const validRes = scanPdf(validOps);
+  assert.equal(validRes.ok, true, JSON.stringify(validRes));
+});

@@ -284,6 +284,7 @@ function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, c
   let hasInlineImage = false;
   let hasDoOperator = false;
   let hasMalformed = false;
+  let hasInvalidTextOp = false;
   let hasUnsupportedEncoding = false;
   const decodeArg = (node) => {
     const bytes = node.rawBytes ?? Buffer.from(node.value || '', 'latin1');
@@ -345,19 +346,38 @@ function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, c
         stack.length = 0;
         continue;
       }
-      if (op === 'Tj' || op === "'" || op === '"') {
-        const arg = stack.pop();
-        if (arg?.type === 'string') pieces.push(decodeArg(arg));
+      if (op === 'Tj' || op === "'") {
+        if (stack.length !== 1 || stack[0].type !== 'string') {
+          hasInvalidTextOp = true;
+        } else {
+          pieces.push(decodeArg(stack[0]));
+        }
+        stack.length = 0;
+      } else if (op === '"') {
+        if (
+          stack.length !== 3
+          || stack[0].type !== 'number'
+          || stack[1].type !== 'number'
+          || stack[2].type !== 'string'
+        ) {
+          hasInvalidTextOp = true;
+        } else {
+          pieces.push(decodeArg(stack[2]));
+        }
         stack.length = 0;
       } else if (op === 'TJ') {
-        const arg = stack.pop();
-        if (arg?.type === 'array') {
+        if (stack.length !== 1 || stack[0].type !== 'array') {
+          hasInvalidTextOp = true;
+        } else {
           let word = '';
-          for (const item of arg.items) {
+          let valid = true;
+          for (const item of stack[0].items) {
             if (item.type === 'string') word += decodeArg(item);
             else if (item.type === 'number' && item.value < -150) word += ' ';
+            else if (item.type !== 'number') { valid = false; break; }
           }
-          pieces.push(word);
+          if (!valid) hasInvalidTextOp = true;
+          else pieces.push(word);
         }
         stack.length = 0;
       } else {
@@ -368,7 +388,7 @@ function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, c
     if (err instanceof PdfLimitError && err.code === 'pdf_parse_timeout') throw err;
     hasMalformed = true;
   }
-  return { pieces, hasInlineImage, hasDoOperator, hasMalformed, hasUnsupportedEncoding };
+  return { pieces, hasInlineImage, hasDoOperator, hasMalformed, hasInvalidTextOp, hasUnsupportedEncoding };
 }
 
 export function scanPdfDocument(buf, userLimits = {}) {
@@ -603,6 +623,19 @@ export function scanPdfDocument(buf, userLimits = {}) {
         return null;
       }
       if (fd.entries.has('ToUnicode')) { flags.add('pdf_custom_font_encoding'); return null; }
+      if (fd.entries.has('FontDescriptor')) {
+        const desc = resolveRef(fd.entries.get('FontDescriptor'));
+        if (!desc || desc.type !== 'dict') { flags.add('pdf_custom_font_encoding'); return null; }
+        // Embedded font programs cannot be verified against the declared encoding without a validated ToUnicode CMap/program parser.
+        if (desc.entries.has('FontFile') || desc.entries.has('FontFile2') || desc.entries.has('FontFile3')) {
+          flags.add('pdf_custom_font_encoding');
+          return null;
+        }
+      }
+      if (fd.entries.has('FontFile') || fd.entries.has('FontFile2') || fd.entries.has('FontFile3')) {
+        flags.add('pdf_custom_font_encoding');
+        return null;
+      }
       if (!fd.entries.has('Encoding')) { flags.add('pdf_custom_font_encoding'); return null; }
       const enc = resolveRef(fd.entries.get('Encoding'));
       if (!enc || enc.type !== 'name' || !ALLOWED_FONT_ENCODINGS.has(enc.value)) {
@@ -738,6 +771,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
       if (extracted.hasInlineImage) flags.add('pdf_contains_images');
       if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
       if (extracted.hasMalformed) flags.add('pdf_malformed');
+      if (extracted.hasInvalidTextOp) flags.add('pdf_invalid_text_op');
       if (extracted.hasUnsupportedEncoding) flags.add('pdf_custom_font_encoding');
       const joinedNoSpace = extracted.pieces.join('');
       const joinedSpaced = extracted.pieces.join(' ');
