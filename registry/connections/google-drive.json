@@ -1,0 +1,14 @@
+{
+  "name": "google-drive",
+  "source": "Claude connector settings (claude.ai)",
+  "owner": "josh",
+  "signInMethod": "OAuth",
+  "expiresOn": null,
+  "clients": [
+    "claude-ai"
+  ],
+  "renewOn": "2027-01-11",
+  "replacementPath": "consent",
+  "testCall": "list_shared_drives",
+  "checkedOn": "2026-12-22"
+}
