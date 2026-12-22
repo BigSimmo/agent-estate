@@ -340,7 +340,8 @@ export async function reportCloudResult(brief, {
   // A run noted before this check existed has no recorded text; its issue version is still compared.
   const sentText = brief.issue ? dispatchedAssignment(recentComments, runId) ?? assignmentTextDigest(brief.issue) : null;
   const edited = Boolean(brief.issue) && sentText !== assignmentTextDigest(brief.issue);
-  const stale = edited || Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
+  const versionMoved = Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
+  const stale = edited || versionMoved;
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
@@ -366,8 +367,9 @@ export async function reportCloudResult(brief, {
   const pending = useApi && runId && !(received && correlated);
   const stillRunning = pending && correlated && ["running", "queued", "pending", "accepted"].includes(receipt.status);
   // Park only this wake's own assignment, while the task is still the version this run was sent for: a newer one needs
-  // the blocked reconciliation path, and a mention must not replace the assignment's monitor.
-  const parkable = (stillRunning || (waiting && !expired)) && !stale && brief.issue?.id && Number.isSafeInteger(originalVersion) &&
+  // the blocked reconciliation path, and a mention must not replace the assignment's monitor. Edited text alone keeps the
+  // monitor, so the run is still collected; its result then goes to the blocked comparison below, never to done.
+  const parkable = (stillRunning || (waiting && !expired)) && !versionMoved && brief.issue?.id && Number.isSafeInteger(originalVersion) &&
     !isMentionWakeReason(brief.wakeReason);
   const parkedSince = pendingDispatch?.parkedSince ?? (stillRunning && parkable ? new Date().toISOString() : null);
   const parkExpired = stillRunning && parkable && !(Date.now() - Date.parse(parkedSince) < cloudParkMaxHours() * 3_600_000);
@@ -379,6 +381,7 @@ export async function reportCloudResult(brief, {
       stillRunning ? "is still running on Hermes Cloud." :
       "is pending reconciliation on Hermes Cloud."}\n` +
       `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\n${assignmentLine}Collect the existing run before retrying.` +
+      (edited ? "\nThe assignment was edited after this run was sent, so its result will not complete the task." : "") +
       (parkExpired ? `\nNo result within ${cloudParkMaxHours()} h, so automatic checks have stopped. Check this run on Hermes Cloud.` : "") +
       (waiting ? tag + waitingNote(event, brief.issue?.identifier, relayRefusal) : "")
     : received
@@ -414,7 +417,9 @@ export async function reportCloudResult(brief, {
     }) : null;
   if (parked) process.stderr.write(`[run-hermes-cloud] ${parked.ok
     ? `Long run parked with a Paperclip monitor (next check ${parked.nextCheckAt})` : `Monitor park failed (${parked.reason}); blocking instead`}.\n`);
-  const reported = parked?.ok || (wait?.seen && !expired ? !parked : await reportRunResult(brief.issue, comment, disposition, {
+  // A repeated wait is quiet only while a monitor holds it, or on a mention, which never owns the assignment's monitor.
+  const quietWait = wait?.seen && !expired && (parked || !brief.issue?.id || isMentionWakeReason(brief.wakeReason));
+  const reported = parked?.ok || (quietWait ? !parked : await reportRunResult(brief.issue, comment, disposition, {
     ...(unblockAction ? { unblockAction } : {}),
     ...(evidence ? { dispatchedAssignment: sentText } : {}),
     wakeReason: brief.wakeReason,

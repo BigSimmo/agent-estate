@@ -368,3 +368,62 @@ test("the recorded assignment text comes from the first note's own line, not a l
   assert.equal(dispatchedAssignment([c(`${header}\nreply`)], RUN, ME), null);
   assert.equal(admittedCloudRunFromComments([later], PLAN, ME), RUN);
 });
+
+// The version does not move with an edit, so an edited task keeps its monitor: the run is still collected, and its
+// result is then held for comparison. Dropping the monitor lost the result with nothing on the task to show it.
+const WAITING = { run_id: RUN, plan_id: PLAN, status: "waiting_for_approval" };
+async function waitingNoteFor(issue) {
+  let note;
+  await withBoard(issue, 200, async (writes) => {
+    await reportCloudResult({ issue, wakeReason: "issue_assigned" }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1 }, receipt: WAITING,
+    });
+    note = { ...c(writes[0].body.comment), createdAt: new Date().toISOString() };
+  });
+  return note;
+}
+
+test("a run waiting for approval is parked again after the assignment is edited, and its result still cannot close it", async () => {
+  const note = await waitingNoteFor(FIRST);
+  const opts = { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 },
+    pendingDispatch: pendingCloudDispatchFromComments([note], ME), recentComments: [note] };
+  await withBoard(EDITED, 200, async (writes) => {
+    const brief = { issue: EDITED, wakeReason: "issue_monitor_due" };
+    assert.equal((await reportCloudResult(brief, { ...opts, receipt: WAITING })).parked, true);
+    assert.equal(writes.length, 1);
+    assert.ok(writes[0].body.executionPolicy.monitor.nextCheckAt);
+    await reportCloudResult(brief, { ...opts, receipt: DONE_REPLY });
+    assert.equal(writes[1].body.status, "blocked");
+    assert.match(writes[1].body.unblockDescriptor.action, /earlier version of this assignment/);
+  });
+});
+
+test("a running run stays parked after the assignment is edited and keeps the text it was sent", async () => {
+  const note = await parkedNote(FIRST);
+  await withBoard(EDITED, 200, async (writes) => {
+    const result = await reportCloudResult({ issue: EDITED, wakeReason: "issue_monitor_due" }, {
+      useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 },
+      pendingDispatch: pendingCloudDispatchFromComments([note], ME), recentComments: [note],
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" },
+    });
+    assert.equal(result.parked, true);
+    assert.deepEqual(statusesOf(writes), [["PATCH", undefined]]);
+    assert.match(writes[0].body.comment, /edited after this run was sent/);
+    assert.equal(dispatchedAssignment([c(writes[0].body.comment)], RUN, ME), assignmentTextDigest(FIRST));
+  });
+});
+
+test("a waiting run on a task whose version moved is blocked for a decision, never dropped; a mention stays silent", async () => {
+  const note = await waitingNoteFor(FIRST);
+  const opts = { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 }, receipt: WAITING,
+    pendingDispatch: pendingCloudDispatchFromComments([note], ME), recentComments: [note] };
+  const moved = { ...FIRST, statusVersion: 11 };
+  await withBoard(moved, 200, async (writes) => {
+    const result = await reportCloudResult({ issue: moved, wakeReason: "issue_assigned" }, opts);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(statusesOf(writes), [["PATCH", "blocked"]]);
+    assert.match(writes[0].body.unblockDescriptor.action, /Josh/);
+    await reportCloudResult({ issue: moved, wakeReason: "issue_comment_mentioned" }, opts);
+    assert.equal(writes.length, 1);
+  });
+});
