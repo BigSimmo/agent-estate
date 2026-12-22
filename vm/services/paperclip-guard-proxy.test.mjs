@@ -1507,6 +1507,16 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.ok(!forwarded[1].body.includes('Test Person'));
   assert.ok(!forwarded[1].body.includes('Z9999999'));
 
+  // 2a. A name and number in separate fields are both masked, and the tool being called keeps its name.
+  const okSplit = await send('/mcp', {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'paperclip_add_comment', arguments: { title: 'Jane Citizen', body: 'UMRN Z1234567' } },
+  }, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(okSplit.status, 200);
+  const split = JSON.parse(forwarded.pop().body);
+  assert.equal(split.params.name, 'paperclip_add_comment');
+  assert.doesNotMatch(JSON.stringify(split.params.arguments), /jane|citizen|1234567/i);
+
   // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
   const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });
   assert.equal(okResolved.status, 200);

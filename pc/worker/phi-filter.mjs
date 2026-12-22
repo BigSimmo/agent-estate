@@ -348,7 +348,16 @@ const ITEM8_WORD = "\\p{L}[\\p{L}'’-]{1,40}";
 const ITEM8_CAPITAL_RUN_RE = new RegExp(`(?<![\\p{L}])\\p{Lu}[\\p{L}'’-]{1,40}(?:[\\s_,-]+\\p{Lu}[\\p{L}'’-]{1,40}){1,3}`, 'gu');
 const ITEM8_LABELLED_RUN_RE = new RegExp(`\\b(?:re|fwd|fw|from|to|dear|attn|patient|pt|client|name|surname)\\s*[:#-]+\\s*(${ITEM8_WORD}(?:[ \\t]+${ITEM8_WORD}){1,2})`, 'giu');
 const ITEM8_TWO_WORDS_RE = new RegExp(`^\\s*(?:\\p{L}\\.|${ITEM8_WORD})\\s+${ITEM8_WORD}\\W*$`, 'u');
+const ITEM8_TOOL_NAME_RE = /^[a-z][A-Za-z]*(?:_[a-z]+)*$/;
 const ITEM8_TAIL_PAIR_RE = new RegExp(`([\\n|,;:([]\\s*)((?:\\p{L}\\.|${ITEM8_WORD})[ \\t]+${ITEM8_WORD})(\\W*)$`, 'u');
+
+// The tool a call runs is an instruction, not saved text: masking it would lose the whole save. An unknown tool saves
+// nothing, so only a plain identifier beside `arguments`, at the top of the call, is left as it is.
+function item8ToolCall(value) {
+  const call = value?.method === 'tools/call' ? value.params : value;
+  return call && typeof call === 'object' && call.arguments && typeof call.arguments === 'object'
+    && typeof call.name === 'string' && call.name.length <= 64 && ITEM8_TOOL_NAME_RE.test(call.name) ? call : null;
+}
 
 function item8Blocked(text) {
   return checkPatientData(text, { tier: 'paperclip_write' }).blocked;
@@ -469,6 +478,8 @@ export function maskItem8Payload(value, originals) {
   const beforeLabelledId = texts.some(({ key, text }) => ITEM8_LABELLED_ID_START_RE.test(text)
     || (ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text)));
   const maskText = (text) => item8MaskText(text, known, beforeLabelledId);
+  const toolCall = item8ToolCall(originals) ?? item8ToolCall(originals?.payload);
+  const maskedCall = toolCall && value?.method === 'tools/call' ? value.params : value;
   let changed = false;
   const walk = (v, key = '') => {
     if (typeof v === 'string' || ((typeof v === 'number' || typeof v === 'bigint') && ITEM8_ID_KEY_RE.test(key))) {
@@ -484,7 +495,7 @@ export function maskItem8Payload(value, originals) {
       // A field name cannot be masked without changing what the write means, so a name or number in one is refused.
       return Object.fromEntries(Object.entries(v).map(([k, item]) => {
         if (maskText(k) !== k) throw new Error('item8_identifier_in_field_name');
-        return [k, walk(item, k)];
+        return [k, toolCall && v === maskedCall && k === 'name' ? toolCall.name : walk(item, k)];
       }));
     }
     return v;
