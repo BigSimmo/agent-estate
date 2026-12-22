@@ -235,3 +235,15 @@ test('a brief GitHub fault is retried, and a refusal is not', async () => {
   await assert.rejects(attempt(503, 3));
   await assert.rejects(attempt(403, 1));
 });
+
+test('a PR GitHub has not judged yet is read again, not shown as checks running', async () => {
+  let reads = 0;
+  const pr = () => ({ ...facts().pr, mergeable: reads++ ? true : null });
+  const api = {
+    call: async (method, path) => (path.endsWith('/pulls/789') ? pr() : { total_count: 1, check_runs: ok, statuses: [] }),
+    paged: async (path) => (path.endsWith('/files') ? [{ filename: '.github/workflows/x.yml' }] : []),
+    unresolvedThreads: async () => 0,
+  };
+  const r = await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 });
+  assert.ok(r.labels.includes(STATES.review), r.labels.join());
+});

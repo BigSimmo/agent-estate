@@ -292,8 +292,15 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
   const post = (sha, s) => api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { ...s, context: CONTEXT });
   let head;
   try {
-    const pr = await steady(() => api.call('GET', `/repos/${repo}/pulls/${number}`, token), pause);
+    const read = () => steady(() => api.call('GET', `/repos/${repo}/pulls/${number}`, token), pause);
+    let pr = await read();
     head = pr.head.sha; // known before anything else is read, so a failed read still turns the status red
+    // GitHub works out "can this merge" only when asked, so the first answer is often null. Ask again before believing it.
+    for (let tries = 1; pr.mergeable === null && tries <= 3; tries++) {
+      await new Promise((done) => { setTimeout(done, pause); });
+      pr = await read();
+    }
+    head = pr.head.sha;
     const facts = await steady(() => gather({ repo, number, token, api, pr }), pause);
     const result = decide({ ...facts, config, reviewConfig, now });
     const change = labelChanges(facts.pr.labels.map((l) => l.name), result.labels);
