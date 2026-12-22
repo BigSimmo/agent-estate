@@ -16,6 +16,8 @@ export const DEFAULT_PROOF_EXEMPT_PROJECTS = ['Lessons'];
 const RESCUER_ACTORS = new Set(['agent', 'system', 'automation', 'plugin']);
 // "[agent] [PROOF] ..." or "[PROOF] ..." at the start of a line, with something after it.
 const PROOF_LINE = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\][ \t]*\S/im;
+// "Status: failed" or "Result: failed" on its own or before punctuation, not "failed checks were fixed".
+const FAILED_LINE = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\**(?:status|result)\**[ \t]*:[ \t*]*fail(?:ed|ure)?\**(?=[ \t]*(?:$|[.,;:(\u2013\u2014-]))/i;
 
 const ref = (issue) => (typeof issue?.identifier === 'string' && /^[A-Z]+-\d+$/.test(issue.identifier) ? issue.identifier : issue?.id);
 const isOpen = (issue) => OPEN_STATUSES.includes(String(issue?.status || '').toLowerCase());
@@ -36,6 +38,41 @@ export function titleKey(title) {
 
 export function hasProofComment(comments) {
   return (Array.isArray(comments) ? comments : []).some((c) => !c?.deletedAt && PROOF_LINE.test(String(c?.body ?? '')));
+}
+
+// "fail", "success" or null for one comment body. Fenced code is a quoted example, not a result.
+function commentResult(body) {
+  let fence;
+  let proof = false;
+  for (const line of String(body ?? '').split(/\r?\n/)) {
+    const marker = line.match(/^\s*(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    if (FAILED_LINE.test(line)) return 'fail';
+    const isProof = PROOF_LINE.test(line);
+    if (!isProof && !/^[ \t]*exit_code\s*=/i.test(line)) continue;
+    // Fields only: a flag inside the quoted command is not the run's result.
+    const fields = line.replace(/\bcommand\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`)/gi, '');
+    const exit = [...fields.matchAll(/(?<![-\w])exit_code\s*=\s*(-?\d+)/gi)].at(-1);
+    if ((exit && Number(exit[1]) !== 0) || /(?<![-\w])(?:status|result)\s*=\s*fail(?:ed|ure)?\b/i.test(fields)) return 'fail';
+    proof ||= isProof;
+  }
+  return proof ? 'success' : null;
+}
+
+/**
+ * True when the latest reported result is a failure that conflicts with a proof marker or nonzero exit.
+ * A thread with no marker at all is left to the missing-proof check.
+ */
+export function hasFailedFinalResult(comments) {
+  const live = (Array.isArray(comments) ? comments : []).filter((c) => !c?.deletedAt)
+    .sort((a, b) => (Date.parse(a?.createdAt) || 0) - (Date.parse(b?.createdAt) || 0));
+  const final = live.map((c) => commentResult(c?.body)).filter(Boolean).at(-1);
+  return final === 'fail' && live.some((c) => PROOF_LINE.test(String(c?.body ?? '')) || /exit_code\s*=/i.test(String(c?.body ?? '')));
 }
 
 export function isCanary(issue) {
@@ -83,11 +120,13 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
   const noProject = open.filter((i) => !i.projectId).map(ref).sort();
   const noOwner = open.filter((i) => missingReportOwner(i) && !unownedOk.has(i.projectId)).map(ref).sort();
 
-  const doneNoProof = issues.filter((i) => {
+  const recentDone = issues.filter((i) => {
     if (String(i?.status).toLowerCase() !== 'done' || isCanary(i) || proofExempt.has(i.projectId)) return false;
     const at = Date.parse(i.completedAt || i.updatedAt);
-    return Number.isFinite(at) && nowMs - at <= doneWindowMs && !hasProofComment(commentsByIssue[i.id]);
-  }).map(ref).sort();
+    return Number.isFinite(at) && nowMs - at <= doneWindowMs;
+  });
+  const doneNoProof = recentDone.filter((i) => !hasProofComment(commentsByIssue[i.id])).map(ref).sort();
+  const doneFailed = recentDone.filter((i) => hasFailedFinalResult(commentsByIssue[i.id])).map(ref).sort();
 
   const families = new Map();
   for (const i of open) {
@@ -103,6 +142,7 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
     noProject: { pass: noProject.length === 0, count: noProject.length, ids: noProject },
     noOwner: { pass: noOwner.length === 0, count: noOwner.length, ids: noOwner },
     doneWithoutProof: { pass: doneNoProof.length === 0, count: doneNoProof.length, ids: doneNoProof },
+    doneFailedResult: { pass: doneFailed.length === 0, count: doneFailed.length, ids: doneFailed },
     duplicateFamilies: { pass: duplicateFamilies.length === 0, count: duplicateFamilies.length, families: duplicateFamilies },
     stuckCanary: { pass: canary.status === 'pass', ...canary },
   };

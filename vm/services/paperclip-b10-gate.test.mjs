@@ -115,3 +115,79 @@ test('review fixes: stall event itself is not a rescue; odd change shapes; done 
   const r = evaluateGate({ issues: [orphan], projects: [{ name: 'Deferred' }], nowMs: NOW });
   assert.deepEqual(r.checks.noOwner.ids, [orphan.identifier]);
 });
+
+// JOSA-1159: a done task whose latest reported result is a failure must not look proven. Made-up data only.
+const OK = '[PROOF] command="node --test" exit_code=0';
+const BAD = '[PROOF] command="node --test" exit_code=1';
+const at = (hoursAgo, body, over = {}) => ({ body, createdAt: iso(NOW - hoursAgo * H), ...over });
+const failedIds = (threads, over = {}) => {
+  const done = threads.map(() => task({ status: 'done', completedAt: iso(NOW - H), ...over }));
+  const r = evaluateGate({ issues: done, projects, nowMs: NOW,
+    commentsByIssue: Object.fromEntries(done.map((d, i) => [d.id, threads[i]])) });
+  return { r, flagged: done.map((d) => r.checks.doneFailedResult.ids.includes(d.identifier)) };
+};
+
+test('failed final result with a proof marker or nonzero exit is flagged', () => {
+  const { r, flagged } = failedIds([
+    [at(2, BAD)],
+    [at(2, `Status: failed\n${OK}`)],
+    [at(2, '[agent] [PROOF] command=check status=failed verified_at=2026-12-19T00:00:00Z')],
+    [at(2, 'exit_code=2')],
+    [at(2, `${OK}\n[PROOF] command=lint exit_code=1`)],
+    [at(2, '[PROOF] command="node --test" exit_code=-1')],
+  ]);
+  assert.deepEqual(flagged, [true, true, true, true, true, true]);
+  assert.equal(r.pass, false);
+  assert.match(formatGate(r), /FAIL doneFailedResult 6: T-/);
+});
+
+test('earlier success cannot mask a later explicit failure, whatever the list order', () => {
+  const { flagged } = failedIds([
+    [at(3, OK), at(2, BAD)],
+    [at(2, '**Status:** failed. Tests are red.'), at(3, OK)],
+    [at(3, OK), at(2, '[agent] Result: FAILED'), at(1, 'Closing this now.')],
+  ]);
+  assert.deepEqual(flagged, [true, true, true]);
+});
+
+test('clean success passes, including one after an earlier failure', () => {
+  const { r, flagged } = failedIds([
+    [at(2, OK)],
+    [at(3, BAD), at(2, OK)],
+    [at(2, `${OK}\nStatus: failed checks were all re-run and fixed`)],
+    [at(2, '[PROOF] command="tool --exit_code=1" exit_code=0')],
+    [at(2, '[PROOF] PR 12 merged abc123')],
+  ]);
+  assert.deepEqual(flagged, [false, false, false, false, false]);
+  assert.equal(r.checks.doneFailedResult.pass, true);
+});
+
+test('quoted examples neither flag nor mask', () => {
+  const { flagged } = failedIds([
+    [at(3, OK), at(2, `Example only:\n\`\`\`\n${BAD}\nStatus: failed\n\`\`\``)],
+    [at(3, OK), at(2, `> ${BAD}\n> Status: failed`)],
+    [at(3, OK), at(2, `~~~~\n\`\`\`\n${BAD}\n~~~~`)],
+    [at(3, BAD), at(2, `\`\`\`\n${OK}\n\`\`\``)],
+    [at(3, BAD), at(2, `> ${OK}`)],
+  ]);
+  assert.deepEqual(flagged, [false, false, false, true, true]);
+});
+
+test('deleted comments neither flag nor mask', () => {
+  const gone = { deletedAt: iso(NOW) };
+  const { flagged } = failedIds([
+    [at(3, OK), at(2, BAD, gone)],
+    [at(3, BAD), at(2, OK, gone)],
+  ]);
+  assert.deepEqual(flagged, [false, true]);
+});
+
+test('failed-result check keeps missing-proof reporting, its exemptions and ids-only output', () => {
+  const none = failedIds([[at(2, 'Fixture private words')], [at(2, 'Status: failed')]]);
+  assert.deepEqual(none.flagged, [false, false]);
+  assert.equal(none.r.checks.doneWithoutProof.count, 2);
+  assert.deepEqual(failedIds([[at(2, BAD)]], { projectId: P_LES }).flagged, [false]);
+  assert.deepEqual(failedIds([[at(2, BAD)]], { completedAt: iso(NOW - 9 * 24 * H) }).flagged, [false]);
+  const { r } = failedIds([[at(2, `${BAD}\nFixture private words`)]]);
+  assert.equal((formatGate(r) + JSON.stringify(r)).includes('private words'), false);
+});
