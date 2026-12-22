@@ -1286,7 +1286,8 @@ export const REVIEW_ROUND_MS = 6 * HOUR_MS;
 export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
 // Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
 export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'grokbot', 'claude-duet']);
-const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated']);
+// pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
+const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated', 'pending_approval']);
 
 export function reviewRouterMode(options = {}, env = process.env) {
   const raw = String(options.reviewRouter ?? env?.SWEEPER_REVIEW_ROUTER ?? 'report').trim().toLowerCase();
@@ -1312,7 +1313,7 @@ function resolveRota(rota, agentsById) {
   return rota.map((name) => byName.get(name)).filter(Boolean);
 }
 
-/** True when the agent cannot take a review: paused/error/terminated, or its newest run hit a usage limit that has not reset. */
+/** True when the agent cannot take a review: paused/error/terminated/pending_approval, or its newest run hit a usage limit that has not reset. */
 function reviewerOutOfUsage(agent, latestRun, nowMs) {
   if (REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
   if (!latestRun) return false;
@@ -1350,8 +1351,11 @@ function stagedReviewerId(issue) {
   return null;
 }
 
-function reviewCaseIsRoutable(issue) {
+function reviewCaseIsRoutable(issue, nowMs = Date.now()) {
   const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  // A future revisit=YYYY-MM-DD (Perth date) parks the task: same rule as freshness parkedUntilLater().
+  const revisit = String(kv.revisit || '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(revisit) && revisit > new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10)) return false;
   if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
   if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
   if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
@@ -1457,7 +1461,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
   const reread = await call('GET', route).catch(() => null);
   const fresh = reread?.json?.issue ?? reread?.json;
   if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
-  if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh)) throw new Error('issue_changed');
+  if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh, nowMs)) throw new Error('issue_changed');
   // A reviewer label naming a person (not an agent) added since the snapshot is that person's: never overwrite it.
   const freshLabel = String(fresh.kvLabels?.reviewer ?? '').trim().toLowerCase();
   if (freshLabel && ![...agentsById.values()].some((a) => String(a?.name || '').trim().toLowerCase() === freshLabel)) throw new Error('issue_changed');
@@ -1544,7 +1548,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
     let stopped = false;
     // Remember when a tracked issue leaves review (rework), so its return starts a fresh round.
     if (!dry) for (const i of issues) if (state.reviewRouter[i?.id] && i.status !== 'in_review') state.reviewRouter[i.id].lastStatus = i.status;
-    const cases = issues.filter((i) => !skipIds.has(i.id) && reviewCaseIsRoutable(i) && !executionLocked(i) && !issueReplayHold(i));
+    const cases = issues.filter((i) => !skipIds.has(i.id) && reviewCaseIsRoutable(i, nowMs) && !executionLocked(i) && !issueReplayHold(i));
     for (const issue of cases) {
       if (stopped) break;
       const identifier = issue.identifier || issue.id;

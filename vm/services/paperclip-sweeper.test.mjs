@@ -3809,3 +3809,22 @@ test('reviewRouterLog: ids-only summary for the sweep log line (JOSA-1582)', asy
     asked: ['JOSA-3'], reassigned: [], noReviewer: ['JOSA-4'], skipped: ['i5:author_unknown'], failures: 1 });
   assert.ok(!JSON.stringify(out).includes('secret title'));
 });
+
+test('review router: pending_approval agents are skipped (Codex P2 on PR 344)', async (t) => {
+  const m = await routerSweep(t, { agents: rrAgents({ 'hermes-cloud': { status: 'pending_approval' } }) });
+  const report = await m.sweep();
+  // codex is the default author (assignee), so the next eligible rota member is claude-cli.
+  assert.equal(m.reviewerName(), 'claude-cli');
+  assert.equal(report.reviewRouter.asked[0].to, 'claude-cli');
+});
+
+test('review router: a future revisit date parks the review; today or past still routes (Codex P2 on PR 344)', async (t) => {
+  const parked = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-20' } }) });
+  const report = await parked.sweep();
+  assert.equal(parked.reviewerName(), null);
+  assert.equal(parked.patches().length, 0);
+  assert.deepEqual(report.reviewRouter.asked, []);
+  const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
+  await due.sweep();
+  assert.equal(due.reviewerName(), 'hermes-cloud');
+});
