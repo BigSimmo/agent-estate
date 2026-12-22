@@ -1,0 +1,7 @@
+{
+  "name": "Claude scheduled task m1blni",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "Claude",
+  "cadence": "0 23,1,3,5,7,9,11,13 * * *"
+}

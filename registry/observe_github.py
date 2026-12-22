@@ -1,0 +1,172 @@
+"""List every scheduled GitHub Actions workflow and compare it with the automation registry.
+
+Read-only. Output holds workflow names, cron times and run results only: no logs, inputs or secrets.
+
+  python registry/observe_github.py OWNER/REPO [OWNER/REPO ...] [--output FILE]
+
+Uses GH_TOKEN or GITHUB_TOKEN when set. A repository that cannot be read is listed under
+`unreadable`; its registered jobs are then never reported as vanished.
+"""
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+API = "https://api.github.com"
+CRON = re.compile(r"""^\s*-\s*["']?cron["']?\s*:\s*(["']?)([^"'#]+?)\1\s*(?:#.*)?$""")
+PASSED = {"success"}
+FAILED = {"failure", "timed_out", "startup_failure"}
+
+
+class Unreadable(Exception):
+    """A read failed, so nothing may be concluded from it."""
+
+
+def github_get(path):
+    request = urllib.request.Request(API + path, headers={"Accept": "application/vnd.github+json", "User-Agent": "estate-registry"})
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise Unreadable(f"HTTP {error.code}") from None
+    except (OSError, ValueError):
+        raise Unreadable("request failed") from None
+
+
+def crons(text):
+    """Cron lines inside the top-level `schedule:` trigger, ignoring comments and the rest of the file."""
+    found, indent = [], None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        depth = len(line) - len(line.lstrip())
+        if indent is None:
+            if re.match(r"^\s+schedule\s*:\s*(?:#.*)?$", line):
+                indent = depth
+            continue
+        match = CRON.match(line)
+        if match and depth >= indent:
+            found.append(match[2].strip())
+        elif depth <= indent:
+            break
+    return found
+
+
+def pages(get, path, key):
+    rows, page = [], 1
+    while True:
+        batch = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}").get(key)
+        if not isinstance(batch, list):
+            raise Unreadable("unexpected response")
+        rows += batch
+        if len(batch) < 100:
+            return rows
+        page += 1
+
+
+def observe_repo(repo, get=github_get):
+    jobs = []
+    for workflow in pages(get, f"/repos/{repo}/actions/workflows", "workflows"):
+        path = workflow["path"]
+        if not path.startswith(".github/workflows/"):
+            continue  # GitHub's own dynamic workflows have no file or schedule of ours
+        try:
+            content = get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}")
+        except Unreadable as error:
+            if str(error) == "HTTP 404":
+                continue  # removed from the default branch, so it can no longer run on a schedule
+            raise
+        schedule = crons(base64.b64decode(content["content"]).decode("utf-8", "replace"))
+        if not schedule:
+            continue
+        runs = get(f"/repos/{repo}/actions/workflows/{workflow['id']}/runs?event=schedule&status=completed&per_page=1").get("workflow_runs")
+        if not isinstance(runs, list):
+            raise Unreadable("unexpected response")
+        last = runs[0] if runs else {}
+        conclusion = last.get("conclusion")
+        jobs.append({
+            "repo": repo, "workflow": Path(path).stem, "cron": schedule, "enabled": workflow["state"] == "active",
+            "stoppedByGitHub": workflow["state"] == "disabled_inactivity",  # nobody chose this, unlike disabled_manually
+            "createdAt": workflow.get("created_at"), "lastRunAt": last.get("created_at"),
+            "lastResult": "worked" if conclusion in PASSED else "failed" if conclusion in FAILED else "unknown",
+        })
+    return sorted(jobs, key=lambda job: job["workflow"])
+
+
+def registered(root=ROOT):
+    """{ (repo name, workflow): record id } for GitHub records, from `host`/`name` or the checker's workflow file."""
+    keys = {}
+    for file in sorted((root / "automations").glob("*.json")):
+        record = json.loads(file.read_text(encoding="utf-8"))
+        match = re.match(r"GitHub · (.+)$", record.get("host") or "")
+        if match:
+            keys[(match[1].lower(), record["name"].lower())] = file.stem
+        checker = record.get("checker") or {}
+        if checker.get("host") == "github-actions" and checker.get("status") != "retired":
+            for label in (checker["id"], *checker.get("aliases", [])):
+                keys[("", label.lower())] = file.stem  # matched as gha-<repo>-<workflow>
+            text = json.dumps(record)
+            for repo, workflow in re.findall(r"BigSimmo/([\w.-]+)/[^\s\"]*?\.github/workflows/([\w.-]+?)\.ya?ml", text):
+                keys[(repo.lower(), workflow.lower())] = file.stem
+    return keys
+
+
+def compare(jobs, repos, unreadable, keys):
+    seen = {(job["repo"].split("/")[1].lower(), job["workflow"].lower()) for job in jobs}
+    known = {repo.split("/")[1].lower() for repo in repos}
+    read = known - {repo.split("/")[1].lower() for repo in unreadable}
+    # A `gha-<repo>-<workflow>` label names its repository only once the repositories are known. The longest match wins.
+    for (repo, label), name in list(keys.items()):
+        owners = [candidate for candidate in known if not repo and label.startswith(f"gha-{candidate}-")]
+        if owners:
+            owner = max(owners, key=len)
+            keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
+    return {
+        "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
+                            if ("", f"gha-{repo}-{workflow}") not in keys),
+        "vanished": sorted({name for (repo, workflow), name in keys.items()
+                           if (repo, workflow) not in seen and repo in read}),
+    }
+
+
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
+    """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
+    def attempt(repo):
+        if repo in archived:
+            return [], None
+        try:
+            return observe_repo(repo, get), None
+        except Unreadable as error:
+            return [], str(error)
+
+    with ThreadPoolExecutor(12) as pool:
+        results = list(pool.map(attempt, repos))
+    jobs = [job for found, _ in results for job in found]
+    unreadable = {repo: error for repo, (_, error) in zip(repos, results) if error}
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable,
+            **compare(jobs, repos, unreadable, registered() if keys is None else keys)}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("repos", nargs="+")
+    parser.add_argument("--output")
+    options = parser.parse_args()
+    text = json.dumps(observe(options.repos), indent=2, ensure_ascii=False) + "\n"
+    if options.output:
+        Path(options.output).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)

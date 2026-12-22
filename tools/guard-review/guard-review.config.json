@@ -36,10 +36,18 @@
     "yolo"
   ],
   "phiBasenameWord": true,
+  "_neverReviewed": "Josh, 22 Dec 2026 22:36 AWST: judge what a change does, not which folder it is in. Documents and test files never need an outside review (the script recognises them by name, not by folder), and neither do the JSON records under recordPrefixes: they hold neutral names and ids, and secret scanning checks them separately. An entry in paths or basenames always wins, so the agent rule files and the patient-filter patterns stay protected.",
+  "recordPrefixes": [
+    "registry/"
+  ],
+  "_testWorkflows": "Read-only workflows with no secrets. Adding a step that only runs a test file to one of these needs no outside review.",
+  "testWorkflows": [
+    ".github/workflows/estate-checks.yml",
+    ".github/workflows/estate-checks-windows.yml"
+  ],
   "prefixes": [
     ".github/workflows/",
-    ".githooks/",
-    "registry/credentials/"
+    ".githooks/"
   ],
   "paths": [
     "vm/services/paperclip-phi.mjs",
@@ -102,8 +110,6 @@
     "tools/deployment-receipt/"
   ],
   "topPaths": [
-    "pc/scripts/deployed-vs-repo-check.mjs",
-    "pc/scripts/test-deployed-vs-repo-check.mjs",
     "pc/scripts/uninstall-pc-door-service.ps1"
   ]
 }

@@ -51,9 +51,9 @@ test("an unconfirmed notice is still reported when the wait itself posts nothing
   const opts = { useApi:true, acceptedRunId:id, planId:"PLAN", receipt:{status:"waiting_for_approval", run_id:id, plan_id:"PLAN"}, res:{exitCode:0} };
   for (const recentComments of [[row(1), deadline], [row(Date.now() / 60000)]]) {
     posts.length = 0;
-    await reportCloudResult({ issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments });
+    await reportCloudResult({ wakeReason: "issue_comment_mentioned", issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments });
     assert.equal(posts.filter(body => /no notice to him is confirmed yet/.test(body)).length, 0);
-    await reportCloudResult({ issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments, untold: true });
+    await reportCloudResult({ wakeReason: "issue_comment_mentioned", issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments, untold: true });
     assert.equal(posts.filter(body => /no notice to him is confirmed yet/.test(body)).length, 1);
   }
 });
