@@ -92,7 +92,13 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
 
-Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+
+A sweep also needs a recent complete automation check (every source read, every write landed). When none has finished for three hours, including when the check is switched off, the sweeper sends `/log` instead of a success ping. Healthchecks.io records it without counting it, so the check runs out and alerts. To test it, set `PAPERCLIP_AUTOMATION_CHECK=off` for just over three hours, confirm the alert arrives, then remove the setting.
+
+## Automation checks: job list and undo
+
+The automation checker reads the reviewed job list from `docs/automation-register.json` on `review-base`, so a merged change takes effect without a separate install. If that copy is unreadable, invalid, or would stop watching more than a quarter of the active jobs, it uses the installed `/opt/paperclip/automation-register.json` and says so on the Automation freshness page. This needs the repository to be public; if it becomes private, the checker falls back to the installed copy. Set `PAPERCLIP_AUTOMATION_REGISTER_SOURCE=installed` to pin the installed copy.
 
 ## Completion evidence deployment
 

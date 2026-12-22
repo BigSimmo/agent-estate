@@ -4,7 +4,7 @@ import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
-  DEFAULT_DOC_KEYS } from './paperclip-automation-checker.mjs';
+  CANCELLED_ALERT_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -492,4 +492,143 @@ test('real register aliases are unique and match the live label shapes', () => {
     if (j.aliases) assert.ok(Array.isArray(j.aliases) && j.aliases.every((a) => typeof a === 'string' && a.trim()));
   }
   assert.ok(reg.jobs.filter((j) => j.aliases?.length).length >= 10);
+});
+
+const cancelledAlert = (ago, extra = {}) => ({ id: 'c1', issueNumber: 9, status: 'cancelled', projectId: 'ops', title: staleIssueTitle('old'),
+  description: 'Automation `old` has no fresh evidence.', updatedAt: new Date(NOW - ago).toISOString(), ...extra });
+
+test('a cancelled alert pauses the job, then a new alert is raised without reopening the cancelled one', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const paused = await runAutomationCheck(args({ call: f.call, issues: [cancelledAlert(CANCELLED_ALERT_PAUSE_MS - 60_000)], dryRun: false }));
+  assert.deepEqual(paused.paused, [{ id: 'old', until: new Date(NOW + 60_000).toISOString() }]);
+  assert.deepEqual(paused.created, ['never']);
+  assert.deepEqual(paused.failures, []);
+  const page = f.calls.find((c) => c.method === 'PUT').body.body;
+  assert.match(page, /## Alert cancelled, still not healthy\n\n- `old`: a new alert is raised after/);
+
+  for (const old of [cancelledAlert(CANCELLED_ALERT_PAUSE_MS), cancelledAlert(0, { updatedAt: undefined }),
+    cancelledAlert(0, { cancelledAt: new Date(NOW - CANCELLED_ALERT_PAUSE_MS).toISOString() })]) {
+    const g = fakePaperclip({ directory: dirText });
+    const again = await runAutomationCheck(args({ call: g.call, issues: [old], dryRun: false }));
+    assert.deepEqual(again.created.sort(), ['never', 'old']);
+    assert.ok(!g.calls.some((c) => c.route.includes('/c1')));
+  }
+});
+
+test('a closed record that is not one of our alerts never blocks a new alert', async () => {
+  const f = fakePaperclip({ directory: dirText });
+  const r = await runAutomationCheck(args({ call: f.call, dryRun: false,
+    issues: [cancelledAlert(0, { status: 'done', projectId: null }), cancelledAlert(0, { id: 'n', status: 'done', title: staleIssueTitle('never'), description: 'typed by hand' })] }));
+  assert.deepEqual(r.created.sort(), ['never', 'old']);
+});
+
+const stateTable = (state, last) => ['| Source and ID | Job | Schedule | State and evidence | Last | Next |', '|---|---|---|---|---|---|',
+  `| Hermes Cloud 7a41812008a6bb01 | fresh | x | ${state} | ${last} | — |`].join('\n');
+
+test('a job whose last run failed is failed, not fresh, and gets an alert', async () => {
+  const state = 'observed · Enabled · direct scheduler read · error as of 2026-12-19 10:55';
+  const only = { hubIssue: 'JOSA-770', jobs: [job('fresh')] };
+  const f = fakePaperclip({ directory: stateTable(state, '2026-12-19 10:50') });
+  const r = await runAutomationCheck(args({ call: f.call, issues: [], register: only, dryRun: false }));
+  assert.deepEqual([r.failed, r.stale, r.created], [['fresh'], [], ['fresh']]);
+  assert.match(f.calls.find((c) => c.method === 'POST').body.description, /^Automation `fresh` ran, but its last run failed\./);
+  assert.match(f.calls.find((c) => c.method === 'PUT').body.body, /fresh 0 · stale 0 · last run failed 1/);
+
+  // The next good run closes it.
+  const g = fakePaperclip({ directory: stateTable(state.replace('error', 'ok'), '2026-12-19 10:58') });
+  const ok = await runAutomationCheck(args({ call: g.call, register: only, dryRun: false,
+    issues: [{ id: 'i', title: staleIssueTitle('fresh'), status: 'todo' }] }));
+  assert.deepEqual([ok.failed, ok.closed], [[], ['fresh']]);
+});
+
+test('only the newest run decides failure, and prose that mentions errors does not', () => {
+  const rows = (...states) => `| ID | State | Last |\n|---|---|---|\n${states.map(([s, t]) => `| a | ${s} | ${t} |`).join('\n')}`;
+  assert.equal(readDirectory(rows(['error', '2026-12-19 09:00'], ['ok', '2026-12-19 10:00'])).failed.size, 0);
+  assert.equal(readDirectory(rows(['ok', '2026-12-19 10:00'], ['error', '2026-12-19 09:00'])).failed.size, 0);
+  assert.equal(readDirectory(rows(['observed · Cloud error collector ok', '2026-12-19 10:00'])).failed.size, 0);
+  assert.equal(readDirectory(rows(['Enabled · FAILED', '2026-12-19 10:00'])).failed.size, 1);
+  // Newer direct evidence of a success clears a failed directory row.
+  const [row] = evaluateJobs({ jobs: [job('a')] }, new Map([['a', NOW - 600_000]]), NOW, { a: NOW }, { failedRuns: new Map([['a', NOW - 600_000]]) });
+  assert.equal(row.state, 'fresh');
+});
+
+test('the reviewed register is used when sound and the installed copy when it is not', async () => {
+  const installed = { hubIssue: 'JOSA-770', jobs: ['a', 'b', 'c', 'd'].map((id) => job(id)) };
+  const from = (value, status = 200) => resolveRegister(installed, { request: async () => new Response(typeof value === 'string' ? value : JSON.stringify(value), { status }) });
+  assert.deepEqual((await from(installed)).check, { source: 'reviewed', matches: true, problem: null });
+  const newer = { ...installed, jobs: [...installed.jobs.slice(1), job('a', { status: 'retired' }), job('e')] };
+  const used = await from(newer);
+  assert.equal(used.check.matches, false);
+  assert.ok(used.register.jobs.some((j) => j.id === 'e'));
+  const gutted = { ...installed, jobs: installed.jobs.slice(2) };
+  for (const bad of [from(gutted), from({ jobs: [] }), from('not json'), from('', 404), from({ jobs: [job('a'), job('a')] }),
+    resolveRegister(installed, { request: async () => { throw new Error('offline'); } })]) {
+    const { register: kept, check } = await bad;
+    assert.equal(kept, installed);
+    assert.equal(check.matches, null);
+    assert.ok(check.problem);
+  }
+});
+
+test('a check is complete only when every source was read and every write landed', async () => {
+  const good = fakePaperclip({ directory: dirText });
+  assert.equal((await runAutomationCheck(args({ call: good.call, issues: [], dryRun: false }))).complete, true);
+  const refused = async (method, route, body) => (method === 'PUT' ? { statusCode: 500, json: {} } : good.call(method, route, body));
+  const noAlerts = async (method, route, body) => (method === 'POST' ? { statusCode: 403, json: {} } : good.call(method, route, body));
+  const unread = async () => ({ statusCode: 503, json: {} });
+  for (const call of [refused, noAlerts, unread]) {
+    assert.equal((await runAutomationCheck(args({ call, issues: [], dryRun: false }))).complete, false);
+  }
+  assert.equal((await runAutomationCheck(args({ call: good.call, issues: [], dryRun: false, hubIssueId: null }))).complete, false);
+});
+
+test('a closed hub is still found, reopened to the backlog at most when allowed, and never blocks checking', async () => {
+  const calls = [];
+  const call = async (method, route, body) => {
+    calls.push({ method, route, body });
+    return { statusCode: 200, json: { id: 'hub', identifier: 'JOSA-770', status: 'done', projectId: 'ops' } };
+  };
+  const base = { call, hubKey: 'JOSA-770', open: undefined, dryRun: false, writerKey: true, mayReopen: true };
+  const reopened = await ensureHubOpen(base);
+  assert.deepEqual([reopened.hub.id, reopened.reopened], ['hub', true]);
+  assert.equal(calls.at(-1).body.status, 'backlog');
+  for (const change of [{ dryRun: true }, { writerKey: false }, { mayReopen: false }]) {
+    calls.length = 0;
+    const held = await ensureHubOpen({ ...base, ...change });
+    assert.equal(held.hub.id, 'hub');
+    assert.equal(held.reopened, false);
+    assert.ok(calls.every((c) => c.method === 'GET'));
+  }
+  assert.equal((await ensureHubOpen({ ...base, call: async () => ({ statusCode: 404 }) })).hub, null);
+});
+
+test('the outside watch is overdue after three hours without a complete check, including one that never ran', () => {
+  assert.equal(completeCheckOverdue({}, NOW), false);
+  assert.equal(completeCheckOverdue({ automationWatchSince: NOW - COMPLETE_CHECK_MAX_AGE_MS }, NOW), true);
+  assert.equal(completeCheckOverdue({ automationWatchSince: 1, lastAutomationCompleteAt: NOW - 60_000 }, NOW), false);
+  assert.equal(completeCheckOverdue({ lastAutomationCompleteAt: NOW - COMPLETE_CHECK_MAX_AGE_MS }, NOW), true);
+});
+
+test('sweepOnce: a check that is stopped or broken for three hours is reported as overdue; a closed hub is still checked', async () => {
+  const { createServer } = await import('node:http');
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url.includes('/documents/') && !req.url.includes('/documents/overview')) return res.end(JSON.stringify({ body: dirText }));
+    // The hub is done, so it is missing from the open list and only a direct read finds it.
+    if (req.url === '/api/issues/JOSA-770') return res.end(JSON.stringify({ id: 'hub', identifier: 'JOSA-770', projectId: 'ops', status: 'done' }));
+    res.end('[]');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const sweep = (state, extra) => sweepOnce({ paperclipHost: '127.0.0.1', paperclipPort: server.address().port, sidecarPort: 1, companyId: 'c',
+    dryRun: true, nowMs: NOW, state: { rewakes: {}, ...state }, automationRegister: register, notify: async () => ({ sent: false }), ...extra });
+  try {
+    const closedHub = await sweep({});
+    assert.equal(closedHub.automationCheck.skipped, null);
+    assert.equal(closedHub.automationCheck.hub, 'hub issue is done');
+    assert.deepEqual(closedHub.automationCheck.created.sort(), ['never', 'old']);
+    const old = { lastAutomationCompleteAt: NOW - COMPLETE_CHECK_MAX_AGE_MS };
+    assert.equal((await sweep(old, { automationCheck: false })).automationCheckOverdue, true);
+    assert.equal((await sweep(old, { automationRegister: undefined, automationRegisterPath: '/does/not/exist' })).automationCheckOverdue, true);
+    assert.equal((await sweep({ lastAutomationCompleteAt: NOW - 60_000 }, { automationCheck: false })).automationCheckOverdue, false);
+  } finally { server.close(); }
 });

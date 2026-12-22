@@ -3,6 +3,8 @@
 // agents, projects, windows-a-l, windows-m-z by default), raises ONE
 // "Automation stale: <id>" issue per active job whose last evidence is older than its expected max gap,
 // auto-closes it when fresh again, and refreshes the separate JOSA-770 "Automation freshness" document.
+// A job whose last recorded run failed is reported as failed, never as fresh. A cancelled alert only pauses:
+// after CANCELLED_ALERT_PAUSE_MS a job that is still late or failing gets a new alert.
 // Called by paperclip-sweeper.mjs on its normal schedule. Dry run writes nothing. Node 24 ESM, zero deps.
 import fs from 'node:fs';
 import { checkStoreSendEgress } from './paperclip-phi.mjs';
@@ -23,6 +25,18 @@ export const NAIVE_TIME_OFFSET = '+08:00';
 // Evidence later than this past the check time is ignored (a typo cannot keep a job fresh).
 export const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 export const MAX_CREATES_PER_PASS = 5;
+// Cancelling an alert means "not now", not "never tell me again".
+export const CANCELLED_ALERT_PAUSE_MS = 3 * 24 * 60 * 60 * 1000;
+// The outside watch is withheld when no complete check has finished for this long.
+export const COMPLETE_CHECK_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+// The reviewed register on the default branch. Public, read without a key.
+export const REVIEWED_REGISTER_URL = 'https://raw.githubusercontent.com/BigSimmo/agent-estate/review-base/docs/automation-register.json';
+const MAX_REGISTER_BYTES = 2 * 1024 * 1024;
+const FAILED_RUN_RE = /^(?:error|failed|failure|timed out)\b/i;
+const NEEDS_ALERT = new Set(['stale', 'failed']);
+// These leave the check itself complete: every job was still judged and the page was written.
+const REPORTED_ONLY = new Set(['duplicate open alerts require confirmation', 'create cap reached',
+  'GitHub scheduled runs unreadable', 'scheduled receipt source unreadable']);
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
 const EDGE_INBOX_JOB = 'edge-hub-inbox-drain';
@@ -61,8 +75,7 @@ async function readAgentMergeEvidence(nowMs, request) {
   return undefined;
 }
 
-export function loadRegister(file) {
-  const reg = JSON.parse(fs.readFileSync(file, 'utf8'));
+export function validateRegister(reg) {
   if (!reg || !Array.isArray(reg.jobs)) throw new Error('register has no jobs array');
   // An empty register would close every open stale issue, so refuse it.
   if (reg.jobs.length === 0) throw new Error('register has an empty jobs array');
@@ -72,6 +85,39 @@ export function loadRegister(file) {
     seen.add(job.id);
   }
   return reg;
+}
+
+export function loadRegister(file) {
+  return validateRegister(JSON.parse(fs.readFileSync(file, 'utf8')));
+}
+
+/**
+ * Prefer the reviewed register over the copy installed on this machine, so a merged change takes effect
+ * without a separate install. Data only: nothing in it is executed. Falls back to the installed copy when the
+ * reviewed one is unreadable, invalid, or would stop watching more than a quarter of the active jobs at once.
+ * Returns { register, check: { source, matches, problem } }; `matches` is null when it could not be confirmed.
+ */
+export async function resolveRegister(installed, { request = fetch, url = REVIEWED_REGISTER_URL } = {}) {
+  const keep = (problem) => ({ register: installed, check: { source: 'installed', matches: null, problem } });
+  let reviewed;
+  try {
+    const response = await request(url, { redirect: 'error', signal: AbortSignal.timeout(10_000), cache: 'no-store' });
+    if (!response.ok) return keep(`reviewed list unreadable (HTTP ${response.status})`);
+    const text = await response.text();
+    if (text.length > MAX_REGISTER_BYTES) return keep('reviewed list is too large');
+    reviewed = validateRegister(JSON.parse(text));
+  } catch {
+    return keep('reviewed list unreadable or invalid');
+  }
+  const active = (reg) => reg.jobs.filter((job) => job.status === 'active').map((job) => job.id);
+  const kept = new Set(active(reviewed));
+  const before = active(installed);
+  const dropped = before.filter((id) => !kept.has(id));
+  if (dropped.length > before.length / 4) {
+    return keep(`reviewed list stops watching ${dropped.length} of ${before.length} active jobs`);
+  }
+  const matches = JSON.stringify(reviewed) === JSON.stringify(installed);
+  return { register: reviewed, check: { source: 'reviewed', matches, problem: null } };
 }
 
 /** Parse PAPERCLIP_AUTOMATION_DOC_KEYS. Invalid or empty input falls back to the defaults. */
@@ -113,12 +159,19 @@ const splitRow = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c
  * A fenced JSON block {"jobs":{"id":{"lastEvidenceAt":"..."}}} is also read.
  */
 export function parseDirectory(body) {
+  return readDirectory(body).evidence;
+}
+
+/** parseDirectory plus `failed`: { normalised label -> time } for rows whose newest run is recorded as an error. */
+export function readDirectory(body) {
   const out = new Map();
+  const failed = new Map();
   const text = String(body ?? '');
-  const put = (label, ms) => {
+  const put = (label, ms, runFailed = false) => {
     const key = normaliseKey(label);
     if (!key || !Number.isFinite(ms)) return;
-    if (!out.has(key) || ms > out.get(key)) out.set(key, ms);
+    if (!out.has(key) || ms > out.get(key)) { out.set(key, ms); failed.delete(key); }
+    if (runFailed && ms === out.get(key)) failed.set(key, ms);
   };
   for (const block of text.matchAll(/```json\s*([\s\S]*?)```/g)) {
     try {
@@ -138,6 +191,7 @@ export function parseDirectory(body) {
       const names = cells.map((c) => c.toLowerCase());
       header = {
         job: names.findIndex((n) => /^(job|name|task)$/.test(n)),
+        state: names.findIndex((n) => /^(state|status|result)\b/.test(n)),
         last: names.map((n, idx) => (/^last\b/.test(n) ? idx : -1)).filter((idx) => idx > 0),
         next: names.map((n, idx) => (/^next\b/.test(n) ? idx : -1)).filter((idx) => idx > 0),
       };
@@ -149,11 +203,14 @@ export function parseDirectory(body) {
     for (const m of line.matchAll(/last (?:trigger|run)[:\s]+(\S+)/gi)) times.push(...cellTimes(m[1]));
     if (!times.length) continue;
     const newest = Math.max(...times);
-    put(cells[0], newest);
-    for (const hex of cells[0].match(/\b[0-9a-f]{16}\b/gi) ?? []) put(hex, newest);
-    if (header && header.job > 0) put(cells[header.job], newest);
+    // The state cell is " · " separated, for example "observed · Enabled · error as of 2026-12-21 09:32".
+    const runFailed = header?.state > 0 &&
+      String(cells[header.state] ?? '').split('·').some((part) => FAILED_RUN_RE.test(part.trim()));
+    put(cells[0], newest, runFailed);
+    for (const hex of cells[0].match(/\b[0-9a-f]{16}\b/gi) ?? []) put(hex, newest, runFailed);
+    if (header && header.job > 0) put(cells[header.job], newest, runFailed);
   }
-  return out;
+  return { evidence: out, failed };
 }
 
 /** The register id plus any aliases, normalised. */
@@ -169,7 +226,7 @@ export function directoryEvidence(job, directory, nowMs) {
 }
 
 /** `selfEvidence` maps job ids to a timestamp or { lastRunAt, missingSettings }. */
-export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set() } = {}) {
+export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set(), failedRuns = new Map() } = {}) {
   const results = [];
   for (const job of register.jobs) {
     const base = { id: job.id, owner: job.owner, host: job.host, status: job.status };
@@ -189,7 +246,9 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     }
     const last = Math.max(...seen);
     const age = Math.max(0, Math.round((nowMs - last) / 60000));
-    results.push({ ...base, state: age > gap ? 'stale' : 'fresh', maxGapMinutes: gap,
+    // A failed run is not a healthy one. Newer direct evidence of a success clears it.
+    const runFailed = last === fromDirectory && jobLabels(job).some((k) => failedRuns.get(k) === last);
+    results.push({ ...base, state: age > gap ? 'stale' : runFailed ? 'failed' : 'fresh', maxGapMinutes: gap,
       lastEvidenceAt: new Date(last).toISOString(), ageMinutes: age });
   }
   return results;
@@ -197,9 +256,11 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
 
 export function staleIssueTitle(id) { return `${STALE_TITLE_PREFIX}${id}`; }
 
+const alertOpenings = (id) => [`Automation \`${id}\` has no fresh evidence.`, `Automation \`${id}\` ran, but its last run failed.`];
+
 export function staleIssueBody(job, entry, register, nowMs) {
   return [
-    `Automation \`${job.id}\` has no fresh evidence.`,
+    alertOpenings(job.id)[entry.state === 'failed' ? 1 : 0],
     '',
     `- Owner: ${job.owner || 'unknown'} · Host: ${job.host || 'unknown'}`,
     `- Schedule: ${job.schedule?.cron ?? 'unknown'} (${job.schedule?.tz ?? 'unknown'})`,
@@ -220,20 +281,34 @@ export function staleIssueBody(job, entry, register, nowMs) {
   ].join('\n');
 }
 
-export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
+/** One line on whether the installed job list matches the reviewed one. */
+function registerLine(check) {
+  if (!check) return [];
+  if (check.problem) return [`Job list: **not confirmed**, using the installed copy (${check.problem}).`, ''];
+  return [`Job list: reviewed copy in use${check.matches ? '; the installed copy matches' : '; the installed copy is older and is only a fallback'}.`, ''];
+}
+
+export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck = null, paused = [], unreadable = [] } = {}) {
   const count = (s) => results.filter((r) => r.state === s).length;
   const lines = [
     `# Automation Overview`,
     '',
     `Generated ${new Date(nowMs).toISOString()} by the Paperclip VM automation checker (source: registry/automations/ in agent-estate, evidence: ${hub} Schedule directory and direct checks).`,
     '',
-    `Active ${results.filter((r) => r.status === 'active').length} · fresh ${count('fresh')} · stale ${count('stale')} · awaiting first evidence ${count('awaiting-first-evidence')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
+    `Active ${results.filter((r) => r.status === 'active').length} · fresh ${count('fresh')} · stale ${count('stale')} · last run failed ${count('failed')} · could not check ${unreadable.length} · awaiting first evidence ${count('awaiting-first-evidence')} · unmonitored (max gap unknown) ${count('unmonitored')} · paused ${count('paused')} · retired ${count('retired')}`,
     '',
+    ...registerLine(registerCheck),
   ];
   const stale = results.filter((r) => r.state === 'stale');
   lines.push('## Stale', '');
   if (!stale.length) lines.push('None.');
   for (const r of stale) lines.push(`- \`${r.id}\` (${r.owner}, ${r.host}): last ${r.lastEvidenceAt ?? 'never recorded'}, allowed ${r.maxGapMinutes} min`);
+  const failed = results.filter((r) => r.state === 'failed');
+  if (failed.length) lines.push('', '## Last run failed', '',
+    ...failed.map((r) => `- \`${r.id}\` (${r.owner}, ${r.host}): failed run at ${r.lastEvidenceAt}`));
+  if (unreadable.length) lines.push('', '## Could not check', '', ...unreadable.map((f) => `- \`${f.id}\`: ${f.reason}`));
+  if (paused.length) lines.push('', '## Alert cancelled, still not healthy', '',
+    ...paused.map((p) => `- \`${p.id}\`: a new alert is raised after ${p.until} if it is still not healthy`));
   const awaiting = results.filter((r) => r.state === 'awaiting-first-evidence');
   if (awaiting.length) lines.push('', '## Awaiting first evidence', '',
     ...awaiting.map((r) => `- \`${r.id}\`: first evidence due ${r.firstEvidenceDueAt}`));
@@ -252,10 +327,14 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770' } = {}) {
  * `issues` includes prior alerts, including closed records. Returns a report; never throws for a single failed write.
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
-  nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS }) {
-  const report = { checked: 0, stale: [], created: [], updated: [], closed: [], overviewWritten: false, failures: [], skipped: null };
+  nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS,
+  registerCheck = null }) {
+  // `complete` is true only when every source was judged and every write landed. The outside watch depends on it.
+  const report = { checked: 0, stale: [], failed: [], paused: [], created: [], updated: [], closed: [], overviewWritten: false,
+    failures: [], skipped: null, complete: false, registerCheck };
   if (!hubIssueId) { report.skipped = 'hub issue not found'; return report; }
   const directory = new Map();
+  const failedRuns = new Map();
   let directoryProblem = null;
   for (const key of docKeys) {
     const doc = await call('GET', `/api/issues/${encodeURIComponent(hubIssueId)}/documents/${encodeURIComponent(key)}`)
@@ -265,8 +344,12 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       directoryProblem ??= `Schedule directory document "${key}" unreadable (HTTP ${doc.statusCode})`;
       continue;
     }
-    for (const [label, ms] of parseDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '')) {
-      if (!directory.has(label) || ms > directory.get(label)) directory.set(label, ms);
+    const read = readDirectory(doc.json?.body ?? doc.json?.latestBody ?? doc.json?.content ?? '');
+    for (const [label, ms] of read.evidence) {
+      if (directory.has(label) && ms < directory.get(label)) continue;
+      if (ms !== directory.get(label)) failedRuns.delete(label);
+      directory.set(label, ms);
+      if (read.failed.has(label)) failedRuns.set(label, ms);
     }
   }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
@@ -327,7 +410,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   const results = evaluateJobs(observed, directory, nowMs, {
     ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
     [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
-  }, { ignoreDirectory });
+  }, { ignoreDirectory, failedRuns });
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
@@ -362,8 +445,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     const job = byId.get(entry.id);
     if (duplicates.has(entry.id)) continue;
     const open = existing.get(entry.id);
-    if (entry.state === 'stale') {
-      report.stale.push(entry.id);
+    if (NEEDS_ALERT.has(entry.state)) {
+      report[entry.state].push(entry.id);
       const body = staleIssueBody(job, entry, register, nowMs);
       if (checkStoreSendEgress(body).blocked) { report.failures.push({ id: entry.id, reason: 'phi_filter' }); continue; }
       if (open) {
@@ -373,11 +456,12 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
           ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, { description: body })));
       } else {
         const prior = previous.get(entry.id);
-        if (prior) {
-          if (prior.status !== 'done' || !prior.projectId || !prior.description?.startsWith(`Automation \`${entry.id}\` has no fresh evidence.`)) {
-            report.failures.push({ id: entry.id, reason: 'prior alert needs review' });
-            continue;
-          }
+        if (prior?.status === 'cancelled') {
+          // Someone chose to stop this alert. Respect that for a while, then raise a new one instead of reopening theirs.
+          // An unreadable date counts as expired: silence must never be the default.
+          const until = Date.parse(prior.cancelledAt ?? prior.updatedAt) + CANCELLED_ALERT_PAUSE_MS;
+          if (nowMs < until) { report.paused.push({ id: entry.id, until: new Date(until).toISOString() }); continue; }
+        } else if (prior?.projectId && alertOpenings(entry.id).some((opening) => prior.description?.startsWith(opening))) {
           await write('updated', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(prior.id)}`,
             { status: 'todo', description: body })));
           continue;
@@ -413,7 +497,10 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       status: 'cancelled', comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
   }
 
-  const overview = formatOverview(results, nowMs, { hub: register.hubIssue });
+  const observedIds = new Set(results.map((entry) => entry.id));
+  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused,
+    unreadable: report.failures.filter((f) => byId.has(f.id) && !observedIds.has(f.id)) });
+  const finish = () => { report.complete = report.failures.every((f) => REPORTED_ONLY.has(f.reason)); return report; };
   if (checkStoreSendEgress(overview).blocked) { report.failures.push({ id: OVERVIEW_KEY, reason: 'phi_filter' }); return report; }
   if (dryRun) { report.overview = overview; return report; }
   if (!writerKey) { report.failures.push({ id: OVERVIEW_KEY, reason: 'writer credential required' }); return report; }
@@ -422,11 +509,33 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     const cur = await call('GET', path);
     const base = cur.statusCode === 200 ? (cur.json?.latestRevisionId ?? cur.json?.revisionId ?? null) : null;
     const strip = (t) => String(t ?? '').replace(/^Generated .*$/m, '');
-    if (cur.statusCode === 200 && strip(cur.json?.body ?? cur.json?.latestBody) === strip(overview)) return report;
+    if (cur.statusCode === 200 && strip(cur.json?.body ?? cur.json?.latestBody) === strip(overview)) return finish();
     ok(await call('PUT', path, { title: 'Automation freshness', format: 'markdown', body: overview, baseRevisionId: base }));
     report.overviewWritten = true;
+    return finish();
   } catch (e) {
     report.failures.push({ id: OVERVIEW_KEY, reason: /^HTTP \d+$/.test(e.message) ? e.message : 'request failed' });
   }
   return report;
+}
+
+/** Find the hub issue even when it was closed, and put it back in the backlog. Returns { hub, reopened, problem }. */
+export async function ensureHubOpen({ call, hubKey, open, dryRun, writerKey, mayReopen }) {
+  if (open) return { hub: open, reopened: false, problem: null };
+  const res = await call('GET', `/api/issues/${encodeURIComponent(hubKey)}`).catch(() => null);
+  const hub = res?.statusCode === 200 ? res.json?.issue ?? res.json : null;
+  if (!hub?.id || (hub.identifier !== hubKey && hub.id !== hubKey)) return { hub: null, reopened: false, problem: 'hub issue not found' };
+  if (!['done', 'cancelled'].includes(hub.status)) return { hub, reopened: false, problem: null };
+  // Checking continues either way: documents on a closed issue stay readable and writable.
+  if (dryRun || !writerKey || !mayReopen) return { hub, reopened: false, problem: `hub issue is ${hub.status}` };
+  const put = await call('PATCH', `/api/issues/${encodeURIComponent(hub.id)}`,
+    { status: 'backlog', reason: 'Standing control record: closing it must not stop automation checks.' }).catch(() => null);
+  const reopened = put?.statusCode >= 200 && put.statusCode < 300;
+  return { hub, reopened, problem: reopened ? null : `hub issue is ${hub.status} and could not be reopened` };
+}
+
+/** True when no complete check has finished for COMPLETE_CHECK_MAX_AGE_MS. `state` is the sweeper's saved state. */
+export function completeCheckOverdue(state, nowMs) {
+  const since = state?.lastAutomationCompleteAt ?? state?.automationWatchSince ?? nowMs;
+  return nowMs - since >= COMPLETE_CHECK_MAX_AGE_MS;
 }
