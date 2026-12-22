@@ -47,7 +47,11 @@ async function setup(t) {
         const body = JSON.parse(text);
         patches.push(body);
         if (body.status && body.status !== issue.status) { issue.status = body.status; issue.statusVersion += 1; }
-        if (body.executionPolicy) issue.executionPolicy = body.executionPolicy;
+        if (body.executionPolicy) {
+          issue.executionPolicy = body.executionPolicy;
+          const { notes, scheduledBy } = body.executionPolicy.monitor;
+          issue.executionState = { monitor: { status: "scheduled", notes, scheduledBy } };
+        }
         return send(issue);
       }
       if (/\/issues\/issue-1$/.test(req.url)) return send(issue);
@@ -59,7 +63,10 @@ async function setup(t) {
   const log = path.join(dir, "calls.jsonl");
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   // Each wake is a new Paperclip run, which holds the task while it works.
-  const wake = async (runId, { ready = false, agent = "agent" } = {}) => {
+  // When a monitor fires, Paperclip keeps its note and marks it triggered (seen on a real parked task, 23 Dec 2026).
+  const wake = async (runId, { ready = false, agent = "agent", change } = {}) => {
+    if (issue.executionState) issue.executionState.monitor.status = "triggered";
+    change?.(issue);
     Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
     const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
       env: {
@@ -99,17 +106,19 @@ test("the next wake collects a long run's answer without sending the task again"
   assert.ok(patches.some((p) => String(p.comment).includes(ANSWER)), `the answer is posted: ${out}`);
 });
 
-test("a long run is not collected once the task has moved on", opts, async (t) => {
+test("a long run is not collected when the task moved on or nothing proves the wake follows it", opts, async (t) => {
   for (const [why, change] of Object.entries({
     "its status changed": (issue) => { issue.statusVersion += 2; },
     "another agent has it": (issue) => { issue.assigneeAgentId = "other"; },
+    "no monitor fired": (issue) => { issue.executionState = null; },
+    "the monitor was not the one parked here": (issue) => { issue.executionState.monitor.notes = "OpenClaw long run still working; re-attach on this wake (no resend). dispatch=0000000000000000"; },
+    "the monitor has not fired yet": (issue) => { issue.executionState.monitor.status = "scheduled"; },
   })) {
     await t.test(why, async (t2) => {
       const { issue, patches, calls, wake } = await setup(t2);
       await wake("run-1");
       const before = patches.length;
-      change(issue);
-      const out = await wake("run-2", { ready: true, agent: issue.assigneeAgentId });
+      const out = await wake("run-2", { ready: true, change, agent: why === "another agent has it" ? "other" : "agent" });
       assert.match(out, /dispatch_needs_reconciliation/);
       assert.deepEqual(calls().map((c) => c.mode), ["send"]);
       assert.equal(patches.length, before);
