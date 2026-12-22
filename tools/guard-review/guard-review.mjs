@@ -322,7 +322,7 @@ export function reviewApproval(reviews, head, author, cutoff = '', holdChanges =
 // record is a column-0 line on the PR. The ai-rules merge bot only flags this cap; it does not enforce it.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
-const SAFETY_RE = /^SAFETY:[ \t]*(phi|patient|patients|secret|secrets|key|keys|estop|approval|identity|top)\b/i;
+const SAFETY_RE = /^SAFETY:[ \t]*\S.*$/i;
 const FOLLOW_UP_RE = /^FOLLOW-UP:[ \t]*([A-Za-z][A-Za-z0-9]{1,9}-\d+|https?:\/\/\S+)/i;
 const CAP_NOTE_MARKERS = ['<!-- agent-approved-merge:review-cap -->', '<!-- guard-review:review-cap -->'];
 
@@ -365,11 +365,12 @@ function reviewerVerdicts(comments, reviews, author, authorAgent) {
     events.push({ at: r.submitted_at || '', changes: false, safety: false });
   }
   for (const r of reviews || []) {
-    if (r.user?.login === CODEX_BOT) continue;
+    const login = (r.user?.login || '').toLowerCase();
+    if (login === CODEX_BOT.toLowerCase()) continue;
     if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    const login = (r.user?.login || '').toLowerCase();
-    if (!author || !login || login === author.toLowerCase()) continue;
+    if (!author || !login) continue;
+    if (login === author.toLowerCase() && !independentReviewer(r.body || '', r.user, author, authorAgent)) continue;
     const changes = r.state === 'CHANGES_REQUESTED';
     events.push({ at: r.submitted_at || '', changes, safety: changes && safetyMark(r.body || '') });
   }
