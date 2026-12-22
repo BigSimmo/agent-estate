@@ -39,6 +39,8 @@
 
 The structured redundancy register lives in [`registry/redundancy.json`](../registry/redundancy.json) and is validated by `node --test registry/test-redundancy.mjs`. Every critical agent, service, route and backup records its primary, its secondary (or an explicit `GAP`), whether the secondary is proven (`true`, `false`, or `GAP`), and a `proof_ref` pointing back to this runbook or `pc/scripts/backup-gate/`.
 
+The same test file also runs a stricter recovery-copy check (JOSA-1122). A component passes only with a second copy that is proven and sits in a different failure domain (`primary_domain` and `secondary_domain`). The real register's result is printed, not enforced. No domains are declared yet, so no component passes; the domain names still need to be agreed.
+
 Current explicit `GAP`s (no second exists — 10 of 17 entries):
 
 - `paperclip` (`service`) — no live standby Paperclip service; outage requires an offline incident note and cold rebuild from R2.
