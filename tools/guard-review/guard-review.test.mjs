@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths, reviewCapState } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -628,4 +628,20 @@ test('carry-over never applies to a Codex state (security review is per head)', 
   const selfOld = comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one`);
   const r = run({ files: GUARD, comments: [codexOld, selfOld], sameDiff: [OLD] });
   assert.equal(r.state, 'failure');
+});
+test('automatic Codex review issue comments count toward review rounds and dedupe by commit sha', () => {
+  const codexComment = (sha, status = 'completed', n = 1) => ({
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha, status, has_unresolved_findings: false } })} -->`,
+    author_association: 'NONE',
+    user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' },
+    ...at(n),
+  });
+  const codexFormal = (sha) => ({ user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, commit_id: sha, submitted_at: '2026-12-21T01:30:00Z' });
+  const prObj = { head: { sha: HEAD }, user: { login: 'shared-login' }, body: 'AUTHOR-AGENT: agent-one\nsummary' };
+  const base = { pr: prObj, comments: [codexComment(OLD, 'completed', 1), codexComment(OLD, 'completed', 2), roundApprove(HEAD, 3), roundChanges(4), authorFollowUp(6)], reviews: [codexFormal(OLD)] };
+  assert.equal(reviewCapState({ ...base, head: HEAD, author: 'shared-login', authorAgent: 'agent-one' }).rounds, 3);
+  assert.equal(run(base).state, 'success');
+  const runningOnly = { pr: prObj, comments: [codexComment(OLD, 'running', 1), roundApprove(HEAD, 3), roundChanges(4), authorFollowUp(6)], reviews: [] };
+  assert.equal(reviewCapState({ ...runningOnly, head: HEAD, author: 'shared-login', authorAgent: 'agent-one' }).rounds, 2);
+  assert.equal(run(runningOnly).state, 'failure');
 });

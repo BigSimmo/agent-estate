@@ -358,11 +358,30 @@ function reviewerVerdicts(comments, reviews, author, authorAgent) {
   }
   const codexCommits = new Set();
   for (const r of reviews || []) {
-    if (r.user?.login !== CODEX_BOT || !r.commit_id) continue;
+    if ((r.user?.login || '').toLowerCase() !== CODEX_BOT.toLowerCase() || !/^[0-9a-f]{40}$/i.test(r.commit_id || '')) continue;
     const id = String(r.commit_id).toLowerCase();
     if (codexCommits.has(id)) continue;
     codexCommits.add(id);
     events.push({ at: r.submitted_at || '', changes: false, safety: false });
+  }
+  for (const c of comments || []) {
+    if (c.user?.login !== CODEX_BOT || c.user?.type !== 'Bot') continue;
+    const body = String(c.body || '');
+    const starts = [...body.matchAll(CODEX_STATE_PREFIX_G)];
+    if (!starts.length) continue;
+    const last = starts[starts.length - 1];
+    const from = last.index + last[0].length;
+    const end = body.indexOf('-->', from);
+    if (end < 0) continue;
+    try {
+      const st = JSON.parse(body.slice(from, end).trim());
+      const code = st && typeof st === 'object' ? st.code_review : null;
+      const sha = code && typeof code.commit_sha === 'string' ? code.commit_sha.toLowerCase() : '';
+      if (!/^[0-9a-f]{40}$/.test(sha) || code.status !== 'completed') continue;
+      if (codexCommits.has(sha)) continue;
+      codexCommits.add(sha);
+      events.push({ at: effectiveAt(c), changes: false, safety: false });
+    } catch { /* a broken marker is not a round */ }
   }
   for (const r of reviews || []) {
     const login = (r.user?.login || '').toLowerCase();
