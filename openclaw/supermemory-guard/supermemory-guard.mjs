@@ -56,7 +56,8 @@ function mapped(value, change, texts, keys, depth = 0) {
     const next = mapped(item, change, texts, keys, depth + 1);
     if (next === null || typeof next !== 'object') texts.push(`${name}: ${next}`);
     while (Object.hasOwn(out, name)) name += ' '; // two keys that read the same once cleaned are both kept
-    out[name] = next;
+    // Not out[name] = next: a key called __proto__ would vanish from the copy.
+    Object.defineProperty(out, name, { value: next, enumerable: true, configurable: true, writable: true });
   }
   return out;
 }

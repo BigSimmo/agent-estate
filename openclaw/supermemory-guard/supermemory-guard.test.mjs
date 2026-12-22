@@ -112,6 +112,7 @@ test('flagged text is never sent', async (t) => {
       assert.ok(p.warnings.length && !p.warnings.join(' ').includes(value));
       await assert.rejects(p.onEnd(turn(value, 'Noted.')));
       await assert.rejects(p.client.addMemory(CLEAN, { medicare: CARD }));
+      await assert.rejects(p.client.addMemory(CLEAN, JSON.parse(`{"__proto__":{"medicare":"${CARD}"}}`)));
       await assert.rejects(p.client.addMemory(CLEAN, { [`${NAME} UMRN ${NUMBER}`]: true }));
       await assert.rejects(p.client.addMemory(CLEAN, { umrn: Number(NUMBER.slice(1)) }));
       await assert.rejects(p.client.addMemory(CLEAN, {}, 'id', undefined, `${NAME} UMRN ${NUMBER}`));
