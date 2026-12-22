@@ -1197,11 +1197,11 @@ test('a test expiry that stopped a live run is reported, not counted as an expir
   });
   const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
   assert.deepEqual(report.expiredTests, []);
-  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_cancelled_at_expiry' }]);
+  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
   assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'run-live' }]);
 });
 
-test('a test expiry only attributes a cancellation its own write caused', async (t) => {
+test('a test expiry ignores older and manual stops, and is unverified when the feed is unreadable', async (t) => {
   const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
   const route = `/api/issues/${issue.id}`;
   for (const [label, event, readable] of [
@@ -1224,7 +1224,7 @@ test('a test expiry only attributes a cancellation its own write caused', async 
     });
     const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
     if (readable) {
-      // Neither event is this write's cancellation: the expiry stays clean.
+      // Neither event can be this write's cancellation: the expiry stays clean.
       assert.deepEqual(report.expiredTests, [issue.id]);
       assert.deepEqual(report.testExpiryFailures, []);
       assert.deepEqual(report.testExpiryStoppedRuns, []);
@@ -4232,25 +4232,26 @@ test('review router: a future revisit date parks the review; today or past still
   assert.equal(due.reviewerName(), 'hermes-cloud');
 });
 
-test('test expiry does not attribute a cancellation from before its own write to itself', async (t) => {
-  const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
-  let row = issue;
-  const route = `/api/issues/${issue.id}`;
-  // Stamped after the sweep started but before this write: another writer's cancel, then a reopen.
-  const earlier = new Date(at('05:20:00') + 5).toISOString();
-  const { options } = await mockSweep(t, {
-    '/api/companies/company/issues': [issue],
-    [route]: ({ method }, body, res) => {
-      if (method === 'PATCH') { row = { ...row, status: body.status }; return row; }
-      if (row.status === 'cancelled') return row;
-      setTimeout(() => res.end(JSON.stringify(row)), 50);
-    },
-    [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: earlier,
-      details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'earlier-run' } }],
-  });
-  const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
-  assert.deepEqual(report.testExpiryStoppedRuns, []);
-  assert.deepEqual(report.expiredTests, [issue.id]);
+test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
+  for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
+    await t.test(label, async (t) => {
+      const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+      let row = issue;
+      const route = `/api/issues/${issue.id}`;
+      const { options } = await mockSweep(t, {
+        '/api/companies/company/issues': [issue],
+        [route]: ({ method }, body) => {
+          if (method === 'PATCH') row = { ...row, status: body.status };
+          return row;
+        },
+        [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: new Date(at('05:20:00') + offsetMs).toISOString(),
+          details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'near-run' } }],
+      });
+      const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+      assert.deepEqual(report.expiredTests, []);
+      assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
+      assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'near-run' }]);
+    });
 });
 
 test('test expiry never counts a stopped run with a blank runId as a clean expiry', async (t) => {
