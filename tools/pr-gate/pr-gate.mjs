@@ -68,6 +68,7 @@ export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 
   const c = JSON.parse(readFileSync(path, 'utf8'));
   if (Number.isNaN(Date.parse(c.since))) throw new Error('pr-gate config "since" must be a date');
   if (!(c.claimHours > 0 && c.maxClaimHours >= c.claimHours)) throw new Error('pr-gate config claim hours are not valid');
+  if (!Array.isArray(c.liveRepos)) throw new Error('pr-gate config needs a list of live repositories');
   if (!Array.isArray(c.projects)) throw new Error('pr-gate config needs a list of projects');
   return c;
 }
@@ -204,7 +205,7 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   const own = statuses.find((s) => s.context === REVIEW_CONTEXT); // the repository's own review check wins if it says no
   const reviewed = review.state === 'success' && (!own || own.state === 'success');
   let state;
-  if (pr.draft || pr.mergeable === false || checks === 'failed' || unresolved > 0 || /^REVIEW: CHANGES|; REVIEW: CHANGES/.test(review.description)) state = STATES.work;
+  if (pr.draft || pr.mergeable === false || checks === 'failed' || unresolved > 0 || /^REVIEW: CHANGES|; REVIEW: CHANGES|^two review rounds used; fix/.test(review.description)) state = STATES.work;
   else if (checks === 'waiting' || pr.mergeable == null || unresolved == null) state = STATES.checks;
   else state = reviewed ? STATES.ready : STATES.review;
 
@@ -307,13 +308,15 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
   }
 }
 
+export const modeFor = (repo, config, asked) => (asked === 'on' || config.liveRepos.some((r) => same(r, repo)) ? 'on' : 'report');
+
 export async function main(env = process.env, argv = process.argv.slice(2), api = github) {
   const { GITHUB_TOKEN: token, GITHUB_REPOSITORY: repo } = env;
-  const mode = env.PR_GATE_MODE === 'on' ? 'on' : 'report';
   const scan = argv.includes('--scan');
   const one = Number(env.PR_NUMBER);
   if (!token || !repo || !(one || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan'); return 1; }
   const config = loadConfig();
+  const mode = modeFor(repo, config, env.PR_GATE_MODE);
   const reviewConfig = loadReviewConfig();
   const numbers = scan ? (await api.paged(`/repos/${repo}/pulls?state=open`, token)).map((p) => p.number) : [one];
   const lines = [];
