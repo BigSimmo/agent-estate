@@ -231,7 +231,15 @@ export async function runPass({
   // 2. What is wrong right now? 0 = fine.
   const levels = {};
   // Two good checks in a row close a fault, so any failed or missing check starts the count again.
-  const notClear = (id) => { if (state.faults[id]) state.faults[id].clear = 0; };
+  // It also withdraws a "fixed" message that is still waiting to go out, such as one held overnight.
+  const notClear = (id) => {
+    const fault = state.faults[id];
+    if (!fault) return;
+    fault.clear = 0;
+    if (!fault.fixed) return;
+    const level = fault.sentLevel || fault.level; // he already knows about this much, so don't say it again
+    Object.assign(fault, { fixed: false, level, sentLevel: level, routes: {}, tries: {} });
+  };
   let diskReadFailed = false;
   for (const disk of disks) {
     let free = NaN;
@@ -282,6 +290,7 @@ export async function runPass({
     up[name] = false;
     state.sendFailed[name] = true;
     state.fails[name] = Math.max(1, state.fails[name]);
+    notClear(name); // a route that just refused a message is not "working again"
     return false;
   };
   for (const [id, fault] of Object.entries(state.faults)) {
@@ -296,7 +305,10 @@ export async function runPass({
       if (dryRun) {
         if (oneIsEnough && !up[name] && name === 'telegram') continue;
       } else {
-        if (!stateSaved || !(await trySend(fault, name, text, level))) continue;
+        if (!stateSaved || !(await trySend(fault, name, text, level))) {
+          if (level === 'fixed' && !fault.fixed) break; // the refusal itself withdrew this message
+          continue;
+        }
         fault.routes[name] = nowMs;
         if (!fault.fixed) fault.told = true;
       }

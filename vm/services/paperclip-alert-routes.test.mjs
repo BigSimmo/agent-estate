@@ -149,6 +149,44 @@ test('an unreadable disk is never an all-clear', async () => {
   assert.deepEqual(texts, [renderMessage('disk-check:1'), renderMessage('disk-check:1')]);
 });
 
+test('an all-clear held overnight is withdrawn if the disk can no longer be read', async () => {
+  const w = rig({ data: 1.9 });
+  await w.pass(NOON);
+  w.take();
+  w.data = 5;
+  await w.pass(NIGHT);
+  await w.pass(NIGHT + 5 * MIN);
+  w.data = null;
+  await w.pass(NIGHT + 10 * MIN);
+  await w.pass(NIGHT + 15 * MIN);
+  const morning = NIGHT + 9 * 60 * MIN;
+  await w.pass(morning);
+  assert.deepEqual([...new Set(w.take().map((m) => m.text))], [renderMessage('disk-check:1')], 'no all-clear, and no repeat of the old warning');
+  w.data = 5;
+  await w.pass(morning + 5 * MIN);
+  await w.pass(morning + 10 * MIN);
+  assert.ok(w.take().some((m) => m.text === FIXED['data-disk']), 'fresh readings confirm it');
+});
+
+test('a route that refuses its own "working again" message is not announced by the other route', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  w.telegramUp = false;
+  await w.pass(NOON + 5 * MIN);
+  await w.pass(NOON + 10 * MIN);
+  w.take();
+  w.telegramUp = true;
+  await w.pass(NOON + 15 * MIN);
+  w.telegramSendFails = true;
+  await w.pass(NOON + 20 * MIN);
+  await w.pass(NOON + 25 * MIN);
+  assert.deepEqual(w.take(), []);
+  w.telegramSendFails = false;
+  await w.pass(NOON + 30 * MIN);
+  await w.pass(NOON + 35 * MIN);
+  assert.deepEqual(w.take(), [{ name: 'telegram', text: FIXED.telegram, level: 'fixed' }]);
+});
+
 test('state that cannot be saved sends no messages and fails the outside check', async () => {
   const w = rig({ stop: true });
   const save = () => { throw new Error('ENOSPC'); };
