@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  FIXED, LOUD_TEST_TEXT, MESSAGES, TEST_TEXT, loudTest, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+} from './paperclip-alert-routes.mjs';
+
+const MIN = 60_000;
+const NOON = Date.parse('2026-12-23T04:00:00Z'); // 12:00 AWST
+const NIGHT = Date.parse('2026-12-23T15:00:00Z'); // 23:00 AWST
+const ENV = { HEALTHCHECKS_ALERT_ROUTES_PING_URL: 'https://hc-ping.com/synthetic-check' };
+
+/** A fake server. Change its fields between passes; `messages` and `pings` record what left it. */
+function rig(overrides = {}) {
+  const stateFile = path.join(mkdtempSync(path.join(tmpdir(), 'alert-routes-')), 'state.json');
+  const w = { data: 9, main: 9, stop: false, telegramUp: true, pushoverUp: true, pingUp: true, messages: [], tests: [], pings: [], env: ENV, ...overrides };
+  const route = (name) => ({
+    probe: async () => w[`${name}Up`],
+    send: async (text, level) => { if (!w[`${name}Up`]) return false; w.messages.push({ name, text, level }); return true; },
+    silentTest: async () => { w.tests.push(name); return w[`${name}Up`] && !w[`${name}TestFails`]; },
+  });
+  w.pass = (nowMs, extra = {}) => runPass({
+    env: w.env, nowMs, stateFile,
+    freeGb: async (dir) => { const v = dir === '/' ? w.main : w.data; if (v === null) throw new Error('unreadable'); return v; },
+    estop: () => ({ active: w.stop, reason: 'synthetic private reason' }),
+    telegram: route('telegram'), pushover: route('pushover'),
+    ping: async (_address, suffix) => { w.pings.push(suffix); return w.pingUp; },
+    log: () => {}, ...extra,
+  });
+  w.take = () => w.messages.splice(0);
+  return w;
+}
+
+test('a healthy server sends nothing and pings the outside watcher', async () => {
+  const w = rig();
+  for (let i = 0; i < 5; i++) await w.pass(NOON + i * 5 * MIN);
+  assert.deepEqual(w.messages, []);
+  assert.deepEqual(w.pings, ['', '', '', '', '']);
+  assert.deepEqual(w.tests, ['telegram', 'pushover'], 'one silent test per route per day');
+});
+
+test('Telegram down: Pushover carries it on the second failed pass, once, then one fixed message', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  w.telegramUp = false;
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 10 * MIN);
+  assert.deepEqual(w.take(), [{ name: 'pushover', text: renderMessage('telegram:1'), level: 'red' }]);
+  await w.pass(NOON + 15 * MIN);
+  assert.deepEqual(w.take(), []);
+  w.telegramUp = true;
+  await w.pass(NOON + 20 * MIN);
+  assert.deepEqual(w.take(), [], 'one good pass is not yet proof, and "Telegram is down" is not sent to Telegram');
+  await w.pass(NOON + 25 * MIN);
+  assert.deepEqual(w.take(), [{ name: 'telegram', text: FIXED.telegram, level: 'fixed' }]);
+  await w.pass(NOON + 30 * MIN);
+  assert.deepEqual(w.take(), []);
+  assert.ok(w.pings.every((p) => p === ''), 'one working route is enough for the watcher');
+});
+
+test('both routes down: the outside watcher is told on the second failed pass', async () => {
+  const w = rig({ telegramUp: false, pushoverUp: false });
+  await w.pass(NOON);
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.pings, ['', '/fail']);
+});
+
+test('the stop: alerts at any hour on both routes, keeps running, and never sends the stop reason', async () => {
+  const w = rig({ stop: true });
+  await w.pass(NIGHT);
+  await w.pass(NIGHT + 5 * MIN);
+  const messages = w.take();
+  assert.deepEqual(messages.map((m) => [m.name, m.level]), [['telegram', 'now'], ['pushover', 'now']]);
+  assert.ok(messages.every((m) => !m.text.includes('private')));
+  assert.deepEqual(w.pings, ['', '']);
+});
+
+test('data disk: each worse level is told once, and only the last wakes him', async () => {
+  const w = rig({ data: 1.9 });
+  await w.pass(NIGHT);
+  assert.deepEqual(w.take(), [], 'low is held overnight');
+  w.data = 0.9;
+  await w.pass(NIGHT + 5 * MIN);
+  assert.deepEqual(w.take(), [], 'nearly full is held overnight');
+  w.data = 0.4;
+  await w.pass(NIGHT + 10 * MIN);
+  assert.deepEqual(w.take().map((m) => m.text), [renderMessage('data-disk:3'), renderMessage('data-disk:3')]);
+  w.data = 0.9;
+  await w.pass(NIGHT + 15 * MIN);
+  w.data = 0.4;
+  await w.pass(NIGHT + 20 * MIN);
+  assert.deepEqual(w.take(), [], 'hovering does not repeat');
+});
+
+test('data disk: held overnight, sent in the morning, and not "fixed" until it is well clear', async () => {
+  const w = rig({ data: 1.9 });
+  await w.pass(NIGHT);
+  const morning = NIGHT + 8 * 60 * MIN + 5 * MIN;
+  await w.pass(morning);
+  assert.deepEqual(w.take().map((m) => m.level), ['amber']);
+  w.data = 2.1;
+  for (let i = 1; i <= 3; i++) await w.pass(morning + i * 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  w.data = 3;
+  await w.pass(morning + 20 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(morning + 25 * MIN);
+  assert.deepEqual(w.take().map((m) => m.text), [FIXED['data-disk']]);
+});
+
+test('a fault that comes and goes overnight without being told sends no "fixed"', async () => {
+  const w = rig({ data: 1.9 });
+  await w.pass(NIGHT);
+  w.data = 5;
+  await w.pass(NIGHT + 5 * MIN);
+  await w.pass(NIGHT + 10 * MIN);
+  await w.pass(NOON + 24 * 60 * MIN);
+  assert.deepEqual(w.messages, []);
+});
+
+test('an unreadable disk is never an all-clear', async () => {
+  const w = rig({ data: 0.9 });
+  await w.pass(NOON);
+  w.take();
+  w.data = null;
+  for (let i = 1; i <= 4; i++) await w.pass(NOON + i * 5 * MIN);
+  const texts = w.take().map((m) => m.text);
+  assert.ok(!texts.includes(FIXED['data-disk']));
+  assert.deepEqual(texts, [renderMessage('disk-check:1'), renderMessage('disk-check:1')]);
+});
+
+test('state that cannot be saved sends no messages and fails the outside check', async () => {
+  const w = rig({ stop: true });
+  const save = () => { throw new Error('ENOSPC'); };
+  for (let i = 0; i < 3; i++) await w.pass(NOON + i * 5 * MIN, { save });
+  assert.deepEqual(w.messages, []);
+  assert.deepEqual(w.pings, ['/fail', '/fail', '/fail']);
+});
+
+test('a missing or refused watcher address is raised, not ignored', async () => {
+  const missing = rig({ env: {} });
+  await missing.pass(NOON);
+  assert.deepEqual(missing.take().map((m) => m.text), [renderMessage('watcher:1')]);
+  const refused = rig({ pingUp: false });
+  for (let i = 0; i < 3; i++) await refused.pass(NOON + i * 5 * MIN);
+  assert.deepEqual(refused.take().map((m) => m.text), [renderMessage('watcher:1')]);
+});
+
+test('a failed daily test counts as a broken route even when the quiet check passes', async () => {
+  const w = rig({ pushoverTestFails: true });
+  await w.pass(NOON);
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take(), [{ name: 'telegram', text: renderMessage('pushover:1'), level: 'amber' }]);
+});
+
+test('the daily test runs once, after 06:30 in Perth', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  w.tests.splice(0);
+  await w.pass(Date.parse('2026-12-23T22:25:00Z')); // 06:25
+  assert.deepEqual(w.tests, []);
+  await w.pass(Date.parse('2026-12-23T22:30:00Z')); // 06:30
+  await w.pass(Date.parse('2026-12-23T22:35:00Z'));
+  assert.deepEqual(w.tests, ['telegram', 'pushover']);
+});
+
+test('a dry run sends, pings and saves nothing', async () => {
+  const w = rig({ stop: true });
+  const report = await w.pass(NOON, { dryRun: true });
+  assert.deepEqual(report.sent.map((s) => s.route), ['telegram', 'pushover']);
+  assert.deepEqual([w.messages, w.pings, w.tests], [[], [], []]);
+  await w.pass(NOON);
+  assert.equal(w.messages.length, 2, 'the dry run left no memory behind');
+});
+
+test('Telegram route: sends to the set chat and removes its silent test', async () => {
+  const calls = [];
+  const call = async (request) => { calls.push(request); return { ok: true, status: 200, json: { ok: true, result: { message_id: 7 } } }; };
+  const route = telegramRoute({ PAPERCLIP_NOTIFY_TELEGRAM_TOKEN: 'synthetic', PAPERCLIP_NOTIFY_TELEGRAM_CHAT: '1' }, call);
+  assert.equal(await route.silentTest(), true);
+  assert.deepEqual(calls.map((c) => c.reqPath.split('/').pop()), ['sendMessage', 'deleteMessage']);
+  assert.equal(calls[0].json.disable_notification, true);
+  assert.equal(calls[1].json.message_id, 7);
+});
+
+test('Pushover route: only an any-hour alert repeats, and no device means not working', async () => {
+  const calls = [];
+  let devices = ['iphone'];
+  const call = async (request) => { calls.push(request); return { ok: true, status: 200, json: { status: 1, devices } }; };
+  const route = pushoverRoute({ PUSHOVER_APP_TOKEN: 'synthetic', PUSHOVER_USER_KEY: 'synthetic' }, call);
+  await route.send('x', 'now');
+  await route.send('x', 'red');
+  await route.silentTest();
+  assert.deepEqual(calls.map((c) => c.json.priority), [2, 1, -2]);
+  assert.ok(calls[0].json.retry >= 30 && calls[0].json.expire <= 10800);
+  assert.equal(await route.probe(), true);
+  devices = [];
+  assert.equal(await route.probe(), false);
+});
+
+test('a route with no settings is broken, and makes no call', async () => {
+  const call = async () => assert.fail('no call expected');
+  for (const route of [telegramRoute({}, call), pushoverRoute({}, call)]) {
+    assert.equal(await route.probe(), false);
+    assert.equal(await route.send('x', 'now'), false);
+    assert.equal(await route.silentTest(), false);
+  }
+});
+
+test('the watcher address must be a plain hc-ping.com address', () => {
+  assert.deepEqual(watcherAddress('https://hc-ping.com/abc/'), { host: 'hc-ping.com', reqPath: '/abc' });
+  for (const bad of [undefined, '', 'http://hc-ping.com/a', 'https://example.com/a', 'https://u:p@hc-ping.com/a']) assert.equal(watcherAddress(bad), null);
+});
+
+test('every message is complete, plain and short', () => {
+  for (const key of Object.keys(MESSAGES)) {
+    const text = renderMessage(key);
+    assert.ok(text.length < 600, key);
+    for (const part of ['What it means: ', 'You need to: ', 'Next: ']) assert.ok(text.includes(part), key);
+    assert.ok(FIXED[key.split(':')[0]], `${key} has a fixed message`);
+  }
+  assert.ok(TEST_TEXT && LOUD_TEST_TEXT);
+});
+
+test('the loud test uses both routes', async () => {
+  const seen = [];
+  const route = (name) => ({ send: async (text, level) => { seen.push([name, text, level]); return true; } });
+  assert.deepEqual(await loudTest({ telegram: route('t'), pushover: route('p') }), { telegram: true, pushover: true });
+  assert.deepEqual(seen, [['t', LOUD_TEST_TEXT, 'now'], ['p', LOUD_TEST_TEXT, 'now']]);
+});
+
+test('a damaged state file starts clean', async () => {
+  const stateFile = path.join(mkdtempSync(path.join(tmpdir(), 'alert-routes-')), 'state.json');
+  writeFileSync(stateFile, '{broken');
+  const w = rig();
+  await w.pass(NOON, { stateFile });
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).faults);
+});
+
+test('the units run every five minutes, as the service account, with a private state folder', () => {
+  const read = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
+  assert.match(read('./paperclip-alert-routes.timer'), /^OnUnitActiveSec=5min$/m);
+  const service = read('./paperclip-alert-routes.service');
+  for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/alert-routes.env']) {
+    assert.ok(service.split(/\r?\n/).includes(line), line);
+  }
+});
