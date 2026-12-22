@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 // on import) if neither exists.
 const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
 const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
-const { checkObjectCoreContent } = await import(
+const { checkObjectCoreContent, hasNamelikePairBesideCommitId, isTechnicalCompound } = await import(
   (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
 );
 if (typeof checkObjectCoreContent !== 'function') {
@@ -37,18 +37,6 @@ const TOOL_LIST = String.raw`${TOOL_LIST_ITEM}(?:[ \t]*,[ \t]*${TOOL_LIST_ITEM})
 const RE_TOOL_LIST_HEADING_RE = new RegExp(
   String.raw`[Rr][Ee][ \t]*:[ \t]*(?:Check|List|Test|Verify|Review)[ \t]+(?:agents?|connectors?|tools?)[ \t]*(?:\([ \t]*${TOOL_LIST}[ \t]*\)|\[[ \t]*${TOOL_LIST}[ \t]*\])`,
   'y',
-);
-
-// A tight hyphen after a label word usually makes one ordinary word ("re-add file", "patient-number filter"), not a
-// label. Only these lower-case compounds are skipped; "Re: ...", "Re - ...", "Patient-Jane ..." and any other word
-// after the hyphen still count as a labelled name. Matched against the start of a LABELLED_NAME_RE match.
-const HYPHENATED_WORD_RE = new RegExp(
-  '^(?:[Rr]e-(?:add|appl|arm|authenticat|authoris|authoriz|bas|boot|build|check|clon|connect|creat|deploy|download|enabl|'
-    + 'export|fetch|generat|import|index|install|issu|load|merg|open|pair|post|prob|pull|push|queu|read|register|releas|'
-    + 'request|resolv|review|run|scan|send|stag|start|sync|test|tri|try|upload|us|validat|vendor|verif)'
-    + '(?:e|ed|es|s|y|ied|ies|ing|ning|ation)?'
-    + '|(?:[Pp]atient|[Cc]lient|[Nn]ame)-(?:and-number|data|detail|details|facing|filter|identifiable|level|number|numbers|'
-    + 'record|records|safety|side(?= rendering)|specific))(?![A-Za-z\u00c0-\u024f\'’-])',
 );
 
 // 2. Titled names ("Mrs Jane Citizen", "Re Mrs Jane Citizen", "Dr. John Smith")
@@ -79,14 +67,15 @@ const NON_NAME_WORDS = new Set([
   'Clinical', 'Summary', 'Discharge', 'Referral', 'Triage', 'Note',
 ]);
 
-// Software words that make a capitalised pair a product or feature ("Windows Search", "Access App", "Claude Opus").
-// Kept apart from NON_NAME_WORDS because the scan restarts at the second word after one of these, so
-// "Search Jane Citizen" is still read as a name. Only words that are not also used as people's names belong here.
+// Software words. A capitalised pair is skipped only when both words are on this list ("Windows Search", "Access App") or
+// the pair is a Claude model name. One unknown word may be a name, so it still counts. The scan restarts at the second
+// word, so "Windows Search Jane Citizen" is still caught. Never add a word that is also a first name or surname.
+const PRODUCT_PAIR_RE = /^Claude (?:Code|Fable|Haiku|Opus|Sonnet)$/;
 const SOFTWARE_WORDS = new Set([
-  'Access', 'Added', 'Admin', 'Agent', 'App', 'Applied', 'Authored', 'Backup', 'Broker', 'Browser', 'Build', 'Changed',
+  'Access', 'Added', 'Admin', 'Agent', 'App', 'Applied', 'Authored', 'Backup', 'Broker', 'Browser', 'Build', 'By', 'Changed',
   'Cloudflare', 'Co', 'Commit', 'Config', 'Confirmed', 'Created',
-  'Dashboard', 'Database', 'Desktop', 'Deploy', 'Fixed', 'Folder', 'Installed', 'Installer', 'Menu', 'Merged',
-  'Opus', 'Plugin', 'Queue', 'Release', 'Removed', 'Restarted', 'Restore', 'Restored', 'Rollback', 'Scheduler', 'Script', 'Search', 'Server', 'Session', 'Settings', 'Startup',
+  'Dashboard', 'Database', 'Desktop', 'Deploy', 'Fixed', 'Folder', 'Installed', 'Installer', 'Menu', 'Merged', 'Notification',
+  'Opus', 'Plugin', 'Queue', 'Release', 'Remove', 'Removed', 'Restarted', 'Restore', 'Restored', 'Rollback', 'Scheduler', 'Script', 'Search', 'Server', 'Session', 'Settings', 'Startup',
   'Sync', 'Task', 'Undo', 'Update', 'Updated', 'Verified', 'Watchdog', 'Windows', 'Workflow',
 ]);
 
@@ -263,12 +252,13 @@ const FILENAME_GENERIC_WORDS = new Set([
   'new', 'old', 'attachment', 'file', 'image', 'page', 'pages', 'eform', 'email', 'msg', 'eml', 'html', 'xlsx', 'csv',
 ]);
 // Words from code, backup and release file names ("before_zt_app_d6628497.json", "phi-filter-a6729040-20261220").
-// Only words that are not also used as people's names belong here.
+// A file name is skipped only when every word in it is generic or on this list, so "citizen_backup_a1234567" still counts.
+// Never add a word that is also a first name or surname.
 const FILENAME_TECH_WORDS = new Set([
   'adapter', 'adapters', 'after', 'app', 'autonomy', 'backup', 'bak', 'before', 'branch', 'build', 'bundle', 'checkout', 'cloudflare', 'commit',
   'config', 'deploy', 'filter', 'gateway', 'hash', 'hook', 'hooks', 'install', 'js', 'json', 'jsonl', 'log', 'logs',
   'manifest', 'mcp', 'md', 'mjs', 'patch', 'phi', 'plan', 'proxy', 'ps', 'py', 'queue', 'release', 'restore', 'rollback',
-  'rules', 'script', 'server', 'sh', 'sha', 'sql', 'staged', 'sync', 'test', 'tests', 'tmp', 'toml', 'ts', 'undo',
+  'rules', 'script', 'server', 'sh', 'sha', 'sql', 'staged', 'swarm', 'sync', 'test', 'tests', 'tmp', 'toml', 'ts', 'undo',
   'watchdog', 'yaml', 'yml', 'zip', 'zt',
 ]);
 function hasFilenameNameSignal(text, technical) {
@@ -281,26 +271,18 @@ function hasFilenameNameSignal(text, technical) {
     if (!hasUmrn) continue;
     const words = parts.filter(
       (p) => /^[A-Za-zÀ-ɏ']{2,24}$/.test(p) && !FILENAME_GENERIC_WORDS.has(p.toLowerCase())
-        && !(technical && FILENAME_TECH_WORDS.has(p.toLowerCase()))
         && !NON_NAME_WORDS.has(p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()),
     );
+    if (technical && words.every((p) => FILENAME_TECH_WORDS.has(p.toLowerCase()))) continue;
     if (words.length >= 2) return true;
   }
   return false;
 }
 
-// The technical-note exceptions below apply only when every number in the text is shaped like a short commit id: a bare
-// lower-case a-f followed by 7 digits. That is the shape the canonical filter already skips beside an unlabelled name
+// The technical-note exceptions apply only when every number in the text is shaped like a short commit id: a bare
+// lower-case a-f followed by 7 digits, with no possible name directly beside it. That is the shape the canonical filter already skips beside an unlabelled name
 // (josh, 19 Dec 2026 core filter). A labelled UMRN/MRN/URN, or a bare id starting with any other letter or a capital,
 // turns every exception off.
-const LINK_WORDS = new Set([
-  'a', 'after', 'and', 'at', 'before', 'by', 'for', 'from', 'hashes', 'id', 'in', 'is', 'job', 'of', 'on', 'or', 'run',
-  'the', 'to', 'version', 'was', 'with',
-]);
-function isTechWord(word) {
-  const w = word.toLowerCase();
-  return LINK_WORDS.has(w) || FILENAME_TECH_WORDS.has(w) || SOFTWARE_WORDS.has(w.charAt(0).toUpperCase() + w.slice(1));
-}
 function onlyCommitShapedIds(text) {
   LABELLED_UMRN_RE.lastIndex = 0;
   if (LABELLED_UMRN_RE.test(text)) return false;
@@ -308,25 +290,11 @@ function onlyCommitShapedIds(text) {
   const bare = [...stripUuidIds(text).replace(JOSA_ID_RE, ' ').matchAll(BARE_UMRN_RE)];
   return bare.every((m) => /[a-f]\d{7}$/.test(m[0]));
 }
-// Two ordinary words directly before an id in the same sentence ("re-add jane citizen a1234567") may be a name.
-const WORDS_BEFORE_ID_RE = /([A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24})\s+([A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24})[\s,(:]+[a-f]\d{7}(?![A-Za-z0-9])/g;
-function hasPlainWordsBeforeId(text) {
-  for (const m of text.matchAll(WORDS_BEFORE_ID_RE)) if (!isTechWord(m[1]) && !isTechWord(m[2])) return true;
-  return false;
-}
-function isHyphenatedWord({ 0: match, index }, text) {
-  const compound = HYPHENATED_WORD_RE.exec(match);
-  if (!compound) return false;
-  const sentence = text.slice(index, index + 200).split(/[\n.;]/, 1)[0];
-  const rest = match.slice(compound[0].length).trim().split(/\s+/).filter(Boolean);
-  return rest.every((w) => /^[a-z]/.test(w) || isTechWord(w)) && !hasPlainWordsBeforeId(sentence);
-}
-
 function hasNameSignal(text) {
-  const technical = onlyCommitShapedIds(text);
+  const technical = onlyCommitShapedIds(text) && !hasNamelikePairBesideCommitId(text);
   LABELLED_NAME_RE.lastIndex = 0;
   for (const match of text.matchAll(LABELLED_NAME_RE)) {
-    if (technical && isHyphenatedWord(match, text)) continue;
+    if (technical && isTechnicalCompound(text, match[0], match.index)) continue;
     RE_TOOL_LIST_HEADING_RE.lastIndex = match.index;
     if (!RE_TOOL_LIST_HEADING_RE.test(text)) return 'labelled_name';
   }
@@ -344,12 +312,7 @@ function hasNameSignal(text) {
   while ((m = UNLABELLED_PAIR_RE.exec(text)) !== null) {
     const first = m[1];
     const second = m[2];
-    if (technical && (SOFTWARE_WORDS.has(first) || SOFTWARE_WORDS.has(second))) {
-      // "Agent Sean O'Brien": a further capitalised word that is not a software word may complete a name.
-      const next = /^[ _-]+([A-Z][A-Za-z'’-]+)/.exec(text.slice(m.index + m[0].length, m.index + m[0].length + 40));
-      if (next && !SOFTWARE_WORDS.has(second) && !SOFTWARE_WORDS.has(next[1]) && !NON_NAME_WORDS.has(next[1])) {
-        return 'unlabelled_name_pair';
-      }
+    if (technical && ((SOFTWARE_WORDS.has(first) && SOFTWARE_WORDS.has(second)) || PRODUCT_PAIR_RE.test(`${first} ${second}`))) {
       UNLABELLED_PAIR_RE.lastIndex = m.index + m[0].length - second.length - 1;
       continue;
     }

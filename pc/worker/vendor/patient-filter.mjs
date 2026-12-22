@@ -1,4 +1,4 @@
-// VENDORED from BigSimmo/ai-rules patient-filter.mjs at 44d32072cd37224d2f044dc08d2ab48f188e25cd (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
+// VENDORED from BigSimmo/ai-rules patient-filter.mjs at e40bc81f2b7039f6fa3f61b10b092395d103d577 (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.
@@ -781,14 +781,81 @@ const PAPERCLIP_LOWER_LABEL_RE = new RegExp(
   'g',
 );
 // A label word joined to the next word by a tight hyphen is usually one ordinary word ("re-add file", "patient-number
-// filter adapters"), so it is only a broad name guess: a short commit id (lower-case a-f then 7 digits) beside it is not a
-// UMRN. A labelled UMRN/MRN/URN or any other bare id beside it still counts (josh, 22 Dec 2026).
-const PAPERCLIP_COMPOUND_RE = new RegExp(
+// filter adapters"). It is skipped only when every word it captures is on this list of ordinary technical words, no two
+// neighbouring words around it or beside a short commit id are missing from the list, and the number is shaped like a
+// commit id (lower-case a-f then 7 digits). An unknown pair may be a name, so it still counts. Never add a word that is
+// also a first name or surname (josh, 22 Dec 2026).
+const TECHNICAL_WORDS = new Set((
+  'a above account across action active actor adapter adapters add added admin after afterwards again against agent ' +
+  'agents ai alert alerts all already also an and any api app appdata applied apply approval approve approved ' +
+  'approves approving apps archived are as at audit auth auto automatic back backup backups bak batch be been ' +
+  'before behind blocked blocks board both boundary box broker browser build bundle but by bytes cache called can ' +
+  'canary card change changed changes check checked checkout checks clean cleared clears client closed cloud cmd ' +
+  'code comment comments commit commits component config confirmed confirms connector copies copy created cron ' +
+  'current daily dashboard data database date db default delete deleted deploy deployed desktop detached details ' +
+  'did direct disabled dist doc docs does done down draft drafts each edge edit edits elevated empty enabled ' +
+  'entries entry env error errors estate every excluded existing fail failed false fields file files filter filters ' +
+  'fix fixed fixes flag folder for found fresh from full gateway get git github guard guards had handler has hash ' +
+  'hashes have head heal health hooks hosted hub id ids if import in include included includes index install ' +
+  'installed instead into is issue it item items its job jobs js json jsonl kept launch ledger level library lifts ' +
+  'line lines links list live local log logged logs mail main manifest matching mcp md memory menu merge merged ' +
+  'message messages mib missing mjs mode monitor moved moves name names needed never new next no node not note ' +
+  'notes notion now number numbers of off ok old on once one only open opens or other output pages patch path paths ' +
+  'pc pending perf performance permission permissions phi phone pid plan please plugin plugins policy pr private ' +
+  'process prompt proof proxy pruned ps public py queue readme record records ref refs rejoins release remote ' +
+  'remove removed removes rendering repo report reports request resolved restart restarted restore restored result ' +
+  'results returns revert review reviewed rollback route routes rows rules run running runs same save saved scan ' +
+  'schedule scheduled scheduler scope script scripted scripts search secret secrets section send server service ' +
+  'services session sessions set settings sh sha shared should skill skills snapshots so source sources spec sql ' +
+  'staged stale start started startup state status stays still stop stopped store summary supersedes swarm sync ' +
+  'system table task tasks template test tests text than that the their them then these they thread threads time ' +
+  'timeout tmp to token tokens toml tool tools touched tray ts two type unchanged under undo until untouched up ' +
+  'update updated updates upload url use used user users using validated value vendor verified version via view was ' +
+  'watchdog wave were when where which while windows with without work worker workflow working wrapper write xml ' +
+  'yaml yes yml zip zt'
+).split(' '));
+const COMPOUND_WORD_RE = new RegExp(
   "^(?:[Rr]e-(?:add|appl|arm|authenticat|authoris|authoriz|bas|boot|build|check|clon|connect|creat|deploy|download|enabl|export|fetch|generat|import|index|install|issu|load|merg|open|pair|post|prob|pull|push|queu|read|register|releas|request|resolv|review|run|scan|send|stag|start|sync|test|tri|try|upload|us|validat|vendor|verif)(?:e|ed|es|s|y|ied|ies|ing|ning|ation)?"
-    + "|(?:[Pp]atient|[Cc]lient|[Nn]ame)-(?:and-number|data|detail|details|facing|filter|identifiable|level|number|numbers|record|records|safety|specific))(?![A-Za-z\\u00c0-\\u024f'’-])",
+    + "|(?:[Pp]atient|[Cc]lient|[Nn]ame)-(?:and-number|data|detail|details|facing|filter|identifiable|level|number|numbers|record|records|safety|side(?= rendering)|specific))(?![A-Za-z\\u00c0-\\u024f'’-])",
 );
+const NOTE_WORD_RE = /[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’]*/g;
+// The first group of an ordinary UUID is not a commit id.
+const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])(?!-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/g;
+// "DevDriveVHDX", "DODownloadMode": code identifiers. "McDonald" and "O'Brien" do not match.
+const CODE_IDENTIFIER_RE = /^(?:[A-Za-z]*[a-z][A-Z][A-Za-z]*[a-z][A-Z][A-Za-z]*|[A-Z]{2,}[a-z]+[A-Z][A-Za-z]*)$/;
+const COMPOUND_CONTEXT_CHARS = 80;
+// The words of a slice, leaving out the letters inside hex ids such as fd4203c8.
+function noteWords(text) {
+  return text.replace(/(?<![A-Za-z0-9])(?=[a-f]*\d)[0-9a-f]{6,}(?![A-Za-z0-9])/g, ' ').match(NOTE_WORD_RE) || [];
+}
+function isTechnicalWord(word) {
+  return TECHNICAL_WORDS.has(word.toLowerCase()) || CODE_IDENTIFIER_RE.test(word);
+}
+function hasUnknownPair(words) {
+  return words.some((w, i) => i > 0 && !isTechnicalWord(w) && !isTechnicalWord(words[i - 1]));
+}
+// True when two neighbouring words directly before or after a commit-shaped id are not ordinary technical words.
+export function hasNamelikePairBesideCommitId(text) {
+  for (const m of text.matchAll(COMMIT_ID_RE)) {
+    const before = noteWords(text.slice(Math.max(0, m.index - 60), m.index));
+    const after = noteWords(text.slice(m.index + m[0].length, m.index + m[0].length + 60));
+    if (hasUnknownPair(before.slice(-2)) || hasUnknownPair(after.slice(0, 2))) return true;
+  }
+  return false;
+}
+// `label` is the whole label match ("re-add file"), found at `index` in `text`.
+export function isTechnicalCompound(text, label, index) {
+  const compound = COMPOUND_WORD_RE.exec(label);
+  if (!compound) return false;
+  const rest = noteWords(label.slice(compound[0].length));
+  if (!rest.every(isTechnicalWord)) return false;
+  const before = noteWords(text.slice(Math.max(0, index - COMPOUND_CONTEXT_CHARS), index));
+  const after = noteWords(text.slice(index + compound[0].length, index + label.length + COMPOUND_CONTEXT_CHARS));
+  return !hasUnknownPair(before) && !hasUnknownPair(after);
+}
 function paperclipLowerLabelSpans(text, compounds = null) {
   const spans = [];
+  let besideId = null;
   PAPERCLIP_LOWER_LABEL_RE.lastIndex = 0;
   let m;
   while ((m = PAPERCLIP_LOWER_LABEL_RE.exec(text)) !== null) {
@@ -798,7 +865,8 @@ function paperclipLowerLabelSpans(text, compounds = null) {
     if (lead.every((w) => !isPaperclipStopword(w) && !/^(?:u?mrn|urn|dob)$/i.test(w))) {
       const start = m.index + m[0].length - m[1].length;
       const span = [start, start + m[1].length];
-      if (compounds && PAPERCLIP_COMPOUND_RE.test(m[0])) compounds.push(span);
+      if (compounds && isTechnicalCompound(text, m[0], m.index)
+        && !(besideId ??= hasNamelikePairBesideCommitId(text))) compounds.push(span);
       else spans.push(span);
     }
   }
