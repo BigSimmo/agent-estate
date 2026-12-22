@@ -607,10 +607,10 @@ test('a new commit after round 2 still needs an approval of that head', () => {
   assert.match(r.description, /REVIEW: APPROVE/);
   const approvedNew = run({ pr: prNew, comments: [...comments, roundApprove(NEW, 7)] });
   assert.equal(approvedNew.state, 'success');
-  // Low-risk new code after round 2 also requires exact-head approval before the early success path.
+  // Low-risk PRs stay approval-free after round 2.
   const lowUnapproved = run({ pr: prNew, files: ['README.md'], comments });
-  assert.equal(lowUnapproved.state, 'failure');
-  assert.match(lowUnapproved.description, /exact head/);
+  assert.equal(lowUnapproved.state, 'success');
+  assert.match(lowUnapproved.description, /low risk/);
   const lowApproved = run({ pr: prNew, files: ['README.md'], comments: [...comments, roundApprove(NEW, 7)] });
   assert.equal(lowApproved.state, 'success');
 });

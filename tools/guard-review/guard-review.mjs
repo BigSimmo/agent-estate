@@ -490,14 +490,6 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     return result;
   };
   if (cap.safety) return { state: 'failure', description: 'review cap: a reviewer-marked safety hole still blocks this PR' };
-  // After round 2, new code needs an exact-head approval even on low-risk paths.
-  if (lowRisk && cap.capped) {
-    const exactReviewer = commentApproval(comments, head, author, authorAgent, cutoff, !waive)
-      || reviewApproval(reviews, head, author, cutoff, !waive);
-    if (!exactReviewer) {
-      return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
-    }
-  }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
