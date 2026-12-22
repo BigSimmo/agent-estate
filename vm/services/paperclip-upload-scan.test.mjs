@@ -267,3 +267,35 @@ test('Item 17c: encrypted PDF, attachment PDF, oversized PDF, too many pages, da
   assert.equal(cycRes.ok, false);
   assert.equal(cycRes.error, 'attachment_unscannable');
 });
+
+test('Item 17c: generation-mismatched and unresolved indirect references are refused before scanning', () => {
+  // Stream reference with wrong generation (5 1 R vs xref 5 0 obj) must fail closed.
+  const badStreamGen = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 1 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean page text) Tj ET')],
+  ]);
+  const bsRes = scanPdf(badStreamGen);
+  assert.equal(bsRes.ok, false);
+  assert.ok(bsRes.reasons.includes('pdf_malformed'), JSON.stringify(bsRes));
+
+  // Page /Kids reference with wrong generation must fail closed.
+  const badPageGen = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 2 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean page text) Tj ET')],
+  ]);
+  const bpRes = scanPdf(badPageGen);
+  assert.equal(bpRes.ok, false);
+  assert.ok(bpRes.reasons.includes('pdf_malformed'), JSON.stringify(bpRes));
+
+  // Unresolved reference inside trailer /Info dict must fail closed.
+  const badInfoRef = buildTextPdf(['Clean page text'], { trailerExtra: ' /Info 99 0 R' });
+  const biRes = scanPdf(badInfoRef);
+  assert.equal(biRes.ok, false);
+  assert.ok(biRes.reasons.includes('pdf_malformed'), JSON.stringify(biRes));
+});

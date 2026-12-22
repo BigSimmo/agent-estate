@@ -382,7 +382,36 @@ export function scanPdfDocument(buf, userLimits = {}) {
       if (!inUse.has(Number(dm[1]))) return fatal('pdf_unreferenced_objects');
     }
 
-    const resolveRef = (node) => (!node || node.type !== 'ref' ? node : (objects.get(node.num)?.value ?? null));
+    const lookupRefObject = (ref) => {
+      if (!ref || ref.type !== 'ref') return null;
+      const obj = objects.get(ref.num);
+      if (!obj || obj.gen !== ref.gen) return null;
+      return obj;
+    };
+    const validateAllRefs = (node) => {
+      if (!node) return;
+      checkTime();
+      if (node.type === 'ref') {
+        if (!lookupRefObject(node)) throw new PdfLimitError('pdf_malformed');
+        return;
+      }
+      if (node.type === 'array') {
+        for (const item of node.items) validateAllRefs(item);
+        return;
+      }
+      if (node.type === 'dict') {
+        for (const val of node.entries.values()) validateAllRefs(val);
+      }
+    };
+    validateAllRefs(trailer);
+    for (const obj of objects.values()) validateAllRefs(obj.value);
+
+    const resolveRef = (node) => {
+      if (!node || node.type !== 'ref') return node;
+      const obj = lookupRefObject(node);
+      if (!obj) throw new PdfLimitError('pdf_malformed');
+      return obj.value;
+    };
 
     let totalInflated = 0;
     const decodeObjectStream = (obj) => {
@@ -473,22 +502,23 @@ export function scanPdfDocument(buf, userLimits = {}) {
       if (obj.value.type === 'dict' && obj.value.entries.get('Type')?.value === 'Font') validateFont(obj.value);
     }
 
-    const catalog = objects.get(rootRef.num)?.value;
+    const catalog = resolveRef(rootRef);
     if (!catalog || catalog.type !== 'dict' || catalog.entries.get('Type')?.value !== 'Catalog') return fatal('pdf_malformed');
     const pagesRef = catalog.entries.get('Pages');
     if (!pagesRef || pagesRef.type !== 'ref') return fatal('pdf_malformed');
-    const pagesRoot = objects.get(pagesRef.num)?.value;
+    const pagesRoot = resolveRef(pagesRef);
     if (!pagesRoot || pagesRoot.type !== 'dict' || pagesRoot.entries.get('Type')?.value !== 'Pages') return fatal('pdf_malformed');
     const declaredCount = resolveRef(pagesRoot.entries.get('Count'));
     if (!declaredCount || declaredCount.type !== 'number' || !Number.isInteger(declaredCount.value)) return fatal('pdf_malformed');
 
     const leafPages = [];
     const seenPageTreeIds = new Set();
-    const walkPages = (nodeId, inheritedResources, depth) => {
+    const walkPages = (nodeRef, inheritedResources, depth) => {
       checkTime();
-      if (depth > limits.maxDepth || seenPageTreeIds.has(nodeId)) throw new PdfLimitError('pdf_malformed');
-      seenPageTreeIds.add(nodeId);
-      const node = objects.get(nodeId)?.value;
+      const nodeObj = lookupRefObject(nodeRef);
+      if (!nodeObj || depth > limits.maxDepth || seenPageTreeIds.has(nodeObj.num)) throw new PdfLimitError('pdf_malformed');
+      seenPageTreeIds.add(nodeObj.num);
+      const node = nodeObj.value;
       if (!node || node.type !== 'dict') throw new PdfLimitError('pdf_malformed');
       const resources = resolveRef(node.entries.get('Resources')) ?? inheritedResources;
       const typeName = node.entries.get('Type')?.value;
@@ -497,16 +527,16 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (!kids || kids.type !== 'array') throw new PdfLimitError('pdf_malformed');
         for (const kid of kids.items) {
           if (kid.type !== 'ref') throw new PdfLimitError('pdf_malformed');
-          walkPages(kid.num, resources, depth + 1);
+          walkPages(kid, resources, depth + 1);
         }
       } else if (typeName === 'Page') {
-        leafPages.push({ nodeId, node, resources });
+        leafPages.push({ nodeId: nodeObj.num, node, resources });
         if (leafPages.length > limits.maxPages) throw new PdfLimitError('pdf_too_many_pages');
       } else {
         throw new PdfLimitError('pdf_malformed');
       }
     };
-    walkPages(pagesRef.num, null, 0);
+    walkPages(pagesRef, null, 0);
 
     if (leafPages.length === 0) return fatal('pdf_no_pages');
     if (leafPages.length !== declaredCount.value) return fatal('pdf_malformed');
@@ -556,7 +586,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
       const pageStreamParts = [];
       for (const sr of streamRefs) {
         if (sr.type !== 'ref') return fatal('pdf_malformed');
-        const sObj = objects.get(sr.num);
+        const sObj = lookupRefObject(sr);
         if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
