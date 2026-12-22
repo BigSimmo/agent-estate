@@ -79,7 +79,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
     writes.push({ method: req.method, body });
-    if (state.rejectWrites) return res.writeHead(503).end();
+    if (state.rejectWrites === true || state.rejectWrites === req.method) return res.writeHead(503).end();
     if (req.url === '/api/companies/synthetic-company/issues' && body.idempotencyKey) {
       state.escalations ??= new Map();
       if (!state.escalations.has(body.idempotencyKey)) state.escalations.set(body.idempotencyKey, { id: 'follow-up-1' });
@@ -246,11 +246,29 @@ test("a refused board write retains the reservation and parks the next wake", { 
   const f = await fixture(t);
   f.rejectWrites = true;
   assert.equal((await f.start().result).code, 1);
-  assert.equal(f.writes.length, 1);
+  // The refused status change, then the attempt to keep the result as a comment.
+  assert.deepEqual(f.writes.map(({ method }) => method), ["PATCH", "POST"]);
   f.issue.statusVersion += 1;
   f.issue.executionRunId = "wake-2";
   const restart = await f.start().result;
   assert.match(restart.stderr, /parked/);
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+});
+
+test("a refused status change still leaves the finished run on the task, and nothing is sent again", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = "PATCH";
+  assert.equal((await f.start().result).code, 1);
+  assert.equal(f.comments.length, 1);
+  assert.match(f.comments[0].body, new RegExp(`Cloud run ${cloudRun} returned a diagnostic receipt[^\\n]* for plan `));
+  assert.match(f.comments[0].body, /Synthetic diagnostic/);
+  assert.equal(readdirSync(f.journal).length, 1);
+  for (const [version, wake] of [[9, "wake-2"], [10, "wake-3"]]) {
+    f.issue.statusVersion = version;
+    f.issue.executionRunId = wake;
+    assert.match((await f.start().result).stderr, /parked/);
+  }
+  assert.equal(f.comments.length, 1);
   assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
 });
 

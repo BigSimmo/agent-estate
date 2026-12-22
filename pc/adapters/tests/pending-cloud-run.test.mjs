@@ -187,6 +187,7 @@ test("a run still going is parked on a monitor, not blocked, and its later proof
     assert.ok(Math.abs(Date.now() - Date.parse(parkedSince)) < 60_000);
     await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, {
       useApi: true, acceptedRunId: RUN, planId: PLAN, pendingDispatch, res: { exitCode: 0 },
+      recentComments: [c(writes[0].body.comment)],
       receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` },
     });
     const closing = writes.slice(1).filter(({ method }) => method === "PATCH");
@@ -445,6 +446,65 @@ test("a repeated approval wait whose monitor cannot be written is blocked, not l
       assert.equal(result.exitCode, 0);
       assert.equal(result.parked, monitorStatus === 200);
       assert.equal(writes.at(-1).body.status, monitorStatus === 200 ? undefined : "blocked");
+    });
+  }
+});
+
+// Notes written before the assignment line existed do not say what the run was sent. The current text is not a stand-in.
+test("a recovered run with no recorded assignment text is still collected, but its proof never closes the task", async () => {
+  const pendingNote = c(`[hermes-cloud] Cloud run ${RUN} is still running on Hermes Cloud.\n[hermes-cloud-dispatch] plan=${PLAN} issueVersion=9\nCollect the existing run before retrying.`);
+  const resultNote = c(`[hermes-cloud] Cloud run ${RUN} returned work evidence via ssh-api-8642 for plan ${PLAN}:\nVerified.`);
+  const pendingDispatch = pendingCloudDispatchFromComments([pendingNote], ME);
+  assert.deepEqual(pendingDispatch, { runId: RUN, planId: PLAN, statusVersion: 9 });
+  const base = { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 } };
+  const brief = { issue: EDITED, wakeReason: "issue_monitor_due" };
+  for (const found of [{ pendingDispatch, recentComments: [pendingNote] }, { readBack: true, recentComments: [resultNote] }]) {
+    await withBoard(EDITED, 200, async (writes) => {
+      const result = await reportCloudResult(brief, { ...base, ...found, receipt: DONE_REPLY });
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(statusesOf(writes), [["PATCH", "blocked"]]);
+      assert.match(writes[0].body.unblockDescriptor.action, /an unknown version of this assignment/);
+      assert.doesNotMatch(writes[0].body.comment, /\[PROOF\]|\[hermes-cloud-assignment\]/);
+    });
+  }
+  await withBoard(EDITED, 200, async (writes) => {
+    const running = await reportCloudResult(brief, { ...base, pendingDispatch, recentComments: [pendingNote],
+      receipt: { run_id: RUN, plan_id: PLAN, status: "running" } });
+    assert.equal(running.parked, true);
+    assert.match(writes[0].body.comment, /was not recorded/);
+    // The new note must not record the current text as what the run was sent.
+    assert.equal(dispatchedAssignment([c(writes[0].body.comment), pendingNote], RUN, ME), null);
+  });
+});
+
+test("a first diagnostic result is kept as a comment when its status change is refused; a recovered one is not repeated", async () => {
+  const opts = { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 }, receipt: { ...DONE_REPLY, reply: "Synthetic answer." } };
+  const refuse = (status) => (body) => body.status ? status : 200;
+  for (const status of [403, 409, 422, 503]) {
+    await withBoard(FIRST, refuse(status), async (writes) => {
+      const result = await reportCloudResult({ issue: FIRST, wakeReason: "issue_assigned" }, opts);
+      assert.equal(result.reported, false);
+      assert.equal(result.exitCode, 1);
+      assert.deepEqual(statusesOf(writes), [["PATCH", "blocked"], ["POST", undefined]]);
+      const kept = c(writes[1].body.body);
+      assert.match(kept.body, /Synthetic answer/);
+      assert.equal(admittedCloudRunFromComments([kept], PLAN, ME), RUN);
+      assert.equal(dispatchedAssignment([kept], RUN, ME), assignmentTextDigest(FIRST));
+      await reportCloudResult({ issue: FIRST, wakeReason: "issue_assigned" }, { ...opts, readBack: true, recentComments: [kept] });
+      assert.deepEqual(statusesOf(writes).slice(2), [["PATCH", "blocked"]]);
+    });
+  }
+});
+
+test("a finished diagnostic follows the task as it is now: acknowledgement-only gets a comment, a real one is blocked", async () => {
+  const ack = { ...FIRST, title: "ACK-only: coordinate handoff" };
+  for (const [sent, now, expected] of [[FIRST, ack, ["POST", undefined]], [ack, FIRST, ["PATCH", "blocked"]]]) {
+    await withBoard(now, 200, async (writes) => {
+      const result = await reportCloudResult({ issue: sent, wakeReason: "issue_assigned" }, {
+        useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 }, receipt: { ...DONE_REPLY, reply: "Synthetic answer." },
+      });
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(statusesOf(writes), [expected]);
     });
   }
 });

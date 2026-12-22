@@ -1756,6 +1756,10 @@ function completionReadbackFailure(result, before) {
 // (this branch posts one only after a validation rejection, and only while the run still owns the issue).
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
 // result, and a second comment would only wake the task again (JOSA-306).
+// options.recordIfRefused: the first report of a result nothing on the task names yet. If a blocked or review write
+// fails and the issue is unchanged (so nothing was saved), post it as a comment. The report still returns false.
+// options.finishedDiagnostic: a "blocked" for a finished run without proof. On an acknowledgement-only issue, as it
+// reads just before the write, post the comment and leave the status alone.
 // 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent
 // (Paperclip core moved it to in_progress) and this report then set it to "blocked", overwriting the
 // cancel. A run report never overrides a human: if the human's latest status decision is cancelled or
@@ -1863,7 +1867,8 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       ? latest.body : null;
   };
   const postAfterRejection = async (result) => {
-    if (!options.suppressFallbackComment && isValidationRejection(result) && await stillOwns()) await post();
+    const wanted = options.recordIfRefused || (!options.suppressFallbackComment && isValidationRejection(result));
+    if (wanted && await stillOwns()) await post();
   };
 
   // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
@@ -1885,7 +1890,9 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   };
 
   const recordBlocked = async (owner, unblockAction) => {
-    if (!await stillOwns()) return false;
+    const latest = await stillOwns();
+    if (!latest) return false;
+    if (options.finishedDiagnostic && isAckOnlyIssue(latest)) return post();
     const result = await patchStatus({
       status: "blocked",
       comment,

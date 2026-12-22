@@ -332,16 +332,20 @@ export function approvalWait(comments, runId, now = Date.now(), env = process.en
 // A successful launcher/receipt only says Cloud returned. Only a reply from the
 // accepted API run can carry work proof; a fallback text receipt cannot.
 export async function reportCloudResult(brief, {
-  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed, envelope, recentComments,
+  res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed, envelope, recentComments, readBack = false,
 }) {
   const runId = pendingDispatch ? pendingDispatch.runId : acceptedRunId;
   const originalPlan = pendingDispatch ? pendingDispatch.planId : planId;
   const originalVersion = pendingDispatch ? pendingDispatch.statusVersion : brief.issue?.statusVersion;
-  // A run noted before this check existed has no recorded text; its issue version is still compared.
-  const sentText = brief.issue ? dispatchedAssignment(recentComments, runId) ?? assignmentTextDigest(brief.issue) : null;
-  const edited = Boolean(brief.issue) && sentText !== assignmentTextDigest(brief.issue);
+  // Only this wake's own dispatch may take the text from the current task. A run found again (a pending note, or a 409
+  // read-back) with no recorded text stays unknown: it is still collected, but its proof cannot complete the task.
+  const recovered = Boolean(pendingDispatch || readBack);
+  const sentText = brief.issue
+    ? dispatchedAssignment(recentComments, runId) ?? (recovered ? null : assignmentTextDigest(brief.issue)) : null;
+  const textUnknown = Boolean(brief.issue) && !sentText;
+  const edited = Boolean(sentText) && sentText !== assignmentTextDigest(brief.issue);
   const versionMoved = Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
-  const stale = edited || versionMoved;
+  const stale = edited || textUnknown || versionMoved;
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
@@ -382,6 +386,7 @@ export async function reportCloudResult(brief, {
       "is pending reconciliation on Hermes Cloud."}\n` +
       `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\n${assignmentLine}Collect the existing run before retrying.` +
       (edited ? "\nThe assignment was edited after this run was sent, so its result will not complete the task." : "") +
+      (textUnknown ? "\nThe assignment text this run was sent was not recorded, so its result will not complete the task." : "") +
       (parkExpired ? `\nNo result within ${cloudParkMaxHours()} h, so automatic checks have stopped. Check this run on Hermes Cloud.` : "") +
       (waiting ? tag + waitingNote(event, brief.issue?.identifier, relayRefusal) : "")
     : received
@@ -395,13 +400,14 @@ export async function reportCloudResult(brief, {
   // A missing dispatch script is retried on the next poll. It does not block the issue.
   const scriptMissing = dispatchAvailable === false && !received && !useApi;
   // A finished run always settles the task. A comment alone left it in progress with nothing queued, and Paperclip's
-  // recovery then gave up without an outcome (JOSA-1684). An acknowledgement-only task still gets just the comment.
+  // recovery then gave up without an outcome (JOSA-1684). An acknowledgement-only task still gets just the comment:
+  // reportRunResult decides that from the task as it is now, because it can be edited while the run works.
   const settled = received && !pending;
   const disposition = scriptMissing ? undefined : settled
-    ? (evidence ? "done" : brief.issue && !isAckOnlyIssue(brief.issue) ? "blocked" : undefined)
+    ? (evidence ? "done" : brief.issue ? "blocked" : undefined)
     : (pending || res || inboxStale) ? "blocked" : undefined;
   const unblockAction = waiting ? "Obtain Josh's decision on " + runId + " and collect that same run without resending."
-    : settled && stale ? `${reference} answered an earlier version of this assignment. Its reply is posted. ` +
+    : settled && stale ? `${reference} answered ${textUnknown && !versionMoved ? "an unknown" : "an earlier"} version of this assignment. Its reply is posted. ` +
       "Compare it with the current assignment, then resume the task only if the current version still needs a run."
     : settled ? `${reference} finished and its reply is posted, without accepted completion proof. Check the reply against ` +
       "the assignment: close the task if it is satisfied, or say what is missing before resuming."
@@ -428,6 +434,8 @@ export async function reportCloudResult(brief, {
     agentName: "hermes-cloud",
     inlineProofOnly: true,
     suppressFallbackComment: true,
+    // Nothing on the task names a first-time result yet. A recovered run already has a note that does.
+    ...(settled && !evidence ? { finishedDiagnostic: true, recordIfRefused: !recovered } : {}),
   }));
   const exitCode = scriptMissing ? (reported ? 0 : 1) : (received && !pending && (!brief.issue || reported)) ||
     (brief.issue && reported && (pending || disposition === "blocked")) ? 0 : 1;
@@ -1000,6 +1008,7 @@ export async function runHermesCloud() {
   // own comment for this plan) instead of blocking; send nothing. Only a clean, correlated status read replaces the
   // refusal, and the result still goes through the same evidence gate. Without such a comment, or if the read fails,
   // the 409 is reported and the issue blocked as before.
+  let readBack = false;
   if (!pendingDispatch && !reviewWake && useApi && receipt?.http === 409 && !recheckableCloudRunId(receipt)) {
     const admittedRunId = admittedCloudRunFromComments(recentComments, planId);
     if (admittedRunId) {
@@ -1008,6 +1017,7 @@ export async function runHermesCloud() {
       if (observed.exitCode === 0 && !observed.timedOut && matchesCloudDispatch(status, admittedRunId, planId)) {
         res = observed;
         receipt = status;
+        readBack = true;
       }
     }
   }
@@ -1084,7 +1094,7 @@ export async function runHermesCloud() {
   }
   const { note, transport, exitCode: reportExitCode, outcome, reported, parked } = await reportCloudResult(brief, {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed,
-    recentComments, envelope: route.routePresent ? route.envelope : undefined,
+    recentComments, readBack, envelope: route.routePresent ? route.envelope : undefined,
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
     (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
