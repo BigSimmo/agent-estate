@@ -1,8 +1,11 @@
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { switchboardModel } from "./model-switchboard.mjs";
 import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import { codexTaskDisposition } from "./codex-task-disposition.mjs";
+import { codexGithubJob } from "./codex-github-job.mjs";
+import { isInspectionRun, resolveCodexSandbox } from "./codex-sandbox.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
@@ -58,11 +61,7 @@ if (!isPaperclipMode) {
   let model = process.env.PAPERCLIP_CODEX_MODEL?.trim() || DEFAULT_CODEX_MODEL;
   const reasoningEffort =
     process.env.PAPERCLIP_CODEX_REASONING_EFFORT?.trim() || DEFAULT_CODEX_REASONING_EFFORT;
-  const unsafeBypass = process.env.PAPERCLIP_CODEX_UNSAFE_BYPASS === "1";
-  const sandboxMode = process.env.PAPERCLIP_CODEX_SANDBOX?.trim() || "danger-full-access";
-  const sandboxFlags = unsafeBypass
-    ? ["--dangerously-bypass-approvals-and-sandbox"]
-    : ["-c", 'approval_policy="never"', "--sandbox", sandboxMode];
+  let sandbox = resolveCodexSandbox();
   const buildCodexArgs = (promptText, forwardedArgs = []) => {
     const args = [CODEX_JS, "exec"];
     if (!hasCliFlag(forwardedArgs, ["-m", "--model"])) {
@@ -72,7 +71,7 @@ if (!isPaperclipMode) {
       args.push("-c", `model_reasoning_effort=${reasoningEffort}`);
     }
     if (!hasCliFlag(forwardedArgs, ["--sandbox", "-s", "--dangerously-bypass-approvals-and-sandbox"])) {
-      args.push(...sandboxFlags);
+      args.push(...sandbox.flags);
     }
     const bypass = resolvePaperclipMcpBypass({ env: process.env, envKey: "PAPERCLIP_AGENT_KEY_CODEX" });
     if (bypass.bypassHub) {
@@ -98,7 +97,7 @@ if (!isPaperclipMode) {
         wrapper: "run-codex",
         model,
         reasoningEffort,
-        sandbox: unsafeBypass ? "unsafe-bypass" : sandboxMode,
+        sandbox: sandbox.label,
       },
     });
     process.exit(res.exitCode);
@@ -124,7 +123,8 @@ if (!isPaperclipMode) {
     process.exit(0);
   }
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
-  const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
+  const lightRun = isInspectionRun({ reviewWake, workMode: brief.issue?.workMode });
+  sandbox = resolveCodexSandbox({ inspection: lightRun });
   if (lightRun && !process.env.PAPERCLIP_CODEX_MODEL?.trim()) {
     model = LIGHT_CODEX_MODEL;
   }
@@ -200,10 +200,35 @@ if (!isPaperclipMode) {
     }
     process.exit(2);
   }
+  // A sandboxed task run gets its own checkout and the Git/GitHub helper. An explicit --sandbox or --cd is left alone.
+  let githubJob = null;
+  if (sandbox.sandboxed && brief.issue?.id && !hasCliFlag(forwardedArgs, ["--sandbox", "-s", "--cd", "-C"])) {
+    try {
+      githubJob = codexGithubJob({
+        key: brief.issue.identifier || brief.issue.id,
+        mode: sandbox.label,
+        projectCwd: brief.projectCwd,
+        text: [brief.issue.title, brief.issue.description].join("\n"),
+        codexJs: CODEX_JS,
+        helper: fileURLToPath(new URL("./codex-github-mcp.mjs", import.meta.url)),
+      });
+    } catch (error) {
+      process.stderr.write(`[run-codex] Could not prepare the sandboxed checkout: ${error.message}\n`);
+      await reportRunResult(
+        brief.issue,
+        "[codex] Run not started: its sandboxed checkout could not be prepared. Details are in the run log.",
+        undefined,
+        { wakeReason: brief.wakeReason },
+      );
+      process.exit(1);
+    }
+  }
+  const runCwd = githubJob?.cwd ?? brief.projectCwd;
   const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
+  const jobPrompt = githubJob ? `${githubJob.notes}\n\n${prompt}` : prompt;
   const resultPrompt = brief.issue?.id && !reviewWake
-    ? `${prompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`
-    : prompt;
+    ? `${jobPrompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`
+    : jobPrompt;
   const timeoutBudget = computeRemainingRunTimeoutMs({
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
@@ -217,16 +242,16 @@ if (!isPaperclipMode) {
       }
     : await execChecked({
         executable: NODE_EXE,
-        args: buildCodexArgs(resultPrompt, forwardedArgs),
+        args: buildCodexArgs(resultPrompt, [...(githubJob?.args ?? []), ...forwardedArgs]),
         env: runEnv,
-        cwd: brief.projectCwd,
+        cwd: runCwd,
         defaultTimeoutMs: timeoutBudget.timeoutMs,
         allowEnvTimeoutOverride: false,
       });
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active,
-    issueId: brief.issue?.id, cwd: brief.projectCwd ?? process.cwd(),
+    issueId: brief.issue?.id, cwd: runCwd ?? process.cwd(),
     sessionId: codexSessionId(res, { json: forwardedArgs.includes("--json") }) });
 
   const silentFailure =
