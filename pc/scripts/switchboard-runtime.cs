@@ -141,6 +141,22 @@ internal static class RuntimeHost
         return desktop ? 78 : 1;
     }
 
+    internal static int ProbeChild(string credential)
+    {
+        var start = ChildStart(false, Environment.GetFolderPath(Environment.SpecialFolder.Windows), null);
+        start.Arguments = "--no-addons \"" + Release + @"\vm\switchboard\pc-session.mjs" + "\" probe";
+        if (Console.InputEncoding.GetPreamble().Length != 0) return 1;
+        using (var child = Process.Start(start))
+        {
+            var output = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+            var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            WriteCredential(child.StandardInput.BaseStream, credential);
+            child.StandardInput.Close();
+            if (!child.WaitForExit(16000)) { child.Kill(); return 1; }
+            return Task.WaitAll(new[] { output, errors }, 1000) && child.ExitCode == 79 ? 79 : 1;
+        }
+    }
+
     private static int RelayChild(Stream pipe, bool desktop, string credential)
     {
         var start = ChildStart(desktop, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
@@ -233,11 +249,12 @@ internal static class RuntimeHost
                     if (!ReaderProof.ContainChildren()) return 1;
                     using (var pipe = TrialPipe.Serve(task)) return RelayChild(pipe, true, null);
                 }
-                if (args.Length != 2 || args[0] != "0" || me.User.Value != "S-1-5-19") return 1;
+                bool trial = args.Length == 3 && args[2] == "trial";
+                if ((!trial && args.Length != 2) || args[0] != "0" || me.User.Value != "S-1-5-19") return 1;
                 string[] ids = args[1].Split(',');
                 if (ids.Length != 3 || ids[0] != task || !ReaderProof.ContainChildren()) return 1;
                 using (var pipe = TrialPipe.Connect(task, desktop))
-                    return RelayChild(pipe, false, Reader.Read(0, ids));
+                    return trial ? RelayChild(pipe, false, Reader.Read(0, ids)) : ProbeChild(Reader.Read(0, ids));
             }
         }
         catch (Exception) { return 1; }

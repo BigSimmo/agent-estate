@@ -1,6 +1,6 @@
 # Export verifier hashes only. Reuses the installed reader identities and restores disabled actions.
 [CmdletBinding()]
-param([ValidateSet('Preview','Digest','RestoreDigest')][string]$CheckAction='Preview')
+param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession')][string]$CheckAction='Preview')
 $ErrorActionPreference='Stop'
 function Get-CheckAcl([string]$Sid) {
     $acl=New-TrialAcl $Sid
@@ -57,6 +57,8 @@ if (![Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdent
     [Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 40}
 $target='C:\Program Files\SwitchboardTrial\owner-v3'
 $pins=@{
+    'switchboard-release.ps1'='FB93CDBC0D282BDB6CC361CFB4FE763B4FED9086F908FE32990C8D2EDAB7A286'
+    'switchboard-session-task.ps1'='E4A96716854D3DDA07E0B39217428786974BCB2E28772FE90D61D814D17DE43D'
     'switchboard-reader-proof.ps1'='1A5677CEDD2C0CB9169F7C67C2DE6BCDB1FAC90CA8F87562D476C1C1B7968BCB'
     'switchboard-isolation.ps1'='01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
     'switchboard-store.ps1'='3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
@@ -70,31 +72,59 @@ $held=@()
 $phase=41
 try {
     foreach ($fileName in $pins.Keys) {
-        $location=if ($fileName -in 'switchboard-reader-config.ps1','switchboard-reader-proof.ps1') { $PSScriptRoot } else { $target }
+        $location=if ($fileName -in 'switchboard-reader-config.ps1','switchboard-reader-proof.ps1','switchboard-release.ps1','switchboard-session-task.ps1') { $PSScriptRoot } else { $target }
         $file=Join-Path $location $fileName
         $held+=[IO.File]::Open($file,'Open','Read','Read')
         if ((Get-FileHash -LiteralPath $file).Hash -cne $pins[$fileName]) {throw 'Dependency mismatch'}
         if ($fileName -like '*.ps1') { . $file }
     }
     $ids=@(Get-TrialSids)
-    $proofExe="$TrialRoot\reader-digest-v1.exe"
+    $proofExe="$TrialRoot\reader-digest-v3.exe"
     Assert-TrialFiles $ids
-    if ($CheckAction -eq 'RestoreDigest') {
+    if ($CheckAction -eq 'RestoreSession') {
+        Restore-SessionCheck $ids
+    } elseif ($CheckAction -eq 'RestoreDigest') {
         foreach ($number in 0..2) { Restore-Probe $number }
     } else {
         $phase=45
         Assert-ReaderSetup $ids
         Assert-OwnerStopClear
         $phase=46
-        Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\digest.exe' $proofExe 'BAB1F5E87C3EEE89311B9D7925E5E2FACDBAA9A2D71E5649587985E6F4B9ACC7'
+        Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-digest.exe' $proofExe '4013EEB1B8DF821783823D79C0FE2EC63834A977C9EE91F6AAE84C3488EE5752'
         $phase=49
         Save-Checks
+        if ($CheckAction -eq 'Stage') {
+            $phase=50
+            Assert-OwnerStopClear
+            $release=@{
+    'SwitchboardSession.exe'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-runtime.exe';Hash='E9F9F54721268825D2D87CC6B069ED1AD758E66EB0EA38B0BFDA449A85C5A8AD'}
+    'SwitchboardSend.exe'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-send.exe';Hash='A91804BBF1C0F059D785C94ADA7A546353BA38A82ADC0DCB7F6EDA3970E05899'}
+    'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
+    'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host\pc\worker\vendor\patient-filter.mjs';Hash='02BEE0F6D8C095EAC7FBA3C9366E92106F544AEE0F1099A778EE46BB4AB60412'}
+    'release1\guards\hardstops.mjs'=@{Source='C:\Users\joshs\ai-rules\hardstops.mjs';Hash='AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'}
+    'release1\guards\protect-ward-flow.mjs'=@{Source='C:\Users\joshs\ai-rules\protect-ward-flow.mjs';Hash='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'}
+    'release1\guards\save-before-delete.mjs'=@{Source='C:\Users\joshs\ai-rules\save-before-delete.mjs';Hash='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'}
+    'release1\vm\switchboard\pc-session.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-session.mjs';Hash='D147F487B8491CEE6478B38164FBF7B2EB02312A5D8259EE503DD5AAAB14FFAE'}
+    'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-line.mjs';Hash='A2C1828E01B5324DCF2DFFF068C8F9B573E2760789322954595B63A8290AD67D'}
+    'release1\vm\switchboard\pc-pipe.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-pipe.mjs';Hash='BC2062EAA2BD2BB93FDA6E447306CC627C7A545ED015A3E76403985E93B39BA6'}
+    'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\host.mjs';Hash='3265FFCF522D4DAFDF678ECDA0121DC6303A44B446BAD77C8CCA471460F8E823'}
+    'release1\vm\switchboard\openclaw-answer.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\openclaw-answer.mjs';Hash='C709AFA7E65F1D774408B6548D87F69DFD0751B256E846DC1464689401B4EC20'}
+    'release1\vm\switchboard\hermes-answer.py'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\hermes-answer.py';Hash='2566AFCB4D5E73E5D5D46D49921A3AC439098A32F509D8F8283ACF944DAADD2C'}
+    'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send.mjs';Hash='6405AF6AA32B1FAA10B42DD0C457A52D092DF40980AD4DBBA89C9370DA2FCAF0'}
+    'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial-sender.mjs';Hash='18D5008B610B875900A91C3F85A4CE491C0012830515AC16D952EAF65649FE64'}
+    'release1\vm\switchboard\trial.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial.mjs';Hash='C29E1AE764DE0D9D2A49FF160BC840E2FAA3D5D60366048BEC0B81F1E8ED6F51'}
+            }
+            Install-SessionRelease $ids ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) $release
+            $phase=51
+            Assert-OwnerStopClear
+            Invoke-SessionCheck $ids
+        }
     }
     $phase=55
     Assert-ReaderSetup $ids
     exit 0
 } catch {
-    if ($_.Exception.Message -eq 'Rollback not verified') {exit 58}
+    if ($_.Exception.Message -in 'Rollback not verified','Session rollback not verified') {exit 58}
     if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-9]|8[0-8])$') {exit ([int]$Matches[1])}
     exit $phase
 } finally {

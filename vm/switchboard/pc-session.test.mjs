@@ -4,10 +4,23 @@ import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { runLine } from './host.mjs'
-import { readRelayToken, runSession } from './pc-session.mjs'
+import { readRelayToken, runSession, probeDisabled } from './pc-session.mjs'
 
 const token = 'a'.repeat(43)
 const within = { timeout: 3000 }
+
+test('restricted probe recognizes only the disabled response and sends no credential', within, async () => {
+  for (const [status, body, code] of [[503,'{"error":"disabled"}',79],[503,'unavailable',1],[200,'{"error":"disabled"}',1]]) {
+    const input = new PassThrough()
+    input.end(token + '\n')
+    assert.equal(await probeDisabled(input, async (url, options) => {
+      assert.equal(url,'https://switchboard-test.joshsimpson.workers.dev/line?version=1')
+      assert.deepEqual(Object.keys(options).sort(),['cache','redirect','signal'])
+      assert.equal(options.redirect,'error')
+      return new Response(body,{status})
+    }),code)
+  }
+})
 
 test('relay token consumes exactly 44 bytes across chunks and leaves the next UTF-8 frame intact', within, async () => {
   const input = new PassThrough()

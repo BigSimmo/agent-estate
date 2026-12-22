@@ -10,6 +10,9 @@ using System.Threading.Tasks;
 internal static class ScheduledSend
 {
     const string Root = @"C:\Program Files\SwitchboardTrial";
+    const string Release = Root + @"\release1";
+    const string GuardDirectory = Release + @"\guards";
+    const string SenderPaths = GuardDirectory + @"\sender-paths.txt";
     const int SlotMs = 3456000, OpeningMs = 300000, MaxElapsedMs = 110000, ChildMs = 115000;
     const int MaxReceiptBytes = 256;
     static readonly string[] Directions = { null, "hermes-local->openclaw-cloud", "openclaw-cloud->hermes-local" };
@@ -37,16 +40,47 @@ internal static class ScheduledSend
 
     static long Now() { return (DateTime.UtcNow.Ticks - 621355968000000000L) / TimeSpan.TicksPerMillisecond; }
 
-    internal static ProcessStartInfo ChildStart(int reader, long start, string windows, Func<string, string> environment)
+    internal static string[] ParsePaths(byte[] config)
     {
-        var child = RuntimeHost.ChildStart(false, windows, null);
-        child.Arguments = "--no-addons \"" + Root + @"\release1\vm\switchboard\pc-send.mjs" + "\" " +
-            Decimal(reader) + " " + Decimal(start);
-        foreach (string name in new[] { "HERMES_ESTOP_PATH", "HERMES_AGENT_PAUSE_DIR" })
+        if (config.Length > 1024) throw new InvalidOperationException();
+        string[] lines = new UTF8Encoding(false, true).GetString(config).Replace("\r\n", "\n").Split('\n');
+        if (lines.Length == 3 && lines[2].Length == 0) Array.Resize(ref lines, 2);
+        if (lines.Length != 2 || String.Equals(lines[0], lines[1], StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException();
+        foreach (string path in lines)
         {
-            string value = environment(name);
-            if (String.IsNullOrEmpty(value)) throw new InvalidOperationException();
-            child.EnvironmentVariables[name] = value;
+            if (!Regex.IsMatch(path, @"\A[A-Za-z]:\\[^/:""<>|?*\x00-\x1f]+\z") || path.EndsWith("\\", StringComparison.Ordinal) ||
+                !String.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) throw new InvalidOperationException();
+        }
+        return lines;
+    }
+
+    static byte[] ReadPaths()
+    {
+        foreach (string directory in new[] { Release, GuardDirectory })
+        {
+            if ((File.GetAttributes(directory) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new InvalidOperationException();
+        }
+        if ((File.GetAttributes(SenderPaths) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new InvalidOperationException();
+        using (var file = File.Open(SenderPaths, FileMode.Open, FileAccess.Read, FileShare.Read))
+            return ReadBounded(file, 1024).GetAwaiter().GetResult();
+    }
+
+    internal static ProcessStartInfo ChildStart(int reader, long start, string windows, byte[] config, Func<string, string> environment)
+    {
+        string[] paths = ParsePaths(config);
+        var child = RuntimeHost.ChildStart(false, windows, null);
+        child.Arguments = "--no-addons \"" + Release + @"\vm\switchboard\pc-send.mjs" + "\" " +
+            Decimal(reader) + " " + Decimal(start);
+        string[] names = { "HERMES_ESTOP_PATH", "HERMES_AGENT_PAUSE_DIR" };
+        for (int i = 0; i < names.Length; i++)
+        {
+            string value = environment(names[i]);
+            if (!String.IsNullOrEmpty(value) && !String.Equals(value, paths[i], StringComparison.Ordinal))
+                throw new InvalidOperationException();
+            child.EnvironmentVariables[names[i]] = paths[i];
         }
         foreach (string name in new[] { "HARDSTOPS_STRICT", "ESTOP_EDGE_REQUIRED" })
         {
@@ -90,7 +124,7 @@ internal static class ScheduledSend
     static byte[] Run(int reader, long start, string credential)
     {
         if (Console.InputEncoding.GetPreamble().Length != 0) throw new InvalidOperationException();
-        var launch = ChildStart(reader, start, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        var launch = ChildStart(reader, start, Environment.GetFolderPath(Environment.SpecialFolder.Windows), ReadPaths(),
             Environment.GetEnvironmentVariable);
         using (var child = new Process { StartInfo = launch })
         {

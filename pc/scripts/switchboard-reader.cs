@@ -107,7 +107,17 @@ internal static class Reader
         return key;
     }
 
-    static string Run(string config, string token, string command)
+    // Return only a coarse status to the operator. Never include CLI output.
+    internal static int FailureCode(string message)
+    {
+        if (Regex.IsMatch(message, "rate limit|too many requests|429", RegexOptions.IgnoreCase)) return 81;
+        if (Regex.IsMatch(message, "expired|revoked|invalid token|unauthorized|sign.?in|authentication", RegexOptions.IgnoreCase)) return 82;
+        if (Regex.IsMatch(message, "timeout|network|connection|lookup|TLS|certificate|dial tcp", RegexOptions.IgnoreCase)) return 83;
+        if (Regex.IsMatch(message, "access is denied|permission denied|cannot open|config directory", RegexOptions.IgnoreCase)) return 84;
+        return 85;
+    }
+
+    static string Run(string config, string token, string command, Action<int> stage)
     {
         var start = new ProcessStartInfo(Op, "--config \"" + config + "\" " + command) {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
@@ -132,8 +142,9 @@ internal static class Reader
                 process.StandardInput.Close();
                 var output = process.StandardOutput.ReadToEndAsync();
                 var errors = process.StandardError.ReadToEndAsync();
-                Require(process.WaitForExit(30000) && process.ExitCode == 0 &&
-                    Task.WaitAll(new Task[] { output, errors }, 3000));
+                if (!process.WaitForExit(30000)) { stage(80); throw new TimeoutException(); }
+                if (!Task.WaitAll(new Task[] { output, errors }, 3000)) { stage(86); throw new TimeoutException(); }
+                if (process.ExitCode != 0) { stage(FailureCode(errors.Result)); throw new InvalidOperationException(); }
                 return output.Result;
             }
             finally { if (!process.HasExited) process.Kill(); }
@@ -181,7 +192,7 @@ internal static class Reader
                         bool list = command == "vault list --format=json";
                         Check(config, sid, true, true);
                         stage(list ? 68 : 71);
-                        string result = Run(config, token, command);
+                        string result = Run(config, token, command, stage);
                         stage(list ? 69 : 72);
                         Check(config, sid, true, true);
                         stage(list ? 70 : 73);

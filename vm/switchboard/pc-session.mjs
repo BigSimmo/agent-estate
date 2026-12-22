@@ -82,13 +82,28 @@ export async function runSession(mode, input, output, {
   }
 }
 
+// Validate the installed relay's ability to reach the disabled trial. Never
+// send the credential, open a websocket or start the desktop agent driver.
+export async function probeDisabled(input, request = fetch) {
+  const signal = AbortSignal.timeout(12000)
+  try {
+    await readRelayToken(input, signal)
+    const response = await request('https://switchboard-test.joshsimpson.workers.dev/line?version=1',
+      { signal, redirect: 'error', cache: 'no-store' })
+    return response.status === 503 && await response.text() === '{"error":"disabled"}' ? 79 : 1
+  } finally {
+    input.destroy()
+  }
+}
+
 if (import.meta.main) {
   try {
     if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24' || process.argv.length !== 3) {
       throw Error('Unsupported child runtime')
     }
     scrubPcEnv(process.env)
-    await runSession(process.argv[2], process.stdin, process.stdout, {
+    if (process.argv[2] === 'probe') process.exitCode = await probeDisabled(process.stdin)
+    else await runSession(process.argv[2], process.stdin, process.stdout, {
       onCleanupFailure() { process.exitCode = 78 },
     })
   } catch {

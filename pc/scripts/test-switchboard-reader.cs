@@ -25,6 +25,11 @@ internal static class TestReader
 
     static int Main()
     {
+        Check(Reader.FailureCode("rate limit reached") == 81);
+        Check(Reader.FailureCode("expired account") == 82);
+        Check(Reader.FailureCode("connection refused") == 83);
+        Check(Reader.FailureCode("access is denied") == 84);
+        Check(Reader.FailureCode("other") == 85);
         try
         {
             string bin = Admin + "(A;;0x1200a9;;;" + Role + ")";
