@@ -9,7 +9,7 @@ import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { main } from './exit-copy.mjs';
+import { hashFileStream, main, publishTempNoOverwrite } from './exit-copy.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -95,11 +95,24 @@ test('existing destination is refused and left byte-identical', async () => {
   assert.deepEqual(await readFile(join(dest, 'note.txt')), before);
 });
 
-test('source contains no delete, prune, move or rename calls', async () => {
+test('source never deletes user files and uses temp-only unlink and no-overwrite atomic publish', async () => {
   const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
-  assert.doesNotMatch(text, /\b(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync)\s*\(/);
-  assert.doesNotMatch(text, /\b(rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync)\b\s*[,}]/);
-  assert.match(text, /COPYFILE_EXCL/);
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|renameSync)\s*\(/);
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|renameSync)\b\s*[,}]/);
+  assert.doesNotMatch(text, /\bexecFile\b|\bmaxBuffer\b/);
+  assert.match(text, /O_EXCL/);
+  // unlink( must appear only inside removeTempFile(tempPath)
+  const unlinkMatches = [...text.matchAll(/\bunlink\s*\(([^)]*)\)/g)];
+  assert.equal(unlinkMatches.length, 1);
+  assert.equal(unlinkMatches[0][1].trim(), 'tempPath');
+  // rename( must appear only inside publishTempNoOverwrite(tempPath, target)
+  const renameMatches = [...text.matchAll(/\brename\s*\(([^)]*)\)/g)];
+  assert.equal(renameMatches.length, 1);
+  assert.equal(renameMatches[0][1].trim(), 'tempPath, target');
+  // readFile( may only load the JSON config file
+  const readFileMatches = [...text.matchAll(/\breadFile\s*\(([^)]*)\)/g)];
+  assert.equal(readFileMatches.length, 1);
+  assert.match(readFileMatches[0][1], /opts\.config/);
 });
 
 test('missing drive root or config is a usage error, not a write', async () => {
@@ -443,4 +456,124 @@ test('a wide folder does not keep one open handle per pending child', { timeout:
   assert.equal(json.mode, 'dry-run');
   assert.equal(json.items[0].error, undefined);
   assert.equal(json.items[0].bytes, 80);
+});
+
+test('streaming copy handles multi-megabyte files and commands with no leftover temp files', { timeout: 30000 }, async () => {
+  const f = await fixture();
+  const largeSrc = join(f.src, 'large.bin');
+  const chunk = Buffer.alloc(1024 * 1024, 0x5a);
+  const expectedHash = createHash('sha256');
+  const fh = await fsPromises.open(largeSrc, 'w');
+  try {
+    for (let i = 0; i < 6; i++) {
+      chunk[0] = i;
+      expectedHash.update(chunk);
+      await fh.write(chunk);
+    }
+  } finally {
+    await fh.close();
+  }
+  const wantFileSha = expectedHash.digest('hex');
+
+  const exportBytes = 3 * 1024 * 1024;
+  const config = join(f.root, 'stream.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'large-file', kind: 'file', path: largeSrc },
+    {
+      name: 'large-export',
+      kind: 'command',
+      command: [
+        process.execPath,
+        '-e',
+        `const b = Buffer.alloc(65536, 0x41); for (let i = 0; i < ${exportBytes / 65536}; i++) process.stdout.write(b);`,
+      ],
+    },
+  ] }));
+
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 0);
+  assert.equal(json.ok, true);
+
+  const fileDir = join(f.drive, 'Exit copies', '2026', 'large-file');
+  const fileDest = join(fileDir, 'large.bin');
+  const streamedFile = await hashFileStream(fileDest);
+  assert.equal(streamedFile.bytes, 6 * 1024 * 1024);
+  assert.equal(streamedFile.sha256, wantFileSha);
+  assert.deepEqual(await readdir(fileDir), ['large.bin']);
+
+  const exportDir = join(f.drive, 'Exit copies', '2026', 'large-export');
+  const exportDest = join(exportDir, 'large-export.export');
+  const streamedExport = await hashFileStream(exportDest);
+  assert.equal(streamedExport.bytes, exportBytes);
+  assert.equal(streamedExport.sha256, sha(Buffer.alloc(exportBytes, 0x41)));
+  assert.deepEqual(await readdir(exportDir), ['large-export.export']);
+});
+
+test('partial command output is cleaned up on non-zero exit and timeout', { timeout: 30000 }, async () => {
+  const f = await fixture();
+  const failCfg = join(f.root, 'partial-fail.json');
+  await writeFile(failCfg, JSON.stringify({ sources: [
+    {
+      name: 'fail-partial',
+      kind: 'command',
+      command: [process.execPath, '-e', 'process.stdout.write("partial-bytes", () => process.exit(7))'],
+    },
+  ] }));
+  const failRun = await run(['--config', failCfg, '--drive-root', f.drive, '--year', '2026', '--apply', '--export-timeout-ms', '10000']);
+  assert.equal(failRun.code, 1);
+  assert.equal(failRun.json.ok, false);
+  assert.equal(failRun.json.items[0].ok, false);
+  assert.match(failRun.json.items[0].reason, /exited with code 7/);
+
+  const timeoutCfg = join(f.root, 'partial-timeout.json');
+  await writeFile(timeoutCfg, JSON.stringify({ sources: [
+    {
+      name: 'timeout-partial',
+      kind: 'command',
+      command: [process.execPath, '-e', 'process.stdout.write("partial-timeout"); setTimeout(() => {}, 60000);'],
+    },
+  ] }));
+  const timeoutRun = await run(['--config', timeoutCfg, '--drive-root', f.drive, '--year', '2026', '--apply', '--export-timeout-ms', '500']);
+  assert.equal(timeoutRun.code, 1);
+  assert.equal(timeoutRun.json.ok, false);
+  assert.equal(timeoutRun.json.items[0].ok, false);
+  assert.equal(timeoutRun.json.items[0].reason, 'export timed out');
+
+  for (const name of ['fail-partial', 'timeout-partial']) {
+    const dir = join(f.drive, 'Exit copies', '2026', name);
+    assert.deepEqual(await readdir(dir), [], `expected no leftover target or .tmp in ${name}`);
+  }
+});
+
+test('publishTempNoOverwrite refuses existing targets and cleans up fallback when link unsupported', async t => {
+  const f = await fixture();
+  const dir = join(f.drive, 'publish-test');
+  await mkdir(dir, { recursive: true });
+  const tmp1 = join(dir, '.ec-one.tmp');
+  const dest = join(dir, 'target.txt');
+  await writeFile(tmp1, 'new-content');
+  await writeFile(dest, 'existing-content');
+
+  // Direct hardlink EEXIST refuses overwrite.
+  await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
+  assert.equal(await readFile(dest, 'utf8'), 'existing-content');
+
+  // Simulate filesystem without hardlink support (ENOTSUP): refuses existing target, publishes absent target.
+  const linkMock = t.mock.method(fsPromises, 'link', async () => {
+    throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' });
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
+    assert.equal(await readFile(dest, 'utf8'), 'existing-content');
+
+    const dest2 = join(dir, 'target2.txt');
+    const res = await publishTempNoOverwrite(tmp1, dest2);
+    assert.equal(res.published, true);
+    assert.equal(await readFile(dest2, 'utf8'), 'new-content');
+    assert.equal(await exists(tmp1), false);
+  } finally {
+    linkMock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

@@ -1,17 +1,19 @@
-import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 
-// Yearly exit-copy. Dry-run by default. Never deletes, moves or overwrites.
-const run = promisify(execFile);
+// Yearly exit-copy. Dry-run by default. Never deletes, moves or overwrites user files.
+const STREAM_CHUNK_BYTES = 1024 * 1024;
 const isWin = process.platform === 'win32';
 const isLinux = process.platform === 'linux';
 const DIR_OPEN = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const DIR_OPEN_NOFOLLOW = DIR_OPEN | (constants.O_NOFOLLOW ?? 0);
+const FILE_OPEN_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+const TEMP_OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+const LINK_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS', 'EPERM']);
 // All-dot names ('.', '..') would escape the service folder, so they become '_'.
 const sanitise = name => { const s = String(name).replace(/[^A-Za-z0-9._-]/g, '_'); return /^\.*$/.test(s) ? '_' : s; };
 
@@ -154,7 +156,7 @@ async function linuxParent(absPath, opts) {
 async function withLinuxChild(path, opts, fn) {
   const loc = await linuxParent(path, opts);
   try {
-    return await fn(loc.child);
+    return await fn(loc.child, `/proc/self/fd/${loc.handle.fd}`);
   } finally {
     await closeHandle(loc.handle);
   }
@@ -169,12 +171,25 @@ async function lstatPath(path) {
   }
 }
 
-async function readFilePath(path) {
+async function openReadNoFollow(path, fn) {
+  let handle;
   try {
-    return await readFile(sysPath(path));
+    handle = await open(sysPath(path), FILE_OPEN_NOFOLLOW);
   } catch (err) {
     if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
-    return withLinuxChild(path, undefined, child => readFile(child));
+    return withLinuxChild(path, undefined, async child => {
+      const h = await open(child, FILE_OPEN_NOFOLLOW);
+      try {
+        return await fn(h);
+      } finally {
+        await closeHandle(h);
+      }
+    });
+  }
+  try {
+    return await fn(handle);
+  } finally {
+    await closeHandle(handle);
   }
 }
 
@@ -204,19 +219,124 @@ async function withDestination(path, createDirs, fn) {
       throw err;
     }
   }
-  return fn(sysPath(join(parent, leaf)));
+  const parentSys = sysPath(parent);
+  return fn(sysPath(join(parent, leaf)), parentSys);
 }
 
-async function copyFileExcl(from, to) {
+const makeTempName = () => `.ec-${randomBytes(8).toString('hex')}.tmp`;
+
+// Only ever removes a per-run temp file created by exit-copy itself.
+async function removeTempFile(tempPath) {
   try {
-    await copyFile(sysPath(from), to, constants.COPYFILE_EXCL);
+    await unlink(tempPath);
   } catch (err) {
-    if (!isLinux || err.code !== 'ENAMETOOLONG') throw err;
-    await writeFile(to, await readFilePath(from), { flag: 'wx' });
+    if (err.code !== 'ENOENT') throw err;
   }
 }
 
-const hash = data => createHash('sha256').update(data).digest('hex');
+// Publishes a verified temp file to target without overwriting an existing destination.
+export async function publishTempNoOverwrite(tempPath, target) {
+  try {
+    await link(tempPath, target);
+  } catch (err) {
+    if (!LINK_FALLBACK_CODES.has(err.code)) throw err;
+    try {
+      await lstat(target);
+      const existsErr = new Error('destination already exists');
+      existsErr.code = 'EEXIST';
+      throw existsErr;
+    } catch (statErr) {
+      if (statErr.code !== 'ENOENT') throw statErr;
+    }
+    await rename(tempPath, target);
+    return { published: true, tempRemoved: true };
+  }
+  await removeTempFile(tempPath);
+  return { published: true, tempRemoved: true };
+}
+
+async function writeAll(handle, buf, length) {
+  let offset = 0;
+  while (offset < length) {
+    const { bytesWritten } = await handle.write(buf, offset, length - offset, null);
+    if (bytesWritten <= 0) throw new Error('short write');
+    offset += bytesWritten;
+  }
+}
+
+export async function hashFileStream(filePath) {
+  return openReadNoFollow(filePath, async handle => {
+    const h = createHash('sha256');
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let bytes = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      h.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      bytes += bytesRead;
+    }
+    return { sha256: h.digest('hex'), bytes };
+  });
+}
+
+async function streamFileToHandle(fromPath, tempHandle) {
+  return openReadNoFollow(fromPath, async srcHandle => {
+    const h = createHash('sha256');
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let bytes = 0;
+    while (true) {
+      const { bytesRead } = await srcHandle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      const slice = bytesRead === buf.length ? buf : buf.subarray(0, bytesRead);
+      h.update(slice);
+      await writeAll(tempHandle, buf, bytesRead);
+      bytes += bytesRead;
+    }
+    return { sha256: h.digest('hex'), bytes };
+  });
+}
+
+async function streamCommandToHandle(command, exportTimeoutMs, tempHandle) {
+  const [file, ...args] = command;
+  let timedOut = false;
+  const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  // Drain stderr without buffering unbounded output and never expose command args.
+  child.stderr.resume();
+  const exitPromise = new Promise((resolveExit, rejectExit) => {
+    child.once('error', rejectExit);
+    child.once('close', (code, signal) => resolveExit({ code, signal }));
+  });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    child.stdout.destroy(Object.assign(new Error('export timed out'), { killed: true }));
+  }, exportTimeoutMs);
+  timer.unref?.();
+  try {
+    const h = createHash('sha256');
+    let bytes = 0;
+    try {
+      for await (const chunk of child.stdout) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        h.update(buf);
+        await writeAll(tempHandle, buf, buf.length);
+        bytes += buf.length;
+      }
+    } catch (err) {
+      try { child.kill('SIGKILL'); } catch { /* already exited */ }
+      throw err;
+    }
+    const exit = await exitPromise;
+    if (timedOut) throw Object.assign(new Error('export timed out'), { killed: true });
+    if (exit.signal) throw new Error(`export killed by ${exit.signal}`);
+    if (exit.code !== 0) throw new Error(`export exited with code ${exit.code}`);
+    return { sha256: h.digest('hex'), bytes };
+  } finally {
+    clearTimeout(timer);
+    // Avoid unhandled rejection if reading stdout threw before exitPromise settled.
+    exitPromise.catch(() => {});
+  }
+}
 
 async function present(path) {
   try {
@@ -408,6 +528,50 @@ export async function plan(config, { driveRoot, year }) {
   return items;
 }
 
+async function copyAtomic(pair, source, exportTimeoutMs) {
+  return withDestination(pair.to, true, async (target, parentDir) => {
+    try {
+      await lstat(target);
+      const existsErr = new Error('destination already exists');
+      existsErr.code = 'EEXIST';
+      throw existsErr;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+
+    const tempPath = join(parentDir, makeTempName());
+    let tempHandle = null;
+    let tempCreated = false;
+    let tempRemoved = false;
+    try {
+      tempHandle = await open(tempPath, TEMP_OPEN_EXCL, 0o600);
+      tempCreated = true;
+      const streamed = source.kind === 'command'
+        ? await streamCommandToHandle(source.command, exportTimeoutMs, tempHandle)
+        : await streamFileToHandle(pair.from, tempHandle);
+      await tempHandle.sync();
+      await closeHandle(tempHandle);
+      tempHandle = null;
+
+      const verified = await hashFileStream(tempPath);
+      if (verified.sha256 !== streamed.sha256 || verified.bytes !== streamed.bytes) {
+        await removeTempFile(tempPath);
+        tempRemoved = true;
+        return null;
+      }
+
+      const published = await publishTempNoOverwrite(tempPath, target);
+      tempRemoved = published.tempRemoved;
+      return verified.bytes;
+    } finally {
+      await closeHandle(tempHandle);
+      if (tempCreated && !tempRemoved) {
+        await removeTempFile(tempPath).catch(() => {});
+      }
+    }
+  });
+}
+
 async function applyItem(source, item, exportTimeoutMs) {
   if (item.error) return { name: item.name, ok: false, files: 0, bytes: 0, reason: item.error };
   if (item.exists) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'exists' };
@@ -416,19 +580,7 @@ async function applyItem(source, item, exportTimeoutMs) {
   let bytes = 0;
   try {
     for (const pair of item.pairs) {
-      let exportData;
-      if (source.kind === 'command') {
-        const [file, ...args] = source.command;
-        const { stdout } = await run(file, args, { encoding: 'buffer', maxBuffer: 512 * 1024 * 1024, timeout: exportTimeoutMs, killSignal: 'SIGKILL' });
-        exportData = stdout;
-      }
-      const sourceHash = hash(exportData ?? await readFilePath(pair.from));
-      const copiedBytes = await withDestination(pair.to, true, async target => {
-        if (exportData !== undefined) await writeFile(target, exportData, { flag: 'wx' });
-        else await copyFileExcl(pair.from, target);
-        if (hash(await readFile(target)) !== sourceHash) return null;
-        return (await lstat(target)).size;
-      });
+      const copiedBytes = await copyAtomic(pair, source, exportTimeoutMs);
       if (copiedBytes === null) {
         return { name: item.name, ok: false, files, bytes, reason: 'hash mismatch: ' + pair.to };
       }
