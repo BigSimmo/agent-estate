@@ -48,9 +48,27 @@ test('a parent pipe error during credential read stops the relay without output'
   assert.equal(output.readableLength, 0)
 })
 
-test('relay dials once, exchanges only frames and closes on losing its parent pipes', within, async () => {
-  for (const closePipe of [input => input.end(), input => input.destroy(), (_, output) => output.destroy(),
-    input => input.destroy(Error('synthetic parent pipe error'))]) {
+test('relay dial rejection reaches the session without emitting credentials or diagnostics', within, async () => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const pending = runSession('relay', input, output, {
+    makeRelayDial(credential) {
+      return async () => { throw Error('synthetic private dial error ' + credential) }
+    },
+  })
+  input.write(token + '\n')
+  await assert.rejects(pending, { message: 'Relay session failed' })
+  assert.equal(input.destroyed, true)
+  assert.equal(output.readableLength, 0)
+})
+
+test('relay exchanges only frames, resolves on pipe close and rejects pipe errors', within, async () => {
+  for (const [failed, closePipe] of [
+    [false, input => input.end()],
+    [false, input => input.destroy()],
+    [false, (_, output) => output.destroy()],
+    [true, input => input.destroy(Error('synthetic parent pipe error'))],
+  ]) {
     const input = new PassThrough()
     const output = new PassThrough()
     const sent = []
@@ -75,40 +93,44 @@ test('relay dials once, exchanges only frames and closes on losing its parent pi
     const response = once(output, 'data')
     gateway.dispatchEvent(new MessageEvent('message', { data: '{"reply":"synthetic"}' }))
     assert.equal((await response)[0].toString(), '{"reply":"synthetic"}\n')
+    const outcome = failed ? assert.rejects(pending, { message: 'Relay session failed' }) : pending
     closePipe(input, output)
-    await pending
+    await outcome
     assert.equal(dials, 1)
     assert.equal(closed, true)
     assert.equal(input.destroyed, true)
   }
 })
 
-test('desktop accepts READY and a coalesced request directly, then closes its line at EOF', within, async () => {
-  const input = new PassThrough()
-  const output = new PassThrough()
-  let closed = false, dials = 0
-  const pending = runSession('desktop', input, output, {
-    makeRelayDial() { assert.fail('desktop must not dial the gateway') },
-    startDesktop(open, { onDisconnect }) {
-      const line = runLine({
-        dial(options) {
-          dials++
-          options.signal.addEventListener('abort', onDisconnect, { once: true })
-          return open(options)
-        },
-        agents: ['hermes-local'], stopped: () => false,
-        loaded: () => true, safe: () => true,
-        start() { assert.fail('unexpected launch') },
-      })
-      return { close() { closed = true; line.close() } }
-    },
-  })
-  const report = once(output, 'data')
-  const id = 'ed936413-6448-45c5-92ca-afe61bc68a01'
-  input.write('READY\n' + JSON.stringify({ agent: 'hermes-local', text: 'synthetic', id }) + '\n')
-  assert.deepEqual(JSON.parse((await report)[0]), { id, status: 'unresolved', reason: 'host full' })
-  input.end()
-  await pending
-  assert.equal(closed, true)
-  assert.equal(dials, 1)
+test('desktop accepts a coalesced READY and request, then distinguishes EOF from a malformed frame', within, async () => {
+  for (const tail of ['', '[]\n']) {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    let closed = false, dials = 0
+    const pending = runSession('desktop', input, output, {
+      makeRelayDial() { assert.fail('desktop must not dial the gateway') },
+      startDesktop(open, { onDisconnect }) {
+        const line = runLine({
+          dial(options) {
+            dials++
+            options.signal.addEventListener('abort', onDisconnect, { once: true })
+            return open(options)
+          },
+          agents: ['hermes-local'], stopped: () => false,
+          loaded: () => true, safe: () => true,
+          start() { assert.fail('unexpected launch') },
+        })
+        return { close() { closed = true; line.close() } }
+      },
+    })
+    const report = once(output, 'data')
+    const id = 'ed936413-6448-45c5-92ca-afe61bc68a01'
+    input.write('READY\n' + JSON.stringify({ agent: 'hermes-local', text: 'synthetic', id }) + '\n')
+    assert.deepEqual(JSON.parse((await report)[0]), { id, status: 'unresolved', reason: 'host full' })
+    const outcome = tail ? assert.rejects(pending, { message: 'Desktop session failed' }) : pending
+    input.end(tail)
+    await outcome
+    assert.equal(closed, true)
+    assert.equal(dials, 1)
+  }
 })

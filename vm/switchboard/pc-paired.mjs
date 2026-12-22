@@ -38,9 +38,10 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
   })
   up.write(Buffer.from(tokens.pc + '\n'))
   const desktop = runSession('desktop', down, up, {
-    startDesktop: async open => runLine({
+    startDesktop: async (open, { onDisconnect }) => runLine({
       agents, maxRuns:1, stopped:()=>false, loaded:()=>false, safe:()=>true,
       dial: async options => {
+        options.signal.addEventListener('abort', onDisconnect, { once:true })
         const socket = await open(options)
         ready = true
         return socket

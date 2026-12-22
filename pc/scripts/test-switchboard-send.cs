@@ -1,0 +1,76 @@
+using System;
+using System.IO;
+using System.Text;
+
+// Compile with /main:TestScheduledSend. No files, processes or actual readers.
+internal static class TestScheduledSend
+{
+    const long Start = 1800000000000L;
+    const int SlotMs = 3456000;
+
+    static void Check(bool valid)
+    {
+        if (!valid) throw new Exception("Synthetic sender check failed.");
+    }
+
+    static void Reject(Action action)
+    {
+        try { action(); }
+        catch (InvalidOperationException) { return; }
+        catch (IOException) { return; }
+        throw new Exception("Synthetic sender rejection failed.");
+    }
+
+    static bool Receipt(string line, int reader = 2, int slot = 0)
+    {
+        return ScheduledSend.Receipt(Encoding.ASCII.GetBytes(line), reader, Start, slot);
+    }
+
+    static string StopPaths(string name)
+    {
+        if (name == "HERMES_ESTOP_PATH") return @"C:\fixture\stop";
+        if (name == "HERMES_AGENT_PAUSE_DIR") return @"C:\fixture\pauses";
+        return null;
+    }
+
+    static int Main()
+    {
+        long start;
+        Check(ScheduledSend.TrialStart("1800000000000", out start) && start == Start);
+        foreach (string bad in new[] { "0", "018", "18\n", "+18", " 18", "1e9", "9007199254740992" })
+            Check(!ScheduledSend.TrialStart(bad, out start));
+        Check(ScheduledSend.SlotAt(2, Start, Start) == 0);
+        Check(ScheduledSend.SlotAt(2, Start, Start + 299999) == 0);
+        Check(ScheduledSend.SlotAt(2, Start, Start + 300000) == -1);
+        Check(ScheduledSend.SlotAt(1, Start, Start) == -1);
+        Check(ScheduledSend.SlotAt(1, Start, Start + SlotMs) == 1);
+        Check(ScheduledSend.SlotAt(1, Start, Start + 49L * SlotMs) == 49);
+        Check(ScheduledSend.SlotAt(2, Start, Start + 50L * SlotMs) == -1);
+
+        var child = ScheduledSend.ChildStart(2, Start, @"C:\Windows", StopPaths);
+        Check(child.Arguments == "--no-addons \"C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\pc-send.mjs\" 2 1800000000000");
+        Check(child.EnvironmentVariables.Count == 3 && child.EnvironmentVariables["HERMES_ESTOP_PATH"] == StopPaths("HERMES_ESTOP_PATH") &&
+            child.EnvironmentVariables["HERMES_AGENT_PAUSE_DIR"] == StopPaths("HERMES_AGENT_PAUSE_DIR"));
+        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", name => null));
+        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", name => StopPaths(name) ?? "1"));
+
+        string valid = "{\"id\":\"trial-1800000000000-0\",\"index\":0,\"direction\":\"openclaw-cloud->hermes-local\","
+            + "\"status\":\"answered\",\"elapsedMs\":110000,\"startMs\":1,\"endMs\":2}\n";
+        Check(Receipt(valid));
+        Check(Receipt(valid.Replace("answered", "unconfirmed").Replace(",\"startMs\":1,\"endMs\":2", "")));
+        Check(Receipt(valid.Replace("answered", "unresolved").Replace(",\"startMs\":1", "")));
+        Check(!Receipt(valid, 1, 0));
+        Check(!Receipt(valid, 2, 2));
+        foreach (string bad in new[] { valid + valid, valid.Replace("110000", "110001"), valid.Replace("110000", "011"),
+            valid.Replace("\"endMs\":2", "\"endMs\":0"), valid.Replace(",\"startMs\":1", ""), valid.TrimEnd(),
+            valid.Replace("\"endMs\":2", "\"endMs\":2,\"answer\":\"fixture\""),
+            valid.Replace("\"elapsedMs\":110000", "\"elapsedMs\":110000,\"elapsedMs\":110000") })
+            Check(!Receipt(bad));
+
+        using (var input = new MemoryStream(new byte[] { 1, 2 }))
+            Check(ScheduledSend.ReadBounded(input, 2).GetAwaiter().GetResult().Length == 2);
+        using (var input = new MemoryStream(new byte[] { 1 }))
+            Reject(() => ScheduledSend.ReadBounded(input, 0).GetAwaiter().GetResult());
+        return 0;
+    }
+}

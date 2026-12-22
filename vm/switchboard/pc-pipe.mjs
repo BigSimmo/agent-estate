@@ -48,8 +48,10 @@ function openPipe(input, output, signal, onFinish) {
     onFinish(failed);
   }
   input.once('error', error);
+  input.once('close', () => { if (!input.readableEnded) abort(); });
   output.once('error', error);
   output.once('close', abort);
+  output.once('finish', abort);
   signal?.addEventListener('abort', abort, { once: true });
   return {
     get closed() { return closed; },
@@ -66,7 +68,7 @@ function openPipe(input, output, signal, onFinish) {
   };
 }
 
-export function bridgeDial(input, output) {
+export function bridgeDial(input, output, onFailure = () => {}) {
   let used = false;
   return function dial({ version, signal } = {}) {
     if (used || version !== 1) return Promise.reject(new Error('Invalid desktop pipe dial'));
@@ -76,6 +78,7 @@ export function bridgeDial(input, output) {
       const socket = new EventTarget();
       socket.readyState = 0;
       const pipe = openPipe(input, output, signal, failed => {
+        if (failed) onFailure();
         const ready = socket.readyState === 1;
         socket.readyState = 3;
         if (!ready) {
@@ -112,13 +115,14 @@ export function bridgeDial(input, output) {
 }
 
 export function runRelay(input, output, dial, signal) {
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const controller = new AbortController();
     let socket;
-    const pipe = openPipe(input, output, signal, () => {
+    const pipe = openPipe(input, output, signal, failed => {
       controller.abort();
       try { socket?.close(); } catch { /* Transport is already unusable. */ }
-      resolve();
+      if (failed) reject(new Error('Relay session failed'));
+      else resolve();
     });
     if (signal?.aborted) return pipe.finish();
     pipe.read(line => {

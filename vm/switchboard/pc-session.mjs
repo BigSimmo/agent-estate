@@ -40,18 +40,29 @@ export async function runSession(mode, input, output, {
   const controller = new AbortController()
   const { signal } = controller
   const stop = () => controller.abort()
-  input.once('close', stop)
-  input.once('error', stop)
-  output.once('close', stop)
-  output.once('error', stop)
-  output.once('finish', stop)
+  let pipeStarted = false
+  // Once started, the pipe reports its own errors before the session shuts down.
+  const stopAtStartup = () => { if (!pipeStarted) stop() }
+  input.once('close', stopAtStartup)
+  input.once('error', stopAtStartup)
+  output.once('close', stopAtStartup)
+  output.once('error', stopAtStartup)
+  output.once('finish', stopAtStartup)
   try {
     if (input.destroyed || output.destroyed || output.writableEnded) return
     if (mode === 'relay') {
       const token = await readRelayToken(input, signal)
-      if (!signal.aborted) await runRelay(input, output, makeRelayDial(token), signal)
+      if (!signal.aborted) {
+        pipeStarted = true
+        await runRelay(input, output, makeRelayDial(token), signal)
+      }
     } else if (mode === 'desktop') {
-      const line = await startDesktop(bridgeDial(input, output), {
+      let failed = false
+      const dial = bridgeDial(input, output, () => { failed = true; stop() })
+      const line = await startDesktop(options => {
+        pipeStarted = true
+        return dial(options)
+      }, {
         rules: guardDir,
         onDisconnect: stop,
         reportCleanup() { onCleanupFailure(); stop() },
@@ -61,6 +72,7 @@ export async function runSession(mode, input, output, {
       } finally {
         line.close()
       }
+      if (failed) throw Error('Desktop session failed')
     } else {
       throw Error('Invalid child mode')
     }

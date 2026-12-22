@@ -18,6 +18,7 @@ internal static class RuntimeHost
     private const int CleanupMs = 6500;
     private const int ReadyMs = 90000;
     private const int WriteMs = 5000;
+    private const int DrainMs = 500;
     private static readonly byte[] Ready = Encoding.ASCII.GetBytes("READY\n");
 
     internal static ProcessStartInfo ChildStart(bool desktop, string windows, Func<string, string> environment)
@@ -63,13 +64,26 @@ internal static class RuntimeHost
         finally { Array.Clear(frame, 0, frame.Length); }
     }
 
-    internal static async Task Pump(Stream source, Stream destination)
+    private static void ObserveFault(Task abandoned)
+    {
+        abandoned.ContinueWith(task => GC.KeepAlive(task.Exception),
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+    }
+
+    internal static async Task Pump(Stream source, Stream destination, Task stop = null)
     {
         var buffer = new byte[8192];
-        int read;
-        while ((read = await source.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) != 0)
+        while (stop == null || !stop.IsCompleted)
         {
-            int count = read;
+            Task<int> reading = source.ReadAsync(buffer, 0, buffer.Length);
+            if (stop != null && await Task.WhenAny(reading, stop).ConfigureAwait(false) == stop)
+            {
+                // Shutdown may abandon an idle read. A write already in progress must settle.
+                ObserveFault(reading);
+                return;
+            }
+            int count = await reading.ConfigureAwait(false);
+            if (count == 0) return;
             // Framework FileStream.FlushAsync waits for the OS pipe buffers to drain.
             // Flush only the managed buffer, with a deadline even on synchronous stdio.
             Task write = Task.Run(delegate
@@ -80,7 +94,10 @@ internal static class RuntimeHost
             using (var deadline = new CancellationTokenSource())
             {
                 if (await Task.WhenAny(write, Task.Delay(WriteMs, deadline.Token)).ConfigureAwait(false) != write)
+                {
+                    ObserveFault(write);
                     throw new TimeoutException("Pipe write timed out");
+                }
                 deadline.Cancel();
             }
             await write.ConfigureAwait(false);
@@ -106,9 +123,21 @@ internal static class RuntimeHost
         return buffer.SequenceEqual(Ready);
     }
 
-    internal static int ExitStatus(bool desktop, bool cleanExit, int code)
+    internal static bool TransfersCompleted(Task upload, Task download, int timeoutMs = DrainMs)
     {
-        if (cleanExit && code == 0) return 0;
+        Task transfers = Task.WhenAll(upload, download);
+        try
+        {
+            if (transfers.Wait(timeoutMs)) return true;
+            ObserveFault(transfers);
+            return false;
+        }
+        catch (AggregateException) { return false; }
+    }
+
+    internal static int ExitStatus(bool desktop, bool cleanExit, int code, bool transferred = true)
+    {
+        if (cleanExit && code == 0) return transferred ? 0 : 1;
         return desktop ? 78 : 1;
     }
 
@@ -128,44 +157,58 @@ internal static class RuntimeHost
         using (var child = new Process { StartInfo = start })
         {
             var exited = new TaskCompletionSource<bool>();
+            var stopping = new TaskCompletionSource<bool>();
             child.Exited += delegate { exited.TrySetResult(true); };
+            bool started = false;
+            bool drained = false;
+            Task upload = null;
+            Task download = null;
             try
             {
                 if (!child.Start()) return 1;
-                child.EnableRaisingEvents = true;
-                child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+                started = true;
                 var input = (FileStream)child.StandardInput.BaseStream;
                 // Close the stdin handle without flushing if a write is stalled.
-                var inputHandle = input.SafeFileHandle;
-                bool writeTimedOut;
-                try
+                using (var inputHandle = input.SafeFileHandle)
                 {
-                    if (desktop)
+                    try
                     {
-                        input.Write(Ready, 0, Ready.Length);
-                        input.Flush();
+                        child.EnableRaisingEvents = true;
+                        ObserveFault(child.StandardError.BaseStream.CopyToAsync(Stream.Null));
+                        if (desktop)
+                        {
+                            input.Write(Ready, 0, Ready.Length);
+                            input.Flush();
+                        }
+                        else WriteCredential(input, credential);
+                        credential = null;
+                        upload = Pump(pipe, input, stopping.Task);
+                        download = Pump(child.StandardOutput.BaseStream, pipe, stopping.Task);
+                        var first = Task.WhenAny(upload, download, exited.Task).GetAwaiter().GetResult();
+                        // An exiting child can still have bytes buffered on stdout.
+                        drained = first != exited.Task || Task.WaitAny(new[] { download }, DrainMs) != -1;
                     }
-                    else WriteCredential(input, credential);
-                    credential = null;
-                    Task upload = Pump(pipe, input);
-                    Task download = Pump(child.StandardOutput.BaseStream, pipe);
-                    var first = Task.WhenAny(upload, download, exited.Task).GetAwaiter().GetResult();
-                    // An exiting child can still have bytes buffered on stdout.
-                    if (first == exited.Task) Task.WaitAny(new[] { download }, 500);
-                    writeTimedOut = first.IsFaulted && first.Exception.GetBaseException() is TimeoutException;
+                    finally
+                    {
+                        stopping.TrySetResult(true);
+                        Close(pipe);
+                    }
                 }
-                finally
-                {
-                    Close(pipe);
-                    inputHandle.Dispose();
-                }
+            }
+            catch (Exception) { if (!started) return ExitStatus(desktop, false, 1); }
+
+            try
+            {
                 if (child.WaitForExit(CleanupMs))
                 {
-                    int status = ExitStatus(desktop, true, child.ExitCode);
-                    return status == 0 && writeTimedOut ? 1 : status;
+                    bool transferred = upload != null && download != null && TransfersCompleted(upload, download) && drained;
+                    return ExitStatus(desktop, true, child.ExitCode, transferred);
                 }
-                try { child.Kill(); }
-                catch (InvalidOperationException) { }
+            }
+            catch (Exception) { }
+            try
+            {
+                child.Kill();
                 child.WaitForExit(1000);
             }
             catch (Exception) { }

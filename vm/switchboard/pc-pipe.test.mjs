@@ -138,17 +138,20 @@ test('desktop rejects a missing or invalid handshake and closes malformed frames
   }
 });
 
-test('relay closes on gateway framing failure, output backpressure or abort', within, async () => {
-  for (const failure of ['gateway', 'backpressure', 'abort']) {
+test('relay rejects framing and backpressure failures while abort stays clean', within, async () => {
+  for (const failure of ['gateway', 'input', 'truncated', 'backpressure', 'abort']) {
     const input = new PassThrough();
     const output = new PassThrough({ highWaterMark: failure === 'backpressure' ? 1 : 32768 });
     const gateway = new Socket();
     const controller = new AbortController();
     const relay = runRelay(input, output, async () => gateway, controller.signal);
+    const outcome = failure === 'abort' ? relay : assert.rejects(relay, { message: 'Relay session failed' });
     await turn();
     if (failure === 'gateway') gateway.frame('[]');
+    if (failure === 'input') input.write('[]\n');
+    if (failure === 'truncated') input.end('{');
     if (failure === 'abort') controller.abort();
-    await relay;
+    await outcome;
     assert.equal(gateway.readyState, 3);
     assert.equal(input.destroyed, true);
   }
