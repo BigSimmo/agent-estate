@@ -1,5 +1,7 @@
 import datetime
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -40,9 +42,10 @@ class Census(unittest.TestCase):
         self.assertFalse(late("0 9 * * 1", created="2026-12-21T10:00:00Z"))  # not due since it was made
         self.assertTrue(late("*/15 * * * *", "2026-12-22T06:00:00Z"))
 
-    def build(self, claude=None, keys=frozenset(), **github):
+    def build(self, claude=None, keys=frozenset(), cloudflare=None, cloudflare_keys=frozenset(), **github):
         github = {"jobs": [], "unclaimed": [], "vanished": [], "unreadable": {}, **github}
-        return census.payload(github, claude, {}, NOW, set(keys))
+        return census.payload(github, {"Claude": claude, "Cloudflare": cloudflare}, {}, NOW,
+                              {"Claude": set(keys), "Cloudflare": set(cloudflare_keys)})
 
     def test_problems_per_job(self):
         run = dict(repo="O/R", workflow="A")
@@ -63,11 +66,31 @@ class Census(unittest.TestCase):
         self.assertEqual((data["jobs"][0]["problems"], data["vanished"]), (["unlisted"], ["claude-task-trig_old"]))
         data = self.build(None, {"claude-task-trig_old"})
         self.assertEqual(data["vanished"], [])
-        self.assertIn("not read", data["sources"][-1]["problem"])
+        self.assertEqual({source["name"]: source["problem"] for source in data["sources"]},
+                         {"GitHub": None, "Claude": "list missing: not supplied", "Cloudflare": "list missing: not supplied"})
         for rows in ([], [{"id": "x", "name": "n", "cron": "0 1 * * *", "enabled": True}],
                      [{"id": "trig_a", "name": "n", "cron": "0 1 * * *", "enabled": True, "lastResult": "fine"}]):
             with self.assertRaises(ValueError):
                 census.claude_jobs(rows)
+
+    def test_cloudflare_timers_are_compared_but_never_called_late(self):
+        workers = census.cloudflare_jobs([{"name": "Hub", "cron": ["*/5 * * * *", "0 1 * * *"]}, {"name": "site", "cron": []}])
+        data = self.build(cloudflare=workers, cloudflare_keys={"cloudflare-worker-gone"})
+        self.assertEqual([(row["id"], row["schedule"], row["problems"]) for row in data["jobs"]],
+                         [("cloudflare-worker-hub", "*/5 * * * * + 0 1 * * *", ["unlisted"])])
+        self.assertEqual(data["vanished"], ["cloudflare-worker-gone"])
+        self.assertEqual(self.build(cloudflare=workers, cloudflare_keys={"cloudflare-worker-hub"})["jobs"][0]["problems"], [])
+        for rows in ([], [{"name": "a", "cron": []}, {"name": "A", "cron": []}], [{"name": "a", "cron": "0 1 * * *"}], [{"name": "a", "cron": [""]}]):
+            with self.assertRaises(ValueError):
+                census.cloudflare_jobs(rows)
+
+    def test_a_record_marked_removed_no_longer_counts_as_listed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "automations").mkdir()
+            for name, record in (("cloudflare-worker-a", {}), ("cloudflare-worker-b", {"deletion": "already-removed"}),
+                                 ("hub", {"checker": {"aliases": ["cloudflare-worker-C"]}}), ("claude-task-x", {})):
+                (Path(folder) / "automations" / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(census.registered("cloudflare-worker-", Path(folder)), {"cloudflare-worker-a", "cloudflare-worker-c"})
 
     def test_a_changed_copy_is_refused(self):
         data = self.build(jobs=[job("0 1 * * *", "2026-12-22T01:00:00Z", repo="o/r", workflow="é · a")])
@@ -78,7 +101,7 @@ class Census(unittest.TestCase):
 
     def test_weekly_drill_jobs_are_caught_by_the_ordinary_checks(self):
         github = {"jobs": [], "unclaimed": [], "vanished": [], "unreadable": {}}
-        data = census.payload(census.with_drill(github, NOW), None, {}, NOW, set())
+        data = census.payload(census.with_drill(github, NOW), {}, {}, NOW, {})
         self.assertEqual({row["id"]: row["problems"] for row in data["jobs"]},
                          {"gha-tracker-drill-unlisted": ["unlisted"], "gha-tracker-drill-overdue": ["unlisted", "late"]})
 

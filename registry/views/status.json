@@ -6,9 +6,18 @@
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 575
+    "stale": 572
   },
   "items": [
+    {
+      "id": "automations:cloudflare-c02b6c85bc7057ef",
+      "kind": "automations",
+      "owner": "claude",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
     {
       "id": "automations:codex-agent-instructions-paperclip-reconciliation",
       "kind": "automations",
