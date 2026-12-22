@@ -381,6 +381,15 @@ test("fails when a slow round pushes p95 latency to 5 seconds or above", async (
     assert.equal(report.checks.p95LatencyUnderThreshold.thresholdMs, 5000);
     assert.ok(report.checks.p95LatencyUnderThreshold.p95Ms >= 5000);
     assert.ok(report.rounds[5].latencyMs >= 5000);
+    // The breakdown names the slow request and leaves the others fast.
+    const steps = Object.fromEntries(report.summary.steps.map((s) => [s.step, s]));
+    assert.deepEqual(Object.keys(steps), ["initialize", "tools/list", "tools/call a13-control_ping"]);
+    assert.ok(steps.initialize.maxMs >= 5000);
+    assert.ok(steps.initialize.medianMs < 5000);
+    assert.ok(steps["tools/list"].maxMs < 5000);
+    assert.equal(steps.initialize.count, 12);
+    assert.match(res.stdout, /request_p95_ms=[0-9.]+/);
+    assert.match(res.stdout, /timing step="initialize" count=12 /);
   } finally {
     await fake.close();
     rmSync(tmpDir, { recursive: true, force: true });
