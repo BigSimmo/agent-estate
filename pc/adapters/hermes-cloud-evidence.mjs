@@ -70,7 +70,10 @@ export async function claimDecision(issue, found, env, execute = exec, windows =
 
 // Plain words only: no control characters, links, markup or attachment tags can reach the message.
 function plain(value, max) {
-  const text = String(value ?? "").replace(/[^\p{L}\p{N} .,'()/_-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  // Check the original first: dropping punctuation can hide a label the filter needs.
+  const raw = String(value ?? "");
+  if (hasSensitiveContent(raw).blocked) return "not shown";
+  const text = raw.replace(/[^\p{L}\p{N} .,'()/_-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
   return text && !hasSensitiveContent(text).blocked ? text : "not shown";
 }
 

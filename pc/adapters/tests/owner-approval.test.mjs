@@ -188,6 +188,8 @@ test("the notice to Josh carries plain words only and falls back to the issue", 
   assert.match(text, /10:40/);
   assert.doesNotMatch(text, /MEDIA:|\[\[|:\/\//);
   assert.match(approvalNotice(issue, { ...found, pair: "cmd:" + "a".repeat(64) }), /run one command/);
+  // Invented number. The label is only recognisable before punctuation is dropped.
+  assert.doesNotMatch(approvalNotice(issue, { ...found, approval: { ...found.approval, said_in: "Claude app, thread IHI: 8003600000000000" } }), /8003600/);
   const calls = [], posts = [];
   const execute = async (_exe, args) => { calls.push(args.at(-1)); return { stdout: "notified\n" }; };
   const post = async (id, body) => { posts.push([id, body]); };
