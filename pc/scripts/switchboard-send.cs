@@ -18,14 +18,17 @@ internal static class ScheduledSend
     // Include the desktop checks and leave time for the reader within the four-minute task limit.
     const int ChildMs = 150000;
 #else
-    const int ChildMs = 115000;
+    // The child waits up to 110 seconds, then may finish one stop check. Leave time for its load sample and start.
+    const int ChildMs = 125000;
 #endif
     const int MaxReceiptBytes = 256;
     static readonly string[] Directions = { null, "hermes-local->openclaw-cloud", "openclaw-cloud->hermes-local" };
     static readonly Regex ReceiptShape = new Regex(
         @"\A\{""id"":""(?<id>trial-[0-9]{1,16}-[0-9]{1,2})"",""index"":(?<slot>[0-9]{1,2}),""direction"":""(?<direction>[a-z>\-]+)""," +
-        @"""status"":""(?<status>answered|unresolved|cancelled|unconfirmed)"",""elapsedMs"":(?<elapsed>0|[1-9][0-9]{0,5})" +
-        @"(?:,""startMs"":(?<begin>0|[1-9][0-9]{0,5}))?(?:,""endMs"":(?<end>0|[1-9][0-9]{0,5}))?\}\n\z",
+        @"""status"":""(?<status>answered|answered_wrong|unresolved:[a-z][a-z_]{0,63}|" +
+        @"not_sent:(?:window_closed|stopped|stop_unreadable|credential_failed|client_failed))"",""elapsedMs"":(?<elapsed>0|[1-9][0-9]{0,5})" +
+        @"(?:,""spawned_ms"":(?<begin>0|[1-9][0-9]{0,5}))?(?:,""answered_ms"":(?<end>0|[1-9][0-9]{0,5}))?" +
+        @"(?:,""cpu_pct"":(?<cpu>0|[1-9][0-9]{0,2}))?(?:,""free_mb"":(?:0|[1-9][0-9]{0,8}))?\}\n\z",
         RegexOptions.CultureInvariant);
 
     static string Decimal(long number) { return number.ToString(CultureInfo.InvariantCulture); }
@@ -36,12 +39,18 @@ internal static class ScheduledSend
             start > 0 && start <= 9007199254740991L && text == Decimal(start);
     }
 
-    internal static int SlotAt(int reader, long start, long now)
+    // The slot this reader owns now, even after its opening has passed.
+    internal static int OwnedSlot(int reader, long start, long now)
     {
         if ((reader != 1 && reader != 2) || start <= 0 || now < start) return -1;
-        long delta = now - start;
-        long slot = delta / SlotMs;
-        return slot < 50 && slot % 2 == reader % 2 && delta % SlotMs < OpeningMs ? (int)slot : -1;
+        long slot = (now - start) / SlotMs;
+        return slot < 50 && slot % 2 == reader % 2 ? (int)slot : -1;
+    }
+
+    internal static int SlotAt(int reader, long start, long now)
+    {
+        int slot = OwnedSlot(reader, start, now);
+        return slot >= 0 && (now - start) % SlotMs < OpeningMs ? slot : -1;
     }
 
     static long Now() { return (DateTime.UtcNow.Ticks - 621355968000000000L) / TimeSpan.TicksPerMillisecond; }
@@ -111,8 +120,43 @@ internal static class ScheduledSend
         if (!match.Success || match.Groups["id"].Value != "trial-" + Decimal(start) + "-" + Decimal(slot) ||
             match.Groups["slot"].Value != Decimal(slot) || match.Groups["direction"].Value != Directions[reader]) return false;
         int begin = Timing(match.Groups["begin"]), end = Timing(match.Groups["end"]);
+        string status = match.Groups["status"].Value;
+        bool answered = status == "answered" || status == "answered_wrong";
         return Timing(match.Groups["elapsed"]) <= MaxElapsedMs && begin <= MaxElapsedMs && end <= MaxElapsedMs &&
-            (match.Groups["status"].Value != "answered" || (begin >= 0 && end >= begin));
+            Timing(match.Groups["cpu"]) <= 100 && (answered ? begin >= 0 && end >= begin : end < 0);
+    }
+
+    // A record made here when the child could not make one. The status is a fixed word that trial.mjs accepts.
+    internal static byte[] Record(int reader, long start, int slot, string status, long elapsed)
+    {
+        return Encoding.ASCII.GetBytes("{\"id\":\"trial-" + Decimal(start) + "-" + Decimal(slot) + "\",\"index\":" + Decimal(slot) +
+            ",\"direction\":\"" + Directions[reader] + "\",\"status\":\"" + status + "\",\"elapsedMs\":" +
+            Decimal(Math.Min((long)MaxElapsedMs, Math.Max(0L, elapsed))) + "}\n");
+    }
+
+    static string SlotPath(int slot) { return Path.Combine(Root, "slot-" + Decimal(slot) + ".json"); }
+
+    static void Save(FileStream file, byte[] record)
+    {
+        file.Write(record, 0, record.Length);
+        file.Flush(true);
+    }
+
+    // Record an owned slot that ends before any child starts. Never replace an existing record.
+    static int NotSent(int reader, long start, int slot, string[] ids, string reason, long began, int result)
+    {
+        try
+        {
+            string path = SlotPath(slot);
+            if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return result;
+            using (var file = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                if (Digest.Acl(new RawSecurityDescriptor(file.GetAccessControl().GetSecurityDescriptorBinaryForm(), 0),
+                    ids[reader]) && file.Length == 0) Save(file, Record(reader, start, slot, "not_sent:" + reason, Now() - began));
+            }
+        }
+        catch (Exception) { }
+        return result;
     }
 
     internal static async Task<byte[]> ReadBounded(Stream stream, int limit)
@@ -177,28 +221,46 @@ internal static class ScheduledSend
             long start;
             if (args.Length != 3 || (args[0] != "1" && args[0] != "2") || !TrialStart(args[2], out start)) return result;
             int reader = args[0][0] - '0';
-            int slot = SlotAt(reader, start, Now());
+            long began = Now();
+            int slot = OwnedSlot(reader, start, began);
             if (slot < 0) return 0;
             if (!ReaderProof.ContainChildren()) return 74;
             string[] ids = args[1].Split(',');
-            string credential = Reader.Read(reader, ids, code => result = code);
+            if (SlotAt(reader, start, began) != slot) return NotSent(reader, start, slot, ids, "window_closed", began, 0);
+            string credential;
+            try { credential = Reader.Read(reader, ids, code => result = code); }
+            catch (Exception) { return NotSent(reader, start, slot, ids, "credential_failed", began, result); }
 
             result = 75;
-            string path = Path.Combine(Root, "slot-" + Decimal(slot) + ".json");
+            string path = SlotPath(slot);
             if ((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return result;
             // The protected parent is verified by Reader. Hold this slot exclusively through submission.
             using (var file = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.None))
             {
                 if (!Digest.Acl(new RawSecurityDescriptor(file.GetAccessControl().GetSecurityDescriptorBinaryForm(), 0),
                     ids[reader])) return result;
-                if (file.Length != 0 || SlotAt(reader, start, Now()) != slot) return 0;
+                if (file.Length != 0) return 0;
+                if (SlotAt(reader, start, Now()) != slot)
+                {
+                    Save(file, Record(reader, start, slot, "not_sent:window_closed", Now() - began));
+                    return 0;
+                }
 
                 result = 76;
-                byte[] output = Run(reader, start, credential);
+                byte[] output;
+                try
+                {
+                    output = Run(reader, start, credential);
+                    if (output.Length != 0 && !Receipt(output, reader, start, slot)) throw new InvalidOperationException();
+                }
+                catch (Exception)
+                {
+                    // The question may have left, so this can never be recorded as not sent.
+                    Save(file, Record(reader, start, slot, "unresolved:unconfirmed", Now() - began));
+                    return result;
+                }
                 if (output.Length == 0) return 0;
-                if (!Receipt(output, reader, start, slot)) return result;
-                file.Write(output, 0, output.Length);
-                file.Flush(true);
+                Save(file, output);
             }
             return 0;
         }

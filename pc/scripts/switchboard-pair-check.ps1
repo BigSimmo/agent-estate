@@ -26,32 +26,60 @@ function New-TrialPairEvidenceAcl {
     $acl
 }
 
+# Each start time has its own evidence directory and can never be used twice.
+function Get-TrialPairRun([long]$Epoch) { "$TrialRoot\preflight-$Epoch" }
+
+function New-TrialPairRun([long]$Epoch) {
+    $run = Get-TrialPairRun $Epoch
+    if (Test-Path -LiteralPath $run) { throw 'Preflight already attempted' }
+    $acl = New-TrialAcl 'S-1-5-19' -Directory
+    $acl.PurgeAccessRules([Security.Principal.SecurityIdentifier]::new('S-1-5-19'))
+    $null = [IO.Directory]::CreateDirectory($run,$acl)
+    Assert-SessionReleaseObject $run $acl -Directory
+}
+
+function Get-LastTrialPairEpoch {
+    $names = @(Get-ChildItem -LiteralPath $TrialRoot -Directory -Force -ErrorAction Stop |
+        Where-Object { $_.Name -cmatch '\Apreflight-[1-9][0-9]{12}\z' } | ForEach-Object { [long]$_.Name.Substring(10) } | Sort-Object)
+    if ($names.Count) { return $names[-1] }
+    0L
+}
+
 function Assert-TrialPairRelease([string[]]$Ids) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $desktop = $me.User.Value } finally { $me.Dispose() }
     $senderAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2])
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) 'E9F9F54721268825D2D87CC6B069ED1AD758E66EB0EA38B0BFDA449A85C5A8AD'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl '97EC63A6EAADFCE8DC083DFD921C12EA603BDE7393819567F2BD0BE0187957DE'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl @($Ids[1],$Ids[2],$desktop)) '641AAA6DBF0BDEC9D1BF0EB6F43E72142347A5AD1F2BDCA202747B6CCDF34812'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) 'C09E1A11EABE3773CB018F48BD7652A3BCC8818457A66741D53CD921CE5138B0'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl '1F4890C9164B0236C42BC348FBB0C83451B84F8E91D4DC60BE137784F6195498'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl @($Ids[1],$Ids[2],$desktop)) 'FCA08242B049932A73269A73F4699EB44DE8B08B918EB6817C8EF8D90FEF292E'
 }
 
-function Read-TrialPairEpoch([switch]$Reply) {
-    $marker = "$TrialRoot\preflight-attempt.marker"
+function Read-TrialPairEpoch([long]$Epoch,[switch]$Reply) {
+    $marker = "$(Get-TrialPairRun $Epoch)\attempt.marker"
     if ($Reply) {
-        $marker = "$TrialRoot\preflight-reply.marker"
+        $marker = "$(Get-TrialPairRun $Epoch)\reply.marker"
         if (!(Test-Path -LiteralPath $marker)) { return 0L }
     }
     Assert-SessionReleaseObject $marker (New-TrialPairEvidenceAcl)
-    $epoch = [IO.File]::ReadAllText($marker,[Text.Encoding]::ASCII)
-    if ($epoch -cnotmatch '\A[1-9][0-9]{12}\z') { throw 'Invalid preflight recovery marker' }
-    [long]$epoch
+    $recorded = [IO.File]::ReadAllText($marker,[Text.Encoding]::ASCII)
+    if ($recorded -cnotmatch '\A[1-9][0-9]{12}\z' -or (!$Reply -and [long]$recorded -ne $Epoch)) { throw 'Invalid preflight recovery marker' }
+    [long]$recorded
 }
 
-function Restore-TrialPairCheck([string[]]$Ids) {
+function Restore-TrialPairCheck([string[]]$Ids,[long]$Epoch=0) {
     $ErrorActionPreference = 'Stop'
-    Assert-PermitScope $Ids
-    $plan = New-TrialPairPlan $Ids (Read-TrialPairEpoch) (Read-TrialPairEpoch -Reply)
+    # Disable by name before reading anything that could be missing or torn.
     $failures = 0
+    try { Disable-TrialNamedTasks } catch { $failures++ }
+    Assert-PermitScope $Ids
+    if (!$Epoch) { $Epoch = Get-LastTrialPairEpoch }
+    if (!$Epoch) {
+        if ($failures) { throw 'Pair preflight rollback not verified' }
+        Assert-ReaderSetup $Ids
+        return
+    }
+    try { $plan = New-TrialPairPlan $Ids (Read-TrialPairEpoch $Epoch) (Read-TrialPairEpoch $Epoch -Reply) }
+    catch { throw 'Pair preflight rollback not verified' }
     foreach ($n in 2,1,0) {
         try {
             $task = Get-OwnedTrialTask $plan.Tasks[$n] $Ids
@@ -139,7 +167,8 @@ function Test-TrialPairAnswer([string]$Receipt,[int]$Slot,[long]$Epoch) {
     $direction = @('openclaw-cloud->hermes-local','hermes-local->openclaw-cloud')[$Slot]
     $number = '([0-9]{1,6})'
     $pattern = '\A\{"id":"trial-' + $Epoch + '-' + $Slot + '","index":' + $Slot + ',"direction":"' + $direction +
-        '","status":"answered","elapsedMs":' + $number + ',"startMs":' + $number + ',"endMs":' + $number + '\}\n\z'
+        '","status":"answered","elapsedMs":' + $number + ',"spawned_ms":' + $number + ',"answered_ms":' + $number +
+        '(?:,"cpu_pct":(?:100|[0-9]{1,2}))?(?:,"free_mb":[0-9]{1,9})?\}\n\z'
     if ($Receipt -cnotmatch $pattern) { return $false }
     return [int]$Matches[1] -le 110000 -and [int]$Matches[2] -le [int]$Matches[3] -and [int]$Matches[3] -le 110000
 }
@@ -163,19 +192,37 @@ function Open-TrialPairAnswer([string[]]$Ids,[int]$Slot,[long]$Epoch) {
 
 function Save-TrialPairAnswers([string[]]$Ids,$Plan) {
     $acl = New-TrialPairEvidenceAcl
+    $run = Get-TrialPairRun $Plan.Epochs[0]
     $held = @()
     try {
         foreach ($slot in 0,1) {
-            if (Test-Path -LiteralPath "$TrialRoot\preflight-slot-$slot.json") { throw 'Preflight evidence already exists' }
+            if (Test-Path -LiteralPath "$run\slot-$slot.json") { throw 'Preflight evidence already exists' }
             $held += Open-TrialPairAnswer $Ids $slot $Plan.Epochs[$slot]
         }
         foreach ($slot in 0,1) {
-            $target = "$TrialRoot\preflight-slot-$slot.json"
+            $target = "$run\slot-$slot.json"
             [IO.File]::Move("$TrialRoot\slot-$slot.json",$target)
             Set-Acl -LiteralPath $target -AclObject $acl -ErrorAction Stop
             Assert-SessionReleaseObject $target $acl
         }
     } finally { foreach ($file in $held) { $file.Dispose() } }
+}
+
+# Move this attempt's own records aside, so that a new start time finds empty slots.
+function Save-TrialPairFailure([string[]]$Ids,[long]$Epoch=0) {
+    if (!$Epoch) { $Epoch = Get-LastTrialPairEpoch }
+    if (!$Epoch) { return }
+    $plan = New-TrialPairPlan $Ids $Epoch (Read-TrialPairEpoch $Epoch -Reply)
+    foreach ($slot in 0,1) {
+        $source = "$TrialRoot\slot-$slot.json"
+        if (!(Test-Path -LiteralPath $source) -or (Get-Item -Force -LiteralPath $source).Length -eq 0) { continue }
+        Assert-CheckAcl $source (Get-CheckAcl $Ids[2 - $slot])
+        $id = '{"id":"trial-' + $plan.Epochs[$slot] + '-' + $slot + '",'
+        if (![IO.File]::ReadAllText($source,[Text.Encoding]::ASCII).StartsWith($id,[StringComparison]::Ordinal)) { continue }
+        $target = "$(Get-TrialPairRun $Epoch)\failed-slot-$slot.json"
+        [IO.File]::Move($source,$target)
+        Set-Acl -LiteralPath $target -AclObject (New-TrialPairEvidenceAcl) -ErrorAction Stop
+    }
 }
 
 function Set-TrialPairAction($TaskPlan,[string[]]$Ids) {
@@ -197,11 +244,7 @@ function Invoke-TrialPairCheck([string[]]$Ids,[long]$StartMs=0) {
     Assert-ReaderSetup $Ids
     Assert-OwnerStopClear
     Assert-TrialPairRelease $Ids
-    $marker = "$TrialRoot\preflight-attempt.marker"
-    $replyMarker = "$TrialRoot\preflight-reply.marker"
-    if ((Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath $replyMarker)) { throw 'Preflight already attempted' }
     foreach ($slot in 0,1) {
-        if (Test-Path -LiteralPath "$TrialRoot\preflight-slot-$slot.json") { throw 'Preflight evidence already exists' }
         Assert-EmptyTrialSlot "$TrialRoot\slot-$slot.json" (Get-CheckAcl $Ids[2 - $slot])
     }
     $open = [DateTimeOffset]::FromUnixTimeSeconds([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 180)
@@ -211,13 +254,17 @@ function Invoke-TrialPairCheck([string[]]$Ids,[long]$StartMs=0) {
         if ($remaining -lt 60 -or $remaining -gt 300 -or $StartMs % 1000) { throw 'Invalid preflight opening' }
     }
     $epoch = $open.ToUnixTimeMilliseconds()
+    $run = Get-TrialPairRun $epoch
+    if (Test-Path -LiteralPath $run) { throw 'Preflight already attempted' }
     $plan = New-TrialPairPlan $Ids $epoch
     foreach ($n in 0..2) {
         $task = Get-OwnedTrialTask $plan.Tasks[$n] $Ids
         if ($task.State -ne 'Disabled' -or !(Test-CurrentAction $task $n $Ids)) { throw 'Expected disabled diagnostics' }
     }
     $culture = [Globalization.CultureInfo]::InvariantCulture
-    New-ReaderFile $marker (New-TrialPairEvidenceAcl) ([Text.Encoding]::ASCII.GetBytes($epoch.ToString($culture)))
+    New-TrialPairRun $epoch
+    New-ReaderFile "$run\attempt.marker" (New-TrialPairEvidenceAcl) ([Text.Encoding]::ASCII.GetBytes($epoch.ToString($culture)))
+    $passed = $false
     try {
         foreach ($n in 0,2) { Set-TrialPairAction $plan.Tasks[$n] $Ids }
         $null = Enable-TrialPairTask $plan.Tasks[0] $Ids $open
@@ -228,7 +275,7 @@ function Invoke-TrialPairCheck([string[]]$Ids,[long]$StartMs=0) {
                 $next = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+30)*1000L
                 $reply = [Math]::Max([long]($epoch+90000),[long]$next)
                 $plan = New-TrialPairPlan $Ids $epoch $reply
-                New-ReaderFile $replyMarker (New-TrialPairEvidenceAcl) ([Text.Encoding]::ASCII.GetBytes($reply.ToString($culture)))
+                New-ReaderFile "$run\reply.marker" (New-TrialPairEvidenceAcl) ([Text.Encoding]::ASCII.GetBytes($reply.ToString($culture)))
                 Set-TrialPairAction $plan.Tasks[1] $Ids
             }
             Assert-PairGuard $plan $Ids
@@ -237,6 +284,10 @@ function Invoke-TrialPairCheck([string[]]$Ids,[long]$StartMs=0) {
             $verified = Open-TrialPairAnswer $Ids $slot $plan.Epochs[$slot]
             $verified.Dispose()
         }
-    } finally { Restore-TrialPairCheck $Ids }
+        $passed = $true
+    } finally {
+        Restore-TrialPairCheck $Ids $epoch
+        if (!$passed) { try { Save-TrialPairFailure $Ids $epoch } catch { Write-Warning 'Run RestorePair to clear the failed slots.' } }
+    }
     Save-TrialPairAnswers $Ids $plan
 }

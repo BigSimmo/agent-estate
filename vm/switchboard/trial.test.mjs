@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { makeAsk, runTrial, trialSlot } from './trial.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { makeAsk, reconcile, runTrial, slotRecord, trialSlot, validRecord } from './trial.mjs';
 
 const cloud = 'openclaw-cloud';
 const pc = 'hermes-local';
@@ -18,7 +23,7 @@ test('standalone trial budget covers two 50s exchange waits and retries a lost r
     ask:async args => {
       ids.push(args.request_id);
       if (ids.length === 1) throw new TypeError('connection interrupted');
-      return {request_id:args.request_id, status:'answered', by:pc, level:'A', answer:'synthetic',startMs:2,endMs:4};
+      return {request_id:args.request_id, status:'answered', by:pc, level:'A', answer:'synthetic 14',startMs:2,endMs:4};
     },
   });
   assert.equal(result.status,'answered');
@@ -76,7 +81,7 @@ test('resumes with exactly the same arguments and emits only allowed fields', as
       return calls.length === 1
         ? { request_id: args.request_id, status: 'waiting' }
         : { request_id: args.request_id, status: 'answered', by: pc, level: 'A',
-            startMs: 22, endMs: 100, answer: 'discard me', reason: 'discard me too' };
+            startMs: 22, endMs: 100, answer: 'discard me: 14', reason: 'discard me too' };
     },
   });
   assert.equal(calls.length, 2);
@@ -145,5 +150,104 @@ test('no bearer sent over unverified TLS', async () => {
   } finally {
     if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  }
+});
+
+test('an answer counts only when it holds the correct sum', async () => {
+  const options = { enabled: true, role: cloud, startMs, now: clock, stopped: () => false };
+  for (const [answer, status] of [
+    ['There are 14 blocks.', 'answered'], ['11 + 3 = 14', 'answered'], ['**14**', 'answered'],
+    ['11 blue and 3 green', 'answered_wrong'], ['140', 'answered_wrong'], ['1.14', 'answered_wrong'],
+    ['I cannot tell.', 'answered_wrong'],
+  ]) {
+    const result = await runTrial({ ...options, ask: async args => ({
+      request_id: args.request_id, status: 'answered', by: pc, level: 'A', startMs: 1, endMs: 3, answer,
+    }) });
+    assert.equal(result.status, status, answer);
+    const record = slotRecord(result);
+    assert.deepEqual([record.status, record.spawned_ms, record.answered_ms], [status, 1, 3]);
+    assert.ok(validRecord(record, 0, startMs));
+  }
+});
+
+test('records the exchange reason from its fixed list and never free text', async () => {
+  const options = { enabled: true, role: cloud, startMs, now: clock, stopped: () => false };
+  for (const [receipt, status] of [
+    [{ status: 'unresolved', reason: 'host full', startMs: 4 }, 'unresolved:host_full'],
+    [{ status: 'unresolved', reason: 'private text' }, 'unresolved:unlisted'],
+    [{ status: 'cancelled', reason: 'host stopped' }, 'unresolved:host_stopped'],
+    [{ status: 'cancelled' }, 'unresolved:cancelled'],
+    [{ refused: 'Switchboard is off' }, 'unresolved:switchboard_is_off'],
+    [{ refused: { text: 'private' } }, 'unresolved:unlisted'],
+    [null, 'unresolved:unconfirmed'],
+  ]) {
+    const record = slotRecord(await runTrial({
+      ...options, ask: async args => receipt && { request_id: args.request_id, ...receipt },
+    }));
+    assert.equal(record.status, status);
+    assert.equal(record.answered_ms, undefined);
+    assert.ok(validRecord(record, 0, startMs));
+  }
+  const refusals = [
+    [new Response('{"error":"disabled"}', { status: 503 }), 'disabled'],
+    [new Response('not json', { status: 502 }), undefined],
+    [Response.json({ jsonrpc: '2.0', id: 'x', result: { isError: true, structuredContent: { error: 'rate limited' } } }), 'rate limited'],
+  ];
+  for (const [response, refused] of refusals) {
+    const ask = makeAsk('a'.repeat(43), async () => response);
+    assert.deepEqual(await ask({ request_id: 'x' }, AbortSignal.timeout(1000)), { refused });
+  }
+});
+
+test('a slot blocked before its first ask is not sent, a slot blocked later is unresolved', async () => {
+  const options = { enabled: true, role: cloud, startMs, now: clock, pause: async () => {} };
+  for (const [stopped, status] of [
+    [() => true, 'not_sent:stopped'], [() => undefined, 'not_sent:stop_unreadable'],
+    [() => { throw Error('private'); }, 'not_sent:stop_unreadable'], [() => 'window_closed', 'not_sent:window_closed'],
+  ]) assert.equal(slotRecord(await runTrial({ ...options, stopped, ask: assert.fail })).status, status);
+  let calls = 0;
+  const later = await runTrial({ ...options, stopped: () => calls > 0,
+    ask: async args => { calls++; return { request_id: args.request_id, status: 'waiting' }; } });
+  assert.equal(slotRecord(later).status, 'unresolved:still_waiting');
+});
+
+const synthetic = (index, status = 'answered') => JSON.stringify(slotRecord({
+  id: `trial-${startMs}-${index}`, index, direction: index % 2 ? `${pc}->${cloud}` : `${cloud}->${pc}`,
+  status, elapsedMs: 9, startMs: 2, endMs: 5, load: { cpu_pct: 97, free_mb: 2048 },
+})) + '\n';
+
+test('reconcile accounts for all fifty slots and fails on missing, invalid or doubled records', () => {
+  const files = Array.from({ length: 50 }, (_, index) => synthetic(index));
+  const full = reconcile(files, startMs);
+  assert.deepEqual([full.complete, full.answered, full.slots.length], [true, 50, 50]);
+  assert.equal(full.slots[3].cpu_pct, 97);
+
+  files[0] = undefined;
+  files[1] = '';
+  files[2] = synthetic(2) + synthetic(2);
+  files[3] = synthetic(5);
+  files[4] = synthetic(4, 'answered_wrong');
+  files[5] = synthetic(5).replace('"answered"', '"not_sent:stopped"').replace(',"answered_ms":5', '');
+  files[6] = synthetic(6).replace('"answered"', '"unresolved:made_up"');
+  files[7] = synthetic(7).replace('}', ',"text":"x"}');
+  const report = reconcile(files, startMs);
+  assert.deepEqual([report.missing, report.invalid, report.complete], [[0, 1], [2, 3, 6, 7], false]);
+  assert.deepEqual([report.answered, report.answered_wrong, report.not_sent], [42, 1, { stopped: 1 }]);
+  assert.equal(reconcile([], startMs).missing.length, 50);
+});
+
+test('reconcile CLI exits 3 while any slot has no record', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'switchboard-slots-'));
+  const run = () => spawnSync(process.execPath, [fileURLToPath(new URL('./trial.mjs', import.meta.url)),
+    '--reconcile', directory, '--start-ms', String(startMs)], { encoding: 'utf8', timeout: 10_000 });
+  try {
+    for (let index = 0; index < 49; index++) writeFileSync(join(directory, `slot-${index}.json`), synthetic(index));
+    const short = run();
+    assert.equal(short.status, 3);
+    assert.deepEqual(JSON.parse(short.stdout).missing, [49]);
+    writeFileSync(join(directory, 'slot-49.json'), synthetic(49));
+    assert.equal(run().status, 0);
+  } finally {
+    rmSync(directory, { recursive: true });
   }
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { bridgeDial, runRelay } from './pc-pipe.mjs';
+import { bridgeDial, createBackoff, runRelay } from './pc-pipe.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const within = { timeout: 3000 };
@@ -155,4 +155,138 @@ test('relay rejects framing and backpressure failures while abort stays clean', 
     assert.equal(gateway.readyState, 3);
     assert.equal(input.destroyed, true);
   }
+});
+
+test('backoff is jittered, doubles from 1 s to 30 s and resets only after a stable line', () => {
+  let time = 0;
+  const top = createBackoff({ random: () => 1, now: () => time });
+  assert.deepEqual(Array.from({ length: 7 }, () => top.delay()), [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  top.up();
+  time += 1000;
+  assert.equal(top.delay(), 30000);
+  top.up();
+  time += 30_000;
+  assert.equal(top.delay(), 1000);
+  assert.equal(createBackoff({ random: () => 0 }).delay(), 500);
+});
+
+function pair(t, dial) {
+  const toDesktop = new PassThrough();
+  const toRelay = new PassThrough();
+  const ends = [];
+  const controller = new AbortController();
+  const open = bridgeDial(toDesktop, toRelay, () => ends.push('failed'), () => ends.push('ended'));
+  const relay = runRelay(toRelay, toDesktop, dial, controller.signal);
+  relay.catch(() => {});
+  t.after(() => controller.abort());
+  return { open, relay, ends };
+}
+const closed = socket => new Promise(resolve => socket.addEventListener('close', resolve, { once: true }));
+
+test('a lost line is announced and redialled through the same pipe; late frames never cross lines', within, async t => {
+  const gateways = [];
+  const { open, ends } = pair(t, async ({ version }) => {
+    assert.equal(version, 1);
+    gateways.push(new Socket());
+    return gateways.at(-1);
+  });
+  const first = await open({ version: 1 });
+  const lost = closed(first);
+  // 4001 'replaced' is an ordinary loss. The relay waits to be asked, so it cannot fight the new line.
+  gateways[0].dispatchEvent(new Event('close'));
+  first.send('{"late":1}');
+  await lost;
+  await turn();
+  assert.equal(gateways.length, 1);
+  const second = await open({ version: 1 });
+  first.send('{"late":2}');
+  second.send('{"report":2}');
+  await turn();
+  assert.deepEqual(gateways[0].sent, []);
+  assert.deepEqual(gateways[1].sent, ['{"report":2}']);
+  const messages = [];
+  second.addEventListener('message', event => messages.push(event.data));
+  gateways[0].frame('{"stale":true}');
+  gateways[1].frame('{"fresh":true}');
+  await turn();
+  assert.deepEqual(messages, ['{"fresh":true}']);
+  assert.deepEqual(ends, []);
+});
+
+test('a desktop drop closes only the gateway line and the next dial opens another', within, async t => {
+  const gateways = [];
+  const { open, ends } = pair(t, async () => { gateways.push(new Socket()); return gateways.at(-1); });
+  const first = await open({ version: 1 });
+  first.addEventListener('message', () => assert.fail('dropped line delivered a frame'));
+  first.drop();
+  gateways[0].frame('{"late":true}');
+  await turn();
+  assert.equal(gateways[0].readyState, 3);
+  assert.equal(gateways.length, 1);
+  assert.equal((await open({ version: 1 })).readyState, 1);
+  assert.equal(gateways.length, 2);
+  assert.deepEqual(ends, []);
+});
+
+test('a failed redial reports down, an abandoned one is superseded, and a refusal ends the session', within, async t => {
+  const gateway = new Socket();
+  const results = [gateway, Object.assign(Error('x'), { transient: true }), null, new Socket(), Object.assign(Error('x'), { refused: 'auth' })];
+  const signals = [];
+  const { open, relay, ends } = pair(t, ({ signal }) => {
+    signals.push(signal);
+    const next = results.shift();
+    if (next === null) return new Promise(() => {});
+    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+  });
+  const first = await open({ version: 1 });
+  gateway.close();
+  await closed(first);
+  await assert.rejects(open({ version: 1 }), /before READY/);
+  const abandoned = new AbortController();
+  const waiting = open({ version: 1, signal: abandoned.signal });
+  await turn();
+  abandoned.abort();
+  await assert.rejects(waiting, /aborted/);
+  const live = await open({ version: 1 });
+  assert.equal(signals[2].aborted, true);
+  live.drop();
+  const refusal = assert.rejects(relay, { message: 'Relay session refused: auth', refused: 'auth' });
+  await assert.rejects(open({ version: 1 }));
+  await refusal;
+  assert.equal(ends.at(-1), 'ended');
+});
+
+test('the relay itself retries a transient failure before its first line', within, async t => {
+  let dials = 0;
+  const { open } = pair(t, async () => {
+    if (++dials === 1) throw Object.assign(Error('x'), { transient: true });
+    return new Socket();
+  });
+  assert.equal((await open({ version: 1 })).readyState, 1);
+  assert.equal(dials, 2);
+});
+
+test('an abandoned desktop dial tells the relay to drop its late line', within, async t => {
+  const gateways = [];
+  let connect;
+  const { open, ends } = pair(t, () => {
+    gateways.push(new Socket());
+    if (gateways.length > 1) return Promise.resolve(gateways.at(-1));
+    return new Promise(resolve => { connect = () => resolve(gateways[0]); });
+  });
+  const abandoned = new AbortController();
+  const waiting = open({ version: 1, signal: abandoned.signal });
+  await turn();
+  abandoned.abort();
+  await assert.rejects(waiting, /aborted/);
+  await turn();
+  connect();
+  await turn();
+  assert.equal(gateways[0].readyState, 3);
+  assert.equal(gateways.length, 1);
+  const live = await open({ version: 1 });
+  live.send('{"fresh":true}');
+  await turn();
+  assert.deepEqual(gateways[1].sent, ['{"fresh":true}']);
+  assert.deepEqual(ends, []);
 });

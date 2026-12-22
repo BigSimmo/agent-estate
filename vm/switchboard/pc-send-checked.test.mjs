@@ -31,14 +31,14 @@ test('both sender identities use the exact checker command before reading or sen
         return async request => {
           assert.equal(commands.length, 4);
           return { request_id: request.request_id, by: request.to, level: 'A', status: 'answered',
-            startMs: 5, endMs: 10, answer: 'synthetic private answer' };
+            startMs: 5, endMs: 10, answer: `synthetic private answer ${14 + 2 * slot}` };
         };
       },
     });
     assert.deepEqual(JSON.parse(line), {
       id: `trial-${start}-${slot}`, index: slot,
       direction: reader === '1' ? 'hermes-local->openclaw-cloud' : 'openclaw-cloud->hermes-local',
-      status: 'answered', elapsedMs: 0, startMs: 5, endMs: 10,
+      status: 'answered', elapsedMs: 0, spawned_ms: 5, answered_ms: 10,
     });
     assert.deepEqual(commands, Array.from({ length: 4 }, () => [root + '\\SwitchboardGuard.exe', ['query', reader], {
       cwd: root, windowsHide: true, shell: false, stdio: 'ignore', timeout: 6_000,
@@ -57,7 +57,7 @@ test('a guard failure before a retry prevents another send', { timeout: 3000 }, 
       return { request_id: request.request_id, status: 'waiting' };
     },
   });
-  assert.equal(JSON.parse(line).status, 'unconfirmed');
+  assert.equal(JSON.parse(line).status, 'unresolved:still_waiting');
   assert.equal(checks, 5);
   assert.equal(sends, 1);
 });
@@ -66,9 +66,9 @@ test('a denied guard does not read stdin, and the original strict validation sti
   let didRead = false, clients = 0;
   const deniedInput = new Readable({ read() { didRead = true; this.push(null); } });
   const settings = { loadSender, now: () => start, makeClient() { clients++; } };
-  assert.equal(await runCheckedSender(['2', String(start)], deniedInput, {
+  assert.equal(JSON.parse(await runCheckedSender(['2', String(start)], deniedInput, {
     ...settings, launch: () => ({ status: null }),
-  }), null);
+  })).status, 'not_sent:stopped');
   assert.equal(didRead, false);
   const allowed = { ...settings, launch: () => ({ status: 0 }) };
   await assert.rejects(runCheckedSender(['2', String(start), 'extra'], input(), allowed), /Invalid schedule/);

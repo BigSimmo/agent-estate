@@ -28,6 +28,7 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
   await mf.ready
   const up = new PassThrough(), down = new PassThrough()
   const wakes = []
+  const lines = []
   let ready = false, leaked = false
   const relay = runSession('relay', up, down, {
     makeRelayDial: token => async ({ version }) => {
@@ -35,16 +36,16 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
         headers: { Upgrade:'websocket', Authorization:'Bearer ' + token },
       })
       res.webSocket.accept()
+      lines.push(res.webSocket)
       res.webSocket.addEventListener('message', e => wakes.push(JSON.parse(e.data).agent))
       return res.webSocket
     },
   })
   up.write(Buffer.from(tokens.pc + '\n'))
   const desktop = runSession('desktop', down, up, {
-    startDesktop: async (open, { onDisconnect }) => runLine({
+    startDesktop: async open => runLine({
       agents, maxRuns:1, stopped:()=>false, loaded:()=>false, safe:()=>true,
       dial: async options => {
-        options.signal.addEventListener('abort', onDisconnect, { once:true })
         const socket = await open(options)
         ready = true
         return socket
@@ -68,11 +69,23 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
       })
     for (let count = 0; count < 2; count++) {
       const result = JSON.parse(await send())
-      assert.equal(result.status,'answered')
+      // The stub's constant text is not the sum, so a delivered answer is still a wrong one.
+      assert.equal(result.status,'answered_wrong')
       assert.equal(result.index,index)
       assert.equal(Object.hasOwn(result,'answer'),false)
     }
   }
-  assert.deepEqual(wakes,agents.toReversed())
+  // Cut the line. The same session redials and answers the next slot.
+  lines[0].close(1000, 'bench cut')
+  for (let n = 0; lines.length === 1 && n < 200; n++) await delay(25)
+  assert.equal(lines.length, 2)
+  await delay(200)
+  const third = JSON.parse(await runScheduledSender(['2',String(start)],
+    Readable.from([Buffer.from(tokens[agents[0]] + '\n')]), {
+      now: () => start + 2 * 3456000, stopped:()=>false,
+      makeClient: key => makeAsk(key, (url, opts) => mf.dispatchFetch(url, opts)),
+    }))
+  assert.equal(third.status,'answered_wrong')
+  assert.deepEqual(wakes,[...agents.toReversed(), agents[1]])
   assert.equal(leaked,false)
 })

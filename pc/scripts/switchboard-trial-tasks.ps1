@@ -78,6 +78,28 @@ function Get-OwnedTrialTask($Plan,[string[]]$Ids) {
     $task
 }
 
+# Safe first step of every restore. It needs no plan, marker or reader identity.
+function Disable-TrialNamedTasks {
+    $failures=0
+    foreach ($name in $TrialNames[2],$TrialNames[1],$TrialNames[0]) {
+        try {
+            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+            $active=$task.State -in 'Running','Queued'
+            Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
+            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+            if ($active -or $task.State -in 'Running','Queued') { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }
+            # A stopped instance can take a moment to end.
+            foreach ($wait in 1..20) {
+                $state=(Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop).State
+                if ($state -eq 'Disabled') { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if ($state -ne 'Disabled') { throw 'Unverified task disable' }
+        } catch { $failures++ }
+    }
+    if ($failures) { throw 'Trial rollback not verified' }
+}
+
 function Restore-TrialTasks([string[]]$Ids,[long]$StartMs) {
     Assert-ReaderAdmin
     $expected=@(Get-TrialSids)
@@ -147,4 +169,46 @@ function Register-TrialTasks([string[]]$Ids,[long]$StartMs) {
         Restore-TrialTasks $Ids $StartMs
         throw
     }
+}
+
+# Mains power only. The file holds the scheme and its previous standby seconds until they are restored.
+function Get-TrialStandby([string]$Scheme) {
+    $text=& 'C:\Windows\System32\powercfg.exe' /query $Scheme SUB_SLEEP STANDBYIDLE | Out-String
+    if ($LASTEXITCODE -or $text -notmatch 'Current AC Power Setting Index:\s*0x([0-9a-f]{8})') { throw 'Cannot read the standby setting' }
+    [Convert]::ToUInt32($Matches[1],16)
+}
+
+function Get-TrialPowerScheme {
+    $text=& 'C:\Windows\System32\powercfg.exe' /getactivescheme | Out-String
+    if ($LASTEXITCODE -or $text -notmatch '([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})') { throw 'Cannot read the power scheme' }
+    $Matches[1]
+}
+
+function Set-TrialStandby([string]$Scheme,[uint32]$Seconds) {
+    & 'C:\Windows\System32\powercfg.exe' /setacvalueindex $Scheme SUB_SLEEP STANDBYIDLE $Seconds | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot change the standby setting' }
+    # A changed value applies when its scheme is made active again. Never switch to another scheme.
+    if ((Get-TrialPowerScheme) -eq $Scheme) {
+        & 'C:\Windows\System32\powercfg.exe' /setactive $Scheme | Out-Null
+        if ($LASTEXITCODE) { throw 'Cannot apply the standby setting' }
+    }
+    if ((Get-TrialStandby $Scheme) -ne $Seconds) { throw 'Unverified standby setting' }
+}
+
+function Suspend-TrialStandby($Acl) {
+    $file="$TrialRoot\trial-power.txt"
+    if (Test-Path -LiteralPath $file) { throw 'An earlier standby setting has not been restored' }
+    $scheme=Get-TrialPowerScheme
+    $seconds=Get-TrialStandby $scheme
+    New-ReaderFile $file $Acl ([Text.Encoding]::ASCII.GetBytes("$scheme $seconds"))
+    Set-TrialStandby $scheme 0
+}
+
+function Restore-TrialStandby {
+    $file="$TrialRoot\trial-power.txt"
+    if (!(Test-Path -LiteralPath $file)) { return }
+    Assert-TrialPath $file
+    if ([IO.File]::ReadAllText($file,[Text.Encoding]::ASCII) -cnotmatch '\A([0-9a-f-]{36}) ([0-9]{1,10})\z') { throw 'Invalid saved standby setting' }
+    Set-TrialStandby $Matches[1] ([uint32]$Matches[2])
+    Remove-Item -LiteralPath $file -ErrorAction Stop
 }

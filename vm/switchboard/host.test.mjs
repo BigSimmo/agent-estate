@@ -264,3 +264,77 @@ test('T3, T10, T12, T21: announce v1, back off on refusal, reconnect and ignore 
   line.close()
   assert.ok(sockets[1].closed)
 })
+
+test('a run that started and then failed is not reported as never started', t => {
+  for (const [code, spawned, reason] of [[1, true, 'host unavailable'], [78, true, 'host unavailable'], [1, false, 'did not start']]) {
+    const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+    const host = bench(t, { start: () => child })
+    host.receive(question())
+    if (spawned) child.emit('spawn')
+    child.emit('close', code)
+    assert.equal(host.reports.at(-1).reason, reason)
+  }
+})
+
+test('run records hold load, sizes and separate spawn and answer times, never text', async t => {
+  const records = []
+  const { receive, reports } = bench(t, { onRecord: entry => records.push(entry), load: () => ({ cpu_pct: 42, free_mb: 3000 }) })
+  const frame = question()
+  receive(frame)
+  await until(() => records.length === 1)
+  const { elapsed_ms, spawned_ms, answered_ms, ...rest } = records[0]
+  assert.deepEqual(rest, { id: frame.id, agent: 'bob', question_chars: frame.text.length, status: 'answered', reason: undefined,
+    answer_chars: 12, cpu_pct: 42, free_mb: 3000 })
+  assert.ok(spawned_ms <= answered_ms && answered_ms <= elapsed_ms)
+  assert.ok(reports.every(report => !Object.hasOwn(report, 'cpu_pct')))
+  const full = bench(t, { onRecord: entry => records.push(entry), loaded: () => true, load: () => ({ cpu_pct: 99, free_mb: 3000 }) })
+  full.receive(question())
+  assert.deepEqual([records[1].reason, records[1].cpu_pct], ['host full', 99])
+})
+
+test('an unreadable stop refuses work and ends the run but keeps the line, and a release needs no redial', async t => {
+  const socket = new Socket()
+  let dials = 0, readable = false
+  const line = runLine({ ...config, stopped() { if (!readable) throw Error('unreadable'); return false },
+    dial: async () => { dials++; return socket } })
+  t.after(() => line.close())
+  await until(() => dials === 1)
+  await wait(20)
+  socket.message(question())
+  assert.deepEqual([socket.frames[0].status, socket.frames[0].reason], ['cancelled', 'stopped'])
+  readable = true
+  socket.message(question())
+  await until(() => socket.frames.at(-1).status === 'started')
+  readable = false
+  await until(() => socket.frames.at(-1).status === 'cancelled')
+  readable = true
+  socket.message(question())
+  await until(() => socket.frames.at(-1).status === 'answered')
+  assert.equal(dials, 1)
+  assert.ok(!socket.closed)
+})
+
+test('T12: an auth or version refusal ends the line once with its reason', async t => {
+  const refused = []
+  let dials = 0
+  const line = runLine({ ...config, onRefused: reason => refused.push(reason),
+    dial: async () => { dials++; throw Object.assign(Error('refused'), { refused: 'version' }) } })
+  t.after(() => line.close())
+  await until(() => refused.length === 1)
+  await wait(1200)
+  assert.deepEqual([refused, dials], [['version'], 1])
+})
+
+test('T3: a stall drops the line and redials without a restart', async t => {
+  let now = 1000
+  const sockets = []
+  const line = runLine({ ...config, now: () => now, dial: async () => { sockets.push(new Socket()); return sockets.at(-1) } })
+  t.after(() => line.close())
+  await until(() => sockets.length === 1)
+  now -= 500
+  await until(() => sockets.length === 2)
+  assert.ok(sockets[0].closed)
+  await wait(20)
+  sockets[1].message(question())
+  await until(() => sockets[1].frames.at(-1)?.status === 'answered')
+})

@@ -36,6 +36,7 @@ export function readRelayToken(input, signal) {
 
 export async function runSession(mode, input, output, {
   makeRelayDial = createRelayDial, startDesktop = startPcLine, onCleanupFailure = () => {},
+  onCleanupRecovered = () => {}, onRecord = () => {},
 } = {}) {
   const controller = new AbortController()
   const { signal } = controller
@@ -58,14 +59,18 @@ export async function runSession(mode, input, output, {
       }
     } else if (mode === 'desktop') {
       let failed = false
-      const dial = bridgeDial(input, output, () => { failed = true; stop() })
+      // Only the end of the pipe ends the session. A lost line is redialled through it.
+      const dial = bridgeDial(input, output, () => { failed = true }, stop)
       const line = await startDesktop(options => {
         pipeStarted = true
         return dial(options)
       }, {
         rules: guardDir,
-        onDisconnect: stop,
-        reportCleanup() { onCleanupFailure(); stop() },
+        // Longer than the relay's own handshake limit.
+        dialTimeoutMs: 20_000,
+        onRecord,
+        reportCleanup: () => onCleanupFailure(),
+        reportRecovered: () => onCleanupRecovered(),
       })
       try {
         if (!signal.aborted) await once(signal, 'abort')
@@ -103,10 +108,20 @@ if (import.meta.main) {
     }
     scrubPcEnv(process.env)
     if (process.argv[2] === 'probe') process.exitCode = await probeDisabled(process.stdin)
-    else await runSession(process.argv[2], process.stdin, process.stdout, {
-      onCleanupFailure() { process.exitCode = 78 },
-    })
-  } catch {
+    else {
+      process.stderr.on('error', () => {})
+      await runSession(process.argv[2], process.stdin, process.stdout, {
+        // 78 stands only while an earlier run's end is still unconfirmed.
+        onCleanupFailure() { process.exitCode = 78 },
+        onCleanupRecovered() { process.exitCode = undefined },
+        onRecord(entry) { process.stderr.write(JSON.stringify(entry) + '\n') },
+      })
+    }
+  } catch (error) {
+    if (error?.refused) {
+      process.stderr.write(`Session refused: ${error.refused}\n`)
+      process.exitCode = 80
+    }
     process.exitCode ||= 1
   }
 }

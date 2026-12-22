@@ -90,7 +90,7 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
     if ($ids.Count -ne 3 -or @($ids | Sort-Object -Unique).Count -ne 3) { throw 'Unexpected trial identities' }
     $root = 'C:\Program Files\SwitchboardTrial'
     $image = "$root\SwitchboardSession.exe"
-    $hash = 'E9F9F54721268825D2D87CC6B069ED1AD758E66EB0EA38B0BFDA449A85C5A8AD'
+    $hash = 'C09E1A11EABE3773CB018F48BD7652A3BCC8818457A66741D53CD921CE5138B0'
     # The desktop can traverse the trial root, whose ACL is checked by the administrator.
     # The image and release working directory grant the desktop explicit access.
     $working = "$root\release1"
@@ -105,7 +105,7 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
             Assert-SessionReleaseObject $image (New-SessionReleaseAcl @($ids[0],$desktop)) $hash
             if ($SuperviseGuard) {
                 $guardImage = "$root\SwitchboardGuard.exe"
-                $guardHash = '641AAA6DBF0BDEC9D1BF0EB6F43E72142347A5AD1F2BDCA202747B6CCDF34812'
+                $guardHash = 'FCA08242B049932A73269A73F4699EB44DE8B08B918EB6817C8EF8D90FEF292E'
                 Assert-TrialPath $guardImage
                 $guardHeld = [IO.File]::Open($guardImage,'Open','Read','Read')
                 Assert-SessionReleaseObject $guardImage (New-SessionReleaseAcl @($ids[1],$ids[2],$desktop)) $guardHash
@@ -130,4 +130,27 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
 
 function Invoke-TrialDesktop {
     Start-TrialDesktop -SuperviseGuard
+}
+
+function Get-TrialDesktopProcess([string]$Name,[string]$Suffix) {
+    Get-CimInstance Win32_Process -Filter "Name='$Name'" -ErrorAction Stop |
+        Where-Object { $_.ExecutablePath -ieq "C:\Program Files\SwitchboardTrial\$Name" -and $_.CommandLine -and
+            $_.CommandLine.TrimEnd().EndsWith($Suffix,[StringComparison]::Ordinal) }
+}
+
+# Stop the relay task first. Its closed pipe lets the desktop end its own run before any forced stop.
+function Stop-TrialDesktop([string[]]$Ids) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count -and $clock.Elapsed.TotalSeconds -lt 30) {
+        Start-Sleep -Milliseconds 500
+    }
+    $forced = $false
+    foreach ($item in @(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop')) {
+        $forced = $true
+        Stop-OwnedTrialProcess (Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue)
+    }
+    foreach ($item in @(Get-TrialDesktopProcess 'SwitchboardGuard.exe' (' desktop ' + ($Ids -join ',')))) {
+        Stop-OwnedTrialProcess (Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue)
+    }
+    if ($forced) { throw 'Forced desktop stop. Remote cancellation unconfirmed.' }
 }

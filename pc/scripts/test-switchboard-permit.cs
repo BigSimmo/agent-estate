@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
@@ -55,6 +57,22 @@ internal static class TestPermit
         Require(Permit.TimedCheck(clock => 77, 1000) == 77);
         Require(Permit.TimedCheck(clock => { throw new IOException(); }, 1000) == 1);
         Require(Permit.TimedCheck(clock => { Thread.Sleep(100); return 0; }, 10) == 1);
-        Console.WriteLine("PASS synthetic permit ACL, identities and decision deadline");
+
+        // A failed check, a disconnect and a brief pipe failure each block one request and keep the guard listening.
+        int turn = 0;
+        var decisions = new List<bool>();
+        Permit.ServeLoop(decide => {
+            turn++;
+            if (turn == 2) throw new IOException();
+            if (turn == 3) throw new TrialPipe.PipeUnavailableException();
+            if (turn > 4) Thread.Sleep(100);
+            decisions.Add(decide());
+        }, clock => { if (turn == 1) throw new IOException(); return 0; }, Stopwatch.StartNew(), 3000);
+        Require(turn > 4 && !decisions[0] && decisions[1]);
+        bool fatal = false;
+        try { Permit.ServeLoop(decide => { throw new Win32Exception(5); }, clock => 0, Stopwatch.StartNew(), 3000); }
+        catch (Win32Exception) { fatal = true; }
+        Require(fatal);
+        Console.WriteLine("PASS synthetic permit ACL, identities, decision deadline and continued service");
     }
 }

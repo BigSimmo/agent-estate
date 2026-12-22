@@ -21,17 +21,18 @@ export function checkedStop(reader, launch = spawnSync) {
 }
 
 export async function runCheckedSender(args, input, {
-  loadSender = loadInstalledSender, launch, now, makeClient,
+  loadSender = loadInstalledSender, launch, now, makeClient, load,
 } = {}) {
   const { runScheduledSender } = await loadSender();
-  return runScheduledSender(args, input, { stopped: checkedStop(args[0], launch), now, makeClient });
+  return runScheduledSender(args, input, { stopped: checkedStop(args[0], launch), now, makeClient, load });
 }
 
 if (import.meta.main) {
   try {
     if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24') throw Error('Unsupported runtime');
     process.stdin.on('error', () => {});
-    const line = await runCheckedSender(process.argv.slice(2), process.stdin);
+    const { sampleLoad, slotLine } = await loadInstalledSender();
+    const line = await slotLine(() => runCheckedSender(process.argv.slice(2), process.stdin, { load: sampleLoad }));
     if (line !== null) {
       process.stdout.on('error', () => {});
       await new Promise((resolve, reject) => {

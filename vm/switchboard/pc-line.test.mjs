@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { randomUUID } from 'node:crypto'
 import { createHost } from './host.mjs'
-import { createDial, createPressure, createRecipes, localStop, takeConnection } from './pc-line.mjs'
+import { channel } from 'node:diagnostics_channel'
+import { CPU_LIMIT, createDial, createPressure, createRecipes, desktopStop, localStop, sampleLoad, takeConnection } from './pc-line.mjs'
+import { senderStop } from './pc-send.mjs'
 
 const pc = {
   USERPROFILE: 'C:\\Users\\Bench', LOCALAPPDATA: 'C:\\Users\\Bench\\AppData\\Local',
@@ -171,6 +173,8 @@ test('PC pressure refuses unknown, stale, bad and hot samples, requires cool hea
   assert.equal(step(2, 90), false)
   assert.equal(step(2, 5), true)
   assert.equal(step(2, 15), true)
+  assert.equal(step(2, 15), false)
+  assert.equal(step(2, 5), true)
   assert.equal(step(2, 90), true)
   assert.equal(step(1.5, 90), false)
   assert.equal(step(0.9, 90), true)
@@ -204,4 +208,194 @@ test('PC stop checks unattended global state, full agent identity and runtime al
   global = undefined
   assert.equal(stopped('openclaw-cloud'), true)
   assert.equal(localStop(() => { throw Error('unreadable') })('hermes-local'), true)
+})
+
+test('desktop and sender share one stop check: a missing state folder is a stop', () => {
+  const env = { LOCALAPPDATA: 'C:\\Bench\\Local' }
+  const clear = () => ({ blocked: false })
+  const paths = []
+  const stopped = desktopStop(env, options => {
+    assert.equal(options.estopPath, 'C:\\Bench\\Local\\hermes\\ESTOP')
+    return { blocked: false }
+  }, options => {
+    assert.equal(options.pauseDir, 'C:\\Bench\\Local\\hermes\\agent-pauses')
+    return { blocked: false }
+  }, value => { paths.push(value); return { isDirectory: () => true } })
+  assert.equal(stopped('hermes-local'), false)
+  assert.ok(paths.includes('C:\\Bench\\Local\\hermes'))
+  const explicit = { HERMES_ESTOP_PATH: 'C:\\State\\ESTOP', HERMES_AGENT_PAUSE_DIR: 'C:\\State\\pauses' }
+  for (const make of [desktopStop, senderStop]) {
+    assert.equal(make(explicit, clear, clear, () => { throw Object.assign(Error('gone'), { code: 'ENOENT' }) })('hermes-local'), true)
+    assert.equal(make(explicit, clear, clear, value => {
+      if (value.endsWith('pauses')) throw Object.assign(Error('gone'), { code: 'ENOENT' })
+      return { isDirectory: () => true }
+    })('hermes-local'), false)
+  }
+  assert.throws(() => desktopStop({}, clear, clear)('hermes-local') || assert.fail('stop skipped'), /stop path/)
+})
+
+test('PC dial reports an auth or version refusal and calls every other failure transient', async () => {
+  const headers = channel('undici:request:headers')
+  const origin = pc.SWITCHBOARD_URL
+  for (const [seen, statusCode, expected] of [[origin, 401, 'auth'], [origin, 426, 'version'], [origin, 403], [origin, 503], [origin, 409],
+    ['https://other.invalid', 401], [origin, undefined]]) {
+    class Socket extends EventTarget {
+      constructor() {
+        super()
+        queueMicrotask(() => {
+          headers.publish({ request: { origin: seen, path: '/line?version=1' }, response: { statusCode } })
+          this.dispatchEvent(new Event('error'))
+        })
+      }
+      close() {}
+    }
+    await assert.rejects(createDial(pc, Socket)({ version: 1, signal: new AbortController().signal }), error => {
+      assert.equal(error.refused, expected)
+      assert.equal(error.transient, expected ? undefined : true)
+      return !error.message.includes('synthetic')
+    })
+    assert.equal(headers.hasSubscribers, false)
+  }
+})
+
+test('CPU threshold is one constant and samples are recorded', async () => {
+  assert.equal(CPU_LIMIT, 0.95)
+  let now = 0, total = 0, idle = 0
+  const pressure = createPressure(() => now)
+  function step(rest, free = 2) {
+    now += 1000
+    pressure.sample({ cores: 2, total: total += 100, idle: idle += rest, free: free * 2 ** 30 })
+    return pressure.loaded()
+  }
+  assert.equal(pressure.load(), null)
+  step(6); step(6)
+  assert.equal(step(6), false)
+  assert.deepEqual(pressure.load(), { cpu_pct: 94, free_mb: 2048 })
+  assert.equal(step(4), true)
+  assert.deepEqual(pressure.load(), { cpu_pct: 96, free_mb: 2048 })
+  now += 10000
+  assert.equal(pressure.load(), null)
+  const reads = [{ total: 0, idle: 0 }, { total: 100, idle: 25, free: 2 ** 30 }]
+  assert.deepEqual(await sampleLoad(() => reads.shift(), () => {}), { cpu_pct: 75, free_mb: 1024 })
+  assert.equal(await sampleLoad(() => { throw Error('unreadable') }, () => {}), null)
+})
+
+const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate) }
+function fakeChild(sent) {
+  return Object.assign(new PassThrough(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), pid: 123, exitCode: null, signalCode: null,
+    send(message) { sent?.push(message) }, kill() {},
+  })
+}
+
+test('an unconfirmed tree stays fenced until every process holding its output has gone', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let failures = 0, recovered = 0, kills = 0
+  const child = fakeChild()
+  const { start, terminate } = createRecipes(pc, () => child, () => { kills++; return { status: null } },
+    () => failures++, () => recovered++)
+  start('hermes-local')
+  terminate(child, 'hermes-local')
+  assert.throws(() => start('hermes-local'), /cleanup/)
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.equal(kills, 2)
+  // The parent has exited, but something still holds its output.
+  child.signalCode = 'SIGKILL'
+  child.emit('exit', null)
+  t.mock.timers.tick(2000)
+  await flush()
+  assert.equal(kills, 2, 'an exited pid is never killed again')
+  assert.throws(() => start('hermes-local'), /cleanup/)
+  child.emit('close', null)
+  t.mock.timers.tick(4000)
+  await flush()
+  assert.doesNotThrow(() => start('hermes-local'))
+  assert.deepEqual([failures, recovered], [1, 1])
+})
+
+test('a pid that taskkill cannot find stays fenced until its output closes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let failures = 0, recovered = 0
+  const child = fakeChild()
+  const { start, terminate } = createRecipes(pc, () => child, () => ({ status: 128 }), () => failures++, () => recovered++)
+  start('hermes-local')
+  terminate(child, 'hermes-local')
+  assert.throws(() => start('hermes-local'), /cleanup/)
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.throws(() => start('hermes-local'), /cleanup/, 'a second 128 is no confirmation either')
+  child.exitCode = 0
+  child.emit('exit', 0)
+  t.mock.timers.tick(2000)
+  await flush()
+  assert.throws(() => start('hermes-local'), /cleanup/)
+  child.emit('close', 0)
+  t.mock.timers.tick(4000)
+  await flush()
+  assert.doesNotThrow(() => start('hermes-local'))
+  assert.deepEqual([failures, recovered], [1, 1])
+})
+
+test('a run id queued behind a blocking taskkill is read before the fence lifts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const remote = { sessionKey: 'agent:main:explicit:x', runId: 'run-1', agentId: 'main' }
+  const child = fakeChild()
+  let probes = 0, kills = 0
+  const recipes = createRecipes(pc, (file, args) => {
+    if (args.at(-1) !== 'confirm') return child
+    probes++
+    const probe = Object.assign(new PassThrough(), { stdin: new PassThrough(), kill() {} })
+    queueMicrotask(() => probe.emit('exit', 1))
+    return probe
+  }, () => {
+    if (++kills === 1) return { status: null }
+    // Delivered by the event loop, as IPC is, only after the blocking call returns.
+    setImmediate(() => child.emit('message', { run: remote }))
+    return { status: 0 }
+  }, () => {})
+  recipes.start('openclaw-cloud')
+  recipes.terminate(child, 'openclaw-cloud')
+  t.mock.timers.tick(1500)
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.equal(kills, 2)
+  assert.equal(probes, 1)
+  assert.throws(() => recipes.start('hermes-local'), /cleanup/)
+})
+
+test('an unacknowledged gateway abort is re-queried by exact run, in bounded rounds', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const remote = { sessionKey: 'agent:main:explicit:x', runId: 'run-1', agentId: 'main' }
+  const child = fakeChild()
+  const probes = []
+  let answer = 1, failures = 0, recovered = 0
+  const recipes = createRecipes(pc, (file, args, options) => {
+    if (args.at(-1) !== 'confirm') return child
+    const probe = Object.assign(new PassThrough(), { stdin: new PassThrough(), kill() {} })
+    probes.push({ args, options, input: () => probe.stdin.read()?.toString() })
+    queueMicrotask(() => probe.emit('exit', answer))
+    return probe
+  }, () => ({ status: 0 }), () => failures++, () => recovered++)
+  recipes.start('openclaw-cloud')
+  child.emit('message', { run: remote })
+  child.exitCode = 78
+  child.emit('exit', 78)
+  child.emit('close', 78)
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000, 30000]) {
+    t.mock.timers.tick(ms)
+    await flush()
+  }
+  assert.equal(probes.length, 8)
+  assert.deepEqual(JSON.parse(probes[0].input()), remote)
+  assert.ok(!probes[0].args.join(' ').includes('run-1'))
+  assert.equal(probes[0].options.shell, false)
+  // The next question is refused but starts another round.
+  answer = 0
+  assert.throws(() => recipes.start('hermes-local'), /cleanup/)
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.equal(probes.length, 9)
+  assert.doesNotThrow(() => recipes.start('hermes-local'))
+  assert.deepEqual([failures, recovered], [1, 1])
 })

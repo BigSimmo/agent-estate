@@ -50,7 +50,9 @@ function Enable-ScheduledTask($InputObject,$ErrorAction) {
     $script:tasks[$InputObject.TaskName].State='Ready'
 }
 function Disable-ScheduledTask($InputObject,$ErrorAction) { $script:tasks[$InputObject.TaskName].State='Disabled' }
-function Stop-ScheduledTask($InputObject,$ErrorAction) { $script:tasks[$InputObject.TaskName].State='Ready' }
+function Stop-ScheduledTask($InputObject,$ErrorAction) {
+    if ($script:tasks[$InputObject.TaskName].State -ne 'Disabled') { $script:tasks[$InputObject.TaskName].State='Ready' }
+}
 function Start-ScheduledTask { throw 'Explicit start forbidden' }
 function Reset-FixtureTasks {
     $script:tasks=@{}
@@ -110,4 +112,8 @@ $rejected=$false
 try { Restore-TrialTasks $Ids $StartMs } catch { $rejected=$true }
 if (!$rejected -or $tasks[$TrialNames[1]].Actions[0].Arguments -cne 'foreign' -or
     $tasks[$TrialNames[0]].State -ne 'Disabled' -or $tasks[$TrialNames[2]].State -ne 'Disabled') { throw 'Foreign task recovery failed' }
+$tasks[$TrialNames[0]].State='Running'
+$tasks[$TrialNames[2]].State='Ready'
+Disable-TrialNamedTasks
+if (@($tasks.Values | Where-Object { $_.State -ne 'Disabled' }).Count) { throw 'Named disable must not depend on the task action' }
 'PASS exact UTC slots, hard timeouts, idempotent recovery, partial failures and foreign task refusal.'

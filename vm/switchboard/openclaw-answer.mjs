@@ -73,7 +73,25 @@ async function abortExactRun(client, params) {
   }
 }
 
-export async function answerOpenClaw(peerText, connect = connectInstalled, { signal, onCancelled, onUnconfirmed } = {}) {
+// Re-query one exact run after an unconfirmed abort. True only on the gateway's own evidence that it ended.
+export async function confirmEnded(run, connect = connectInstalled) {
+  const { sessionKey, runId, agentId } = run ?? {};
+  if (![sessionKey, runId, agentId].every(value => typeof value === 'string' && value)) return false;
+  const client = await connect();
+  try {
+    if (await abortExactRun(client, { sessionKey, idempotencyKey: runId, agentId })) return true;
+    const reply = await client.request('agent.wait', { runId, timeoutMs: 2000 }, { timeoutMs: 4000 });
+    // A bare 'timeout' only means the wait expired. With an end time it is the run's own ending.
+    return reply?.runId === runId && reply.yielded !== true && !reply.pendingError &&
+      (['ok', 'error'].includes(reply.status) || reply.status === 'timeout' && Number.isFinite(reply.endedAt));
+  } finally {
+    await client.stop();
+  }
+}
+
+export async function answerOpenClaw(peerText, connect = connectInstalled, {
+  signal, onCancelled, onUnconfirmed, onDispatch,
+} = {}) {
   if (typeof peerText !== 'string' || !peerText.trim() || Buffer.byteLength(peerText) > MAX_BYTES) {
     throw new Error('Invalid peer message');
   }
@@ -105,6 +123,12 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, { sig
       idempotencyKey: randomUUID(),
     };
     signal?.throwIfAborted();
+    // The host must hold the run's ids before the gateway can start it.
+    await onDispatch?.({ sessionKey: params.sessionKey, runId: params.idempotencyKey, agentId: params.agentId });
+    if (signal?.aborted) {
+      await onDispatch?.(null);
+      signal.throwIfAborted();
+    }
     const cancelled = Symbol('cancelled');
     let notifyCancel;
     const cancellation = new Promise(resolve => { notifyCancel = () => resolve(cancelled); });
@@ -152,7 +176,7 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, { sig
   }
 }
 
-async function readPeerMessage() {
+async function readInput() {
   const chunks = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -177,11 +201,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!process.connected) cancel();
   }
   try {
+    if (process.argv.length === 3 && process.argv[2] === 'confirm') {
+      process.exit(await confirmEnded(JSON.parse(await readInput())) ? 0 : 1);
+    }
     if (process.argv.length !== 2) throw new Error('Unexpected arguments');
     controller.signal.throwIfAborted();
-    const answer = await answerOpenClaw(await readPeerMessage(), connectInstalled, {
+    const answer = await answerOpenClaw(await readInput(), connectInstalled, {
       signal: controller.signal,
       onUnconfirmed: () => { uncertain = true; },
+      onDispatch: run => new Promise((resolve, reject) => {
+        if (!process.send) return resolve();
+        if (!process.connected) return reject(new Error('Host unavailable'));
+        process.send({ run }, error => error ? reject(error) : resolve());
+      }),
       onCancelled: () => { if (process.connected) process.send('cancelled', () => {}); },
     });
     controller.signal.throwIfAborted();

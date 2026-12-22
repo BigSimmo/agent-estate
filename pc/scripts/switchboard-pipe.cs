@@ -167,7 +167,7 @@ internal static class TrialPipe
         finally { pin.Free(); }
         try
         {
-            if (handle.IsInvalid) throw new IOException("Pipe unavailable");
+            if (handle.IsInvalid) throw new PipeUnavailableException();
             return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
         }
         catch { handle.Dispose(); throw; }
@@ -230,6 +230,12 @@ internal static class TrialPipe
     }
 
     internal sealed class AcceptTimeoutException : TimeoutException { }
+
+    // The pipe itself could not be created. Every other IOException belongs to one exchange.
+    internal sealed class PipeUnavailableException : IOException
+    {
+        internal PipeUnavailableException() : base("Pipe unavailable") { }
+    }
 
     private static bool HostMatches(string task, WindowsIdentity peer)
     {

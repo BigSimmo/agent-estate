@@ -1,34 +1,14 @@
-import { lstatSync } from 'node:fs';
-import { win32 as path } from 'node:path';
-import { localStop, scrubPcEnv } from './pc-line.mjs';
+import { guardedStop, sampleLoad, scrubPcEnv } from './pc-line.mjs';
 import { runSender } from './trial-sender.mjs';
+import { slotRecord, validRecord } from './trial.mjs';
+
+export { guardedStop as senderStop, sampleLoad };
 
 const guardDir = new URL('../../guards/', import.meta.url);
 const tokenLength = 43;
 const maxElapsedMs = 110_000;
 const directions = [null, 'hermes-local->openclaw-cloud', 'openclaw-cloud->hermes-local'];
-const statuses = new Set(['answered', 'unresolved', 'cancelled', 'unconfirmed']);
-
-export function senderStop(env, estopStatus, checkAgentPause, stat = lstatSync) {
-  const { HERMES_ESTOP_PATH: estopPath, HERMES_AGENT_PAUSE_DIR: pauseDir } = env;
-  for (const value of [estopPath, pauseDir]) {
-    if (typeof value !== 'string' || !/^[A-Za-z]:\\/.test(value) || /[:"<>|?*\x00-\x1f]/.test(value.slice(3)) ||
-        path.normalize(value) !== value || value.endsWith('\\')) throw Error('Invalid stop path');
-  }
-  const stopped = localStop(
-    options => estopStatus({ ...options, estopPath }),
-    options => checkAgentPause({ ...options, pauseDir }),
-  );
-  // Missing markers are valid only within the configured, accessible state roots.
-  return agent => {
-    try {
-      if (!stat(path.dirname(estopPath)).isDirectory() || !stat(path.dirname(pauseDir)).isDirectory()) return true;
-      try { if (!stat(pauseDir).isDirectory()) return true; }
-      catch (error) { if (error?.code !== 'ENOENT') return true; }
-      return stopped(agent);
-    } catch { return true; }
-  };
-}
+const statuses = new Set(['answered', 'answered_wrong', 'unresolved', 'cancelled', 'unconfirmed']);
 
 async function readCredential(input) {
   const prefix = Buffer.alloc(tokenLength + 1);
@@ -48,23 +28,24 @@ async function readCredential(input) {
   }
 }
 
-function isElapsed(value) {
-  return Number.isSafeInteger(value) && value >= 0 && value <= maxElapsedMs;
-}
-
 export function receiptLine(result, sender, trialStart) {
-  const { id, index, direction, status, elapsedMs, startMs, endMs } = result;
-  if (!Number.isSafeInteger(index) || index < 0 || index >= 50 || index % 2 !== sender % 2 ||
-      id !== `trial-${trialStart}-${index}` || direction !== directions[sender] || !statuses.has(status) ||
-      !isElapsed(elapsedMs) || (startMs !== undefined && !isElapsed(startMs)) ||
-      (endMs !== undefined && !isElapsed(endMs)) ||
-      (status === 'answered' && (!isElapsed(startMs) || !isElapsed(endMs) || startMs > endMs))) {
-    throw Error('Invalid trial receipt');
-  }
-  return JSON.stringify({ id, index, direction, status, elapsedMs, startMs, endMs }) + '\n';
+  const record = slotRecord(result);
+  if (record.index % 2 !== sender % 2 || record.direction !== directions[sender] || !statuses.has(result.status) ||
+      (result.endMs !== undefined && !(result.endMs >= 0 && result.endMs <= maxElapsedMs)) ||
+      !validRecord(record, record.index, trialStart)) throw Error('Invalid trial receipt');
+  return JSON.stringify(record) + '\n';
 }
 
-export async function runScheduledSender(args, input, { stopped, now, makeClient }) {
+// Exactly one line for an owned slot, including one that failed before it could send.
+export async function slotLine(run) {
+  try { return await run(); }
+  catch (error) {
+    if (typeof error?.line === 'string') return error.line;
+    throw error;
+  }
+}
+
+export async function runScheduledSender(args, input, { stopped, now, makeClient, load }) {
   try {
     const [reader, start] = args;
     const startMs = Number(start);
@@ -75,14 +56,16 @@ export async function runScheduledSender(args, input, { stopped, now, makeClient
     const index = Number(reader);
     let credentialFailed = false;
     const result = await runSender({
-      index, startMs, stopped, now, makeClient,
+      index, startMs, stopped, now, makeClient, load,
       async readKey() {
         try { return await readCredential(input); }
         catch { credentialFailed = true; throw Error('Invalid credential frame'); }
       },
     });
-    if (credentialFailed) throw Error('Invalid credential frame');
-    return result === null ? null : receiptLine(result, index, startMs);
+    const line = result === null ? null : receiptLine(result, index, startMs);
+    // The caller still owes the slot its record, so the error carries it.
+    if (credentialFailed) throw Object.assign(Error('Invalid credential frame'), { line });
+    return line;
   } finally {
     input.destroy();
   }
@@ -92,11 +75,15 @@ if (import.meta.main) {
   try {
     if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24') throw Error('Unsupported runtime');
     scrubPcEnv(process.env);
-    const { estopStatus } = await import(new URL('protect-ward-flow.mjs', guardDir));
-    const { checkAgentPause } = await import(new URL('hardstops.mjs', guardDir));
-    const stopped = senderStop(process.env, estopStatus, checkAgentPause);
+    let stopped = () => undefined;
+    try {
+      const { estopStatus } = await import(new URL('protect-ward-flow.mjs', guardDir));
+      const { checkAgentPause } = await import(new URL('hardstops.mjs', guardDir));
+      stopped = guardedStop(process.env, estopStatus, checkAgentPause);
+    } catch { /* Guards that cannot load leave the stop unreadable, which blocks the slot. */ }
     process.stdin.on('error', () => {});
-    const line = await runScheduledSender(process.argv.slice(2), process.stdin, { stopped });
+    const line = await slotLine(() =>
+      runScheduledSender(process.argv.slice(2), process.stdin, { stopped, load: sampleLoad }));
     if (line !== null) {
       process.stdout.on('error', () => {});
       await new Promise((resolve, reject) => {

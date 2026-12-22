@@ -39,6 +39,9 @@ internal static class TestScheduledSend
         Check(ScheduledSend.SlotAt(1, Start, Start + SlotMs) == 1);
         Check(ScheduledSend.SlotAt(1, Start, Start + 49L * SlotMs) == 49);
         Check(ScheduledSend.SlotAt(2, Start, Start + 50L * SlotMs) == -1);
+        Check(ScheduledSend.OwnedSlot(2, Start, Start + 300000) == 0);
+        Check(ScheduledSend.OwnedSlot(1, Start, Start + 300000) == -1);
+        Check(ScheduledSend.OwnedSlot(2, Start, Start + 50L * SlotMs) == -1);
 
         const string marker = @"C:\fixture\stop", pauses = @"C:\fixture\pauses";
 #if CHECKED
@@ -62,15 +65,22 @@ internal static class TestScheduledSend
         Reject(() => ScheduledSend.ParsePaths(new byte[1025]));
 
         string valid = "{\"id\":\"trial-1800000000000-0\",\"index\":0,\"direction\":\"openclaw-cloud->hermes-local\","
-            + "\"status\":\"answered\",\"elapsedMs\":110000,\"startMs\":1,\"endMs\":2}\n";
+            + "\"status\":\"answered\",\"elapsedMs\":110000,\"spawned_ms\":1,\"answered_ms\":2,\"cpu_pct\":100,\"free_mb\":2048}\n";
         Check(Receipt(valid));
-        Check(Receipt(valid.Replace("answered", "unconfirmed").Replace(",\"startMs\":1,\"endMs\":2", "")));
-        Check(Receipt(valid.Replace("answered", "unresolved").Replace(",\"startMs\":1", "")));
+        Check(Receipt(valid.Replace("\"answered\"", "\"answered_wrong\"")));
+        Check(Receipt(valid.Replace(",\"cpu_pct\":100,\"free_mb\":2048", "")));
+        Check(Receipt(valid.Replace("\"answered\"", "\"unresolved:host_unavailable\"").Replace(",\"answered_ms\":2", "")));
+        Check(Receipt(valid.Replace("\"answered\"", "\"not_sent:stopped\"").Replace(",\"spawned_ms\":1,\"answered_ms\":2", "")));
+        foreach (string status in new[] { "not_sent:window_closed", "not_sent:credential_failed", "unresolved:unconfirmed" })
+            Check(ScheduledSend.Receipt(ScheduledSend.Record(2, Start, 0, status, 999999), 2, Start, 0));
         Check(!Receipt(valid, 1, 0));
         Check(!Receipt(valid, 2, 2));
         foreach (string bad in new[] { valid + valid, valid.Replace("110000", "110001"), valid.Replace("110000", "011"),
-            valid.Replace("\"endMs\":2", "\"endMs\":0"), valid.Replace(",\"startMs\":1", ""), valid.TrimEnd(),
-            valid.Replace("\"endMs\":2", "\"endMs\":2,\"answer\":\"fixture\""),
+            valid.Replace("\"answered_ms\":2", "\"answered_ms\":0"), valid.Replace(",\"spawned_ms\":1", ""), valid.TrimEnd(),
+            valid.Replace("\"answered_ms\":2", "\"answered_ms\":2,\"answer\":\"fixture\""),
+            valid.Replace("\"answered\"", "\"unresolved:timeout\""), valid.Replace("\"answered\"", "\"unresolved\""),
+            valid.Replace("\"answered\"", "\"unresolved:Free text\""), valid.Replace("\"cpu_pct\":100", "\"cpu_pct\":101"),
+            valid.Replace("\"answered\"", "\"not_sent:other\"").Replace(",\"spawned_ms\":1,\"answered_ms\":2", ""),
             valid.Replace("\"elapsedMs\":110000", "\"elapsedMs\":110000,\"elapsedMs\":110000") })
             Check(!Receipt(bad));
 

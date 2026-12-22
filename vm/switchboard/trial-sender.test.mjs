@@ -26,7 +26,7 @@ test('trusted reader index fixes its direction; both pauses are checked before r
           assert.equal(args.to, to);
           assert.match(args.question, /^Synthetic trial question\./);
           return { request_id: args.request_id, status: 'answered', by: to, level: 'A',
-            startMs: 50, endMs: 125, answer: 'discard this' };
+            startMs: 50, endMs: 125, answer: `discard this ${14 + 2 * slot}` };
         };
       },
     });
@@ -39,16 +39,17 @@ test('trusted reader index fixes its direction; both pauses are checked before r
 
 test('wrong reader, stale slot, closed window and stop uncertainty never read the key', async () => {
   const options = { index: 2, startMs, stopped: () => false };
-  for (const patch of [
-    { index: 1 }, { index: '2' }, { index: 3 }, { now: () => startMs - 1 },
-    { now: () => startMs + openingMs }, { now: () => startMs + slotMs * 50 },
-    { stopped: () => undefined }, { stopped: agent => agent === pc },
-    { stopped: () => { throw new Error('private stop error'); } },
+  for (const [patch, notSent] of [
+    [{ index: 1 }], [{ index: '2' }], [{ index: 3 }], [{ now: () => startMs - 1 }],
+    [{ now: () => startMs + openingMs }, 'window_closed'], [{ now: () => startMs + slotMs * 50 }],
+    [{ stopped: () => undefined }, 'stop_unreadable'], [{ stopped: agent => agent === pc }, 'stopped'],
+    [{ stopped: () => { throw new Error('private stop error'); } }, 'stop_unreadable'],
   ]) {
     let reads = 0;
     const result = await runSender({ ...options, now: () => startMs, ...patch, readKey: () => { reads++; } });
     assert.equal(reads, 0);
-    assert.equal(result, null);
+    if (notSent === undefined) assert.equal(result, null);
+    else assert.deepEqual([result.notSent, result.status, result.index], [notSent, 'unconfirmed', 0]);
   }
 });
 
@@ -63,8 +64,9 @@ test('expiry while waiting for the credential cannot send; expiry during a call 
       return { request_id: args.request_id, status: 'waiting' };
     },
   };
-  await runSender({ ...options, readKey: () => { current++; return 'fixture credential'; } });
+  const expired = await runSender({ ...options, readKey: () => { current++; return 'fixture credential'; } });
   assert.equal(calls, 0);
+  assert.equal(expired.notSent, 'window_closed');
 
   current = startMs + openingMs - 1;
   const result = await runSender({ ...options, readKey: () => 'fixture credential' });
@@ -74,6 +76,9 @@ test('expiry while waiting for the credential cannot send; expiry during a call 
 
 test('credential and client failures do not escape as arbitrary errors', async () => {
   const options = { index: 2, startMs, now: () => startMs, stopped: () => false };
-  assert.equal(await runSender({ ...options, readKey: () => { throw new Error('raw credential error'); } }), null);
-  assert.equal(await runSender({ ...options, readKey: () => 'invalid fixture credential' }), null);
+  for (const readKey of [() => { throw new Error('raw credential error'); }, () => 'invalid fixture credential']) {
+    const result = await runSender({ ...options, readKey });
+    assert.equal(result.notSent, 'credential_failed');
+    assert.ok(!JSON.stringify(result).includes('fixture'));
+  }
 });

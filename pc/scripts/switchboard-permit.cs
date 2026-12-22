@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Threading;
 using System.Threading.Tasks;
 
 internal static class Permit
@@ -15,6 +17,8 @@ internal static class Permit
     private const int Blocked = 77;
     private const int Failed = 1;
     private const int CheckMs = 4000;
+    // A departing sender can briefly hold the only pipe instance open.
+    private const int PipeRetryMs = 15000;
     private const int LifetimeMs = (48 * 60 + 10) * 60 * 1000;
 
     internal static bool ReadAcl(RawSecurityDescriptor descriptor, out string desktop, out HashSet<string> tasks)
@@ -113,20 +117,38 @@ internal static class Permit
 
     private static void ServeSender(string task, int sender, Stopwatch lifetime)
     {
-        while (Remaining(lifetime, LifetimeMs) != 0)
+        ServeLoop(check => StopPipe.ServeOnce(task, sender, check), clock => CheckSender(sender, clock), lifetime, LifetimeMs);
+    }
+
+    // A slow or failed check answers Stop, and a broken exchange answers nothing. Both block that send only.
+    // The loop ends with the lifetime, or when the pipe cannot be created.
+    internal static void ServeLoop(Action<Func<bool>> serve, Func<Stopwatch, int> check, Stopwatch lifetime, int lifetimeMs)
+    {
+        Stopwatch unavailable = null;
+        while (Remaining(lifetime, lifetimeMs) != 0)
         {
-            int outcome = Failed;
             try
             {
-                StopPipe.ServeOnce(task, sender, delegate
+                serve(delegate
                 {
-                    int budget = Math.Min(CheckMs, Remaining(lifetime, LifetimeMs));
-                    outcome = TimedCheck(clock => CheckSender(sender, clock), budget);
-                    return outcome == 0 && Remaining(lifetime, LifetimeMs) != 0;
+                    int budget = Math.Min(CheckMs, Remaining(lifetime, lifetimeMs));
+                    return TimedCheck(check, budget) == 0 && Remaining(lifetime, lifetimeMs) != 0;
                 });
+                unavailable = null;
             }
-            catch (TrialPipe.AcceptTimeoutException) { continue; }
-            if (outcome == Failed) return;
+            catch (TrialPipe.AcceptTimeoutException) { unavailable = null; }
+            catch (TrialPipe.PipeUnavailableException)
+            {
+                if (unavailable == null) unavailable = Stopwatch.StartNew();
+                if (Remaining(unavailable, PipeRetryMs) == 0) throw;
+                Thread.Sleep(100);
+            }
+            catch (Win32Exception) { throw; }
+            catch (Exception)
+            {
+                unavailable = null;
+                Thread.Sleep(100);
+            }
         }
     }
 

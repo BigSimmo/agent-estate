@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { answerOpenClaw } from './openclaw-answer.mjs';
+import { answerOpenClaw, confirmEnded } from './openclaw-answer.mjs';
 
 function fixture() {
   const config = {
@@ -246,4 +246,49 @@ test('an unresponsive exact-abort request cannot keep the wrapper waiting', { ti
     onCancelled: () => assert.fail('unconfirmed abort'),
   }), /Gateway run cancelled/);
   assert(f.stopped());
+});
+
+test('gives the host the exact run ids before dispatch, and a stop at that point sends no question', async () => {
+  const f = fixture();
+  const seen = [];
+  await answerOpenClaw('message', f.connect, { onDispatch: run => {
+    assert(f.requests.every(request => request.method !== 'agent'));
+    seen.push(run);
+  } });
+  const { params } = f.requests[2];
+  assert.deepEqual(seen, [{ sessionKey: params.sessionKey, runId: params.idempotencyKey, agentId: 'main' }]);
+
+  const g = fixture();
+  const controller = new AbortController();
+  const calls = [];
+  await assert.rejects(answerOpenClaw('message', g.connect, {
+    signal: controller.signal, onDispatch: run => { calls.push(run); controller.abort(); },
+  }));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1], null);
+  assert(g.requests.every(request => request.method !== 'agent'));
+});
+
+test('confirms only an exact abort or a terminal result for that run', async () => {
+  const run = { sessionKey: 'agent:main:explicit:x', runId: 'run-1', agentId: 'main' };
+  const none = { aborted: false, runIds: [] };
+  for (const [abort, wait, expected] of [
+    [{ aborted: true, runIds: ['run-1'] }, null, true],
+    [{ aborted: true, runIds: ['other'] }, { runId: 'run-1', status: 'timeout' }, false],
+    [none, { runId: 'run-1', status: 'ok' }, true], [none, { runId: 'run-1', status: 'error' }, true],
+    [none, { runId: 'run-1', status: 'timeout', endedAt: 5 }, true], [none, { runId: 'run-1', status: 'timeout' }, false],
+    [none, { runId: 'run-1', status: 'pending' }, false], [none, { runId: 'other', status: 'ok' }, false],
+    [none, { runId: 'run-1', status: 'ok', yielded: true }, false],
+  ]) {
+    let stopped = false;
+    assert.equal(await confirmEnded(run, async () => ({
+      async request(method, params) {
+        assert.equal(params.runId, 'run-1');
+        return method === 'chat.abort' ? abort : wait;
+      },
+      stop() { stopped = true; },
+    })), expected);
+    assert(stopped);
+  }
+  assert.equal(await confirmEnded({ runId: 'run-1' }, () => assert.fail('unexpected connection')), false);
 });

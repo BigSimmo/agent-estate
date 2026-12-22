@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
+import { createBackoff } from './pc-pipe.mjs'
 
 const recipe = fileURLToPath(new URL('./stub.mjs', import.meta.url))
 const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission'
@@ -27,6 +28,7 @@ export function createHost({
   agents, send, stopped, loaded, safe, limited = () => false, signedIn = () => true,
   start = startStub, terminate = stopStub,
   now = Date.now, maxRuns = 2, timeoutMs = 90000, onDrop = () => {}, connected = () => true,
+  load = () => null, onRecord = () => {},
 }) {
   if (!Array.isArray(agents) || !agents.length || agents.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(a)) ||
       !Number.isSafeInteger(maxRuns) || maxRuns < 1 || !Number.isSafeInteger(timeoutMs) ||
@@ -45,6 +47,11 @@ export function createHost({
   function report(frame) {
     if (closed) return
     try { send(frame) } catch { close(); onDrop() }
+  }
+
+  // Ids, sizes, times and states only. Never message text.
+  function record(entry) {
+    try { onRecord({ ...entry, ...load() }) } catch {}
   }
 
   function close() {
@@ -92,7 +99,9 @@ export function createHost({
     // Bound the replay cache without forgetting any claim on a live line.
     if (seen.size >= 4096) { close(); onDrop(); return false }
     seen.add(id)
+    const base = { id, agent, question_chars: typeof text === 'string' ? text.length : 0 }
     function refuse(reason) {
+      record({ ...base, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
       report({ id, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
       return false
     }
@@ -103,14 +112,21 @@ export function createHost({
     if (!confirmed(stopped, false, agent)) return refuse('stopped')
     let child
     try { child = start(agent) } catch { return refuse('did not start') }
-    const failed = () => finish('unresolved', 'did not start')
-    let output = '', inputFailed = false
+    // The exchange stores 'host unavailable' for a run that started and then failed.
+    const failed = () => finish('unresolved', spawnedAt === undefined ? 'did not start' : 'host unavailable')
+    const began = last
+    let output = '', inputFailed = false, spawnedAt
     function finish(status, reason, answer) {
       if (!active.delete(id)) return
       if (child.pid && child.exitCode === null && child.signalCode === null) {
         terminate(child, agent)
       }
       report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
+      const elapsed = Math.max(0, clock() - began)
+      record({
+        ...base, status, reason: reason ?? undefined, elapsed_ms: Number.isFinite(elapsed) ? elapsed : undefined,
+        spawned_ms: spawnedAt, ...(status === 'answered' ? { answered_ms: elapsed, answer_chars: answer.length } : {}),
+      })
     }
     active.set(id, { agent, deadline: last + timeoutMs, finish })
     child.once('error', failed)
@@ -118,7 +134,9 @@ export function createHost({
     child.stdin.on('error', () => { inputFailed = true })
     child.stdout.on('error', failed)
     child.once('spawn', () => {
+      spawnedAt = Math.max(0, clock() - began)
       if (!poll() || !active.has(id)) return
+      // On the wire 'started' means only that the process exists, not that the model replied.
       report({ id, status: 'started' })
       if (poll() && active.has(id)) child.stdin.end(text)
     })
@@ -144,20 +162,19 @@ export function createHost({
 }
 
 // dial resolves only once the exchange has accepted the version and the socket is open.
-export function runLine({ dial, dialTimeoutMs = 5000, ...options }) {
+export function runLine({ dial, dialTimeoutMs = 5000, onRefused = () => {}, ...options }) {
   if (typeof dial !== 'function' || !Number.isSafeInteger(dialTimeoutMs) ||
       dialTimeoutMs < 1 || dialTimeoutMs > 60000) throw Error('invalid dial configuration')
-  let retry, socket, host, controller, ended = false, delay = 100
+  let retry, socket, host, controller, ended = false
+  const backoff = createBackoff()
   function drop() {
     const old = socket
     socket = null
     controller?.abort()
     host?.close()
-    try { old?.close() } catch {}
-    if (!ended && !retry) {
-      retry = setTimeout(connect, delay)
-      delay = Math.min(10000, delay * 2)
-    }
+    // A piped line can be replaced without ending the pipe that carries it.
+    try { if (ended || !old?.drop) old?.close(); else old.drop() } catch {}
+    if (!ended && !retry) retry = setTimeout(connect, backoff.delay())
   }
   async function connect() {
     retry = null
@@ -180,8 +197,13 @@ export function runLine({ dial, dialTimeoutMs = 5000, ...options }) {
         if (typeof data !== 'string' || data.length > 32768) return drop()
         try { host.receive(JSON.parse(data)) } catch { drop() }
       })
-      delay = 100
-    } catch { if (!signal.aborted) drop() }
+      backoff.up()
+    } catch (error) {
+      if (signal.aborted) return
+      if (error?.refused) ended = true
+      drop()
+      if (error?.refused) onRefused(error.refused)
+    }
   }
   connect()
   return { close() { ended = true; clearTimeout(retry); drop() } }

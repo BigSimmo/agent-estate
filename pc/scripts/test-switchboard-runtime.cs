@@ -91,6 +91,10 @@ internal static class TestRuntime
         Require(RuntimeHost.ExitStatus(true, true, 1) == 78);
         Require(RuntimeHost.ExitStatus(true, false, 0) == 78);
         Require(RuntimeHost.ExitStatus(false, false, 0) == 1);
+        Require(RuntimeHost.ExitStatus(false, true, 80) == 80);
+        Require(RuntimeHost.ExitStatus(false, true, 80, false) == 80);
+        Require(RuntimeHost.ExitStatus(false, false, 80) == 1);
+        Require(RuntimeHost.ExitStatus(true, true, 80) == 78);
         Console.WriteLine("PASS runtime invocation, credential framing, byte pump and exit policy");
     }
 }

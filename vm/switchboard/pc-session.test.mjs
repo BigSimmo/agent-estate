@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
@@ -122,11 +123,10 @@ test('desktop accepts a coalesced READY and request, then distinguishes EOF from
     let closed = false, dials = 0
     const pending = runSession('desktop', input, output, {
       makeRelayDial() { assert.fail('desktop must not dial the gateway') },
-      startDesktop(open, { onDisconnect }) {
+      startDesktop(open) {
         const line = runLine({
           dial(options) {
             dials++
-            options.signal.addEventListener('abort', onDisconnect, { once: true })
             return open(options)
           },
           agents: ['hermes-local'], stopped: () => false,
@@ -146,4 +146,48 @@ test('desktop accepts a coalesced READY and request, then distinguishes EOF from
     assert.equal(closed, true)
     assert.equal(dials, 1)
   }
+})
+
+test('one session answers again after a lost line, without a restart', { timeout: 8000 }, async t => {
+  const up = new PassThrough()
+  const down = new PassThrough()
+  const gateways = []
+  class Gateway extends EventTarget {
+    readyState = 1
+    bufferedAmount = 0
+    sent = []
+    send(data) { this.sent.push(JSON.parse(data)) }
+    close() { this.readyState = 3 }
+    ask(id) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ agent: 'hermes-local', text: 'synthetic', id }) })) }
+  }
+  const until = async check => { while (!check()) await new Promise(resolve => setTimeout(resolve, 10)) }
+  const relay = runSession('relay', up, down, {
+    makeRelayDial: () => async () => { gateways.push(new Gateway()); return gateways.at(-1) },
+  })
+  up.write(token + '\n')
+  let settings
+  const desktop = runSession('desktop', down, up, {
+    startDesktop(open, options) {
+      settings = options
+      return runLine({ dial: open, dialTimeoutMs: options.dialTimeoutMs, agents: ['hermes-local'],
+        stopped: () => false, loaded: () => false, safe: () => true, maxRuns: 1 })
+    },
+  })
+  await until(() => gateways.length === 1)
+  await until(() => { gateways[0].ask(randomUUID()); return gateways[0].sent.length })
+  gateways[0].dispatchEvent(new Event('close'))
+  const before = gateways[0].sent.length
+  await until(() => gateways.length === 2)
+  const id = randomUUID()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  gateways[1].ask(id)
+  await until(() => gateways[1].sent.length === 2)
+  assert.deepEqual(gateways[1].sent, [{ id, status: 'started' }, { id, status: 'answered', text: 'bench answer' }])
+  assert.equal(gateways[0].sent.length, before)
+  // An unconfirmed cleanup no longer ends the session.
+  settings.reportCleanup()
+  await nextTurn()
+  assert.equal(down.destroyed, false)
+  down.end()
+  await Promise.allSettled([relay, desktop])
 })

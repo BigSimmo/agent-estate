@@ -19,6 +19,8 @@ internal static class RuntimeHost
     private const int ReadyMs = 90000;
     private const int WriteMs = 5000;
     private const int DrainMs = 500;
+    // The exchange refused the relay's credential or version. A restart cannot help.
+    private const int Refused = 80;
     private static readonly byte[] Ready = Encoding.ASCII.GetBytes("READY\n");
 
     internal static ProcessStartInfo ChildStart(bool desktop, string windows, Func<string, string> environment)
@@ -138,6 +140,7 @@ internal static class RuntimeHost
     internal static int ExitStatus(bool desktop, bool cleanExit, int code, bool transferred = true)
     {
         if (cleanExit && code == 0) return transferred ? 0 : 1;
+        if (cleanExit && !desktop && code == Refused) return Refused;
         return desktop ? 78 : 1;
     }
 
