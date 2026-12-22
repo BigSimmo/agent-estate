@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, STATES } from './pr-gate.mjs';
+import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, modeFor, STATES } from './pr-gate.mjs';
 import { loadConfig as loadReviewConfig } from '../guard-review/guard-review.mjs';
 
 const config = { ...loadConfig(), since: '2026-12-22T00:00:00Z' };
@@ -211,4 +211,11 @@ test('when comments cannot be read the status turns red, not left green', async 
   };
   await assert.rejects(processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'on' }));
   assert.deepEqual(sent.map((s) => s.state), ['failure']);
+});
+
+test('labels are only written in the repositories listed as live', () => {
+  const live = { liveRepos: ['BigSimmo/agent-estate'] };
+  assert.equal(modeFor('bigsimmo/agent-estate', live, 'report'), 'on');
+  assert.equal(modeFor('BigSimmo/ai-rules', live, 'report'), 'report');
+  assert.equal(modeFor('BigSimmo/ai-rules', live, undefined), 'report');
 });
