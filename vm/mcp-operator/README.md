@@ -20,37 +20,51 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
 ## Limits
 
 - No new key. Calls go through Paperclip's own dispatcher as the signed-in person.
-- Only connection ids listed in `/etc/paperclip/mcp-operator-connections` (one per line, `#` for notes) can use the tools.
-  Other agents connected with the same person's sign-in cannot. A missing or unreadable file means off.
-- ESTOP still blocks every call at the guard proxy. These tools cannot clear it.
-- Approval decisions, clinical sign-off, budgets, keys and permissions are not included. A budget pause cannot be resumed.
-- Every use is logged twice: Paperclip's activity log, and a `[mcp-operator]` line with the reason in the service journal.
-- Paperclip records the action under Josh's name, because it is his connection. The journal line shows it came from Claude.
+- Off unless `/etc/paperclip/mcp-operator-connections` lists the connection. The file must belong to root and be writable
+  by root only. Missing, unreadable or doubtful means off. One connection per line, `#` for notes:
 
-## Rule change needed first (Josh decides)
+  ```
+  <connection id>            # list and cancel runs, pause agents, clear an agent's error
+  <connection id> resume     # the same, and resume agents
+  ```
 
-In ai-rules `hard-lines.md` and `core.md`, replace "Josh alone clears ESTOP or resumes agents." with:
+- To any other connection, including another agent using the same person's sign-in, the tools do not exist: they are not
+  listed or found by search, and a call is refused before Paperclip looks up any stored result.
+- ESTOP: the guard proxy blocks these calls, and each tool reads the ESTOP marker again just before its change. If it cannot
+  tell, it treats ESTOP as on. The tools cannot clear it.
+- Resume works only on an ordinary (`manual`) pause. A budget, setup, company or unknown hold is refused, and Paperclip keeps
+  budget and company holds itself, inside its own locked update.
+- Approval decisions, clinical sign-off, budgets, keys and permissions are not included.
+- Before each change, write who asked, what and why on a Paperclip task, and pass its id as `recordTaskId`. The tool checks
+  that the task is in the same company, not what it says. Free text is never logged or returned.
+- Every change is logged in Paperclip's activity log and in the service journal: `[mcp-operator] attempt`, then `done`,
+  `refused` or `unknown`. Paperclip records the action under Josh's name, because it is his connection. The journal line
+  shows it came from Claude.
 
-> Josh alone clears ESTOP. An agent is resumed only when Josh names it in his chat, or by the agent undoing its own pause.
+**What the tools cannot check.** They cannot tell whether Josh asked for a resume: nothing Paperclip receives proves that.
+That is a rule, in ai-rules `AGENT-CONTRACT.md`: an agent is resumed only on Josh's explicit instruction, in his own chat, to
+resume that named agent, even if the same agent paused it. So `resume` is a separate word in the allow file: adding it is a
+deliberate act by root, backed by Josh's recorded yes (his card, 22 Dec 2026, 18:33 AWST: "Yes, change the rule and
+install"), and removing it leaves the other tools on. A pause made by the hub's individual stop also looks like an ordinary
+one, so check the hub before resuming.
 
-In `AGENT-CONTRACT.md`, replace "This never covers clearing ESTOP or resuming an agent; Josh does those himself." with:
-
-> This never covers clearing ESTOP; Josh does that himself. It covers resuming an agent he names.
-
-The tools cannot tell whether Josh named the agent. That part is a rule, backed by the logged reason. The operator door
-(`docs/operator-door.md`) stays cancel and pause only.
+Do not switch `resume` on until that rule (ai-rules PR 789) is merged. The operator door (`docs/operator-door.md`) stays
+cancel and pause only.
 
 ## Install, with the next planned Paperclip restart
 
-1. Copy this folder to `/opt/paperclip/patches/mcp-operator/`. Run `node ensure-mcp-operator-patch.mjs`, then again with `--check`.
-2. Create the allow file, owned by root, mode 0644, with Claude's connection id. Confirm the Paperclip service user can read it.
-3. After the restart, call `paperclip_list_runs`. Then cancel a run on a throwaway task, and pause and resume an idle agent Josh has named.
-4. Confirm a connection that is not listed is refused.
+1. Copy this folder to `/opt/paperclip/patches/mcp-operator/`. As root, run `node ensure-mcp-operator-patch.mjs`, then again with
+   `--check`. It loads the whole changed server in a separate process, as the service user, before it publishes anything. If
+   that fails it changes nothing, and if publishing fails it puts every file back.
+2. Create the allow file as root, mode 0644. Confirm the Paperclip service user can read it, and can read
+   `/var/lib/paperclip-control/ESTOP`'s folder: `sudo -u paperclip stat /var/lib/paperclip-control`. If it cannot, every change is refused.
+3. After the restart, call `paperclip_list_runs`. Then cancel a run on a throwaway task, and resume an agent Josh has named.
+4. Confirm that a connection that is not listed cannot see or call the tools.
 
 Re-run step 1 after any Paperclip version change. If the code has changed, the patch refuses and leaves Paperclip as it was.
 
 ## Undo
 
-Switch off at once, no restart: `sudo rm /etc/paperclip/mcp-operator-connections`.
-Remove fully: `node ensure-mcp-operator-patch.mjs --undo`, then the next restart. A copy of the original is kept in
+Switch off at once, no restart: `sudo rm /etc/paperclip/mcp-operator-connections`, or remove the word `resume`.
+Remove fully: `node ensure-mcp-operator-patch.mjs --undo`, then the next restart. Copies of the originals are kept in
 `/root/audit-fix-backups/mcp-operator/`.
