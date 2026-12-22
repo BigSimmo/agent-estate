@@ -1,12 +1,12 @@
 {
-  "generatedAt": "2026-12-20",
+  "generatedAt": "2026-12-22",
   "counts": {
-    "total": 580,
+    "total": 621,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 574
+    "stale": 576
   },
   "items": [
     {
@@ -49,6 +49,15 @@
       "id": "automations:crosswalk-relay",
       "kind": "automations",
       "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:gha-openclaw-hermes-backup-checks",
+      "kind": "automations",
+      "owner": "claude",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -208,6 +217,24 @@
       "stale": true
     },
     {
+      "id": "connections:gmail",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
+    {
+      "id": "connections:google-drive",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
+    {
       "id": "connections:hermes-cloud",
       "kind": "connections",
       "owner": "hermes-cloud",
@@ -287,6 +314,15 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "connections:microsoft-365",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
     },
     {
       "id": "connections:node_repl",
@@ -440,6 +476,15 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "connections:todoist",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
     },
     {
       "id": "connections:vercel",

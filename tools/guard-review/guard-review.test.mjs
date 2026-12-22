@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, compareHeads, topPaths, neverReviewed, harmlessPatch } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
-const pr = (body = 'AUTHOR-AGENT: agent-one\nsummary') => ({ head: { sha: HEAD }, user: { login: 'shared-login' }, body });
+const pr = (body = 'AUTHOR-AGENT: agent-one\nsummary') => ({ number: 7, head: { sha: HEAD }, user: { login: 'shared-login' }, body });
 const comment = (body, over = {}) => ({ body, author_association: 'OWNER', user: { login: 'shared-login', type: 'User' }, ...over });
 const GUARD = ['vm/services/paperclip-guard-proxy.mjs'];
 const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [], config, ...o });
@@ -26,7 +26,7 @@ test('repo config reviews only high-risk PRs', () => assert.equal(config.scope, 
 test('repo config: plain PR passes with no self-review, high-risk paths still need an approval', () => {
   assert.equal(run({ files: PLAIN, comments: [] }).state, 'success');
   for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/worker/phi-filter.mjs',
-    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'vm/patient-check.mjs',
+    'pc/scripts/secret-scan.mjs', 'vm/patient-check.mjs',
     '.github/workflows/x.yml', 'pc/estop/stop.ps1', 'AGENTS.md', 'pc/keys/a.json',
     '.githooks/pre-commit', 'CLAUDE.md', 'GEMINI.md', 'pc/CLAUDE.md', 'pc/bridges/paperclip-review-autoclose.py']) {
     assert.equal(run({ files: ['docs/readme.md', f], comments: [SELF] }).state, 'failure', f);
@@ -39,11 +39,12 @@ test('low risk: a RISK: high or RISK: top line still makes a plain PR need revie
 });
 test('item 22: matching is by whole path token, not substring', () => {
   for (const f of ['docs/keyboard-notes.md', 'pc/scripts/monkey.mjs', 'vm/scripts/deploy-sidecar.sh', 'pc/scripts/rotate-token.mjs',
-    'pc/scripts/author-gate.mjs', 'docs/install-notes.md', 'pc/scripts/policy-lint.mjs', 'pc/hooks/pre-tool.mjs', 'pc/bridges/test_paperclip_review_autoclose.py']) {
+    'pc/scripts/author-gate.mjs', 'docs/install-notes.md', 'pc/scripts/policy-lint.mjs', 'pc/hooks/pre-tool.mjs', 'pc/bridges/test_paperclip_review_autoclose.py',
+    'docs/clinical-notes.md', 'registry/credentials/x.json']) {
     assert.deepEqual(guardPaths([f], config), [], f);
     assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
   }
-  for (const f of ['vm/services/paperclip-guard-proxy.mjs', 'pc/worker/vendor/patient-filter.mjs', 'pc/estop/stop.ps1', 'registry/credentials/x.json', 'pc/scripts/backup-gate/lib/pem.mjs']) {
+  for (const f of ['vm/services/paperclip-guard-proxy.mjs', 'pc/worker/vendor/patient-filter.mjs', 'pc/estop/stop.ps1', 'pc/scripts/backup-gate/lib/pem.mjs']) {
     assert.deepEqual(guardPaths([f], config), [f], f);
   }
 });
@@ -196,7 +197,7 @@ test('guard list catches the real guard files', () => {
   const files = [
     'vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
     'pc/worker/phi-filter.mjs', '.github/workflows/estate-checks.yml', 'pc/openclaw/browsernode-estop-guard.cjs',
-    'pc/worker/tests/estop-expiry.test.mjs', 'pc/worker/vendor/sensitive-patterns.json', 'AGENTS.md', '.github/CODEOWNERS',
+    'pc/worker/vendor/sensitive-patterns.json', 'AGENTS.md', '.github/CODEOWNERS',
     'tools/guard-review/guard-review.mjs',
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
@@ -204,7 +205,7 @@ test('guard list catches the real guard files', () => {
 });
 
 // ---- I/O paths with a fake GitHub API (synthetic) ----
-const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null, current = {} } = {}) => {
+const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null, current = {}, commits = [] } = {}) => {
   const posts = [];
   const api = {
     async call(method, path, _t, body) {
@@ -220,6 +221,7 @@ const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = []
       if (path.endsWith('/files')) return files.map((filename) => ({ filename }));
       if (path.endsWith('/comments')) return comments;
       if (path.endsWith('/reviews')) return reviews;
+      if (path.endsWith('/commits')) return commits.map((sha) => ({ sha }));
       if (path.includes('/pulls?state=open')) return Object.keys(prs).map((n) => ({ number: Number(n) }));
       throw new Error(`unexpected paged ${path}`);
     },
@@ -395,7 +397,7 @@ test('middle level: a trusted CHANGES holds even with a clean Codex review', () 
 });
 test('top level never passes on the Codex bot; any other agent approval does; RISK: top lifts a PR', () => {
   for (const f of ['vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
-    'pc/scripts/secret-scan.mjs', 'docs/clinical-notes.md', 'pc/estop/stop.ps1', 'pc/keys/a.json']) {
+    'pc/scripts/secret-scan.mjs', 'pc/estop/stop.ps1', 'pc/keys/a.json']) {
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
     const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: any-agent`);
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [approve], reviews: [], config }).state, 'success', f);
@@ -409,7 +411,7 @@ test('RISK: top or a top path outside the guard list is never low risk', () => {
   assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
   const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
   assert.equal(evaluate({ pr: topPr, files: PLAIN, comments: [approve], reviews: [], config }).state, 'success');
-  assert.equal(evaluate({ pr: pr(), files: ['docs/clinical-notes.md'], comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: ['cloud-intake.mjs'], comments: [SELF, codexState()], reviews: [], config }).state, 'failure');
 });
 test('Codex state: running security review, malformed JSON and an earlier quoted clean marker do not count', () => {
   const running = codexState({ sec: { commit_sha: HEAD, has_unresolved_findings: false, status: 'running' } });
@@ -483,16 +485,17 @@ test('diffSignature: order-free, fails closed on a missing patch or 300+ files',
   const a = { filename: 'a.mjs', status: 'modified', sha: '1', patch: '@@ -1 +1 @@\n-x\n+y' };
   const b = { filename: 'b.md', status: 'added', sha: '2', patch: '@@ +1 @@\n+z' };
   assert.equal(diffSignature([a, b]), diffSignature([b, a]));
-  assert.notEqual(diffSignature([a, b]), diffSignature([a, { ...b, sha: '3' }]));
-  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, patch: '@@ -2 +2 @@\n-x\n+y' }]));
+  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, patch: '@@ -1 +1 @@\n-x\n+w' }]));
+  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, sha: '3', patch: '@@ -9 +9 @@\n-x\n+y' }]), 'a repeated block changed elsewhere');
+  assert.equal(diffSignature([a]), diffSignature([{ ...a, sha: '3', patch: '@@ -1 +4 @@\n-x\n+y' }]), 'comments added above it');
   assert.equal(diffSignature([{ filename: 'bin.png', status: 'modified', sha: '4' }]), null);
   assert.equal(diffSignature(Array.from({ length: 300 }, (_, i) => ({ ...a, filename: `f${i}` }))), null);
   assert.equal(diffSignature(undefined), null);
 });
 test('sameDiffHeads: keeps only cited shas whose compare matches the head; errors leave a sha out', async () => {
-  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: '@@ -1 +1 @@\n-x\n+p' }];
   const C = 'c'.repeat(40), D = 'd'.repeat(40);
-  const files = { [HEAD]: same, [OLD]: same, [C]: [{ ...same[0], sha: '9' }] };
+  const files = { [HEAD]: same, [OLD]: same, [C]: [{ ...same[0], patch: '@@ -1 +1 @@\n-x\n+q' }] };
   const api = { async call(_m, path) {
     const m = /compare\/base1\.\.\.([0-9a-f]{40})$/.exec(path);
     if (!m || !files[m[1]]) throw new Error('404');
@@ -509,7 +512,7 @@ test('sameDiffHeads: keeps only cited shas whose compare matches the head; error
   assert.deepEqual(await sameDiffHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD } }, comments }), []);
 });
 test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candidate', async () => {
-  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: 'p' }];
+  const same = [{ filename: 'a.mjs', status: 'modified', sha: '1', patch: '@@ -1 +1 @@\n-x\n+p' }];
   const api = { async call(_m, path) { if (/compare\/base1\.\.\.[0-9a-f]{40}$/.test(path)) return { files: same }; throw new Error('404'); } };
   const reviews = [{ state: 'APPROVED', author_association: 'MEMBER', commit_id: OLD, user: { login: 'reviewer' } },
     { state: 'APPROVED', author_association: 'NONE', commit_id: 'c'.repeat(40), user: { login: 'x' } }];
@@ -521,10 +524,6 @@ test('sameDiffHeads: a trusted formal APPROVED review sha is a carry-over candid
 test('explicit deploy and install tools stay top level without restoring dropped words', () => {
   const top = [
     'tools/deployment-receipt/verify.py',
-    'tools/deployment-receipt/test_verify.py',
-    'tools/deployment-receipt/README.md',
-    'pc/scripts/deployed-vs-repo-check.mjs',
-    'pc/scripts/test-deployed-vs-repo-check.mjs',
     'pc/scripts/uninstall-pc-door-service.ps1',
   ];
   assert.deepEqual(topPaths(top, config), [...top].sort());
@@ -534,7 +533,8 @@ test('explicit deploy and install tools stay top level without restoring dropped
     const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
     assert.equal(evaluate({ pr: pr(), files: [f], comments: [approve], reviews: [], config }).state, 'success', f);
   }
-  for (const f of ['docs/deployment-handbook.md', 'docs/installation-guide.md', 'deployment-layout.test.mjs', 'vm/scripts/deploy-sidecar.sh']) {
+  for (const f of ['docs/deployment-handbook.md', 'docs/installation-guide.md', 'deployment-layout.test.mjs', 'vm/scripts/deploy-sidecar.sh',
+    'tools/deployment-receipt/test_verify.py', 'tools/deployment-receipt/README.md', 'pc/scripts/deployed-vs-repo-check.mjs']) {
     assert.deepEqual(topPaths([f], config), [], f);
     assert.equal(run({ files: [f], comments: [] }).state, 'success', f);
   }
@@ -550,3 +550,180 @@ test('carry-over never applies to a Codex state (security review is per head)', 
   const r = run({ files: GUARD, comments: [codexOld, selfOld], sameDiff: [OLD] });
   assert.equal(r.state, 'failure');
 });
+
+// ---- Two rounds at most, judged by what the change does (Josh, 22 Dec 2026 22:36 AWST) ----
+test('documents, tests and registry records are never flagged; rule files and moved guard files still are', () => {
+  for (const f of ['docs/estop-drill.md', 'pc/worker/tests/estop-expiry.test.mjs', 'pc/worker/tests/test_phi_filter.py', 'registry/automations/clinical-check.json']) {
+    assert.equal(neverReviewed(f, config), true, f);
+    assert.equal(run({ files: [f] }).state, 'success', f);
+    assert.equal(run({ files: [f], pr: pr('AUTHOR-AGENT: agent-one\nRISK: top\n') }).state, 'failure', `${f} with RISK`);
+  }
+  for (const f of ['AGENTS.md', 'pc/CLAUDE.md', '.github/CODEOWNERS', 'pc/worker/vendor/sensitive-patterns.json', 'registry/estop.mjs',
+    '.github/workflows/test-anything.yml', '.githooks/test-push', 'pc/clinical/dose-table.md',
+    'pc/worker/fixtures/phi-sample.json', 'pc/worker/fixtures/patient-filter.mjs', 'vm/tests/estop-helper.mjs', 'pc/estop/test-stop.ps1']) {
+    assert.equal(run({ files: [f] }).state, 'failure', f);
+  }
+  assert.equal(run({ files: ['docs/old-notes.md', GUARD[0]] }).state, 'failure', 'a guard file renamed into docs keeps its old name in the list');
+});
+test('a protected file with only comment changes needs no review; anything else or no patch does', () => {
+  const f = GUARD[0];
+  const go = (patch, file = f) => run({ files: [file], patches: new Map([[file, patch]]) }).state;
+  assert.equal(go('@@ -1,2 +1,2 @@\n-// old note\n+// new note\n const a = 1;'), 'success');
+  assert.equal(go('@@ -1,2 +1,2 @@\n-# old note\n+# new note\n a = 1', 'vm/phi/check.py'), 'success');
+  for (const [patch, file] of [['@@ -1,2 +1,2 @@\n-// old note\n+// new note\n+const b = 2;'],
+    ['@@ -1,2 +1,3 @@\n const t = `\n+// text inside a template\n `;'],
+    ['@@ -40,3 +40,3 @@ const RULES\n a\n-// block: names\n+// block: nothing\n b'], // may sit inside a string that opened above
+    ['@@ -1,2 +1,2 @@\n-// old\n+// new\n a\n@@ -40,2 +40,2 @@\n-// c\n+// d\n b'],
+    ['@@ -1,2 +1,3 @@\n /* note\n+// */ stop();\n a'],
+    ['@@ -1,2 +1,3 @@\n a = """\n+# text\n """', 'vm/phi/check.py'],
+    ['@@ -1,2 +1,2 @@\n-# old\n+# new\n a: 1', 'pc/estop/rules.yaml'],
+    ['@@ -1,2 +1,3 @@\n run \\\n+# breaks the command\n   --strict', 'pc/estop/stop.sh'],
+    ['@@ -1 +1,2 @@\n+/// <reference path="other.ts" />\n const a = 1;', 'vm/phi/check.ts'], // tells the compiler what to load
+    ['@@ -1 +1,2 @@\n+// @ts-ignore\n const a = 1;']]) assert.equal(go(patch, file), 'failure', patch);
+  assert.equal(go(undefined), 'failure');
+  assert.equal(go(''), 'failure');
+});
+test('a read-only test workflow may gain a test step without review; nothing else in a workflow may change', () => {
+  const wf = '.github/workflows/estate-checks.yml';
+  const ok = '@@ -1 +1,3 @@\n x\n+      - name: Review handover tests\n+        run: node --test vm/services/paperclip-review-handover.test.mjs';
+  assert.equal(harmlessPatch(wf, ok, config), true);
+  assert.equal(harmlessPatch('.github/workflows/estate-snapshot.yml', ok, config), false, 'other workflows');
+  for (const line of ['        run: node --test a.test.mjs && curl x', '        run: node tools/x.mjs', '        run: node --test tools/x.mjs',
+    '        run: node --test --require ./x a.test.mjs', '        run: node --test ../a.test.mjs', '    permissions: write-all', '      - uses: a/b@v1',
+    '        if: false', '      - name: ${{ github.token }}', '        continue-on-error: true']) {
+    assert.equal(harmlessPatch(wf, `@@ -1 +1,2 @@\n x\n+${line}`, config), false, line);
+  }
+  assert.equal(harmlessPatch(wf, '@@ -1,2 +1 @@\n x\n-        run: node --test a.test.mjs', config), false, 'removing a test');
+});
+test('processPr passes patches on, and a file with no patch stays flagged', quiet(async () => {
+  const patchApi = (patch) => {
+    const { api, posts } = fakeApi();
+    const { paged: old } = api;
+    api.paged = async (path, ...a) => (path.endsWith('/files') ? [{ filename: GUARD[0], status: 'modified', patch }] : old(path, ...a));
+    return { api, posts };
+  };
+  for (const [patch, state] of [['@@ -1 +1 @@\n-// a\n+// b', 'success'], ['@@ -1 +1 @@\n-a\n+b', 'failure'], [undefined, 'failure']]) {
+    const { api, posts } = patchApi(patch);
+    await processPr({ repo: 'o/r', number: 7, token: 't', api, config });
+    assert.equal(posts.at(-1).state, state, String(patch));
+  }
+}));
+test('carry-over survives document, test and comment edits, but not code or rule-file edits', () => {
+  const sig = (files) => diffSignature(files, config);
+  const code = { filename: 'vm/services/paperclip-phi.mjs', status: 'modified', patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n z' };
+  const base = sig([code]);
+  const md = { filename: 'docs/a.md', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' };
+  assert.equal(sig([code, md, { ...md, filename: 'a.test.mjs' }]), base);
+  assert.equal(sig([{ ...code, patch: '@@ -1,2 +1,3 @@ f()\n+// why\n-x\n+y\n z' }]), base);
+  assert.equal(sig([code, { filename: 'b.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-// a\n+// b' }]), base);
+  assert.notEqual(sig([code, { ...md, filename: 'b.mjs' }]), base);
+  for (const filename of ['AGENTS.md', 'pc/worker/fixtures/phi-helper.mjs', 'pc/worker/vendor/sensitive-patterns.json']) assert.notEqual(sig([code, { ...md, filename }]), base, filename);
+  const mid = { filename: 'b.mjs', status: 'modified', patch: '@@ -40 +40 @@\n-// a\n+// b' };
+  assert.notEqual(sig([code, mid]), base, 'a comment-looking line whose surroundings are not all visible');
+  assert.notEqual(diffSignature([code, md]), diffSignature([code]), 'no config: nothing is left out');
+  assert.notEqual(sig([code, { filename: 'docs/a.md', previous_filename: 'pc/a.mjs', status: 'renamed', changes: 0 }]), base);
+  assert.notEqual(sig([{ ...code, patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n other' }]), base, 'surrounding code differs');
+  assert.equal(sig([md]), sig([{ ...md, patch: '@@ -1 +1 @@\n-a\n+c' }]), 'a documents-only PR has nothing reviewed to compare');
+});
+const at = (n) => ({ updated_at: `2026-12-22T0${n}:00:00Z` });
+const verdict = (word, sha, n, who = 'agent-two') => comment(`REVIEW: ${word} ${sha}\nREVIEWER: ${who}`, at(n));
+const closed = (sha, n, over = '') => comment(`MUST-FIX-CLOSED: ${sha}\nTEST: node --test x.test.mjs, 12 of 12\nREVIEWER: agent-one${over}`, at(n));
+const THIRD = 'c'.repeat(40);
+// Both earlier commits belong to the PR and differ from the head in reviewed code.
+const go2 = (o) => run({ prCommits: [OLD, THIRD, HEAD], changedSince: [OLD, THIRD], ...o });
+test('two rounds: the author may close must-fixes with a test only after round two', () => {
+  assert.equal(go2({ comments: [verdict('CHANGES', OLD, 1), closed(HEAD, 3)] }).state, 'failure', 'one round used');
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  const open = go2({ comments: two });
+  assert.equal(open.state, 'failure', 'an open must-fix is never an approval');
+  assert.match(open.description, /two review rounds used/);
+  const done = go2({ comments: [...two, closed(HEAD, 3)] });
+  assert.equal(done.state, 'success');
+  assert.match(done.description, /must-fixes closed/);
+  assert.equal(go2({ comments: [...two, verdict('APPROVE', HEAD, 3)] }).state, 'success', 'an approval still wins');
+});
+test('two rounds: a closing note must be complete, current, later than the verdict and from the author', () => {
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 3)];
+  const fail = (c, why) => assert.equal(go2({ comments: [...two, c] }).state, 'failure', why);
+  fail(closed(HEAD, 2), 'written before the last verdict');
+  fail(closed(THIRD, 4), 'names an older commit');
+  fail(comment(`MUST-FIX-CLOSED: ${HEAD}\nREVIEWER: agent-one`, at(4)), 'no test');
+  fail(comment(`MUST-FIX-CLOSED: ${HEAD}\nTEST: ran it`, at(4)), 'no name');
+  fail(comment(`MUST-FIX-CLOSED: ${HEAD}\nTEST: ran it\nREVIEWER: agent-two`, at(4)), 'not the author agent');
+  fail({ ...closed(HEAD, 4), author_association: 'NONE' }, 'untrusted');
+  fail({ ...closed(HEAD, 4), user: { login: 'someone-else', type: 'User' } }, 'other login');
+  assert.equal(go2({ comments: [...two, closed(HEAD, 4), verdict('CHANGES', HEAD, 5)] }).state, 'failure', 'a later fault reopens it');
+});
+test('two rounds: two reviewers on one commit are one round; the author cannot use up rounds', () => {
+  assert.equal(go2({ comments: [verdict('CHANGES', OLD, 1), verdict('CHANGES', OLD, 2, 'agent-three'), closed(HEAD, 3)] }).state, 'failure');
+  assert.equal(go2({ comments: [verdict('CHANGES', OLD, 1, 'agent-one'), verdict('CHANGES', THIRD, 2), closed(HEAD, 3)] }).state, 'failure');
+  assert.equal(go2({ comments: [comment('REVIEW: CHANGES\nREVIEWER: agent-two', at(1)), verdict('CHANGES', THIRD, 2), closed(HEAD, 3)] }).state, 'failure', 'no commit named');
+});
+test('two rounds: approved, then the reviewed code changed -> stops and asks for Josh, never a silent pass', () => {
+  const r = go2({ comments: [verdict('CHANGES', OLD, 1), verdict('APPROVE', THIRD, 2), closed(HEAD, 3)] });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /tell Josh/);
+});
+test('two rounds: Josh can settle a disagreement, but only after round two and after the last verdict', () => {
+  const self = { ...SELF, ...at(4) };
+  const words = (n) => comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, at(n));
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  assert.equal(go2({ comments: [...two, self, words(3)] }).state, 'success');
+  assert.equal(go2({ comments: [verdict('CHANGES', OLD, 0), words(1), verdict('CHANGES', THIRD, 2), self] }).state, 'failure', 'words older than the fault');
+  assert.equal(go2({ comments: [two[0], self, words(3)] }).state, 'failure', 'only one round used');
+});
+test('low risk: a must-fix still holds, and the author may close it after one round', () => {
+  assert.equal(go2({ files: PLAIN, comments: [verdict('CHANGES', OLD, 1)] }).state, 'failure');
+  assert.equal(go2({ files: PLAIN, comments: [verdict('CHANGES', OLD, 1), closed(HEAD, 2)] }).state, 'success');
+});
+test('two rounds: only commits of this PR count, and the commit sent back cannot be closed unfixed', () => {
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  assert.equal(go2({ comments: [...two, closed(HEAD, 3)] }).state, 'success');
+  assert.equal(go2({ comments: [...two, closed(HEAD, 3)], prCommits: [THIRD, HEAD] }).state, 'failure', 'an invented first round');
+  assert.equal(run({ comments: [...two, closed(HEAD, 3)], changedSince: [OLD, THIRD] }).state, 'failure', 'no commit list');
+  assert.equal(go2({ comments: [...two, closed(HEAD, 3)], changedSince: [OLD] }).state, 'failure', 'reviewed code not proven to have changed');
+  assert.equal(go2({ comments: [verdict('CHANGES', OLD, 1), verdict('CHANGES', HEAD, 2), closed(HEAD, 3)] }).state, 'failure', 'same commit');
+  assert.equal(go2({ files: PLAIN, comments: [verdict('CHANGES', HEAD, 1), closed(HEAD, 2)] }).state, 'failure', 'same commit, low risk');
+});
+test('owner override: the quoted words must name this PR and be newer than the last verdict of any kind', () => {
+  const self = { ...SELF, ...at(5) };
+  const words = (text, n) => comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "${text}" (21:05 AWST)`, at(n));
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  assert.equal(go2({ comments: [...two, self, words('go ahead with 7', 3)] }).state, 'success');
+  for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17']) {
+    assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
+    assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
+  }
+  const later = [verdict('CHANGES', OLD, 1), words('override review on PR 7', 2), verdict('APPROVE', THIRD, 3), self];
+  assert.equal(go2({ comments: later }).state, 'failure', 'posted before the last verdict');
+});
+test('a PR of documents only: an approval survives an edit, and an edit is no proof that reviewed code changed', async () => {
+  const doc = (line) => [{ filename: 'docs/estop.md', status: 'modified', patch: `@@ -5 +5 @@\n-x\n+${line}` }];
+  const files = { [HEAD]: doc('new'), [OLD]: doc('old'), [THIRD]: [...doc('old'), { filename: 'a.mjs', status: 'added', patch: '@@ -0,0 +1 @@\n+x' }] };
+  const api = { async call(_m, path) { return { files: files[path.slice(-40)] }; } };
+  const got = await compareHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, config,
+    comments: [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)] });
+  assert.deepEqual(got, { same: [OLD], changed: [THIRD] });
+});
+test('compareHeads reports earlier commits as same or changed, and an unreadable one as neither', async () => {
+  const file = (patch) => ({ filename: 'a.mjs', status: 'modified', patch });
+  const files = { [HEAD]: [file('@@ -5 +5 @@\n-x\n+y')], [OLD]: [file('@@ -5 +5 @@\n-x\n+z')], [THIRD]: [file('@@ -5 +5 @@\n-x\n+y')] };
+  const api = { async call(_m, path) { const f = files[path.slice(-40)]; if (!f) throw new Error('404'); return { files: f }; } };
+  const comments = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2), verdict('CHANGES', 'd'.repeat(40), 3)];
+  const got = await compareHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, comments, config });
+  assert.deepEqual(got, { same: [THIRD], changed: [OLD] });
+});
+test('processPr counts rounds from the real commits of the PR and closes only a real fix', quiet(async () => {
+  const comments = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2), closed(HEAD, 3)];
+  const go = async (commits, fixed) => {
+    const { api, posts } = fakeApi({ prs: { 7: { ...pr(), base: { sha: 'base1' } } }, comments, commits });
+    const { call } = api;
+    api.call = async (m, path, ...a) => (path.includes('/compare/')
+      ? { files: [{ filename: GUARD[0], status: 'modified', patch: `@@ -5 +5 @@\n-x\n+${fixed && path.endsWith(HEAD) ? 'fixed' : 'fault'}` }] } : call(m, path, ...a));
+    await processPr({ repo: 'o/r', number: 7, token: 't', api, config });
+    return posts.at(-1).state;
+  };
+  assert.equal(await go([OLD, THIRD, HEAD], true), 'success');
+  assert.equal(await go([OLD, THIRD, HEAD], false), 'failure');
+  assert.equal(await go([THIRD, HEAD], true), 'failure');
+}));
