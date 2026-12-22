@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
-import { basename, dirname, join, parse, resolve, sep } from 'node:path';
+import { link, lstat, mkdir, open, readdir, readFile, statfs, unlink } from 'node:fs/promises';
+import { basename, dirname, extname, join, parse, resolve, sep } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 // Yearly exit-copy. Dry-run by default. Never deletes, moves or overwrites user files.
@@ -15,8 +16,9 @@ const FILE_OPEN_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 const TEMP_OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
 // EISDIR: how Node reports Windows ERROR_INVALID_FUNCTION, which FAT-type disks (Google Drive for Desktop) return for hard links.
 const LINK_FALLBACK_CODES = new Set(['EISDIR', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS', 'EPERM']);
-// A full disk fails every later file as well, so the copy stops there.
-const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT']);
+// Too little disk space fails every later file as well, so the whole copy stops there.
+const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT', 'LOW_SPACE']);
+const SPACE_POLL_MS = 30 * 1000;
 // All-dot names ('.', '..') would escape the service folder, so they become '_'.
 const sanitise = name => { const s = String(name).replace(/[^A-Za-z0-9._-]/g, '_'); return /^\.*$/.test(s) ? '_' : s; };
 
@@ -416,7 +418,10 @@ async function present(path) {
 }
 
 export function parseArgs(argv, env = {}) {
-  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000, skipExcludedWalk: false };
+  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000, skipExcludedWalk: false,
+    // Google Drive for Desktop caches each file on the system disk until it is uploaded, and its own drive letter only
+    // repeats that disk's free space, so watch the system disk. No space path means no check.
+    spacePath: env.SystemDrive ? env.SystemDrive + '\\' : undefined, minFreeGb: 20, spaceWaitMin: 240 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--apply') opts.apply = true;
@@ -425,12 +430,17 @@ export function parseArgs(argv, env = {}) {
     else if (arg === '--drive-root') opts.driveRoot = argv[++i];
     else if (arg === '--year') opts.year = Number(argv[++i]);
     else if (arg === '--export-timeout-ms') opts.exportTimeoutMs = Number(argv[++i]);
+    else if (arg === '--space-path') opts.spacePath = argv[++i];
+    else if (arg === '--min-free-gb') opts.minFreeGb = Number(argv[++i]);
+    else if (arg === '--space-wait-min') opts.spaceWaitMin = Number(argv[++i]);
     else throw new Error('Unknown argument: ' + arg);
   }
   if (!opts.config) throw new Error('--config is required');
   if (!opts.driveRoot) throw new Error('--drive-root or EXIT_COPY_DRIVE_ROOT is required');
   if (!Number.isInteger(opts.year) || opts.year < 1970 || opts.year > 9999) throw new Error('Invalid --year');
   if (!Number.isInteger(opts.exportTimeoutMs) || opts.exportTimeoutMs < 1) throw new Error('Invalid --export-timeout-ms');
+  if (!Number.isFinite(opts.minFreeGb) || opts.minFreeGb < 0) throw new Error('Invalid --min-free-gb');
+  if (!Number.isFinite(opts.spaceWaitMin) || opts.spaceWaitMin < 0) throw new Error('Invalid --space-wait-min');
   return opts;
 }
 
@@ -647,54 +657,89 @@ async function copyAtomic(pair, source, exportTimeoutMs) {
   });
 }
 
-// True only when the destination is a regular file with the same content as the source.
-async function sameContent(pair) {
-  return withDestination(pair.to, false, async target => {
-    if (!(await lstat(target)).isFile()) return false;
-    const [have, want] = [await hashFileStream(target), await hashFileStream(pair.from)];
-    return have.bytes === want.bytes && have.sha256 === want.sha256;
-  });
-}
-
-// An export can't be compared without running it again, and two runs may differ byte for byte. Exports are
-// published only once complete, so a non-empty one is kept and reported as not compared.
-async function exportPresent(pair) {
-  return withDestination(pair.to, false, async target => {
-    const info = await lstat(target);
-    return info.isFile() && info.size > 0;
-  });
-}
-
-// Copies one pair, or accepts what an earlier run already copied. Never replaces an existing destination.
-async function applyPair(pair, source, exportTimeoutMs) {
-  if (pair.exists) {
-    if (source.kind === 'command') return await exportPresent(pair) ? { notCompared: 1 } : { reason: 'exists' };
-    return await sameContent(pair) ? { alreadyCopied: 1 } : { reason: 'exists' };
+// Waits until writing `bytes` more would still leave the minimum free, so uploads can catch up. Gives up after the limit.
+async function waitForSpace(bytes, { spacePath, minFreeGb, spaceWaitMin }) {
+  if (!spacePath) return;
+  const deadline = Date.now() + spaceWaitMin * 60 * 1000;
+  while (true) {
+    const info = await statfs(spacePath);
+    if (info.bavail * info.bsize - (bytes ?? 0) >= minFreeGb * 1024 ** 3) return;
+    const left = deadline - Date.now();
+    if (left <= 0) throw Object.assign(new Error('not enough free disk space'), { code: 'LOW_SPACE' });
+    await sleep(Math.min(SPACE_POLL_MS, left));
   }
-  const bytes = await copyAtomic(pair, source, exportTimeoutMs);
-  return bytes === null ? { reason: 'hash mismatch: ' + pair.to } : { files: 1, bytes };
 }
 
-async function applyItem(source, item, exportTimeoutMs) {
-  const totals = { files: 0, bytes: 0, alreadyCopied: 0, notCompared: 0 };
+// Size of a destination file, or 0 when something else (a folder or link) is there.
+async function fileSize(path) {
+  return withDestination(path, false, async target => {
+    const info = await lstat(target);
+    return info.isFile() ? info.size : 0;
+  });
+}
+
+async function sameContent(path, want) {
+  return withDestination(path, false, async target => {
+    const info = await lstat(target);
+    return info.isFile() && info.size === want.bytes && (await hashFileStream(target)).sha256 === want.sha256;
+  });
+}
+
+// Copies one pair, or accepts what an earlier run already copied. Never replaces an existing destination: a source
+// that differs from it is saved beside it, named by its content so that running again doesn't add another copy.
+async function applyPair(pair, source, opts) {
+  let to = pair.to;
+  if (pair.exists) {
+    if (source.kind === 'command') {
+      // An export can't be compared without running it again, and two runs may differ byte for byte. Exports are
+      // published only once complete, so a non-empty one is kept and reported as not compared.
+      const size = await fileSize(to);
+      return size > 0 ? { notCompared: 1, expectedBytes: size } : { reason: 'exists' };
+    }
+    const want = await hashFileStream(pair.from);
+    if (await sameContent(to, want)) return { alreadyCopied: 1, expectedBytes: want.bytes };
+    const ext = extname(to);
+    to = join(dirname(to), `${basename(to, ext)}.changed-${want.sha256.slice(0, 12)}${ext}`);
+    if (await present(to)) {
+      return await sameContent(to, want)
+        ? { alreadyCopied: 1, expectedBytes: want.bytes, savedAs: to }
+        : { reason: 'exists' };
+    }
+  }
+  await waitForSpace(pair.bytes, opts);
+  const bytes = await copyAtomic({ ...pair, to }, source, opts.exportTimeoutMs);
+  if (bytes === null) return { reason: 'hash mismatch: ' + to };
+  return { files: 1, bytes, expectedBytes: bytes, ...(to !== pair.to && { savedAs: to }) };
+}
+
+async function applyItem(source, item, opts) {
+  // expectedBytes covers new and already copied files: the figure to compare with Google Drive online.
+  const totals = { files: 0, bytes: 0, alreadyCopied: 0, notCompared: 0, expectedBytes: 0 };
   if (item.error) return { name: item.name, ok: false, ...totals, reason: item.error };
   if (item.pairs.some(p => p.unsupported) || item.unsupported.length) return { name: item.name, ok: false, ...totals, reason: 'unsupported entry (not a regular file)' };
   // One bad file must not strand the rest of the folder: carry on, then report every failure.
   const failed = [];
+  const savedUnderNewName = [];
+  let stop = false;
   for (const pair of item.pairs) {
     let result;
-    let diskFull = false;
     try {
-      result = await applyPair(pair, source, exportTimeoutMs);
+      result = await applyPair(pair, source, opts);
     } catch (err) {
-      diskFull = DISK_FULL_CODES.has(err.code);
+      stop = DISK_FULL_CODES.has(err.code);
       result = { reason: err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message) };
     }
     if (result.reason) failed.push({ destination: pair.to, reason: result.reason });
+    if (result.savedAs) savedUnderNewName.push({ destination: pair.to, savedAs: result.savedAs });
     for (const key of Object.keys(totals)) totals[key] += result[key] ?? 0;
-    if (diskFull) break;
+    if (stop) break;
   }
-  return { name: item.name, ok: failed.length === 0, ...totals, ...(failed.length && { reason: failed[0].reason, failed }) };
+  return {
+    name: item.name, ok: failed.length === 0, ...totals,
+    ...(savedUnderNewName.length && { savedUnderNewName }),
+    ...(failed.length && { reason: failed[0].reason, failed }),
+    ...(stop && { stopped: true }),
+  };
 }
 
 // The Drive folder must already be there: a mistyped or unmounted one would otherwise be created on the local disk.
@@ -729,9 +774,14 @@ export async function main(argv, env = process.env, write = s => process.stdout.
     return ok ? 0 : 1;
   }
   const results = [];
-  for (const [i, item] of items.entries()) results.push(await applyItem(config.sources[i], item, opts.exportTimeoutMs));
-  const ok = results.every(r => r.ok);
-  write(JSON.stringify({ mode: 'apply', ok, items: results }, null, 2) + '\n');
+  for (const [i, item] of items.entries()) {
+    const result = await applyItem(config.sources[i], item, opts);
+    results.push(result);
+    if (result.stopped) break;
+  }
+  const ok = results.length === items.length && results.every(r => r.ok);
+  // ok means copied into the Drive folder. Uploading is Drive's job, so compare counts and sizes online before calling it done.
+  write(JSON.stringify({ mode: 'apply', ok, uploadConfirmed: false, items: results }, null, 2) + '\n');
   return ok ? 0 : 1;
 }
 
