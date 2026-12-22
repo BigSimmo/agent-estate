@@ -334,7 +334,7 @@ class WorkingFilter(Guarded):
     def test_every_mail_tool_marks_the_session_as_patient_mail(self):
         used = self.module._uses_patient_tools
         for name in ("mcp_josh_mail_mail_search", "mcp__Josh-Mail__mail_read", "mail_thread", "outlook_read", "patient_lookup",
-                     "mcp_outlook_local_documents_search"):
+                     "mcp_outlook_local_documents_search", "search_everywhere", "mcp__search-everywhere__search_everywhere"):
             self.assertTrue(used({"name": name}), name)
         for name in ("mail_notifications", "mcp_outlook_mail_notifications", "gmail_search", "web_search", "supermemory-save"):
             self.assertFalse(used({"name": name}), name)

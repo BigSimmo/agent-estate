@@ -67,10 +67,11 @@ _HOSPITAL_NUMBER_RE = re.compile(
 
 # A Health WA mail address: the text came from, or is about, work mail.
 _WORK_ADDRESS_RE = re.compile(r"@(?:[\w-]+\.)*health\.wa\.gov\.au", re.I)
-# Tools that read Health WA mail or patient records: the local Outlook tools and the Josh Mail connector, by any prefix.
+# Tools that read Health WA mail or patient records: the local Outlook tools, the Josh Mail connector and
+# search_everywhere (it returns mail snippets), by any prefix.
 # mail_notifications only switches alerts, and the plugin leaves it out too.
 _PATIENT_TOOL_RE = re.compile(
-    r"^(?!(?:.*_)?mail_notifications$).*(?:outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?<![a-z])mail[_-]|documents_search)", re.I)
+    r"^(?!(?:.*_)?mail_notifications$).*(?:outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?<![a-z])mail[_-]|documents_search|search[ _-]?everywhere)", re.I)
 
 
 def _visible(text: str) -> str:
