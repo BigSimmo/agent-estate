@@ -45,7 +45,7 @@ export const listTools = (agentConnection, principal) => [...(agentConnection ? 
 const ZOD = `const s = () => new Proxy(function () {}, { get: (_t, k) => k === 'then' ? undefined : s(), apply: () => s() }); export const z = s();`;
 const CONTRACTS = `import { z } from "zod";
 export class McpCapabilityError extends Error {}
-export class McpApiError extends Error { constructor(status) { super("api"); this.status = status; } }
+export class McpApiError extends Error { constructor(status, details = {}) { super("api"); this.status = status; this.details = details; } }
 export const company = { companyId: z.uuid() }; export const requestId = z.uuid(); export const boundedLimit = z.number();
 export const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v) ? v : {};
 export const pick = (v, keys) => Object.fromEntries(keys.filter((k) => k in object(v)).map((k) => [k, object(v)[k]]));
@@ -268,4 +268,98 @@ test('ESTOP: never over here while the shared reader says it is active', async (
   fs.writeFileSync(stop, JSON.stringify({ reason: 'maintenance', expires_at: past }));
   assert.equal(readEstop(stop).active, false);
   assert.equal(estopActive(), false);
+});
+
+test('cancel task: stops its runs first, then closes it, and never hides a half-finished cancel', async (t) => {
+  const f = fixture(t);
+  f.run();
+  const { createPublicMcpExecutor, McpApiError } = await import(pathToFileURL(f.target));
+  const { operatorSettings, cancelTaskTiming } = await import(pathToFileURL(path.join(f.dir, 'operator-capabilities.js')));
+  const allow = path.join(f.root, 'allow');
+  const stop = path.join(f.root, 'ESTOP');
+  fs.writeFileSync(allow, 'conn-1\n', { mode: 0o644 });
+  Object.assign(operatorSettings, { allowFile: allow, allowFileOwner: process.getuid?.() ?? 0, estopFile: stop });
+  cancelTaskTiming.waitMs = 0;
+  t.mock.method(console, 'log', () => {});
+
+  // A small Paperclip: it refuses the close while any run of the task is active, as the real one does.
+  let n = 0;
+  const cancel = async (setup = {}) => {
+    const w = { task: { id: 'task', companyId: 'c', identifier: 'JOSA-1', status: 'in_progress', assigneeAgentId: 'agent' }, runs: {}, hidden: [], calls: [], hook: () => {}, ...setup };
+    const active = (id) => ['queued', 'running', 'scheduled_retry'].includes(w.runs[id].status);
+    const api = async (_p, method, url, body) => {
+      w.calls.push(`${method} ${url}`);
+      w.hook(method, url, w);
+      if (url === '/issues/record') return { companyId: 'c' };
+      if (method === 'GET' && /^\/issues\/(task|JOSA-1)\?view=core$/.test(url)) return { ...w.task };
+      if (url === '/issues/task/live-runs') return Object.keys(w.runs).filter((id) => active(id) && !w.hidden.includes(id)).map((id) => ({ id }));
+      if (url === '/issues/task/runs') return Object.entries(w.runs).map(([runId, run]) => ({ runId, status: run.status }));
+      const [, id, action] = url.match(/^\/heartbeat-runs\/(\w+)(\/cancel)?$/) || [];
+      if (id && action) { w.runs[id].status = 'cancelled'; return {}; }
+      if (id) return { id, companyId: 'c', issueId: 'task', ...w.runs[id] };
+      assert.equal(`${method} ${url}`, 'PATCH /issues/task');
+      if (Object.keys(w.runs).some(active)) throw new McpApiError(409, { code: 'MCP_ACTIVE_EXECUTION' });
+      Object.assign(w.task, body);
+      return w.task;
+    };
+    const input = { companyId: 'c', taskId: 'JOSA-1', recordTaskId: 'record', requestId: `t${n += 1}`, ...setup.args };
+    const execute = createPublicMcpExecutor(new Map(), { actor: { type: 'board' }, grant: { id: 'conn-1' } }, api);
+    try { w.result = await execute('paperclip_cancel_task', input); } catch (error) { w.error = error; }
+    w.writes = w.calls.filter((c) => !c.startsWith('GET'));
+    return w;
+  };
+
+  // Busy: running and queued work is stopped before the one closing update.
+  let w = await cancel({ runs: { r1: { status: 'running' }, r2: { status: 'queued' }, old: { status: 'succeeded' } } });
+  assert.deepEqual(w.writes, ['POST /heartbeat-runs/r1/cancel', 'POST /heartbeat-runs/r2/cancel', 'PATCH /issues/task']);
+  assert.deepEqual([w.task.status, w.task.assigneeAgentId, w.result.closed], ['cancelled', null, true]);
+  assert.deepEqual(w.result.stoppedRuns, ['r1', 'r2']);
+  assert.deepEqual([w.result.task.previousStatus, w.result.task.previousAssigneeAgentId], ['in_progress', 'agent']);
+
+  // Idle: just the close. A waiting retry that the live list leaves out is found after the refusal.
+  assert.deepEqual((await cancel()).writes, ['PATCH /issues/task']);
+  w = await cancel({ runs: { retry: { status: 'scheduled_retry' } }, hidden: ['retry'] });
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns], [true, ['retry']]);
+
+  // A new run that starts in between is stopped too.
+  let started = false;
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (m, _u, x) => { if (m === 'PATCH' && !started) { started = true; x.runs.r9 = { status: 'queued' }; } } });
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns], [true, ['r1', 'r9']]);
+
+  // Paperclip answering "too busy" is retried, on reads and on the close. A stop still being carried out is waited for.
+  for (const [where, error] of [[/view=core/, [429]], [/live-runs/, [429]], [/^PATCH/, [429]], [/r1\/cancel/, [409, { code: 'native_stop_pending' }]]]) {
+    let left = 2;
+    w = await cancel({ runs: { r1: { status: 'running' } }, hook: (m, u) => { if (where.test(m === 'PATCH' ? m : u) && left-- > 0) throw new McpApiError(...error); } });
+    assert.equal(w.result?.closed, true, String(where));
+  }
+  // It gives up in the end, and says what it had already stopped.
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (m) => { if (m === 'PATCH') throw new McpApiError(429); } });
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns, w.writes.filter((c) => c.startsWith('PATCH')).length], [false, ['r1'], cancelTaskTiming.rounds]);
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (m) => { if (m === 'PATCH') throw new Error('lost'); } });
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns], [null, ['r1']]);
+
+  // Refused with nothing changed.
+  for (const [why, setup] of [
+    [/waiting for a review/, { task: { id: 'task', companyId: 'c', status: 'in_review' } }],
+    [/waiting for a review/, { task: { id: 'task', companyId: 'c', status: 'in_progress', executionState: { status: 'pending' } } }],
+    [/already done/, { task: { id: 'task', companyId: 'c', status: 'done' } }],
+    [/already cancelled/, { task: { id: 'task', companyId: 'c', status: 'cancelled' } }],
+    [/authorized company/, { task: { id: 'task', companyId: 'other', status: 'todo' } }],
+    [/different task/, { args: { recordTaskId: 'task' } }],
+    [/working on another task/, { runs: { r1: { status: 'running', issueId: 'another' } } }],
+  ]) {
+    w = await cancel({ runs: { r1: { status: 'running' } }, ...setup });
+    assert.match(w.error?.message ?? '', why);
+    assert.deepEqual(w.writes, [], String(why));
+  }
+
+  // The emergency stop wins, before the first change and between two.
+  fs.writeFileSync(stop, '');
+  w = await cancel({ runs: { r1: { status: 'running' } } });
+  assert.match(w.error.message, /emergency stop/);
+  assert.deepEqual(w.writes, []);
+  fs.rmSync(stop);
+  w = await cancel({ runs: { r1: { status: 'running' }, r2: { status: 'running' } }, hook: (_m, u) => { if (u.endsWith('r1/cancel')) fs.writeFileSync(stop, ''); } });
+  assert.deepEqual([w.writes, w.result.closed, w.result.stoppedRuns], [['POST /heartbeat-runs/r1/cancel'], false, ['r1']]);
+  assert.match(w.result.message, /still open.*emergency stop/);
 });

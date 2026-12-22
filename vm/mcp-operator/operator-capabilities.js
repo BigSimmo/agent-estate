@@ -5,7 +5,7 @@
 //
 // ALLOW_FILE switches the tools on, one connection id per line. It must be a root-owned file that only root can
 // write, and it is read on every call, so emptying or removing it switches the tools off at once:
-//   <connection id>            list and cancel runs, pause agents, clear an agent's error
+//   <connection id>            list and cancel runs, cancel a busy task, pause agents, clear an agent's error
 //   <connection id> resume     the same, and resume agents
 // `admitted` runs in the patched executor before any stored result is looked up, and hides the tools elsewhere.
 import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
@@ -91,7 +91,7 @@ async function readAgent(principal, args, api) {
 }
 
 /** Checks the record task and ESTOP, then sends the one change. The journal shows the attempt and how it ended. */
-async function change(principal, args, api, action, target, path, allowed) {
+async function change(principal, args, api, action, target, path, allowed, method = "POST", body = {}) {
     const record = object(await api(principal, "GET", `/issues/${pathId(args.recordTaskId)}`));
     if (record.companyId !== args.companyId)
         refuse("The record task is not in the authorized company.", 403);
@@ -102,13 +102,80 @@ async function change(principal, args, api, action, target, path, allowed) {
     const log = (state) => console.log(`[mcp-operator] ${state} ${action} ${target} connection=${principal.grant.id} request=${args.requestId} record=${args.recordTaskId}`);
     log("attempt");
     try {
-        const result = await api(principal, "POST", path, {});
+        const result = await api(principal, method, path, body);
         log("done");
         return result;
     }
     catch (error) {
         log(error instanceof McpApiError && error.status < 500 ? "refused" : "unknown");
         throw error;
+    }
+}
+
+export const cancelTaskTiming = { rounds: 6, waitMs: 2000 }; // The tests change this object.
+const ACTIVE_RUN = ["queued", "running", "scheduled_retry"];
+
+/**
+ * Cancels one task even while an agent is working on it. Paperclip refuses that from this connection in one step, and a
+ * new run can start between two. So each round reads the task, stops its runs, then unassigns and cancels it in one
+ * update, and goes round again if Paperclip says it is still held or too busy. It never deletes anything. Once a run
+ * has been stopped the answer always says so, even if the task could not be closed.
+ */
+async function cancelTask(principal, args, api) {
+    const get = (path) => api(principal, "GET", path);
+    const stopped = [];
+    let first;
+    let held = false; // Paperclip still sees a run that the short list did not show.
+    const answer = (closed, message) => ({
+        closed, message, stoppedRuns: stopped,
+        // What to put back to undo it.
+        task: { ...pick(first, ["id", "identifier", "title"]), previousStatus: first.status,
+            previousAssigneeAgentId: first.assigneeAgentId ?? null, previousAssigneeUserId: first.assigneeUserId ?? null },
+    });
+    for (let round = 1;; round += 1) {
+        try {
+            // view=core leaves out the slow parts of a task page, so this works while Paperclip is overloaded.
+            const task = object(await get(`/issues/${pathId(args.taskId)}?view=core`));
+            if (task.companyId !== args.companyId)
+                refuse("Task is not in the authorized company.", 403);
+            first ??= task;
+            if (["done", "cancelled"].includes(task.status))
+                refuse(`That task is already ${task.status}.`);
+            if (task.status === "in_review" || object(task.executionState).status === "pending")
+                refuse("That task is waiting for a review, so it was not cancelled. Use a CLOSE-REQUEST: cancelled comment.", 403);
+            if (task.id === args.recordTaskId)
+                refuse("Write the record on a different task. A comment on this one can start it again.");
+            const issue = `/issues/${pathId(task.id)}`;
+            const ids = rows(await get(`${issue}/live-runs`)).map((run) => run.id);
+            if (held)
+                ids.push(...rows(await get(`${issue}/runs`)).filter((run) => ACTIVE_RUN.includes(run.status)).map((run) => run.runId));
+            for (const id of new Set([...ids, task.executionRunId, task.checkoutRunId])) {
+                if (!id || stopped.includes(id))
+                    continue;
+                const run = object(await get(`/heartbeat-runs/${pathId(id)}`));
+                if (run.companyId !== args.companyId || !ACTIVE_RUN.includes(run.status))
+                    continue;
+                if (![run.issueId, run.nativeIssueId, object(run.contextSnapshot).issueId].includes(task.id))
+                    refuse("That task is held by a run that is working on another task, so nothing more was stopped.");
+                await change(principal, args, api, "cancel_run", id, `/heartbeat-runs/${pathId(id)}/cancel`, listed);
+                stopped.push(id);
+            }
+            await change(principal, args, api, "cancel_task", task.id, issue, listed, "PATCH", { assigneeAgentId: null, assigneeUserId: null, status: "cancelled" });
+            return answer(true, "Cancelled and unassigned. Its record is kept.");
+        }
+        catch (error) {
+            const known = error instanceof McpApiError;
+            const code = known ? error.details?.code : "";
+            held ||= code === "MCP_ACTIVE_EXECUTION";
+            if (known && round < cancelTaskTiming.rounds && (error.status === 429 || ["MCP_ACTIVE_EXECUTION", "native_stop_pending"].includes(code))) {
+                await new Promise((resolve) => setTimeout(resolve, cancelTaskTiming.waitMs));
+                continue;
+            }
+            if (!stopped.length)
+                throw error;
+            return known && error.status < 500 ? answer(false, `The task is still open. ${error.message}`)
+                : answer(null, "Paperclip did not confirm the last step. Read the task before doing anything else.");
+        }
     }
 }
 
@@ -132,10 +199,16 @@ export const operatorMcpCapabilities = [
             const found = object(await api(p, "GET", `/heartbeat-runs/${pathId(a.runId)}`));
             if (found.companyId !== a.companyId)
                 refuse("Run is not in the authorized company.");
-            if (!["queued", "running", "scheduled_retry"].includes(found.status))
+            if (!ACTIVE_RUN.includes(found.status))
                 refuse("That run has already ended.");
             return { run: pick(await change(p, a, api, "cancel_run", a.runId, `/heartbeat-runs/${pathId(a.runId)}/cancel`, listed), runFields) };
         },
+    },
+    {
+        name: "paperclip_cancel_task", admitted: listed, configure: true, destructive: true,
+        description: "Cancel one task even while an agent is working on it: stops its queued and running work, then unassigns and cancels it. Unsaved work in those runs is lost; the task and its history are kept. Paperclip stops its own side: a remote worker that has already started may still finish. Never for a task waiting for review. Check `closed` in the answer.",
+        schema: z.object({ ...company, taskId: z.string().regex(/^([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[a-z][a-z0-9]*-\d+)$/i).describe("The task's UUID or its identifier, such as JOSA-123."), requestId, recordTaskId }).strict(),
+        run: cancelTask,
     },
     {
         name: "paperclip_pause_agent", admitted: listed, configure: true, destructive: true,
