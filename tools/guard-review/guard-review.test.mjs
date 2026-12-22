@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
+import { evaluate, guardPaths, hasOwnerWords, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -630,7 +630,7 @@ test('item 14: ESTOP, patient filter, secret scanner, and approval rules require
   assert.equal(run({ files: GUARD, comments: [approve] }).state, 'success');
 });
 
-test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WORDS accepted, bot RISK lines honoured, distinct REVIEWER enforced on all logins', () => {
+test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, bot review-inline JOSH-WORDS refused, bot RISK lines honoured, distinct REVIEWER enforced on all logins', () => {
   const f = ['pc/estop/stop.ps1'];
   // 1a. Stale JOSH-WORDS before REVIEW: CHANGES cannot pair with a later approve without fresh JOSH-WORDS.
   const earlyWords = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\n${WORDS}`, { created_at: '2026-12-22T01:00:00Z' });
@@ -642,11 +642,14 @@ test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WO
   // 1b. OWNER-OVERRIDE alone never satisfies hasOwnerWords even alongside a separate agent approval.
   const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { created_at: '2026-12-22T05:00:00Z' });
   assert.equal(run({ files: f, comments: [laterApprove, ov] }).state, 'failure');
-  // 1c. bigsimmo-agents[bot] COMMENTED PR review with inline JOSH-WORDS passes without a duplicate issue comment.
+  // 1c. bigsimmo-agents[bot] COMMENTED PR review with inline JOSH-WORDS is refused as owner authorization;
+  // a human OWNER must post OWNER-APPROVAL/JOSH-WORDS directly on the exact 40-char head SHA.
   const byBigSimmo = { head: { sha: HEAD }, user: { login: 'BigSimmo', type: 'User' }, body: 'AUTHOR-AGENT: codex' };
   const botRev = botComment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: grokbot\n${WORDS}`, AGENTS_BOT,
     { state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T06:00:00Z' });
-  assert.equal(evaluate({ pr: byBigSimmo, files: f, comments: [], reviews: [botRev], config }).state, 'success');
+  assert.equal(evaluate({ pr: byBigSimmo, files: f, comments: [], reviews: [botRev], config }).state, 'failure');
+  const ownerWords = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, { user: { login: 'BigSimmo', type: 'User' } });
+  assert.equal(evaluate({ pr: byBigSimmo, files: f, comments: [ownerWords], reviews: [botRev], config }).state, 'success');
   // 2. bigsimmo-agents[bot] (CONTRIBUTOR) RISK: high / RISK: top comments lift low-risk paths.
   assert.equal(run({ files: PLAIN, comments: [botComment('RISK: high because live state')] }).state, 'failure');
   assert.equal(run({ files: PLAIN, comments: [botComment('RISK: top')] }).state, 'failure');
@@ -672,4 +675,49 @@ test('item 14: RISK lines in a trusted bot review body escalate; pending and unt
     assert.equal(run({ files: PLAIN, reviews: [rev(line, { state: 'PENDING' })] }).state, 'success', `${line} pending`);
     assert.equal(run({ files: PLAIN, reviews: [rev(line, { author_association: 'NONE' })] }).state, 'success', `${line} untrusted`);
   }
+});
+
+test('item 14: hasOwnerWords refuses bots and non-OWNER collaborators/members; requires human OWNER with exact 40-char head SHA', () => {
+  const f = ['pc/estop/stop.ps1'];
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const ownerApprovalBody = `OWNER-APPROVAL: ${HEAD}\n${WORDS}`;
+  const approveWithWords = `REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\n${WORDS}`;
+
+  // (a) Bot-posted OWNER-APPROVAL / JOSH-WORDS (including bigsimmo-agents[bot], even with spoofed OWNER association) is refused.
+  const botComments = [
+    botComment(ownerApprovalBody, AGENTS_BOT, { author_association: 'CONTRIBUTOR' }),
+    botComment(ownerApprovalBody, AGENTS_BOT, { author_association: 'OWNER' }),
+    botComment(approveWithWords, AGENTS_BOT, { author_association: 'CONTRIBUTOR' }),
+    botComment(ownerApprovalBody, 'github-actions[bot]', { author_association: 'OWNER' }),
+    botComment(ownerApprovalBody, 'cubic-dev-ai[bot]', { author_association: 'OWNER' }),
+    { body: ownerApprovalBody, author_association: 'OWNER', user: { login: 'spoofed[bot]', type: 'User' } },
+    { body: ownerApprovalBody, author_association: 'OWNER', user: { login: 'BigSimmo', type: 'Bot' } },
+    { body: ownerApprovalBody, author_association: 'OWNER', user: { login: 'BigSimmo' } },
+  ];
+  for (const bc of botComments) {
+    assert.equal(hasOwnerWords([bc], [], HEAD), false, `comment refused: ${bc.user.login}/${bc.user.type}/${bc.author_association}`);
+    assert.equal(run({ files: f, comments: [approve, bc] }).state, 'failure', `eval comment refused: ${bc.user.login}`);
+  }
+  const botReview = botComment(ownerApprovalBody, AGENTS_BOT, { state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T06:00:00Z', author_association: 'OWNER' });
+  assert.equal(hasOwnerWords([], [botReview], HEAD), false);
+  assert.equal(run({ files: f, comments: [approve], reviews: [botReview] }).state, 'failure');
+
+  // (b) Non-OWNER collaborator or member OWNER-APPROVAL is refused.
+  for (const assoc of ['COLLABORATOR', 'MEMBER', 'CONTRIBUTOR', 'NONE']) {
+    const nonOwner = comment(ownerApprovalBody, { author_association: assoc, user: { login: 'helper-human', type: 'User' } });
+    assert.equal(hasOwnerWords([nonOwner], [], HEAD), false, `non-owner comment ${assoc}`);
+    assert.equal(run({ files: f, comments: [approve, nonOwner] }).state, 'failure', `eval non-owner ${assoc}`);
+    const nonOwnerRev = { ...nonOwner, state: 'APPROVED', commit_id: HEAD, submitted_at: '2026-12-22T06:00:00Z' };
+    assert.equal(hasOwnerWords([], [nonOwnerRev], HEAD), false, `non-owner review ${assoc}`);
+  }
+
+  // (c) Human OWNER with exact 40-char head SHA passes; short, old, or carry-over SHA array fails.
+  const humanOwner = comment(ownerApprovalBody, { author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' } });
+  assert.equal(hasOwnerWords([humanOwner], [], HEAD), true);
+  assert.equal(run({ files: f, comments: [approve, humanOwner] }).state, 'success');
+  assert.equal(hasOwnerWords([humanOwner], [], OLD), false);
+  assert.equal(hasOwnerWords([humanOwner], [], HEAD.slice(0, 12)), false);
+  assert.equal(hasOwnerWords([humanOwner], [], [HEAD]), false);
+  const oldOwner = comment(`OWNER-APPROVAL: ${OLD}\n${WORDS}`, { author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' } });
+  assert.equal(run({ files: f, comments: [approve, oldOwner], sameDiff: [OLD] }).state, 'failure');
 });

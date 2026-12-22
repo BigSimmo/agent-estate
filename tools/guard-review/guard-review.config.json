@@ -2,7 +2,7 @@
   "_comment": "High-risk list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
   "scope": "guard",
   "requireDifferentLogin": false,
-  "_requireDifferentLogin": "Keep false until JOSA-1704/JOSA-1705 live Paperclip bot test confirms codex and grokbot can review BigSimmo-authored PRs as bigsimmo-agents[bot] without lock-out; flip true only after that test and owner approval.",
+  "_requireDifferentLogin": "Owner decision (Josh, 2026-12-22 19:12 AWST): intentionally kept false as a temporary hold pending the live Paperclip bot test (JOSA-1705, Grok bot test) confirming non-author agents can review BigSimmo-authored PRs as bigsimmo-agents[bot] without lock-out. Do not flip to true until JOSA-1705 passes and Josh approves.",
   "_scope": "guard = only high-risk PRs need an independent REVIEW: APPROVE <head sha> (Josh, 21 Dec 2026: \"only require a review for high risk PRs\"); all = every PR. Narrowed 21 Dec 2026 (friction item 22): words, topWords, topSegments and topCodeWords match WHOLE path tokens (path split on / . _ -; a multi-token entry such as guard-proxy must match consecutive tokens), never substrings. paths/basenames are exact; prefixes are directories.",
   "exemptAuthors": [
     "dependabot[bot]",
