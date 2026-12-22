@@ -61,9 +61,12 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-automation-checker.mjs` | `/opt/paperclip/services/paperclip-automation-checker.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-automation-census.mjs` | `/opt/paperclip/services/paperclip-automation-census.mjs` (imported by the checker; install both together) |
+| `vm/services/paperclip-connector-signins.mjs` | `/opt/paperclip/services/paperclip-connector-signins.mjs` (imported by the checker; install it first) |
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-review-handover.mjs` | `/opt/paperclip/services/paperclip-review-handover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
 | `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
@@ -92,7 +95,15 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
 
-Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+
+A sweep also needs a recent complete automation check (the schedule directory read, every write landed). When none has finished for three hours, including when the check is switched off, the sweeper sends `/log` instead of a success ping. Healthchecks.io records it without counting it, so the check runs out and alerts. To test it, set `PAPERCLIP_AUTOMATION_CHECK=off` for just over three hours, confirm the alert arrives, then remove the setting.
+
+If only one job's own evidence source is unreadable, that job is listed under "Could not check" and gets its own alert after a day; the outside watch stays quiet.
+
+## Automation checks: job list and undo
+
+The automation checker reads the reviewed job list from `docs/automation-register.json` on `review-base`, so a merged change takes effect without a separate install. If that copy is unreadable, invalid, or would stop watching more than a quarter of the active jobs, it uses the installed `/opt/paperclip/automation-register.json` and says so on the Automation freshness page. This needs the repository to be public; if it becomes private, the checker falls back to the installed copy. Set `PAPERCLIP_AUTOMATION_REGISTER_SOURCE=installed` to pin the installed copy.
 
 ## Completion evidence deployment
 

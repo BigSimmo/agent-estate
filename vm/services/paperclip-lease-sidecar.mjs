@@ -200,6 +200,10 @@ function mutationConfirmed(response) {
     (!response.text.trim() || isRecord(response.json)) && response.json?.ok !== false;
 }
 
+// Orphan settlement: board outcomes that prove a run ended without success, and how long ago it must have ended.
+const ORPHAN_BOARD_STATUSES = new Set(['failed', 'cancelled', 'timed_out']);
+const ORPHAN_MIN_AGE_MS = 10 * 60_000;
+
 const stateId = value => typeof value === 'string' && value.trim().length > 0;
 const stateTime = value => Number.isFinite(value) && value >= 0;
 
@@ -907,6 +911,47 @@ export function createLeaseSidecarServer(userOptions = {}) {
     } catch {
       return false;
     }
+  }
+
+  // Why an admitted run cannot be settled as an orphan, or null when nothing here still owns it. An orphan is a
+  // ledger row with no outcome whose live record, lease and adoptable record are all gone (for example a queued run
+  // lost to a restart), so no worker or shim can ever finish it and it blocks drain readiness for good.
+  function orphanBlocker(runId) {
+    const key = sha(runId);
+    const saved = store.findRemoteRun(key);
+    if (!saved) return 'run_not_in_ledger';
+    if (saved.status) return 'already_settled';
+    if (remoteRuns.has(runId)) return 'live_record';
+    if (Object.values(store.state.activeLeases).some((l) => l.runId === runId)) return 'lease_present';
+    // Read directly: listAdoptable() hides a read error, and an unreadable record must block, not pass.
+    try {
+      if (store.runLedger.listAdopt.all().some((row) => row.id === key)) return 'adoptable_record';
+    } catch { throw runStateUnavailable(); }
+    return null;
+  }
+
+  // Settle one orphan run from Paperclip's own receipt. Only a run Paperclip already ended without success, long
+  // enough ago for its shim to have gone, qualifies. The ledger row stays, so the run id can never run again.
+  async function settleOrphanRun(runId, apply) {
+    const refuse = (statusCode, reason, extra) => ({ statusCode, body: { error: 'reconciliation_required', reason, runId, ...extra } });
+    const stopped = () => shutdown.signal.aborted || readEstop(opts.estopFile).active;
+    if (stopped()) return { statusCode: 503, body: { error: 'estop_active' } };
+    const before = orphanBlocker(runId);
+    if (before) return refuse(before === 'run_not_in_ledger' ? 404 : 409, before);
+    const run = await boardRead(`/api/heartbeat-runs/${encodeURIComponent(runId)}`, shutdown.signal);
+    if (run?.id !== runId || (run.companyId && run.companyId !== opts.companyId)) return refuse(502, 'board_receipt_unreadable');
+    const receipt = { status: run.status, agentId: run.agentId ?? null, finishedAt: run.finishedAt ?? null };
+    if (!ORPHAN_BOARD_STATUSES.has(run.status)) return refuse(409, 'board_run_not_failed', { receipt });
+    const finishedAt = typeof run.finishedAt === 'string' ? Date.parse(run.finishedAt) : NaN;
+    if (!(opts.nowFn() - finishedAt >= ORPHAN_MIN_AGE_MS)) return refuse(409, 'board_run_too_recent', { receipt });
+    // The board read takes time: prove again that nothing picked the run up and no stop was set meanwhile.
+    if (stopped()) return { statusCode: 503, body: { error: 'estop_active' } };
+    const after = orphanBlocker(runId);
+    if (after) return refuse(409, after);
+    if (!apply) return { statusCode: 200, body: { ok: true, runId, eligible: true, settled: false, receipt } };
+    if (!store.finishRemoteRun({ runId, tokenHash: null }, 'failed', 1, 'lease_lost')) throw runStateUnavailable();
+    opts.log(`[sidecar] orphan run ${runId} settled as failed/lease_lost (board status=${run.status} finishedAt=${run.finishedAt})`);
+    return { statusCode: 200, body: { ok: true, runId, eligible: true, settled: true, receipt } };
   }
 
   function getRemoteRun(runId) {
@@ -1983,6 +2028,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
           return sendJson(res, 502, { error: 'upstream_lease_action_failed', upstreamStatus: null,
             reason: 'legacy_release_requires_atomic_ownership' });
         });
+      }
+
+      // One run per call. Checks only, unless the caller sends apply: true.
+      if (method === 'POST' && pathname === '/admin/settle-orphan-run') {
+        const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
+        if (!stateId(body?.runId)) return sendJson(res, 400, { error: 'runId_required' });
+        if (!store.runLedger) throw runStateUnavailable();
+        const result = await withLock(() => settleOrphanRun(body.runId, body.apply === true));
+        return sendJson(res, result.statusCode, result.body);
       }
 
       if (method === 'POST' && pathname === '/admin/force-release') {

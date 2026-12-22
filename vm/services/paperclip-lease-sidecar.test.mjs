@@ -98,6 +98,8 @@ const agentStatus = new Map();
 const boardHits = { agents: 0, runs: 0 };
 // Optional per-run issue activity for the fake board (ownsResult reads it once the run lock is released).
 const issueActivity = new Map();
+// Optional per-run overrides for the fake heartbeat-run reads (orphan settlement reads the board's outcome).
+const boardRuns = new Map();
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
@@ -124,7 +126,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
         const issueId = `issue-${runId}`;
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
           boardHits.runs++;
-          body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
+          body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId }, ...boardRuns.get(runId) };
         } else if (url.pathname === `/api/issues/${issueId}/activity` && issueActivity.has(runId)) {
           body = issueActivity.get(runId);
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
@@ -153,6 +155,7 @@ async function withSidecar(options, fn) {
   registeredRuns.clear();
   runProjects.clear();
   issueActivity.clear();
+  boardRuns.clear();
   return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
 }
 
@@ -2085,5 +2088,89 @@ test('an ESTOP raised while a late completion proves ownership keeps the fence',
       assert.equal((await completeLease(call, lease.leaseId)).status, 409);
       assert.equal((await drain(call)).json.terminalUncollected, 1);
     }, { estopFile });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settle-orphan-run settles only an ownerless run that Paperclip ended without success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const opts = { stateFile: join(dir, 'leases.json') };
+  const old = new Date(Date.now() - 60 * 60_000).toISOString();
+  const settle = (call, runId, body = {}) => call('POST', '/admin/settle-orphan-run', { token: 'pc-key', body: { runId, ...body } });
+  const unknown = async (call) => (await drain(call)).json.unknownRuns;
+  const refused = async (call, runId, status, reason) => {
+    const res = await settle(call, runId, { apply: true });
+    assert.deepEqual([res.status, res.json.reason], [status, reason]);
+  };
+  try {
+    await withSidecar(opts, async (call) => {
+      for (const id of ['orphan', 'other']) assert.equal((await register(call, 'codex', id)).status, 202);
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old });
+      await refused(call, 'orphan', 409, 'live_record');
+    });
+    await withSidecar(opts, async (call) => {
+      registeredRuns.set('orphan', 'codex').set('other', 'codex');
+      assert.equal(await unknown(call), 2); // Queued runs are not kept across a restart.
+      assert.equal((await call('POST', '/admin/settle-orphan-run', { body: { runId: 'orphan', apply: true } })).status, 401);
+      assert.equal((await settle(call, '')).status, 400);
+      await refused(call, 'never-seen', 404, 'run_not_in_ledger');
+      await refused(call, 'orphan', 409, 'board_run_not_failed'); // Still running on the board.
+      boardRuns.set('orphan', { status: 'succeeded', finishedAt: old });
+      await refused(call, 'orphan', 409, 'board_run_not_failed');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: new Date().toISOString() });
+      await refused(call, 'orphan', 409, 'board_run_too_recent');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: null });
+      await refused(call, 'orphan', 409, 'board_run_too_recent');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old, companyId: 'someone-else' });
+      await refused(call, 'orphan', 502, 'board_receipt_unreadable');
+      registeredRuns.delete('orphan');
+      await refused(call, 'orphan', 502, 'board_receipt_unreadable');
+      registeredRuns.set('orphan', 'codex');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old });
+      const check = await settle(call, 'orphan');
+      assert.deepEqual([check.status, check.json.eligible, check.json.settled], [200, true, false]);
+      assert.equal(await unknown(call), 2);
+      const done = await settle(call, 'orphan', { apply: true });
+      assert.deepEqual([done.status, done.json.settled, done.json.receipt.status], [200, true, 'failed']);
+      assert.equal(await unknown(call), 1); // The other run is untouched.
+      await refused(call, 'orphan', 409, 'already_settled');
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal(await unknown(call), 1);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409); // The replay fence survives.
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settle-orphan-run refuses a run with a lease or adoptable record, during ESTOP, and on a locked ledger', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const stateFile = join(dir, 'leases.json');
+  const estopFile = join(dir, 'ESTOP');
+  const ended = { status: 'failed', finishedAt: new Date(Date.now() - 60 * 60_000).toISOString() };
+  const settle = (call, runId) => call('POST', '/admin/settle-orphan-run', { token: 'pc-key', body: { runId, apply: true } });
+  const edit = (sql) => { const db = new DatabaseSync(`${stateFile}.runs.sqlite`); try { db.exec(sql); } finally { db.close(); } };
+  try {
+    await withSidecar({ stateFile }, async (call) => {
+      await register(call, 'codex', 'leased');
+      assert.ok((await poll(call, 'pc-key')).json.lease);
+      await register(call, 'codex', 'queued');
+    });
+    forgetAdoptable(stateFile);
+    await withSidecar({ stateFile, estopFile }, async (call) => {
+      registeredRuns.set('leased', 'codex').set('queued', 'codex');
+      boardRuns.set('leased', ended).set('queued', ended);
+      assert.equal((await settle(call, 'leased')).json.reason, 'lease_present');
+      edit(`INSERT INTO adoptable_runs VALUES ('${createHash('sha256').update('queued').digest('hex')}', 'l', 't', 'b', 1, 1)`);
+      assert.equal((await settle(call, 'queued')).json.reason, 'adoptable_record');
+      edit('DELETE FROM adoptable_runs');
+      writeFileSync(estopFile, JSON.stringify({ reason: 'synthetic' }));
+      assert.equal((await settle(call, 'queued')).status, 503);
+      rmSync(estopFile);
+      const blocker = new DatabaseSync(`${stateFile}.runs.sqlite`);
+      try {
+        blocker.exec('BEGIN IMMEDIATE');
+        assert.equal((await settle(call, 'queued')).status, 503);
+      } finally { blocker.close(); }
+      assert.equal((await settle(call, 'queued')).json.settled, true);
+    });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

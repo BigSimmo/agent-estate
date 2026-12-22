@@ -1,0 +1,14 @@
+{
+  "name": "microsoft-365",
+  "source": "Claude connector settings (claude.ai)",
+  "owner": "josh",
+  "signInMethod": "OAuth",
+  "expiresOn": null,
+  "clients": [
+    "claude-ai"
+  ],
+  "renewOn": "2027-01-12",
+  "replacementPath": "consent",
+  "testCall": "get_granted_scopes",
+  "checkedOn": "2026-12-22"
+}

@@ -1,0 +1,664 @@
+diff --git a/packages/mcp-server/src/tools.test.ts b/packages/mcp-server/src/tools.test.ts
+index 5fcd6283..47a87f9f 100644
+--- a/packages/mcp-server/src/tools.test.ts
++++ b/packages/mcp-server/src/tools.test.ts
+@@ -1,4 +1,5 @@
+ import { beforeEach, describe, expect, it, vi } from "vitest";
++import { z } from "zod";
+ import { PaperclipApiClient } from "./client.js";
+ import { createToolDefinitions } from "./tools.js";
+ 
+@@ -150,6 +151,35 @@ describe("paperclip MCP tools", () => {
+     });
+   });
+ 
++  it("advertises and forwards an exact document update only with a base revision", async () => {
++    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ key: "plan" }));
++    vi.stubGlobal("fetch", fetchMock);
++
++    const tool = getTool("paperclipUpsertIssueDocument");
++    expect(z.toJSONSchema(tool.schema, { io: "input" })).toHaveProperty("properties.expectedDocumentId.type", "string");
++    const input = {
++      issueId: "PAP-1135",
++      key: "plan",
++      body: "# Updated",
++      expectedDocumentId: "44444444-4444-4444-8444-444444444444",
++    };
++    await tool.execute(input);
++    expect(fetchMock).not.toHaveBeenCalled();
++
++    const baseRevisionId = "55555555-5555-4555-8555-555555555555";
++    await tool.execute({ ...input, baseRevisionId });
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
++    expect(String(url)).toBe("http://localhost:3100/api/issues/PAP-1135/documents/plan");
++    expect(init.method).toBe("PUT");
++    expect(JSON.parse(String(init.body))).toEqual({
++      format: "markdown",
++      body: "# Updated",
++      expectedDocumentId: input.expectedDocumentId,
++      baseRevisionId,
++    });
++  });
++
+   it("controls issue workspace services through the current execution workspace", async () => {
+     const fetchMock = vi.fn()
+       .mockResolvedValueOnce(mockJsonResponse({
+diff --git a/packages/mcp-server/src/tools.ts b/packages/mcp-server/src/tools.ts
+index 139044b5..a9353e19 100644
+--- a/packages/mcp-server/src/tools.ts
++++ b/packages/mcp-server/src/tools.ts
+@@ -126,6 +126,10 @@ const upsertDocumentToolSchema = z.object({
+   body: z.string().max(524288),
+   changeSummary: z.string().trim().max(500).nullable().optional(),
+   baseRevisionId: z.string().guid().nullable().optional(),
++  expectedDocumentId: upsertIssueDocumentSchema.shape.expectedDocumentId,
++}).refine((input) => input.expectedDocumentId === undefined || Boolean(input.baseRevisionId), {
++  message: "Exact document updates require baseRevisionId",
++  path: ["baseRevisionId"],
+ });
+ 
+ const createIssueToolSchema = z.object({
+@@ -600,7 +604,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
+     ),
+     makeTool(
+       "paperclipUpsertIssueDocument",
+-      "Create or update an issue document",
++      "Create or update an issue document. Supply expectedDocumentId and baseRevisionId to update only that existing document without creating a replacement.",
+       upsertDocumentToolSchema,
+       async ({ issueId, key, ...body }) =>
+         client.requestJson(
+diff --git a/packages/shared/src/validators/issue.test.ts b/packages/shared/src/validators/issue.test.ts
+index 370c3079..193c469f 100644
+--- a/packages/shared/src/validators/issue.test.ts
++++ b/packages/shared/src/validators/issue.test.ts
+@@ -574,6 +574,18 @@ describe("issue validators", () => {
+     expect(document.body).toBe("# Plan\n\nShip it");
+   });
+ 
++  it("requires a base revision for an exact existing document update", () => {
++    const document = { format: "markdown", body: "# Plan" };
++    const expectedDocumentId = "44444444-4444-4444-8444-444444444444";
++    const baseRevisionId = "55555555-5555-4555-8555-555555555555";
++    expect(upsertIssueDocumentSchema.safeParse(document).success).toBe(true);
++    expect(upsertIssueDocumentSchema.safeParse({ ...document, expectedDocumentId }).success).toBe(false);
++    expect(upsertIssueDocumentSchema.safeParse({ ...document, expectedDocumentId, baseRevisionId: null }).success).toBe(false);
++    expect(upsertIssueDocumentSchema.safeParse({ ...document, expectedDocumentId: "not-a-uuid", baseRevisionId }).success).toBe(false);
++    expect(upsertIssueDocumentSchema.parse({ ...document, expectedDocumentId, baseRevisionId }))
++      .toMatchObject({ expectedDocumentId, baseRevisionId });
++  });
++
+   it("accepts one answer per question up to the 64-question payload limit", () => {
+     const answers = Array.from({ length: 64 }, (_, i) => ({
+       questionId: `q${i}`,
+diff --git a/packages/shared/src/validators/issue.ts b/packages/shared/src/validators/issue.ts
+index 4c12ab46..e582ef8d 100644
+--- a/packages/shared/src/validators/issue.ts
++++ b/packages/shared/src/validators/issue.ts
+@@ -2501,6 +2501,12 @@ export const upsertIssueDocumentSchema = z.object({
+   body: multilineTextSchema.pipe(z.string().max(524288)),
+   changeSummary: z.string().trim().max(500).nullable().optional(),
+   baseRevisionId: z.string().guid().nullable().optional(),
++  expectedDocumentId: z.uuid().optional().describe(
++    "Update only this existing document at the requested key. Requires baseRevisionId and never creates a replacement.",
++  ),
++}).refine((input) => input.expectedDocumentId === undefined || Boolean(input.baseRevisionId), {
++  message: "Exact document updates require baseRevisionId",
++  path: ["baseRevisionId"],
+ });
+ 
+ export const restoreIssueDocumentRevisionSchema = z.object({});
+diff --git a/server/src/__tests__/documents.test.ts b/server/src/__tests__/documents.test.ts
+index c80d650e..55f5f6e7 100644
+--- a/server/src/__tests__/documents.test.ts
++++ b/server/src/__tests__/documents.test.ts
+@@ -1,5 +1,8 @@
++import { randomUUID } from "node:crypto";
+ import { describe, expect, it, vi } from "vitest";
++import { z } from "zod";
+ import type { Db } from "@paperclipai/db";
++import { expandedMcpCapabilities } from "../services/public-mcp/expanded-capabilities.js";
+ import { documentService, extractLegacyPlanBody } from "../services/documents.js";
+ 
+ describe("extractLegacyPlanBody", () => {
+@@ -61,6 +64,7 @@ describe("document creation conflicts", () => {
+ 
+   it.each([
+     { code: "23503", constraint_name: "issue_documents_issue_id_issues_id_fk" },
++    { code: "23503", constraint_name: "document_revisions_document_id_documents_id_fk" },
+     { code: "23505", constraint_name: "document_revisions_document_revision_uq" },
+     { code: "23505", constraint_name: "issue_documents_document_uq" },
+   ])("preserves unrelated database failures ($constraint_name)", async (cause) => {
+@@ -68,3 +72,113 @@ describe("document creation conflicts", () => {
+     await expect(serviceWithTransactionError(error).upsertIssueDocument(input)).rejects.toBe(error);
+   });
+ });
++
++
++describe("exact issue document update guards", () => {
++  const input = {
++    issueId: "issue-1", key: "plan", format: "markdown", body: "# Updated",
++    baseRevisionId: "revision-1", expectedDocumentId: "document-1",
++    lockedDocumentStrategy: "create_new_document" as const,
++  };
++  const existing = {
++    id: input.expectedDocumentId, issueId: input.issueId, companyId: "company-1",
++    key: input.key, title: null, latestBody: "# Prior", latestRevisionId: input.baseRevisionId,
++    latestRevisionNumber: 1, lockedAt: null,
++  };
++
++  function fixture(lockedSelection: unknown[]) {
++    const lock = vi.fn().mockResolvedValue(lockedSelection);
++    const revisionReturning = vi.fn().mockResolvedValue([{ id: "revision-2" }]);
++    const revisionValues = vi.fn().mockReturnValue({ returning: revisionReturning });
++    const insert = vi.fn().mockReturnValue({ values: revisionValues });
++    const returning = vi.fn().mockResolvedValue([{ id: existing.id }]);
++    const update = vi.fn().mockReturnValue({ set: () => ({
++      where: () => Object.assign(Promise.resolve([]), { returning }),
++    }) });
++    const trx = {
++      select: () => ({ from: () => ({ innerJoin: () => ({
++        where: () => Object.assign(Promise.resolve([existing]), { for: lock }),
++      }) }) }),
++      insert, update,
++    };
++    const db = {
++      select: () => ({ from: () => ({ where: async () => [{ id: input.issueId, companyId: existing.companyId }] }) }),
++      transaction: (run: (tx: typeof trx) => unknown) => run(trx),
++    };
++    return { service: documentService(db as unknown as Db), lock, insert, revisionValues, revisionReturning, update, returning };
++  }
++
++  it("rejects a deleted destination when inserting the next revision", async () => {
++    const { service, lock, revisionReturning, update } = fixture([existing]);
++    const error = new Error("Failed query", {
++      cause: { code: "23503", constraint_name: "document_revisions_document_id_documents_id_fk" },
++    });
++    revisionReturning.mockRejectedValueOnce(error);
++
++    await expect(service.upsertIssueDocument(input)).rejects.toMatchObject({
++      status: 409,
++      message: "Expected document no longer exists at this key",
++      details: { key: input.key },
++    });
++    expect(lock).not.toHaveBeenCalled();
++    expect(update).not.toHaveBeenCalled();
++  });
++
++  it("preserves unrelated foreign-key failures on exact updates", async () => {
++    const { service, revisionReturning } = fixture([existing]);
++    const error = new Error("Failed query", {
++      cause: { code: "23503", constraint_name: "document_revisions_created_by_agent_id_agents_id_fk" },
++    });
++    revisionReturning.mockRejectedValueOnce(error);
++
++    await expect(service.upsertIssueDocument(input)).rejects.toBe(error);
++  });
++
++  it.each([
++    ["locked after the first read", [{ ...existing, lockedAt: new Date() }]],
++    ["different revision after the first read", [{ ...existing, latestRevisionId: "human-revision" }]],
++    ["destination absent after the first read", []],
++  ])("rejects %s before updating the document or link", async (_name, rows) => {
++    const { service, lock, insert, update } = fixture(rows);
++    await expect(service.upsertIssueDocument(input)).rejects.toMatchObject({ status: 409 });
++    expect(lock).toHaveBeenCalledWith("no key update", { noWait: true });
++    expect(insert).toHaveBeenCalledTimes(1);
++    expect(insert.mock.invocationCallOrder[0]).toBeLessThan(lock.mock.invocationCallOrder[0]!);
++    expect(update).not.toHaveBeenCalled();
++  });
++
++  it("refuses lock contention and updates only the matching destination when unlocked", async () => {
++    const { service, lock, insert, revisionValues } = fixture([existing]);
++    lock.mockRejectedValueOnce(new Error("Failed query", { cause: { code: "55P03" } }));
++    await expect(service.upsertIssueDocument(input)).rejects.toMatchObject({ status: 409 });
++    expect(insert).toHaveBeenCalledTimes(1);
++
++    await expect(service.upsertIssueDocument(input)).resolves.toMatchObject({
++      created: false, document: { id: existing.id, key: existing.key, latestRevisionId: "revision-2" },
++    });
++    expect(insert).toHaveBeenCalledTimes(2);
++    expect(revisionValues).toHaveBeenCalledWith(expect.objectContaining({ documentId: existing.id, revisionNumber: 2 }));
++  });
++
++  it("fails closed when the conditional document update finds no matching row", async () => {
++    const { service, returning, update } = fixture([existing]);
++    returning.mockResolvedValueOnce([]);
++    await expect(service.upsertIssueDocument(input)).rejects.toMatchObject({ status: 409 });
++    expect(update).toHaveBeenCalledTimes(1);
++  });
++
++  it("advertises and forwards exact mode through the existing confirmed expanded tool", async () => {
++    const capability = expandedMcpCapabilities.find((candidate) => candidate.name === "paperclip_write_document")!;
++    expect(capability).toMatchObject({ write: true, destructive: true });
++    expect(z.toJSONSchema(capability.schema, { io: "input", unrepresentable: "any" }))
++      .toHaveProperty("properties.document.properties.expectedDocumentId.type", "string");
++    const input = { companyId: randomUUID(), taskId: randomUUID(), requestId: randomUUID(), key: "report",
++      document: { format: "markdown", body: "Synthetic document", expectedDocumentId: randomUUID(), baseRevisionId: null } };
++    expect(capability.schema.safeParse(input).success).toBe(false);
++    const valid = { ...input, document: { ...input.document, baseRevisionId: randomUUID() } };
++    const dispatch = vi.fn().mockResolvedValue({ id: input.document.expectedDocumentId, key: input.key });
++    const principal = {} as Parameters<typeof capability.run>[0];
++    await capability.run(principal, capability.schema.parse(valid), dispatch);
++    expect(dispatch).toHaveBeenCalledWith(principal, "PUT", "/issues/" + input.taskId + "/documents/report", valid.document);
++  });
++});
+diff --git a/server/src/__tests__/issue-document-exact.integration.test.ts b/server/src/__tests__/issue-document-exact.integration.test.ts
+new file mode 100644
+index 00000000..a2f2d5f4
+--- /dev/null
++++ b/server/src/__tests__/issue-document-exact.integration.test.ts
+@@ -0,0 +1,129 @@
++import { randomUUID } from "node:crypto";
++import { eq, sql } from "drizzle-orm";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { applyPendingMigrations, companies, createDb, documentRevisions, documents, issues } from "@paperclipai/db";
++import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
++import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
++import { documentService } from "../services/documents.js";
++
++const external = resolveExternalTestDatabaseUrl("PAPERCLIP_EXACT_DOCUMENT_TEST_DATABASE_URL");
++const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
++describe.skipIf(!support.supported)("exact issue document updates", () => {
++  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
++  let db: ReturnType<typeof createDb>;
++  let issueId: string;
++
++  beforeAll(async () => {
++    if (external) await applyPendingMigrations(external);
++    else temp = await startEmbeddedPostgresTestDatabase("paperclip-exact-document-");
++    db = createDb(external ?? temp.connectionString);
++    const issuePrefix = "DOC" + randomUUID().slice(0, 6).toUpperCase();
++    const [company] = await db.insert(companies).values({ name: "Synthetic company", issuePrefix }).returning();
++    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Synthetic document test" }).returning();
++    issueId = issue.id;
++  }, 90000);
++
++  afterAll(async () => {
++    await db?.$client.end({ timeout: 1 });
++    await temp?.cleanup();
++  });
++
++  async function createDocument(key: string) {
++    const service = documentService(db);
++    const input = { issueId, key, body: "First revision", format: "markdown" };
++    const initial = await service.upsertIssueDocument(input);
++    expect(initial.created).toBe(true);
++    return { service, input, document: initial.document };
++  }
++
++  it("leaves the document and key set unchanged when a lock arrives after the client read", async () => {
++    const { service, input, document } = await createDocument("lock-test");
++    const update = { ...input, expectedDocumentId: document.id, baseRevisionId: document.latestRevisionId,
++      body: "New revision", lockedDocumentStrategy: "create_new_document" as const };
++    await db.transaction(async (tx) => {
++      await tx.update(documents).set({ lockedAt: new Date(), lockedByUserId: "synthetic-user" })
++        .where(eq(documents.id, document.id));
++      await expect(service.upsertIssueDocument(update)).rejects.toMatchObject({ status: 409 });
++    });
++    await expect(service.upsertIssueDocument(update)).rejects.toMatchObject({ status: 409 });
++    const keys = (await service.listIssueDocuments(issueId)).map((candidate) => candidate.key);
++    expect(keys.filter((key) => key.startsWith("lock-test"))).toEqual(["lock-test"]);
++    expect(await service.getIssueDocumentByKey(issueId, "lock-test"))
++      .toMatchObject({ id: document.id, body: input.body, latestRevisionId: document.latestRevisionId });
++    expect(await service.listIssueDocumentRevisions(issueId, "lock-test")).toHaveLength(1);
++  });
++
++  it("accepts one same-base update and refuses mismatched or missing destinations", async () => {
++    const { service, input, document } = await createDocument("race-test");
++    const update = { ...input, expectedDocumentId: document.id, baseRevisionId: document.latestRevisionId };
++    await expect(service.upsertIssueDocument({ ...update, expectedDocumentId: randomUUID() }))
++      .rejects.toMatchObject({ status: 409 });
++    await expect(service.upsertIssueDocument({ ...update, key: "missing-key" }))
++      .rejects.toMatchObject({ status: 409 });
++    expect(await service.getIssueDocumentByKey(issueId, "missing-key")).toBeNull();
++
++    const results = await Promise.allSettled([
++      service.upsertIssueDocument({ ...update, body: "Candidate A" }),
++      service.upsertIssueDocument({ ...update, body: "Candidate B" }),
++    ]);
++    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
++    for (const result of results) {
++      if (result.status === "fulfilled") expect(result.value).toMatchObject({ created: false, document: { id: document.id, latestRevisionNumber: 2 } });
++      else expect(result.reason).toMatchObject({ status: 409 });
++    }
++    expect(await service.listIssueDocumentRevisions(issueId, "race-test")).toHaveLength(2);
++  });
++
++  it("returns a conflict when deletion wins during the exact revision insert", async () => {
++    const { service, input, document } = await createDocument("delete-race");
++    const { writer } = await db.transaction(async (tx) => {
++      const [deleter] = await tx.execute(sql<{ pid: number }>`select pg_backend_pid() as pid`);
++      await tx.delete(documents).where(eq(documents.id, document.id));
++      const writer = Promise.allSettled([service.upsertIssueDocument({
++        ...input, expectedDocumentId: document.id, baseRevisionId: document.latestRevisionId,
++        body: "Synthetic update", lockedDocumentStrategy: "create_new_document",
++      })]);
++      // Keep the deletion uncommitted until PostgreSQL reports the insert waiting on it.
++      await expect.poll(async () => {
++        const [activity] = await db.execute(sql<{ blocked: boolean }>`
++          select exists (
++            select 1 from pg_stat_activity where datname = current_database()
++              and ${deleter!.pid} = any(pg_blocking_pids(pid))
++              and query like ${'insert into "document_revisions"%'}
++          ) as blocked
++        `);
++        return activity?.blocked;
++      }, { timeout: 5000 }).toBe(true);
++      return { writer };
++    });
++    expect(await writer).toMatchObject([{
++      status: "rejected",
++      reason: { status: 409, message: "Expected document no longer exists at this key" },
++    }]);
++    const keys = (await service.listIssueDocuments(issueId)).map((candidate) => candidate.key);
++    expect(keys.filter((key) => key.startsWith("delete-race"))).toEqual([]);
++    expect(await db.select().from(documentRevisions).where(eq(documentRevisions.documentId, document.id))).toEqual([]);
++  });
++
++  it("shares revision lock ordering with a concurrent human legacy update", async () => {
++    const { service, input, document } = await createDocument("human-race");
++    const baseRevisionId = document.latestRevisionId;
++    const outcomes = await Promise.allSettled([
++      service.upsertIssueDocument({ ...input, baseRevisionId, body: "Human revision", createdByUserId: "synthetic-user" }),
++      service.upsertIssueDocument({ ...input, baseRevisionId, body: "Exact revision", expectedDocumentId: document.id }),
++    ]);
++    expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["fulfilled", "rejected"]);
++    const [human, exact] = outcomes;
++    if (exact.status === "rejected") {
++      expect(exact.reason).toMatchObject({ status: 409 });
++    }
++    if (human.status === "rejected") {
++      const failure = human.reason;
++      // A legacy contender can lose its unique next-revision insert.
++      expect(failure.status === 409 || (failure.cause?.code ?? failure.code) === "23505").toBe(true);
++    }
++    expect(await service.listIssueDocumentRevisions(issueId, "human-race")).toHaveLength(2);
++    expect(await service.getIssueDocumentByKey(issueId, "human-race"))
++      .toMatchObject({ id: document.id, latestRevisionNumber: 2 });
++  });
++});
+diff --git a/server/src/__tests__/public-mcp.test.ts b/server/src/__tests__/public-mcp.test.ts
+index fa5b302c..05a5367d 100644
+--- a/server/src/__tests__/public-mcp.test.ts
++++ b/server/src/__tests__/public-mcp.test.ts
+@@ -837,10 +837,17 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () =>
+       const a = { taskId: f.issue.id, requestId: randomUUID(), key: "report", document: { format: "markdown", body: "First revision", baseRevisionId: null } };
+       const first = await f.call("paperclip_write_document", a);
+       expect(first).toHaveProperty("document.body", "First revision");
+-      const revision = (first.document as { latestRevisionId: string }).latestRevisionId;
++      const { id, latestRevisionId: revision } = first.document as { id: string; latestRevisionId: string };
+       expect(revision).toBeTruthy();
+-      const second = await f.call("paperclip_write_document", { ...a, requestId: randomUUID(), document: { ...a.document, body: "Second revision", baseRevisionId: revision } });
+-      expect(second).toHaveProperty("document.body", "Second revision");
++      const update = { ...a, document: { ...a.document, body: "Second revision", baseRevisionId: revision } };
++      const rejected = await f.call("paperclip_write_document", {
++        ...update, requestId: randomUUID(), document: { ...update.document, expectedDocumentId: randomUUID() },
++      });
++      expect(rejected).toMatchObject({ outcome: "rejected", status: 409 });
++      const second = await f.call("paperclip_write_document", {
++        ...update, requestId: randomUUID(), document: { ...update.document, expectedDocumentId: id },
++      });
++      expect(second).toHaveProperty("document", expect.objectContaining({ id, key: "report", body: "Second revision" }));
+       expect(await f.call("paperclip_write_document", { ...a, requestId: randomUUID() })).toMatchObject({ outcome: "rejected", status: 409 });
+       expect(await f.call("paperclip_read_document", { taskId: f.issue.id, key: "report" })).toHaveProperty("document.body", "Second revision");
+       expect(await f.call("paperclip_list_document_revisions", { taskId: f.issue.id, key: "report" })).toHaveProperty("revisions");
+diff --git a/server/src/db-errors.ts b/server/src/db-errors.ts
+index 2ecc4788..1fb9fe8e 100644
+--- a/server/src/db-errors.ts
++++ b/server/src/db-errors.ts
+@@ -41,11 +41,14 @@ export function isUniqueViolation(error: unknown, constraintName?: string): bool
+  * that carries the code is reachable only through `cause`. This helper walks
+  * the `cause` chain, the same way `isUniqueViolation` does.
+  */
+-export function isForeignKeyViolation(error: unknown): boolean {
++export function isForeignKeyViolation(error: unknown, constraintName?: string): boolean {
+   let current: unknown = error;
+   for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth += 1) {
+-    const candidate = current as { code?: unknown; cause?: unknown };
+-    if (candidate.code === FOREIGN_KEY_VIOLATION) return true;
++    const candidate = current as { code?: unknown; constraint?: unknown; constraint_name?: unknown; cause?: unknown };
++    if (candidate.code === FOREIGN_KEY_VIOLATION
++        && (!constraintName || (candidate.constraint ?? candidate.constraint_name) === constraintName)) {
++      return true;
++    }
+     current = candidate.cause;
+   }
+   return false;
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+index 47762806..ffe5ff17 100644
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -11911,6 +11911,7 @@ export function issueRoutes(
+         body: req.body.body,
+         changeSummary: req.body.changeSummary ?? null,
+         baseRevisionId: req.body.baseRevisionId ?? null,
++        expectedDocumentId: req.body.expectedDocumentId,
+         createdByAgentId: actor.agentId ?? null,
+         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+         createdByRunId: actor.runId ?? null,
+diff --git a/server/src/services/documents.ts b/server/src/services/documents.ts
+index 4ea296c6..bd721ca0 100644
+--- a/server/src/services/documents.ts
++++ b/server/src/services/documents.ts
+@@ -2,12 +2,12 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+ import { assertAgentInteraction } from "./agent-interaction-policy.js";
+ import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+ import { randomUUID } from "node:crypto";
+-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
++import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+ import type { Db } from "@paperclipai/db";
+ import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+ import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+ import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
+-import { isUniqueViolation } from "../db-errors.js";
++import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
+ import { insertRowsInChunks } from "./batch-insert.js";
+ import type { ImportIssueDocumentRow } from "./import-write-types.js";
+ import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+@@ -258,6 +258,7 @@ export function documentService(db: Db) {
+       body: string;
+       changeSummary?: string | null;
+       baseRevisionId?: string | null;
++      expectedDocumentId?: string;
+       createdByAgentId?: string | null;
+       createdByUserId?: string | null;
+       createdByRunId?: string | null;
+@@ -265,6 +266,11 @@ export function documentService(db: Db) {
+       lockedDocumentStrategy?: "conflict" | "create_new_document";
+     }, options: { initialTaskCreation?: boolean } = {}) => {
+       const key = normalizeDocumentKey(input.key);
++      const expectedDocumentId = input.expectedDocumentId;
++      const baseRevisionId = input.baseRevisionId;
++      if (expectedDocumentId !== undefined && !baseRevisionId) {
++        throw conflict("Exact document updates require baseRevisionId", { key });
++      }
+       const issue = await db
+         .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
+           responsibleUserId: issues.responsibleUserId })
+@@ -273,42 +279,31 @@ export function documentService(db: Db) {
+         .then((rows) => rows[0] ?? null);
+       if (!issue) throw notFound("Issue not found");
+ 
+-      const maxAttempts = input.lockedDocumentStrategy === "create_new_document" ? 3 : 1;
++      const allowLockedRedirect = expectedDocumentId === undefined
++        && input.lockedDocumentStrategy === "create_new_document";
++      const maxAttempts = allowLockedRedirect ? 3 : 1;
+       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+         try {
+           return await db.transaction(async (tx) => {
+-          await notifyStatusCardIssueChange(tx, issue.companyId);
++          if (expectedDocumentId === undefined) await notifyStatusCardIssueChange(tx, issue.companyId);
+           const now = new Date();
+-          const existing = await tx
+-            .select({
+-              id: documents.id,
+-              companyId: documents.companyId,
+-              issueId: issueDocuments.issueId,
+-              key: issueDocuments.key,
+-              title: documents.title,
+-              format: documents.format,
+-              latestBody: documents.latestBody,
+-              latestRevisionId: documents.latestRevisionId,
+-              latestRevisionNumber: documents.latestRevisionNumber,
+-              createdByAgentId: documents.createdByAgentId,
+-              createdByUserId: documents.createdByUserId,
+-              updatedByAgentId: documents.updatedByAgentId,
+-              updatedByUserId: documents.updatedByUserId,
+-              lockedAt: documents.lockedAt,
+-              lockedByAgentId: documents.lockedByAgentId,
+-              lockedByUserId: documents.lockedByUserId,
+-              sourceTrust: documents.sourceTrust,
+-              createdAt: documents.createdAt,
+-              updatedAt: documents.updatedAt,
+-            })
++          const destination = and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key));
++          const documentQuery = () => tx
++            .select(issueDocumentSelect)
+             .from(issueDocuments)
+-            .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+-            .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+-            .then((rows) => rows[0] ?? null);
++            .innerJoin(documents, eq(issueDocuments.documentId, documents.id));
++          const exactDestination = expectedDocumentId === undefined ? undefined : and(
++            destination,
++            eq(issueDocuments.companyId, issue.companyId),
++            eq(documents.companyId, issue.companyId),
++            eq(documents.id, expectedDocumentId),
++          );
++          let [existing] = await documentQuery().where(exactDestination ?? destination);
+ 
+           await assertAgentInteraction(tx, {
+             companyId: issue.companyId, actorAgentId: input.createdByAgentId,
+-            operation: options.initialTaskCreation && !existing ? "mention" : "edit", issueId: issue.id,
++            operation: options.initialTaskCreation && expectedDocumentId === undefined && !existing ? "mention" : "edit",
++            issueId: issue.id,
+             texts: [
+               ...(!existing || input.body !== existing.latestBody ? [input.body] : []),
+               ...(input.title !== undefined && input.title !== existing?.title ? [input.title ?? ""] : []),
+@@ -316,9 +311,13 @@ export function documentService(db: Db) {
+             ], lock: true,
+           });
+ 
++          if (exactDestination && !existing) {
++            throw conflict("Expected document no longer exists at this key", { key });
++          }
++
+           if (existing) {
+             if (existing.lockedAt) {
+-              if (input.lockedDocumentStrategy === "create_new_document") {
++              if (allowLockedRedirect) {
+                 const issueDocumentKeys = await tx
+                   .select({ key: issueDocuments.key })
+                   .from(issueDocuments)
+@@ -416,18 +415,18 @@ export function documentService(db: Db) {
+               });
+             }
+ 
+-            if (!input.baseRevisionId) {
++            if (!baseRevisionId) {
+               throw conflict("Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.", {
+                 currentRevisionId: existing.latestRevisionId,
+               });
+             }
+-            if (input.baseRevisionId !== existing.latestRevisionId) {
++            if (baseRevisionId !== existing.latestRevisionId) {
+               throw conflict("Document was updated by someone else", {
+                 currentRevisionId: existing.latestRevisionId,
+               });
+             }
+ 
+-            await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
++            if (!exactDestination) await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
+             const nextRevisionNumber = existing.latestRevisionNumber + 1;
+             const [revision] = await tx
+               .insert(documentRevisions)
+@@ -446,7 +445,28 @@ export function documentService(db: Db) {
+               })
+               .returning();
+ 
+-            await tx
++            if (exactDestination) {
++              // Legacy writers insert the next revision before updating the
++              // document. Keep their order so a blocked insert never holds a
++              // document lock. A failed recheck rolls back the provisional row.
++              const [current] = await documentQuery().where(exactDestination)
++                .for("no key update", { noWait: true }).catch((error: unknown) => {
++                  const failure = error as { cause?: { code?: string }; code?: string } | null;
++                  if ((failure?.cause?.code ?? failure?.code) === "55P03") {
++                    throw conflict("Document is being changed by someone else", { key });
++                  }
++                  throw error;
++                });
++              if (!current) throw conflict("Expected document no longer exists at this key", { key });
++              if (current.lockedAt) throw conflict("Document is locked", { key, documentId: current.id });
++              if (current.latestRevisionId !== baseRevisionId
++                  || current.latestRevisionNumber !== existing.latestRevisionNumber) {
++                throw conflict("Document was updated by someone else", { currentRevisionId: current.latestRevisionId });
++              }
++              existing = current;
++            }
++
++            const update = tx
+               .update(documents)
+               .set({
+                 title: input.title ?? null,
+@@ -458,8 +478,20 @@ export function documentService(db: Db) {
+                 updatedByUserId: input.createdByUserId ?? null,
+                 sourceTrust: input.sourceTrust ?? null,
+                 updatedAt: now,
+-              })
+-              .where(eq(documents.id, existing.id));
++              });
++            if (exactDestination) {
++              const [updated] = await update.where(and(
++                eq(documents.id, existing.id),
++                eq(documents.companyId, issue.companyId),
++                eq(documents.latestRevisionId, baseRevisionId),
++                isNull(documents.lockedAt),
++              )).returning({ id: documents.id });
++              if (!updated) throw conflict("Document is being changed by someone else", { key });
++              await notifyStatusCardIssueChange(tx, issue.companyId);
++              await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
++            } else {
++              await update.where(eq(documents.id, existing.id));
++            }
+ 
+             await tx
+               .update(issueDocuments)
+@@ -581,11 +613,19 @@ export function documentService(db: Db) {
+           });
+         } catch (error) {
+           if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")) {
+-            if (input.lockedDocumentStrategy === "create_new_document" && attempt < maxAttempts - 1) {
++            if (allowLockedRedirect && attempt < maxAttempts - 1) {
+               continue;
+             }
+             throw conflict("Document key already exists on this issue", { key });
+           }
++          if (expectedDocumentId !== undefined
++              && isUniqueViolation(error, "document_revisions_document_revision_uq")) {
++            throw conflict("Document was updated by someone else", { key });
++          }
++          if (expectedDocumentId !== undefined
++              && isForeignKeyViolation(error, "document_revisions_document_id_documents_id_fk")) {
++            throw conflict("Expected document no longer exists at this key", { key });
++          }
+           throw error;
+         }
+       }
+diff --git a/server/src/services/public-mcp/expanded-capabilities.ts b/server/src/services/public-mcp/expanded-capabilities.ts
+index 45cd05af..023a284e 100644
+--- a/server/src/services/public-mcp/expanded-capabilities.ts
++++ b/server/src/services/public-mcp/expanded-capabilities.ts
+@@ -75,8 +75,8 @@ export const expandedMcpCapabilities: Capability[] = [
+   },
+   {
+     name: "paperclip_write_document", write: true, destructive: true,
+-    description: "Create or update a durable Markdown task document. Read it first and supply latestRevisionId as baseRevisionId; use null only for a new document. A stale revision is rejected. For videos or binary files use paperclip_get_upload_url.",
+-    schema: z.object({ ...task, requestId, key, document: upsertIssueDocumentSchema.extend({ baseRevisionId: z.uuid().nullable() }).strict() }).strict(),
++    description: "Create or update a durable Markdown task document. Read it first and supply latestRevisionId as baseRevisionId; use null only for a new document. A stale revision is rejected. Supply expectedDocumentId with baseRevisionId to require the exact existing document and prevent replacement. For videos or binary files use paperclip_get_upload_url.",
++    schema: z.object({ ...task, requestId, key, document: upsertIssueDocumentSchema.safeExtend({ baseRevisionId: z.uuid().nullable() }).strict() }).strict(),
+     run: async (p, a, api) => ({ document: pick(await api(p, "PUT", `/issues/${pathId(a.taskId)}/documents/${pathId(a.key)}`, a.document), documentFields) }),
+   },
+   {
