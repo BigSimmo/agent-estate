@@ -109,6 +109,18 @@ test("a name or number repeated far from the pair, or in another case, is masked
   assert.ok(sent.summary.includes(filler.trim()));
 });
 
+test("a hospital number repeated without its label is masked in the output", async () => {
+  for (const [stdout, where] of [
+    ["Chart ref 1234567 filed. Test Person MRN 1234567 is settled. Plan unchanged.", {}],
+    ["Chart ref 1234567 filed. Test Person is settled. Plan unchanged.", { issue: { description: "Review of MRN 123-4567" } }],
+  ]) {
+    const { sent, result } = await complete({ stdout, ...where });
+    assert.equal(result.status, "completed");
+    assert.doesNotMatch(sent.summary, /1234567|test person/i);
+    assert.match(sent.summary, /Plan unchanged\./);
+  }
+});
+
 test("masking a large output stays quick", () => {
   const started = performance.now();
   for (const unit of ["Ab'", "Test Person ", "Name: ", "\n"]) {

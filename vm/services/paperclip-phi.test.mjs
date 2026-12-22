@@ -502,3 +502,59 @@ test('Item 8: a saved write loses both the name and the number, whichever fields
   assert.ok(kept.value.description.includes(filler.trim()));
 });
 const PAIR_TEXT = 'Patient: Test Person, UMRN: Z9999999.';
+
+test('Item 8: one hospital number is masked the same way in every text field', () => {
+  const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
+  const labelled = 'Test Person MRN 1234567 seen today.';
+  for (const payload of [
+    { title: labelled, description: 'See chart ref 1234567 for the plan.' },
+    { title: 'See chart ref 1234567 for the plan.', description: labelled },
+    { title: 'Daily note', items: [{ meta: { lines: ['ok', ['chart ref 1234567.']] } }], description: labelled },
+    { title: labelled, description: 'chart 123-4567, chart 123 4567, (1234567), scan_1234567.pdf, ref1234567, bed1234567, 1234567/2' },
+    { title: 'Test Person MRN 123-4567 seen.', description: 'chart ref 1234567' },
+    { title: 'Test Person MRN 1234567 5 mg given.', description: 'chart ref 1234567' },
+    { title: 'Test Person umrn z1234567 seen.', description: 'chart ref 1234567 and Z 123 4567' },
+    { patient: { name: 'Test Person', mrn: 1234567 }, description: 'chart ref 1234567' },
+    { title: 'Test Person MRN 0123456 seen.', description: 'chart ref 123456' },
+    { name: 'noop_note', arguments: { taskId: 'JOSA-12', title: labelled, body: 'chart ref 1234567' } },
+  ]) {
+    const res = applyItem8RoutePolicy(payload, caller);
+    assert.equal(res.outcome, 'masked_own_agent', JSON.stringify(payload));
+    assert.doesNotMatch(JSON.stringify(res.value).replace(/[ -]/g, ''), /123456|testperson/i, JSON.stringify(payload));
+    assert.equal(res.value.name, payload.name);
+    assert.equal(res.value.arguments?.taskId, payload.arguments?.taskId);
+  }
+});
+
+test('Item 8: other numbers, dates and ids are unchanged when a hospital number is masked', () => {
+  const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
+  const check = (number, rest) => {
+    const res = applyItem8RoutePolicy({ title: `Test Person MRN ${number} seen.`, ...rest }, caller);
+    assert.equal(res.outcome, 'masked_own_agent', number);
+    assert.deepEqual({ ...res.value, title: null }, { title: null, ...rest });
+  };
+  check('1234567', {
+    companyId: '11111111-1111-4111-8111-111111111111', taskId: 'JOSA-1234', status: 'in_progress', priority: 2, size: 12345678,
+    description: 'Order 12345678 and 91234567, count 1234568, dose 1000 units, 0.1234567, commit ab1234567 and 1234567abc.',
+  });
+  check('12345678', { runId: '12345678-1234-4234-8234-123456789012', description: 'Run 12345678-1234-4234-8234-123456789012 done.' });
+  check('20261222', { dueDate: '2026-12-22', description: 'Due 2026-12-22, seen 22-12-2026, at 2026-12-22T10:00:00.000Z.' });
+  check('202612', { description: 'Due 2026-12-22.' });
+  check('123456', { taskId: 'JOSA-123456', description: 'Filed under JOSA-123456 today.' });
+  check('123 45000', { description: 'Dose 45000 units.' });
+});
+
+test('Item 8: a write is refused when a fixed field holds a masked hospital number', () => {
+  const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
+  const title = 'Test Person MRN 1234567 seen.';
+  for (const rest of [
+    { taskId: '1234567' }, { company_id: 'c-1234567' }, { issueIds: ['x', '1234567'] }, { chart: 1234567 }, { nested: { 'ref 1234567': 'x' } },
+    { taskId: 'Z1234567' },
+  ]) {
+    for (const payload of [{ title, ...rest }, { name: 'noop_note', arguments: { ...rest, title } }]) {
+      const res = applyItem8RoutePolicy(payload, caller);
+      assert.equal(res.allowed, false, JSON.stringify(payload));
+      assert.equal(res.value, null);
+    }
+  }
+});

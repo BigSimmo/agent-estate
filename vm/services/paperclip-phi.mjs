@@ -511,6 +511,16 @@ const ITEM8_CAPITAL_RUN_RE = new RegExp(`(?<![\\p{L}])\\p{Lu}[\\p{L}'’-]{1,40}
 const ITEM8_LABELLED_RUN_RE = new RegExp(`\\b(?:re|fwd|fw|from|to|dear|attn|patient|pt|client|name|surname)\\s*[:#-]+\\s*(${ITEM8_WORD}(?:[ \\t]+${ITEM8_WORD}){1,2})`, 'giu');
 const ITEM8_TWO_WORDS_RE = new RegExp(`^\\s*(?:\\p{L}\\.|${ITEM8_WORD})\\s+${ITEM8_WORD}\\W*$`, 'u');
 const ITEM8_TOOL_NAME_RE = /^[a-z][A-Za-z]*(?:_[a-z]+)*$/;
+const ITEM8_DIGIT_GAP_RE = /^[ \t\u00a0\u2000-\u2015\u202f\u2060\ufeff-]{1,3}$/;
+const ITEM8_NOT_NUMBER_RE = new RegExp([
+  '(?<![a-z0-9])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![a-z0-9])',
+  '\\bJOSA-\\d{1,6}\\b',
+  '(?<!\\d)(?:19|20)\\d\\d([ -])(?:0[1-9]|1[0-2])\\1(?:0[1-9]|[12]\\d|3[01])(?!\\d)(?:[T ]\\d\\d:\\d\\d(?::\\d\\d(?:\\.\\d+)?)?)?',
+  '(?<!\\d)(?:0[1-9]|[12]\\d|3[01])([ -])(?:0[1-9]|1[0-2])\\2(?:19|20)\\d\\d(?!\\d)',
+].join('|'), 'gi');
+// Values that say where a write goes (`taskId`, `company_id`, `key`). Masking one would send the write astray.
+const ITEM8_ROUTE_KEY_RE = /(?:(?:^|[_-])(?:id|uuid|identifier|key)s?|[a-z\d](?:Id|ID|Uuid|UUID|Identifier|Key)s?)$/;
+const item8Number = (digits) => digits.replace(/^0+(?=\d)/, '');
 const ITEM8_TAIL_PAIR_RE = new RegExp(`([\\n|,;:([]\\s*)((?:\\p{L}\\.|${ITEM8_WORD})[ \\t]+${ITEM8_WORD})(\\W*)$`, 'u');
 
 // The tool a call runs is an instruction, not saved text: masking it would lose the whole save. An unknown tool saves
@@ -611,13 +621,68 @@ function item8WithProbes(text, offset) {
   }
 }
 
+const item8Redact = (text, offset) => redactPatientData(item8WithProbes(text, offset), { tier: 'paperclip_write', replacement: PATIENT_MASK })
+  .text.replace(ITEM8_PROBE_RE, '');
+
+// Every whole number in `text`, with spaces or hyphens between its digit groups ignored. A run starts and ends on a
+// digit group, so part of a longer number is never one. UUIDs, task ids, dates, commit ids and decimals are left out.
+function item8DigitRuns(text) {
+  const plain = text.replace(ITEM8_NOT_NUMBER_RE, (id) => '|'.repeat(id.length));
+  const groups = [...plain.matchAll(/\d+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, digits: m[0] }));
+  const joined = (i) => i > 0 && i < groups.length && ITEM8_DIGIT_GAP_RE.test(plain.slice(groups[i - 1].end, groups[i].start));
+  const runs = [];
+  groups.forEach(({ start }, i) => {
+    const before = plain.slice(Math.max(0, start - 40), start);
+    if (/(?:\d\p{L}+|(?<![\p{L}\d])(?!bed)[a-f]{2,}|(?<!\d)0\.)$/iu.test(before)) return;
+    let digits = '';
+    for (let j = i; j < groups.length && (j === i || joined(j)); j += 1) {
+      digits += groups[j].digits;
+      if (digits.length > 16) break;
+      if (digits.length >= 5 && !/^\p{L}/u.test(plain.slice(groups[j].end, groups[j].end + 2))) {
+        runs.push({ start, end: groups[j].end, number: item8Number(digits), length: digits.length, first: !joined(i) });
+      }
+    }
+  });
+  return runs;
+}
+
+// The hospital numbers in the original fields: each one the shared filter marks, and each value of an identifier field.
+function item8KnownNumbers(texts) {
+  const numbers = new Set();
+  const count = (runs) => runs.reduce((map, { number }) => map.set(number, (map.get(number) ?? 0) + 1), new Map());
+  for (const { key, text } of texts) {
+    const runs = item8DigitRuns(text).filter(({ first }) => first);
+    if (!runs.length) continue;
+    if (ITEM8_ID_KEY_RE.test(key)) runs.forEach(({ number }) => numbers.add(number));
+    const all = count(runs);
+    for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
+      const left = count(item8DigitRuns(item8Redact(text, offset)));
+      for (const { number, length } of runs) {
+        if (length >= 6 && (left.get(number) ?? 0) < all.get(number)) numbers.add(number);
+      }
+    }
+  }
+  return numbers;
+}
+
+function item8MaskNumbers(text, numbers) {
+  if (!numbers.size) return text;
+  let out = '';
+  let cursor = 0;
+  for (const { start, end, number } of item8DigitRuns(text)) {
+    if (start < cursor || !numbers.has(number)) continue;
+    out += text.slice(cursor, start) + PATIENT_MASK;
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+
 function item8MaskText(text, known, beforeLabelledId) {
   if (text.includes(ITEM8_MARK)) throw new Error('item8_reserved_character');
   let out = item8MaskKnown(text, known).replace(ITEM8_TITLED_RE, PATIENT_MASK);
   // Two passes with different probe positions, so a name that one pass splits is whole in the other.
   for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
-    out = redactPatientData(item8WithProbes(out, offset), { tier: 'paperclip_write', replacement: PATIENT_MASK })
-      .text.replace(ITEM8_PROBE_RE, '');
+    out = item8Redact(out, offset);
     if (out.includes(ITEM8_MARK)) throw new Error('item8_probe_not_cleared');
   }
   // An unlabelled lower-case name is known only by the labelled number after it, which can be the next field.
@@ -632,19 +697,27 @@ function item8MaskText(text, known, beforeLabelledId) {
 /**
  * Mask every likely name and every hospital number in `value`. `originals` is everything the write is read beside (the
  * unmasked payload and any task context); it supplies the known names and is never returned. Throws when a field still
- * holds a name or number afterwards, so the caller withholds the write.
+ * holds a name or number afterwards, or when a known hospital number sits in a field that must not change (a routing id,
+ * a numeric field, a field name), so the caller withholds the write.
  */
 export function maskItem8Payload(value, originals) {
   const texts = item8Texts(originals);
   const known = item8KnownNames(texts);
+  const numbers = item8KnownNumbers(texts);
   const beforeLabelledId = texts.some(({ key, text }) => ITEM8_LABELLED_ID_START_RE.test(text)
     || (ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text)));
-  const maskText = (text) => item8MaskText(text, known, beforeLabelledId);
+  const maskText = (text) => item8MaskNumbers(item8MaskText(text, known, beforeLabelledId), numbers);
   const toolCall = item8ToolCall(originals) ?? item8ToolCall(originals?.payload);
   const maskedCall = toolCall && value?.method === 'tools/call' ? value.params : value;
   let changed = false;
   const walk = (v, key = '') => {
-    if (typeof v === 'string' || ((typeof v === 'number' || typeof v === 'bigint') && ITEM8_ID_KEY_RE.test(key))) {
+    const isNumber = typeof v === 'number' || typeof v === 'bigint';
+    if (!ITEM8_ID_KEY_RE.test(key)) {
+      if (isNumber && numbers.has(item8Number(String(v).replace('-', '')))) throw new Error('item8_number_in_fixed_field');
+      if (typeof v === 'string' && ITEM8_ROUTE_KEY_RE.test(key)
+        && (v.includes(PATIENT_MASK) || item8MaskNumbers(v, numbers) !== v)) throw new Error('item8_number_in_fixed_field');
+    }
+    if (typeof v === 'string' || (isNumber && ITEM8_ID_KEY_RE.test(key))) {
       const text = String(v);
       const masked = ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text) ? PATIENT_MASK : maskText(text);
       if (masked === text) return v;
