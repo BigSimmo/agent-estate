@@ -407,9 +407,14 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       report.failures.push({ id: CENSUS_JOB, reason: 'schedule census unreadable' });
     }
   }
-  for (const [id, ms, runFailed] of census ? censusEvidence(census) : []) {
+  const minute = (ms) => Math.floor(ms / 60_000);
+  for (const [id, ms, result] of census ? censusEvidence(census) : []) {
     const label = normaliseKey(id);
     if (ms < directory.get(label)) continue;
+    // "Started" is not "worked": it never clears a failure recorded for that same run under any of the job's labels.
+    // Compared by the minute, because directory rows drop the seconds.
+    const labels = [label, ...register.jobs.map(jobLabels).filter((found) => found.includes(label)).flat()];
+    const runFailed = result === 'failed' || (result === 'started' && labels.some((k) => minute(failedRuns.get(k)) === minute(ms)));
     directory.set(label, ms);
     if (runFailed) failedRuns.set(label, ms); else failedRuns.delete(label);
   }

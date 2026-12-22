@@ -40,9 +40,9 @@ export function parseCensus(body, nowMs, maxSkewMs) {
   return { ...payload, readAt };
 }
 
-/** Last runs the census saw, as [label, ms, failed]. Runs with an unknown result are no evidence. */
+/** Last runs the census saw, as [label, ms, result]. Runs with an unknown result are no evidence. */
 export function censusEvidence(census) {
-  return census.jobs.map((job) => [job.id, RAN.has(job.lastResult) ? Date.parse(job.lastRunAt) : NaN, job.lastResult === 'failed'])
+  return census.jobs.map((job) => [job.id, RAN.has(job.lastResult) ? Date.parse(job.lastRunAt) : NaN, job.lastResult])
     .filter(([, ms]) => Number.isFinite(ms));
 }
 
