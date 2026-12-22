@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  assignmentTextDigest,
   checkAndAdvanceRoute,
   checkFreezeMarker,
   completionProof,
@@ -290,6 +291,24 @@ function pendingDispatchMarker(planId, statusVersion, parkedSince) {
   return `[hermes-cloud-dispatch] plan=${plan} issueVersion=${version}${parkedSince ? ` parkedSince=${parkedSince}` : ""}`;
 }
 
+// The issue version does not move when only the title, description or acceptance criteria are edited, so each run note
+// also records the text the run was sent (JOSA-1500). It is its own line: an adapter without this check still reads the
+// dispatch marker above it. The oldest note wins, because later notes for a run repeat what it was sent.
+const ASSIGNMENT_LINE_RE = /^\[hermes-cloud-assignment\] sha256=([a-f0-9]{64})$/;
+export function dispatchedAssignment(comments, runId, seat = currentCloudSeat()) {
+  let digest = null;
+  for (const c of Array.isArray(comments) ? comments : []) {
+    if (!seat || !runId || c?.deletedAt || c?.authorAgentId !== seat) continue;
+    const lines = String(c.body ?? "").trimStart().split(/\r?\n/);
+    if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
+    if (!lines[0]?.startsWith(`[hermes-cloud] Cloud run ${runId} `)) continue;
+    // Only the adapter's own lines under the header count, never text from the run's reply.
+    const line = lines[1]?.startsWith("[hermes-cloud-dispatch] ") ? lines[2] : lines[1];
+    digest = line?.match(ASSIGNMENT_LINE_RE)?.[1] ?? digest;
+  }
+  return digest;
+}
+
 // Use the server timestamp of the first waiting header, never the run start
 // (the model can work for hours before asking) or the latest recovery wake.
 export function approvalWait(comments, runId, now = Date.now(), env = process.env, seat = currentCloudSeat(), prompt = "") {
@@ -318,7 +337,10 @@ export async function reportCloudResult(brief, {
   const runId = pendingDispatch ? pendingDispatch.runId : acceptedRunId;
   const originalPlan = pendingDispatch ? pendingDispatch.planId : planId;
   const originalVersion = pendingDispatch ? pendingDispatch.statusVersion : brief.issue?.statusVersion;
-  const stale = Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
+  // A run noted before this check existed has no recorded text; its issue version is still compared.
+  const sentText = brief.issue ? dispatchedAssignment(recentComments, runId) ?? assignmentTextDigest(brief.issue) : null;
+  const edited = Boolean(brief.issue) && sentText !== assignmentTextDigest(brief.issue);
+  const stale = edited || Boolean(pendingDispatch && (originalVersion == null || originalVersion !== brief.issue?.statusVersion));
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
@@ -328,6 +350,7 @@ export async function reportCloudResult(brief, {
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
   // The plan a result belongs to, so a later HTTP 409 for the same plan key can find this run (JOSA-306).
   const forPlan = runId && /^[A-Za-z0-9-]+$/.test(originalPlan || "") ? ` for plan ${originalPlan}` : "";
+  const assignmentLine = runId && sentText ? `[hermes-cloud-assignment] sha256=${sentText}\n` : "";
   const waiting = correlated && receipt.status === "waiting_for_approval";
   const event = pendingApproval(receipt);
   const prompt = event?.request_id ? createHash("sha256").update(event.request_id).digest("hex") : "";
@@ -355,21 +378,31 @@ export async function reportCloudResult(brief, {
     ? `[hermes-cloud] ${reference} ${waiting ? "is waiting for approval on Hermes Cloud." :
       stillRunning ? "is still running on Hermes Cloud." :
       "is pending reconciliation on Hermes Cloud."}\n` +
-      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\nCollect the existing run before retrying.` +
+      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\n${assignmentLine}Collect the existing run before retrying.` +
       (parkExpired ? `\nNo result within ${cloudParkMaxHours()} h, so automatic checks have stopped. Check this run on Hermes Cloud.` : "") +
       (waiting ? tag + waitingNote(event, brief.issue?.identifier, relayRefusal) : "")
     : received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
-      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n` +
+      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n${assignmentLine}` +
       (evidence ? reply :
-        (stale ? "Collected from an earlier or unknown issue version; not completion evidence for this wake.\n" : "") +
+        (stale ? "Collected from an earlier or unknown version of this assignment; not completion evidence for this wake.\n" : "") +
         withoutCompletionProof(reply).slice(0, 3000))
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
   // A missing dispatch script is retried on the next poll. It does not block the issue.
   const scriptMissing = dispatchAvailable === false && !received && !useApi;
-  const disposition = scriptMissing ? undefined : received && !(pending && pendingDispatch)
-    ? (evidence ? "done" : undefined) : (pending || res || inboxStale) ? "blocked" : undefined;
+  // A finished run always settles the task. A comment alone left it in progress with nothing queued, and Paperclip's
+  // recovery then gave up without an outcome (JOSA-1684). An acknowledgement-only task still gets just the comment.
+  const settled = received && !pending;
+  const disposition = scriptMissing ? undefined : settled
+    ? (evidence ? "done" : brief.issue && !isAckOnlyIssue(brief.issue) ? "blocked" : undefined)
+    : (pending || res || inboxStale) ? "blocked" : undefined;
+  const unblockAction = waiting ? "Obtain Josh's decision on " + runId + " and collect that same run without resending."
+    : settled && stale ? `${reference} answered an earlier version of this assignment. Its reply is posted. ` +
+      "Compare it with the current assignment, then resume the task only if the current version still needs a run."
+    : settled ? `${reference} finished and its reply is posted, without accepted completion proof. Check the reply against ` +
+      "the assignment: close the task if it is satisfied, or say what is missing before resuming."
+    : undefined;
   const published = scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note;
   const comment = envelope ? `${envelope}\n${published}` : published;
   if (wait?.blocked) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
@@ -382,7 +415,8 @@ export async function reportCloudResult(brief, {
   if (parked) process.stderr.write(`[run-hermes-cloud] ${parked.ok
     ? `Long run parked with a Paperclip monitor (next check ${parked.nextCheckAt})` : `Monitor park failed (${parked.reason}); blocking instead`}.\n`);
   const reported = parked?.ok || (wait?.seen && !expired ? !parked : await reportRunResult(brief.issue, comment, disposition, {
-    ...(waiting ? { unblockAction: "Obtain Josh's decision on " + runId + " and collect that same run without resending." } : {}),
+    ...(unblockAction ? { unblockAction } : {}),
+    ...(evidence ? { dispatchedAssignment: sentText } : {}),
     wakeReason: brief.wakeReason,
     agentName: "hermes-cloud",
     inlineProofOnly: true,

@@ -1698,6 +1698,13 @@ async function findCurrentRunProof(route, issue) {
   }
 }
 
+/** Identifies what an assignment asks for, so a result can be tied to the text its run was sent. */
+export function assignmentTextDigest(issue) {
+  return createHash("sha256").update(JSON.stringify([
+    issue?.title ?? "", issue?.description ?? "", issue?.acceptanceCriteria ?? [],
+  ])).digest("hex");
+}
+
 const closedDependency = (item) => item?.status === "done" || item?.status === "cancelled";
 
 function blockerIds(issue) {
@@ -1743,6 +1750,8 @@ function completionReadbackFailure(result, before) {
   return null;
 }
 
+// options.dispatchedAssignment: assignmentTextDigest of the text the run was sent. A "done" is held for review when the
+// issue now asks for something else.
 // options.suppressFallbackComment: when the status change fails, never post the result as a plain comment instead
 // (this branch posts one only after a validation rejection, and only while the run still owns the issue).
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
@@ -1952,7 +1961,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     }
     const hasPublishableProof = Boolean(doneComment);
     let hold;
-    if (hasPublishableProof) {
+    // The assignment can be edited while the run works without moving its status version (JOSA-1500).
+    if (options.dispatchedAssignment && options.dispatchedAssignment !== assignmentTextDigest(current.body)) {
+      hold = "The assignment was edited after this run was sent, so its proof does not close the current version.";
+    } else if (hasPublishableProof) {
       const ids = blockerIds(current.body);
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {
