@@ -44,6 +44,8 @@ jobs:
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
         run: node --test tools/intent/*.test.mjs
+      - name: PR labels and merge gate (made-up PRs)
+        run: node --test tools/pr-gate/pr-gate.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
@@ -57,6 +59,8 @@ jobs:
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
         run: node --test vm/services/paperclip-runaway-stop.test.mjs
+      - name: Run the alert routes tests (synthetic, no network)
+        run: node --test vm/services/paperclip-alert-routes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py
