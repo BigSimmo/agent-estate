@@ -5,7 +5,7 @@ required for me to log in there".
 
 State: written and tested against `@paperclipai/server` 2026.1207.0 and 2026.1214.0. **Not installed.**
 `paperclip_cancel_task` was added on 23 Dec 2026 (Josh, 22 Dec, 23:58 AWST: "make it so paperclip to cancel or remove jobs
-even when busy") and is tested against a stand-in, not a live server. It is not part of the 23 Dec 10:30 install, which uses `cc1b360`.
+even when busy") and is tested against a stand-in, not a live server. It is not installed yet.
 
 ## The gap
 
@@ -38,8 +38,8 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
 - Resume works only on an ordinary (`manual`) pause. A budget, setup, company or unknown hold is refused, and Paperclip keeps
   budget and company holds itself, inside its own locked update.
 - `paperclip_cancel_task` stops the task's own runs, then unassigns and cancels it. It never deletes, never closes a task
-  waiting for review, and never stops a run that is working on another task. If it gets only part of the way, the answer lists
-  the runs it stopped and says the task is still open. It returns the previous status and assignee; putting those back undoes
+  waiting for review, and never stops a run that names another task anywhere in its record. If it gets only part of the way, the
+  answer lists the runs it stopped, any stop Paperclip did not confirm, and the task's status now, or says that is unknown. It returns the previous status and assignee; putting those back undoes
   the close, but not the stopped work. Paperclip stops its own side only: a remote worker may still finish what it started.
 - Approval decisions, clinical sign-off, budgets, keys and permissions are not included.
 - Before each change, write who asked, what and why on a Paperclip task, and pass its id as `recordTaskId`. The tool checks

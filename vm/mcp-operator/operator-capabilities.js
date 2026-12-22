@@ -90,11 +90,17 @@ async function readAgent(principal, args, api) {
     return found;
 }
 
-/** Checks the record task and ESTOP, then sends the one change. The journal shows the attempt and how it ended. */
-async function change(principal, args, api, action, target, path, allowed, method = "POST", body = {}) {
+/**
+ * Checks the record task and ESTOP, then sends the one change. The journal shows the attempt and how it ended.
+ * `recheck` is the last read before the change: it refuses by throwing, or returns false when there is nothing to do.
+ * An error thrown after the change was sent, and that Paperclip did not clearly refuse, carries `outcomeUnknown`.
+ */
+async function change(principal, args, api, action, target, path, allowed, method = "POST", body = {}, recheck = async () => true) {
     const record = object(await api(principal, "GET", `/issues/${pathId(args.recordTaskId)}`));
     if (record.companyId !== args.companyId)
         refuse("The record task is not in the authorized company.", 403);
+    if (!await recheck(record))
+        return undefined;
     if (!allowed(principal))
         refuse("Operator tools are switched off for this connection.", 403);
     if (estopActive())
@@ -107,7 +113,10 @@ async function change(principal, args, api, action, target, path, allowed, metho
         return result;
     }
     catch (error) {
-        log(error instanceof McpApiError && error.status < 500 ? "refused" : "unknown");
+        const refused = error instanceof McpApiError && error.status < 500 && error.details?.code !== "native_stop_pending";
+        log(refused ? "refused" : "unknown");
+        if (!refused && error instanceof Error)
+            error.outcomeUnknown = true;
         throw error;
     }
 }
@@ -118,63 +127,109 @@ const ACTIVE_RUN = ["queued", "running", "scheduled_retry"];
 /**
  * Cancels one task even while an agent is working on it. Paperclip refuses that from this connection in one step, and a
  * new run can start between two. So each round reads the task, stops its runs, then unassigns and cancels it in one
- * update, and goes round again if Paperclip says it is still held or too busy. It never deletes anything. Once a run
- * has been stopped the answer always says so, even if the task could not be closed.
+ * update, and goes round again if Paperclip says it is still held or too busy. It never deletes anything. Once a stop
+ * or the close has been sent, the answer always says so: what was confirmed, what was not, and the task's status now.
+ *
+ * A review that starts meanwhile is safe. A run is stopped only if it was listed before a read that shows the task is not
+ * in review, so it cannot be a later review's run. Paperclip checks the review again, under its own lock, at the close.
  */
 async function cancelTask(principal, args, api) {
     const get = (path) => api(principal, "GET", path);
     const stopped = [];
+    const unconfirmed = new Set(); // Stops that were sent without a clear answer.
+    let closeSent = false; // The same for the close.
     let first;
     let held = false; // Paperclip still sees a run that the short list did not show.
     const answer = (closed, message) => ({
-        closed, message, stoppedRuns: stopped,
+        closed, message, stoppedRuns: stopped, unconfirmedRuns: [...unconfirmed],
         // What to put back to undo it.
         task: { ...pick(first, ["id", "identifier", "title"]), previousStatus: first.status,
             previousAssigneeAgentId: first.assigneeAgentId ?? null, previousAssigneeUserId: first.assigneeUserId ?? null },
     });
+    // Read again just before every change, because a task can go to review at any moment.
+    const readTask = async (id) => {
+        // view=core leaves out the slow parts of a task page, so this works while Paperclip is overloaded.
+        const task = object(await get(`/issues/${pathId(id)}?view=core`));
+        if (task.companyId !== args.companyId)
+            refuse("Task is not in the authorized company.", 403);
+        first ??= task;
+        if (["done", "cancelled"].includes(task.status))
+            refuse(`That task is already ${task.status}.`);
+        if (task.status === "in_review" || object(task.executionState).status === "pending")
+            refuse("That task is waiting for a review, so it was not cancelled. Use a CLOSE-REQUEST: cancelled comment.", 403);
+        return task;
+    };
+    // True only for a live run that belongs to this task and no other. A run can name its task in three places.
+    const ownsLiveRun = async (id, taskId) => {
+        const run = object(await get(`/heartbeat-runs/${pathId(id)}`));
+        if (run.companyId !== args.companyId)
+            return false;
+        if (!ACTIVE_RUN.includes(run.status)) {
+            // An earlier stop without a clear answer has now ended one way or the other.
+            if (unconfirmed.delete(id) && run.status === "cancelled")
+                stopped.push(id);
+            return false;
+        }
+        const named = [run.issueId, run.nativeIssueId, object(run.contextSnapshot).issueId].filter(Boolean);
+        if (!named.length || named.some((name) => name !== taskId))
+            refuse("That task is held by a run that names another task, or none, so nothing more was stopped.");
+        return true;
+    };
+    // The record goes on another task. Compared by the ids Paperclip returns, so another spelling cannot get past it.
+    const recheckTask = async (id, record) => {
+        const task = await readTask(id);
+        if (record.id === task.id)
+            refuse("Write the record on a different task. A comment on this one can start it again.");
+        return true;
+    };
     for (let round = 1;; round += 1) {
+        let sending = null;
         try {
-            // view=core leaves out the slow parts of a task page, so this works while Paperclip is overloaded.
-            const task = object(await get(`/issues/${pathId(args.taskId)}?view=core`));
-            if (task.companyId !== args.companyId)
-                refuse("Task is not in the authorized company.", 403);
-            first ??= task;
-            if (["done", "cancelled"].includes(task.status))
-                refuse(`That task is already ${task.status}.`);
-            if (task.status === "in_review" || object(task.executionState).status === "pending")
-                refuse("That task is waiting for a review, so it was not cancelled. Use a CLOSE-REQUEST: cancelled comment.", 403);
+            const task = await readTask(args.taskId);
             if (task.id === args.recordTaskId)
                 refuse("Write the record on a different task. A comment on this one can start it again.");
             const issue = `/issues/${pathId(task.id)}`;
             const ids = rows(await get(`${issue}/live-runs`)).map((run) => run.id);
             if (held)
                 ids.push(...rows(await get(`${issue}/runs`)).filter((run) => ACTIVE_RUN.includes(run.status)).map((run) => run.runId));
-            for (const id of new Set([...ids, task.executionRunId, task.checkoutRunId])) {
+            for (const id of new Set([...ids, task.executionRunId, task.checkoutRunId, ...unconfirmed])) {
                 if (!id || stopped.includes(id))
                     continue;
-                const run = object(await get(`/heartbeat-runs/${pathId(id)}`));
-                if (run.companyId !== args.companyId || !ACTIVE_RUN.includes(run.status))
-                    continue;
-                if (![run.issueId, run.nativeIssueId, object(run.contextSnapshot).issueId].includes(task.id))
-                    refuse("That task is held by a run that is working on another task, so nothing more was stopped.");
-                await change(principal, args, api, "cancel_run", id, `/heartbeat-runs/${pathId(id)}/cancel`, listed);
-                stopped.push(id);
+                sending = id;
+                const sent = await change(principal, args, api, "cancel_run", id, `/heartbeat-runs/${pathId(id)}/cancel`, listed,
+                    "POST", {}, async (record) => await recheckTask(task.id, record) && ownsLiveRun(id, task.id));
+                if (sent !== undefined) {
+                    unconfirmed.delete(id);
+                    stopped.push(id);
+                }
             }
-            await change(principal, args, api, "cancel_task", task.id, issue, listed, "PATCH", { assigneeAgentId: null, assigneeUserId: null, status: "cancelled" });
+            sending = "close";
+            await change(principal, args, api, "cancel_task", task.id, issue, listed, "PATCH", { assigneeAgentId: null, assigneeUserId: null, status: "cancelled" },
+                (record) => recheckTask(task.id, record));
             return answer(true, "Cancelled and unassigned. Its record is kept.");
         }
         catch (error) {
             const known = error instanceof McpApiError;
+            if (error?.outcomeUnknown && sending === "close")
+                closeSent = true;
+            else if (error?.outcomeUnknown)
+                unconfirmed.add(sending);
             const code = known ? error.details?.code : "";
             held ||= code === "MCP_ACTIVE_EXECUTION";
             if (known && round < cancelTaskTiming.rounds && (error.status === 429 || ["MCP_ACTIVE_EXECUTION", "native_stop_pending"].includes(code))) {
                 await new Promise((resolve) => setTimeout(resolve, cancelTaskTiming.waitMs));
                 continue;
             }
-            if (!stopped.length)
+            if (!stopped.length && !unconfirmed.size && !closeSent)
                 throw error;
-            return known && error.status < 500 ? answer(false, `The task is still open. ${error.message}`)
-                : answer(null, "Paperclip did not confirm the last step. Read the task before doing anything else.");
+            // Say what the task is now, not what the error suggests. If that cannot be read, say it is unknown.
+            const now = await get(`/issues/${pathId(first.id)}?view=core`).then((task) => object(task).status, () => undefined);
+            const why = known && error.status < 500 ? ` ${error.message}` : "";
+            if (now === "cancelled")
+                return answer(true, "The task is cancelled, but this request may not be what closed it.");
+            if (closeSent || !now)
+                return answer(null, `Paperclip did not confirm the last step.${why} Read the task before doing anything else.`);
+            return answer(false, `The task was not cancelled. Its status is ${now}.${why}`);
         }
     }
 }

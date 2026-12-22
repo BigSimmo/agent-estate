@@ -290,12 +290,13 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
     const api = async (_p, method, url, body) => {
       w.calls.push(`${method} ${url}`);
       w.hook(method, url, w);
-      if (url === '/issues/record') return { companyId: 'c' };
+      if (url === '/issues/record') return { id: 'record', companyId: 'c' };
+      if (url === '/issues/TASK') return { ...w.task };
       if (method === 'GET' && /^\/issues\/(task|JOSA-1)\?view=core$/.test(url)) return { ...w.task };
       if (url === '/issues/task/live-runs') return Object.keys(w.runs).filter((id) => active(id) && !w.hidden.includes(id)).map((id) => ({ id }));
       if (url === '/issues/task/runs') return Object.entries(w.runs).map(([runId, run]) => ({ runId, status: run.status }));
       const [, id, action] = url.match(/^\/heartbeat-runs\/(\w+)(\/cancel)?$/) || [];
-      if (id && action) { w.runs[id].status = 'cancelled'; return {}; }
+      if (id && action) { w.runs[id].status = 'cancelled'; w.after?.(id, w); return {}; }
       if (id) return { id, companyId: 'c', issueId: 'task', ...w.runs[id] };
       assert.equal(`${method} ${url}`, 'PATCH /issues/task');
       if (Object.keys(w.runs).some(active)) throw new McpApiError(409, { code: 'MCP_ACTIVE_EXECUTION' });
@@ -338,6 +339,32 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
   w = await cancel({ runs: { r1: { status: 'running' } }, hook: (m) => { if (m === 'PATCH') throw new Error('lost'); } });
   assert.deepEqual([w.result.closed, w.result.stoppedRuns], [null, ['r1']]);
 
+  // A stop that took effect but answered with a server error is named, not reported as a plain refusal.
+  const boom = () => { throw new McpApiError(502); };
+  w = await cancel({ runs: { r1: { status: 'running' } }, after: boom });
+  assert.equal(w.error, undefined);
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns, w.result.unconfirmedRuns], [false, [], ['r1']]);
+  // Lost before anything was sent: a plain error, because nothing changed.
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u) => { if (u.endsWith('live-runs')) boom(); } });
+  assert.equal(w.error.status, 502);
+  // A stop that stays pending is never reported as nothing done. One that finishes meanwhile counts as stopped.
+  const pending = new McpApiError(409, { code: 'native_stop_pending' });
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u) => { if (u.endsWith('r1/cancel')) throw pending; } });
+  assert.deepEqual([w.result.closed, w.result.unconfirmedRuns], [false, ['r1']]);
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u, x) => { if (u.endsWith('r1/cancel')) { x.runs.r1.status = 'cancelled'; throw pending; } } });
+  assert.deepEqual([w.result.closed, w.result.stoppedRuns, w.result.unconfirmedRuns], [true, ['r1'], []]);
+  // Someone else closes it after a run was stopped: the answer gives the real status, not "still open".
+  for (const [status, closed] of [['cancelled', true], ['done', false]]) {
+    w = await cancel({ runs: { r1: { status: 'running' } }, after: (_id, x) => { x.task.status = status; } });
+    assert.deepEqual([w.result.closed, w.result.stoppedRuns], [closed, ['r1']]);
+    assert.match(w.result.message, new RegExp(status));
+  }
+  // The close itself without a clear answer: cancelled if it can be seen, otherwise unknown.
+  w = await cancel({ hook: (m, _u, x) => { if (m === 'PATCH') { x.task.status = 'cancelled'; boom(); } } });
+  assert.equal(w.result.closed, true);
+  w = await cancel({ hook: (m) => { if (m === 'PATCH') boom(); } });
+  assert.deepEqual([w.error, w.result.closed], [undefined, null]);
+
   // Refused with nothing changed.
   for (const [why, setup] of [
     [/waiting for a review/, { task: { id: 'task', companyId: 'c', status: 'in_review' } }],
@@ -346,12 +373,30 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
     [/already cancelled/, { task: { id: 'task', companyId: 'c', status: 'cancelled' } }],
     [/authorized company/, { task: { id: 'task', companyId: 'other', status: 'todo' } }],
     [/different task/, { args: { recordTaskId: 'task' } }],
-    [/working on another task/, { runs: { r1: { status: 'running', issueId: 'another' } } }],
+    [/different task/, { args: { recordTaskId: 'TASK' } }],
+    [/names another task/, { runs: { r1: { status: 'running', issueId: 'another' } } }],
+    [/names another task/, { runs: { r1: { status: 'running', nativeIssueId: 'another' } } }],
+    [/names another task/, { runs: { r1: { status: 'running', issueId: 'another', contextSnapshot: { issueId: 'task' } } } }],
+    [/names another task/, { runs: { r1: { status: 'running', issueId: null } } }],
   ]) {
     w = await cancel({ runs: { r1: { status: 'running' } }, ...setup });
     assert.match(w.error?.message ?? '', why);
     assert.deepEqual(w.writes, [], String(why));
   }
+
+  // A task that goes to review after the first read is left alone: before a run is stopped, and before the close.
+  const toReview = (x) => { x.task.status = 'in_review'; };
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u, x) => { if (u === '/issues/record') toReview(x); } });
+  assert.match(w.error.message, /waiting for a review/);
+  assert.deepEqual(w.writes, []);
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u, x) => { if (u.endsWith('r1/cancel')) toReview(x); } });
+  assert.deepEqual([w.writes, w.result.closed, w.task.status], [['POST /heartbeat-runs/r1/cancel'], false, 'in_review']);
+  // A run that ends, or moves to another task, just before its stop is not stopped.
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u, x) => { if (u === '/issues/record') x.runs.r1.status = 'succeeded'; } });
+  assert.deepEqual([w.writes, w.result.stoppedRuns], [['PATCH /issues/task'], []]);
+  w = await cancel({ runs: { r1: { status: 'running' } }, hook: (_m, u, x) => { if (u === '/issues/record') x.runs.r1.issueId = 'another'; } });
+  assert.match(w.error.message, /names another task/);
+  assert.deepEqual(w.writes, []);
 
   // The emergency stop wins, before the first change and between two.
   fs.writeFileSync(stop, '');
@@ -361,5 +406,5 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
   fs.rmSync(stop);
   w = await cancel({ runs: { r1: { status: 'running' }, r2: { status: 'running' } }, hook: (_m, u) => { if (u.endsWith('r1/cancel')) fs.writeFileSync(stop, ''); } });
   assert.deepEqual([w.writes, w.result.closed, w.result.stoppedRuns], [['POST /heartbeat-runs/r1/cancel'], false, ['r1']]);
-  assert.match(w.result.message, /still open.*emergency stop/);
+  assert.match(w.result.message, /not cancelled.*emergency stop/);
 });
