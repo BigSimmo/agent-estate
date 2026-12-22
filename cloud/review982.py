@@ -33,10 +33,14 @@ def cmd(*args):
     )
 
 
-def doc(issue, key):
+def doc(issue, key, *, missing_ok=False):
     d = call("GetDocument", issueId=issue, key=key)
-    if d["key"] != key or d["companyId"] != ORG or not d["latestRevisionId"]:
-        raise ValueError("identity")
+    if missing_ok and isinstance(d, dict) and d.get("status") == 404:
+        return None
+    if not isinstance(d, dict) or (
+        d.get("key") != key or d.get("companyId") != ORG or not d.get("latestRevisionId")
+    ):
+        raise ValueError("document lookup failed identity or revision checks")
     return d
 
 
@@ -133,7 +137,8 @@ def page():
             asks.add(i["identifier"])
     if not all(IDENTIFIER.fullmatch(i) for i in asks):
         raise ValueError("ID")
-    meter = doc(hub, "spend-meter-" + date)["body"].splitlines()[2]
+    meter = doc(hub, "spend-meter-" + date, missing_ok=True)
+    meter = meter["body"].splitlines()[2] if meter is not None else ""
     amount = re.search(r"total \*\*AUD (\d+\.\d{2})\*\*", meter)
     cost = (
         "AUD " + amount[1] + " measured this month (partial coverage)"

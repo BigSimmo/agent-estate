@@ -4,6 +4,50 @@ This is the GitHub inventory for the central hub (JOSA-930). Each JSON file in a
 
 Run from the repository root with Python 3.10 or later. For fingerprints, point at a clean checkout of the exact published ai-rules revision.
 
+### Paperclip expiry nudges
+
+The weekly registry report remains a simulation. For live operations, use one
+private SQLite journal shared by all invocations on the same operator host.
+Set `PAPERCLIP_COMPANY_ID` and supply `PAPERCLIP_API_KEY` in the environment.
+Use a Paperclip agent credential with permission to create issues and assign the
+selected agent, or an authorized board credential. The guard proxy's
+`paperclip-automation` credential has read access here and refuses issue creation.
+Keep the journal outside the checkout and back it up with the operator's private state.
+
+Use today's Perth date for `DATE` and an absolute private path for `JOURNAL`.
+Preview the exact key before applying. For a write, enable
+`PAPERCLIP_REGISTRY_NUDGE_LIVE=1` in the operator's environment.
+
+```sh
+python -B registry/nudge.py --as-of DATE --journal JOURNAL
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --apply KEY --to AGENT
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --undo KEY
+python -B registry/nudge.py --as-of DATE --journal JOURNAL --reconcile KEY
+```
+
+- Apply creates one low-priority backlog task assigned to the registered owner.
+  This puts the nudge on their Paperclip board without starting a worker.
+- A confirmed nudge becomes eligible for reassignment after seven days. `--to`
+  selects a different registry agent in the same company. `--undo` restores the
+  previous agent of a confirmed reassignment if its native receipt and resulting
+  revision still match. Both operations require the [Paperclip overlay](../vm/proposals/f80-nudge/README.md)
+  and a native creation receipt. Older servers can still create backlog nudges.
+  Those nudges are ineligible for assignment through this command. The issue stays in backlog and
+  the operation leaves execution and wake requests untouched.
+- The journal records intent before writing, the returned issue ID before
+  confirmation, and the time of verification. A definite refusal is retained in
+  the audit history and the same key can be retried. An uncertain result appears
+  under `pending` and blocks further writes for that key. Use `--reconcile KEY`
+  to verify a recorded create response or to fetch an assignment receipt. A known
+  commit closes even if the issue has since changed or current readback is unavailable.
+  The journal reports `currentState` and disables assignment or inverse undo from
+  an overwritten or unverified revision. If a create response was lost or matched a
+  different issue by title, inspect the task and activity
+  with the board operator. Keep using the original journal, including after a
+  refusal or lost response. Paperclip retains create idempotency keys for seven
+  days, and the journal is the long-term record.
+
 | Command | Output |
 | --- | --- |
 | `python registry/build.py dashboard` | Inventory for the authenticated Hub. Each category has item IDs and names. Mailbox visibility is enforced here. |
@@ -46,13 +90,18 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 
 ## Least access (F129)
 
-Each agent should hold only the keys its job needs. Everything here is optional, report-only data; nothing is invented, so most agents show `unknown` until someone records it.
+Each agent should hold only the keys its job needs. To report verified holdings, run locally with an evidence directory outside the repository:
+
+```sh
+python registry/build.py least-access --holdings-dir /path/to/private/holdings
+```
 
 - Agent records may carry `allowedServices`: a list of distinct lowercase labels (connection IDs or coarse service labels) the agent's job needs. `[]` means it needs no keys; leaving it out means unknown. No digit runs of six or more, `@`, URLs or vault references.
 - Credential records may carry a coarse `service` label, in the same style, so a held key can be matched to a service.
-- `registry/holdings/<agent-id>.json` (optional folder) records which credentials an agent actually holds: `name`, `source`, optional `checkedOn` and `holds`, a list of pseudonymous IDs that exist in `registry/credentials/`. Only add a holding you can source from a file or check; otherwise leave it out. Holdings are not part of the `dashboard`, `paperclip`, `status` or `manual` views.
-- `python registry/build.py least-access [--strict]` lists, per agent, `allowed`, `held`, `extra` (held, service known, not in `allowedServices`), `unclassified` (held, credential has no `service`) and a `status` of `ok`, `extra`, `unclassified` or `unknown` (allowed or held not recorded). It exits 0 by default; `--strict` exits 1 if any agent has an extra or unclassified key. The weekly run (`weekly.sh`) writes it to `least_access.json` in report-only mode and never fails on it.
-- Undo: delete the `holdings/` folder and the new optional fields; the view then reports every agent as `unknown`.
+- Each `<agent-id>.json` contains `name`, `source`, optional `checkedOn` and `holds`, a list of existing pseudonymous IDs from `registry/credentials/`. Use a current, complete binding inventory for that agent and match bindings to IDs using provisioning or rotation records. A binding name or a registry owner alone cannot establish access. Record `[]` only after confirming an empty inventory. If coverage is incomplete, omit the agent and keep `held` as `unknown`. Keep snapshots, binding names, vault references and values out of Git and shared logs. Omitting the flag retains compatibility with `registry/holdings/`.
+- `vaultAttribution` lists credential IDs attributed to the agent in the 19 December 2026 vault metadata audit (JOSA-1157). These records identify who a credential serves and may include shared or historical bindings. They are excluded from the access comparison. An empty list means the audit has no attribution for the agent.
+- The comparison lists `allowed`, `held`, `extra` (a held credential whose service is outside `allowedServices`) and `unclassified` (a held credential without a service label). It reports `unknown` if either the allowed set or holdings are unavailable. The default is report-only. `--strict` exits 1 when the comparison finds an extra or unclassified credential.
+- The weekly run writes aggregate counts only to `least_access.json` using `--summary-only`. The private report provides the per-agent detail.
 
 ## Incidents
 
@@ -144,6 +193,26 @@ Notion pages can be listed with `"repo": "notion"`, the 32-character page id as 
 - **Weekly:** `registry-weekly.yml` fetches this repo's branches and PRs read-only with the default `GITHUB_TOKEN` (`pull-requests: read`), writes `archive_candidates.json` into the weekly artifact and posts the list as the job summary. It deletes nothing and adds no secrets. To switch it off, remove the "Archive candidates report" step.
 
 Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
+
+### Apply and undo an archive
+
+`archive_execute.py` takes exact branches in `BigSimmo/agent-estate` and exact Paperclip issue UUIDs. It checks each live target against the 14-day inactivity rule. Its preview outputs eligible targets and the reason for each skip. Keep the plan and undo journal in operator-owned storage outside the checkout.
+
+```sh
+python3 -B registry/archive_execute.py preview --branch feature/example > "$state/f114-plan.json"
+python3 -B registry/archive_execute.py apply "$state/f114-plan.json" "$state/f114-undo.jsonl"
+python3 -B registry/archive_execute.py undo "$state/f114-undo.jsonl"
+```
+
+For Paperclip, supply `--company COMPANY_UUID` before the subcommand in each invocation, and use `preview --task ISSUE_UUID`. Use the existing guarded HTTPS `PAPERCLIP_API_URL` and an authorized `PAPERCLIP_API_KEY` that resolves to the intended board user. This archives the task in that user's inbox and preserves its status and record. New issue activity can resurface it. GitHub uses the existing `GH_TOKEN` (or `GITHUB_TOKEN`) for API reads and ref creation, and the host's existing Git authentication for branch removal. Run mutations on the designated host with its canonical ESTOP directory at `/var/lib/paperclip-control/`. An active marker or unavailable directory blocks writes.
+
+Apply checks the saved target again and flushes an undo record before issuing each write. A branch receives a verified `f114-archive/` backup tag at its exact tip before removal. A server-side Git lease prevents removing a moved tip. GitHub PR eligibility and hold checks run before deletion, separately from the lease. The journal must contain the Git server's confirmed deletion and matching backup before undo can recreate a branch. Undo makes one restore attempt and records its outcome. Reconcile a deletion or restore with a missing confirmation manually. Keep the backup tags for the required recovery window.
+
+Paperclip task operations require the [conditional server overlay](../vm/proposals/f114-archive/README.md). Preview and apply skip tasks with a stored archive even if later activity resurfaced them. Archive validates the target in the database transaction and returns the exact archive receipt. Undo and rollback cancel the UUID in the durable journal without removing an intervening archive. If the response is lost, use the original journal to undo. Journals created by the earlier unconditional API require manual reconciliation. Keep restored targets out of future apply plans while they need to remain visible.
+
+The weekly report continues to run with read-only credentials. The execution command can be invoked separately with a reviewed target list and existing write credentials. This runner adds no live schedule.
+
+Focused checks from `registry/`: `python3 -B -m unittest test_archive_candidates test_archive_execute`.
 
 ## One source of truth checker (plan F87)
 

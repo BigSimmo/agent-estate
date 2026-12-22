@@ -35,8 +35,8 @@ step retire_proposals retire_proposals.json python3 -B "$HERE/retire_proposals.p
 step exists_check exists_check.json python3 -B "$HERE/exists_check.py"
 step fact_check fact_check.json python3 -B "$HERE/fact_check.py" --root "$HERE/.."
 step build_status build_status.json python3 -B "$HERE/build.py" status --as-of "$TODAY"
-# Least access (F129): report-only, never fails the run. Use `build.py least-access --strict` to gate.
-step least_access least_access.json python3 -B "$HERE/build.py" least-access
+# The weekly artifact is public. Keep per-agent holdings in the private report.
+step least_access least_access.json python3 -B "$HERE/build.py" least-access --summary-only
 rm -f "$LAST_SEEN"
 
 step docs_run docs_run.txt bash "$HERE/docs_run.sh" "$OUT"

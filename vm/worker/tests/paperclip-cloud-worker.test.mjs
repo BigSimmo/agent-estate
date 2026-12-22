@@ -976,3 +976,16 @@ test("run dirs: names are sanitised and old ones are reaped", () => {
     assert.equal(existsSync(fresh), true);
   } finally { sb.done(); }
 });
+
+test("a late completion receipt after Paperclip's cancel closes the run and says so", async () => {
+  const sb = sandbox();
+  try {
+    const side = fakeSidecar({ receipt: (action, id) => ({ ...defaultReceipt(action, id), lateAfterCancel: true }) });
+    const worker = makeWorker(sb, { fetchFn: side.fetchFn });
+    const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "synthetic" }) });
+    assert.equal(r.status, "completed");
+    assert.equal(r.closed, true);
+    assert.equal(existsSync(r.runDir), false);
+    assert.match(worker.logs.join("\n"), /completion accepted after Paperclip cancelled the run/);
+  } finally { sb.done(); }
+});

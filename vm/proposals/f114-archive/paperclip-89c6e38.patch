@@ -1,0 +1,286 @@
+diff --git a/server/src/__tests__/inbox-archive-routes.test.ts b/server/src/__tests__/inbox-archive-routes.test.ts
+index d6f054cb..17563296 100644
+--- a/server/src/__tests__/inbox-archive-routes.test.ts
++++ b/server/src/__tests__/inbox-archive-routes.test.ts
+@@ -195,6 +195,97 @@ describeEmbeddedPostgres("inbox archive routes", () => {
+       .expect(({ body }) => expect(body).toEqual({ ok: true, userId: seeded.responsibleUserId }));
+   });
+ 
++  async function f114Fixture() {
++    const seeded = await seed();
++    const app = appFor({
++      type: "board",
++      source: "board_key",
++      userId: seeded.responsibleUserId,
++      companyIds: [seeded.companyId],
++      memberships: [{ companyId: seeded.companyId, membershipRole: "operator", status: "active" }],
++      isInstanceAdmin: false,
++    });
++    const old = new Date(Date.now() - 15 * 86_400_000);
++    await db.update(issues).set({ status: "done", updatedAt: old, completedAt: old })
++      .where(eq(issues.id, seeded.issueId));
++    const legacy = `/api/issues/${seeded.issueId}/inbox-archive`;
++    const path = legacy + "/f114";
++    const base = { companyId: seeded.companyId, receiptId: randomUUID() };
++    const archive = { ...base, operation: "archive", status: "done", lastTouched: old.toISOString() };
++    const undo = { ...base, operation: "undo" };
++    return { seeded, app, path, legacy, archive, undo };
++  }
++
++  it("F114 reserves one archive receipt and only undoes that exact revision", async () => {
++    const { app, path, legacy, archive, undo } = await f114Fixture();
++    const first = await request(app).post(path).send(archive).expect(200);
++    const retry = await request(app).post(path).send(archive).expect(200);
++    expect(first.body.receiptId).toBe(archive.receiptId);
++    expect(retry.body).toEqual(first.body);
++    await request(app).post(path).send({ ...archive, receiptId: randomUUID() }).expect(409);
++    await request(app).post(legacy).send({}).expect(200);
++    await request(app).post(path).send(undo).expect(200);
++    const rows = await db.select().from(issueInboxArchives);
++    expect(rows).toHaveLength(1);
++    expect(rows[0]?.id).toBe(archive.receiptId); // Legacy row identity is stable, revision changed.
++    const cancellations = (await db.select().from(activityLog)).filter((entry) => entry.action === "issue.inbox_unarchived");
++    expect(cancellations).toHaveLength(1);
++    expect(cancellations[0]?.details).toMatchObject({ f114ReceiptId: archive.receiptId, archiveRemoved: false });
++  });
++
++  it("F114 cancels a pending receipt while a different archive exists, even after that archive is removed", async () => {
++    const { seeded, app, path, legacy, archive, undo } = await f114Fixture();
++    const competing = await request(app).post(legacy).send({}).expect(200);
++    await request(app).post(path).send(undo).expect(200);
++    expect(await db.select().from(issueInboxArchives)).toMatchObject([{ id: competing.body.id }]);
++    await request(app).delete(legacy).send({}).expect(200);
++    await request(app).post(path).send(archive).expect(409);
++    await request(app).get(path).expect(200).expect(({ body }) => {
++      expect(body).toMatchObject({ issueId: seeded.issueId, hasStoredArchive: false });
++    });
++  });
++
++  it("F114 reports a stored archive even after newer inbox activity resurfaces the issue", async () => {
++    const { seeded, app, path, legacy, archive } = await f114Fixture();
++    await request(app).get(path).expect(200).expect(({ body }) => {
++      expect(body).toMatchObject({ issueId: seeded.issueId, hasStoredArchive: false });
++    });
++    await request(app).post(legacy).send({}).expect(200);
++    await db.insert(issueComments).values({ companyId: seeded.companyId, issueId: seeded.issueId,
++      authorUserId: seeded.targetUserId, body: "A response after the archive",
++      createdAt: new Date(Date.now() + 10_000) });
++    expect(await issueService(db).getActiveInboxArchiveFields({
++      id: seeded.issueId, companyId: seeded.companyId, updatedAt: new Date(archive.lastTouched),
++    }, seeded.responsibleUserId)).not.toHaveProperty("archivedAt");
++    await request(app).get(path).expect(200).expect(({ body }) => {
++      expect(body).toMatchObject({ issueId: seeded.issueId, hasStoredArchive: true });
++    });
++    await request(app).post(path).send(archive).expect(409);
++  });
++
++  it("F114 undo is repeatable and a late retry cannot recreate the archive", async () => {
++    const { app, path, archive, undo } = await f114Fixture();
++    await request(app).post(path).send(archive).expect(200);
++    await request(app).post(path).send(undo).expect(200);
++    await request(app).post(path).send(undo).expect(200);
++    await request(app).post(path).send(archive).expect(409);
++    expect(await db.select().from(issueInboxArchives)).toHaveLength(0);
++    expect((await db.select().from(activityLog)).filter((entry) => entry.action === "issue.inbox_unarchived"))
++      .toHaveLength(1);
++  });
++
++  it("F114 checks authorization, intervening activity and preemptive undo", async () => {
++    const { seeded, app, path, archive, undo } = await f114Fixture();
++    await request(appFor(agentActor(seeded))).post(path).send(archive).expect(403);
++    await request(app).post(path).send({ ...archive, companyId: randomUUID() }).expect(404);
++    await request(app).post(path).send(undo).expect(200);
++    await request(app).post(path).send(archive).expect(409);
++    await db.insert(issueComments).values({ companyId: seeded.companyId, issueId: seeded.issueId,
++      authorUserId: seeded.targetUserId, body: "A response since preview" });
++    await request(app).post(path).send({ ...archive, receiptId: randomUUID() }).expect(409);
++    expect(await db.select().from(issueInboxArchives)).toHaveLength(0);
++  });
++
+   it("lists active archives for the signed-in person and keeps them in All tasks", async () => {
+     const seeded = await seed();
+     const boardApp = (userId: string) => appFor({
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+index 47762806..934e7dc8 100644
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -13175,6 +13175,62 @@ export function issueRoutes(
+     };
+   }
+ 
++  async function resolveF114InboxArchive(req: Request, res: Response) {
++    if (req.actor.type !== "board" || req.actor.source !== "board_key") {
++      throw forbidden("An authenticated board key is required");
++    }
++    const id = req.params.id as string;
++    const issue = await getAccessibleResource(req, res, svc.getById(id), "Issue not found");
++    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return null;
++    const { userId } = await resolveInboxArchiveTarget(req, issue);
++    return { id, companyId: issue.companyId, userId };
++  }
++
++  router.get("/issues/:id/inbox-archive/f114", async (req, res) => {
++    const target = await resolveF114InboxArchive(req, res);
++    if (!target) return;
++    const { id, companyId, userId } = target;
++    res.json({ issueId: id, companyId, userId,
++      hasStoredArchive: await svc.hasStoredInboxArchive(companyId, id, userId) });
++  });
++
++  router.post(
++    "/issues/:id/inbox-archive/f114",
++    validate(z.discriminatedUnion("operation", [
++      z.object({ operation: z.literal("archive"), companyId: z.uuid(), receiptId: z.uuid(),
++        status: z.enum(["done", "cancelled"]), lastTouched: z.iso.datetime({ offset: true }) }).strict(),
++      z.object({ operation: z.literal("undo"), companyId: z.uuid(), receiptId: z.uuid() }).strict(),
++    ])),
++    async (req, res) => {
++      const target = await resolveF114InboxArchive(req, res);
++      if (!target) return;
++      const { id, companyId, userId } = target;
++      const { receiptId, operation } = req.body;
++      if (req.body.companyId !== companyId) throw notFound("Issue not found");
++      const actor = getActorInfo(req);
++      const publications: ActivityPublication[] = [];
++      const archive = await db.transaction(async (tx) => {
++        const txDb = tx as unknown as Db;
++        const result = await svc.changeF114InboxArchive(txDb, companyId, id, userId, receiptId,
++          operation === "archive" ? { status: req.body.status, lastTouched: req.body.lastTouched } : undefined);
++        if (result.changed) {
++          await logActivity(txDb, {
++            companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
++            action: operation === "archive" ? "issue.inbox_archived" : "issue.inbox_unarchived",
++            entityType: "issue", entityId: id,
++            details: { userId, f114ReceiptId: receiptId, archivedAt: result.archive?.archivedAt,
++              ...(operation === "undo" ? { archiveRemoved: result.archive !== null } : {}),
++              f114ArchiveRevision: result.archive?.updatedAt.toISOString() },
++          }, publications);
++        }
++        return result.archive;
++      }, { isolationLevel: "serializable" });
++      for (const publication of publications) publishActivity(publication);
++      res.json({ operation, companyId, issueId: id, userId, receiptId,
++        archivedAt: operation === "archive" ? archive?.archivedAt : null });
++    },
++  );
++
+   router.post(
+     "/issues/:id/inbox-archive",
+     validate(inboxArchiveBodySchema),
+diff --git a/server/src/routes/openapi.ts b/server/src/routes/openapi.ts
+index 3d135aac..0bd36081 100644
+--- a/server/src/routes/openapi.ts
++++ b/server/src/routes/openapi.ts
+@@ -5240,6 +5240,31 @@ registry.registerPath({
+   responses: { 200: r.ok(), 401: r.unauthorized },
+ });
+ 
++registry.registerPath({
++  method: "get",
++  path: "/api/issues/{id}/inbox-archive/f114",
++  tags: ["issues"],
++  summary: "Check whether the board user's inbox has a stored archive, including a resurfaced issue",
++  request: { params: z.object({ id: z.uuid() }) },
++  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
++});
++
++registry.registerPath({
++  method: "post",
++  path: "/api/issues/{id}/inbox-archive/f114",
++  tags: ["issues"],
++  summary: "Conditionally archive or undo an idle issue in the authenticated board user's inbox",
++  request: {
++    params: z.object({ id: z.uuid() }),
++    body: jsonBody(z.discriminatedUnion("operation", [
++      z.object({ operation: z.literal("archive"), companyId: z.uuid(), receiptId: z.uuid(),
++        status: z.enum(["done", "cancelled"]), lastTouched: z.iso.datetime({ offset: true }) }).strict(),
++      z.object({ operation: z.literal("undo"), companyId: z.uuid(), receiptId: z.uuid() }).strict(),
++    ])),
++  },
++  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
++});
++
+ registry.registerPath({
+   method: "post",
+   path: "/api/issues/{id}/inbox-archive",
+diff --git a/server/src/services/issues.ts b/server/src/services/issues.ts
+index 38c6afc0..c354e3eb 100644
+--- a/server/src/services/issues.ts
++++ b/server/src/services/issues.ts
+@@ -8572,7 +8572,8 @@ export function issueService(db: Db) {
+             archivedByActorType: attribution?.archivedByActorType ?? "user",
+             archivedByAgentId: attribution?.archivedByAgentId ?? null,
+             archivedByRunId: attribution?.archivedByRunId ?? null,
+-            updatedAt: now,
++            // Keep legacy row IDs stable while invalidating earlier F114 receipts.
++            updatedAt: sql`greatest(excluded.updated_at, ${issueInboxArchives.updatedAt} + interval '1 millisecond')`,
+           },
+           // A request that waited behind completion must not replace the newer
+           // archive with its earlier request time and resurface the done task.
+@@ -9265,6 +9266,66 @@ export function issueService(db: Db) {
+       await insertRowsInChunks(db, issueInboxArchives, rows);
+     },
+ 
++    hasStoredInboxArchive: async (companyId: string, issueId: string, userId: string) =>
++      (await inboxArchiveRowsForIssues(db, companyId, userId, [issueId])).length > 0,
++
++    changeF114InboxArchive: async (
++      tx: Db,
++      companyId: string,
++      issueId: string,
++      userId: string,
++      receiptId: string,
++      expected?: { status: "done" | "cancelled"; lastTouched: string },
++    ) => {
++      const [issue] = await tx.select().from(issues)
++        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("update");
++      if (!issue || issue.hiddenAt) throw notFound("Issue not found");
++
++      const scope = and(eq(issueInboxArchives.companyId, companyId),
++        eq(issueInboxArchives.issueId, issueId), eq(issueInboxArchives.userId, userId));
++      const [current] = await tx.select().from(issueInboxArchives).where(scope).for("update");
++      const [prior] = await tx.select({ action: activityLog.action,
++        revision: sql<string | null>`${activityLog.details}->>'f114ArchiveRevision'`,
++      }).from(activityLog).where(and(
++        eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"),
++        eq(activityLog.entityId, issueId), inArray(activityLog.action, ["issue.inbox_archived", "issue.inbox_unarchived"]),
++        sql`${activityLog.details}->>'f114ReceiptId' = ${receiptId}`,
++        sql`${activityLog.details}->>'userId' = ${userId}`,
++      )).orderBy(desc(eq(activityLog.action, "issue.inbox_unarchived"))).limit(1);
++      const ownsCurrent = current?.id === receiptId && prior?.action === "issue.inbox_archived" &&
++        prior.revision === current.updatedAt.toISOString();
++      if (!expected) {
++        // Even a competing archive cannot prevent cancellation of this receipt.
++        if (!ownsCurrent) return { changed: prior?.action !== "issue.inbox_unarchived", archive: null };
++        const [archive] = await tx.delete(issueInboxArchives)
++          .where(and(scope, eq(issueInboxArchives.id, receiptId),
++            sql`date_trunc('milliseconds', ${issueInboxArchives.updatedAt}) = ${prior?.revision}::timestamptz`,
++          )).returning();
++        if (!archive) throw conflict("Inbox archive changed");
++        return { changed: true, archive };
++      }
++      if (ownsCurrent) return { changed: false, archive: current };
++      if (prior) throw conflict("This archive operation was already applied or cancelled");
++      if (current) throw conflict("Inbox archive already exists");
++
++      const [activity] = await lastActivityStatsForIssues(tx, companyId, [issueId]);
++      const lastTouched = latestIssueActivityAt(issue.updatedAt, issue.completedAt, issue.cancelledAt,
++        activity?.latestCommentAt, activity?.latestLogAt)?.getTime();
++      const labelsByIssue = await labelMapForIssues(tx, [issueId]);
++      if (issue.status !== expected.status || issue.checkoutRunId || issue.executionRunId || issue.executionLockedAt ||
++          lastTouched === undefined || lastTouched !== Date.parse(expected.lastTouched) ||
++          lastTouched >= Date.now() - 14 * 86_400_000 ||
++          (labelsByIssue.get(issueId) ?? []).some((label) => label.name.toLowerCase() === "hold")) {
++        throw conflict("Issue changed or is ineligible for age-based archive");
++      }
++
++      const [archive] = await tx.insert(issueInboxArchives).values({
++        id: receiptId, companyId, issueId, userId, archivedByActorType: "user",
++      }).onConflictDoNothing().returning();
++      if (!archive) throw conflict("Inbox archive changed");
++      return { changed: true, archive };
++    },
++
+     unarchiveInbox: async (
+       companyId: string,
+       issueId: string,

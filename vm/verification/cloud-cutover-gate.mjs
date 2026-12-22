@@ -5,7 +5,7 @@
 //   PAPERCLIP_API_URL=... PAPERCLIP_API_KEY=... [PAPERCLIP_WORKER_TOKEN=...] [PAPERCLIP_PC_CHECKIN_TOKEN=...] \
 //   node vm/verification/cloud-cutover-gate.mjs \
 //     --company-id <uuid> [--seats hermes-cloud,openclaw-cloud] [--project-id <uuid>] [--timeout-min 240] \
-//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <loopback url>] \
+//     [--poll-sec 60] [--agent-ids hermes-cloud=<id>,...] [--sidecar-status-url <loopback url>] [--worker-telemetry-file /var/log/paperclip-worker/bridge-telemetry.jsonl] \
 //     [--pc-checkin-url <url>] [--min-duration-min 240] [--probe-interval-min 60] [--sidecar-max-age-sec 120] \
 //     [--http-timeout-sec 15] [--out report.json] [--dry-run]
 // Exit 0 = every check passed, 1 = a check failed, 2 = bad input.
@@ -19,7 +19,7 @@
 // Board paths reused from the repo: GET /api/companies/:cid/agents (paperclip-lease-sidecar.mjs),
 // POST /api/companies/:cid/issues (paperclip-spend-meter.mjs), GET /api/issues/:id and /api/issues/:id/comments
 // (paperclip-sweeper.mjs), GET /api/issues/:id/runs and /api/heartbeat-runs/:id (paperclip-sweeper.mjs).
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const DEFAULT_SEATS = ["hermes-cloud", "openclaw-cloud"];
@@ -34,7 +34,7 @@ export function parseArgs(argv, env) {
   const f = { seats: DEFAULT_SEATS, timeoutMin: 240, pollSec: 60, dryRun: false, minDurationMin: 0,
     probeIntervalMin: 60, sidecarMaxAgeSec: DEFAULT_SIDECAR_MAX_AGE_SEC, httpTimeoutSec: DEFAULT_HTTP_TIMEOUT_SEC };
   const valued = new Set(["seats", "company-id", "project-id", "timeout-min", "poll-sec", "agent-ids",
-    "sidecar-status-url", "pc-checkin-url", "out", "min-duration-min", "probe-interval-min", "sidecar-max-age-sec",
+    "sidecar-status-url", "worker-telemetry-file", "pc-checkin-url", "out", "min-duration-min", "probe-interval-min", "sidecar-max-age-sec",
     "http-timeout-sec"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -50,6 +50,7 @@ export function parseArgs(argv, env) {
     else if (k === "poll-sec") f.pollSec = Number(v);
     else if (k === "agent-ids") f.agentIds = Object.fromEntries(v.split(",").map((p) => p.split("=").map((s) => s.trim())));
     else if (k === "sidecar-status-url") f.sidecarUrl = v;
+    else if (k === "worker-telemetry-file") f.telemetryFile = v;
     else if (k === "pc-checkin-url") f.pcUrl = v;
     else if (k === "out") f.out = v;
     else if (k === "min-duration-min") f.minDurationMin = Number(v);
@@ -67,6 +68,7 @@ export function parseArgs(argv, env) {
   if (!(f.sidecarMaxAgeSec > 0)) throw new InputError("--sidecar-max-age-sec must be > 0");
   if (!(f.httpTimeoutSec > 0)) throw new InputError("--http-timeout-sec must be > 0");
   if (f.sidecarUrl) assertLoopbackUrl(f.sidecarUrl, "--sidecar-status-url");
+  if (f.telemetryFile && !f.sidecarUrl) throw new InputError("--worker-telemetry-file needs --sidecar-status-url");
   if (f.minDurationMin > 0 && !f.sidecarUrl) throw new InputError("--min-duration-min needs --sidecar-status-url (per-poll sidecar checks)");
   f.apiUrl = (env.PAPERCLIP_API_URL || "").replace(/\/+$/, "");
   f.apiKey = env.PAPERCLIP_API_KEY || "";
@@ -122,6 +124,38 @@ const rows = (j, key) => (Array.isArray(j) ? j : Array.isArray(j?.[key]) ? j[key
 // worker too), not WHERE it ran. Where it ran comes from the sidecar instead: with --sidecar-status-url every poll
 // requires pcClaimsCloudAgents === false (so the PC profile cannot claim cloud seats), and any lease seen on a probe
 // issue must have workerProfile 'cloud' (a missing profile counts as PC, as in the sidecar); otherwise it fails.
+// The VM cloud worker's own run log (bridge-telemetry.jsonl, written only by adapters the cloud worker runs on the
+// VM). A probe counts if a line names its identifier, the same seat as worker, a good outcome, and a time no earlier
+// than the probe's creation. Unreadable file or no such line -> false (fail closed).
+const TELEMETRY_OK = new Set(["ok", "result_received"]);
+// Strict UTC ISO time (as Paperclip and the worker write it): impossible dates (2026-02-30), numbers, overflow -> null.
+const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/;
+export function strictIsoMs(v) {
+  if (typeof v !== "string") return null;
+  const m = ISO_UTC.exec(v);
+  if (!m) return null;
+  const n = Date.parse(v);
+  if (!Number.isFinite(n)) return null;
+  const d = new Date(n);
+  if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() + 1 !== +m[2] || d.getUTCDate() !== +m[3] ||
+    d.getUTCHours() !== +m[4] || d.getUTCMinutes() !== +m[5] || d.getUTCSeconds() !== +m[6]) return null;
+  return n;
+}
+export function cloudTelemetryMatch(text, { identifier, seat, createdAt }) {
+  if (typeof text !== "string" || !identifier || !seat) return false;
+  const since = strictIsoMs(createdAt);
+  if (since == null) return false; // no probe creation time, no way to tie a log line to this probe
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (r?.issue !== identifier || r?.worker !== seat || !TELEMETRY_OK.has(r?.outcome)) continue;
+    const at = strictIsoMs(r?.ts);
+    if (at == null || at < since) continue;
+    return true;
+  }
+  return false;
+}
+
 export function originFromRun(run) {
   const holders = [run?.contextSnapshot?.env, run?.env, run?.resultJson?.env, run?.result?.env, run];
   for (const h of holders) {
@@ -219,12 +253,13 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
     try { j = await call("GET", flags.sidecarUrl, null, flags.workerToken); }
     catch (err) { s.reason = redact(err.message); throw new GateAbort(`sidecar unreachable: ${s.reason}`); }
     for (const e of watchedProbes) {
-      const lease = (Array.isArray(j?.activeLeases) ? j.activeLeases : []).find((l) => l?.issueId === e.issueId);
-      if (!lease) continue;
-      // The sidecar counts a lease with no recorded profile as a PC lease; so does the gate ("legacy").
-      const prof = lease.workerProfile || "legacy";
-      e.leaseProfiles = [...new Set([...(e.leaseProfiles || []), prof])];
-      if (prof !== "cloud") e.ranOnPc = true;
+      // Every lease on the probe counts: one cloud lease must not hide a PC lease listed after it.
+      for (const lease of (Array.isArray(j?.activeLeases) ? j.activeLeases : []).filter((l) => l?.issueId === e.issueId)) {
+        // The sidecar counts a lease with no recorded profile as a PC lease; so does the gate ("legacy").
+        const prof = lease.workerProfile || "legacy";
+        e.leaseProfiles = [...new Set([...(e.leaseProfiles || []), prof])];
+        if (prof !== "cloud") e.ranOnPc = true;
+      }
     }
     const at = cloudLastPoll(j);
     s.lastPollCloudAt = at ? new Date(at).toISOString() : null;
@@ -263,13 +298,16 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
         entry.issueId = issue?.id;
         if (!entry.issueId) throw new Error("create returned no id");
         entry.createdAt = issue.createdAt || null;
+        entry.identifier = typeof issue.identifier === "string" ? issue.identifier : null;
         probes.push(entry);
       } catch (e) { entry.reasons.push(`create failed: ${redact(e.message)}`); }
     }
 
     const deadline = now() + flags.timeoutMin * 60 * 1000;
     const pending = new Set(probes);
-    watchedProbes = pending;
+    // Every probe of the round stays watched until the round is judged: a PC lease seen on a probe after the board
+    // shows it done still disqualifies it (Codex review on PR 326).
+    watchedProbes = new Set(probes);
     while (pending.size) {
       await checkSidecar();
       for (const e of [...pending]) {
@@ -322,14 +360,44 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       // workerProfile 'cloud' and none on any other profile, on top of pcClaimsCloudAgents === false on every poll,
       // shows where the run happened. Without the sidecar, or if the lease was never seen, a cloud origin marking is
       // still required; neither is ever inferred from the assignee.
+      // A fast probe can finish between sidecar polls (hermes-cloud took ~12 s on 21 Dec), so when no lease was seen,
+      // --worker-telemetry-file lets the VM cloud worker's own run log stand in, still only with the sidecar guard on.
       const sidecarCloud = Boolean(flags.sidecarUrl) && e.checks.locationObserved && !e.ranOnPc;
-      e.checks.origin = Boolean(e.origin) || sidecarCloud;
-      e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : null;
+      let telemetryCloud = false;
+      if (!e.origin && !sidecarCloud && flags.telemetryFile && flags.sidecarUrl && !e.ranOnPc) {
+        // The adapter writes its log line after it marks the issue done (and after a completion readback), so a
+        // missing line is retried until the probe deadline before it counts as a fail.
+        // The sidecar is re-checked on every retry and once more before the log is accepted, so a PC claim (or a
+        // stale cloud poll) that appears while waiting still aborts the gate (Hermes Cloud review JOSA-1501).
+        for (;;) {
+          await checkSidecar();
+          if (now() > deadline) break; // a line that only appears after the deadline never counts
+          try { telemetryCloud = cloudTelemetryMatch(readFileSync(flags.telemetryFile, "utf8"), e); e.telemetryError = undefined; }
+          catch (err) { e.telemetryError = redact(err.message); }
+          if (telemetryCloud || now() >= deadline) break;
+          await sleep(Math.min(5000, Math.max(0, deadline - now())) || 10);
+        }
+        if (telemetryCloud) {
+          await checkSidecar();
+          if (e.ranOnPc || now() > deadline) telemetryCloud = false;
+          if (!telemetryCloud && !e.ranOnPc) e.telemetryError = "worker log line found only at or after the probe deadline";
+        }
+      }
+      e.checks.origin = Boolean(e.origin) || sidecarCloud || telemetryCloud;
+      e.originSource = e.origin ? "marking" : sidecarCloud ? "sidecar-lease" : telemetryCloud ? "cloud-worker-log" : null;
       if (!e.checks.origin) {
         e.reasons.push(`origin marking not observable${e.originError ? ` (${e.originError})` : ""}` +
-          (flags.sidecarUrl ? " and no cloud lease seen on the probe" : ""));
+          (flags.sidecarUrl ? " and no cloud lease seen on the probe" : "") +
+          (flags.telemetryFile ? ` and no matching cloud worker log line${e.telemetryError ? ` (${e.telemetryError})` : ""}` : ""));
       }
       e.pass = e.checks.done && e.checks.gateOk && e.checks.origin && e.checks.location !== false;
+    }
+    // One last sidecar look with every probe still watched: any non-cloud lease seen at any point fails its probe.
+    if (flags.sidecarUrl && probes.length) {
+      await checkSidecar();
+      for (const e of probes) {
+        if (e.ranOnPc && e.pass) { e.pass = false; e.checks.location = false; e.reasons.push("probe was leased to the PC worker profile"); }
+      }
     }
     for (const e of roundSeats) if (!e.pass && !e.reasons.length) e.reasons.push("probe did not pass");
     report.rounds = round;

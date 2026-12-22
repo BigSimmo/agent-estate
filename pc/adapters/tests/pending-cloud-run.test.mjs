@@ -94,7 +94,19 @@ test("approval and running notes retain the original dispatch identity across is
       receipt: { run_id: RUN, plan_id: PLAN, status: "waiting_for_approval" },
     });
     assert.equal(waiting.exitCode, 0);
-    assert.equal(writes[0].body.status, "blocked");
+    assert.ok(writes[0].body.executionPolicy.monitor.nextCheckAt);
+    const opts = { useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 1 },
+      receipt: { run_id: RUN, plan_id: PLAN, status: "waiting_for_approval" },
+      recentComments: [{ ...c(writes[0].body.comment), createdAt: new Date().toISOString() }] };
+    await reportCloudResult({ issue: ISSUE }, opts);
+    assert.equal(writes[1].body.comment, undefined);
+    opts.recentComments[0].createdAt = "2000-01-01T00:00:00Z";
+    await reportCloudResult({ issue: ISSUE }, opts);
+    assert.equal(writes[2].body.status, "blocked");
+    assert.match(writes[2].body.unblockDescriptor.action, /Josh/);
+    opts.recentComments.unshift(c(writes[2].body.comment));
+    await reportCloudResult({ issue: ISSUE }, opts);
+    assert.equal(writes.length, 3);
     const pendingDispatch = pendingCloudDispatchFromComments([c(writes[0].body.comment)], ME);
     assert.deepEqual(pendingDispatch, { runId: RUN, planId: PLAN, statusVersion: 9 });
     const resumed = { ...ISSUE, statusVersion: 11 };

@@ -16,6 +16,68 @@ import {
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
+test('private ESTOP socket confines the relay to company roster and pause, including during an ESTOP race', { skip: !vendorStaged }, async t => {
+  const { createEstopRelayServer } = await import('./paperclip-guard-proxy.mjs');
+  const { relayOnce } = await import('./paperclip-hub-estop-relay.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-relay-'));
+  const file = join(dir, 'ESTOP');
+  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\paperclip-relay-' + process.pid : join(dir, 's');
+  const key = 'w'.repeat(32);
+  const writes = [];
+  let stopDuringLookup = false;
+  const upstream = createServer(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer ' + key) return res.writeHead(401).end();
+    if (req.method === 'GET' && req.url === '/api/companies/company/agents') {
+      if (stopDuringLookup) writeFileSync(file, '{"by":"owner"}');
+      return res.end(JSON.stringify([{ id: 'a1', name: 'Codex Cloud', status: 'idle', privateField: 'omit' }]));
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    writes.push([req.method, req.url, Buffer.concat(chunks).toString(), req.headers['x-evil']]);
+    res.end('{"privateField":"omit"}');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const guard = createEstopRelayServer({ company: 'company', key, file, upstreamPort: upstream.address().port });
+  const tcp = createEstopRelayServer({ company: 'company', key, file, upstreamPort: upstream.address().port });
+  t.after(() => { guard.close(); tcp.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
+  await new Promise(resolve => guard.listen(socketPath, resolve));
+  await new Promise(resolve => tcp.listen(0, '127.0.0.1', resolve));
+  const publicRead = await fetch(`http://127.0.0.1:${tcp.address().port}/api/companies/company/agents`);
+  assert.equal(publicRead.status, 403);
+  const call = (method, path, body) => new Promise((resolve, reject) => {
+    const req = request({ method, path, socketPath, agent: false, headers: { 'x-evil': 'forged' } }, async res => {
+      const chunks = [];
+      for await (const chunk of res) chunks.push(chunk);
+      resolve([res.statusCode, JSON.parse(Buffer.concat(chunks))]);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+  assert.deepEqual(await call('GET', '/api/companies/company/agents'), [200, [{ id: 'a1', name: 'Codex Cloud', status: 'idle' }]]);
+  assert.equal((await call('GET', '/api/companies/other/agents'))[0], 403);
+  const pause = '/api/agents/a1/pause';
+  for (const route of ['/api/agents/a1/resume', '/api/heartbeat-runs/r/cancel', '/api/agents/other/pause', pause + '?x=1']) {
+    assert.equal((await call('POST', route))[0], 403);
+  }
+  assert.equal((await call('POST', pause, '{}'))[0], 403);
+  const env = { PAPERCLIP_HUB_ESTOP_SOCKET: socketPath, PAPERCLIP_COMPANY_ID: 'company', EDGE_HUB_TOKEN_FILE: join(dir, 'synthetic') };
+  writeFileSync(env.EDGE_HUB_TOKEN_FILE, 'synthetic-read');
+  const hub = { ok: true, stopped: false, corrupt: false, server_time: new Date().toISOString(),
+    agent_stops: { ok: true, corrupt: false, agents: [{ agent: 'codex-cloud' }] } };
+  const fetchImpl = async url => {
+    assert.equal(new URL(url).hostname, 'edge.joshsimpson.me');
+    return { status: 200, text: async () => JSON.stringify(hub) };
+  };
+  assert.equal((await relayOnce({ env, file, fetchImpl })).agents.paused, 1);
+  assert.deepEqual(writes, [['POST', pause, '{}', undefined]]);
+  const missing = { ...env, PAPERCLIP_API_KEY: 'synthetic', PAPERCLIP_HUB_ESTOP_SOCKET: socketPath + '-missing' };
+  assert.equal((await relayOnce({ env: missing, file, fetchImpl })).agents.error, 'agent_roster_unavailable');
+  stopDuringLookup = true;
+  assert.equal((await call('POST', pause))[0], 423);
+  assert.equal((await call('POST', pause))[0], 423);
+  assert.equal(writes.length, 1);
+});
+
 test('export preserves the guard validator decisions', () => {
   const cases = [
     [null, false, false, false],
@@ -680,6 +742,7 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
       return res.end(JSON.stringify({ id }));
     }
     if (req.method === 'GET') return res.writeHead(404).end('{}');
+    if (req.url.includes('run-drop')) return req.socket.destroy();
     seen.push({ url: req.url, auth, body: Buffer.concat(chunks).toString('utf8'), extra: req.headers['x-evil'] });
     if (auth !== `Bearer ${'w'.repeat(32)}`) return res.writeHead(403).end('{"error":"board_access_required"}');
     res.end(JSON.stringify({ ok: true, url: req.url }));
@@ -719,7 +782,16 @@ test('operator door: only listed agents may cancel a run or pause an agent (neve
     { url: '/api/heartbeat-runs/run-1/cancel', body: '{}', extra: undefined },
     { url: '/api/agents/agent-x-123/pause', body: '{}', extra: undefined },
   ]);
-  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+  assert.match(log.mock.calls.at(0).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: sending$/);
+  assert.match(log.mock.calls.at(1).arguments[0], /operator cancel_run run-1 by agent agent-allowed-1: upstream 200/);
+
+  // Lost reply: the attempt is already logged before forwarding, then the failure; no key in either line.
+  const before = log.mock.calls.length;
+  assert.notEqual((await send(proxy, 'allowed-key', '/api/heartbeat-runs/run-drop/cancel')).status, 200);
+  const dropLines = log.mock.calls.slice(before).map((c) => String(c.arguments[0]));
+  assert.ok(dropLines.some((l) => /operator cancel_run run-drop by agent agent-allowed-1: sending$/.test(l)), dropLines.join('\n'));
+  assert.ok(dropLines.some((l) => /operator cancel_run run-drop by agent agent-allowed-1: upstream failed .*outcome unknown/.test(l)), dropLines.join('\n'));
+  assert.ok(dropLines.every((l) => !l.includes('w'.repeat(32))), 'operator key never logged');
 
   // Unlisted agent, unknown caller, other routes, or no operator key: passes through unchanged (core refuses).
   seen.length = 0;
@@ -1024,7 +1096,7 @@ test('device sign-in and password change reach Paperclip with only their own fie
   assert.deepEqual(seen, []);
 });
 
-test('agent close reads open children through the company list and fails closed when it cannot', {
+test('only the configured owner web session can close without proof, and open children still block closure', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   // Paperclip 2026.1207.0 has no GET /api/issues/{id}/children (it answers 404). Reading that 404 as
@@ -1043,6 +1115,10 @@ test('agent close reads open children through the company list and fails closed 
       for await (const chunk of req) chunks.push(chunk);
       writes.push({ method: req.method, path: url.pathname });
       body = issue;
+    } else if (url.pathname === '/api/me' && req.headers.cookie === 'session=other-user') {
+      body = { actorType: 'user', userId: 'other-user' };
+    } else if (url.pathname === '/api/auth/get-session' && req.headers.cookie === 'session=owner') {
+      body = { user: { id: 'owner' } };
     } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
       body = { id: 'agent' };
     } else if (url.pathname === '/api/issues/issue/activity' || url.pathname === '/api/issues/issue/comments') {
@@ -1061,14 +1137,30 @@ test('agent close reads open children through the company list and fails closed 
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: 'board-key-fixture', estopFile: null,
+  });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => proxy.close());
   t.mock.method(console, 'warn', () => {});
-  const send = (body, path = '/api/issues/issue', method = 'PATCH') => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
-    method, headers: { authorization: 'Bearer agent-key', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  const agent = { authorization: 'Bearer agent-key' };
+  const owner = { cookie: 'session=owner' };
+  const sharedBoard = { authorization: 'Bearer board-key-fixture' };
+  const send = (body, path = '/api/issues/issue', method = 'PATCH', headers = agent) => fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+    method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
   });
-  const close = { status: 'done', proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+  const done = { status: 'done' };
+  const close = { ...done, proof: 'Finished.\n[PROOF] command=node --test exit_code=0' };
+
+  for (const headers of [agent, sharedBoard, { ...owner, ...sharedBoard }, { cookie: 'session=other-user' }]) {
+    const missing = await send(done, undefined, undefined, headers);
+    assert.equal(missing.status, 422);
+    assert.equal((await missing.json()).error, 'missing_issue_wide_proof');
+  }
+  const resolve = '/api/issues/issue/recovery-actions/resolve';
+  const recoveryNoProof = await send({ outcome: 'resolved' }, resolve, 'POST', owner);
+  assert.equal(recoveryNoProof.status, 422);
+  assert.equal((await recoveryNoProof.json()).error, 'missing_issue_wide_proof');
 
   // An open child refuses the close, even though the legacy children route answers 404.
   childList = [{ id: 'child', parentId: 'issue', status: 'todo' }];
@@ -1078,25 +1170,38 @@ test('agent close reads open children through the company list and fails closed 
   assert.deepEqual(childQueries.at(-1), {
     view: 'rows', parentIds: 'issue', status: 'backlog,todo,in_progress,in_review,blocked',
   });
+  const ownerOpen = await send(done, undefined, undefined, owner);
+  assert.equal(ownerOpen.status, 422);
+  assert.equal((await ownerOpen.json()).error, 'open_child_issues');
 
   // The child list cannot be read: refused, never read as "no children".
   childStatus = 500;
   const unreadable = await send(close);
   assert.equal(unreadable.status, 422);
   assert.equal((await unreadable.json()).error, 'issue_children_unavailable');
-  const recovery = await send({ outcome: 'resolved', proof: close.proof }, '/api/issues/issue/recovery-actions/resolve', 'POST');
+  const ownerUnreadable = await send(done, undefined, undefined, owner);
+  assert.equal(ownerUnreadable.status, 422);
+  assert.equal((await ownerUnreadable.json()).error, 'issue_children_unavailable');
+  const recovery = await send({ outcome: 'resolved', proof: close.proof }, resolve, 'POST');
   assert.equal(recovery.status, 422);
   assert.equal((await recovery.json()).error, 'issue_children_unavailable');
 
-  // A non-list answer is refused too.
+  // Malformed child responses cannot establish that the issue has no open children.
   childStatus = 200;
-  childList = { rows: [] };
-  assert.equal((await send(close)).status, 422);
+  for (const malformed of [{ rows: [] }, [null], [{ id: 'child' }]]) {
+    childList = malformed;
+    for (const response of [await send(close), await send(done, undefined, undefined, owner)]) {
+      assert.equal(response.status, 422);
+      assert.equal((await response.json()).error, 'issue_children_unavailable');
+    }
+  }
 
   // No open children: the close goes through.
   childList = [];
   assert.equal((await send(close)).status, 200);
   assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
+  assert.equal((await send(done, undefined, undefined, owner)).status, 200);
+  assert.equal(writes.length, 2);
 });
 
 test('G31: an agent may reopen a cancelled/done issue with a reason; closing still needs proof; off-switch restores board-only', {

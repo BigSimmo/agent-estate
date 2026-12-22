@@ -186,6 +186,33 @@ test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and igno
   });
 });
 
+// Cloud (non-Windows) branch: same expiry rule as vm/services/paperclip-ops-common.mjs readEstop.
+test("cloud checkFreezeMarker honours an expired JSON ESTOP marker and fails closed otherwise", { skip: process.platform === "win32" }, () => {
+  withTempFreezeDir((dir) => {
+    const estop = path.join(dir, "ESTOP");
+    const env = { PAPERCLIP_ESTOP_FILE: estop };
+    const now = Date.parse("2026-12-22T01:40:00Z");
+    const frozen = (body) => {
+      writeFileSync(estop, body, "utf8");
+      return checkFreezeMarker({ freezeDir: dir, env, nowMs: now }).frozen;
+    };
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T01:31:26Z" })), false, "expired => clear");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T01:40:00Z" })), false, "expiry == now => clear (readEstop uses >=)");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T02:00:00Z" })), true, "future expiry => stop");
+    assert.equal(frozen(JSON.stringify({ reason: "test" })), true, "no expiry => permanent stop");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "not a date" })), true, "invalid expiry => stop");
+    assert.equal(frozen("{not json"), true, "unparsable => stop");
+    assert.equal(frozen("manual stop"), true, "plain text => stop");
+    assert.equal(frozen(""), true, "empty file => stop");
+    const blocked = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env, freezeDir: dir });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.reason, "estop_freeze_active");
+    rmSync(estop);
+    mkdirSync(estop);
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env, nowMs: now }).frozen, true, "unreadable (directory) => stop");
+  });
+});
+
 // Drives the deployed Windows adapters by their C:\ paths, so it runs on the PC only.
 test("run-codex.mjs and run-hermes-cloud.mjs exit 2 on route loop without spawning downstream CLI", { skip: process.platform !== "win32" }, () => {
   withTempFreezeDir((dir) => {

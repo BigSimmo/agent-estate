@@ -119,6 +119,12 @@ its `ExecStart`. Apply the supported activation setting, reload systemd, and ver
 the effective command and a controlled eligible closure. To undo, restore the saved
 unit and reload systemd as one rollback operation, then verify the original command.
 
+## Paperclip VM emergency stops
+
+The [VM relay](docs/hub-estop-relay.md) checks the public global stop every 60 seconds. Individual stops need the existing hub token file, company ID and either the private guard socket or an authorised Paperclip operator credential. The socket lets the relay check the company roster and pause agents without giving it an operator key. Only Josh can lift an individual stop or resume an agent. Without the token file setting the relay checks the global stop only.
+
+**Outage policy.** The first failed poll starts the clock. At the first failed poll ten minutes or more later, the relay stops **all VM jobs**. This includes outages and failures of the configured authenticated read. Five consecutive failures trigger a warning. An explicitly corrupt stop list stops everyone immediately. A fresh confirmed clear can release the relay's marker once outstanding individual stops are accounted for. See the [relay runbook](docs/hub-estop-relay.md) for wiring and recovery checks.
+
 ## OpenClaw PC node ESTOP guard (merged to this repository; install status not verified here)
 
 Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for the Windows Browser node once installed. Until then that row stays "Pending".

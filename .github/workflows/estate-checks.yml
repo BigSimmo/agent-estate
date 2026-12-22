@@ -26,10 +26,14 @@ jobs:
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
         run: node --test pc/scripts/save-this/test-save-this.mjs
+      - name: Yearly exit-copy (synthetic folders, Windows and Ubuntu)
+        run: node --test pc/scripts/test-exit-copy.mjs
+      - name: Registry status poster and task ownership (synthetic credentials and scheduler)
+        run: node --test pc/scripts/registry-status-post.test.mjs
       - name: B16 library gate (fake local server, made-up data)
         run: node --test vm/verification/b16-library-gate.test.mjs
-      - name: Intent draft tool (synthetic requests, no network)
-        run: node --test tools/intent/intent-to-task.test.mjs
+      - name: Intent drafting and guarded intake (synthetic requests, no network)
+        run: node --test tools/intent/*.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
@@ -41,6 +45,8 @@ jobs:
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
+      - name: Run the runaway token stop tests (synthetic, no network)
+        run: node --test vm/services/paperclip-runaway-stop.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py

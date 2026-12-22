@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, access, readdir } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import fsPromises, { chmod, mkdtemp, mkdir, writeFile, readFile, access, readdir, symlink } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { main } from './exit-copy.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const sha = buf => createHash('sha256').update(buf).digest('hex');
 const exists = p => access(p).then(() => true, () => false);
@@ -137,4 +143,304 @@ test('a hung export command is killed after --export-timeout-ms and its args nev
   assert.equal(json.items[0].reason, 'export timed out');
   assert.ok(!JSON.stringify(json).includes(secretArg));
   assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'hang', 'hang.export')), false);
+});
+
+function winLong(p) {
+  const abs = resolve(p);
+  if (abs.startsWith('\\\\?\\')) return abs;
+  if (abs.startsWith('\\\\')) return '\\\\?\\UNC\\' + abs.slice(2);
+  return '\\\\?\\' + abs;
+}
+
+async function makeDeepChain(root, depth) {
+  // Windows MAX_PATH and Linux PATH_MAX both reject a 5,000-level absolute path.
+  // Build with relative chdir on POSIX, and with \\?\ long paths on Windows.
+  if (process.platform === 'win32') {
+    await mkdir(winLong(root), { recursive: true });
+    let cur = winLong(root);
+    for (let i = 0; i < depth; i++) {
+      cur = join(cur, 'd');
+      await mkdir(cur);
+    }
+    await writeFile(join(cur, 'leaf.txt'), 'deep-leaf');
+    return;
+  }
+  const script = `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    mkdirSync(process.argv[1], { recursive: true });
+    process.chdir(process.argv[1]);
+    const depth = Number(process.argv[2]);
+    for (let i = 0; i < depth; i++) {
+      mkdirSync('d');
+      process.chdir('d');
+    }
+    writeFileSync('leaf.txt', 'deep-leaf');
+  `;
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script, root, String(depth)]);
+}
+
+async function makeDirLink(target, path) {
+  try {
+    await symlink(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (err) {
+    if (process.platform !== 'win32') throw err;
+    await symlink(target, path, 'dir');
+  }
+}
+
+test('folder walk is iterative and has no recursive directory calls', async () => {
+  const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
+  assert.doesNotMatch(text, /files\.push\(\.\.\.await listFiles/);
+  assert.match(text, /while \(stack\.length\)/);
+  assert.doesNotMatch(text, /\bstat\s*\(/);
+});
+
+test('a 5,000-level-deep folder is walked without overflowing the call stack', { timeout: 120000 }, async () => {
+  const f = await fixture();
+  const deep = join(f.src, 'deep');
+  await makeDeepChain(deep, 5000);
+  const config = join(f.root, 'deep.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'deep', kind: 'folder', path: deep },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 0);
+  assert.equal(json.mode, 'dry-run');
+  assert.equal(json.items[0].error, undefined);
+  assert.equal(json.items[0].bytes, 9);
+  assert.equal(json.items[0].excludedBytes, 0);
+  assert.deepEqual(json.items[0].unsupported, []);
+  assert.equal(await exists(join(f.drive, 'Exit copies')), false);
+});
+
+test('symlink loops are not followed and are recorded as unsupported', { timeout: 15000 }, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'links');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  await makeDirLink(src, join(src, 'loop'));
+  const config = join(f.root, 'links.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'links', kind: 'folder', path: src },
+  ] }));
+  const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(dry.code, 0);
+  assert.equal(dry.json.items[0].bytes, 7);
+  assert.ok(dry.json.items[0].unsupported.includes('loop'));
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 1);
+  assert.equal(applied.json.items[0].ok, false);
+  assert.match(applied.json.items[0].reason, /unsupported/);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links', 'keep.txt')), false);
+});
+
+test('a linked destination ancestor is refused for files and command exports', async () => {
+  const f = await fixture();
+  const outside = join(f.root, 'outside');
+  await mkdir(outside);
+  await makeDirLink(outside, join(f.drive, 'Exit copies'));
+  const args = ['--config', f.config, '--drive-root', f.drive, '--year', '2026'];
+  const dry = await run(args);
+  assert.equal(dry.json.mode, 'dry-run');
+  assert.ok(dry.json.items.every(item => item.error === 'destination unreadable: ELOOP'));
+  const applied = await run([...args, '--apply']);
+  assert.equal(applied.code, 1);
+  assert.ok(applied.json.items.every(item => !item.ok && item.files === 0));
+  assert.deepEqual(await readdir(outside), []);
+});
+
+test('literal and subtree exclusions skip a link before it can block apply', async () => {
+  const f = await fixture();
+  const src = join(f.src, 'links-excluded');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  await makeDirLink(src, join(src, 'loop'));
+  const config = join(f.root, 'links-excluded.json');
+  for (const pattern of ['loop', 'loop/**', '**/loop/**']) {
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'links-excluded', kind: 'folder', path: src, exclude: [pattern] },
+    ] }));
+    const dry = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(dry.code, 0);
+    assert.equal(dry.json.items[0].bytes, 7);
+    assert.deepEqual(dry.json.items[0].unsupported, [], pattern);
+  }
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 0);
+  assert.equal(applied.json.items[0].ok, true);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'keep.txt')), true);
+  assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'links-excluded', 'loop')), false);
+});
+
+test('an unreadable excluded subtree leaves copy usable and marks byte accounting incomplete', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'folder');
+  const excluded = join(src, 'sub');
+  const config = join(f.root, 'unreadable-exclude.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'folder', kind: 'folder', path: src, exclude: ['sub/**'] },
+  ] }));
+  const args = ['--config', config, '--drive-root', f.drive, '--year', '2026'];
+  await chmod(excluded, 0o000);
+  try {
+    const dry = await run(args);
+    assert.equal(dry.json.items[0].error, undefined);
+    assert.equal(dry.json.items[0].bytes, 5);
+    assert.equal(dry.json.items[0].excludedBytesComplete, false);
+    const applied = await run([...args, '--apply']);
+    assert.equal(applied.code, 0);
+    const destination = join(f.drive, 'Exit copies', '2026', 'folder');
+    assert.equal(await readFile(join(destination, 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await exists(join(destination, 'sub')), false);
+  } finally {
+    await chmod(excluded, 0o700);
+  }
+});
+
+async function listenUnix(path) {
+  const server = createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, resolve);
+  });
+  return server;
+}
+
+test('a unix socket is listed as unsupported, and **/*.sock can exclude it', { timeout: 15000 }, async t => {
+  const f = await fixture();
+  const src = join(f.src, 'socks');
+  await mkdir(src);
+  await writeFile(join(src, 'keep.txt'), 'keep-me');
+  const sock = join(src, 'agent.sock');
+  let server;
+  try {
+    server = await listenUnix(sock);
+  } catch (err) {
+    t.skip('unix sockets are not available: ' + (err.code ?? err.message));
+    return;
+  }
+  try {
+    const blocked = join(f.root, 'socks.json');
+    await writeFile(blocked, JSON.stringify({ sources: [
+      { name: 'socks', kind: 'folder', path: src },
+    ] }));
+    const dry = await run(['--config', blocked, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(dry.code, 0);
+    assert.equal(dry.json.items[0].error, undefined);
+    assert.equal(dry.json.items[0].bytes, 7);
+    assert.ok(dry.json.items[0].unsupported.includes('agent.sock'));
+    const refused = await run(['--config', blocked, '--drive-root', f.drive, '--year', '2026', '--apply']);
+    assert.equal(refused.code, 1);
+    assert.match(refused.json.items[0].reason, /unsupported/);
+
+    const skipped = join(f.root, 'socks-exclude.json');
+    await writeFile(skipped, JSON.stringify({ sources: [
+      { name: 'socks', kind: 'folder', path: src, exclude: ['**/*.sock'] },
+    ] }));
+    const drySkip = await run(['--config', skipped, '--drive-root', f.drive, '--year', '2026']);
+    assert.deepEqual(drySkip.json.items[0].unsupported, []);
+    const applied = await run(['--config', skipped, '--drive-root', f.drive, '--year', '2026', '--apply']);
+    assert.equal(applied.code, 0);
+    assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'socks', 'keep.txt')), true);
+    assert.equal(await exists(join(f.drive, 'Exit copies', '2026', 'socks', 'agent.sock')), false);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('failed stat of a regular file needs a filename exclusion, not a subtree exclusion', async t => {
+  const f = await fixture();
+  const src = join(f.src, 'folder');
+  const lstat = fsPromises.lstat;
+  const stat = t.mock.method(fsPromises, 'lstat', async (path, ...args) => {
+    if (basename(path) === 'b.bin') throw Object.assign(new Error('fixture stat failure'), { code: 'EACCES' });
+    return lstat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const config = join(f.root, 'regular-stat-failure.json');
+    const args = ['--config', config, '--drive-root', f.drive, '--year', '2026'];
+    const destination = join(f.drive, 'Exit copies', '2026', 'folder');
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'folder', kind: 'folder', path: src, exclude: ['sub/b.bin/**'] },
+    ] }));
+    const dry = await run(args);
+    assert.deepEqual(dry.json.items[0].unsupported, ['sub/b.bin']);
+    const applied = await run([...args, '--apply']);
+    assert.equal(applied.code, 1);
+    assert.equal(await exists(destination), false);
+
+    await writeFile(config, JSON.stringify({ sources: [
+      { name: 'folder', kind: 'folder', path: src, exclude: ['sub/b.bin'] },
+    ] }));
+    const explicit = await run(args);
+    assert.deepEqual(explicit.json.items[0].unsupported, []);
+    assert.equal(explicit.json.items[0].excludedBytesComplete, false);
+    assert.equal((await run([...args, '--apply'])).code, 0);
+    assert.equal(await readFile(join(destination, 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await exists(join(destination, 'sub', 'b.bin')), false);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('exclude globs skip matching files and dry-run reports excluded bytes per source', async () => {
+  const f = await fixture();
+  const src = join(f.src, 'bulk');
+  await mkdir(join(src, '_restic-historical'), { recursive: true });
+  await mkdir(join(src, 'keep', 'node_modules', 'pkg'), { recursive: true });
+  await mkdir(join(src, 'keep', 'src'), { recursive: true });
+  await writeFile(join(src, '_restic-historical', 'old.bin'), Buffer.alloc(11, 1));
+  await writeFile(join(src, 'ward-flow-notes.zip'), Buffer.alloc(13, 2));
+  await writeFile(join(src, 'keep', 'node_modules', 'pkg', 'index.js'), Buffer.alloc(17, 3));
+  await writeFile(join(src, 'keep', 'src', 'ok.txt'), 'hello');
+  const other = join(f.src, 'other');
+  await mkdir(other);
+  await writeFile(join(other, 'ward-flow-old.zip'), Buffer.alloc(19, 4));
+  await writeFile(join(other, 'stay.txt'), 'stay');
+  const config = join(f.root, 'exclude.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'bulk', kind: 'folder', path: src, exclude: ['_restic-historical/**', 'ward-flow-*.zip', '**/node_modules/**'] },
+    { name: 'other', kind: 'folder', path: other, exclude: ['ward-flow-*.zip'] },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 0);
+  assert.equal(json.items[0].bytes, 5);
+  assert.equal(json.items[0].excludedBytes, 11 + 13 + 17);
+  assert.equal(json.items[1].bytes, 4);
+  assert.equal(json.items[1].excludedBytes, 19);
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(applied.code, 0);
+  const base = join(f.drive, 'Exit copies', '2026');
+  assert.equal(await exists(join(base, 'bulk', 'keep', 'src', 'ok.txt')), true);
+  assert.equal(await exists(join(base, 'bulk', '_restic-historical', 'old.bin')), false);
+  assert.equal(await exists(join(base, 'bulk', 'ward-flow-notes.zip')), false);
+  assert.equal(await exists(join(base, 'bulk', 'keep', 'node_modules', 'pkg', 'index.js')), false);
+  assert.equal(await exists(join(base, 'other', 'stay.txt')), true);
+  assert.equal(await exists(join(base, 'other', 'ward-flow-old.zip')), false);
+});
+
+test('a wide folder does not keep one open handle per pending child', { timeout: 30000, skip: process.platform !== 'linux' }, async () => {
+  const f = await fixture();
+  const src = join(f.src, 'wide');
+  await mkdir(src);
+  for (let i = 0; i < 80; i++) {
+    const child = join(src, 'd' + String(i).padStart(2, '0'));
+    await mkdir(child);
+    await writeFile(join(child, 'f.txt'), 'x');
+  }
+  const config = join(f.root, 'wide.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'wide', kind: 'folder', path: src },
+  ] }));
+  const { stdout } = await execFileAsync('bash', ['-lc', `ulimit -n 48; node pc/scripts/exit-copy.mjs --config ${JSON.stringify(config)} --drive-root ${JSON.stringify(f.drive)} --year 2026`], {
+    cwd: fileURLToPath(new URL('../..', import.meta.url)),
+  });
+  const json = JSON.parse(stdout);
+  assert.equal(json.mode, 'dry-run');
+  assert.equal(json.items[0].error, undefined);
+  assert.equal(json.items[0].bytes, 80);
 });

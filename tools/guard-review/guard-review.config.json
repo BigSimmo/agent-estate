@@ -1,18 +1,109 @@
 {
-  "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
-  "scope": "all",
-  "_scope": "all = every PR needs an independent REVIEW: APPROVE <head sha> (josh's standing rule); guard = guard files only.",
-  "exemptAuthors": ["dependabot[bot]", "github-actions[bot]"],
-  "words": ["estop", "vital", "hardstop", "guard", "yolo"],
+  "_comment": "High-risk list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "scope": "guard",
+  "_scope": "guard = only high-risk PRs need an independent REVIEW: APPROVE <head sha> (Josh, 21 Dec 2026: \"only require a review for high risk PRs\"); all = every PR. Narrowed 21 Dec 2026 (friction item 22): words, topWords, topSegments and topCodeWords match WHOLE path tokens (path split on / . _ -; a multi-token entry such as guard-proxy must match consecutive tokens), never substrings. paths/basenames are exact; prefixes are directories.",
+  "exemptAuthors": [
+    "dependabot[bot]",
+    "github-actions[bot]"
+  ],
+  "words": [
+    "estop",
+    "e-stop",
+    "hardstop",
+    "hard-stop",
+    "hard-line",
+    "hardline",
+    "emergency-stop",
+    "guard",
+    "guard-proxy",
+    "vital",
+    "phi",
+    "patient",
+    "clinical",
+    "privacy",
+    "redact",
+    "sensitive",
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    "onepassword",
+    "agentvault",
+    "signer",
+    "owner-approval",
+    "pem",
+    "cloud-intake",
+    "yolo"
+  ],
   "phiBasenameWord": true,
-  "prefixes": [".github/workflows/"],
+  "prefixes": [
+    ".github/workflows/",
+    ".githooks/",
+    "registry/credentials/"
+  ],
   "paths": [
     "vm/services/paperclip-phi.mjs",
     "vm/services/paperclip-guard-proxy.mjs",
     "pc/adapters/owner-approval.mjs",
     "pc/worker/phi-filter.mjs",
     ".github/codeowners",
-    "agents.md"
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "pc/bridges/paperclip-review-autoclose.py"
   ],
-  "basenames": ["sensitive-patterns.json"]
+  "basenames": [
+    "sensitive-patterns.json",
+    "agents.md",
+    "claude.md",
+    "gemini.md"
+  ],
+  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments (or a PR marked RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review. Workflows and AGENTS.md stay high risk (not top).",
+  "topWords": [
+    "cloud-intake",
+    "estop",
+    "e-stop",
+    "hardstop",
+    "hard-stop",
+    "hard-line",
+    "hardline",
+    "emergency-stop",
+    "phi",
+    "patient",
+    "privacy",
+    "redact",
+    "sensitive",
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    "onepassword",
+    "agentvault",
+    "signer",
+    "clinical",
+    "owner-approval",
+    "guard-proxy",
+    "shell-gate",
+    "shell-guard",
+    "guard-adapter",
+    "shared-guard",
+    "pem"
+  ],
+  "topSegments": [
+    "key",
+    "keys",
+    "env",
+    "oauth"
+  ],
+  "topCodeWords": [
+    "guard"
+  ],
+  "topPrefixes": [
+    "tools/deployment-receipt/"
+  ],
+  "topPaths": [
+    "pc/scripts/deployed-vs-repo-check.mjs",
+    "pc/scripts/test-deployed-vs-repo-check.mjs",
+    "pc/scripts/uninstall-pc-door-service.ps1"
+  ]
 }

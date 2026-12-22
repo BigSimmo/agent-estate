@@ -34,6 +34,30 @@ test('contract: exit zero does not override an explicit old verification time', 
   assert.equal(completionProof(body, { ...issue, title: 'Compile the index' }), undefined);
 });
 
+test('contract: guarded PC proof accepts quoted arguments in both consumers', () => {
+  const single = { ...issue, title: 'Read the PC challenge' };
+  const command = `/opt/data/bin/pc 'Get-Content -LiteralPath "C:/Synthetic/pc challenge.txt"'`;
+  const proof = `[PROOF] command=${command} exit_code=0 scope=assignment`;
+  const comment = { body: proof, createdAt: checkout, authorAgentId: 'agent', createdByRunId: 'run' };
+  assert.equal(completionProof(proof, single), proof);
+  assert.equal(hasAssigneeProofSinceCheckout(single, [], [comment]), true);
+
+  const invalid = [
+    proof.replace('exit_code=0', 'exit_code=1'),
+    proof.replace('.txt"\'', '.txt"'),
+    String.raw`[PROOF] command=/opt/data/bin/pc "unterminated\" exit_code=0 scope=assignment`,
+    String.raw`[PROOF] command=/opt/data/bin/pc 'quoted arg'\ exit_code=0 scope=assignment`,
+    proof.replace('pc challenge.txt', 'pc exit_code=0 challenge.txt'),
+    proof.replace('/opt/data/bin/pc', 'dispatch-cloud.ps1'),
+    proof.replace('/opt/data/bin/pc', '"dispatch-cloud.ps1"'),
+    proof.replace('scope=assignment', 'scope=step'),
+  ];
+  for (const body of invalid) {
+    assert.equal(completionProof(body, single), undefined, body);
+    assert.equal(hasAssigneeProofSinceCheckout(single, [], [{ ...comment, body }]), false, body);
+  }
+});
+
 test('contract: board-declared criteria and released checkout remain enforceable', () => {
   const criteria = ['Check output rows', 'Check rejection log'];
   const declared = { ...issue, title: 'Nightly audit', acceptanceCriteria: criteria };

@@ -986,6 +986,162 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
   }
 }
 
+// Close requests (21 Dec 2026). The claude.ai Paperclip connector and agent keys get 409 MCP_ACTIVE_EXECUTION
+// (or 403) when they try to close a task that has a queued or running run, so a task the owner wants closed can
+// stay open for days. A board user (or an agent named in PAPERCLIP_CLOSE_REQUEST_AGENT_IDS) asks for a close by
+// posting a comment whose first line starts `CLOSE-REQUEST: done` or `CLOSE-REQUEST: cancelled`, with a reason.
+// The sweeper's board key then sets that status. The board itself stops the issue's active run when the status
+// changes; if the PATCH is still refused with 409, live runs are cancelled once and the PATCH retried once.
+// A later `CLOSE-REQUEST: keep` from an allowed author withdraws the request. Bounds: issues updated in the last
+// 48 h only, at most 120 comment reads and 10 closes per pass, ESTOP stops writes, tracking-only issues are held.
+// Switch: PAPERCLIP_CLOSE_REQUEST=off (or options.closeRequest). Results: report.closeRequests.
+export const CLOSE_REQUEST_MARKER = /^\s*CLOSE-REQUEST:\s*(done|cancelled|canceled|keep)\b/i;
+export const CLOSE_REQUEST_MAX_PER_PASS = 10;
+export const CLOSE_REQUEST_MAX_COMMENT_READS = 120;
+export const CLOSE_REQUEST_WINDOW_MS = 2 * DAY_MS;
+export const CLOSE_REQUEST_DONE_NOTE = /^Closed as (done|cancelled) by the sweeper on a close request/;
+
+export function closeRequestEnabled(options = {}, env = process.env) {
+  const raw = options.closeRequest ?? env.PAPERCLIP_CLOSE_REQUEST ?? 'on';
+  return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+export function closeRequestAgentIds(options = {}, env = process.env) {
+  const raw = options.closeRequestAgentIds ?? env.PAPERCLIP_CLOSE_REQUEST_AGENT_IDS ?? '';
+  return new Set(String(raw).split(',').map((s) => s.trim()).filter(Boolean));
+}
+
+// The newest close request from an allowed author (board user, or a listed agent), or null.
+// Returns { status: 'done'|'cancelled', commentId, createdAt } unless the newest request is `keep`.
+export function latestCloseRequest(comments, allowedAgents = new Set()) {
+  const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
+  let newest = null;
+  let consumedMs = -Infinity;
+  for (const c of list) {
+    if (c?.deletedAt || typeof c?.body !== 'string') continue;
+    // The sweeper's own close note marks every earlier request as fulfilled, so a task reopened after a close is
+    // not closed again by the same old request.
+    const board = Boolean(c.authorUserId) && !c.authorAgentId && !c.derivedAuthorAgentId;
+    if (CLOSE_REQUEST_DONE_NOTE.test(c.body)) {
+      if (!board) continue;
+      const doneMs = Date.parse(c.createdAt);
+      if (Number.isFinite(doneMs)) consumedMs = Math.max(consumedMs, doneMs);
+      continue;
+    }
+    const agent = Boolean(c.authorAgentId) && allowedAgents.has(c.authorAgentId) &&
+      (!c.derivedAuthorAgentId || c.derivedAuthorAgentId === c.authorAgentId);
+    if (!board && !agent) continue;
+    const firstLine = c.body.split('\n', 1)[0];
+    const m = CLOSE_REQUEST_MARKER.exec(firstLine);
+    if (!m) continue;
+    const ms = Date.parse(c.createdAt);
+    if (!Number.isFinite(ms)) continue;
+    if (!newest || ms > newest.ms) newest = { ms, word: m[1].toLowerCase(), commentId: c.id ?? null, createdAt: c.createdAt };
+  }
+  if (!newest || newest.word === 'keep' || newest.ms <= consumedMs) return null;
+  return { status: newest.word === 'done' ? 'done' : 'cancelled', commentId: newest.commentId, createdAt: newest.createdAt };
+}
+
+export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
+  const cr = report.closeRequests = { enabled: closeRequestEnabled(options), requested: [], closed: [], held: [], failures: [] };
+  if (!cr.enabled) return;
+  try {
+    const allowedAgents = closeRequestAgentIds(options);
+    const cap = Number.isInteger(options.closeRequestMaxPerPass) && options.closeRequestMaxPerPass >= 0
+      ? options.closeRequestMaxPerPass : CLOSE_REQUEST_MAX_PER_PASS;
+    const recent = issues
+      .filter((i) => OPEN_STATUSES.includes(i.status) && nowMs - Date.parse(i.updatedAt) <= CLOSE_REQUEST_WINDOW_MS)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, CLOSE_REQUEST_MAX_COMMENT_READS);
+    const responses = await mapLimit(recent, READ_CONCURRENCY, async (issue) => {
+      const cached = commentCache?.get(issue.id);
+      if (cached?.statusCode === 200) return cached;
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
+      if (res && commentCache) commentCache.set(issue.id, res);
+      return res;
+    });
+    const held = (issue, reason) => cr.held.push({ issueId: issue.id, reason });
+    const fail = (issue, reason) => cr.failures.push({ issueId: issue.id, reason });
+    let attempted = 0;
+    let stopped = false;
+    for (const [index, issue] of recent.entries()) {
+      if (stopped) break;
+      const res = responses[index];
+      if (res?.statusCode !== 200) continue;
+      const rows = completeProofList(res, 'comments');
+      if (!rows) {
+        // A partial comment list could hide a later keep or a fulfilled-request note: hold if any request shows.
+        if (latestCloseRequest(res.json, allowedAgents)) held(issue, 'comments_incomplete');
+        continue;
+      }
+      const request = latestCloseRequest(rows, allowedAgents);
+      if (!request) continue;
+      cr.requested.push({ issueId: issue.id, status: request.status });
+      if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
+      if (dryRun) { held(issue, 'dry_run'); continue; }
+      if (attempted >= cap) { held(issue, 'close_cap_reached'); continue; }
+      if (!writerKey) { fail(issue, 'writer credential required'); continue; }
+      if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
+      const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+      const reread = await call('GET', route).catch(() => null);
+      const fresh = reread?.json?.issue ?? reread?.json;
+      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
+      if (!OPEN_STATUSES.includes(fresh.status)) { held(issue, 'already_closed'); continue; }
+      if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
+      if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
+      attempted += 1;
+      const note = redactForStoreSend(`Closed as ${request.status} by the sweeper on a close request ` +
+        `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`);
+      const estopNow = () => readEstop(estopFile).active;
+      const patch = () => call('PATCH', route, { status: request.status, comment: note }).catch(() => null);
+      let result = await patch();
+      const cancelledRuns = [];
+      if (result?.statusCode === 409) {
+        const runs = completeProofList(await call('GET', `${route}/runs`).catch(() => null), 'runs');
+        if (!runs) { fail(issue, 'runs_unavailable_after_409'); continue; }
+        let cancelOk = true;
+        const liveIds = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status)).map((r) => r?.runId ?? r?.id);
+        if (liveIds.some((id) => typeof id !== 'string' || !id)) { fail(issue, 'run_id_missing'); continue; }
+        for (const runId of [...new Set(liveIds)]) {
+          if (estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; break; }
+          const c = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
+          if (!c || c.statusCode < 200 || c.statusCode >= 300) {
+            fail(issue, c ? `cancel HTTP ${c.statusCode}` : 'cancel request failed');
+            if (c?.statusCode === 401 || c?.statusCode === 403) stopped = true;
+            cancelOk = false; break;
+          }
+          cancelledRuns.push(runId);
+        }
+        if (cancelOk && estopNow()) { fail(issue, 'estop_active'); stopped = true; cancelOk = false; }
+        if (!cancelOk) {
+          if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+            runId: cancelledRuns.join(','), reason: 'partial_cancel', nextStep: 'Some runs were cancelled but the status was not changed.' });
+          continue;
+        }
+        result = await patch();
+      }
+      if (!result || result.statusCode < 200 || result.statusCode >= 300) {
+        fail(issue, result ? `status HTTP ${result.statusCode}` : 'status request failed');
+        if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+          runId: cancelledRuns.join(','), reason: 'cancelled_but_not_closed', nextStep: 'Runs were cancelled; set the status manually.' });
+        if (result?.statusCode === 401 || result?.statusCode === 403) stopped = true;
+        continue;
+      }
+      const saved = await call('GET', route).catch(() => null);
+      const after = saved?.json?.issue ?? saved?.json;
+      if (saved?.statusCode !== 200 || after?.status !== request.status) {
+        fail(issue, 'status_not_saved');
+        if (cancelledRuns.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'close_request',
+          runId: cancelledRuns.join(','), reason: 'cancelled_but_close_unconfirmed', nextStep: 'Runs were cancelled; confirm the status.' });
+        continue;
+      }
+      cr.closed.push({ issueId: issue.id, status: request.status, cancelledRuns });
+    }
+  } catch (error) {
+    cr.error = String(error?.message || error).slice(0, 200);
+  }
+}
+
 // Plan issue I87: Paperclip core can post "disposition repair exhausted" system comments over and over
 // (7 in 2 hours on one task). After 3 in 24 hours the issue can be blocked once with a note to the assigned agent.
 // Never asks anyone to press Retry and never reassigns.
@@ -1166,6 +1322,395 @@ export async function runRetryCapUndo({ report, issues, call, apply, writerKey, 
     }
   } catch (error) {
     un.error = String(error?.message || error).slice(0, 200);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Review router (owner decision, 21 Dec 2026): any agent except the author may review; a request goes to the
+// first agent in a rota that is active and not out of usage, and moves to the next agent when nobody
+// acknowledges it within 30 minutes. Replaces the fixed author -> reviewer table for cases the router sees.
+// ---------------------------------------------------------------------------------------------------------
+export const REVIEW_ACK_MS = 30 * 60 * 1000;
+export const REVIEW_ROUND_MS = 6 * HOUR_MS;
+export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
+// Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
+export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'grokbot', 'claude-duet']);
+// pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
+const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated', 'pending_approval']);
+
+export function reviewRouterMode(options = {}, env = process.env) {
+  const raw = String(options.reviewRouter ?? env?.SWEEPER_REVIEW_ROUTER ?? 'report').trim().toLowerCase();
+  if (raw === 'on') return 'on';
+  if (/^(off|0|false|no)$/.test(raw)) return 'off';
+  return 'report'; // 'report', and any unknown value, fail safe to dry-run
+}
+
+export function reviewRota(options = {}, env = process.env) {
+  const raw = options.reviewRota ?? env?.SWEEPER_REVIEW_ROTA;
+  const list = (Array.isArray(raw) ? raw : String(raw ?? '').split(','))
+    .map((n) => String(n).trim().toLowerCase()).filter(Boolean);
+  return list.length ? [...new Set(list)] : [...REVIEW_ROTA_DEFAULT];
+}
+
+/** Rota names -> agent objects, in rota order; names with no agent are skipped. */
+function resolveRota(rota, agentsById) {
+  const byName = new Map();
+  for (const agent of agentsById.values()) {
+    const name = String(agent?.name || '').trim().toLowerCase();
+    if (name && agent.id && agent.type !== 'user' && agent.kind !== 'user' && agent.isHuman !== true && !byName.has(name)) byName.set(name, agent);
+  }
+  return rota.map((name) => byName.get(name)).filter(Boolean);
+}
+
+/** True when the agent cannot take a review: paused/error/terminated/pending_approval, or its newest run hit a usage limit that has not reset. */
+function reviewerOutOfUsage(agent, latestRun, nowMs) {
+  if (REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
+  if (!latestRun) return false;
+  // Typed Claude quota failures are left to Paperclip for retries, but the agent is still out of usage meanwhile:
+  // read them without the claude-cli carve-out, and assume an hour when no reset time is given.
+  if (latestRun.status === 'failed' && latestRun.errorCode === 'provider_quota') {
+    const verdict = decideUsageRetry(latestRun, null, nowMs, undefined);
+    if (verdict) return verdict === 'waiting';
+    const failedAt = Date.parse(latestRun.finishedAt || latestRun.updatedAt || latestRun.createdAt || '');
+    return !Number.isFinite(failedAt) || nowMs - failedAt < HOUR_MS;
+  }
+  return decideUsageRetry(latestRun, null, nowMs, agent?.name) === 'waiting';
+}
+
+function reviewPolicyReplacing(issue, oldReviewerId, reviewer) {
+  const current = issue?.executionPolicy && typeof issue.executionPolicy === 'object' ? issue.executionPolicy : {};
+  const stages = Array.isArray(current.stages) ? current.stages : [];
+  const participant = { type: 'agent', agentId: reviewer.id };
+  let replaced = false;
+  const next = stages.map((stage) => {
+    if (!stage || stage.type !== 'review' || !Array.isArray(stage.participants) ||
+        !stage.participants.some((p) => oldReviewerId && p?.agentId === oldReviewerId)) return stage;
+    replaced = true;
+    return { ...stage, participants: stage.participants.map((p) => (p?.agentId === oldReviewerId ? participant : p)) };
+  });
+  if (!replaced) next.push({ type: 'review', participants: [participant] });
+  return { mode: 'normal', commentRequired: true, ...current, stages: next };
+}
+
+function stagedReviewerId(issue) {
+  for (const stage of issue?.executionPolicy?.stages || []) {
+    if (stage?.type !== 'review') continue;
+    for (const p of stage.participants || []) if (p?.agentId) return p.agentId;
+  }
+  return null;
+}
+
+function reviewCaseIsRoutable(issue, nowMs = Date.now()) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  // A future revisit=YYYY-MM-DD (Perth date) parks the task: same rule as freshness parkedUntilLater().
+  const revisit = String(kv.revisit || '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(revisit) && revisit > new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 10)) return false;
+  if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
+  if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
+  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
+  const policy = issue?.reviewPolicy;
+  if (String(typeof policy === 'object' && policy ? policy.mode ?? policy.type ?? '' : policy ?? '').toLowerCase() === 'human_only') return false;
+  // A review stage with any person in it is that person's to run; the router never adds an agent beside them.
+  if ((issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
+      (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)))) return false;
+  // Only real review cases: a PR link, a reviewer label or an agent already staged as reviewer.
+  if (!reviewPrLink(issue) && !kv.reviewer && !stagedReviewerId(issue)) return false;
+  return issue.status === 'in_review' || (Boolean(kv.reviewer) && String(kv.risk).toLowerCase() === 'high' &&
+    ['todo', 'in_progress', 'blocked'].includes(issue.status));
+}
+
+const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
+const reviewPrLink = (issue) => PR_LINK.exec(String(issue?.description ?? ''))?.[0] ?? null;
+
+/** Ids of agents that did the work: assignee, handoff_from, AUTHOR-AGENT line, plus assignees remembered in state. */
+function reviewAuthorIds(issue, agentsById, entry, reviewerId) {
+  const byName = new Map([...agentsById.values()].map((a) => [String(a?.name || '').trim().toLowerCase(), a.id]));
+  const ids = new Set(Array.isArray(entry?.authors) ? entry.authors : []);
+  const addRef = (ref) => {
+    const text = String(ref ?? '').trim().toLowerCase();
+    if (!text) return;
+    if (byName.has(text)) ids.add(byName.get(text));
+    else for (const a of agentsById.values()) if (String(a.id).toLowerCase() === text) ids.add(a.id);
+  };
+  addRef(issue?.kvLabels?.handoff_from);
+  // The board records who gets the work back after review: that is the author.
+  const back = issue?.executionState?.returnAssignee?.agentId;
+  if (back) ids.add(back); // even when it is also the staged reviewer: the author never reviews their own work
+  addRef(/^\s*AUTHOR-AGENT:\s*([A-Za-z0-9._-]+)/im.exec(String(issue?.description ?? ''))?.[1]);
+  const askedIds = new Set((entry?.asked || []).map((a) => a.agentId));
+  // Once review starts the board may move the assignee to the reviewer; never count a reviewer as the author.
+  if (issue?.assigneeAgentId && issue.assigneeAgentId !== reviewerId && !askedIds.has(issue.assigneeAgentId)) ids.add(issue.assigneeAgentId);
+  return ids;
+}
+
+/**
+ * The single place every reviewer ask goes through. Returns 'accepted' | 'busy' | 'out_of_usage' | 'no_answer',
+ * or 'pending' while an ask is still inside its 30-minute window (nothing was or should be done).
+ *
+ * INTERFACE IS FIXED: the Switchboard messaging service will later replace the BODY of this function (a real
+ * message to the reviewer and a real acknowledgement) without changing its name, inputs or return values.
+ *
+ * Today's body: status (paused/error/terminated) and the newest-run usage-limit signal give 'out_of_usage'; a
+ * live run on another issue gives 'busy' for a new ask; otherwise the agent is made the reviewer (review stage
+ * participant + kvLabel reviewer=<name>), the ask time is kept in state, and 'accepted' is returned only once
+ * that agent has commented on the issue or started a run on it after the ask.
+ *   deps: { call, state, nowMs, dryRun, writerKey, estopFile, agentsById, comments, runsForIssue,
+ *           activeRunIssuesByAgent, latestRunByAgent, previousReviewer, reason, attempt, maxAttempts }
+ * Throws Error('estop_active' | 'writer credential required' | ...) when a needed write cannot be made.
+ */
+async function flagReviewCommentFailure({ call, route, estopFile, issue, fallbackLabels = {} }) {
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const reread = await call('GET', route).catch(() => null);
+  const fresh = reread?.json?.issue ?? reread?.json;
+  const labels = (reread?.statusCode === 200 && fresh?.kvLabels && typeof fresh.kvLabels === 'object')
+    ? fresh.kvLabels
+    : (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : fallbackLabels);
+  if (String(labels?.needs ?? '').toLowerCase() === 'josh') return;
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const flagged = await call('PATCH', route, { kvLabels: { ...labels, needs: 'josh' } }).catch(() => null);
+  if (!flagged || flagged.statusCode < 200 || flagged.statusCode >= 300) {
+    throw new Error(flagged ? `flag HTTP ${flagged.statusCode}` : 'flag request failed');
+  }
+}
+
+export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
+  const { call, state, nowMs, dryRun = false, writerKey, estopFile, agentsById = new Map(),
+    runsForIssue = [], activeRunIssuesByAgent = new Map(), latestRunByAgent = new Map(),
+    previousReviewer = null, reason = 'review_requested', attempt = 1, maxAttempts = 1 } = deps;
+  const fresh0 = { round: 1, roundStartedAt: nowMs, asked: [], authors: [] };
+  const entry = (state.reviewRouter ||= {})[issue.id] ?? (dryRun ? fresh0 : (state.reviewRouter[issue.id] = fresh0));
+  const ask = entry.asked.at(-1);
+  const existing = ask && ask.agentId === reviewer.id ? ask : null;
+
+  if (existing) {
+    // A missed review-request comment is flagged needs=josh. If that PATCH failed, retry it on later sweeps.
+    if (!dryRun && entry.commentFailed && !entry.commentFlagged) {
+      if (!writerKey) throw new Error('writer credential required');
+      await flagReviewCommentFailure({ call, route: `/api/issues/${encodeURIComponent(issue.id)}`, estopFile, issue });
+      entry.commentFlagged = true;
+    }
+    const comments = deps.comments ?? null;
+    const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
+      runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
+    // Out of usage wins over an earlier acknowledgement: a reviewer who stopped mid-review is replaced.
+    if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
+    if (acted) return 'accepted';
+    if (comments === null) return 'pending'; // cannot prove silence, so never time out
+    return nowMs - existing.at >= REVIEW_ACK_MS ? 'no_answer' : 'pending';
+  }
+
+  if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
+  const liveElsewhere = [...(activeRunIssuesByAgent.get(reviewer.id) || [])].some((id) => id !== issue.id);
+  if (liveElsewhere) return 'busy';
+  if (dryRun) return 'pending';
+  if (!writerKey) throw new Error('writer credential required');
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+
+  const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+  const reread = await call('GET', route).catch(() => null);
+  const fresh = reread?.json?.issue ?? reread?.json;
+  if (reread?.statusCode !== 200 || fresh?.id !== issue.id) throw new Error('issue_state_unavailable');
+  if (executionLocked(fresh) || issueReplayHold(fresh) || !reviewCaseIsRoutable(fresh, nowMs)) throw new Error('issue_changed');
+  // A reviewer label naming a person (not an agent) added since the snapshot is that person's: never overwrite it.
+  const freshLabel = String(fresh.kvLabels?.reviewer ?? '').trim().toLowerCase();
+  if (freshLabel && ![...agentsById.values()].some((a) => String(a?.name || '').trim().toLowerCase() === freshLabel)) throw new Error('issue_changed');
+  // Re-check authorship on the fresh copy: the author may have changed since the sweep's snapshot.
+  // Reviewer identity comes from the fresh issue, so a candidate who is now the fresh assignee counts as an author.
+  const freshAuthors = reviewAuthorIds(fresh, agentsById, entry, stagedReviewerId(fresh));
+  if (!freshAuthors.size || freshAuthors.has(reviewer.id)) throw new Error('issue_changed');
+  const freshReviewer = stagedReviewerId(fresh);
+  if (freshReviewer && freshReviewer !== (previousReviewer?.id ?? null) && freshReviewer !== reviewer.id) throw new Error('issue_changed');
+
+  const name = String(reviewer.name || '').trim().toLowerCase();
+  const kvLabels = { ...(fresh.kvLabels || {}), reviewer: name };
+  const executionPolicy = reviewPolicyReplacing(fresh, previousReviewer?.id ?? freshReviewer, reviewer);
+  if (readEstop(estopFile).active) throw new Error('estop_active');
+  const patched = await call('PATCH', route, { executionPolicy, kvLabels }).catch(() => null);
+  if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+    throw new Error(patched ? `HTTP ${patched.statusCode}` : 'request failed');
+  }
+  const back = await call('GET', route).catch(() => null);
+  const saved = back?.json?.issue ?? back?.json;
+  const stages = saved?.executionPolicy?.stages || [];
+  if (back?.statusCode !== 200 || saved?.id !== issue.id || String(saved.kvLabels?.reviewer) !== name ||
+      !stages.some((st) => st?.type === 'review' && (st.participants || []).some((p) => p?.agentId === reviewer.id))) {
+    throw new Error('review_assignment_unconfirmed');
+  }
+  entry.asked.push({ agentId: reviewer.id, name, at: nowMs });
+  entry.acceptedBy = null;
+  const body = previousReviewer
+    ? formatReassignHandoffComment({ oldOwnerName: previousReviewer.name, newOwnerName: reviewer.name, reason, attempt, maxAttempts })
+    : `Sweeper: review requested from ${sanitizeAgentLabel(reviewer.name, 'unknown')}.`;
+  const noteMissedComment = () => {
+    // Assignment is already recorded; keep the miss so a later sweep can flag once writes are allowed.
+    entry.commentFailed = nowMs;
+    delete entry.commentFlagged;
+  };
+  if (readEstop(estopFile).active) {
+    noteMissedComment();
+    throw new Error('estop_active');
+  }
+  const commentBody = `${body}${prLink ? ` PR: ${prLink}` : ''}`;
+  const commentPosted = (res) => Boolean(res && res.statusCode >= 200 && res.statusCode < 300);
+  const postReviewComment = () => call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
+  let posted = await postReviewComment();
+  if (!commentPosted(posted)) {
+    // One retry: a transient comment POST must not leave the reviewer unnotified.
+    if (readEstop(estopFile).active) {
+      noteMissedComment();
+      throw new Error('estop_active');
+    }
+    posted = await postReviewComment();
+  }
+  if (commentPosted(posted)) {
+    delete entry.commentFailed;
+    delete entry.commentFlagged;
+    return 'pending';
+  }
+  noteMissedComment(); // a new missed request needs its own flag delivery
+  // The reviewer is already assigned; flag the task so the missed ask is visible on the board.
+  await flagReviewCommentFailure({ call, route, estopFile, issue: saved, fallbackLabels: kvLabels });
+  entry.commentFlagged = true;
+  return 'pending';
+}
+
+export async function runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, state, agentsById,
+  runHistoryByIssue = new Map(), companyRuns = [], newEscalations = [], skipIds = new Set(), options = {} }) {
+  const mode = reviewRouterMode(options);
+  if (mode === 'off') return;
+  const rr = report.reviewRouter = { mode, rota: [], pending: [], accepted: [], asked: [], reassigned: [], noReviewer: [], skipped: [], failures: [] };
+  try {
+    const rotaNames = reviewRota(options);
+    rr.rota = rotaNames;
+    const rota = resolveRota(rotaNames, agentsById);
+    const dry = dryRun || mode === 'report';
+    const latestRunByAgent = new Map();
+    const activeRunIssuesByAgent = new Map();
+    for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
+    for (const [issueId, history] of runHistoryByIssue) for (const r of history) {
+      if (!r?.agentId || TERMINAL_RUN_STATUSES.has(r.status)) continue;
+      if (!activeRunIssuesByAgent.has(r.agentId)) activeRunIssuesByAgent.set(r.agentId, new Set());
+      activeRunIssuesByAgent.get(r.agentId).add(issueId);
+    }
+    state.reviewRouter ||= {};
+    let asks = 0;
+    let stopped = false;
+    // Remember when a tracked issue leaves review (rework), so its return starts a fresh round.
+    if (!dry) for (const i of issues) if (state.reviewRouter[i?.id] && i.status !== 'in_review') state.reviewRouter[i.id].lastStatus = i.status;
+    const cases = issues.filter((i) => !skipIds.has(i.id) && reviewCaseIsRoutable(i, nowMs) && !executionLocked(i) && !issueReplayHold(i));
+    for (const issue of cases) {
+      if (stopped) break;
+      const identifier = issue.identifier || issue.id;
+      const kv = issue.kvLabels || {};
+      const labelled = kv.reviewer ? [...agentsById.values()].find((a) => String(a?.name || '').trim().toLowerCase() === String(kv.reviewer).trim().toLowerCase()) : null;
+      if (kv.reviewer && !labelled) { rr.skipped.push({ issueId: issue.id, reason: 'human_reviewer' }); continue; }
+      const current = labelled ?? agentsById.get(stagedReviewerId(issue)) ?? null;
+      const blank = { round: 1, roundStartedAt: nowMs, asked: [], authors: [] };
+      const entry = state.reviewRouter[issue.id] ?? (dry ? blank : (state.reviewRouter[issue.id] = blank));
+      const authors = reviewAuthorIds(issue, agentsById, entry, current?.id);
+      if (!dry) entry.authors = [...authors];
+      // No durable record of who did the work: leave it alone rather than risk the author reviewing their own PR.
+      if (!authors.size) { rr.skipped.push({ issueId: issue.id, reason: 'author_unknown' }); continue; }
+      // Back in review after rework (or seen for the first time in review): any earlier acceptance is stale.
+      if (!dry && entry.lastStatus && entry.lastStatus !== 'in_review' && issue.status === 'in_review') {
+        entry.acceptedBy = null;
+        // A new review round: only acknowledgements from now on count, and the 30 minutes start again.
+        const lastAsk = entry.asked.at(-1);
+        if (lastAsk) lastAsk.at = nowMs;
+      }
+      if (!dry) entry.lastStatus = issue.status;
+      // An accepted reviewer later shown to be an author (metadata corrected) loses the acceptance.
+      if (entry.acceptedBy && current && entry.acceptedBy === current.id && authors.has(current.id)) { if (!dry) entry.acceptedBy = null; }
+      // An accepted reviewer who is now paused or out of usage is replaced like any other.
+      if (entry.acceptedBy && current && entry.acceptedBy === current.id &&
+          reviewerOutOfUsage(current, latestRunByAgent.get(current.id), nowMs)) { if (!dry) entry.acceptedBy = null; }
+      if (entry.acceptedBy && current && entry.acceptedBy === current.id) { rr.accepted.push(identifier); continue; }
+      // A reviewer found on the board with no ask on record starts its 30 minutes now (no stampede on first run).
+      if (current && !authors.has(current.id) && entry.asked.at(-1)?.agentId !== current.id) {
+        if (!dry) entry.asked.push({ agentId: current.id, name: String(current.name).toLowerCase(), at: nowMs, adopted: true });
+      }
+      const shared = { call, state, nowMs, dryRun: dry, writerKey, estopFile, agentsById, latestRunByAgent, activeRunIssuesByAgent,
+        runsForIssue: runHistoryByIssue.get(issue.id) ?? [] };
+      const noteCommentFailure = () => {
+        // askReviewer keeps its fixed return values; a failed comment is recorded on the entry and read here.
+        if (!dry && entry.commentFailed === nowMs) {
+          rr.failures.push({ issueId: issue.id, identifier, reason: 'comment request failed' });
+        }
+      };
+      const noteAskFailure = (error) => {
+        const why = String(error?.message || error).slice(0, 80);
+        rr.failures.push({ issueId: issue.id, identifier, reason: why });
+        if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+      };
+      let outcome = 'no_reviewer';
+      if (current && authors.has(current.id)) outcome = 'reviewer_is_author';
+      else if (current && (dry ? entry.asked.at(-1)?.agentId === current.id : true)) {
+        const cRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`).catch(() => null);
+        const comments = cRes?.statusCode === 200 ? (Array.isArray(cRes.json) ? cRes.json : Array.isArray(cRes.json?.comments) ? cRes.json.comments : null) : null;
+        try {
+          outcome = await askReviewer({ reviewer: current, prLink: reviewPrLink(issue), issue, ...shared, comments });
+          noteCommentFailure();
+        } catch (error) {
+          // A failed flag retry must stay on this issue; ESTOP and auth failures still halt the pass.
+          noteAskFailure(error);
+          continue;
+        }
+      } else if (current) outcome = 'pending'; // dry run on a reviewer with no ask on record yet
+      if (outcome === 'accepted') { if (!dry) entry.acceptedBy = current.id; rr.accepted.push(identifier); continue; }
+      if (outcome === 'pending') { rr.pending.push(identifier); continue; }
+
+      // Needs a (new) reviewer: no reviewer yet, author-as-reviewer, busy, out of usage, or no answer in 30 minutes.
+      const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
+      let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
+      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id))) {
+        // A new round forgets every earlier ask, so each non-author (the current reviewer too, last) gets a fresh request;
+        // with only one non-author reviewer in the rota, that reviewer is re-asked instead of being stuck on no_answer.
+        if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = []; entry.acceptedBy = null; entry.reportedAt = null; }
+        candidates = rota.filter((a) => !authors.has(a.id))
+          .sort((a, b) => Number(a.id === current?.id) - Number(b.id === current?.id));
+        rr.skipped.push({ issueId: issue.id, reason: 'new_round' });
+      }
+      let placed = false;
+      let lastWhy = outcome;
+      for (const candidate of candidates) {
+        if (!dry && asks >= REVIEW_MAX_ASKS_PER_SWEEP) { rr.skipped.push({ issueId: issue.id, reason: 'ask_cap_reached' }); placed = true; break; }
+        let result;
+        const askedBefore = entry.asked.length;
+        try {
+          result = await askReviewer({ reviewer: candidate, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
+            previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+          noteCommentFailure();
+        } catch (error) {
+          noteAskFailure(error);
+          // Assignment can finish before the comment or flag write fails; still count it toward the sweep cap.
+          if (!dry && entry.asked.length > askedBefore) asks += 1;
+          placed = true;
+          break;
+        }
+        if (result === 'pending') {
+          asks += 1;
+          (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: candidate.name, reason: outcome, dryRun: dry || undefined });
+          placed = true;
+          break;
+        }
+        lastWhy = result; // busy or out_of_usage: try the next agent in the rota
+      }
+      if (placed) continue;
+      // Every remaining candidate was busy or out of usage: once the round is old enough, start a new one so
+      // reviewers asked earlier are tried again on the next sweep.
+      if (candidates.length && !dry && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
+        entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null;
+      }
+      // Nobody left: report, and escalate once per day per issue through the existing alert path.
+      rr.noReviewer.push({ issueId: issue.id, identifier, reason: lastWhy, rotaExhausted: !candidates.length });
+      // Report mode and dry runs only report; they never send an alert.
+      if (!dry && !readEstop(estopFile).active && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
+        newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
+        entry.escalatedAt = nowMs;
+      }
+    }
+  } catch (error) {
+    rr.failures.push({ reason: String(error?.message || error).slice(0, 120) });
   }
 }
 
@@ -1773,6 +2318,7 @@ export async function sweepOnce(options = {}) {
   await runQueuedHoldPass({ report, issues: queuedHoldIssues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   if (doneIssuesUnavailable) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>
@@ -1846,6 +2392,9 @@ export async function sweepOnce(options = {}) {
   // non-error for 30+ minutes across sweeps. The first non-error sighting is kept in sweeper state; any error
   // sighting resets it. Needs the writer credential; never touches tracking-only issues; dry runs write nothing.
   const alertClosed = new Set();
+  // Issues the close-request pass closed this sweep are treated like auto-closed alerts: no later pass touches them
+  // (a comment on a closed issue would reopen it).
+  for (const c of report.closeRequests?.closed ?? []) alertClosed.add(c.issueId);
   state.alertClear = state.alertClear || {};
   for (const issue of issues) {
     const named = AGENT_ERROR_TITLE.exec(issue.title || '');
@@ -2312,19 +2861,27 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  // 2c-quater. Review router: any agent but the author reviews; a silent reviewer is replaced after 30 minutes.
+  // Runs before the freshness pass so its fixed-table review path only fills cases the router left empty.
+  await runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, state, agentsById,
+    runHistoryByIssue, companyRuns, newEscalations, skipIds: new Set([...held, ...alertClosed]), options });
+
   // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
   if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
     const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
     const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
-    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth });
+    const reviewRouter = reviewRouterMode(options);
+    const estopActive = Boolean(readEstop(options.estopFile).active);
+    const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth, reviewRouter, estopActive });
     if (!dryRun && !writerKey) {
       report.freshness = { planned: actions.map((a) => `${a.identifier}:${a.kind}`), applied: [], skipped: [],
         failed: actions.length ? [{ id: '*', kind: '*', reason: 'writer credential required' }] : [] };
     } else {
       const agentList = [...agentsById.values()];
       const replan = (fresh) => planFreshness({ issues: live.map((i) => (i.id === fresh.id ? fresh : i)), agents: agentList,
-        nowMs, state, pcHealth, limits: { ...FRESHNESS_LIMITS, maxWritesPerSweep: Infinity } }).find((a) => a.issueId === fresh.id) || null;
-      report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun, replan });
+        nowMs, state, pcHealth, reviewRouter, estopActive, limits: { ...FRESHNESS_LIMITS, maxWritesPerSweep: Infinity } }).find((a) => a.issueId === fresh.id) || null;
+      report.freshness = await applyFreshness({ actions, call, nowMs, state, dryRun, replan,
+        estopNow: () => Boolean(readEstop(options.estopFile).active) });
       for (const e of report.freshness.escalations || []) {
         newEscalations.push({ identifier: e.identifier, title: 'PC resume did not hold', reason: e.reason, firstAt: nowMs });
       }
@@ -2478,7 +3035,7 @@ export async function sweepOnce(options = {}) {
 
   // Forget state for issues that closed or moved (a status change resets the clock).
   if (!dryRun) {
-    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}, state.handoffRefusals || {}]) {
+    for (const map of [state.escalations, state.rewakes, state.timeoutRetries || {}, state.reassignments || {}, state.handoffRefusals || {}, state.reviewRouter || {}]) {
       for (const id of Object.keys(map)) if (!openIds.has(id)) delete map[id];
     }
   }
@@ -2790,6 +3347,23 @@ export function agentsOverWipLimit(open, limit = HYGIENE_WIP_LIMIT) {
     .sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
+/** Compact, ids-only view of the review router's report for the sweep log line (JOSA-1582 check). */
+export function reviewRouterLog(rr) {
+  if (!rr) return undefined;
+  const ids = (list) => (Array.isArray(list) ? list : []).map((x) => (typeof x === 'string' ? x : x?.identifier || x?.issueId)).filter(Boolean);
+  return {
+    mode: rr.mode,
+    rota: Array.isArray(rr.rota) ? rr.rota : [],
+    pending: ids(rr.pending),
+    accepted: ids(rr.accepted),
+    asked: ids(rr.asked),
+    reassigned: ids(rr.reassigned),
+    noReviewer: ids(rr.noReviewer),
+    skipped: (Array.isArray(rr.skipped) ? rr.skipped : []).map((x) => `${x?.issueId}:${x?.reason}`),
+    failures: Array.isArray(rr.failures) ? rr.failures.length : 0,
+  };
+}
+
 const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to report proven issues only. Closures, wakes and retries are report-only.';
 
 export async function pingSweeperHealthcheck({
@@ -2869,7 +3443,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     return sweepOnce(sweepOptions)
       .then((r) => {
         logQueuedHolds(r.queuedHolds);
-        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations } })}`);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter) })}`);
       })
       .catch((err) => {
         failed = true;

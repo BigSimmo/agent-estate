@@ -27,6 +27,9 @@ const KIND_RULES = [
 ];
 
 const OWNER_YES_RULES = [
+  { id: 'estop_clear', re: /\b(?:clear|reset|disable|lift|release|turn off)\b.{0,40}\b(?:e[- ]?stop|emergency stop|stop switch)\b/i },
+  { id: 'agent_resume', re: /\b(?:resume|unpause|reactivate|re[- ]?enable)\b.{0,40}\b(?:agents?|runners?|grokbot|hermes|codex|openclaw|dot)\b/i },
+  { id: 'psychsift_merge', re: /\bmerge\b.{0,80}\bpsychsift\b|\bpsychsift\b.{0,80}\bmerge\b/i },
   { id: 'money', re: /\b(pay|paid|payment|purchase|buy|billing|invoice|cost|spend|subscription|price|refund|renew)\b/i },
   { id: 'keys_or_secrets', re: /\b(secret|secrets|api[- ]?keys?|tokens?|passwords?|credentials?|vault|1password|private key)\b/i },
   { id: 'deletion', re: /\b(delete|remove|destroy|wipe|purge|drop table|erase)\b/i },

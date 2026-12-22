@@ -48,7 +48,8 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
     requests.push({ method, url, body });
     res.setHeader("Content-Type", "application/json");
     let response = [];
-    if (url === "/api/issues/fixture") {
+    if (url === "/api/agents/me") response = { status: "running" };
+    else if (url === "/api/issues/fixture") {
       if (method === "PATCH") {
         res.statusCode = patch === "refused" ? 403 : 200;
         if (body.status === "done" && patch === "verified") snapshot = completed;

@@ -6,7 +6,7 @@ import http from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
-  readEstop, estopFile, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
+  readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
@@ -258,11 +258,14 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   } catch {
     return ctx;
   }
-  if (res.statusCode === 200 && Array.isArray(res.json)) ctx.children = res.json;
+  if (res.statusCode === 200 && Array.isArray(res.json) && res.json.every(
+    (child) => typeof child?.id === 'string' && child.id.trim() &&
+      typeof child.status === 'string' && child.status.trim(),
+  )) ctx.children = res.json;
   return ctx;
 }
 
-function checkIssueWideProofAndChildren(context, requestBody, caller) {
+function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false } = {}) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
 
@@ -300,7 +303,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     if (res.forgedWebhookProof) sawForgedWebhook = true;
   }
 
-  if (!hasValidProof) {
+  if (!hasValidProof && (!allowMissingProof || sawForgedWebhook)) {
     return {
       ok: false,
       error: sawForgedWebhook ? 'forged_pr_merged_url_proof' : 'missing_issue_wide_proof',
@@ -318,7 +321,7 @@ function checkIssueWideProofAndChildren(context, requestBody, caller) {
     };
   }
   const openChildren = context.children.filter(
-    (ch) => ch && !['done', 'cancelled'].includes(String(ch.status || '').toLowerCase()),
+    (ch) => !['done', 'cancelled'].includes(ch.status.toLowerCase()),
   );
   if (openChildren.length > 0) {
     return {
@@ -469,6 +472,45 @@ function forwardToUpstream(req, rawBody, res, opts, onWritten) {
   });
   if (rawBody.length > 0) upReq.write(rawBody);
   upReq.end();
+}
+
+// Separate listener, never a role or header on the HTTP proxy. systemd owns the
+// socket and grants its group to the relay unit only. Never forward client input.
+export function createEstopRelayServer({
+  company = process.env.PAPERCLIP_COMPANY_ID, key = process.env.PAPERCLIP_SWEEPER_WRITER_KEY,
+  file = estopFile(), upstreamPort = DEFAULT_UPSTREAM_PORT,
+} = {}) {
+  return http.createServer(async (req, res) => {
+    const refuse = status => sendJson(res, status, { ok: false });
+    req.resume();
+    if (req.socket.remoteAddress || req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0 ||
+        req.headers.authorization || req.headers.cookie) return refuse(403);
+    if (!company || !/^[A-Za-z0-9_-]{1,128}$/.test(company) || isWeakSecret(key)) return refuse(503);
+    const rosterPath = `/api/companies/${company}/agents`;
+    const read = req.method === 'GET' && req.url === rosterPath;
+    const route = matchOperatorRoute(req.method, req.url);
+    if (!read && route?.action !== 'pause_agent') return refuse(403);
+    if (!read && readEstop(file).active) return refuse(423);
+    const signal = AbortSignal.timeout(4_500);
+    const headers = { authorization: `Bearer ${key}` };
+    try {
+      const roster = await upstreamRequest(DEFAULT_UPSTREAM_HOST, upstreamPort, 'GET', rosterPath, headers, undefined, signal);
+      const rows = Array.isArray(roster.json) ? roster.json : roster.json?.agents;
+      if (roster.statusCode !== 200 || !Array.isArray(rows) || !rows.every(row =>
+        typeof row?.id === 'string' && typeof row.name === 'string' && typeof row.status === 'string')) return refuse(502);
+      if (read) return sendJson(res, 200, rows.map(({ id, name, status }) => ({ id, name, status })));
+      const matches = rows.filter(row => row?.id === route.targetId);
+      if (matches.length !== 1) return refuse(403);
+      if (matches[0].status === 'paused') return sendJson(res, 200, { ok: true });
+      if (readEstop(file).active) return refuse(423);
+      const audit = `[paperclip-guard-proxy] operator pause_agent ${route.targetId} by hub-estop-relay`;
+      console.log(`${audit}: sending`);
+      const result = await upstreamRequest(DEFAULT_UPSTREAM_HOST, upstreamPort, 'POST', `/api/agents/${route.targetId}/pause`,
+        { ...headers, 'content-type': 'application/json', 'content-length': '2' }, '{}', signal);
+      console.log(`${audit}: upstream ${result.statusCode}`);
+      return result.statusCode >= 200 && result.statusCode < 300 ? sendJson(res, 200, { ok: true }) : refuse(502);
+    } catch { return refuse(502); }
+  });
 }
 
 export function createGuardProxyServer(userOptions = {}) {
@@ -794,7 +836,9 @@ export function createGuardProxyServer(userOptions = {}) {
           return null;
         } else {
           await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
-          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
+          // The shared board key also resolves to role=board. Only the configured owner's web session qualifies.
+          const allowMissingProof = caller.webSession === true && caller.userId === opts.boardUserId;
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
       }
@@ -923,13 +967,22 @@ export function createGuardProxyServer(userOptions = {}) {
       // Operator door: an allowed agent's run cancel or agent pause goes upstream with the operator key.
       const operatorRoute = caller.role === 'agent' ? matchOperatorRoute(method, pathname) : null;
       if (operatorRoute && opts.operatorKey && caller.agentId && opts.operatorAgentIds.has(caller.agentId)) {
-        const up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
-          authorization: `Bearer ${opts.operatorKey}`,
-          'content-type': 'application/json',
-          'content-length': '2',
-        }, '{}');
-        console.log(`[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} ` +
-          `by agent ${caller.agentId}: upstream ${up.statusCode}`);
+        // Audit before forwarding: if core applies the stop but the reply is lost (timeout, reset), the attempt is
+        // still on record. The outcome line follows; neither line carries a key.
+        const auditTag = `[paperclip-guard-proxy] operator ${operatorRoute.action} ${operatorRoute.targetId} by agent ${caller.agentId}`;
+        console.log(`${auditTag}: sending`);
+        let up;
+        try {
+          up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
+            authorization: `Bearer ${opts.operatorKey}`,
+            'content-type': 'application/json',
+            'content-length': '2',
+          }, '{}');
+        } catch (err) {
+          console.log(`${auditTag}: upstream failed (${String(err?.message || err).slice(0, 120)}); outcome unknown`);
+          throw err;
+        }
+        console.log(`${auditTag}: upstream ${up.statusCode}`);
         res.writeHead(up.statusCode, { 'content-type': 'application/json; charset=utf-8', 'x-paperclip-operator-door': '1' });
         return res.end(up.text);
       }
@@ -1198,6 +1251,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(78);
   }
   const server = createGuardProxyServer({ host, port });
+  if (process.env.LISTEN_PID === String(process.pid) && process.env.LISTEN_FDS === '1' &&
+      process.env.LISTEN_FDNAMES === 'paperclip-estop-relay') {
+    createEstopRelayServer().listen({ fd: 3 });
+  }
   server.listen(port, host, () => {
     console.log(`[paperclip-guard-proxy] listening on http://${host}:${port}`);
   });
