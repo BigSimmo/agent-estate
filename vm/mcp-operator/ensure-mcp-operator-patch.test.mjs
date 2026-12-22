@@ -204,7 +204,8 @@ test('tools: admission, ESTOP, company, state and hold checks', async (t) => {
   beforeWrite = () => fs.writeFileSync(stop, '');
   await assert.rejects(use('paperclip_resume_agent'), /emergency stop/);
   beforeWrite = () => {};
-  for (const text of ['not json', 'null', '{}', '{"expires_at":"nonsense"}', '{"expires_at":"2999-01-01T00:00:00Z"}']) {
+  for (const text of ['not json', 'null', '{}', '{"expires_at":"nonsense"}', '{"expires_at":"2020"}', '{"expires_at":1577836800000}',
+    '{"expires_at":"2020-01-01T00:00:00"}', '{"expires_at":"2020-02-30T00:00:00Z"}', '{"expires_at":"2020-01-01T00:00:00+08:00"}', '{"expires_at":"2999-01-01T00:00:00Z"}']) {
     fs.writeFileSync(stop, text);
     await assert.rejects(use('paperclip_cancel_run'), /emergency stop/, text);
   }

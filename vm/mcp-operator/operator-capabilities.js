@@ -51,6 +51,9 @@ export function operatorLevel(connectionId) {
 const listed = (principal) => principal.actor?.type === "board" && operatorLevel(principal.grant.id) !== "";
 const mayResume = (principal) => principal.actor?.type === "board" && operatorLevel(principal.grant.id) === "resume";
 
+// The one form the relay writes: a full UTC time. Date.parse alone also accepts loose dates such as "2020".
+const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+
 /** The guard proxy also blocks these calls. This covers a stop set after the request passed it, or another way in. */
 export function estopActive() {
     try {
@@ -60,8 +63,10 @@ export function estopActive() {
         return error?.code !== "ENOENT"; // Cannot tell means stopped.
     }
     try {
-        const until = Date.parse(JSON.parse(readFileSync(operatorSettings.estopFile, "utf8")).expires_at);
-        return !(Number.isFinite(until) && Date.now() >= until);
+        const until = JSON.parse(readFileSync(operatorSettings.estopFile, "utf8")).expires_at;
+        // The date must survive a round trip, so 30 February is not read as 2 March.
+        return !(typeof until === "string" && UTC_TIME.test(until) && new Date(until).toISOString().slice(0, 19) === until.slice(0, 19)
+            && Date.now() >= Date.parse(until));
     }
     catch {
         return true;
