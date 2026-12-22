@@ -1643,10 +1643,6 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
             env.PAPERCLIP_RUN_ID = runId;
             env.PAPERCLIP_API_KEY = token;
-            // Admitting a run writes the state file, and a restart reads that file as "already reconciled". Finish the
-            // legacy boot inventory first, or refuse.
-            if (bootPending()) await withLock(() => reconcileOnBootIfEmpty());
-            if (bootPending()) return sendJson(res, 503, { ok: false, error: 'boot_reconciliation_pending' });
             if (res.destroyed || shutdown.signal.aborted) return;
             // Another authenticated registration may have won while this request was verifying.
             const registered = getRemoteRun(runId);
