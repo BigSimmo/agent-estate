@@ -9,6 +9,9 @@
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insensitively and allow trailing text
 // on the marker line. REVIEW: APPROVE stays exact (full sha, no trailing text); CHANGES still cancels approvals.
+// Review cap (JOSA-1658): after two reviewer rounds, a non-safety REVIEW: CHANGES does not cancel an approval
+// of the exact head. The author records one FOLLOW-UP. A reviewer SAFETY mark (phi, secret, key, estop,
+// approval, identity, top) or RISK: top on that changes request still blocks. The author's own mark does not.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
@@ -244,21 +247,23 @@ export function declaredHighRisk(body, comments = []) {
   return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_HIGH_RE.test(l)));
 }
 
-// Returns the reviewer label (string) for a valid independent approval comment that no later trusted
-// `REVIEW: CHANGES` comment cancels, else null. Comments are ordered by when they were last written.
-// With no author login the PR cannot prove independence by login, so every approval needs the declarations.
 // A comment's verdict takes effect when it was last written: an edit moves it in the timeline.
 const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
+// `holdChanges` false: a changes request does not cancel an approval. The review cap uses that from round 3
+// for non-safety findings. Callers that still want a changes request to hold leave it true.
+export function commentApproval(comments, head, author, authorAgent, cutoff = '', holdChanges = true) {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
-    if (requestsChanges(c.body)) { approvedBy = null; continue; }
+    if (requestsChanges(c.body)) {
+      if (holdChanges) approvedBy = null;
+      continue;
+    }
     if (cutoff && !(effectiveAt(c) > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
     const login = (user.login || '').toLowerCase();
@@ -289,10 +294,12 @@ export function changesCutoff(comments, reviews) {
 }
 
 // Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
-export function reviewApproval(reviews, head, author, cutoff = '') {
+// `holdChanges` false skips CHANGES_REQUESTED so a non-safety finding past the review cap cannot hide an approval.
+export function reviewApproval(reviews, head, author, cutoff = '', holdChanges = true) {
   if (!author) return null;
   const latest = new Map();
   for (const r of reviews) {
+    if (!holdChanges && r.state === 'CHANGES_REQUESTED') continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
     latest.set((r.user?.login || '').toLowerCase(), r);
   }
@@ -304,6 +311,103 @@ export function reviewApproval(reviews, head, author, cutoff = '') {
     return r.user.login;
   }
   return null;
+}
+
+// Review cap (Josh, 21 Dec 2026 18:52 AWST; AGENT-CONTRACT.md, JOSA-1658). A round is one independent reviewer
+// verdict (a column-0 REVIEW line, a formal APPROVED / CHANGES_REQUESTED review from another login) or one
+// automatic Codex review on a distinct commit. The author agent's own comments are not rounds. Through round 2
+// a trusted REVIEW: CHANGES still cancels earlier approvals. From round 3 on, a non-safety finding does not:
+// the PR still needs an approval of the exact head, and the author must record one linked follow-up. A safety
+// hole marked by the reviewer (not the author) keeps the PR blocked. This does not post a task anywhere; the
+// record is a column-0 line on the PR. The ai-rules merge bot only flags this cap; it does not enforce it.
+export const REVIEW_CAP_ROUNDS = 2;
+const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
+const SAFETY_RE = /^SAFETY:[ \t]*(phi|patient|patients|secret|secrets|key|keys|estop|approval|identity|top)\b/i;
+const FOLLOW_UP_RE = /^FOLLOW-UP:[ \t]*([A-Za-z][A-Za-z0-9]{1,9}-\d+|https?:\/\/\S+)/i;
+const CAP_NOTE_MARKERS = ['<!-- agent-approved-merge:review-cap -->', '<!-- guard-review:review-cap -->'];
+
+// Same-login independence matches commentApproval: another GitHub login is a reviewer; the shared login is one
+// only when the comment names a REVIEWER other than the author agent.
+function independentReviewer(body, user, author, authorAgent) {
+  const login = (user?.login || '').toLowerCase();
+  if (author && login && login !== author.toLowerCase()) return true;
+  const reviewer = declared(body, REVIEWER_RE);
+  return Boolean(authorAgent && reviewer && reviewer !== authorAgent);
+}
+
+// A reviewer safety hole is a column-0 SAFETY line in an allowed class, or RISK: top, on that reviewer's own
+// changes request. The author's copy of the same words does not count. A later approval does not clear it;
+// the reviewer removes the mark once the hole is fixed (comment edit or delete re-runs this check).
+function safetyMark(body) {
+  return lines(body).some((l) => SAFETY_RE.test(l) || RISK_TOP_RE.test(l));
+}
+function reviewerSafetyHole(body) {
+  return requestsChanges(body) && safetyMark(body);
+}
+
+function reviewerVerdicts(comments, reviews, author, authorAgent) {
+  const events = [];
+  for (const c of comments) {
+    const body = String(c.body || '');
+    if (CAP_NOTE_MARKERS.some((m) => body.includes(m))) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    if (c.user?.type === 'Bot' && (c.user?.login === 'github-actions[bot]' || c.user?.login === CODEX_BOT)) continue;
+    if (!lines(body).some((l) => VERDICT_LINE_RE.test(l))) continue;
+    if (!independentReviewer(body, c.user, author, authorAgent)) continue;
+    events.push({ at: effectiveAt(c), changes: requestsChanges(body), safety: reviewerSafetyHole(body) });
+  }
+  const codexCommits = new Set();
+  for (const r of reviews || []) {
+    if (r.user?.login !== CODEX_BOT || !r.commit_id) continue;
+    const id = String(r.commit_id).toLowerCase();
+    if (codexCommits.has(id)) continue;
+    codexCommits.add(id);
+    events.push({ at: r.submitted_at || '', changes: false, safety: false });
+  }
+  for (const r of reviews || []) {
+    if (r.user?.login === CODEX_BOT) continue;
+    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
+    const login = (r.user?.login || '').toLowerCase();
+    if (!author || !login || login === author.toLowerCase()) continue;
+    const changes = r.state === 'CHANGES_REQUESTED';
+    events.push({ at: r.submitted_at || '', changes, safety: changes && safetyMark(r.body || '') });
+  }
+  return events.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+}
+
+// The author records the deferred finding: a column-0 `FOLLOW-UP: JOSA-1234` or `FOLLOW-UP: https://...` in the
+// PR body or in a comment that is not signed by a different reviewer. One line covers every deferred finding.
+export function followUpFiled(pr, comments, author, authorAgent) {
+  const filed = (body, user) => {
+    if (!lines(body).some((l) => FOLLOW_UP_RE.test(l))) return false;
+    const reviewer = declared(body, REVIEWER_RE);
+    if (reviewer && authorAgent && reviewer !== authorAgent) return false;
+    if (reviewer && authorAgent && reviewer === authorAgent) return true;
+    const login = (user?.login || '').toLowerCase();
+    if (author && login && login !== author.toLowerCase()) return false;
+    return true;
+  };
+  if (filed(pr?.body, pr?.user)) return true;
+  return (comments || []).some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && filed(c.body, c.user));
+}
+
+// Pure. `capped` is rounds > 2. `safety` is a reviewer-marked hole and blocks even after an exact-head approval.
+// `needsFollowUp` is a non-safety changes request that no later exact-head approval has cleared.
+export function reviewCapState({ pr, comments, reviews, head, author, authorAgent }) {
+  const events = reviewerVerdicts(comments, reviews, author, authorAgent);
+  const capped = events.length > REVIEW_CAP_ROUNDS;
+  if (!capped) return { rounds: events.length, capped: false, safety: false, needsFollowUp: false, followUp: false };
+  const safety = events.some((e) => e.safety);
+  let needsFollowUp = false;
+  for (const e of events) {
+    if (!e.changes || e.safety) continue;
+    if (!e.at) { needsFollowUp = true; continue; }
+    // Later non-safety findings must not hide an approval that already followed this one.
+    const cleared = commentApproval(comments, head, author, authorAgent, e.at, false) || reviewApproval(reviews, head, author, e.at, false);
+    if (!cleared) needsFollowUp = true;
+  }
+  return { rounds: events.length, capped, safety, needsFollowUp, followUp: followUpFiled(pr, comments, author, authorAgent) };
 }
 
 const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
@@ -333,26 +437,43 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
-  const cutoff = changesCutoff(comments, reviews);
-  const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
+  const cap = reviewCapState({ pr, comments, reviews, head, author, authorAgent });
+  // From round 3, non-safety findings no longer cancel an approval of this head. A reviewer safety hole still
+  // blocks, including an approval posted after it. Owner override keeps using the real changes cutoff below.
+  const rawCutoff = changesCutoff(comments, reviews);
+  const waive = cap.capped && !cap.safety;
+  const cutoff = waive ? '' : rawCutoff;
+  const reviewer = commentApproval(comments, head, author, authorAgent, cutoff, !waive)
+    || reviewApproval(reviews, head, author, cutoff, !waive);
+  const finish = (result) => {
+    if (result.state === 'success' && cap.needsFollowUp && !cap.followUp) {
+      return { state: 'failure', description: 'review cap: non-safety findings need one author FOLLOW-UP: <task id or url>' };
+    }
+    if (result.state === 'success' && cap.needsFollowUp && cap.followUp) {
+      return { state: 'success', description: clip(`${result.description}; follow-up filed`) };
+    }
+    return result;
+  };
+  if (cap.safety) return { state: 'failure', description: 'review cap: a reviewer-marked safety hole still blocks this PR' };
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
   }
   if (lowRisk && exempt) {
-    return { state: 'success', description: `author ${authorLogin} exempt; no guard files changed` };
+    return finish({ state: 'success', description: `author ${authorLogin} exempt; no guard files changed` });
   }
   if (lowRisk && !all) {
     // Friction item 23 (Josh, 21 Dec 2026): a low-risk PR (no high-risk path, no RISK: high/top line) needs no
     // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
-    return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
+    return finish({ state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' });
   }
-  if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
+  if (reviewer) return finish({ state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) });
   const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
-  if (override && !cutoff) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+  // A standing REVIEW: CHANGES still blocks an owner override (Josh, 21 Dec 2026 20:39 AWST), including after the cap.
+  if (override && !rawCutoff) return finish({ state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) });
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
-    return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
+    return finish({ state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) });
   }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`

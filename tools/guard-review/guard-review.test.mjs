@@ -543,6 +543,65 @@ test('explicit deploy and install tools stay top level without restoring dropped
     assert.equal((config.topWords || []).includes(word), false, word);
   }
 });
+// Review cap (JOSA-1658). Two reviewer rounds still block. From the third, a non-safety finding does not,
+// once the exact head is approved and the author records one follow-up. A reviewer safety mark still blocks.
+const at = (n) => ({ updated_at: `2026-12-21T0${n}:00:00Z` });
+const roundChanges = (n, extra = '') => comment(`REVIEW: CHANGES\nREVIEWER: agent-two${extra}`, at(n));
+const roundApprove = (sha, n) => comment(`REVIEW: APPROVE ${sha}\nREVIEWER: agent-two`, at(n));
+const authorFollowUp = (n = 6) => comment('FOLLOW-UP: JOSA-1700', at(n));
+test('two review rounds: a later non-safety CHANGES still blocks, follow-up or not', () => {
+  const comments = [roundApprove(HEAD, 1), roundChanges(2), authorFollowUp()];
+  assert.equal(run({ comments }).state, 'failure');
+  assert.match(run({ comments }).description, /CHANGES/);
+});
+test('round 3 non-safety finding merges after an exact-head approval and an author follow-up', () => {
+  const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two\nSAFETY: style', at(4));
+  const base = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding];
+  assert.equal(run({ comments: base }).state, 'failure');
+  assert.match(run({ comments: base }).description, /FOLLOW-UP/);
+  const reviewerFiled = comment('FOLLOW-UP: JOSA-1700\nREVIEWER: agent-two', at(5));
+  assert.equal(run({ comments: [...base, reviewerFiled] }).state, 'failure');
+  const ok = run({ comments: [...base, authorFollowUp()] });
+  assert.equal(ok.state, 'success');
+  assert.match(ok.description, /follow-up filed/);
+  assert.match(ok.description, /agent-two/);
+});
+test('round 3 reviewer-marked safety finding stays blocked after approval and a follow-up', () => {
+  for (const mark of ['SAFETY: phi', 'SAFETY: secret', 'SAFETY: estop', 'SAFETY: approval', 'SAFETY: identity', 'SAFETY: top', 'RISK: top']) {
+    const finding = comment(`REVIEW: CHANGES\nREVIEWER: agent-two\n${mark}`, at(5));
+    const comments = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding, authorFollowUp(6)];
+    const r = run({ comments });
+    assert.equal(r.state, 'failure', mark);
+    assert.match(r.description, /safety hole/, mark);
+  }
+  const later = run({ comments: [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), comment('REVIEW: CHANGES\nREVIEWER: agent-two\nSAFETY: estop', at(5)), authorFollowUp(6), roundApprove(HEAD, 7)] });
+  assert.equal(later.state, 'failure');
+  assert.match(later.description, /safety hole/);
+});
+test('review cap does not let an owner override past a standing CHANGES', () => {
+  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, at(5));
+  const comments = [roundChanges(1), roundChanges(2), roundChanges(3), ov, { ...SELF, ...at(6) }, authorFollowUp(7)];
+  assert.equal(run({ comments }).state, 'failure');
+});
+test('a new commit after round 2 still needs an approval of that head', () => {
+  const NEW = 'c'.repeat(40);
+  const prNew = { head: { sha: NEW }, user: { login: 'shared-login' }, body: 'AUTHOR-AGENT: agent-one\nsummary' };
+  const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two', at(4));
+  const comments = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding, authorFollowUp()];
+  const r = run({ pr: prNew, comments });
+  assert.equal(r.state, 'failure');
+  assert.match(r.description, /REVIEW: APPROVE/);
+  const approvedNew = run({ pr: prNew, comments: [...comments, roundApprove(NEW, 7)] });
+  assert.equal(approvedNew.state, 'success');
+});
+test('an author safety label does not count as a reviewer safety hole', () => {
+  const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two', at(4));
+  const authorSafety = comment('REVIEW: CHANGES\nREVIEWER: agent-one\nSAFETY: phi\nSAFETY: secret\nRISK: top', at(5));
+  const comments = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding, authorSafety, authorFollowUp(6)];
+  const r = run({ comments });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /follow-up filed/);
+});
 test('carry-over never applies to a Codex state (security review is per head)', () => {
   const codexOld = { body: `<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${OLD}","status":"completed","has_unresolved_findings":false},"security_review":{"commit_sha":"${HEAD}","status":"running"}} -->`,
     author_association: 'NONE', user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' } };
