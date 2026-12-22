@@ -13,7 +13,11 @@ using Microsoft.Win32.SafeHandles;
 internal static class TrialPipe
 {
     private const string Name = "SwitchboardTrial.Host.v1";
+#if SESSION
+    private const string DesktopImage = @"C:\Program Files\SwitchboardTrial\SwitchboardSession.exe";
+#else
     private const string DesktopImage = @"C:\Program Files\SwitchboardTrial\SwitchboardDesktop.exe";
+#endif
     private const int TimeoutMs = 5000;
     private const int StartupTimeoutMs = 100000;
     private const uint ProcessQueryLimitedInformation = 0x1000;
