@@ -27,12 +27,14 @@ def fake(files, runs=(), fail=None):
             raise og.Unreadable("HTTP 403")
         if "/runs?" in path:
             return {"workflow_runs": list(runs)}
+        if path.endswith("/contents"):
+            return []
         if "/contents/" in path:
             name = path.rsplit("/", 1)[1]
             if files[name] is None:
                 raise og.Unreadable("HTTP 404")
             return {"content": base64.b64encode(files[name].encode()).decode()}
-        return {"workflows": [{"id": i, "path": f".github/workflows/{name}", "state": "active"} for i, name in enumerate(files)]}
+        return {"total_count": len(files), "workflows": [{"id": i, "path": f".github/workflows/{name}", "state": "active"} for i, name in enumerate(files)]}
     return get
 
 
@@ -41,6 +43,21 @@ class ObserveGithub(unittest.TestCase):
         self.assertEqual(og.crons(WORKFLOW), ["0 1 * * *", "5 2 * * 1"])
         self.assertEqual(og.crons("on:\n  schedule:\n  - cron: '1 1 * * *'\n"), ["1 1 * * *"])
         self.assertEqual(og.crons("on: push\njobs: {}\n"), [])
+        zoned = "on:\n  schedule:\n    - cron: '0 9 * * *'\n      timezone: Australia/Perth\n    - timezone: \"UTC\"\n      cron: '1 1 * * *'\n    - cron: '2 2 * * *'\n"
+        self.assertEqual(og.crons(zoned), ["CRON_TZ=Australia/Perth 0 9 * * *", "CRON_TZ=UTC 1 1 * * *", "2 2 * * *"])
+
+    def test_a_partial_answer_makes_the_repository_unreadable(self):
+        get = fake({"a.yml": WORKFLOW, "gone.yml": None})
+        def short(path):
+            return {"total_count": 3, "workflows": [] if path.endswith("page=2") else get(path)["workflows"]} if "/workflows?" in path else get(path)
+        def hidden(path):
+            if path.endswith("/contents"):
+                raise og.Unreadable("HTTP 404")
+            return get(path)
+        for answer, why in ((short, "list incomplete"), (hidden, "HTTP 404")):
+            out = og.observe(["o/r"], answer, {("r", "gone"): "rec-gone"})
+            self.assertEqual((out["jobs"], out["vanished"], out["unreadable"]), ([], [], {"o/r": why}))
+        self.assertEqual(og.observe(["o/r"], get, {("r", "gone"): "rec-gone"})["vanished"], ["rec-gone"])
 
     def test_result_is_worked_failed_or_unknown(self):
         for conclusion, expected in (("success", "worked"), ("failure", "failed"), ("cancelled", "unknown"), ("skipped", "unknown")):
@@ -52,7 +69,7 @@ class ObserveGithub(unittest.TestCase):
     def test_a_workflow_github_switched_off_is_told_from_one_a_person_switched_off(self):
         for state, enabled, stopped in (("active", True, False), ("disabled_manually", False, False), ("disabled_inactivity", False, True)):
             get = fake({"a.yml": WORKFLOW})
-            listed = {"workflows": [{"id": 0, "path": ".github/workflows/a.yml", "state": state}]}
+            listed = {"total_count": 1, "workflows": [{"id": 0, "path": ".github/workflows/a.yml", "state": state}]}
             [job] = og.observe_repo("o/r", lambda path: listed if "/workflows?" in path else get(path))
             self.assertEqual((job["enabled"], job["stoppedByGitHub"]), (enabled, stopped))
 

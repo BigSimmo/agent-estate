@@ -26,7 +26,7 @@ PERTH = datetime.timezone(datetime.timedelta(hours=8))  # Perth has no daylight 
 FIND_REPOS = "/search/repositories?q=user:BigSimmo+fork:true&per_page=100&page="
 MIN_GRACE = datetime.timedelta(hours=3)
 MAX_GRACE = datetime.timedelta(hours=12)
-LOOKBACK_DAYS = 400
+LOOKBACK_DAYS = 1500  # past the last 29 February
 RESULTS = {"worked", "started", "failed", "unknown"}
 DAYS = {name: i for i, name in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
 
@@ -83,7 +83,9 @@ def find_repos(skip, get=observe_github.github_get):
         archived |= {item["full_name"] for item in found["items"] if item.get("archived")}
         if found.get("incomplete_results") or not names:
             raise observe_github.Unreadable("repository list incomplete")
-        if len(names) >= found["total_count"] or not found["items"]:
+        if len(names) < found["total_count"] and not found["items"]:
+            raise observe_github.Unreadable("repository list incomplete")
+        if len(names) >= found["total_count"]:
             return sorted(name for name in names if name.split("/")[1].lower() not in skip), archived
         page += 1
 
@@ -108,8 +110,9 @@ def is_late(job, now):
             newest = due
     if newest is None:
         return False
-    seen = [parse_time(job.get(key)) for key in ("lastRunAt", "createdAt")]
-    return max((at for at in seen if at), default=datetime.datetime.min.replace(tzinfo=UTC)) < newest - datetime.timedelta(minutes=5)
+    ran, made = parse_time(job.get("lastRunAt")), parse_time(job.get("createdAt"))
+    # A run may be stamped a little early; a job made just before its due time still had to run.
+    return not (ran and ran >= newest - datetime.timedelta(minutes=5)) and not (made and made > newest)
 
 
 def claude_jobs(rows):

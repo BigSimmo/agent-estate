@@ -22,7 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 API = "https://api.github.com"
-CRON = re.compile(r"""^\s*-\s*["']?cron["']?\s*:\s*(["']?)([^"'#]+?)\1\s*(?:#.*)?$""")
+CRON = re.compile(r"""^\s*-?\s*["']?cron["']?\s*:\s*(["']?)([^"'#]+?)\1\s*(?:#.*)?$""")
+ZONE = re.compile(r"""^\s*-?\s*["']?timezone["']?\s*:\s*(["']?)([^"'#\s]+)\1\s*(?:#.*)?$""")
 PASSED = {"success"}
 FAILED = {"failure", "timed_out", "startup_failure"}
 
@@ -47,7 +48,7 @@ def github_get(path):
 
 def crons(text):
     """Cron lines inside the top-level `schedule:` trigger, ignoring comments and the rest of the file."""
-    found, indent = [], None
+    entries, indent = [], None  # one {"cron", "zone"} per list item, whichever key comes first
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -56,23 +57,30 @@ def crons(text):
             if re.match(r"^\s+schedule\s*:\s*(?:#.*)?$", line):
                 indent = depth
             continue
-        match = CRON.match(line)
-        if match and depth >= indent:
-            found.append(match[2].strip())
-        elif depth <= indent:
+        item = line.lstrip().startswith("-")
+        if depth < indent or (depth == indent and not item):
             break
-    return found
+        if item:
+            entries.append({})
+        for key, pattern in (("cron", CRON), ("zone", ZONE)):
+            match = pattern.match(line)
+            if match and entries:
+                entries[-1][key] = match[2].strip()
+    return [f"CRON_TZ={entry['zone']} {entry['cron']}" if "zone" in entry else entry["cron"] for entry in entries if "cron" in entry]
 
 
 def pages(get, path, key):
     rows, page = [], 1
     while True:
-        batch = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}").get(key)
-        if not isinstance(batch, list):
+        found = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+        batch = found.get(key)
+        if not isinstance(batch, list) or not isinstance(found.get("total_count"), int):
             raise Unreadable("unexpected response")
         rows += batch
-        if len(batch) < 100:
+        if len(rows) >= found["total_count"]:
             return rows
+        if not batch:
+            raise Unreadable("list incomplete")
         page += 1
 
 
@@ -86,6 +94,7 @@ def observe_repo(repo, get=github_get):
             content = get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}")
         except Unreadable as error:
             if str(error) == "HTTP 404":
+                get(f"/repos/{repo}/contents")  # GitHub also answers 404 when files may not be read: this then fails too
                 continue  # removed from the default branch, so it can no longer run on a schedule
             raise
         schedule = crons(base64.b64decode(content["content"]).decode("utf-8", "replace"))

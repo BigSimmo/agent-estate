@@ -41,6 +41,8 @@ class Census(unittest.TestCase):
         self.assertTrue(late("0 9 * * 1"))  # never ran although it is old enough
         self.assertFalse(late("0 9 * * 1", created="2026-12-21T10:00:00Z"))  # not due since it was made
         self.assertTrue(late("*/15 * * * *", "2026-12-22T06:00:00Z"))
+        self.assertTrue(late("0 9 * * 1", created="2026-12-21T08:58:00Z"))  # made two minutes before it was due
+        self.assertTrue(late("0 9 29 2 *", created="2023-01-01T00:00:00Z"))  # leap day, never ran
 
     def build(self, claude=None, keys=frozenset(), cloudflare=None, cloudflare_keys=frozenset(), **github):
         github = {"jobs": [], "unclaimed": [], "vanished": [], "unreadable": {}, **github}
@@ -112,6 +114,8 @@ class Census(unittest.TestCase):
         for bad in ({"total_count": 0, "items": []}, {**found, "incomplete_results": True}):
             with self.assertRaises(observe_github.Unreadable):
                 census.find_repos(set(), lambda path: bad)
+        with self.assertRaises(observe_github.Unreadable):  # a page short of the promised total
+            census.find_repos(set(), lambda path: found if path.endswith("page=1") else {"total_count": 3, "items": []})
 
 
 if __name__ == "__main__":
