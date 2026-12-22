@@ -297,7 +297,7 @@ export async function runPass({
     const key = `${id}:${fault.level}`;
     const level = fault.fixed ? 'fixed' : MESSAGES[key][0];
     if (!fault.fixed && (fault.level <= fault.sentLevel || fault.clear > 0)) continue; // improved or clearing: stay quiet
-    if (level !== 'now' && hold('outage', nowMs)) continue;
+    if (level !== 'now' && hold('amber', nowMs)) continue;
     const text = fault.fixed ? FIXED[id] : renderMessage(key);
     const oneIsEnough = level === 'amber' || level === 'fixed'; // Telegram first, Pushover if Telegram won't take it
     for (const name of ['telegram', 'pushover']) {

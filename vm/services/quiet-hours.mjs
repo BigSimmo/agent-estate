@@ -1,7 +1,7 @@
 // Shared quiet-hours check (Build Guide Package 11, Task 33, JOSA-1330).
 // Reads quiet-hours.json (default: sibling file beside this module).
 // Fails open (returns false = do not hold) when the config is missing, unreadable, or corrupt.
-// Never holds ESTOP, safety alerts, or direct replies to Josh's own messages.
+// Never holds ESTOP, safety, security, outage or failed-backup alerts, replies to Josh, or an alert with no category.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -22,6 +22,19 @@ export const NEVER_HOLD_CATEGORIES = new Set([
   'direct_reply',
   'direct-reply',
   'reply',
+  // Same list as the hub's src/quietHours.ts in edge-platform. Keep the two the same.
+  'security',
+  'reply_to_josh',
+  'reply-to-josh',
+  'owner_reply',
+  'owner-reply',
+  'outage',
+  'guard_trip',
+  'phi_stop',
+  'secret_leak',
+  'failed_backup',
+  'failed_restore',
+  'unknown',
 ]);
 
 function parseMinutes(value) {
@@ -57,7 +70,7 @@ export function awstMinutesOfDay(now) {
 
 export function shouldHold(category, now = Date.now(), configPath = DEFAULT_QUIET_HOURS_PATH) {
   const normCat = String(category ?? '').trim().toLowerCase();
-  if (NEVER_HOLD_CATEGORIES.has(normCat)) return false;
+  if (!normCat || NEVER_HOLD_CATEGORIES.has(normCat)) return false;
 
   const cfg = loadQuietHours(configPath);
   if (!cfg) return false; // fail-open when missing or corrupt
