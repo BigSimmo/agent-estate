@@ -117,7 +117,12 @@ def observe_repo(repo, get=github_get):
 
 def private_id(repo, workflow):
     """Record name for a job in a private repository. This registry is public, so such a record names neither."""
-    return "github-private-" + hashlib.sha256(f"{repo}/{workflow}".lower().encode()).hexdigest()[:16]
+    return private_prefix(repo) + hashlib.sha256(f"{repo}/{workflow}".lower().encode()).hexdigest()[:8]
+
+
+def private_prefix(repo):
+    """The part of `private_id` shared by one repository, so a scan can tell whose jobs it was able to check."""
+    return "github-private-" + hashlib.sha256(repo.lower().encode()).hexdigest()[:8]
 
 
 def registered(root=ROOT):
@@ -140,7 +145,7 @@ def registered(root=ROOT):
     return keys
 
 
-def compare(jobs, repos, unreadable, keys, complete=False):
+def compare(jobs, repos, unreadable, keys):
     seen = {(job["repo"].split("/")[1].lower(), job["workflow"].lower()) for job in jobs}
     known = {repo.split("/")[1].lower() for repo in repos}
     read = known - {repo.split("/")[1].lower() for repo in unreadable}
@@ -151,10 +156,8 @@ def compare(jobs, repos, unreadable, keys, complete=False):
             owner = max(owners, key=len)
             keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
     private = {private_id(*job) for job in seen}
-    # A private record does not say which repository it is in, so it has vanished only when every one was read.
-    # `complete` says `repos` is the whole list: a caller that leaves any out must not pass it.
-    gone = {name for (repo, label), name in keys.items()
-            if not repo and label.startswith("github-private-") and label not in private} if complete and read == known else set()
+    read_private = tuple(private_prefix(repo) for repo in read)
+    gone = {name for (repo, label), name in keys.items() if not repo and label.startswith(read_private) and label not in private}
     return {
         "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
                             if ("", f"gha-{repo}-{workflow}") not in keys and ("", private_id(repo, workflow)) not in keys),
@@ -163,7 +166,7 @@ def compare(jobs, repos, unreadable, keys, complete=False):
     }
 
 
-def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), complete=False):
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
     """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
     def attempt(repo):
         if repo in archived:
@@ -179,7 +182,7 @@ def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), co
     unreadable = {repo: error for repo, (_, error) in zip(repos, results) if error}
     now = now or datetime.datetime.now(datetime.timezone.utc)
     return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable,
-            **compare(jobs, repos, unreadable, registered() if keys is None else keys, complete)}
+            **compare(jobs, repos, unreadable, registered() if keys is None else keys)}
 
 
 if __name__ == "__main__":
