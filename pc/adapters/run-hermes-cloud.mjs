@@ -190,10 +190,17 @@ export function chooseLocalSpecialist(promptText, comments = [], issue = null) {
   return { worker: "codex", resumed: false };
 }
 
+// A review addressed to Hermes Cloud mentions pull requests and code, but it is not local coding work.
+function isHermesCloudReview(issue) {
+  const label = (name) => String(issue?.kvLabels?.[name] ?? "").trim().toLowerCase();
+  return label("kind") === "review" || label("reviewer") === "hermes-cloud";
+}
+
 export function shouldAutoRouteLocalCoding(issue, promptText = "") {
   if (process.env.PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE === "1") return false;
   if (!issue?.id) return false;
   if (isCeoCoordinationPrompt(issue, promptText)) return false;
+  if (isHermesCloudReview(issue)) return false;
   const desc = String(issue.description || "").trim();
   const focus = desc ? `${issue.title || ""}\n${desc}` : extractSpecialistFocusText(issue, promptText);
   return LOCAL_CODING_HINT_RE.test(focus);
