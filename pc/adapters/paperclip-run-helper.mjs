@@ -267,7 +267,73 @@ export function formatRouteEnvelope({ correlationId, hops = 0, visited = [], mod
   return `[HERMES_ROUTE cid=${cid} hops=${Math.max(0, Number.parseInt(String(hops), 10) || 0)} visited=${visitedCsv} mode=${normMode}]`;
 }
 
-export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) {
+const STRICT_ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Parses a strict ISO-8601 timestamp string (YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM))
+ * with exact calendar, time, and offset range validation. Returns NaN for any non-string,
+ * non-ISO, timezone-less, or calendar-invalid input so callers fail closed.
+ */
+export function parseStrictIsoTimestampMs(value) {
+  if (typeof value !== "string") return NaN;
+  const m = STRICT_ISO_8601_RE.exec(value);
+  if (!m) return NaN;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return NaN;
+  if (hour > 23 || minute > 59 || second > 59) return NaN;
+  const checkUtc = new Date(0);
+  checkUtc.setUTCFullYear(year, month - 1, day);
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    return NaN;
+  }
+  if (m[8] !== "Z") {
+    const offHour = Number(m[10]);
+    const offMin = Number(m[11]);
+    if (offHour > 23 || offMin > 59) return NaN;
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return NaN;
+  const utcYear = new Date(parsed).getUTCFullYear();
+  if (utcYear < 0 || utcYear > 9999) return NaN;
+  return parsed;
+}
+
+/**
+ * True only when the hold object carries a strict ISO-8601 expires_at at or before nowMs.
+ * Every missing, non-string, non-ISO, timezone-less, or invalid expiry returns false (fail closed).
+ */
+export function cloudStopHoldExpired(hold, nowMs = Date.now()) {
+  if (!hold || typeof hold !== "object" || Array.isArray(hold)) return false;
+  const expMs = parseStrictIsoTimestampMs(hold.expires_at);
+  return Number.isFinite(expMs) && nowMs >= expMs;
+}
+
+/**
+ * True only when the cloud ESTOP marker is JSON with a valid strict ISO-8601 expires_at at or before nowMs
+ * (same rule as vm/services/paperclip-ops-common.mjs readEstop). Every other case, including read or parse
+ * errors, is false, so the caller keeps the stop.
+ */
+export function cloudEstopExpired(file, nowMs = Date.now()) {
+  try {
+    const raw = readFileSync(file, "utf8").trim();
+    if (!raw.startsWith("{")) return false;
+    const j = JSON.parse(raw);
+    return cloudStopHoldExpired(j, nowMs);
+  } catch {
+    return false;
+  }
+}
+
+export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs = Date.now() } = {}) {
   const envMap = env && typeof env === "object" ? env : {};
   const overrideDir = String(envMap.HERMES_FREEZE_DIR ?? "").trim();
   const baseDir = freezeDir ? String(freezeDir) : overrideDir || DEFAULT_HERMES_FREEZE_DIR;
@@ -278,11 +344,15 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   const estopPath = path.join(baseDir, "ESTOP");
   const reasonCode = existsSync(estopPath) ? "estop_freeze_active" : "stop_all_agents_freeze_active";
   if (!IS_WINDOWS) {
-    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker is a plain file (paperclip-ops-common.mjs
-    // readEstop): any file there, readable or not, is a stop. HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
+    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker follows paperclip-ops-common.mjs readEstop:
+    // any file there is a stop, except a JSON marker whose valid expires_at has passed (a temporary stop the
+    // sidecar and guard already treat as over). Unreadable, unparsable or no/invalid expiry => stop (fail closed).
+    // HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
     const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
     try {
-      if (existsSync(cloudEstop)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      if (existsSync(cloudEstop) && !cloudEstopExpired(cloudEstop, nowMs)) {
+        return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      }
     } catch (err) {
       return { frozen: true, reason: "estop_freeze_active", detail: `estop check failed: ${err?.message ?? err}` };
     }
@@ -291,9 +361,8 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
     if (existsSync(holdPath)) {
       try {
         const hold = JSON.parse(readFileSync(holdPath, "utf8"));
-        if (hold && typeof hold === "object" && hold.active === true) {
-          const expMs = hold.expires_at ? Date.parse(String(hold.expires_at)) : NaN;
-          if (!(Number.isFinite(expMs) && Date.now() >= expMs)) {
+        if (hold && typeof hold === "object" && !Array.isArray(hold) && hold.active === true) {
+          if (!cloudStopHoldExpired(hold, nowMs)) {
             return { frozen: true, reason: "stop_all_agents_freeze_active", detail: "stop-all-agents hold active" };
           }
         }

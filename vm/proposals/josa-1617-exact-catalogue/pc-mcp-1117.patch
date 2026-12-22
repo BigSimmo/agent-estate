@@ -1,0 +1,24 @@
+diff --git a/tools.js b/tools.js
+index dd84bc3..9062d98 100644
+--- a/tools.js
++++ b/tools.js
+@@ -86,6 +86,10 @@ const upsertDocumentToolSchema = z.object({
+     body: z.string().max(524288),
+     changeSummary: z.string().trim().max(500).nullable().optional(),
+     baseRevisionId: z.string().guid().nullable().optional(),
++    expectedDocumentId: z.uuid().optional().describe("Update only this existing document at the requested key. Requires baseRevisionId and never creates a replacement."),
++}).refine((input) => input.expectedDocumentId === undefined || Boolean(input.baseRevisionId), {
++    message: "Exact document updates require baseRevisionId",
++    path: ["baseRevisionId"],
+ });
+ const createIssueToolSchema = z.object({
+     companyId: companyIdOptional,
+@@ -329,7 +333,7 @@ export function createToolDefinitions(client) {
+                 ...body,
+             },
+         })),
+-        makeTool("paperclipUpsertIssueDocument", "Create or update an issue document", upsertDocumentToolSchema, async ({ issueId, key, ...body }) => client.requestJson("PUT", `/issues/${encodeURIComponent(issueId)}/documents/${encodeURIComponent(key)}`, { body })),
++        makeTool("paperclipUpsertIssueDocument", "Create or update an issue document. Supply expectedDocumentId and baseRevisionId to update only that existing document without creating a replacement.", upsertDocumentToolSchema, async ({ issueId, key, ...body }) => client.requestJson("PUT", `/issues/${encodeURIComponent(issueId)}/documents/${encodeURIComponent(key)}`, { body })),
+         makeTool("paperclipRestoreIssueDocumentRevision", "Restore a prior revision of an issue document", z.object({
+             issueId: issueIdSchema,
+             key: documentKeySchema,
