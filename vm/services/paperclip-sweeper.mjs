@@ -2112,6 +2112,7 @@ export async function sweepOnce(options = {}) {
   const automationKey = options.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? 'automation-key';
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
+  const startedAt = performance.now();
   const timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   const paperclip = (method, route, headers, body = null) =>
     httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
@@ -2207,7 +2208,8 @@ export async function sweepOnce(options = {}) {
       event?.details?.issueId === issueId &&
       (!Number.isFinite(Date.parse(event?.createdAt)) || Date.parse(event.createdAt) >= since));
     if (!stopped) return null;
-    return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
+    // A blank id must not read as "nothing was stopped".
+    return [stopped.details.runId, stopped.entityId].find((id) => typeof id === 'string' && id.trim()) ?? 'unknown';
   };
   // One read per status per sweep; a failed read is not cached, so a later caller retries as before.
   const issueReads = new Map();
@@ -2269,11 +2271,13 @@ export async function sweepOnce(options = {}) {
       // The board cancels an issue's active run when the status becomes cancelled. A checkout
       // granted after this read is therefore stopped by our write, so the outcome is only a clean
       // expiry when the board shows it did not cancel a run.
+      // Attribution starts at this write, not at the sweep start (nowMs plus the time elapsed since).
+      const writeMs = nowMs + Math.floor(performance.now() - startedAt);
       const result = await call('PATCH', route, { status: 'cancelled', comment: TEST_EXPIRY_COMMENT });
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       const saved = await call('GET', route).catch(() => null);
       if (saved?.statusCode === 200 && saved.json?.id === issue.id && saved.json.status === 'cancelled') {
-        const cancelledRun = await expiryCancelledRun(issue.id, nowMs);
+        const cancelledRun = await expiryCancelledRun(issue.id, writeMs);
         if (cancelledRun === 'unverified') {
           // The activity feed could not be read whole, so this write may have stopped a run.
           recordFailure('run_stop_unverified');

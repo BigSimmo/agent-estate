@@ -1610,7 +1610,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (method === 'POST' && pathname === '/remote-runs') {
           const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
           const runId = String(body?.runId || '');
-          if (!runId) return sendJson(res, 400, { error: 'runId_required' });
+          if (!runId.trim()) return sendJson(res, 400, { error: 'runId_required' });
           if (!store.runLedgerFile) throw runStateUnavailable();
           const existing = getRemoteRun(runId);
           if (existing) {
@@ -1643,6 +1643,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
             env.PAPERCLIP_RUN_ID = runId;
             env.PAPERCLIP_API_KEY = token;
+            // Admitting a run writes the state file, and a restart reads that file as "already reconciled". Finish the
+            // legacy boot inventory first, or refuse.
+            if (bootPending()) await withLock(() => reconcileOnBootIfEmpty());
+            if (bootPending()) return sendJson(res, 503, { ok: false, error: 'boot_reconciliation_pending' });
             if (res.destroyed || shutdown.signal.aborted) return;
             // Another authenticated registration may have won while this request was verifying.
             const registered = getRemoteRun(runId);
@@ -1688,7 +1692,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
               runId, agentId: ident.agentId, agentSlug,
               issueId: env.PAPERCLIP_TASK_ID || env.PAPERCLIP_ISSUE_ID || null,
               env, tokenHash, status: 'queued', leaseId: null, exitCode: null, summary: '',
-              timeoutMs: Number(body?.timeoutMs) > 0 ? Number(body.timeoutMs) : null,
+              timeoutMs: Number(body?.timeoutMs) > 0 ? Math.max(1, Number(body.timeoutMs)) : null,
               queuedAt, queueWait: wait,
               queueDeadline: queuedAt + Math.max(0, Math.min(opts.queueTtlMs, opts.maxQueueWaitMs - wait.queuedMs)),
               queueFence: new AbortController(),

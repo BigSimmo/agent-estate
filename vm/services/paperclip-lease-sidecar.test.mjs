@@ -2174,3 +2174,44 @@ test('settle-orphan-run refuses a run with a lease or adoptable record, during E
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('legacy boot stays pending across a restart even if a run registers first', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-boot-pending-'));
+  const stateFile = join(dir, 'leases.json');
+  const upstream = createServer((req, res) => { res.statusCode = 503; res.end('[]'); });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const options = { stateFile, remoteRunsOnly: false, companyId: 'example',
+    paperclipHost: '127.0.0.1', paperclipPort: upstream.address().port,
+    verifyRunToken: async () => ({ agentId: 'codex' }) };
+  try {
+    await runSidecar(options, async (call) => {
+      const res = await call('POST', '/remote-runs', { token: 'run-token', body: { runId: 'early-run', env: {} } });
+      assert.equal(res.status, 503);
+      assert.equal(res.json.error, 'boot_reconciliation_pending');
+    });
+    await runSidecar(options, async (call) => {
+      assert.equal((await drain(call)).json.bootReconciliationPending, true);
+    });
+  } finally {
+    await new Promise((resolve) => upstream.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [name, token, runId, timeoutMs] of [
+  ['a blank runId', 'blank', '  ', undefined],
+  ['a sub-millisecond timeout', 'tiny', 'tiny-run', 1e-9],
+]) test(`${name} never leaves lease state that startup refuses`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-writer-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withSidecar({ stateFile, verifyRunToken: async () => ({ agentId: 'codex' }),
+      nowFn: () => 1_700_000_000_000 }, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      await call('POST', '/remote-runs', { token, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` }, timeoutMs } });
+      const claimed = (await poll(call, 'pc-key')).json;
+      if (runId.trim()) assert.equal(claimed.lease?.runId, runId);
+    });
+    assert.doesNotThrow(() => new LeaseStore(stateFile).runLedger?.db.close());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
