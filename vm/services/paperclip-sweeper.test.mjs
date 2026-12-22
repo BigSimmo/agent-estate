@@ -418,7 +418,7 @@ test('task hygiene reports IDs only and makes no task writes', async (t) => {
   assert.deepEqual(writes(), []);
 
   requests.length = 0;
-  const disabled = await sweepOnce({ ...input, taskHygieneCheck: false });
+  const disabled = await sweepOnce({ ...input, taskHygieneCheck: false, queuedHoldRelease: 'off' });
   assert.equal(disabled.taskHygiene, undefined);
   assert.ok(!requests.some(([, route]) => route.endsWith('?status=done')));
   assert.deepEqual(writes(), []);
@@ -2297,7 +2297,7 @@ async function queuedSweep(t, { issue = qhIssue, runs = [qhRun()], comments = [b
   const issues = [issue, ...extraIssues];
   let reads = 0;
   const routes = {
-    '/api/companies/company/issues': issues,
+    '/api/companies/company/issues': ({ url }) => issues.filter((i) => (i.status === 'done') === url.endsWith('?status=done')),
     '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
     '/api/companies/company/heartbeat-runs': [],
   };
@@ -2329,11 +2329,10 @@ test('queued hold: releases a never-started queued run after a later board TAKEN
   assert.match(writes()[2][2].body, /run-q1/);
 });
 
-test('queued hold: holds without a marker, with an agent marker, or a marker older than the run', async (t) => {
+test('queued hold: holds without a marker or with only an agent marker', async (t) => {
   const cases = [
     ['no_board_takeover_marker', [{ ...boardNote, body: 'just a note' }]],
     ['no_board_takeover_marker', [{ ...boardNote, authorUserId: null, authorAgentId: 'a2' }]],
-    ['no_board_takeover_marker', [{ ...boardNote, createdAt: '2026-12-12T03:59:00Z' }]],
   ];
   for (const [reason, comments] of cases) {
     const { options, writes } = await queuedSweep(t, { comments });
@@ -2342,6 +2341,217 @@ test('queued hold: holds without a marker, with an agent marker, or a marker old
     assert.deepEqual(report.queuedHolds.released, []);
     assert.deepEqual(writes(), []);
   }
+});
+
+test('queued hold: releases an in-progress task taken over by the board', async (t) => {
+  const { options, qWrites } = await queuedSweep(t, { issue: { ...qhIssue, status: 'in_progress' } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }]);
+  assert.deepEqual(qWrites()[1], ['PATCH', '/api/issues/Q1', { assigneeAgentId: null }]);
+});
+
+test('queued hold: cancels a capacity run on a done issue without changing the issue', async (t) => {
+  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, status: 'done', completedAt: '2026-12-11T12:00:00Z' }, comments: [] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }]);
+  assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']]);
+});
+
+const olderBoardNote = { ...boardNote, createdAt: '2026-12-12T03:59:00Z' };
+
+test('queued hold: accepts an earlier board takeover and ignores subsequent agent comments', async (t) => {
+  const agentNote = { ...boardNote, authorUserId: null, authorAgentId: 'a1', body: 'I will run this now' };
+  const { options } = await queuedSweep(t, { comments: [agentNote, olderBoardNote] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }]);
+});
+
+test('queued hold: a newer board hand-back prevents release even before the run was queued', async (t) => {
+  const handBack = { ...boardNote, id: 'c2', createdAt: '2026-12-12T03:59:30Z', body: 'Antigravity, please run this now.' };
+  const { options, writes } = await queuedSweep(t, { comments: [handBack, olderBoardNote] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'board_hand_back' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: unclear board follow-up is held and reported', async (t) => {
+  const unclear = { ...boardNote, id: 'c2', body: 'What about the original plan?' };
+  const { options, writes } = await queuedSweep(t, { comments: [olderBoardNote, unclear] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'board_followup_unclear' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: a plain board status note after the takeover does not block the release', async (t) => {
+  for (const body of ['Progress: two of three files are finished.', 'Status - PR 12 opened, checks are green.',
+    "I'm still working on this in-thread.", '[PROOF] command="node --test" exit_code=0',
+    'Released a stale execution lock (sweeper): run r-1 is failed, ended 30+ minutes ago, ' +
+      'with no live run or worker lease on this issue. Assignee and status are unchanged.']) {
+    const { options } = await queuedSweep(t, { comments: [olderBoardNote, { ...boardNote, id: 'c2', body }] });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }], body);
+  }
+});
+
+test('queued hold: a board note that could redirect the work still holds the release', async (t) => {
+  for (const body of ['Looks good.', 'Progress: finished my part, Codex next.', 'Status: done here, please pick this up.',
+    'Update: I can\u2019t finish this.', 'Progress: is this still wanted?', 'Status: leave the queued run alone.', 'Progress: passed to Sam.', 'Update: ready for the agent.',
+    "I'm still working on this\nAntigravity to do the rest", 'Progress: first half finished, over to @antigravity',
+    '[PROOF] command="node --test" exit_code=0\nResume the agent now.', '']) {
+    const { options, writes } = await queuedSweep(t, { comments: [olderBoardNote, { ...boardNote, id: 'c2', body }] });
+    const report = await sweepOnce(options);
+    assert.equal(report.queuedHolds.released.length, 0, body);
+    assert.equal(report.queuedHolds.held.length, 1, body);
+    assert.deepEqual(writes(), [], body);
+  }
+});
+
+const runReadsOf = (requests) => requests.filter(([, route]) => /^\/api\/issues\/[^/]+\/runs$/.test(route)).map(([, route]) => route.split('/')[3]);
+const doneIssue = (n, minutesAgo = n) => ({ ...qhIssue, id: `D${n}`, status: 'done',
+  completedAt: new Date(at('05:20:00') - minutesAgo * 60_000).toISOString() });
+
+test('queued hold: done tasks never crowd out open ones and add at most 10 run reads', async (t) => {
+  const done = Array.from({ length: 320 }, (_, n) => doneIssue(n));
+  const { options, requests } = await queuedSweep(t, { extraIssues: done, extraRoutes: {
+    // An old completed task is still checked when the run feed already shows a queued run on it.
+    '/api/companies/company/heartbeat-runs': done.slice(300).map((i) => qhRun({ runId: `feed-${i.id}`, issueId: i.id })),
+  } });
+  const report = await sweepOnce({ ...options, dryRun: true });
+  const reads = runReadsOf(requests);
+  assert.ok(reads.includes('Q1'), 'the open task is read');
+  assert.equal(reads.filter((id) => id.startsWith('D')).length, 10);
+  assert.ok(reads.filter((id) => id.startsWith('D')).every((id) => Number(id.slice(1)) >= 300), 'known queued runs come first');
+  assert.equal(report.queuedHolds.held[0].issueId, 'Q1', 'open tasks are handled first');
+});
+
+test('queued hold: a task finished over a day ago is not read unless the run feed shows a queued run', async (t) => {
+  const { options, requests } = await queuedSweep(t, { extraIssues: [doneIssue(1), doneIssue(2, 25 * 60), { ...doneIssue(3), completedAt: null }] });
+  await sweepOnce({ ...options, dryRun: true });
+  assert.deepEqual(runReadsOf(requests).filter((id) => id.startsWith('D')), ['D1']);
+});
+
+test('queued hold: in-progress tasks add at most 10 run reads and locked tasks add none', async (t) => {
+  const busy = Array.from({ length: 30 }, (_, n) => ({ ...qhIssue, id: `P${n}`, status: 'in_progress', updatedAt: '2026-12-12T05:19:00Z' }));
+  const locked = Array.from({ length: 5 }, (_, n) => ({ ...qhIssue, id: `L${n}`, checkoutRunId: 'lock' }));
+  const { options, requests } = await queuedSweep(t, { extraIssues: [...busy, ...locked] });
+  await sweepOnce({ ...options, dryRun: true });
+  const reads = runReadsOf(requests);
+  assert.equal(reads.filter((id) => id.startsWith('P')).length, 10);
+  assert.equal(reads.filter((id) => id.startsWith('L')).length, 0);
+});
+
+test('queued hold: issue and board notes are re-read before every cancel, not only the first', async (t) => {
+  let cancelled = false;
+  const second = qhRun({ runId: 'run-q2' });
+  for (const change of ['reopened', 'hand_back']) {
+    cancelled = false;
+    const done = change === 'reopened';
+    const issue = { ...qhIssue, ...(done && { status: 'done', completedAt: '2026-12-11T12:00:00Z' }) };
+    const { options, writes } = await queuedSweep(t, { issue,
+      cancel: () => { cancelled = true; return { id: 'run-q1', status: 'cancelled' }; },
+      extraRoutes: {
+        '/api/issues/Q1': () => cancelled && done ? { ...issue, status: 'todo' } : issue,
+        '/api/issues/Q1/comments': () => cancelled ? [boardNote, { ...boardNote, id: 'c2', body: 'Please run this now.' }] : [boardNote],
+        '/api/issues/Q1/runs': () => cancelled ? [qhRun({ status: 'cancelled' }), second] : [qhRun(), second],
+      },
+    });
+    const report = await sweepOnce(options);
+    assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']], change);
+    assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: done ? 'issue_changed' : 'board_hand_back' }]);
+    assert.ok(report.pendingReconciliation.some((p) => p.reason === 'partial_cancel'));
+  }
+});
+
+test('queued hold: rechecks board comments before cancelling', async (t) => {
+  let reads = 0;
+  const handBack = { ...boardNote, id: 'c2', body: 'Please run this now.' };
+  const { options, writes } = await queuedSweep(t, { extraRoutes: {
+    '/api/issues/Q1/comments': () => ++reads === 1 ? [olderBoardNote] : [olderBoardNote, handBack],
+  } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'board_hand_back' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: a failed fresh comment read blocks writes and is shared with retry cap', async (t) => {
+  let reads = 0;
+  const { options, writes } = await queuedSweep(t, { extraRoutes: {
+    '/api/issues/Q1/comments': () => ++reads === 1 ? [boardNote] : { statusCode: 503 },
+  } });
+  const report = await sweepOnce({ ...options, retryCap: 'apply' });
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'comments_unavailable' }]);
+  assert.equal(report.retryCap.cacheHits, 1);
+  // Two queued-hold reads, then the close-request pass retries the failed response once.
+  assert.equal(reads, 3);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: a fresh comment with unknown authorship prevents cancellation', async (t) => {
+  let reads = 0;
+  const { options, writes } = await queuedSweep(t, { extraRoutes: {
+    '/api/issues/Q1/comments': () => ++reads === 1 ? [boardNote] : [boardNote, { body: 'Please run this now.' }],
+  } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'comments_unavailable' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: partial or unreadable run history prevents cancellation', async (t) => {
+  for (const [initial, fresh, reason] of [
+    [{ runs: [qhRun()], hasMore: true }, null, 'runs_unavailable'],
+    [[null, qhRun()], null, 'runs_unavailable'],
+    [[qhRun({ startedAt: undefined })], null, 'run_started_or_other_hold'],
+    [[qhRun()], [qhRun({ startedAt: undefined })], 'run_state_changed'],
+    [[qhRun()], { statusCode: 503 }, 'run_state_changed'],
+  ]) {
+    let reads = 0;
+    const { options, writes } = await queuedSweep(t, { extraRoutes: {
+      '/api/issues/Q1/runs': () => ++reads === 1 ? initial : (fresh ?? initial),
+    } });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason }]);
+    assert.deepEqual(writes(), []);
+  }
+});
+
+test('queued hold: diagnoses a non-capacity cause', async (t) => {
+  const { options, writes } = await queuedSweep(t, { runs: [qhRun({ execution: { cause: 'other' } })] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'queued_cause_not_agent_at_capacity' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: diagnoses an execution lock', async (t) => {
+  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, checkoutRunId: 'lock' }, extraRoutes: {
+    '/api/companies/company/heartbeat-runs': [qhRun({ issueId: 'Q1' })],
+  } });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'execution_locked' }]);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: a queued row with a start time is never cancelled', async (t) => {
+  const { options, writes } = await queuedSweep(t, { runs: [qhRun({ startedAt: '2026-12-12T04:05:00Z' })] });
+  const report = await sweepOnce(options);
+  assert.deepEqual(report.queuedHolds.released, []);
+  assert.deepEqual(writes(), []);
+});
+
+test('queued hold: journal records are short and contain only ids and reason codes', async () => {
+  const { logQueuedHolds } = await import('./paperclip-sweeper.mjs');
+  const lines = [];
+  logQueuedHolds({
+    held: Array.from({ length: 50 }, () => ({ issueId: 'Q1', reason: 'execution_locked', title: 'private text' })),
+    released: [{ issueId: 'Q2', runIds: ['run-q2'] }],
+    failures: [{ issueId: 'Q3', reason: 'cancel HTTP 403' }],
+    error: 'private error detail',
+  }, (line) => lines.push(line));
+  assert.equal(lines.length, 53);
+  assert.ok(lines.every((line) => line.startsWith('[paperclip-sweeper] queuedHolds ') && line.length < 200));
+  assert.match(lines[0], /Q1.*execution_locked/);
+  assert.ok(lines.some((line) => /Q2.*run-q2.*released/.test(line)));
+  assert.ok(lines.some((line) => /Q3.*cancel HTTP 403/.test(line)));
+  assert.ok(lines.every((line) => !line.includes('private')));
 });
 
 test('queued hold: a run that started or changed between snapshot and write is held with no writes', async (t) => {
@@ -2353,6 +2563,22 @@ test('queued hold: a run that started or changed between snapshot and write is h
   const r2 = await sweepOnce(already.options);
   assert.deepEqual(r2.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_started_or_other_hold' }]);
   assert.deepEqual(already.writes(), []);
+});
+
+test('queued hold: leaves a second run alone if it starts during the first cancellation', async (t) => {
+  let cancelled = false;
+  const second = qhRun({ runId: 'run-q2' });
+  const { options, writes } = await queuedSweep(t, {
+    cancel: () => { cancelled = true; return { id: 'run-q1', status: 'cancelled' }; },
+    extraRoutes: {
+      '/api/issues/Q1/runs': () => cancelled
+        ? [qhRun({ status: 'cancelled' }), { ...second, status: 'running', startedAt: '2026-12-12T04:20:00Z' }]
+        : [qhRun(), second],
+    },
+  });
+  const report = await sweepOnce(options);
+  assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']]);
+  assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'run_state_changed' }]);
 });
 
 test('queued hold: switch off, ESTOP and a missing key make no writes; the report still lists the agent', async (t) => {

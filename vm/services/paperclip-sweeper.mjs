@@ -768,26 +768,33 @@ function runEndedMs(run) {
 // Queued-run holds (19 Dec 2026). A task assigned to an agent that is at its concurrency cap gets a heartbeat
 // run in status `queued` (cause agent_at_capacity) that has never started. While it exists, Paperclip refuses
 // any assignee change with 409 MCP_ACTIVE_EXECUTION, although the issue carries no lock fields, so the
-// stale-lock pass above never sees it. When a board user has said in-thread that the task was taken over
-// (TAKEN IN-THREAD, posted after the run was queued), cancel that never-started run (board-only route) and
-// unassign the issue. Only never-started queued runs are touched. Results: report.queuedHolds.
+// stale-lock pass above never sees it. A board takeover can precede the queued run. For open tasks,
+// cancel the hold and unassign only while the takeover still stands. Done tasks only need cancellation.
+// Results: report.queuedHolds.
 export const QUEUED_HOLD_MAX_RELEASES_PER_PASS = 10;
-export const QUEUED_HOLD_MARKER = /TAKEN IN-THREAD/i;
+export const QUEUED_HOLD_MARKER = /^\s*TAKEN IN-THREAD\b/i;
+const BOARD_HAND_BACK = /\b(?:hand(?:ed|ing)? (?:it |this |the task )?back|reassign(?:ed|ing)?|reopen(?:ed|ing)? for|please (?:run|resume|continue|start|take over)|you (?:can|should) (?:run|resume|continue|start|take over))\b/i;
 export const QUEUED_HOLD_BACKLOG_COUNT = 10;
 export const QUEUED_HOLD_BACKLOG_AGE_MIN = 60;
 const QUEUED_HOLD_MAX_ISSUES_SCANNED = 300;
+// Run reads added on top of the todo/backlog scan: at most this many in-progress and this many done tasks.
+const QUEUED_HOLD_MAX_EXTRA_READS = 10;
+const QUEUED_HOLD_DONE_WINDOW_MS = DAY_MS;
+const QUEUED_HOLD_RECEIPT = /^Released a queued-run hold \(sweeper\): cancelled never-started queued run [\w-]+(?:, [\w-]+)* after a board note that the task was taken over in-thread\. The assignee was cleared; status is unchanged\.$/;
+const STALE_LOCK_RECEIPT = /^Released a stale execution lock \(sweeper\): [^\n]+ with no live run or worker lease on this issue\. Assignee and status are unchanged\.$/;
+// A later board note is harmless only if it opens as a plain status note and nothing in it could direct the
+// work: no question, mention, agent name or instruction word. Anything else holds the release.
+const BOARD_STATUS_NOTE = /^\s*(?:\[PROOF\]|(?:progress|status|update|evidence|fyi)\s*[:\u2013-]|(?:I am|I['\u2019]m) still (?:on|working on) )/i;
+const BOARD_DIRECTION = /[?@]|n['\u2019]t\b|\b(?:please|kindly|can|cannot|could|should|must|will|need(?:s|ed)?|let|you|your|not|no|agents?|codex|claude|hermes|antigravity|openclaw|grok\w*|dot|duet|back|again|over|next|instead|someone|anyone|(?:re)?assign\w*|(?:re)?open\w* (?:it|this|the task)|resum\w*|continu\w*|retry\w*|(?:re)?start\w*|(?:re)?run\w*|take\w*|pick\w*|pass(?:ed|ing)? (?:it|this|to|on|over)|if|would|may|might|want\w*|ready|giv\w*|gave|return\w*|transfer\w*|delegat\w*|send\w*|sent|ask\w*|tell\w*|until|after|unless|block\w*|revert\w*|proceed\w*|go ahead|finish (?:it|this)|hand\w*|free\w*|releas\w*|cancel\w*|stop\w*|paus\w*|wait\w*|hold\w*|undo\w*|abandon\w*|drop\w*|leav\w*|keep\w*|queue\w*)\b/i;
+const isHarmlessBoardNote = (body) => QUEUED_HOLD_RECEIPT.test(body) || STALE_LOCK_RECEIPT.test(body) ||
+  (BOARD_STATUS_NOTE.test(body) && !BOARD_DIRECTION.test(body));
 
 export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
   const raw = options.queuedHoldRelease ?? env.PAPERCLIP_QUEUED_HOLD_RELEASE ?? 'on';
   return !['off', '0', 'false', 'no'].includes(String(raw).trim().toLowerCase());
 }
 
-const runListOf = (res) => {
-  const body = res?.json;
-  const list = Array.isArray(body) ? body : Array.isArray(body?.runs) ? body.runs : null;
-  return res?.statusCode === 200 ? list : null;
-};
-const isNeverStartedQueued = (run) => run?.status === 'queued' && !run.startedAt;
+const isNeverStartedQueued = (run) => run?.status === 'queued' && run.startedAt === null;
 const isAtCapacityRun = (run) => isNeverStartedQueued(run) && run.execution?.cause === 'agent_at_capacity';
 
 // Read-only per-agent summary. Ids and numbers only, never titles.
@@ -820,11 +827,40 @@ function onlyQueuedHolds(runs) {
   return live.length > 0 && live.every(isNeverStartedQueued) ? live : null;
 }
 
-// A board user's (not an agent's) undeleted comment containing the marker, created after `sinceMs`.
-function boardTakeoverMarker(comments, sinceMs) {
-  const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
-  return list.some((c) => !c?.deletedAt && c?.authorUserId && !c?.authorAgentId && typeof c.body === 'string' &&
-    QUEUED_HOLD_MARKER.test(c.body) && Date.parse(c.createdAt) > sinceMs);
+function boardTakeoverHold(response) {
+  const comments = completeProofList(response, 'comments');
+  if (!comments || comments.some(c => !c || typeof c !== 'object' || Array.isArray(c))) {
+    return 'comments_unavailable';
+  }
+  const board = comments.filter(c => !c.deletedAt && c.authorType !== 'system' && !c.authorAgentId && !c.derivedAuthorAgentId);
+  if (board.some(c => typeof c.authorUserId !== 'string' || !c.authorUserId.trim())) {
+    return 'comments_unavailable';
+  }
+  if (board.some(c => !Number.isFinite(Date.parse(c.createdAt)) || typeof c.body !== 'string')) {
+    return 'board_followup_unclear';
+  }
+  const markers = board.filter(c => QUEUED_HOLD_MARKER.test(c.body));
+  if (!markers.length) return 'no_board_takeover_marker';
+  const latestMarker = Math.max(...markers.map(c => Date.parse(c.createdAt)));
+  for (const comment of board) {
+    if (Date.parse(comment.createdAt) < latestMarker) continue;
+    if (BOARD_HAND_BACK.test(comment.body)) return 'board_hand_back';
+  }
+  // A board comment that cannot be ordered before the takeover might change who owns the work.
+  // Ignore the sweeper's own receipts (posted with the board credential) and plain status notes.
+  const followup = board.some(c => Date.parse(c.createdAt) >= latestMarker &&
+    !QUEUED_HOLD_MARKER.test(c.body) && !isHarmlessBoardNote(c.body));
+  return followup ? 'board_followup_unclear' : null;
+}
+
+export function logQueuedHolds(holds, log = console.log) {
+  if (!holds) return;
+  const line = (entry) => log(`[paperclip-sweeper] queuedHolds ${JSON.stringify(entry)}`);
+  for (const { issueId, reason } of [...holds.held, ...holds.failures]) line({ issueId, reason });
+  for (const { issueId, runIds } of holds.released) {
+    for (const runId of runIds) line({ issueId, runId, reason: 'released' });
+  }
+  if (holds.error) line({ reason: 'pass_failed' });
 }
 
 // Bounded-parallel map: at most `limit` calls in flight, results in input order. Reads only; writes stay serial.
@@ -846,24 +882,42 @@ export async function mapLimit(items, limit, fn) {
 // Most recent done issues checked for [PROOF] comments per pass; the rest are counted, not read.
 export const HYGIENE_MAX_DONE_COMMENT_CHECKS = 150;
 
-export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
+export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null,
+  doneIssues = [], queuedIds = new Set() }) {
   const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
   try {
     const cap = Number.isInteger(options.queuedHoldMaxReleases) && options.queuedHoldMaxReleases >= 0
       ? options.queuedHoldMaxReleases : QUEUED_HOLD_MAX_RELEASES_PER_PASS;
     const held = (issue, reason) => qh.held.push({ issueId: issue.id, reason });
-    const open = issues.filter((i) => ['todo', 'backlog'].includes(i.status) && i.assigneeAgentId && !executionLocked(i))
-      .slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
+    // Tasks whose queued run the company run feed already shows come first within each small cap.
+    const knownFirst = (a, b) => Number(queuedIds.has(b.id)) - Number(queuedIds.has(a.id));
+    const owned = issues.filter((i) => i.assigneeAgentId);
+    // A locked task cannot be released, so it is reported when known to be queued but never read.
+    for (const i of owned) {
+      if (['todo', 'backlog', 'in_progress'].includes(i.status) && executionLocked(i) && queuedIds.has(i.id)) held(i, 'execution_locked');
+    }
+    const free = owned.filter((i) => !executionLocked(i));
+    const recentDone = doneIssues.filter((i) => i.status === 'done' && !executionLocked(i) &&
+      (queuedIds.has(i.id) || nowMs - Date.parse(i.completedAt) <= QUEUED_HOLD_DONE_WINDOW_MS));
+    const scanned = [
+      ...free.filter((i) => ['todo', 'backlog'].includes(i.status)).slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED),
+      ...free.filter((i) => i.status === 'in_progress').sort(knownFirst).slice(0, QUEUED_HOLD_MAX_EXTRA_READS),
+      ...recentDone.sort((a, b) => knownFirst(a, b) || (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0))
+        .slice(0, QUEUED_HOLD_MAX_EXTRA_READS),
+    ];
     const candidates = [];
     const allQueued = [];
-    const runResponses = await mapLimit(open, READ_CONCURRENCY,
+    const runResponses = await mapLimit(scanned, READ_CONCURRENCY,
       (issue) => call('GET', `/api/issues/${encodeURIComponent(issue.id)}/runs`).catch(() => null));
-    for (const [index, issue] of open.entries()) {
-      const runs = runListOf(runResponses[index]);
-      if (!runs) continue;
+    for (const [index, issue] of scanned.entries()) {
+      const runs = completeProofList(runResponses[index], 'runs');
+      if (!runs || runs.some(run => typeof run?.status !== 'string')) {
+        held(issue, 'runs_unavailable');
+        continue;
+      }
       const atCap = runs.filter(isAtCapacityRun);
       allQueued.push(...atCap);
-      if (atCap.length) candidates.push({ issue, runs });
+      if (runs.some(run => run.status === 'queued')) candidates.push({ issue, runs });
     }
     qh.report = queuedHoldReport(allQueued, nowMs);
     if (!qh.enabled) return;
@@ -876,45 +930,64 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
       const holds = onlyQueuedHolds(runs);
       if (!holds) { held(issue, 'run_started_or_other_hold'); continue; }
-      const sinceMs = Math.max(...holds.map((r) => Date.parse(r.createdAt)));
-      if (!Number.isFinite(sinceMs)) { held(issue, 'run_age_unknown'); continue; }
+      if (!holds.every(isAtCapacityRun)) { held(issue, 'queued_cause_not_agent_at_capacity'); continue; }
       const route = `/api/issues/${encodeURIComponent(issue.id)}`;
-      const cRes = await call('GET', `${route}/comments`).catch(() => null);
-      if (cRes && commentCache) commentCache.set(issue.id, cRes);
-      if (cRes?.statusCode !== 200) { held(issue, 'comments_unavailable'); continue; }
-      if (!boardTakeoverMarker(cRes.json, sinceMs)) { held(issue, 'no_board_takeover_marker'); continue; }
+      const done = issue.status === 'done';
+      const readBoardHold = async () => {
+        if (done) return null;
+        const response = await call('GET', `${route}/comments`).catch(() => null);
+        commentCache?.set(issue.id, response);
+        return boardTakeoverHold(response);
+      };
+      const boardHold = await readBoardHold();
+      if (boardHold) { held(issue, boardHold); continue; }
       if (dryRun) { held(issue, 'dry_run'); continue; }
       if (attempted >= cap) { held(issue, 'release_cap_reached'); continue; }
       const fail = (reason) => qh.failures.push({ issueId: issue.id, reason });
       if (!writerKey) { fail('writer credential required'); continue; }
       if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
-      // Re-read the issue and its runs just before writing.
-      const reread = await call('GET', route).catch(() => null);
-      const fresh = reread?.json?.issue ?? reread?.json;
-      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
-      if (!['todo', 'backlog'].includes(fresh.status) || fresh.assigneeAgentId !== issue.assigneeAgentId || executionLocked(fresh)) {
-        held(issue, 'issue_changed'); continue;
+      const remaining = new Set(holds.map(r => r.runId ?? r.id));
+      if (remaining.size !== holds.length || [...remaining].some(id => typeof id !== 'string' || !id)) {
+        held(issue, 'run_id_unavailable'); continue;
       }
-      const freshRuns = runListOf(await call('GET', `${route}/runs`).catch(() => null));
-      const freshHolds = freshRuns && onlyQueuedHolds(freshRuns);
-      const ids = holds.map((r) => r.runId ?? r.id).sort().join(',');
-      if (!freshHolds || freshHolds.map((r) => r.runId ?? r.id).sort().join(',') !== ids) { held(issue, 'run_state_changed'); continue; }
-      attempted += 1;
-      let cancelled = [];
-      let ok = true;
-      for (const run of freshHolds) {
-        const runId = run.runId ?? run.id;
+      const cancelled = [];
+      for (const runId of remaining) {
+        // Re-read board intent, issue and runs (last) before every cancel.
+        const freshBoardHold = await readBoardHold();
+        if (freshBoardHold) { held(issue, freshBoardHold); break; }
+        const reread = await call('GET', route).catch(() => null);
+        const fresh = reread?.json?.issue ?? reread?.json;
+        if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); break; }
+        if (fresh.status !== issue.status || fresh.assigneeAgentId !== issue.assigneeAgentId ||
+            fresh.assigneeUserId !== issue.assigneeUserId || executionLocked(fresh) || trackingOnly(fresh)) {
+          held(issue, 'issue_changed'); break;
+        }
+        const current = completeProofList(await call('GET', `${route}/runs`).catch(() => null), 'runs');
+        const live = current && onlyQueuedHolds(current);
+        if (!live || live.length !== remaining.size || new Set(live.map(r => r.runId ?? r.id)).size !== remaining.size ||
+            !live.every(r => isAtCapacityRun(r) && remaining.has(r.runId ?? r.id))) {
+          held(issue, 'run_state_changed'); break;
+        }
+        if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; break; }
+        if (!cancelled.length) attempted += 1;
         const res = await call('POST', `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`).catch(() => null);
         if (!res || res.statusCode < 200 || res.statusCode >= 300) {
           fail(res ? `cancel HTTP ${res.statusCode}` : 'cancel request failed');
           if (res?.statusCode === 401 || res?.statusCode === 403) stopped = true;
-          ok = false; break;
+          break;
         }
         cancelled.push(runId);
+        remaining.delete(runId);
       }
-      if (!ok) {
+      if (remaining.size) {
         if (cancelled.length) report.pendingReconciliation.push({ issueId: issue.id, action: 'queued_hold_release',
-          runId: cancelled.join(','), reason: 'partial_cancel', nextStep: 'Some queued runs were cancelled but the assignee was not cleared.' });
+          runId: cancelled.join(','), reason: 'partial_cancel', nextStep: done
+            ? 'Some queued runs remain on the completed issue.'
+            : 'Some queued runs were cancelled but the assignee was not cleared.' });
+        continue;
+      }
+      if (done) {
+        qh.released.push({ issueId: issue.id, runIds: cancelled });
         continue;
       }
       const patched = await call('PATCH', route, { assigneeAgentId: null }).catch(() => null);
@@ -1051,7 +1124,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       let result = await patch();
       const cancelledRuns = [];
       if (result?.statusCode === 409) {
-        const runs = runListOf(await call('GET', `${route}/runs`).catch(() => null));
+        const runs = completeProofList(await call('GET', `${route}/runs`).catch(() => null), 'runs');
         if (!runs) { fail(issue, 'runs_unavailable_after_409'); continue; }
         let cancelOk = true;
         const liveIds = runs.filter((r) => !STALE_LOCK_TERMINAL.has(r?.status)).map((r) => r?.runId ?? r?.id);
@@ -1169,8 +1242,7 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
     const startedAt = Date.now();
     let reads = 0;
     const results = await mapLimit(open, READ_CONCURRENCY, async (issue) => {
-      const cached = commentCache.get(issue.id);
-      if (cached) { rc.cacheHits++; return cached; }
+      if (commentCache.has(issue.id)) { rc.cacheHits++; return commentCache.get(issue.id); }
       if (Date.now() - startedAt >= cfg.budgetMs) { rc.timeBudgetHit = true; return null; }
       if (reads >= cfg.maxReads) { rc.readLimitHit = true; return null; }
       reads++;
@@ -1183,12 +1255,12 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
     let stopped = false;
     for (const [index, issue] of open.entries()) {
       if (stopped) break;
-      const res = results[index];
-      if (res?.statusCode !== 200 || !Array.isArray(res.json)) continue;
-      const events = retryCapEvents(issue, res.json, nowMs);
+      const comments = completeProofList(results[index], 'comments');
+      if (!comments || comments.some(c => !c || typeof c !== 'object' || Array.isArray(c))) continue;
+      const events = retryCapEvents(issue, comments, nowMs);
       if (events.length < RETRY_CAP_COUNT) continue;
       const label = issue.identifier || issue.id;
-      if (retryCapHasMarker(res.json)) continue;
+      if (retryCapHasMarker(comments)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
@@ -2433,9 +2505,14 @@ export async function sweepOnce(options = {}) {
     report.staleLocks.error = String(error?.message || error).slice(0, 200);
   }
 
-  // Comments read earlier in this sweep, reused by the retry-cap pass so the same issue is not read twice.
+  // The memoized done list is the one the hygiene pass reads anyway.
+  const doneIssues = queuedHoldReleaseEnabled(options) ? await readIssues('done').catch(() => null) : [];
+  const queuedIds = new Set([...runHistoryByIssue].filter(([, runs]) => runs.some(isNeverStartedQueued)).map(([id]) => id));
+  // The retry-cap pass reuses the latest comment response from the queued-hold pass.
   const commentCache = new Map();
-  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache,
+    doneIssues: doneIssues ?? [], queuedIds });
+  if (!doneIssues) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
 
@@ -3588,7 +3665,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     let withheld = false;
     return sweepOnce(sweepOptions)
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence })}`))
+      .then((r) => {
+        logQueuedHolds(r.queuedHolds);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence })}`);
+      })
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);

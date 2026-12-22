@@ -26,7 +26,7 @@ Start the line at the left edge of a PR comment.
 | Before your first push | `CLAIM: codex \| project: AI System` |
 | You need longer than 4 hours | Post the same line again, or add ` \| hours: 8` (12 at most) |
 | You have stopped pushing | `RELEASE: codex \| project: AI System` |
-| Another project should take it over | `OWNER: codex \| project: Ward Flow` |
+| Another project should take it over | `OWNER: codex \| project: AI System` |
 | It must not merge yet | `HOLD: codex \| waiting for the server restart` |
 | Your own hold is over | `UNHOLD: codex \| server restarted` |
 | Only Josh can decide | `NEEDS-JOSH: codex \| is it all right to go live?` |
