@@ -55,10 +55,13 @@ run() { systemd-run --quiet --pipe --wait --collect -p User=paperclip-auto -p En
   -p EnvironmentFile=/etc/paperclip/notify.env -p EnvironmentFile=/etc/paperclip/alert-routes.env \
   /usr/bin/node /opt/paperclip/services/$NAME.mjs "$1"; }
 
+# Removes only this script's own test drop-in.
+unblock() { rm -f "$DROP/blocked.conf" "$DROP/blocked.env"; rmdir "$DROP" 2>/dev/null || true; }
+
 undo() {
   systemctl disable --now $NAME.timer 2>/dev/null || true
   systemctl stop $NAME.service 2>/dev/null || true
-  rm -rf "$DROP"
+  unblock
   # Remove only files this script added and nothing has changed since.
   if [ -f "$BK/added" ]; then
     while read -r want f dir; do [ -n "$want" ] || continue
@@ -122,7 +125,7 @@ case "${1:-}" in
   verify) verify ;;
   # EnvironmentFile beats Environment=, so the wrong chat has to come from a later file.
   block-telegram) mkdir -p "$DROP"; echo 'PAPERCLIP_NOTIFY_TELEGRAM_CHAT=1' > "$DROP/blocked.env"; printf '[Service]\nEnvironmentFile=/etc/systemd/system/%s.service.d/blocked.env\n' $NAME > "$DROP/blocked.conf"; systemctl daemon-reload; echo blocked ;;
-  unblock-telegram) rm -rf "$DROP"; systemctl daemon-reload; echo unblocked ;;
+  unblock-telegram) unblock; systemctl daemon-reload; echo unblocked ;;
   loud-test) run --loud-test ;;
   undo) undo ;;
   *) echo "usage: check|install|verify|loud-test|block-telegram|unblock-telegram|undo" >&2; exit 2 ;;
