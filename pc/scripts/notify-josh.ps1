@@ -388,6 +388,31 @@ if ($title) {
   $text = (@("[PC] $title") + $preview) -join [Environment]::NewLine
 }
 if ($text.Length -gt 3500) { $text = $text.Substring(0, 3500) }
+function Test-AlertIdExists([string]$alertsDir, [string]$id) {
+  if (-not $id) { return $false }
+  foreach ($folder in 'new', 'taken', 'done', 'failed', 'local-claim', 'failed-local-sent', 'failed-local') {
+    if (Test-Path -LiteralPath (Join-Path $alertsDir "$folder\$id.txt") -PathType Leaf) { return $true }
+  }
+  return $false
+}
+
+$duplicateAlert = Test-AlertIdExists $alerts $AlertId
+if ($duplicateAlert) {
+  Log ("dedup: skipped already-recorded AlertId {0}" -f $AlertId)
+  if ($Json) {
+    [ordered]@{
+      ok                   = $true
+      dry_run              = [bool]$DryRun
+      muted                = $false
+      duplicate_suppressed = $true
+      severity             = $severity
+      direct_bypass        = $false
+      file                 = "$AlertId.txt"
+    } | ConvertTo-Json -Compress
+  }
+  exit 0
+}
+
 if (-not $DryRun -and $severity -eq 'ESTOP') {
   Send-PhotonCriticalAlert -sev $severity -msgText $text -alertKey $AlertId
 }
@@ -444,11 +469,7 @@ if ($cloudStale) {
 # One retry after a failed queue write (2026-11-20 audit); each attempt is logged.
 foreach ($attempt in 1, 2) {
   try {
-    if ($AlertId) {
-      foreach ($folder in 'new', 'taken', 'done', 'failed', 'local-claim', 'failed-local-sent', 'failed-local') {
-        if (Test-Path -LiteralPath (Join-Path $alerts "$folder\$AlertId.txt") -PathType Leaf) { exit 0 }
-      }
-    }
+    if (Test-AlertIdExists $alerts $AlertId) { exit 0 }
     foreach ($s in 'new', 'taken', 'done', 'failed') { New-Item -ItemType Directory -Force (Join-Path $alerts $s) -ErrorAction Stop | Out-Null }
     $tmp = Join-Path $alerts "new\$name-$hex.tmp"; $final = Join-Path $alerts "new\$name.txt"
     [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
