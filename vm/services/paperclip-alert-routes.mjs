@@ -230,21 +230,27 @@ export async function runPass({
 
   // 2. What is wrong right now? 0 = fine.
   const levels = {};
+  // Two good checks in a row close a fault, so any failed or missing check starts the count again.
+  const notClear = (id) => { if (state.faults[id]) state.faults[id].clear = 0; };
   let diskReadFailed = false;
   for (const disk of disks) {
     let free = NaN;
     try { free = await freeGb(disk.path); } catch { /* reported below */ }
     if (Number.isFinite(free)) levels[disk.id] = diskLevel(disk, free, state.faults[disk.id]?.level ?? 0);
-    else diskReadFailed = true; // the disk's own warning keeps its last known state: unknown is never "fixed"
+    else { // the disk's own warning keeps its last known state: unknown is never "fixed"
+      diskReadFailed = true;
+      notClear(disk.id);
+    }
   }
   state.fails['disk-check'] = diskReadFailed ? (state.fails['disk-check'] ?? 0) + 1 : 0;
   for (const name of ['telegram', 'pushover', 'disk-check']) {
     if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
-    // One failure is not yet an alert, and it is not proof of a fix either.
+    else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
   }
   levels.stop = estop().active ? 1 : 0;
   levels.watcher = !address || (state.fails.watcher ?? 0) >= FAILS_BEFORE_ALERT ? 1 : 0;
+  if (state.fails.watcher) notClear('watcher');
 
   // 3. Update open faults.
   for (const [id, level] of Object.entries(levels)) {

@@ -61,6 +61,23 @@ test('Telegram down: Pushover carries it on the second failed pass, once, then o
   assert.ok(w.pings.every((p) => p === ''), 'one working route is enough for the watcher');
 });
 
+test('"fixed" needs two good checks in a row, for a route, a disk and the watcher', async () => {
+  const cases = [
+    [(w, ok) => { w.telegramUp = ok; }, FIXED.telegram],
+    [(w, ok) => { w.pingUp = ok; }, FIXED.watcher],
+    [(w, ok) => { w.data = ok ? 9 : null; }, FIXED['disk-check']],
+  ];
+  for (const [set, fixed] of cases) {
+    const w = rig();
+    let at = NOON;
+    const run = async (...results) => { for (const ok of results) { set(w, ok); at += 5 * MIN; await w.pass(at); } };
+    await run(true, false, false, false, true, false, true);
+    assert.ok(!w.take().some((m) => m.text === fixed), fixed);
+    await run(true, true);
+    assert.equal(w.take().filter((m) => m.text === fixed).length, 1, fixed);
+  }
+});
+
 test('both routes down: the outside watcher is told on the second failed pass', async () => {
   const w = rig({ telegramUp: false, pushoverUp: false });
   await w.pass(NOON);
