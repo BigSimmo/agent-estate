@@ -5,10 +5,13 @@ import { createHash } from 'node:crypto';
 export const CENSUS_KEY = 'schedule-census';
 export const CENSUS_JOB = 'cloud-schedule-census';
 const RAN = new Set(['worked', 'started', 'failed']);
+// Without either of these the census is mostly blind, so a missing one is a finding, not a coverage note.
+const CORE_SOURCES = ['GitHub', 'Claude'];
 const HEADINGS = [
   ['unlisted', 'Running but not in the automation list'],
   ['late', 'Missed its last scheduled run'],
   ['failed', 'Last run failed'],
+  ['switched off by GitHub', 'Switched off by GitHub because its repository was inactive'],
   ['schedule not understood', 'Schedule not understood, so lateness is unknown'],
 ];
 // Names come from other systems: keep them from breaking the page or carrying markup into an issue.
@@ -50,8 +53,11 @@ export function censusFindings(census) {
     section(title, census.jobs.filter((job) => job.problems?.includes(problem)).map((job) => `${plain(job.name)} (${plain(job.id)})`));
   }
   section('In the automation list but gone from its scheduler', census.vanished.map(plain));
-  section('Could not be read', census.sources.filter((source) => source.problem && !source.problem.startsWith('not read:'))
-    .map((source) => `${plain(source.name)}: ${plain(source.problem)}`));
+  section('Could not be read', [
+    ...census.sources.filter((source) => source.problem && (CORE_SOURCES.includes(source.name) || !source.problem.startsWith('not read:')))
+      .map((source) => `${plain(source.name)}: ${plain(source.problem)}`),
+    ...CORE_SOURCES.filter((name) => !census.sources.some((source) => source.name === name)).map((name) => `${name}: missing from the census`),
+  ]);
   return lines;
 }
 

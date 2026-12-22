@@ -7,7 +7,7 @@ import { runAutomationCheck } from './paperclip-automation-checker.mjs';
 const NOW = Date.parse('2026-12-22T12:00:00Z');
 const row = (id, extra = {}) => ({ id, name: id, schedule: '0 1 * * *', enabled: true, lastRunAt: '2026-12-22T11:30:00Z', lastResult: 'worked', problems: [], ...extra });
 const census = (jobs = [row('gha-r-a')], extra = {}) => ({ version: 1, readAt: '2026-12-22T11:00:00Z',
-  sources: [{ name: 'GitHub', jobs: jobs.length, problem: null }], vanished: [], jobs, ...extra });
+  sources: [{ name: 'GitHub', jobs: jobs.length, problem: null }, { name: 'Claude', jobs: 1, problem: null }], vanished: [], jobs, ...extra });
 const body = (payload, digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex')) =>
   `# Schedule census\n\n\`\`\`json\n${JSON.stringify({ digest, payload }, null, 1)}\n\`\`\`\n`;
 const job = (id, extra = {}) => ({ id, owner: 'nobody', host: 'github-actions', status: 'active', maxGapMinutes: 1800, ...extra });
@@ -81,9 +81,25 @@ test('the census is still checked when the PC-written directory cannot be read',
 });
 
 test('sources that were never connected are shown but do not alert; unreadable ones do', () => {
-  const sources = [{ name: 'Cloudflare', jobs: 0, problem: 'not read: needs permission' }];
+  const sources = [...census().sources, { name: 'Cloudflare', jobs: 0, problem: 'not read: needs permission' }];
   assert.deepEqual(censusFindings(census(undefined, { sources })), []);
   assert.match(censusFindings(census(undefined, { sources: [{ name: 'GitHub', jobs: 1, problem: 'repo-x: HTTP 403' }] })).join('\n'), /repo-x: HTTP 403/);
+});
+
+test('a missing GitHub or Claude list raises an alert, whether it is marked not read or left out', async () => {
+  const [github, claude] = census().sources;
+  const notRead = (name) => ({ name, jobs: 0, problem: 'not read: no list supplied' });
+  for (const [name, sources] of [['Claude', [github, notRead('Claude')]], ['Claude', [github]], ['GitHub', [claude, notRead('GitHub')]], ['GitHub', [claude]]]) {
+    const { state, writes, page } = await check({ text: body(census(undefined, { sources })) });
+    assert.equal(state[CENSUS_JOB], 'attention');
+    assert.match(writes.find((w) => w.method === 'POST').payload.description, new RegExp(`Could not be read[\\s\\S]*${name}: `));
+    assert.match(page, new RegExp(`${name}: `));
+  }
+});
+
+test('a workflow GitHub switched off by itself is an alert', () => {
+  const jobs = [row('gha-r-a', { enabled: false, problems: ['switched off by GitHub'] })];
+  assert.match(censusFindings(census(jobs)).join('\n'), /Switched off by GitHub[\s\S]*gha-r-a/);
 });
 
 test('names cannot carry markup into the page or an alert', () => {

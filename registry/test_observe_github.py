@@ -49,6 +49,13 @@ class ObserveGithub(unittest.TestCase):
         [never] = og.observe_repo("o/r", fake({"a.yml": WORKFLOW}))
         self.assertEqual((never["lastRunAt"], never["lastResult"]), (None, "unknown"))
 
+    def test_a_workflow_github_switched_off_is_told_from_one_a_person_switched_off(self):
+        for state, enabled, stopped in (("active", True, False), ("disabled_manually", False, False), ("disabled_inactivity", False, True)):
+            get = fake({"a.yml": WORKFLOW})
+            listed = {"workflows": [{"id": 0, "path": ".github/workflows/a.yml", "state": state}]}
+            [job] = og.observe_repo("o/r", lambda path: listed if "/workflows?" in path else get(path))
+            self.assertEqual((job["enabled"], job["stoppedByGitHub"]), (enabled, stopped))
+
     def test_unlisted_and_vanished_jobs_are_reported(self):
         out = og.observe(["o/r"], fake({"a.yml": WORKFLOW, "b.yml": WORKFLOW, "gone.yml": None}),
                          {("r", "a"): "rec-a", ("r", "old"): "rec-old", ("other", "x"): "rec-x"})

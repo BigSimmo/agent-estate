@@ -49,9 +49,12 @@ class Census(unittest.TestCase):
         data = self.build(jobs=[job("0 1 * * *", "2026-12-22T01:00:00Z", **run),
                                 job("0 1 * * *", "2026-01-02T01:00:00Z", **{**run, "workflow": "b"}, enabled=False),
                                 job("0 1 * * *", "2026-12-10T01:00:00Z", **{**run, "workflow": "c"}) | {"lastResult": "failed"},
-                                job("@odd", None, **{**run, "workflow": "d"})], unclaimed=["r/a"])
+                                job("@odd", None, **{**run, "workflow": "d"}),
+                                job("0 1 * * *", "2026-01-02T01:00:00Z", **{**run, "workflow": "e"}, enabled=False, stoppedByGitHub=True)],
+                          unclaimed=["r/a"])
         self.assertEqual({row["id"]: row["problems"] for row in data["jobs"]},
-                         {"gha-r-a": ["unlisted"], "gha-r-b": [], "gha-r-c": ["failed", "late"], "gha-r-d": ["schedule not understood"]})
+                         {"gha-r-a": ["unlisted"], "gha-r-b": [], "gha-r-c": ["failed", "late"], "gha-r-d": ["schedule not understood"],
+                          "gha-r-e": ["switched off by GitHub"]})
 
     def test_claude_tasks_are_compared_and_a_missing_list_never_makes_them_vanish(self):
         tasks = census.claude_jobs([{"id": "trig_Ab1", "name": "n", "cron": "0 1 * * *", "enabled": True,

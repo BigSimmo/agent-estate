@@ -153,6 +153,8 @@ def payload(github, claude, not_read, now, claude_keys):
     rows = []
     for job in sorted(jobs, key=lambda job: job["id"]):
         problems = ["unlisted"] if job["id"] in unlisted else []
+        if job.get("stoppedByGitHub"):
+            problems.append("switched off by GitHub")
         if job["enabled"]:
             if job["lastResult"] == "failed":
                 problems.append("failed")

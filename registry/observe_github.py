@@ -98,6 +98,7 @@ def observe_repo(repo, get=github_get):
         conclusion = last.get("conclusion")
         jobs.append({
             "repo": repo, "workflow": Path(path).stem, "cron": schedule, "enabled": workflow["state"] == "active",
+            "stoppedByGitHub": workflow["state"] == "disabled_inactivity",  # nobody chose this, unlike disabled_manually
             "createdAt": workflow.get("created_at"), "lastRunAt": last.get("created_at"),
             "lastResult": "worked" if conclusion in PASSED else "failed" if conclusion in FAILED else "unknown",
         })
