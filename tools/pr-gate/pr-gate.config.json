@@ -2,7 +2,13 @@
   "_comment": "Settings for tools/pr-gate/pr-gate.mjs. Read from the default branch only.",
   "since": "2026-12-22T15:30:00Z",
   "_since": "Before this time a hold label that was taken off counts as lifted, as it always did. After it, taking the label off by hand does nothing. Set it to the go-live time.",
-  "liveRepos": ["BigSimmo/agent-estate"],
+  "liveRepos": [
+    "BigSimmo/agent-estate",
+    "BigSimmo/edge-platform",
+    "BigSimmo/mcp-servers",
+    "BigSimmo/clinical-rag-mcp",
+    "BigSimmo/josh-mcp-gateway"
+  ],
   "_liveRepos": "Repositories where the robot sets labels and the pr-gate status. Everywhere else it only prints. Take a name out to switch it off there; labels already set stay until someone removes them.",
   "claimHours": 4,
   "maxClaimHours": 12,
