@@ -263,7 +263,8 @@ export function staleIssueTitle(id) { return `${STALE_TITLE_PREFIX}${id}`; }
 const alertOpening = (id, state) => `Automation \`${id}\` ${{ failed: 'ran, but its last run failed.',
   unreadable: 'could not be checked: its evidence source is unreadable.',
   attention: 'found something that needs attention.' }[state] ?? 'has no fresh evidence.'}`;
-const alertOpenings = (id) => [...NEEDS_ALERT].map((state) => alertOpening(id, state));
+// The last one is how `attention` alerts opened before the sign-in tests used them too.
+const alertOpenings = (id) => [...[...NEEDS_ALERT].map((state) => alertOpening(id, state)), `Automation \`${id}\` found scheduled jobs that need attention.`];
 // Written when the checker itself cancels an alert, so its own cancellation is never mistaken for a person's.
 const checkerCancelled = (id) => `Automation \`${id}\` is no longer checked.`;
 

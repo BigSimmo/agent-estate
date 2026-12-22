@@ -6,7 +6,8 @@ import { SIGNIN_JOB, SIGNIN_KEY, SIGNIN_UNREADABLE } from './paperclip-connector
 
 const NOW = Date.parse('2026-12-27T04:00:00Z');
 const READ = '2026-12-27T02:40:00Z';
-const row = (id, result = 'worked', lastWorkedAt = result === 'worked' ? READ : null) => ({ id, result, lastWorkedAt });
+const row = (id, result = 'worked', lastWorkedAt = result === 'worked' ? READ : null, untestedSince = result === 'could not test' ? READ : null) =>
+  ({ id, result, lastWorkedAt, untestedSince });
 const tests = (connectors = [row('notion')], extra = {}) => ({ version: 1, readAt: READ, connectors, ...extra });
 const body = (payload, digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex')) =>
   `# Tests\n\n\`\`\`json\n${JSON.stringify({ digest, payload }, null, 1)}\n\`\`\`\n`;
@@ -42,14 +43,20 @@ test('a refused sign-in raises one alert that stays unchanged and closes on reco
   assert.match(first.posts[0].payload.description, /Connector sign-in refused\*\*\n- notion\n/);
   const open = { id: 'i1', title: first.posts[0].payload.title, status: 'todo', description: first.posts[0].payload.description };
   assert.equal((await check({ text: body(tests(bad)), issues: [open] })).posts.length, 0);
+  // An alert written before the wording changed is still recognised as the checker's own, not a person's note.
+  const oldWording = { ...open, description: open.description.replace('found something that needs attention.', 'found scheduled jobs that need attention.') };
+  assert.ok((await check({ text: body(tests()), issues: [oldWording] })).writes.some((w) => w.route.endsWith('/issues/i1') && w.payload.status === 'done'));
   const fixed = await check({ text: body(tests()), issues: [open] });
   assert.ok(fixed.writes.some((w) => w.route.endsWith('/issues/i1') && w.payload.status === 'done'));
 });
 
-test('a connector that used to work alerts only after two weeks untested', async () => {
-  const state = async (last) => (await check({ text: body(tests([row('notion'), row('figma', 'could not test', last)])) })).state[SIGNIN_JOB];
-  assert.equal(await state('2026-12-20T02:45:00Z'), 'fresh');
-  assert.equal(await state('2026-12-13T02:45:00Z'), 'attention');
+test('a connector that used to work alerts only after two weekly runs without a test', async () => {
+  const state = async (worked, since) =>
+    (await check({ text: body(tests([row('notion'), row('figma', 'could not test', worked, since)])) })).state[SIGNIN_JOB];
+  // One missed test, even when the run before it never happened.
+  assert.equal(await state('2026-12-13T02:40:00Z', READ), 'fresh');
+  assert.equal(await state('2026-12-13T02:40:00Z', '2026-12-20T02:45:00Z'), 'attention');
+  assert.equal(await state(null, '2026-12-13T02:45:00Z'), 'fresh', 'never worked: shown as not covered only');
 });
 
 test('an altered, malformed or unreachable document is unreadable, and never stops the other jobs', async () => {
@@ -57,7 +64,8 @@ test('an altered, malformed or unreachable document is unreadable, and never sto
     { text: 'nothing here' }, { text: body(tests(), 'f'.repeat(64)) }, { text: body(tests([])) }, { code: 500 },
     { text: body(tests([row('notion'), row('notion')])) }, { text: body(tests([row('<b>x</b>')])) }, { text: body(tests([null])) },
     { text: body(tests([row('notion', 'fine')])) }, { text: body(tests([row('notion', 'worked', null)])) },
-    { text: body(tests([{ id: 'notion', result: 'failed' }])) }, { text: body(tests([row('notion')], { readAt: '2027-01-27T02:40:00Z' })) },
+    { text: body(tests([{ id: 'notion', result: 'failed' }])) }, { text: body(tests([row(7)])) }, { text: body(tests([row('notion', 'failed', 5)])) },
+    { text: body(tests([row('notion', 'could not test', null, null)])) }, { text: body(tests([row('notion')], { readAt: '2027-01-27T02:40:00Z' })) },
   ];
   for (const input of bad) {
     const { report, state, posts } = await check(input);

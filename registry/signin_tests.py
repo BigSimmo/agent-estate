@@ -1,13 +1,15 @@
 """Weekly connector sign-in tests: turn one harmless read per connector into the document the checker reads.
 
   python registry/signin_tests.py list
-  python registry/signin_tests.py build --results FILE [--previous FILE] [--output FILE]
+  python registry/signin_tests.py build --results FILE (--previous FILE | --first-run) [--output FILE]
   python registry/signin_tests.py verify FILE
 
 `list` prints every connector in registry/connections/ that names a `testCall`. RESULTS is {"<id>": "worked" | "failed" |
 "could not test"}: "failed" only when the service refused the sign-in; a timeout, a sleeping PC or a connector this
 session does not hold is "could not test". A connector left out is "could not test", never healthy. PREVIOUS is the last
-document, from which each connector's last working time is carried. For a re-run after a repair, supply every result again.
+document, from which each connector's history is carried; use --first-run only when there has never been one. A refused
+connector stays "failed" until it is seen working, even if a later run could not test it. For a re-run after a repair, supply
+every result again.
 The output is the private JOSA-770 document `connector-signin-tests`, read by vm/services/paperclip-connector-signins.mjs.
 Results only: never put addresses, account names or anything a connector returned in RESULTS.
 """
@@ -37,11 +39,18 @@ def payload(results, previous, known, now):
     if not any(value != "could not test" for value in results.values()):
         raise ValueError("nothing was tested: leave the last document in place so the checker sees a missed run")
     read_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    worked = {row["id"]: row["lastWorkedAt"] for row in previous["connectors"]} if previous else {}
+    last = {row["id"]: row for row in previous["connectors"]} if previous else {}
     rows = []
     for name in sorted(known):
         result = results.get(name, "could not test")
-        rows.append({"id": name, "result": result, "lastWorkedAt": read_at if result == "worked" else worked.get(name)})
+        before = last.get(name, {})
+        if result == "could not test" and before.get("result") == "failed":
+            result = "failed"
+        rows.append({
+            "id": name, "result": result,
+            "lastWorkedAt": read_at if result == "worked" else before.get("lastWorkedAt"),
+            "untestedSince": (before.get("untestedSince") or read_at) if result == "could not test" else None,
+        })
     return {"version": 1, "readAt": read_at, "connectors": rows}
 
 
@@ -57,7 +66,9 @@ def main(argv=None):
     commands.add_parser("list")
     build = commands.add_parser("build")
     build.add_argument("--results", required=True)
-    build.add_argument("--previous")
+    history = build.add_mutually_exclusive_group(required=True)
+    history.add_argument("--previous")
+    history.add_argument("--first-run", action="store_true")
     build.add_argument("--output")
     commands.add_parser("verify").add_argument("file")
     options = parser.parse_args(argv)

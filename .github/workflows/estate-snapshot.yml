@@ -8,6 +8,7 @@ on:
       - registry/**
       - docs/automation-register.json
       - vm/services/paperclip-automation-*
+      - vm/services/paperclip-connector-signins*
       - vm/services/paperclip-phi.mjs
       - vm/services/paperclip-phi.test.mjs
       - vm/services/paperclip-rules-digest*
