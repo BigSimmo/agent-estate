@@ -95,20 +95,20 @@ test('existing destination is refused and left byte-identical', async () => {
   assert.deepEqual(await readFile(join(dest, 'note.txt')), before);
 });
 
-test('source never deletes user files and uses temp-only unlink and no-overwrite atomic publish', async () => {
+test('source never deletes user files, never uses rename, and uses temp-only unlink with atomic no-overwrite link', async () => {
   const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
-  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|renameSync)\s*\(/);
-  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|renameSync)\b\s*[,}]/);
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|rename|renameSync)\s*\(/);
+  assert.doesNotMatch(text, /\b(rm|rmSync|unlinkSync|rmdir|rmdirSync|rename|renameSync)\b\s*[,}]/);
   assert.doesNotMatch(text, /\bexecFile\b|\bmaxBuffer\b/);
   assert.match(text, /O_EXCL/);
   // unlink( must appear only inside removeTempFile(tempPath)
   const unlinkMatches = [...text.matchAll(/\bunlink\s*\(([^)]*)\)/g)];
   assert.equal(unlinkMatches.length, 1);
   assert.equal(unlinkMatches[0][1].trim(), 'tempPath');
-  // rename( must appear only inside publishTempNoOverwrite(tempPath, target)
-  const renameMatches = [...text.matchAll(/\brename\s*\(([^)]*)\)/g)];
-  assert.equal(renameMatches.length, 1);
-  assert.equal(renameMatches[0][1].trim(), 'tempPath, target');
+  // link( must appear only inside publishTempNoOverwrite(tempPath, target)
+  const linkMatches = [...text.matchAll(/\blink\s*\(([^)]*)\)/g)];
+  assert.equal(linkMatches.length, 1);
+  assert.equal(linkMatches[0][1].trim(), 'tempPath, target');
   // readFile( may only load the JSON config file
   const readFileMatches = [...text.matchAll(/\breadFile\s*\(([^)]*)\)/g)];
   assert.equal(readFileMatches.length, 1);
@@ -545,7 +545,7 @@ test('partial command output is cleaned up on non-zero exit and timeout', { time
   }
 });
 
-test('publishTempNoOverwrite refuses existing targets and cleans up fallback when link unsupported', async t => {
+test('publishTempNoOverwrite refuses existing targets and fails closed when hard links are unsupported', async t => {
   const f = await fixture();
   const dir = join(f.drive, 'publish-test');
   await mkdir(dir, { recursive: true });
@@ -558,22 +558,37 @@ test('publishTempNoOverwrite refuses existing targets and cleans up fallback whe
   await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
   assert.equal(await readFile(dest, 'utf8'), 'existing-content');
 
-  // Simulate filesystem without hardlink support (ENOTSUP): refuses existing target, publishes absent target.
+  // Simulate filesystem without hardlink support (ENOTSUP): must fail closed without calling rename.
   const linkMock = t.mock.method(fsPromises, 'link', async () => {
     throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' });
   });
   syncBuiltinESMExports();
   try {
-    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
+    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'ENOTSUP' });
     assert.equal(await readFile(dest, 'utf8'), 'existing-content');
 
     const dest2 = join(dir, 'target2.txt');
-    const res = await publishTempNoOverwrite(tmp1, dest2);
-    assert.equal(res.published, true);
-    assert.equal(await readFile(dest2, 'utf8'), 'new-content');
-    assert.equal(await exists(tmp1), false);
+    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest2), { code: 'ENOTSUP' });
+    assert.equal(await exists(dest2), false);
   } finally {
     linkMock.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test('nonexistent export executable returns item failure, cleans up temp file, and continues other sources', { timeout: 15000 }, async () => {
+  const f = await fixture();
+  const config = join(f.root, 'missing-exe.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'missing-cmd', kind: 'command', command: ['exit-copy-no-such-binary-20261222'] },
+    { name: 'ok-note', kind: 'file', path: join(f.src, 'note.txt') },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 1);
+  assert.equal(json.ok, false);
+  assert.equal(json.items[0].ok, false);
+  assert.match(json.items[0].reason, /ENOENT/);
+  assert.deepEqual(await readdir(join(f.drive, 'Exit copies', '2026', 'missing-cmd')), []);
+  assert.equal(json.items[1].ok, true);
+  assert.equal(await readFile(join(f.drive, 'Exit copies', '2026', 'ok-note', 'note.txt'), 'utf8'), 'fake note\n');
 });

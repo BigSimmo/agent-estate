@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -234,22 +234,19 @@ async function removeTempFile(tempPath) {
   }
 }
 
-// Publishes a verified temp file to target without overwriting an existing destination.
+// Publishes a verified temp file to target atomically without ever overwriting an existing destination.
+// If the filesystem cannot perform an atomic no-overwrite hard link, refuses publication rather than
+// falling back to a racy lstat + rename.
 export async function publishTempNoOverwrite(tempPath, target) {
   try {
     await link(tempPath, target);
   } catch (err) {
-    if (!LINK_FALLBACK_CODES.has(err.code)) throw err;
-    try {
-      await lstat(target);
-      const existsErr = new Error('destination already exists');
-      existsErr.code = 'EEXIST';
-      throw existsErr;
-    } catch (statErr) {
-      if (statErr.code !== 'ENOENT') throw statErr;
+    if (LINK_FALLBACK_CODES.has(err.code)) {
+      const unsupportedErr = new Error(`atomic no-overwrite publish unsupported (${err.code})`);
+      unsupportedErr.code = err.code;
+      throw unsupportedErr;
     }
-    await rename(tempPath, target);
-    return { published: true, tempRemoved: true };
+    throw err;
   }
   await removeTempFile(tempPath);
   return { published: true, tempRemoved: true };
@@ -299,12 +296,19 @@ async function streamFileToHandle(fromPath, tempHandle) {
 async function streamCommandToHandle(command, exportTimeoutMs, tempHandle) {
   const [file, ...args] = command;
   let timedOut = false;
+  let spawnError = null;
   const child = spawn(file, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   // Drain stderr without buffering unbounded output and never expose command args.
   child.stderr.resume();
-  const exitPromise = new Promise((resolveExit, rejectExit) => {
-    child.once('error', rejectExit);
-    child.once('close', (code, signal) => resolveExit({ code, signal }));
+  // Resolve (never reject) so an early spawn error cannot trigger an unhandled rejection
+  // while stdout is still being consumed.
+  const exitPromise = new Promise((resolveExit) => {
+    child.once('error', err => {
+      spawnError = err;
+      child.stdout.destroy(err);
+      resolveExit({ code: null, signal: null, error: err });
+    });
+    child.once('close', (code, signal) => resolveExit({ code, signal, error: spawnError }));
   });
   const timer = setTimeout(() => {
     timedOut = true;
@@ -324,17 +328,16 @@ async function streamCommandToHandle(command, exportTimeoutMs, tempHandle) {
       }
     } catch (err) {
       try { child.kill('SIGKILL'); } catch { /* already exited */ }
-      throw err;
+      throw spawnError ?? err;
     }
     const exit = await exitPromise;
+    if (exit.error) throw exit.error;
     if (timedOut) throw Object.assign(new Error('export timed out'), { killed: true });
     if (exit.signal) throw new Error(`export killed by ${exit.signal}`);
     if (exit.code !== 0) throw new Error(`export exited with code ${exit.code}`);
     return { sha256: h.digest('hex'), bytes };
   } finally {
     clearTimeout(timer);
-    // Avoid unhandled rejection if reading stdout threw before exitPromise settled.
-    exitPromise.catch(() => {});
   }
 }
 
