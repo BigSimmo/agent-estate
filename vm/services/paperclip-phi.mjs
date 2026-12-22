@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 // on import) if neither exists.
 const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
 const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
-const { checkObjectCoreContent, hasNamelikePairBesideCommitId, isTechnicalCompound } = await import(
+const { checkObjectCoreContent, hasNamelikeWordBesideCommitId, isTechnicalCompound } = await import(
   (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
 );
 if (typeof checkObjectCoreContent !== 'function') {
@@ -280,7 +280,7 @@ function hasFilenameNameSignal(text, technical) {
 }
 
 // The technical-note exceptions apply only when every number in the text is shaped like a short commit id: a bare
-// lower-case a-f followed by 7 digits, with no possible name directly beside it. That is the shape the canonical filter already skips beside an unlabelled name
+// lower-case a-f followed by 7 digits, with only ordinary technical words directly beside it. That is the shape the canonical filter already skips beside an unlabelled name
 // (josh, 19 Dec 2026 core filter). A labelled UMRN/MRN/URN, or a bare id starting with any other letter or a capital,
 // turns every exception off.
 function onlyCommitShapedIds(text) {
@@ -291,7 +291,7 @@ function onlyCommitShapedIds(text) {
   return bare.every((m) => /[a-f]\d{7}$/.test(m[0]));
 }
 function hasNameSignal(text) {
-  const technical = onlyCommitShapedIds(text) && !hasNamelikePairBesideCommitId(text);
+  const technical = onlyCommitShapedIds(text) && !hasNamelikeWordBesideCommitId(text);
   LABELLED_NAME_RE.lastIndex = 0;
   for (const match of text.matchAll(LABELLED_NAME_RE)) {
     if (technical && isTechnicalCompound(text, match[0], match.index)) continue;
