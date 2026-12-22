@@ -645,3 +645,28 @@ test('automatic Codex review issue comments count toward review rounds and dedup
   assert.equal(reviewCapState({ ...runningOnly, head: HEAD, author: 'shared-login', authorAgent: 'agent-one' }).rounds, 2);
   assert.equal(run(runningOnly).state, 'failure');
 });
+
+test('review cap: changes requests keep their handling across every pass path', () => {
+  const at = (m) => `2026-12-21T0${m}:00:00Z`;
+  const rounds = ['four', 'five', 'six'].map((n, i) => comment(`REVIEW: CHANGES\nREVIEWER: ${n}`, { created_at: at(i) }));
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: at(4) });
+  const follow = comment('FOLLOW-UP: JOSA-1', { created_at: at(5) });
+  const later = (body) => comment(body, { created_at: at(6) });
+  const formal = (body) => ({ state: 'CHANGES_REQUESTED', body, commit_id: HEAD, submitted_at: at(6), author_association: 'OWNER', user: { login: 'shared-login' } });
+  for (const files of [GUARD, ['AGENTS.md'], PLAIN]) {
+    const go = (comments, reviews = []) => run({ files, comments: [...rounds, ok, ...comments], reviews });
+    assert.equal(go([follow]).state, 'success');
+    for (const body of ['REVIEW: CHANGES\nSAFETY: phi', '<!-- guard-review:review-cap -->\nREVIEW: CHANGES\nSAFETY: phi\nREVIEWER: agent-two']) {
+      assert.match(go([follow, later(body)]).description, /safety hole/);
+    }
+    assert.match(go([follow], [formal('SAFETY: phi')]).description, /safety hole/);
+  }
+  // An unsigned finding after the approval still needs the follow-up record.
+  const unsigned = run({ files: PLAIN, comments: [...rounds, ok, later('REVIEW: CHANGES')] });
+  assert.match(unsigned.description, /FOLLOW-UP/);
+  // The automatic-review path is not an approval, so a changes request still holds it.
+  const state = { code_review: { commit_sha: HEAD, status: 'completed', has_unresolved_findings: false } };
+  const codex = comment(`<!-- codex-review-state:v1 ${JSON.stringify(state)} -->`, { user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, created_at: at(7) });
+  const self = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, { created_at: at(8) });
+  assert.equal(run({ files: ['AGENTS.md'], comments: [...rounds, codex, self, follow] }).state, 'failure');
+});

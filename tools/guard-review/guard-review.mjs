@@ -412,16 +412,31 @@ export function followUpFiled(pr, comments, author, authorAgent) {
   return (comments || []).some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && filed(c.body, c.user));
 }
 
+// Every trusted changes request except the author agent's own. Wider than the round list, so that safety marks
+// and the follow-up record cover whatever changesCutoff would otherwise hold.
+function openChanges(comments, reviews, author, authorAgent) {
+  const own = (body, user) => Boolean(authorAgent) && declared(body, REVIEWER_RE) === authorAgent
+    && !independentReviewer(body, user, author, authorAgent);
+  const trusted = (x) => TRUSTED_ASSOCIATIONS.has(x.author_association) && !own(x.body, x.user);
+  return [
+    ...(comments || []).filter((c) => trusted(c) && requestsChanges(c.body))
+      .map((c) => ({ at: effectiveAt(c), safety: safetyMark(c.body) })),
+    ...(reviews || []).filter((r) => trusted(r) && r.state === 'CHANGES_REQUESTED')
+      .map((r) => ({ at: r.submitted_at || '', safety: safetyMark(r.body) })),
+  ];
+}
+
 // Pure. `capped` is rounds > 2. `safety` is a reviewer-marked hole and blocks even after an exact-head approval.
 // `needsFollowUp` is a non-safety changes request that no later exact-head approval has cleared.
 export function reviewCapState({ pr, comments, reviews, head, author, authorAgent }) {
   const events = reviewerVerdicts(comments, reviews, author, authorAgent);
   const capped = events.length > REVIEW_CAP_ROUNDS;
   if (!capped) return { rounds: events.length, capped: false, safety: false, needsFollowUp: false, followUp: false };
-  const safety = events.some((e) => e.safety);
+  const changes = openChanges(comments, reviews, author, authorAgent);
+  const safety = events.some((e) => e.safety) || changes.some((e) => e.safety);
   let needsFollowUp = false;
-  for (const e of events) {
-    if (!e.changes || e.safety) continue;
+  for (const e of changes) {
+    if (e.safety) continue;
     if (!e.at) { needsFollowUp = true; continue; }
     // Later non-safety findings must not hide an approval that already followed this one.
     const cleared = commentApproval(comments, head, author, authorAgent, e.at, false) || reviewApproval(reviews, head, author, e.at, false);
@@ -500,7 +515,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   // A standing REVIEW: CHANGES still blocks an owner override (Josh, 21 Dec 2026 20:39 AWST), including after the cap.
   if (override && !rawCutoff) return finish({ state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) });
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
-  if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
+  if (!topLevel && !all && !rawCutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
     return finish({ state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) });
   }
   const why = authorAgent
