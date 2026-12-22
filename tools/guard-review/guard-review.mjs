@@ -322,7 +322,7 @@ export function reviewApproval(reviews, head, author, cutoff = '', holdChanges =
 // record is a column-0 line on the PR. The ai-rules merge bot only flags this cap; it does not enforce it.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
-const SAFETY_RE = /^SAFETY:[ \t]*\S.*$/i;
+const SAFETY_RE = /^SAFETY:[ \t]*(phi|patient|patients|secret|secrets|key|keys|estop|approval|identity|top)\b/i;
 const FOLLOW_UP_RE = /^FOLLOW-UP:[ \t]*([A-Za-z][A-Za-z0-9]{1,9}-\d+|https?:\/\/\S+)/i;
 const CAP_NOTE_MARKERS = ['<!-- agent-approved-merge:review-cap -->', '<!-- guard-review:review-cap -->'];
 
