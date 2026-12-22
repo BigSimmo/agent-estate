@@ -310,6 +310,8 @@ export function approvalWait(comments, runId, now = Date.now(), env = process.en
   return { seen: first !== Infinity, blocked, remaining: limit * 60000 - (first === Infinity ? 0 : now - first) };
 }
 
+const UNTOLD = "A relayed yes from Josh was used, but no notice to him is confirmed yet.";
+
 // True only when every notice is confirmed within the wait. A late one keeps going.
 export async function noticeOutcome(told, waitMs) {
   let timer;
@@ -378,8 +380,11 @@ export async function reportCloudResult(brief, {
   const disposition = scriptMissing ? undefined : received && !(pending && pendingDispatch)
     ? (evidence ? "done" : undefined) : (pending || res || inboxStale) ? "blocked" : undefined;
   const published = (scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note) +
-    (untold ? "\n\nA relayed yes from Josh was used, but no notice to him is confirmed yet." : "");
+    (untold ? `\n\n${UNTOLD}` : "");
   const comment = envelope ? `${envelope}\n${published}` : published;
+  // These two paths post no report, so the warning goes out on its own.
+  const silent = Boolean(wait?.blocked || (wait?.seen && !expired));
+  if (untold && silent && brief.issue?.id) await postRunComment(brief.issue.id, `[hermes-cloud] ${UNTOLD}`).catch(() => {});
   if (wait?.blocked) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
   const delay = waiting ? Math.max(30, Math.ceil(wait.remaining / 1000)) : cloudRewakeDelaySeconds();
   const parked = parkable && !parkExpired
@@ -562,13 +567,17 @@ export async function relayApproval(receipt, issue, comments, env, {
   const { request_id, execution_generation: generation } = event;
   // Sent whatever the answer below turns out to be: from here the yes has been used.
   // Never awaited here, so a slow notice cannot hold up the run. The caller waits for it before it exits.
-  const notified = Promise.resolve().then(() => notify(issue, found, env)).catch(() => false).then(told => {
-    if (told === true) return true;
+  // "sending" is written first, so a run that stops early still leaves a record. Only "told" closes it.
+  const record = state => {
     try {
-      appendFileSync(`${ledger}.untold`, JSON.stringify({ comment_id: found.approval.commentId, pair: found.pair,
+      appendFileSync(`${ledger}.notices`, JSON.stringify({ state, comment_id: found.approval.commentId, pair: found.pair,
         issue: issue.identifier, run_id: runId, at: new Date().toISOString() }) + "\n", "utf8");
-    } catch { process.stderr.write(`[run-hermes-cloud] Josh was not told that a relayed yes was used on ${issue.identifier}.\n`); }
-    return false;
+    } catch { process.stderr.write(`[run-hermes-cloud] Could not record the notice to Josh (${state}) for ${issue.identifier}.\n`); }
+  };
+  record("sending");
+  const notified = Promise.resolve().then(() => notify(issue, found, env)).catch(() => false).then(told => {
+    record(told === true ? "told" : "not confirmed");
+    return told === true;
   });
   let result;
   try {

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { approvalWait, checkDelivery, reportCloudResult } from "../run-hermes-cloud.mjs";
 
 const id = "run_" + "b".repeat(32);
@@ -26,6 +27,35 @@ test("expired wait names the run once and is silent after blocking", async t => 
   assert.match((await reportCloudResult({}, { ...opts, untold:true })).note, /no notice to him is confirmed yet/);
   const history = [{authorAgentId:"seat", body:first.note}, ...opts.recentComments];
   assert.equal(approvalWait(history,id,Date.now(),{},"seat").blocked,true);
+});
+
+test("an unconfirmed notice is still reported when the wait itself posts nothing", async t => {
+  const posts = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; }).on("end", () => {
+      if (req.method === "POST" && req.url.endsWith("/comments")) posts.push(JSON.parse(body).body);
+      res.writeHead(200, { "content-type": "application/json", connection: "close" }).end("{}");
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const fixture = { PAPERCLIP_AGENT_ID: "seat", PAPERCLIP_RUN_ID: "run-1", PAPERCLIP_API_KEY: "fixture",
+    PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}` };
+  const saved = Object.keys(fixture).map(name => [name, process.env[name]]);
+  t.after(() => {
+    server.close();
+    for (const [name, value] of saved) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  });
+  Object.assign(process.env, fixture);
+  const deadline = {authorAgentId:"seat", createdAt:new Date().toISOString(), body:"[hermes-cloud] Approval deadline reached for " + id + "."};
+  const opts = { useApi:true, acceptedRunId:id, planId:"PLAN", receipt:{status:"waiting_for_approval", run_id:id, plan_id:"PLAN"}, res:{exitCode:0} };
+  for (const recentComments of [[row(1), deadline], [row(Date.now() / 60000)]]) {
+    posts.length = 0;
+    await reportCloudResult({ issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments });
+    assert.equal(posts.filter(body => /no notice to him is confirmed yet/.test(body)).length, 0);
+    await reportCloudResult({ issue: { id: "issue-1", identifier: "JOSA-500" } }, { ...opts, recentComments, untold: true });
+    assert.equal(posts.filter(body => /no notice to him is confirmed yet/.test(body)).length, 1);
+  }
 });
 
 test("only health probes retry, with backoff and a hard ceiling", async () => {

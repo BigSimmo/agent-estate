@@ -79,7 +79,7 @@ export function approvalNotice(issue, found) {
   const action = tool.startsWith("cmd:") ? "run one command"
     : /^[a-z0-9_-]+\/[a-z0-9_-]+$/i.test(tool) && !hasSensitiveContent(tool).blocked ? `use ${tool} once` : "use one tool once";
   const where = ISSUE_IDENTIFIER.test(issue.identifier ?? "") ? issue.identifier : "a Paperclip task";
-  return `A yes passed on as yours was used to let Hermes Cloud ${action}, on ${where}.\n` +
+  return `A yes passed on as yours is being used to ask Hermes Cloud to ${action}, on ${where}. This doesn't show whether it went ahead.\n` +
     `It is recorded as given at ${time} Perth time. The words are on that task.\n` +
     "If you didn't say this, tell Claude straight away.";
 }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -173,16 +173,19 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   // One notice per used yes, whatever the answer; none for a refused, repeated or frozen one.
   assert.deepEqual(notices, ["c1", "c2", "c3"]);
   answer.response.prompt_id = "p1";
-  assert.equal(existsSync(path.join(dir, "used.untold")), false);
+  const rows = id => readFileSync(path.join(dir, "used.notices"), "utf8").trim().split("\n").map(JSON.parse)
+    .filter(row => row.comment_id === id).map(row => row.state);
+  assert.deepEqual(rows("c1"), ["sending", "told"]);
   // A failed notice changes nothing about the approval, but leaves its own record.
   const untold = await relay({ notify: async () => { throw new Error("fixture"); } }, "c4");
   assert.equal(untold.ok, true);
   assert.equal(await untold.notified, false);
-  assert.equal(JSON.parse(readFileSync(path.join(dir, "used.untold"), "utf8")).comment_id, "c4");
+  assert.deepEqual(rows("c4"), ["sending", "not confirmed"]);
   // A notice that never answers must not hold the relay.
   const slow = await relay({ notify: () => new Promise(() => {}) }, "c6");
   assert.equal(slow.ok, true);
   assert.equal(await noticeOutcome(slow.notified, 10), false);
+  assert.deepEqual(rows("c6"), ["sending"]);
   assert.equal(await noticeOutcome(Promise.resolve(true), 1000), true);
   assert.equal((await relay({ claim: async () => false }, "c5")).ok, false);
   assert.equal(notices.length, 3);
@@ -195,6 +198,7 @@ test("the notice to Josh carries fixed fields only and falls back to the issue",
   const text = approvalNotice(issue, found);
   assert.match(text, /use crosswalk\/post once, on JOSA-500/);
   assert.match(text, /10:40/);
+  assert.match(text, /is being used to ask.*doesn't show whether it went ahead/);
   assert.doesNotMatch(text, /post it|Claude app|MEDIA|\[\[|invalid|Jane|depression/);
   assert.doesNotMatch(approvalNotice(issue, { ...found, pair: "x.invalid/read.me" }), /x\.invalid|read\.me/);
   assert.match(approvalNotice(issue, { ...found, pair: "cmd:" + "a".repeat(64) }), /run one command/);
