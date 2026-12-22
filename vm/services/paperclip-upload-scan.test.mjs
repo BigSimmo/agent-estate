@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { scanPdfDocument } from './paperclip-pdf-parser.mjs';
 import { extractPdfText, scanUploadBody } from './paperclip-upload-scan.mjs';
 
 const localVendor = new URL('./vendor/patient-filter.mjs', import.meta.url);
@@ -612,7 +613,7 @@ test('Item 17c: patient details drawn letter by letter are refused', () => {
 test('Item 17c: text whose place or look cannot be trusted is refused', () => {
   const cases = {
     pdf_overlapping_text: contentPdf('BT /F1 12 Tf 72 700 Td (Weekly) Tj 0 0 Td (Roster) Tj ET'),
-    pdf_cancelled_space: contentPdf('BT /F1 12 Tf -3.336 Tw 72 700 Td (Patient: Test Person UMRN: Z999 9999 Ward) Tj ET'),
+    pdf_cancelled_space: contentPdf('BT /F1 12 Tf -3.336 Tw 72 700 Td (Weekly roster) Tj ET'),
     pdf_illegible_text: contentPdf('BT /F1 12 Tf 72 700 Td (Week) Tj /F1 0.1 Tf (xx) Tj /F1 12 Tf (ly) Tj ET'),
     pdf_invisible_text: contentPdf('BT /F1 12 Tf 72 700 Td (Week) Tj 3 Tr (xx) Tj 0 Tr (ly) Tj ET'),
     pdf_ambiguous_text_position: contentPdf('BT /F1 12 Tf 72 700 Td q (Week) Tj Q (ly) Tj ET'),
@@ -624,6 +625,10 @@ test('Item 17c: text whose place or look cannot be trusted is refused', () => {
     assert.equal(res.ok, false, reason);
     assert.ok(res.reasons.includes(reason), `${reason}: ${JSON.stringify(res)}`);
   }
+  // The same layout holding a name and number: the patient check runs first and gives its own reason.
+  const spaced = contentPdf('BT /F1 12 Tf -3.336 Tw 72 700 Td (Patient: Test Person UMRN: Z999 9999 Ward) Tj ET');
+  assert.equal(scanPdf(spaced).error, 'phi_blocked');
+  assert.ok(scanPdfDocument(spaced).reasons.includes('pdf_cancelled_space'));
   const lying = scanPdf(contentPdf('BT /F1 12 Tf 72 700 Td (Weekly) Tj ET', { font: `${HELVETICA} /FirstChar 32 /LastChar 126 /Widths [${Array(95).fill(1200).join(' ')}]` }));
   assert.ok(lying.reasons?.includes('pdf_unknown_font_metrics'), JSON.stringify(lying));
 });
@@ -755,6 +760,26 @@ test('Item 17c: an identifier split by hidden decoy letters is refused', () => {
   assert.ok(scanPdf(contentPdf(edge, { pageExtra: ' /CropBox [0 0 /x 792]' })).reasons.includes('pdf_malformed'));
 });
 
+test('Item 17c: each reading of a layered page is screened as a whole', () => {
+  const filler = (from) => `BT ${Array.from({ length: 6 }, (_, i) => helvAt(72, from - i * 16, `all shifts on this roster are covered by the usual team, week ${["one", "two", "three", "four", "five", "six"][i]}`)).join(' ')} ET`;
+  const line = (y, text) => `BT ${helvAt(72, y, text)} ET`;
+  const number = (y) => `BT /F1 12 Tf 1 0 0 1 72 ${y} Tm [(Z99) (9 9999)] TJ ET`; // kerned, so only the page layout reads it whole
+  const white = (d) => `q 1 g ${d} Q`;
+  // Plain text first and last keeps the name and number apart from the other readings of the page.
+  const cases = {
+    linesBetween: (layer) => `${filler(740)} ${line(640, 'Patient: Test Person')} ${layer(filler(620))} ${number(520)} ${filler(500)}`,
+    // The name line also stands alone higher up, so each line of the second reading has been read before.
+    repeatedLine: (layer) => `${filler(740)} ${line(640, 'Patient: Test Person')} ${filler(620)} ${line(520, 'Patient: T')} ${
+      layer(`BT ${helvAt(126.024, 520, '77')} ET`)} BT ${helvAt(139.368, 520, 'est P')} ET ${layer(`BT ${helvAt(168.708, 520, '77')} ET`)} BT ${
+      helvAt(182.052, 520, 'erson')} ET ${number(500)} ${filler(480)}`,
+  };
+  for (const [name, build] of Object.entries(cases)) {
+    assert.equal(scanPdf(contentPdf(build((d) => d))).ok, true, `${name}: one plain layer`);
+    const res = scanPdf(contentPdf(build(white)));
+    assert.equal(res.error, 'phi_blocked', `${name}: ${JSON.stringify(res)}`);
+  }
+});
+
 test('Item 17c: ordinary coloured, clipped and highlighted pages still pass', () => {
   const cases = {
     whiteHeadingOnBanner: `q 0 0 .5 rg 60 690 500 30 re f 1 g BT ${helvAt(72, 700, 'Weekly roster')} ET Q BT ${helvAt(72, 660, 'All shifts are covered')} ET`,
@@ -805,5 +830,23 @@ test('Item 17c: ASCII85 + Flate streams are read strictly', () => {
   }
   for (const filter of ['[/FlateDecode /ASCII85Decode]', '[/ASCII85Decode /ASCII85Decode]', '[/ASCII85Decode /LZWDecode]', '[/ASCIIHexDecode /FlateDecode]']) {
     assert.ok(scanPdf(page(good, filter)).reasons.includes('pdf_unsupported_stream_filter'), filter);
+  }
+});
+
+test('Item 17c: null decode parameters mean none, and real ones are refused', () => {
+  const text = 'BT /F1 12 Tf 72 700 Td (Weekly roster) Tj ET';
+  const page = (parms, { chain = true, content = text } = {}) => {
+    const flate = deflateSync(Buffer.from(content));
+    const body = chain ? Buffer.from(a85(flate), 'latin1') : flate;
+    return contentPdf('', { contentObj: Buffer.concat([
+      Buffer.from(`<< /Filter ${chain ? '[/ASCII85Decode /FlateDecode]' : '/FlateDecode'} /DecodeParms ${parms} /Length ${body.length} >>\nstream\n`), body, Buffer.from('\nendstream')]) });
+  };
+  for (const parms of ['null', '[null null]', '[null << >>]']) {
+    assert.equal(scanPdf(page(parms)).ok, true, `${parms}: ${JSON.stringify(scanPdf(page(parms)))}`);
+    assert.equal(scanPdf(page(parms, { content: `BT /F1 12 Tf 72 700 Td (${PATIENT_LINE}) Tj ET` })).error, 'phi_blocked', parms);
+  }
+  for (const parms of ['null', '[null]']) assert.equal(scanPdf(page(parms, { chain: false })).ok, true, parms);
+  for (const parms of ['[null << /Predictor 12 >>]', '<< /Predictor 12 >>', '[null /Other]', '[null [null]]', '[null]', '[null null null]', '7']) {
+    assert.ok(scanPdf(page(parms)).reasons?.includes('pdf_unsupported_decode_parms'), parms);
   }
 });

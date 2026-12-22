@@ -294,23 +294,17 @@ function hiddenCombinations(kinds) {
   return [new Set(kinds), ...kinds.flatMap((kind) => [new Set([kind]), new Set(kinds.filter((k) => k !== kind))])];
 }
 
-/** The page text, plus the lines that read differently once possibly hidden glyphs are left out. */
+/** The page text, plus every whole reading that differs in words or line order once possibly hidden glyphs are left out. */
 function readPageLayout(glyphs, checkTime) {
   const { texts, reasons } = layoutText(glyphs, checkTime);
   const kinds = [...new Set(glyphs.flatMap((g) => g.marks))];
-  if (!kinds.length) return { texts, reasons };
-  const seen = new Set(texts.flatMap((text) => text.split('\n')));
+  const readings = new Set(texts);
   for (const hidden of hiddenCombinations(kinds)) {
     const visible = layoutText(glyphs, checkTime, hidden);
     for (const reason of visible.reasons) reasons.add(reason);
-    for (const text of [...visible.texts, ...layoutText(glyphs, checkTime, hidden, true).texts]) {
-      const lines = text.split('\n');
-      const changed = lines.map((line) => !seen.has(line));
-      if (changed.includes(true)) texts.push(lines.filter((_, i) => changed[i - 1] || changed[i] || changed[i + 1]).join('\n'));
-      for (const line of lines) seen.add(line);
-    }
+    for (const text of [...visible.texts, ...layoutText(glyphs, checkTime, hidden, true).texts]) readings.add(text);
   }
-  return { texts, reasons };
+  return { texts: [...readings], reasons };
 }
 
 const ATTACHMENT_NAMES = new Set(['EmbeddedFiles', 'Filespec', 'AF', 'EF']);
@@ -1025,12 +1019,6 @@ export function scanPdfDocument(buf, userLimits = {}) {
       if (!/^(?:\r\n|\n|\r)?endstream\b/.test(raw.slice(sEnd, sEnd + 16))) throw new PdfLimitError('pdf_malformed');
       if (sEnd > obj.streamRaw.end) throw new PdfLimitError('pdf_malformed'); // the object was read as ending earlier
       if (dict.has('F') || dict.has('FFilter')) throw new PdfLimitError('pdf_external_stream'); // data kept in another file
-      if (dict.has('DecodeParms')) {
-        const dp = resolveRef(dict.get('DecodeParms'));
-        if (dp && dp.type !== 'null' && !(dp.type === 'dict' && dp.entries.size === 0)) {
-          throw new PdfLimitError('pdf_unsupported_decode_parms');
-        }
-      }
       const filterNode = resolveRef(dict.get('Filter'));
       let filters = [];
       if (filterNode) {
@@ -1038,6 +1026,12 @@ export function scanPdfDocument(buf, userLimits = {}) {
         else if (filterNode.type === 'array' && filterNode.items.every((i) => i.type === 'name')) {
           filters = filterNode.items.map((i) => i.value);
         } else throw new PdfLimitError('pdf_unsupported_stream_filter');
+      }
+      // Decode parameters: null or empty means none, alone or one per filter. Any real parameter is refused.
+      const parms = resolveRef(dict.get('DecodeParms'));
+      const isNone = (node) => !node || node.type === 'null' || (node.type === 'dict' && node.entries.size === 0);
+      if (!isNone(parms) && !(parms.type === 'array' && parms.items.length === filters.length && parms.items.every((i) => isNone(resolveRef(i))))) {
+        throw new PdfLimitError('pdf_unsupported_decode_parms');
       }
       let data = Buffer.from(raw.slice(sStart, sEnd), 'latin1');
       if (['ASCII85Decode', 'A85'].includes(filters[0])) {
