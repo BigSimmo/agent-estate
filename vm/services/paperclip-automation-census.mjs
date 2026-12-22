@@ -7,9 +7,10 @@ export const CENSUS_JOB = 'cloud-schedule-census';
 const RAN = new Set(['worked', 'started', 'failed']);
 // Without either of these the census is mostly blind, so a missing one is a finding, not a coverage note.
 const CORE_SOURCES = ['GitHub', 'Claude'];
-const HEADINGS = [
+export const HEADINGS = [
   ['unlisted', 'Running but not in the automation list'],
   ['late', 'Missed its last scheduled run'],
+  ['not scheduled', 'No longer scheduled: switched off or no next run'],
   ['failed', 'Last run failed'],
   ['switched off by GitHub', 'Switched off by GitHub because its repository was inactive'],
   ['schedule not understood', 'Schedule not understood, so lateness is unknown'],

@@ -484,6 +484,17 @@ def perth_today():
     return datetime.now(timezone(timedelta(hours=8))).date()
 
 
+def known_jobs(records, hosts):
+    """Every record on these hosts, watched or not, so the checker can tell a listed job from an unlisted one."""
+    rows = []
+    for item in sorted(records, key=lambda item: item["id"]):
+        job = item.get("checker", {})
+        if job.get("host", item.get("host")) in hosts:
+            rows.append({"labels": [item["id"], *job.get("aliases", [])], "name": " ".join(item["name"].split()).lower(),
+                         "expected": job.get("status") not in ("paused", "retired"), "checked": bool(job)})
+    return rows
+
+
 def build(view, registry, rules_root=None, as_of=None, holdings_dir=None):
     if view == "least-access":
         try:
@@ -510,7 +521,8 @@ def build(view, registry, rules_root=None, as_of=None, holdings_dir=None):
         jobs = [item["checker"] for item in sorted(monitored, key=lambda item: item["checkerOrder"])]
         if not jobs:
             raise ValueError("No automation checker jobs")
-        return {"version": 1, "source": "registry/automations/", "hubIssue": "JOSA-770", "jobs": jobs}
+        return {"version": 1, "source": "registry/automations/", "hubIssue": "JOSA-770", "jobs": jobs,
+                "known": {"server": known_jobs(registry["automations"], ("paperclip-vm",))}}
     if view == "dashboard":
         return {
             kind: [

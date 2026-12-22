@@ -311,6 +311,7 @@ Credentials and renewals are shown as counts only.
 | Ward Flow offsite backup | - | not checked |
 | Postgres daily | - | not checked |
 | Postgres weekly | - | not checked |
+| Hourly list of server timers and cron jobs (not installed yet) | - | not checked |
 | work-bookings-retention-purge | - | not checked |
 | purge-stale-teaching-epa-magic-links | - | not checked |
 | purge-expired-rag-queries | - | not checked |

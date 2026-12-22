@@ -656,6 +656,85 @@
       "status": "active",
       "undo": "Set this record to paused and switch off the Claude scheduled task",
       "source": "registry/census.py"
+    },
+    {
+      "id": "server-schedule-listing",
+      "aliases": [
+        "server-timer-paperclip-schedule-list.timer"
+      ],
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Compares the server's timers and cron jobs with this registry",
+      "maxGapMinutes": 180,
+      "evidence": "Read time inside the local server schedule list, accepted only when its digest matches",
+      "status": "paused",
+      "undo": "Timer not installed; once installed, disable paperclip-schedule-list.timer and set this record to paused",
+      "source": "vm/services/paperclip-schedule-list.timer"
     }
-  ]
+  ],
+  "known": {
+    "server": [
+      {
+        "labels": [
+          "paperclip-automation-checker"
+        ],
+        "name": "checks this register against josa-770 evidence, raises 'automation stale: <id>' issues, refreshes automation freshness",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "paperclip-morning-brief"
+        ],
+        "name": "daily morning brief document on the 'daily brief' issue (sweeper; retired 20 dec 2026, replaced by the codex daily brief routine)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "paperclip-spend-meter"
+        ],
+        "name": "daily aud 60 spend report with coverage and one unassigned alert per monthly threshold",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "paperclip-sweeper"
+        ],
+        "name": "paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no pc needed)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "paperclip-wa-health-trim-dry-run"
+        ],
+        "name": "daily paperclip work-mail trim dry run (timer shipped but not enabled)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "paperclip-weekly-done-spot-audit"
+        ],
+        "name": "weekly 10% done spot-audit notification (sweeper)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "server-schedule-listing",
+          "server-timer-paperclip-schedule-list.timer"
+        ],
+        "name": "hourly list of server timers and cron jobs (not installed yet)",
+        "expected": false,
+        "checked": true
+      }
+    ]
+  }
 }

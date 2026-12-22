@@ -68,6 +68,10 @@ On Sundays the task adds two invented jobs (`--drill`); the alert must name both
 
 Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.
 
+## Server timers and cron
+
+`vm/services/paperclip-schedule-list.mjs` lists this server's timers and cron jobs hourly. While `server-schedule-listing` is `active`, the checker compares that list with every `paperclip-vm` record (the register's `known` section) by id or alias, then name. A record is expected on the server only if it has a `server-timer-` or `server-cron-` label and is not paused or retired. A record with `"evidenceFrom": "listing"` also takes its last run from the list. A list over 3 hours old is stale, and one that cannot be trusted alerts after a day. Install and undo steps are in `README.md`.
+
 ## Fleet publisher check-in (JOSA-1282)
 
 In the existing standalone Codex fleet-register job, run the following once after
