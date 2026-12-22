@@ -347,19 +347,33 @@ async function streamCommandToHandle(command, exportTimeoutMs, tempHandle) {
   // Drain stderr without buffering unbounded output and never expose command args.
   child.stderr.resume();
   // Resolve (never reject) so an early spawn error cannot trigger an unhandled rejection
-  // while stdout is still being consumed.
-  const exitPromise = new Promise((resolveExit) => {
+  // while stdout is still being consumed, and settle immediately on timeout even if a
+  // descendant keeps stderr open after the parent exits.
+  let settleExit;
+  let exitSettled = false;
+  const finishExit = value => {
+    if (!exitSettled) {
+      exitSettled = true;
+      settleExit(value);
+    }
+  };
+  const exitPromise = new Promise(resolveExit => {
+    settleExit = resolveExit;
     child.once('error', err => {
       spawnError = err;
       child.stdout.destroy(err);
-      resolveExit({ code: null, signal: null, error: err });
+      child.stderr.destroy();
+      finishExit({ code: null, signal: null, error: err });
     });
-    child.once('close', (code, signal) => resolveExit({ code, signal, error: spawnError }));
+    child.once('close', (code, signal) => finishExit({ code, signal, error: spawnError }));
   });
   const timer = setTimeout(() => {
     timedOut = true;
     try { child.kill('SIGKILL'); } catch { /* already exited */ }
-    child.stdout.destroy(Object.assign(new Error('export timed out'), { killed: true }));
+    const timeoutErr = Object.assign(new Error('export timed out'), { killed: true });
+    child.stdout.destroy(timeoutErr);
+    child.stderr.destroy();
+    finishExit({ code: null, signal: 'SIGKILL', error: timeoutErr });
   }, exportTimeoutMs);
   timer.unref?.();
   try {

@@ -205,7 +205,9 @@ test('folder walk is iterative and has no recursive directory calls', async () =
   const text = await readFile(fileURLToPath(new URL('./exit-copy.mjs', import.meta.url)), 'utf8');
   assert.doesNotMatch(text, /files\.push\(\.\.\.await listFiles/);
   assert.match(text, /while \(stack\.length\)/);
-  assert.doesNotMatch(text, /\bstat\s*\(/);
+  // Reject standalone/path-following stat() calls; descriptor srcHandle.stat() on an O_NOFOLLOW handle is allowed.
+  assert.doesNotMatch(text, /(?<!\.)\bstat\s*\(/);
+  assert.doesNotMatch(text, /\bfs(?:Promises)?\.stat\s*\(/);
 });
 
 test('a 5,000-level-deep folder is walked without overflowing the call stack', { timeout: 120000 }, async () => {
@@ -645,4 +647,35 @@ test('nonexistent export executable returns item failure, cleans up temp file, a
   assert.deepEqual(await readdir(join(f.drive, 'Exit copies', '2026', 'missing-cmd')), []);
   assert.equal(json.items[1].ok, true);
   assert.equal(await readFile(join(f.drive, 'Exit copies', '2026', 'ok-note', 'note.txt'), 'utf8'), 'fake note\n');
+});
+
+test('export whose descendant keeps stderr open still times out promptly and cleans up', { timeout: 15000 }, async () => {
+  const f = await fixture();
+  const pidFile = join(f.root, 'grandchild.pid');
+  const childScript = [
+    'const fs = require("node:fs");',
+    'const { spawn } = require("node:child_process");',
+    'const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", "ignore", "inherit"], detached: true });',
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));`,
+    'gc.unref();',
+    'process.stdout.write("partial-before-exit", () => process.exit(0));',
+  ].join(' ');
+  const config = join(f.root, 'inherit-stderr.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'stderr-holder', kind: 'command', command: [process.execPath, '-e', childScript] },
+  ] }));
+  const started = Date.now();
+  try {
+    const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply', '--export-timeout-ms', '400']);
+    assert.ok(Date.now() - started < 10000, 'timeout must not hang waiting on inherited stderr');
+    assert.equal(code, 1);
+    assert.equal(json.items[0].ok, false);
+    assert.equal(json.items[0].reason, 'export timed out');
+    assert.deepEqual(await readdir(join(f.drive, 'Exit copies', '2026', 'stderr-holder')), []);
+  } finally {
+    try {
+      const gcPid = Number((await readFile(pidFile, 'utf8')).trim());
+      if (Number.isInteger(gcPid) && gcPid > 0) process.kill(gcPid, 'SIGKILL');
+    } catch { /* already exited */ }
+  }
 });
