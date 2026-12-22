@@ -404,6 +404,9 @@ test('a possible name far from a git commit id is allowed; a name near one, or b
     `Jane Citizen. ${filler}UMRN a1234567`,
     `Jane Citizen. ${filler}Hospital number: a1234567`,
     `Jane Citizen. ${filler}The patient id is a1234567.`,
+    `Jane Citizen. ${filler}Patient ID:        a1234567`,
+    `Jane Citizen. ${filler}Hospital number on file a1234567`,
+    `Jane Citizen. ${filler}See a1234567 (hospital number).`,
     `Jane Citizen. ${filler}See scan_a1234567 for detail.`,
     `Jane Citizen. ${filler}Commit d6628497, result A1234567`,
     `Jane Citizen\n${filler}\na1234567`,
@@ -415,4 +418,7 @@ test('a possible name far from a git commit id is allowed; a name near one, or b
   // The outgoing check still pairs a name anywhere with a birth date or clinical detail.
   const egress = checkStoreSendEgress(`Jane Citizen. ${filler}Commit d6628497. DOB 01/02/1990, started clozapine.`);
   assert.ok(egress.reasons.includes('name_plus_dob') && egress.reasons.includes('name_plus_clinical_detail'), egress.reasons.join());
+  const started = Date.now();
+  checkPaperclipPhi('a1234567 '.repeat(20000) + 'x'.repeat(200) + ' Jane Citizen.'.repeat(20000));
+  assert.ok(Date.now() - started < 1500, 'many ids and many names stay fast');
 });

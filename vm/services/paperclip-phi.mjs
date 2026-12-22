@@ -265,8 +265,9 @@ const COMMIT_ID_NAME_CHARS = 60;
 const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])/g;
 const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/;
 const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
+// "Patient ID:      a1234567", "hospital number on file a1234567", "a1234567 (hospital number)". Any padding is allowed.
 const INTRODUCED_ID_RE =
-  /\b(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier)\b[^A-Za-z0-9]{0,4}(?:(?:is|was)\s+)?[a-f]\d{7}(?![A-Za-z0-9])/i;
+  /\b(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier)\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[^A-Za-z0-9]+(?:hospital|patient|client|record|chart|unit|umrn|mrn|urn|number|identifier)\b/i;
 const FILENAME_ID_RE = /[A-Za-z0-9][_.-][a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[_.-][A-Za-z0-9]/;
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
@@ -278,8 +279,18 @@ function commitIdStarts(text) {
 }
 // `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.
 function hasNameSignal(text, commitIds = null) {
-  const counts = (index, length) => commitIds === null || commitIds.length === 0
-    || commitIds.some((at) => at - (index + length) <= COMMIT_ID_NAME_CHARS && index - (at + 8) <= COMMIT_ID_NAME_CHARS);
+  // Commit ids are sorted: find the first one that is not too far before the name, then check it is not too far after.
+  const counts = (index, length) => {
+    if (commitIds === null || commitIds.length === 0) return true;
+    let low = 0;
+    let high = commitIds.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (commitIds[middle] + 8 < index - COMMIT_ID_NAME_CHARS) low = middle + 1;
+      else high = middle;
+    }
+    return low < commitIds.length && commitIds[low] - (index + length) <= COMMIT_ID_NAME_CHARS;
+  };
   LABELLED_NAME_RE.lastIndex = 0;
   for (const match of text.matchAll(LABELLED_NAME_RE)) {
     if (!counts(match.index, match[0].length)) continue;
