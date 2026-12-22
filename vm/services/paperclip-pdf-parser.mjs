@@ -263,7 +263,7 @@ function collectNodeFlags(node, flags, checkTime) {
   for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
 }
 
-function extractPageContentText(streamText, pageFontEncodings, checkTime) {
+function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, checkTime) {
   const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true });
   const stack = [];
   const fontStack = [];
@@ -310,6 +310,25 @@ function extractPageContentText(streamText, pageFontEncodings, checkTime) {
         const enc = fontNode?.type === 'name' ? (pageFontEncodings.get(fontNode.value) ?? null) : null;
         activeEncoding = enc;
         if (!enc) hasUnsupportedEncoding = true;
+        stack.length = 0;
+        continue;
+      }
+      if (op === 'gs') {
+        const gsNode = stack.pop();
+        if (!gsNode || gsNode.type !== 'name') {
+          hasMalformed = true;
+          activeEncoding = null;
+          stack.length = 0;
+          continue;
+        }
+        const state = pageExtGStates.get(gsNode.value);
+        if (!state || state.invalid) {
+          hasMalformed = true;
+          activeEncoding = null;
+        } else if (state.hasFont) {
+          hasUnsupportedEncoding = true;
+          activeEncoding = null;
+        }
         stack.length = 0;
         continue;
       }
@@ -641,8 +660,30 @@ export function scanPdfDocument(buf, userLimits = {}) {
           }
         }
         page.fontEncodings = pageFontEncodings;
+        const pageExtGStates = new Map();
+        if (page.resources.entries.has('ExtGState')) {
+          const extGStates = resolveRef(page.resources.entries.get('ExtGState'));
+          if (!extGStates || extGStates.type !== 'dict') {
+            flags.add('pdf_malformed');
+          } else {
+            for (const [gsName, gsRef] of extGStates.entries.entries()) {
+              const gsDict = resolveRef(gsRef);
+              if (!gsDict || gsDict.type !== 'dict') {
+                flags.add('pdf_malformed');
+                pageExtGStates.set(gsName, { invalid: true });
+              } else if (gsDict.entries.has('Font')) {
+                flags.add('pdf_custom_font_encoding');
+                pageExtGStates.set(gsName, { hasFont: true });
+              } else {
+                pageExtGStates.set(gsName, { safe: true });
+              }
+            }
+          }
+        }
+        page.extGStates = pageExtGStates;
       } else {
         page.fontEncodings = new Map();
+        page.extGStates = new Map();
       }
 
       const contentsNode = page.node.entries.get('Contents');
@@ -659,7 +700,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
-      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, checkTime);
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, page.extGStates, checkTime);
       if (extracted.hasInlineImage) flags.add('pdf_contains_images');
       if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
       if (extracted.hasMalformed) flags.add('pdf_malformed');

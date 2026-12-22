@@ -391,3 +391,41 @@ test('Item 17c: q/Q graphics state saves and restores active font encoding and r
   assert.equal(bqRes.ok, false);
   assert.ok(bqRes.reasons.includes('pdf_malformed'), JSON.stringify(bqRes));
 });
+
+test('Item 17c: gs operator fails closed on ExtGState /Font or missing ExtGState and allows benign ExtGState', () => {
+  // ExtGState carrying /Font can silently override active font encoding and must fail closed.
+  const gsFontPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [6, '<< /Type /ExtGState /Font [3 0 R 12] >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /ExtGState << /GS1 6 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf /GS1 gs (Clean text) Tj ET')],
+  ]);
+  const gfRes = scanPdf(gsFontPdf);
+  assert.equal(gfRes.ok, false, JSON.stringify(gfRes));
+  assert.ok(gfRes.reasons.includes('pdf_custom_font_encoding'), JSON.stringify(gfRes));
+
+  // Missing ExtGState reference in gs operator fails closed as pdf_malformed.
+  const gsMissingPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf /GS_MISSING gs (Clean text) Tj ET')],
+  ]);
+  const gmRes = scanPdf(gsMissingPdf);
+  assert.equal(gmRes.ok, false, JSON.stringify(gmRes));
+  assert.ok(gmRes.reasons.includes('pdf_malformed'), JSON.stringify(gmRes));
+
+  // Benign ExtGState without /Font still passes.
+  const gsCleanPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [6, '<< /Type /ExtGState /ca 1 >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /ExtGState << /GS1 6 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf /GS1 gs (Clean text) Tj ET')],
+  ]);
+  assert.equal(scanPdf(gsCleanPdf).ok, true);
+});
