@@ -46,11 +46,13 @@ export function censusEvidence(census) {
 }
 
 /** Findings as Markdown lines, or [] when nothing needs doing. Holds no times, so an unchanged finding never rewrites its alert. */
-export function censusFindings(census) {
+// `covered` holds the names of jobs with their own direct check, so their run problems are not alerted twice.
+export function censusFindings(census, covered = new Set()) {
   const lines = [];
   const section = (title, items) => { if (items.length) lines.push(`**${title}**`, ...items.map((item) => `- ${item}`), ''); };
   for (const [problem, title] of HEADINGS) {
-    section(title, census.jobs.filter((job) => job.problems?.includes(problem)).map((job) => `${plain(job.name)} (${plain(job.id)})`));
+    section(title, census.jobs.filter((job) => job.problems?.includes(problem)
+      && !(['late', 'failed', 'switched off by GitHub'].includes(problem) && covered.has(job.id.toLowerCase()))).map((job) => `${plain(job.name)} (${plain(job.id)})`));
   }
   section('In the automation list but gone from its scheduler', census.vanished.map(plain));
   section('Could not be read', [

@@ -62,6 +62,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-automation-checker.mjs` | `/opt/paperclip/services/paperclip-automation-checker.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-automation-census.mjs` | `/opt/paperclip/services/paperclip-automation-census.mjs` (imported by the checker; install both together) |
+| `vm/services/paperclip-automation-direct-checks.mjs` | `/opt/paperclip/services/paperclip-automation-direct-checks.mjs` (imported by the checker and sweeper; install all three together) |
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |

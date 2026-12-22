@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { monitorBackups } from './backup-freshness.mjs';
+import { monitorBackups, proofSources, verdictNotes } from './backup-freshness.mjs';
 
 const now = Date.parse('2026-12-20T00:00:00Z');
 const issueRepo = 'BigSimmo/agent-estate';
@@ -201,8 +201,28 @@ test('the scheduled workflow passes every variable the monitor reads', async () 
   const step = workflow.split(/\n\s*- name: /).find(block => block.startsWith('Check backup freshness'));
   assert.ok(step, 'Check backup freshness step not found');
   assert.match(step, /run: node pc\/scripts\/backup-freshness\.mjs/);
-  const passed = [...step.matchAll(/^\s+([A-Z][A-Z0-9_]*): \$\{\{ (?:secrets\.([A-Z0-9_]+)|github\.token) \}\}\s*$/gm)];
+  const passed = [...step.matchAll(/^\s+([A-Z][A-Z0-9_]*): \$\{\{ (?:secrets\.([A-Z0-9_]+)|github\.token|inputs\.max_age_hours) \}\}\s*$/gm)];
   assert.deepEqual(passed.map(match => match[1]).sort(), wanted);
   for (const [, name, secret] of passed) if (secret) assert.equal(secret, name);
   assert.ok(wanted.includes('BACKUP_READ_TOKEN'));
+});
+
+test('a proof run tightens only the R2 limit and rejects a bad number', () => {
+  const config = [{ name: 'a', check: 'commit' }, { name: 'b', check: 'r2', maxAgeHours: 26 }];
+  assert.equal(proofSources(undefined, config), config);
+  assert.equal(proofSources('', config), config);
+  assert.deepEqual(proofSources('1', config).map(source => source.maxAgeHours), [undefined, 1]);
+  for (const bad of ['0', '-1', 'soon', 'Infinity', ' ']) assert.throws(() => proofSources(bad, config), /positive number/);
+});
+
+test('verdict notes keep the age verdict when only the issue write fails', async () => {
+  const [result] = await monitorBackups({
+    sources: [{ ...r2Source, maxAgeHours: 26 }], issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async url => url.startsWith(r2Origin) ? listing(['2026-12-18T00:00:00Z']) : new Response(null, { status: 500 }),
+  });
+  assert.equal(result.status, 'error');
+  assert.deepEqual(verdictNotes([result, { source: 'x', status: 'skipped: no token' }]), [
+    '::notice title=backup-verdict::hermes-r2 stale newest=2026-12-18T00:00:00.000Z',
+    '::notice title=backup-verdict::x skipped: no token newest=none',
+  ]);
 });

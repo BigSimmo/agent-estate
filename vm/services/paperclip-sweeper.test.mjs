@@ -3868,3 +3868,24 @@ test('review router: a future revisit date parks the review; today or past still
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
 });
+
+test('the sweeper passes worker status to the PC check and saves signs of life between checks', async (t) => {
+  const nowMs = at('05:20:00');
+  let polledAt = nowMs - 60_000;
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: `| other | ${new Date(nowMs).toISOString()} |` },
+    '/worker-leases/status': () => ({ activeLeases: [], lastPoll: { pc: { at: polledAt, workerId: 'desk' } } }),
+  });
+  const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub',
+    automationDocKeys: ['schedule'], automationRegister: { hubIssue: 'JOSA-770', jobs: [
+      { id: 'other', status: 'active', maxGapMinutes: 60 },
+      { id: 'pc-paperclip-pc-worker', status: 'active', maxGapMinutes: 30 }] } };
+  const first = await sweepOnce(input);
+  assert.equal(first.automationCheck.results[1].state, 'fresh');
+  polledAt = nowMs + 60_000;
+  const second = await sweepOnce({ ...input, nowMs: nowMs + 120_000 });
+  assert.equal(second.automationCheck, undefined);
+  assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
+});
