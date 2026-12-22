@@ -214,9 +214,10 @@ def main(argv=None):
         return
     now = datetime.datetime.now(UTC)
     not_read = dict(item.split("=", 1) for item in options.not_read)
-    repos, archived = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
+    left_out = {name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")}
+    repos, archived = find_repos(left_out)
     claude = claude_jobs(json.loads(Path(options.claude).read_text(encoding="utf-8"))) if options.claude else None
-    github = observe_github.observe(repos, archived=archived)
+    github = observe_github.observe(repos, archived=archived, complete=not left_out)
     text = render(payload(with_drill(github, now) if options.drill else github, claude, not_read, now, claude_registered()))
     if options.output:
         Path(options.output).write_text(text, encoding="utf-8")
