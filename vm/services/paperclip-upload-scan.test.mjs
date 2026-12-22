@@ -429,3 +429,30 @@ test('Item 17c: gs operator fails closed on ExtGState /Font or missing ExtGState
   ]);
   assert.equal(scanPdf(gsCleanPdf).ok, true);
 });
+
+test('Item 17c: lone-CR line continuation cannot split an identifier past the checks', () => {
+  for (const eol of ['\r', '\n', '\r\n']) {
+    const res = scanPdf(buildTextPdf([`Patient: Test Person UMRN: Z999\\${eol}9999`]));
+    assert.equal(res.error, 'phi_blocked', `${JSON.stringify(eol)} ${JSON.stringify(res)}`);
+  }
+});
+
+test('Item 17c: patient details in undrawn places are refused', () => {
+  const p = 'Patient: Test Person UMRN: Z9999999';
+  const clean = buildTextPdf(['Weekly ward summary']).toString('latin1');
+  const cases = {
+    actualText: buildTextPdf([`x) Tj ET /Span << /ActualText (${p}) >> BDC EMC BT (y`]),
+    contentComment: buildTextPdf([`x) Tj ET\n% ${p}\nBT (y`]),
+    trailerString: buildTextPdf(['Weekly ward summary'], { trailerExtra: ` /Note (${p})` }),
+    fileComment: Buffer.from(clean.replace('startxref', `% ${p}\nstartxref`), 'latin1'),
+    strayBytes: Buffer.from(clean.replace('startxref', `${p}\nstartxref`), 'latin1'),
+  };
+  for (const [name, pdf] of Object.entries(cases)) assert.equal(scanPdf(pdf).error, 'phi_blocked', name);
+});
+
+test('Item 17c: a long run of newlines does not stall the parser', () => {
+  const pdf = buildTextPdf([`Weekly ward summary${'\n'.repeat(200000)}`], { compress: false });
+  const started = Date.now();
+  scanPdf(pdf);
+  assert.ok(Date.now() - started < 4000, `${Date.now() - started} ms`);
+});

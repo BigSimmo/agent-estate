@@ -54,12 +54,14 @@ class PdfLimitError extends Error {
 const isPdfWs = (ch) => ch === 0x00 || ch === 0x09 || ch === 0x0a || ch === 0x0c || ch === 0x0d || ch === 0x20;
 const isPdfDelim = (ch) => ch === 0x28 || ch === 0x29 || ch === 0x3c || ch === 0x3e || ch === 0x5b || ch === 0x5d || ch === 0x7b || ch === 0x7d || ch === 0x2f || ch === 0x25;
 
+// One pass, so an escaped backslash is never re-read as the start of another escape, and all three
+// end-of-line forms (CRLF, lone CR, LF) are removed as line continuations.
 function unescapePdfLiteral(raw) {
-  return raw
-    .replace(/\\([nrtbf])/g, (_, c) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }[c]))
-    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8) & 255))
-    .replace(/\\\r?\n/g, '')
-    .replace(/\\(.)/gs, '$1');
+  return raw.replace(/\\(?:([0-7]{1,3})|(\r\n|\r|\n)|([\s\S]))/g, (_, octal, eol, ch) => {
+    if (octal !== undefined) return String.fromCharCode(parseInt(octal, 8) & 255);
+    if (eol !== undefined) return '';
+    return ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' })[ch] ?? ch;
+  });
 }
 
 function decodePdfTextBytes(bytes) {
@@ -82,12 +84,13 @@ function decodePdfNameToken(rawName) {
 }
 
 class PdfReader {
-  constructor(raw, pos, checkTime, maxDepth, { rawBytes = false } = {}) {
+  constructor(raw, pos, checkTime, maxDepth, { rawBytes = false, comments = null } = {}) {
     this.raw = raw;
     this.pos = pos;
     this.checkTime = checkTime;
     this.maxDepth = maxDepth;
     this.rawBytes = rawBytes;
+    this.comments = comments;
   }
 
   skipWs() {
@@ -98,7 +101,9 @@ class PdfReader {
       const ch = raw.charCodeAt(this.pos);
       if (isPdfWs(ch)) { this.pos += 1; continue; }
       if (ch === 0x25) {
+        const from = this.pos;
         while (this.pos < len && raw.charCodeAt(this.pos) !== 0x0a && raw.charCodeAt(this.pos) !== 0x0d) this.pos += 1;
+        this.comments?.push(raw.slice(from, this.pos));
         continue;
       }
       break;
@@ -234,6 +239,13 @@ function collectNodeStrings(node, out, checkTime) {
   }
 }
 
+// Content-stream strings that are not drawn (for example /ActualText) still travel with the file.
+function collectContentStrings(node, out) {
+  if (node.type === 'string') out.push(decodePdfTextBytes(node.rawBytes));
+  else if (node.type === 'array') for (const item of node.items) collectContentStrings(item, out);
+  else if (node.type === 'dict') for (const val of node.entries.values()) collectContentStrings(val, out);
+}
+
 function collectNodeFlags(node, flags, checkTime) {
   if (!node) return;
   checkTime();
@@ -263,8 +275,8 @@ function collectNodeFlags(node, flags, checkTime) {
   for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
 }
 
-function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, checkTime) {
-  const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true });
+function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, checkTime, hidden) {
+  const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true, comments: hidden });
   const stack = [];
   const fontStack = [];
   const pieces = [];
@@ -286,6 +298,7 @@ function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, c
       if (reader.pos >= streamText.length) break;
       const val = reader.readValue(0);
       if (val.type !== 'keyword') {
+        collectContentStrings(val, hidden);
         stack.push(val);
         if (stack.length > 256) stack.shift();
         continue;
@@ -414,7 +427,10 @@ export function scanPdfDocument(buf, userLimits = {}) {
       }
     }
 
-    const trailer = new PdfReader(raw, trailerIdx + 7, checkTime, limits.maxDepth).readValue(0);
+    const hidden = []; // comments and undrawn strings: screened for patient details and secrets
+    const trailerReader = new PdfReader(raw, trailerIdx + 7, checkTime, limits.maxDepth, { comments: hidden });
+    const trailer = trailerReader.readValue(0);
+    const covered = [[xrefOffset, trailerReader.pos]];
     if (trailer.type !== 'dict') return fatal('pdf_malformed');
     if (trailer.entries.has('Prev')) return fatal('pdf_incremental_update');
     if (trailer.entries.has('XRefStm')) return fatal('pdf_unsupported_xref_stream');
@@ -427,7 +443,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
     for (const [objNum, info] of inUse) {
       checkTime();
       if (info.offset < 0 || info.offset >= raw.length) return fatal('pdf_malformed');
-      const r = new PdfReader(raw, info.offset, checkTime, limits.maxDepth);
+      const r = new PdfReader(raw, info.offset, checkTime, limits.maxDepth, { comments: hidden });
       if (Number(r.readWord()) !== objNum || Number(r.readWord()) !== info.gen || r.readWord() !== 'obj') {
         return fatal('pdf_malformed');
       }
@@ -448,17 +464,33 @@ export function scanPdfDocument(buf, userLimits = {}) {
         streamRanges.push([sPos, endIdx]);
       }
       if (r.readWord() !== 'endobj') return fatal('pdf_malformed');
+      covered.push([info.offset, r.pos]);
       objects.set(objNum, { num: objNum, gen: info.gen, value, streamRaw, decoded: null });
     }
 
     const isInStream = (idx) => streamRanges.some(([s, e]) => idx >= s && idx < e);
-    const objDeclRe = /(?:^|[\r\n])\s*(\d+)\s+(\d+)\s+obj\b/g;
+    // Leading run excludes end-of-line bytes: `\s*` here was quadratic on a long run of newlines.
+    const objDeclRe = /(?:^|[\r\n])[ \t\f\0]*(\d+)\s+(\d+)\s+obj\b/g;
     let dm;
     while ((dm = objDeclRe.exec(raw)) !== null) {
       checkTime();
       if (isInStream(dm.index)) continue;
       if (!inUse.has(Number(dm[1]))) return fatal('pdf_unreferenced_objects');
     }
+
+    // Bytes outside every object, the xref table and the trailer may hold only comments and startxref.
+    let gapStart = 0;
+    const gaps = [];
+    for (const [start, end] of covered.sort((x, y) => x[0] - y[0])) {
+      if (start > gapStart) gaps.push(raw.slice(gapStart, start));
+      gapStart = Math.max(gapStart, end);
+    }
+    gaps.push(raw.slice(gapStart));
+    const gapText = gaps.join('\n');
+    hidden.push(...(gapText.match(/%[^\r\n]*/g) || []));
+    const strayBytes = gapText.replace(/%[^\r\n]*/g, '').replace(/startxref\s+\d+/g, '');
+    const hasStrayBytes = /[^\0\t\n\f\r ]/.test(strayBytes);
+    if (hasStrayBytes) hidden.push(strayBytes);
 
     const lookupRefObject = (ref) => {
       if (!ref || ref.type !== 'ref') return null;
@@ -545,6 +577,8 @@ export function scanPdfDocument(buf, userLimits = {}) {
 
     const flags = new Set();
     const texts = [];
+    if (hasStrayBytes) flags.add('pdf_malformed');
+    collectNodeStrings(trailer, texts, checkTime);
     for (const obj of objects.values()) {
       checkTime();
       collectNodeStrings(obj.value, texts, checkTime);
@@ -700,7 +734,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
-      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, page.extGStates, checkTime);
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, page.extGStates, checkTime, hidden);
       if (extracted.hasInlineImage) flags.add('pdf_contains_images');
       if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
       if (extracted.hasMalformed) flags.add('pdf_malformed');
@@ -723,6 +757,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
       }
     }
 
+    texts.push(...hidden);
     const reasons = [...flags];
     return { ok: reasons.length === 0, fatalOpaque: false, pageCount: leafPages.length, texts, reasons };
   } catch (err) {
