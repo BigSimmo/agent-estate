@@ -259,6 +259,7 @@ export async function encrypt(root, opts, deps = {}) {
   const identity = parseIdentity(opts.identity);
   const realRoot = fs.realpathSync.native(root);
   const out = resolveOut(root, opts);
+  checkNamesOut(opts.namesOut, root, out);
   const minFree = (opts.minFreeMb ?? 1024) * 1024 * 1024;
   const ctx = { age: opts.age ?? 'age', recipients, identity, deps };
   const head = checkRunFile(out, identity);
@@ -313,7 +314,7 @@ export async function encrypt(root, opts, deps = {}) {
     r.verifiedCopies = r.copied + r.alreadyDone;
   } finally {
     unlock();
-    if (opts.namesOut && problems.length) writeNames(opts.namesOut, out, problems);
+    if (opts.namesOut && problems.length) writeNames(opts.namesOut, problems);
   }
   return r;
 }
@@ -374,8 +375,18 @@ async function encryptOne(ctx, out, f, manifest, minFree) {
   }
 }
 
-function writeNames(namesOut, out, rows) {
-  if (inside(realish(namesOut), out)) throw new Refused('--names-out must be outside the encrypted folder');
+// The report must never replace anything, above all an original. Checked before any work starts.
+function checkNamesOut(namesOut, root, out) {
+  if (!namesOut) return;
+  if (inside(realish(namesOut), out) || inside(realish(namesOut), fs.realpathSync.native(root))) {
+    throw new Refused('--names-out must be outside the source folder and the encrypted folder');
+  }
+  if (fs.lstatSync(namesOut, { throwIfNoEntry: false })) throw new Refused('--names-out already exists; give a new file name');
+}
+
+function writeNames(namesOut, rows) {
+  // 'wx' refuses a file that appeared since the check, which also covers another name for an original.
+  fs.closeSync(fs.openSync(namesOut, 'wx', 0o600));
   writePrivate(namesOut, rows);
 }
 
@@ -388,6 +399,7 @@ function openExisting(opts, out) {
 // Decrypt every copy again and check that every file now in the source folder has a good copy.
 export async function verify(root, opts) {
   const out = resolveOut(root, opts);
+  checkNamesOut(opts.namesOut, root, out);
   const ctx = openExisting(opts, out);
   const manifest = readManifest(out);
   const good = new Set();
@@ -410,7 +422,7 @@ export async function verify(root, opts) {
     if (covered) r.sourceCovered += 1; else { r.sourceNotCovered += 1; problems.push({ path: f.rel, problem: 'no-good-copy' }); }
   }
   Object.assign(r, { linksSkipped: s.links, unreadable: s.unreadable });
-  if (opts.namesOut && problems.length) writeNames(opts.namesOut, out, problems);
+  if (opts.namesOut && problems.length) writeNames(opts.namesOut, problems);
   return r;
 }
 

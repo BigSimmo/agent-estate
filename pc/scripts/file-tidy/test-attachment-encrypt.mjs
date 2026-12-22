@@ -266,3 +266,26 @@ test('identity parsing', () => {
   assert.equal(parseIdentity(`\uFEFF${KEY.identity}\n`), KEY.identity);
   assert.throws(() => parseIdentity(`${KEY.identity}\n${WRONG.identity}`));
 });
+
+test('the problems report never replaces an original or any other existing file', async t => {
+  const { base, root, opts } = setup(t);
+  await encrypt(root, opts);
+  const added = join(root, 'added-later.txt');
+  fs.writeFileSync(added, 'original text');
+  const other = join(base, 'other.txt');
+  fs.writeFileSync(other, 'keep me');
+  for (const namesOut of [added, join(root, 'new-report.json'), other]) {
+    await assert.rejects(verify(root, { ...opts, namesOut }), /--names-out/);
+    await assert.rejects(encrypt(root, { ...opts, namesOut }), /--names-out/);
+  }
+  assert.equal(fs.readFileSync(added, 'utf8'), 'original text');
+  assert.equal(fs.readFileSync(other, 'utf8'), 'keep me');
+  assert.equal(fs.existsSync(join(root, 'new-report.json')), false);
+  if (process.platform !== 'win32') {
+    const link = join(base, 'link.json');
+    fs.symlinkSync(added, link);
+    await assert.rejects(verify(root, { ...opts, namesOut: link }), /--names-out/);
+  }
+  await verify(root, { ...opts, namesOut: join(base, 'report.json') });
+  assert.equal(JSON.parse(fs.readFileSync(join(base, 'report.json'))).length, 1);
+});
