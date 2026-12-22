@@ -10,7 +10,8 @@ import { REMOTE_COMMAND, sshArgs } from '../worker/adapters/dispatch-cloud.mjs';
 import { isSafeLabel, isSafeName, nameKey } from './paperclip-automation-listings.mjs';
 
 const LATE_MS = 3 * 60 * 60 * 1000;
-const FOLDER = '/var/lib/paperclip-schedules';
+// The worker owns only this subfolder. The checker reads links to it in the root-owned parent (see the .service file).
+const FOLDER = '/var/lib/paperclip-schedules/cloud';
 export const CLOUDS = {
   hermes: { prefix: 'hermes-cloud-', source: 'Hermes Cloud cron', title: 'Hermes Cloud schedules', path: `${FOLDER}/hermes-cloud.md` },
   openclaw: { prefix: 'openclaw-cloud-', source: 'OpenClaw Cloud cron', title: 'OpenClaw Cloud schedules', path: `${FOLDER}/openclaw-cloud.md` },

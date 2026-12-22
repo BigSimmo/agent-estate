@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseCensus } from './paperclip-automation-census.mjs';
+import { LISTINGS } from './paperclip-automation-listings.mjs';
 import { CLOUDS, collectClouds, hermesCommand, readers } from './paperclip-cloud-schedule-list.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -130,4 +131,27 @@ test('the service is a locked-down worker oneshot and the timer is six-hourly', 
   const timer = fs.readFileSync(new URL('./paperclip-cloud-schedule-list.timer', import.meta.url), 'utf8');
   assert.match(timer, /^OnCalendar=\*-\*-\* 00\/6:20:00\r?$/m);
   assert.doesNotMatch(timer, /^\s*Unit=/m);
+});
+
+test('each list is written in the folder the worker owns, and the checker reads it through the parent link', (t) => {
+  const service = fs.readFileSync(new URL('./paperclip-cloud-schedule-list.service', import.meta.url), 'utf8');
+  const { dir: root } = folder(t);
+  const at = (file) => path.join(root, file);
+  fs.mkdirSync(at('var/lib/paperclip-schedules/cloud'), { recursive: true });
+  const parent = at('var/lib/paperclip-schedules');
+  for (const [, target, link] of service.matchAll(/^ExecStartPre=\+\/usr\/bin\/ln -sfn (\S+) (\S+)$/gm)) fs.symlinkSync(target, at(link));
+  const before = fs.readdirSync(parent).sort();
+  const paths = Object.fromEntries(Object.entries(CLOUDS).map(([key, cloud]) => [key, at(cloud.path)]));
+  for (const file of Object.values(paths)) assert.equal(path.dirname(file), path.join(parent, 'cloud'));
+  fs.chmodSync(parent, 0o555); // like the server, where root owns it
+  try {
+    const read = Object.fromEntries(Object.keys(CLOUDS).map((key) => [key, () => ({ jobs: [], problem: null })]));
+    assert.ok(collectClouds({ read, paths, nowMs: Date.now() }).every((result) => result.written));
+    assert.deepEqual(fs.readdirSync(parent).sort(), before);
+    for (const key of ['hermes-cloud', 'openclaw-cloud']) {
+      const link = at(LISTINGS[key].path);
+      assert.ok(fs.lstatSync(link).isSymbolicLink());
+      assert.match(fs.readFileSync(link, 'utf8'), /"digest"/);
+    }
+  } finally { fs.chmodSync(parent, 0o755); }
 });
