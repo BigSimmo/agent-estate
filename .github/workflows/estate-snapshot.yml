@@ -9,6 +9,12 @@ on:
       - docs/automation-register.json
       - vm/services/paperclip-automation-*
       - vm/services/paperclip-connector-signins*
+      - vm/services/paperclip-schedule-list*
+      - vm/services/paperclip-cloud-schedule-list*
+      - vm/services/paperclip_cloud_schedule*
+      - vm/services/test_paperclip_cloud_schedule.py
+      - vm/worker/adapters/dispatch-cloud.mjs
+      - pc/scripts/schedule-list/**
       - vm/services/paperclip-phi.mjs
       - vm/services/paperclip-phi.test.mjs
       - vm/services/paperclip-rules-digest*
@@ -41,8 +47,8 @@ jobs:
         with:
           node-version: 24
       - run: node --test import-exclusions.test.mjs pc/adapters/test-wrapper-outcomes.mjs vm/services/paperclip-phi.test.mjs vm/services/paperclip-rules-digest.test.mjs vm/verification/mcp-portal-proof.test.mjs vm/verification/doors-gate.test.mjs vm/verification/mcp-config-audit.test.mjs vm/verification/cloud-cutover-gate.test.mjs vm/verification/door-config-gen.test.mjs vm/verification/daily-brief-mail-gate.test.mjs
-      - run: python3 -B registry/test_registry.py && python3 -B registry/test_gate.py && python3 -B registry/test_nudge.py && python3 -B registry/test_exists_check.py && python3 -B registry/test_retire_proposals.py && python3 -B registry/test_trends.py && python3 -B registry/test_sweep.py && python3 -B registry/test_docs_check.py && python3 -B registry/test_ledger.py && python3 -B registry/test_observe_github.py && python3 -B registry/test_census.py && python3 -B registry/test_signin_tests.py && python3 registry/gate.py
-      - run: node --test vm/services/paperclip-automation-checker.test.mjs vm/services/paperclip-automation-census.test.mjs vm/services/paperclip-connector-signins.test.mjs pc/scripts/test-deployed-vs-repo-check.mjs pc/scripts/test-archive-proposals.mjs
+      - run: python3 -B registry/test_registry.py && python3 -B registry/test_gate.py && python3 -B registry/test_nudge.py && python3 -B registry/test_exists_check.py && python3 -B registry/test_retire_proposals.py && python3 -B registry/test_trends.py && python3 -B registry/test_sweep.py && python3 -B registry/test_docs_check.py && python3 -B registry/test_ledger.py && python3 -B registry/test_observe_github.py && python3 -B registry/test_census.py && python3 -B registry/test_signin_tests.py && python3 -B vm/services/test_paperclip_cloud_schedule.py && python3 registry/gate.py
+      - run: node --test vm/services/paperclip-automation-checker.test.mjs vm/services/paperclip-automation-census.test.mjs vm/services/paperclip-connector-signins.test.mjs vm/services/paperclip-automation-direct-checks.test.mjs vm/services/paperclip-automation-listings.test.mjs vm/services/paperclip-schedule-list.test.mjs vm/services/paperclip-cloud-schedule-list.test.mjs pc/scripts/schedule-list/pc-schedule-list.test.mjs pc/scripts/test-deployed-vs-repo-check.mjs pc/scripts/test-archive-proposals.mjs
 
   prune-drive-refusal:
     name: prune-drive-refusal (windows)

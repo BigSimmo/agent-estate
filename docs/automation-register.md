@@ -80,6 +80,16 @@ After repairing a connector, run the task by hand so its alert closes without wa
 
 **Switching it on:** the record starts `paused`. Install `paperclip-connector-signins.mjs`, then the checker, run the task once (`build --first-run`; every later run passes the last document with `--previous`), check the document, and only then set `registry/automations/connector-signin-tests.json` to `active`. Undo: set it back to `paused`.
 
+## Server timers and cron
+
+`vm/services/paperclip-schedule-list.mjs` lists this server's timers and cron jobs hourly. While `server-schedule-listing` is `active`, the checker compares that list with every `paperclip-vm` record (the register's `known` section) by id or alias, then name. A record is expected on the server only if it has a `server-timer-` or `server-cron-` label and is not paused or retired. A record with `"evidenceFrom": "listing"` also takes its last run from the list. A list over 3 hours old is stale, and one that cannot be trusted alerts after a day. Install and undo steps are in `README.md`.
+
+## Cloud and PC job lists
+
+`vm/services/paperclip-cloud-schedule-list.mjs` lists the Hermes Cloud and OpenClaw Cloud jobs every 6 hours. The checker reads a list only when `hermes-cloud-cron-jobs` or `openclaw-cloud-cron-jobs` is `active` and has `"listing": true`; neither has it yet. It compares each list with every record on that host (the register's `known` section) by id or alias, with or without the `hermes-cloud-` or `openclaw-cloud-` prefix, then name. A record on that host is expected in the list unless it is paused or retired. One-shot jobs are never reported as unlisted, gone or not scheduled. A list that could not be read at all is unreadable, and alerts after a day; a partial list reports nothing as gone.
+
+The register also carries `known.pc`, and the checker holds its comparison settings, but no PC list is read: how to upload it is undecided.
+
 ## Fleet publisher check-in (JOSA-1282)
 
 In the existing standalone Codex fleet-register job, run the following once after

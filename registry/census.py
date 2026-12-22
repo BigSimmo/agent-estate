@@ -1,10 +1,11 @@
 """Daily cloud census: what each scheduler really holds, compared with the automation registry.
 
-  python registry/census.py build [--claude FILE] [--not-read "NAME=REASON" ...] [--drill] [--output FILE]
+  python registry/census.py build [--claude FILE] [--cloudflare FILE] [--not-read "NAME=REASON" ...] [--drill] [--output FILE]
   python registry/census.py verify FILE
 
 `build` reads every GitHub repository it can find (read-only), so a new one is picked up by itself, and Claude's scheduled tasks from FILE, a JSON list of
-{"id", "name", "cron", "enabled", "createdAt", "lastRunAt", "lastResult"}. It prints the Markdown for the private
+{"id", "name", "cron", "enabled", "createdAt", "lastRunAt", "lastResult"}, and Cloudflare's
+workers, a JSON list of every worker as {"name", "cron": [...]} with an empty list for one that has no timer. It prints the Markdown for the private
 JOSA-770 document `schedule-census`, which vm/services/paperclip-automation-census.mjs reads. The digest lets that
 reader refuse a copy that lost or changed a row. Say `--not-read "GitHub REPO=REASON"` for a repository known to be out of reach. Never commit the output: it names private repositories.
 """
@@ -125,30 +126,47 @@ def claude_jobs(rows):
     return jobs
 
 
-def claude_registered(root=ROOT):
-    """Listed Claude tasks, by record name or, for a monitored job, by its `claude-task-` alias."""
+def cloudflare_jobs(rows):
+    """Workers with a timer. Cloudflare does not say when a timer last ran, so lateness cannot be judged."""
+    if not rows or len({row["name"].lower() for row in rows}) != len(rows):
+        raise ValueError("Cloudflare worker list is empty or repeats a name")
+    for row in rows:
+        if not isinstance(row["cron"], list) or not all(isinstance(cron, str) and cron.strip() for cron in row["cron"]):
+            raise ValueError(f"Cloudflare worker {row['name']!r}: cron must be a list of schedules")
+    return [{"id": f"cloudflare-worker-{row['name'].lower()}", "name": f"Cloudflare: {row['name']}", "cron": row["cron"], "enabled": True,
+             "lastRunAt": None, "lastResult": "unknown", "runsUnknown": True} for row in rows if row["cron"]]
+
+
+def registered(prefix, root=ROOT):
+    """Listed jobs of one scheduler, by record name or, for a monitored job, by an alias with that prefix."""
     labels = set()
     for file in (root / "automations").glob("*.json"):
-        labels |= {file.stem, *json.loads(file.read_text(encoding="utf-8")).get("checker", {}).get("aliases", [])}
-    return {label.lower() for label in labels if label.startswith("claude-task-")}
+        record = json.loads(file.read_text(encoding="utf-8"))
+        if record.get("deletion") != "already-removed":
+            labels |= {file.stem, *record.get("checker", {}).get("aliases", [])}
+    return {label.lower() for label in labels if label.lower().startswith(prefix)}
 
 
-def payload(github, claude, not_read, now, claude_keys):
-    """`github` is observe_github.observe() output; `claude` is claude_jobs() output, or None when it was not read."""
+def payload(github, lists, not_read, now, keys):
+    """`github` is observe_github.observe() output. `lists` maps "Claude" and "Cloudflare" to their jobs, or None when not
+    read; `keys` maps the same names to the ids already listed."""
     unlisted = {f"gha-{name.replace('/', '-')}" for name in github["unclaimed"]}
     jobs = [{**job, "id": f"gha-{job['repo'].split('/')[1].lower()}-{job['workflow'].lower()}",
              "name": f"{job['repo'].split('/')[1]}: {job['workflow']}"} for job in github["jobs"]]
     sources = [{"name": "GitHub", "jobs": len(jobs), "problem": "; ".join(
         f"{repo.split('/')[1]}: {why}" for repo, why in sorted(github["unreadable"].items())) or None}]
     vanished = list(github["vanished"])
-    if claude is None:
-        not_read = {**not_read, "Claude": not_read.get("Claude", "no list supplied")}
-    else:
-        ids = {job["id"] for job in claude}
-        unlisted |= ids - claude_keys
-        vanished += sorted(claude_keys - ids)
-        jobs += claude
-        sources.append({"name": "Claude", "jobs": len(claude), "problem": None})
+    for name, found in lists.items():
+        if found is None:
+            # Not "not read:", which is for systems never connected: losing one of these must raise the alert.
+            sources.append({"name": name, "jobs": 0, "problem": f"list missing: {not_read.get(name, 'not supplied')}"})
+            continue
+        ids = {job["id"] for job in found}
+        unlisted |= ids - keys[name]
+        vanished += sorted(keys[name] - ids)
+        jobs += found
+        sources.append({"name": name, "jobs": len(found), "problem": None})
+    not_read = {name: why for name, why in not_read.items() if name not in lists}
     sources += [{"name": name, "jobs": 0, "problem": f"not read: {why}"} for name, why in sorted(not_read.items())]
     rows = []
     for job in sorted(jobs, key=lambda job: job["id"]):
@@ -159,7 +177,7 @@ def payload(github, claude, not_read, now, claude_keys):
             if job["lastResult"] == "failed":
                 problems.append("failed")
             try:
-                if is_late(job, now):
+                if not job.get("runsUnknown") and is_late(job, now):
                     problems.append("late")
             except ValueError:
                 problems.append("schedule not understood")
@@ -203,6 +221,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
     build.add_argument("--claude")
+    build.add_argument("--cloudflare", help='every worker: [{"name", "cron": []}]')
     build.add_argument("--not-read", action="append", default=[])
     build.add_argument("--drill", action="store_true", help="add two invented jobs that must raise the alert")
     build.add_argument("--output")
@@ -215,9 +234,11 @@ def main(argv=None):
     now = datetime.datetime.now(UTC)
     not_read = dict(item.split("=", 1) for item in options.not_read)
     repos, archived = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
-    claude = claude_jobs(json.loads(Path(options.claude).read_text(encoding="utf-8"))) if options.claude else None
+    lists = {name: read_rows(json.loads(Path(file).read_text(encoding="utf-8"))) if file else None
+             for name, file, read_rows in (("Claude", options.claude, claude_jobs), ("Cloudflare", options.cloudflare, cloudflare_jobs))}
+    keys = {"Claude": registered("claude-task-"), "Cloudflare": registered("cloudflare-worker-")}
     github = observe_github.observe(repos, archived=archived)
-    text = render(payload(with_drill(github, now) if options.drill else github, claude, not_read, now, claude_registered()))
+    text = render(payload(with_drill(github, now) if options.drill else github, lists, not_read, now, keys))
     if options.output:
         Path(options.output).write_text(text, encoding="utf-8")
     else:
