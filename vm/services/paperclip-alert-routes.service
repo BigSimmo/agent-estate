@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/paperclip/paperclip.env
+EnvironmentFile=/etc/paperclip/notify.env
 EnvironmentFile=/etc/paperclip/alert-routes.env
 ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-alert-routes.mjs
 TimeoutStartSec=4min

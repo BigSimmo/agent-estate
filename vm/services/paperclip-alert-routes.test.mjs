@@ -333,7 +333,7 @@ test('the units run every five minutes, as the service account, with a private s
   const read = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
   assert.match(read('./paperclip-alert-routes.timer'), /^OnUnitActiveSec=5min$/m);
   const service = read('./paperclip-alert-routes.service');
-  for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/alert-routes.env']) {
+  for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/notify.env', 'EnvironmentFile=/etc/paperclip/alert-routes.env']) {
     assert.ok(service.split(/\r?\n/).includes(line), line);
   }
 });
