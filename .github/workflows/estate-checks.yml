@@ -44,6 +44,8 @@ jobs:
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
         run: node --test tools/intent/*.test.mjs
+      - name: PR labels and merge gate (made-up PRs)
+        run: node --test tools/pr-gate/pr-gate.test.mjs
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |

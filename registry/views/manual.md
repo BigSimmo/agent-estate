@@ -67,7 +67,27 @@ Credentials and renewals are shown as counts only.
 | PR 1872 Merge Watch | - | not checked |
 | estate-settings-notion-refresh | - | not checked |
 | deferred-ledger-review | - | not checked |
+| Claude scheduled task jiqs8g | - | 2026-12-22 |
+| Claude scheduled task xotitk | - | 2026-12-22 |
+| Claude scheduled task luwutd | - | 2026-12-22 |
+| Claude scheduled task zj7e5h | - | 2026-12-22 |
+| Claude scheduled task sohuna | - | 2026-12-22 |
+| Claude scheduled task uw268q | - | 2026-12-22 |
+| Claude scheduled task 5tjyed | - | 2026-12-22 |
+| Claude scheduled task 9sbwse | - | 2026-12-22 |
+| Claude scheduled task pgqhtr | - | 2026-12-22 |
+| Claude scheduled task 6ifkkc | - | 2026-12-22 |
+| Claude scheduled task 5qse54 | - | 2026-12-22 |
+| Claude scheduled task qrm6ea | - | 2026-12-22 |
+| Claude scheduled task m1blni | - | 2026-12-22 |
+| Claude scheduled task lrrgtx | - | 2026-12-22 |
+| Claude scheduled task mky7av | - | 2026-12-22 |
+| Claude scheduled task q9lc55 | - | 2026-12-22 |
+| Claude scheduled task ankk7w | - | 2026-12-22 |
+| Claude scheduled task rhv3mr | - | 2026-12-22 |
+| Claude scheduled task uyou97 | - | 2026-12-22 |
 | 90-day rule reference scan and single private ai-rules PR proposal; no automatic publication | - | not checked |
+| Daily cloud census of scheduled jobs | - | not checked |
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
 | josh-edge-hub daily | - | not checked |
 | josh-edge-hub interval | - | not checked |
@@ -85,18 +105,33 @@ Credentials and renewals are shown as counts only.
 | Refresh Local Chats every 4 hours | - | not checked |
 | Retry Remember dispatch (30m) | - | not checked |
 | Weekly Atlas review (PC-only; needs local Codex) | codex | not checked |
+| Weekly connector sign-in tests | - | not checked |
 | Crosswalk OpenClaw connector (removed 18 Dec 2026) | hermes-cloud | not checked |
 | Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
 | Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
-| Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
+| Weekly backup integrity checks for OpenClaw/Hermes config backups | claude | not checked |
+| hermes-config-checks | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| backup-freshness | - | 2026-12-22 |
+| docs-freshness | - | 2026-12-22 |
+| guard-review | - | 2026-12-22 |
+| registry-weekly | - | 2026-12-22 |
+| cloud-rules-freshness | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
+| guard-review | - | 2026-12-22 |
 | skills-index-freshness | - | not checked |
 | docs-search-monitor | - | not checked |
 | canary-release | - | not checked |
 | skills-index | - | not checked |
 | osv-scanner | - | not checked |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
 | pwa-installability | - | not checked |
+| secret-scan | - | 2026-12-22 |
+| secret-scan | - | 2026-12-22 |
 | daily-health-summary | - | not checked |
 | answer-feedback-weekly | - | not checked |
 | sentry-alerts | - | not checked |
@@ -118,11 +153,13 @@ Credentials and renewals are shown as counts only.
 | ward-flow-nightly-browsers | - | not checked |
 | workflow-keepalive | - | not checked |
 | prune-receipts | - | not checked |
+| secret-scan | - | 2026-12-22 |
 | docs-freshness | - | not checked |
 | daily-release | - | not checked |
 | ward-flow | - | not checked |
 | dependency-audit | - | not checked |
 | backend-uptime | - | not checked |
+| secret-scan | - | 2026-12-22 |
 | Cloud error collector | - | not checked |
 | OpenClaw Cloud Phone Relay keep-alive | - | not checked |
 | Cloud health watch | - | not checked |
@@ -313,6 +350,8 @@ Credentials and renewals are shown as counts only.
 | figma | josh | not checked |
 | gh-cli | josh | not checked |
 | github-mcp-server | josh | not checked |
+| gmail | josh | 2026-12-22 |
+| google-drive | josh | 2026-12-22 |
 | hermes | hermes-cloud | not checked |
 | hermes-cloud (connection) | hermes-cloud | not checked |
 | hugging_face | josh | not checked |
@@ -322,6 +361,7 @@ Credentials and renewals are shown as counts only.
 | josh-mcp-comms | hermes-cloud | not checked |
 | josh-mcp-control | hermes-cloud | not checked |
 | local-chats | hermes-local | not checked |
+| microsoft-365 | josh | 2026-12-22 |
 | node_repl | hermes-local | not checked |
 | notion | josh | not checked |
 | onepassword | josh | not checked |
@@ -339,6 +379,7 @@ Credentials and renewals are shown as counts only.
 | supermemory | josh | not checked |
 | supermemory-docs | josh | not checked |
 | telegram | josh | not checked |
+| todoist | josh | 2026-12-22 |
 | vercel | josh | not checked |
 | wispr-flow | josh | not checked |
 | zotero | hermes-local | not checked |

@@ -1,0 +1,7 @@
+{
+  "name": "hermes-config-checks",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "GitHub \u00b7 agent-backups",
+  "cadence": "23 2 * * 1 UTC"
+}

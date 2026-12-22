@@ -1,0 +1,7 @@
+{
+  "name": "Claude scheduled task q9lc55",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "Claude",
+  "cadence": "CRON_TZ=Australia/Perth 47 9 1 * *"
+}
