@@ -8,7 +8,7 @@
 //     UNHOLD: <agent> | <reason>
 //     NEEDS-JOSH: <agent> | <question>                  only Josh can lift it
 //     JOSH-OK: <agent>  and, on its own line,  JOSH-WORDS: "<his words, naming this PR number>" (<time> AWST)
-//   Labels: "owner: <project>", hold, needs-josh, "working: <agent>", and one of the four STATES below.
+//   Labels: "owner: <project>", hold, "hold: <agent>", needs-josh, "working: <agent>", and one of the four STATES below.
 //   Status: failure while a PR is held or claimed. Once it is a required check, GitHub refuses the merge.
 // Why: on 22 Dec 2026 holds were taken off by hand and the PRs merged seconds later. A label shows neither who acted
 // nor why, because every agent shares one GitHub login. So a hold set by hand, or lifted by hand, needs a comment
@@ -27,7 +27,9 @@ const BOT = 'github-actions[bot]';
 const UNHYPHENATED_REPOS = new Set(['psychsift', 'communication', 'medications', 'yarn']);
 const TRUSTED_BOTS = new Set(['bigsimmo-agents[bot]']);
 const JOSH_LABELS = ['needs-josh', 'josh-merge']; // josh-merge is the older name and still counts
-const HOLD_LABELS = ['hold', ...JOSH_LABELS];
+const HELD_BY = 'hold: '; // one label per agent, so deleting one agent's comment cannot hide behind another's hold
+const isAgentHold = (name) => name === 'hold' || name.startsWith(HELD_BY);
+const isHoldLabel = (name = '') => isAgentHold(name) || JOSH_LABELS.includes(name);
 export const STATES = {
   work: 'pr: needs work',
   checks: 'pr: checks running',
@@ -45,6 +47,7 @@ const STYLE = {
 const WORKING = 'working: ';
 const OWNER = 'owner: ';
 const OWNER_STYLE = ['c5def5', 'Only agents in this project push to it or merge it. Anyone else may review it.'];
+const HELD_BY_STYLE = ['b60205', 'Do not merge. Only this agent, or Josh, can lift its hold.'];
 const WORKING_STYLE = ['5319e7', 'Only this agent may push. Nobody merges until it is released.'];
 
 const NAME = '([A-Za-z0-9][A-Za-z0-9._-]{0,39})';
@@ -87,6 +90,7 @@ export function namesPr(words, number, repo) {
 export function commandsIn(comment, number, repo = '') {
   if (!trusted(comment)) return [];
   const at = Date.parse(comment.updated_at || comment.created_at);
+  const first = Date.parse(comment.created_at || comment.updated_at);
   const lines = [];
   let fenced = false;
   for (const l of (comment.body || '').split(/\r?\n/)) {
@@ -99,7 +103,10 @@ export function commandsIn(comment, number, repo = '') {
     for (const [kind, re] of Object.entries(LINE)) {
       const m = re.exec(l);
       if (!m || (kind === 'joshOk' && !joshNamedIt)) continue;
-      out.push({ at, kind, agent: m[1].toLowerCase(), rest: (m[2] || '').trim(), hours: Number(m[3]) || 0 });
+      const step = { at, kind, agent: m[1].toLowerCase(), rest: (m[2] || '').trim(), hours: Number(m[3]) || 0 };
+      // An edited hold counts from when it was posted as well, or the label it caused would look unexplained.
+      if (first < at && (kind === 'hold' || kind === 'needsJosh')) out.push({ ...step, at: first });
+      out.push(step);
     }
   }
   return out;
@@ -110,7 +117,7 @@ export function replay({ repo, number, body = '', comments, events, config, now,
   const since = Date.parse(config.since);
   const steps = comments.flatMap((c) => commandsIn(c, number, repo));
   for (const e of events) {
-    if ((e.event !== 'labeled' && e.event !== 'unlabeled') || !HOLD_LABELS.includes(e.label?.name)) continue;
+    if ((e.event !== 'labeled' && e.event !== 'unlabeled') || !isHoldLabel(e.label?.name)) continue;
     const mine = e.actor?.login === BOT;
     if (mine && (e.event === 'unlabeled' || (joshPath && e.label.name === 'needs-josh'))) continue;
     steps.push({ at: Date.parse(e.created_at), kind: mine ? 'mirrored' : e.event, label: e.label.name });
@@ -122,15 +129,20 @@ export function replay({ repo, number, body = '', comments, events, config, now,
   const spelling = (name) => config.projects.find((p) => same(p.name, name))?.name || name;
   let claim = null;
   let liftedByHand = false;
-  let lastLift = 0;
+  const liftedAt = new Map(); // agent, or 'josh' -> when it last lifted a hold
   for (const s of steps) {
-    if (s.kind === 'unhold' || s.kind === 'joshOk') lastLift = s.at;
+    if (s.kind === 'unhold') liftedAt.set(s.agent, s.at);
+    if (s.kind === 'joshOk') liftedAt.set('josh', s.at);
     if (s.kind === 'labeled') { joshHolds.set(s.label, `${s.label} label set by hand`); liftedByHand = false; }
     else if (s.kind === 'mirrored') {
       // This script added the label because of a comment. If that comment is gone, it was deleted or edited away, so
       // the hold stays. A label written just after a lift is only a slow run finishing.
-      const explained = s.label === 'hold' ? agentHolds.size || joshHolds.has('hold') : [...joshHolds.keys()].some((k) => k !== 'hold');
-      if (!explained && s.at - lastLift > 5 * 60e3) joshHolds.set(s.label, 'its hold comment was deleted or changed');
+      // Plain `hold` is skipped: it always comes with an agent's own label or a hand-set one, which are the record.
+      if (s.label === 'hold') continue;
+      const agent = s.label.startsWith(HELD_BY) ? s.label.slice(HELD_BY.length) : null;
+      const explained = agent ? agentHolds.has(agent) : [...joshHolds.keys()].some((k) => !isAgentHold(k));
+      const lift = Math.max(liftedAt.get('josh') || 0, (agent && liftedAt.get(agent)) || 0);
+      if (!explained && s.at - lift > 5 * 60e3) joshHolds.set(s.label, 'its hold comment was deleted or changed');
     } else if (s.kind === 'unlabeled') {
       if (s.at < since) joshHolds.delete(s.label);
       else if (joshHolds.size || agentHolds.size) liftedByHand = true;
@@ -179,8 +191,10 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   const joshPath = (config.joshPaths?.[repo] || []).find((p) => files.some((f) => f.startsWith(p)));
   const { owner, agentHolds, joshHolds, claim, liftedByHand } = replay({ repo, number: pr.number, body: pr.body || '', comments, events, config, now, joshPath });
   const labels = new Set([OWNER + (owner || 'not set')]);
-  if (agentHolds.size || joshHolds.has('hold')) labels.add('hold');
-  if (joshPath || [...joshHolds.keys()].some((k) => k !== 'hold')) labels.add('needs-josh');
+  if (agentHolds.size || [...joshHolds.keys()].some(isAgentHold)) labels.add('hold');
+  for (const a of agentHolds.keys()) labels.add(HELD_BY + a);
+  for (const k of joshHolds.keys()) if (k.startsWith(HELD_BY)) labels.add(k);
+  if (joshPath || [...joshHolds.keys()].some((k) => !isAgentHold(k))) labels.add('needs-josh');
   const held = agentHolds.size > 0 || joshHolds.size > 0;
 
   const checks = checksState(checkRuns, statuses);
@@ -206,7 +220,7 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   return { labels: [...labels], status };
 }
 
-const managed = (name) => HOLD_LABELS.includes(name) || name.startsWith(WORKING) || name.startsWith(OWNER) || Object.values(STATES).includes(name);
+const managed = (name) => isHoldLabel(name) || name.startsWith(WORKING) || name.startsWith(OWNER) || Object.values(STATES).includes(name);
 
 export function labelChanges(current, wanted) {
   // The older josh-merge label stays while the PR waits for Josh, because the ai-rules merge bot reads that name.
@@ -277,7 +291,7 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
     const current = facts.statuses.find((s) => s.context === CONTEXT);
     if (current?.state !== result.status.state || current?.description !== result.status.description) await post(head, result.status);
     for (const name of change.add) {
-      const [color, description] = STYLE[name] || (name.startsWith(OWNER) ? OWNER_STYLE : WORKING_STYLE);
+      const [color, description] = STYLE[name] || (name.startsWith(OWNER) ? OWNER_STYLE : name.startsWith(HELD_BY) ? HELD_BY_STYLE : WORKING_STYLE);
       await api.call('POST', `/repos/${repo}/labels`, token, { name, color, description }).catch((e) => { if (e.status !== 422) throw e; }); // 422: it already exists
     }
     if (change.add.length) await api.call('POST', `/repos/${repo}/issues/${number}/labels`, token, { labels: change.add });

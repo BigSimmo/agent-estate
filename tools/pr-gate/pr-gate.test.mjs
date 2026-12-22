@@ -33,12 +33,28 @@ test('a hold label removed before go-live stays lifted', () => {
   assert.equal(run({ events: [label(T(10), 'hold'), label(T(12), 'hold', 'unlabeled')], config: early }).joshHolds.size, 0);
 });
 
+const botLabel = (at, name) => label(at, name, 'labeled', 'github-actions[bot]');
+
 test('deleting the hold comment does not lift the hold', () => {
-  const mirrored = label(T(9, 1), 'hold', 'labeled', 'github-actions[bot]');
-  assert.equal(run({ events: [mirrored] }).joshHolds.size, 1);
+  const mirrored = [botLabel(T(9, 1), 'hold'), botLabel(T(9, 1), 'hold: codex')];
+  assert.equal(run({ events: mirrored }).joshHolds.size, 1);
   const hold = say(T(9), 'HOLD: codex | waiting');
-  assert.equal(run({ events: [mirrored], comments: [hold, say(T(10), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
-  assert.equal(run({ events: [label(T(9, 3), 'hold', 'labeled', 'github-actions[bot]')], comments: [hold, say(T(9, 2), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
+  assert.equal(run({ events: mirrored, comments: [hold, say(T(10), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
+  assert.equal(run({ events: [botLabel(T(9, 3), 'hold: codex')], comments: [hold, say(T(9, 2), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
+});
+
+test('a second hold survives deleting its comment, even when the first agent lifts its own', () => {
+  const comments = [say(T(9), 'HOLD: codex | waiting'), say(T(11), 'UNHOLD: codex | done')]; // the hermes comment is gone
+  const events = [botLabel(T(9, 1), 'hold'), botLabel(T(9, 1), 'hold: codex'), botLabel(T(11, 1), 'hold: hermes')];
+  const r = decide(facts({ comments, events }));
+  assert.equal(r.status.state, 'failure');
+  assert.ok(r.labels.includes('hold') && r.labels.includes('hold: hermes') && !r.labels.includes('hold: codex'));
+});
+
+test('editing a hold comment still lets the same agent lift it', () => {
+  const comments = [say(T(9), 'HOLD: codex | waiting, now with a reason', { updated_at: T(10) }), say(T(11), 'UNHOLD: codex | done')];
+  const r = decide(facts({ comments, events: [botLabel(T(9, 1), 'hold'), botLabel(T(9, 1), 'hold: codex')] }));
+  assert.equal(r.status.state, 'success');
 });
 
 test('an agent lifts only its own hold', () => {

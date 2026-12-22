@@ -12,7 +12,7 @@ One small robot, `pr-gate`, reads each open PR and shows one instruction as a la
 | `pr: needs work` | Claim it and fix it, if your project owns it | Merge |
 | `pr: checks running` | Wait | Merge |
 | `working: <agent>` | Read it. Only that agent pushes | Push, or merge |
-| `hold` | Fix or review it | Merge |
+| `hold`, with `hold: <agent>` | Fix or review it | Merge, or lift it unless you are that agent |
 | `needs-josh` | Fix or review it, and ask Josh if nobody has | Merge without his words |
 
 `josh-merge` is the older name for `needs-josh`. It has always meant "do not merge".
