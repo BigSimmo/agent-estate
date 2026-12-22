@@ -1,0 +1,47 @@
+name: pr-gate
+# Sets the PR labels and the `pr-gate` status (docs/pr-labels.md). Other repositories call this same file, so there is
+# one copy of the rules. The script always comes from this repository's default branch; PR code is never run.
+# Label changes, pushes and edits arrive through "PR gate ping" (workflow_run), because GitHub refuses
+# pull_request_target on these public repositories and a plain pull_request run would use the PR's own copy.
+on:
+  workflow_run:
+    workflows: ["PR gate ping"]
+    types: [requested]
+  issue_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_call:
+    inputs:
+      mode:
+        description: report (print only) or on (set labels and the status)
+        type: string
+        default: report
+permissions:
+  contents: read
+jobs:
+  pr-gate:
+    if: (github.event_name != 'issue_comment' || github.event.issue.pull_request) && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      statuses: write
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: pr-gate-${{ github.repository }}-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || 'scan' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: BigSimmo/agent-estate
+          ref: review-base
+          persist-credentials: false
+      - name: Set labels and status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
+          PR_GATE_MODE: ${{ inputs.mode || 'report' }}
+        run: node tools/pr-gate/pr-gate.mjs ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && !github.event.workflow_run.pull_requests[0])) && '--scan' || '' }}
