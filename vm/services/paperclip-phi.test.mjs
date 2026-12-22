@@ -407,6 +407,8 @@ test('a possible name far from a git commit id is allowed; a name near one, or b
     `Jane Citizen. ${filler}Patient ID:        a1234567`,
     `Jane Citizen. ${filler}Hospital number on file a1234567`,
     `Jane Citizen. ${filler}See a1234567 (hospital number).`,
+    `Jane Citizen. ${filler}a1234567 (ID)`,
+    `Jane Citizen. ${filler}See a1234567, her reference.`,
     `Jane Citizen. ${filler}Hospital number for the current admission: a1234567`,
     `Jane Citizen started clozapine. ${filler}See a1234567 today.`,
     `Jane Citizen, DOB 01/02/1990. ${filler}See a1234567 today.`,

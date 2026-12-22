@@ -267,8 +267,13 @@ const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])/g;
 const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/;
 const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
 // "Patient ID:      a1234567", "hospital number on file a1234567", "a1234567 (hospital number)". Any padding is allowed.
-const INTRODUCED_ID_RE =
-  /\b(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier)\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[^A-Za-z0-9]+(?:hospital|patient|client|record|chart|unit|umrn|mrn|urn|number|identifier)\b/i;
+// The same labels count on either side of the id, with up to two words between.
+const ID_LABEL_WORDS = '(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier|identification|ref|reference)s?';
+const INTRODUCED_ID_RE = new RegExp(
+  `\\b${ID_LABEL_WORDS}\\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\\d{7}(?![A-Za-z0-9])`
+    + `|(?<![A-Za-z0-9])[a-f]\\d{7}[^A-Za-z0-9]+(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}${ID_LABEL_WORDS}\\b`,
+  'i',
+);
 // Words for a hospital number anywhere in the text, however far from the id ("Hospital number for the current admission: ...").
 const HOSPITAL_NUMBER_WORDS_RE =
   /\b(?:hospitals?|umrns?|mrns?|urns?|(?:medical|unit)[^A-Za-z0-9]+(?:record|number|no)s?|(?:patient|client|record|chart|admission|episode)(?:['’]?s)?[^A-Za-z0-9]+(?:record[^A-Za-z0-9]+)?(?:id|identifier|identification|number|num|no|file|record|chart|reference|ref)s?)\b/i;
