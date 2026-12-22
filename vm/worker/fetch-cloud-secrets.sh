@@ -25,7 +25,7 @@ while read -r name ref _; do
   case "$name" in */*|..*) echo "fetch-cloud-secrets: bad file name in map" >&2; exit 1 ;; esac
   case "${ref:-}" in op://*) ;; *) echo "fetch-cloud-secrets: $name: reference must start with op://" >&2; exit 1 ;; esac
   tmp="$DEST/.$name.tmp"
-  if ! op read --no-newline "$ref" > "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
+  if ! timeout 60 op read --no-newline "$ref" > "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
     rm -f "$tmp"; echo "fetch-cloud-secrets: could not read $name" >&2; exit 1
   fi
   chown "$OWNER:$GROUP" "$tmp"; chmod 0400 "$tmp"

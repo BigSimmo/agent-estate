@@ -2,13 +2,16 @@
 Description=Paperclip cloud worker (hermes-cloud + openclaw-cloud seats only; JOSA-560)
 After=network-online.target paperclip-lease-sidecar.service tailscaled.service
 Wants=network-online.target tailscaled.service
-# Never give up restarting: after cutover nothing else claims the cloud seats.
+# start-gate.sh limits the retries (growing wait, then stop and alert), so systemd's own limit stays off.
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=paperclip-worker
 Group=paperclip-worker
+# Runs first, before any key is read. It may wait up to 15 minutes, so the start timeout has to be longer than that.
+ExecCondition=+/opt/paperclip/worker/start-gate.sh
+TimeoutStartSec=20min
 # Secrets are written to /run/paperclip-secrets (tmpfs, root-only) at every boot by fetch-cloud-secrets.sh.
 ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 EnvironmentFile=/etc/paperclip/cloud-worker.env
