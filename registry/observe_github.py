@@ -124,12 +124,19 @@ def registered(root=ROOT):
 
 def compare(jobs, repos, unreadable, keys):
     seen = {(job["repo"].split("/")[1].lower(), job["workflow"].lower()) for job in jobs}
-    read = {repo.split("/")[1].lower() for repo in repos if repo not in unreadable}
+    known = {repo.split("/")[1].lower() for repo in repos}
+    read = known - {repo.split("/")[1].lower() for repo in unreadable}
+    # A `gha-<repo>-<workflow>` label names its repository only once the repositories are known. The longest match wins.
+    for (repo, label), name in list(keys.items()):
+        owners = [candidate for candidate in known if not repo and label.startswith(f"gha-{candidate}-")]
+        if owners:
+            owner = max(owners, key=len)
+            keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
     return {
         "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
                             if ("", f"gha-{repo}-{workflow}") not in keys),
-        "vanished": sorted(name for (repo, workflow), name in keys.items()
-                           if (repo, workflow) not in seen and repo in read),
+        "vanished": sorted({name for (repo, workflow), name in keys.items()
+                           if (repo, workflow) not in seen and repo in read}),
     }
 
 

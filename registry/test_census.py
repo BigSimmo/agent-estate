@@ -73,6 +73,12 @@ class Census(unittest.TestCase):
         with self.assertRaises(ValueError):
             census.read(text.replace('"enabled": true', '"enabled": false'))
 
+    def test_weekly_drill_jobs_are_caught_by_the_ordinary_checks(self):
+        github = {"jobs": [], "unclaimed": [], "vanished": [], "unreadable": {}}
+        data = census.payload(census.with_drill(github, NOW), None, {}, NOW, set())
+        self.assertEqual({row["id"]: row["problems"] for row in data["jobs"]},
+                         {"gha-tracker-drill-unlisted": ["unlisted"], "gha-tracker-drill-overdue": ["unlisted", "late"]})
+
     def test_repository_list_must_be_complete(self):
         found = {"total_count": 3, "items": [{"full_name": "o/a"}, {"full_name": "o/B"}]}
         pages = {"1": found, "2": {"total_count": 3, "items": [{"full_name": "o/c"}]}}

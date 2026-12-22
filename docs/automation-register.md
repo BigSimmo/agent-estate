@@ -62,6 +62,8 @@ A Claude scheduled task runs `registry/census.py` daily at 09:10 AWST, with no P
 - keeps one alert, for `cloud-schedule-census`, listing jobs that run but are not listed here, missed their schedule, failed, or are listed but gone from their scheduler. It closes when the list is clear;
 - treats a census over 30 hours old as stale, and refuses one whose digest, format or time is wrong.
 
+On Sundays the task adds two invented jobs (`--drill`); the alert must name both that day and drop them the next.
+
 "Started" on a Claude task proves only that the run began. Systems the census cannot read (now Cloudflare, Supabase, Railway and three GitHub repositories) are named on the Automation freshness page. PC, Codex, ChatGPT, Hermes and OpenClaw schedules still come from the Schedule directory documents.
 
 Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.

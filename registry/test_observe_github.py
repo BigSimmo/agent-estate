@@ -56,6 +56,14 @@ class ObserveGithub(unittest.TestCase):
         out = og.observe(["o/r"], fake({"b.yml": WORKFLOW}), {("", "gha-r-b"): "gha-r-b"})
         self.assertEqual(out["unclaimed"], [])
 
+    def test_a_job_listed_only_by_its_label_can_still_vanish(self):
+        keys = {("", "gha-r-b"): "rec-b", ("", "gha-r-x-c"): "rec-c", ("", "gha-elsewhere-d"): "rec-d"}
+        out = og.observe(["o/r", "o/r-x"], fake({"a.yml": WORKFLOW}), keys)
+        self.assertEqual(out["vanished"], ["rec-b", "rec-c"])
+        # An unreadable repository keeps its own jobs; they are never blamed on a shorter name.
+        out = og.observe(["o/r", "o/r-x"], fake({"b.yml": WORKFLOW}, fail="/o/r-x/"), keys)
+        self.assertEqual((out["vanished"], out["unreadable"]), ([], {"o/r-x": "HTTP 403"}))
+
     def test_an_unreadable_repo_never_makes_jobs_vanish(self):
         for part in ("/workflows?", "/contents/", "/runs?"):
             out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}, fail=part), {("r", "old"): "rec-old"})

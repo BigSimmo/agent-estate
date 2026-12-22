@@ -1,6 +1,6 @@
 """Daily cloud census: what each scheduler really holds, compared with the automation registry.
 
-  python registry/census.py build [--claude FILE] [--not-read "NAME=REASON" ...] [--output FILE]
+  python registry/census.py build [--claude FILE] [--not-read "NAME=REASON" ...] [--drill] [--output FILE]
   python registry/census.py verify FILE
 
 `build` reads every GitHub repository it can find (read-only), so a new one is picked up by itself, and Claude's scheduled tasks from FILE, a JSON list of
@@ -164,6 +164,15 @@ def payload(github, claude, not_read, now, claude_keys):
     return {"version": 1, "readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "sources": sources, "vanished": vanished, "jobs": rows}
 
 
+def with_drill(github, now):
+    """Add two invented jobs, one unlisted and one also overdue, to prove once a week that the alert still fires."""
+    base = {"repo": "BigSimmo/tracker-drill", "cron": ["0 * * * *"], "enabled": True, "createdAt": None, "lastResult": "worked"}
+    drill = [{**base, "workflow": "unlisted", "lastRunAt": now.isoformat()},
+             {**base, "workflow": "overdue", "lastRunAt": "2026-01-01T00:00:00Z"}]
+    return {**github, "jobs": github["jobs"] + drill,
+            "unclaimed": github["unclaimed"] + [f"tracker-drill/{job['workflow']}" for job in drill]}
+
+
 def digest(data):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
@@ -191,6 +200,7 @@ def main(argv=None):
     build = commands.add_parser("build")
     build.add_argument("--claude")
     build.add_argument("--not-read", action="append", default=[])
+    build.add_argument("--drill", action="store_true", help="add two invented jobs that must raise the alert")
     build.add_argument("--output")
     commands.add_parser("verify").add_argument("file")
     options = parser.parse_args(argv)
@@ -202,7 +212,8 @@ def main(argv=None):
     not_read = dict(item.split("=", 1) for item in options.not_read)
     repos = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
     claude = claude_jobs(json.loads(Path(options.claude).read_text(encoding="utf-8"))) if options.claude else None
-    text = render(payload(observe_github.observe(repos), claude, not_read, now, claude_registered()))
+    github = observe_github.observe(repos)
+    text = render(payload(with_drill(github, now) if options.drill else github, claude, not_read, now, claude_registered()))
     if options.output:
         Path(options.output).write_text(text, encoding="utf-8")
     else:
