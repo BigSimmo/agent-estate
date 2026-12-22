@@ -22,6 +22,8 @@ test("expired wait names the run once and is silent after blocking", async t => 
   const first = await reportCloudResult({}, opts);
   assert.match(first.note, /Approval deadline reached/);
   assert.doesNotMatch(first.note, /is waiting for approval on Hermes Cloud/);
+  assert.doesNotMatch(first.note, /no notice to him/);
+  assert.match((await reportCloudResult({}, { ...opts, untold:true })).note, /no notice to him is confirmed yet/);
   const history = [{authorAgentId:"seat", body:first.note}, ...opts.recentComments];
   assert.equal(approvalWait(history,id,Date.now(),{},"seat").blocked,true);
 });

@@ -68,24 +68,19 @@ export async function claimDecision(issue, found, env, execute = exec, windows =
   return await remote(command, env, execute, windows) === "claimed";
 }
 
-// Plain words only: no control characters, links, markup or attachment tags can reach the message.
-function plain(value, max) {
-  // Check the original first: dropping punctuation can hide a label the filter needs.
-  const raw = String(value ?? "");
-  if (hasSensitiveContent(raw).blocked) return "not shown";
-  const text = raw.replace(/[^\p{L}\p{N} .,'()/_-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
-  return text && !hasSensitiveContent(text).blocked ? text : "not shown";
-}
-
+// Fixed fields only. Free text from the approval (its words, where it was said) can hold anything, so it stays on the issue.
 export function approvalNotice(issue, found) {
-  const { words, said_in: saidIn, said_at: saidAt } = found.approval;
-  const at = new Date(saidAt);
+  const at = new Date(found.approval.said_at);
   const time = Number.isFinite(at.getTime())
     ? at.toLocaleString("en-AU", { timeZone: "Australia/Perth", hour: "2-digit", minute: "2-digit", hourCycle: "h23", day: "numeric", month: "short" })
-    : "not shown";
-  const action = found.pair.startsWith("cmd:") ? "run one command" : `use ${plain(found.pair, 100)} once`;
-  return `Hermes Cloud used your yes to ${action} on ${plain(issue.identifier, 32)}.\n` +
-    `Your words, as passed on: "${plain(words, 60)}" in ${plain(saidIn, 80)}, ${time} Perth time.\n` +
+    : "an unknown time";
+  // A dot would let Telegram turn a server name into a link.
+  const tool = String(found.pair).replaceAll(".", "_");
+  const action = tool.startsWith("cmd:") ? "run one command"
+    : /^[a-z0-9_-]+\/[a-z0-9_-]+$/i.test(tool) && !hasSensitiveContent(tool).blocked ? `use ${tool} once` : "use one tool once";
+  const where = ISSUE_IDENTIFIER.test(issue.identifier ?? "") ? issue.identifier : "a Paperclip task";
+  return `A yes passed on as yours was used to let Hermes Cloud ${action}, on ${where}.\n` +
+    `It is recorded as given at ${time} Perth time. The words are on that task.\n` +
     "If you didn't say this, tell Claude straight away.";
 }
 
@@ -102,7 +97,7 @@ export async function notifyApprovalUsed(issue, found, env, {
   } catch { /* Fall through to the visible record on the issue. */ }
   try {
     await post(issue.id, "[hermes-cloud] A relayed yes from Josh was used on this issue, but the Telegram notice to him could not be confirmed.");
-  } catch { /* The used-approvals ledger still holds the record. */ }
+  } catch { /* The caller keeps its own record. */ }
   return false;
 }
 
