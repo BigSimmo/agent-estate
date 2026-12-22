@@ -1376,3 +1376,29 @@ test("a status write slower than the read limit still succeeds", { timeout: 30_0
     }
   });
 });
+
+test("a finished result is still recorded when the first task read is slower than the usual limit (JOSA-1759)", { timeout: 45_000 }, async () => {
+  const issue = makeBaseIssue();
+  const patches = [];
+  let firstRead;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === "PATCH") patches.push(req.url);
+    const taskRead = req.method === "GET" && req.url.endsWith(ISSUE_ID);
+    firstRead ??= Date.now();
+    // Every read begun in the first 13 s is slow, so a second try after the usual 12 s limit fails too.
+    const slow = taskRead && Date.now() - firstRead < 13_000;
+    setTimeout(() => res.end(JSON.stringify(req.method === "GET" && !taskRead ? [] : issue)), slow ? 13_000 : 0);
+  });
+  await withMockPaperclip(() => ({ body: [] }), async () => {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
+      assert.equal(patches.length, 1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
