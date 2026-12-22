@@ -49,7 +49,7 @@ Example: `{"paperclip":"D:\\Backups\\paperclip","hermes":"D:\\Backups\\hermes","
 
 **Key format:** `DRILL_OCENC_PRIVATE_KEY` may be a normal multi-line PEM or a PEM flattened onto one line (header, body and footer separated by spaces or nothing); it is re-wrapped at 64 characters before use (`lib/pem.mjs`), for both the OCENC1 and the W5 envelopes. The key is never logged.
 
-**Timeouts:** `--timeout-ms` (default 600000 = 10 minutes) is the limit for each kind and for every child process (`git`, `age`, `tar`) inside it; there is no separate 60 s cap (a `git fsck` on a 126 MB Ward Flow bundle took 62 s). Every child still has a timeout.
+**Timeouts:** `--timeout-ms` (default 600000 = 10 minutes) is the limit for each kind; the child processes (`git`, `age`, `tar`) inside it share it, so a slow restore ends inside that time and cleans up as usual. There is no separate 60 s cap (a `git fsck` on a 126 MB Ward Flow bundle took 62 s). Every child still has a timeout.
 
 ### Posting the result: `--post`
 

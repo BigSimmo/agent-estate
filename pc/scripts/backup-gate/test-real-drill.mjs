@@ -344,6 +344,20 @@ test('the configured timeout reaches the git child (a stub git that hangs is kil
   assert.ok(Date.now() - t0 < 10000);
 });
 
+test('the children of one restore share the time limit, and a restore that runs out is wiped', { skip: process.platform === 'win32' }, async (t) => {
+  const bin = mk(t); // each step is well inside the limit on its own; together they are not
+  fs.writeFileSync(path.join(bin, 'age'), '#!/bin/sh\nsleep 0.6\necho made-up > "$5"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'tar'), '#!/bin/sh\nsleep 0.6\ncase "$1" in\n-tzf) echo a.txt ;;\n*) echo x > x/a.txt ;;\nesac\n', { mode: 0o755 });
+  const dir = mk(t), tmpRoot = mk(t); fs.writeFileSync(path.join(dir, 'a.age'), 'x');
+  const oldPath = process.env.PATH; process.env.PATH = bin + path.delimiter + oldPath;
+  let r;
+  try { r = await runDrill({ locations: { paperclip: dir }, apply: true, timeoutMs: 1500, tmpRoot, keyProvider: async () => 'made-up-key' }); }
+  finally { process.env.PATH = oldPath; }
+  const k = r.kinds.find((x) => x.kind === 'paperclip');
+  assert.deepEqual([k.ok, k.reason], [false, 'timeout']);
+  assert.deepEqual(fs.readdirSync(tmpRoot), []);
+});
+
 test('expandTargets: single string keeps the name ocenc; list gives ocenc:<folder>; hermes/openclaw are explicit', () => {
   const names = (l) => expandTargets(l).map((x) => x.name);
   assert.deepEqual(names({ ocenc: '/b/one' }), ['paperclip', 'ocenc', 'browsernode', 'wardflow-bundle']);
