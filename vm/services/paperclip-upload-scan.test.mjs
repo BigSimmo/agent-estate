@@ -535,3 +535,27 @@ test('Item 17c: malformed text-show operations fail closed; valid Tj/TJ/quote/do
   const validRes = scanPdf(validOps);
   assert.equal(validRes.ok, true, JSON.stringify(validRes));
 });
+
+test('Item 17c: identifiers in names, operators or broken strings are refused', () => {
+  const id = 'Patient: Test Person UMRN: Z9999999';
+  const page = (stream) => buildTextPdf([`x) Tj ET\n${stream}\nBT (y`]);
+  const secrets = {
+    nameOperand: page(`/${SYNTHETIC_KEY} MP`),
+    unknownOperator: page(SYNTHETIC_KEY),
+    dictNameValue: buildTextPdf(['Weekly ward summary'], { extraPageDict: ` /Note /${SYNTHETIC_KEY}` }),
+  };
+  for (const [name, pdf] of Object.entries(secrets)) assert.equal(scanPdf(pdf).error, 'secret_blocked', name);
+  for (const gap of ['\n', '\t', '\r', '\r\n']) {
+    const res = scanPdf(buildTextPdf([id.replace('Z999', `Z999${gap}`)]));
+    assert.equal(res.error, 'phi_blocked', `${JSON.stringify(gap)} ${JSON.stringify(res)}`);
+  }
+});
+
+test('Item 17c: ordinary layout numbers, document id and wrapped lines still pass', () => {
+  const hex = '9f86d081884c7d659a2feaa0c55ad015';
+  const res = scanPdf(buildTextPdf(['Weekly ward summary\nRoom 12\tlevel 3', 'Rosters 2026 updated'], {
+    trailerExtra: ` /ID [<${hex}> <${hex}>]`,
+    extraPageDict: ' /CropBox [0 0 612 792] /Rotate 0',
+  }));
+  assert.equal(res.ok, true, JSON.stringify(res));
+});

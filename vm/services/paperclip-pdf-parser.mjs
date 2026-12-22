@@ -226,10 +226,12 @@ class PdfReader {
   }
 }
 
+const joinBroken = (text) => text.replace(/[\t\n\f\r]+/g, '');
+
 function collectNodeStrings(node, out, checkTime) {
   if (!node) return;
   checkTime();
-  if (node.type === 'string') { out.push(node.value); return; }
+  if (node.type === 'string' || node.type === 'name' || node.type === 'keyword') { out.push(node.value); return; }
   if (node.type === 'array') { for (const item of node.items) collectNodeStrings(item, out, checkTime); return; }
   if (node.type === 'dict') {
     for (const [name, val] of node.entries) {
@@ -242,6 +244,7 @@ function collectNodeStrings(node, out, checkTime) {
 // Content-stream strings that are not drawn (for example /ActualText) still travel with the file.
 function collectContentStrings(node, out) {
   if (node.type === 'string') out.push(decodePdfTextBytes(node.rawBytes));
+  else if (node.type === 'name') out.push(node.value);
   else if (node.type === 'array') for (const item of node.items) collectContentStrings(item, out);
   else if (node.type === 'dict') for (const val of node.entries.values()) collectContentStrings(val, out);
 }
@@ -451,6 +454,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
     const trailerReader = new PdfReader(raw, trailerIdx + 7, checkTime, limits.maxDepth, { comments: hidden });
     const trailer = trailerReader.readValue(0);
     const covered = [[xrefOffset, trailerReader.pos]];
+    const source = [raw.slice(trailerIdx, trailerReader.pos)]; // dictionary and content bytes, screened as written
     if (trailer.type !== 'dict') return fatal('pdf_malformed');
     if (trailer.entries.has('Prev')) return fatal('pdf_incremental_update');
     if (trailer.entries.has('XRefStm')) return fatal('pdf_unsupported_xref_stream');
@@ -485,6 +489,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
       }
       if (r.readWord() !== 'endobj') return fatal('pdf_malformed');
       covered.push([info.offset, r.pos]);
+      source.push(raw.slice(info.offset, streamRaw ? streamRaw.start : r.pos));
       objects.set(objNum, { num: objNum, gen: info.gen, value, streamRaw, decoded: null });
     }
 
@@ -767,6 +772,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
+      source.push(pageStreamParts.join('\n'));
       const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, page.extGStates, checkTime, hidden);
       if (extracted.hasInlineImage) flags.add('pdf_contains_images');
       if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
@@ -777,6 +783,9 @@ export function scanPdfDocument(buf, userLimits = {}) {
       const joinedSpaced = extracted.pieces.join(' ');
       if (!joinedSpaced.trim()) flags.add('pdf_image_only_or_empty_page');
       else texts.push(joinedNoSpace, joinedSpaced);
+      // A raw line break or tab inside a string draws nothing, so also screen the pieces without them.
+      const unbroken = extracted.pieces.map(joinBroken);
+      texts.push(unbroken.join(''), unbroken.join(' '));
     }
 
     for (const obj of objects.values()) {
@@ -792,6 +801,11 @@ export function scanPdfDocument(buf, userLimits = {}) {
     }
 
     texts.push(...hidden);
+    for (const t of [...texts]) {
+      const joined = joinBroken(t);
+      if (joined !== t) texts.push(joined);
+    }
+    texts.push(...source);
     const reasons = [...flags];
     return { ok: reasons.length === 0, fatalOpaque: false, pageCount: leafPages.length, texts, reasons };
   } catch (err) {
