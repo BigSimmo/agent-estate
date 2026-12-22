@@ -555,7 +555,7 @@ test('two review rounds: a later non-safety CHANGES still blocks, follow-up or n
   assert.match(run({ comments }).description, /CHANGES/);
 });
 test('round 3 non-safety finding merges after an exact-head approval and an author follow-up', () => {
-  const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two\nSAFETY: style', at(4));
+  const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two', at(4));
   const base = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding];
   assert.equal(run({ comments: base }).state, 'failure');
   assert.match(run({ comments: base }).description, /FOLLOW-UP/);
@@ -567,7 +567,7 @@ test('round 3 non-safety finding merges after an exact-head approval and an auth
   assert.match(ok.description, /agent-two/);
 });
 test('round 3 reviewer-marked safety finding stays blocked after approval and a follow-up', () => {
-  for (const mark of ['SAFETY: phi', 'SAFETY: secret', 'SAFETY: estop', 'SAFETY: approval', 'SAFETY: identity', 'SAFETY: top', 'RISK: top']) {
+  for (const mark of ['SAFETY: phi', 'SAFETY: secret', 'SAFETY: estop', 'SAFETY: approval', 'SAFETY: identity', 'SAFETY: top', 'SAFETY: guard', 'SAFETY: custom-risk', 'SAFETY: style', 'RISK: top']) {
     const finding = comment(`REVIEW: CHANGES\nREVIEWER: agent-two\n${mark}`, at(5));
     const comments = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding, authorFollowUp(6)];
     const r = run({ comments });
@@ -593,6 +593,12 @@ test('a new commit after round 2 still needs an approval of that head', () => {
   assert.match(r.description, /REVIEW: APPROVE/);
   const approvedNew = run({ pr: prNew, comments: [...comments, roundApprove(NEW, 7)] });
   assert.equal(approvedNew.state, 'success');
+  // Low-risk new code after round 2 also requires exact-head approval before the early success path.
+  const lowUnapproved = run({ pr: prNew, files: ['README.md'], comments });
+  assert.equal(lowUnapproved.state, 'failure');
+  assert.match(lowUnapproved.description, /exact head/);
+  const lowApproved = run({ pr: prNew, files: ['README.md'], comments: [...comments, roundApprove(NEW, 7)] });
+  assert.equal(lowApproved.state, 'success');
 });
 test('an author safety label does not count as a reviewer safety hole', () => {
   const finding = comment('REVIEW: CHANGES naming is unclear\nREVIEWER: agent-two', at(4));
