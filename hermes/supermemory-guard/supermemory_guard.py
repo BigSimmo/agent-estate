@@ -221,7 +221,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     if unknown:
         raise RuntimeError(f"Supermemory client has writes this guard does not know: {', '.join(sorted(unknown))}")
 
-    for name in _AUTOMATIC:
+    for name in (*_AUTOMATIC, "_load_private_session", "_mark_private_session"):
         if not callable(getattr(provider, name, None)):
             raise RuntimeError(f"Supermemory provider has no {name}")
 
@@ -247,12 +247,8 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
 
     add_memory, write_document, search = client.add_memory, client.write_document, client.search_memories
 
-    # Mirrored notes ("explicit_memory") are automatic. One can be queued when the switch goes off, so look again here.
     @functools.wraps(add_memory)
     def guarded_add(self, *args, **kwargs):
-        metadata = kwargs.get("metadata") or (args[1] if len(args) > 1 else None)
-        if isinstance(metadata, dict) and metadata.get("type") == "explicit_memory" and "target" in metadata and not saving():
-            return None
         if why := refuse(self, args, kwargs):
             raise MemoryGuardBlocked(f"Not saved: {why}")
         return add_memory(self, *args, **kwargs)
@@ -314,6 +310,23 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     client.memory_guard_version = VERSION
     for name in _AUTOMATIC:
         setattr(provider, name, only_when_saving(getattr(provider, name)))
+
+    # A mirrored note can be queued when the switch goes off, so look again when its turn comes.
+    mirror = provider._mirror
+
+    @functools.wraps(mirror)
+    def guarded_mirror(self, forgets, add, *args, **kwargs):
+        return mirror(self, forgets, add and (lambda: add() if saving() else None), *args, **kwargs)
+    provider._mirror = guarded_mirror
+
+    # A helper (subagent) that read work mail hands back a summary, so the chat that started it becomes private too.
+    delegated = getattr(provider, "on_delegation", None)
+
+    def guarded_delegation(self, task, result, *, child_session_id="", **kwargs):
+        if not child_session_id or self._load_private_session(child_session_id):
+            self._mark_private_session()
+        return delegated(self, task, result, child_session_id=child_session_id, **kwargs) if delegated else None
+    provider.on_delegation = guarded_delegation
     plugin["_load_supermemory_config"] = guarded_config
     status = {"version": VERSION, "filter_ok": blocked is not None, "reason": reason}
     plugin["MEMORY_GUARD_STATUS"] = status

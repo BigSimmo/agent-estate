@@ -120,6 +120,8 @@ class SupermemoryMemoryProvider:
         self._client.write_document("doc", messages, {})
 
     def _mirror(self, forgets, add):
+        if hasattr(self, "queue"):
+            return self.queue.append(add)
         try:
             add()
         except Exception:
@@ -127,6 +129,12 @@ class SupermemoryMemoryProvider:
 
     def on_memory_write(self, action, target, content, metadata=None):
         self._mirror([], lambda: self._client.add_memory(content, metadata))
+
+    def _load_private_session(self, session_id):
+        return session_id == "read-mail"
+
+    def _mark_private_session(self):
+        self.private = True
 '''
 
 
@@ -332,18 +340,28 @@ class WorkingFilter(Guarded):
             self.assertFalse(used({"name": name}), name)
 
     def test_a_queued_automatic_write_stops_when_the_switch_goes_off(self):
+        provider = self.module.SupermemoryMemoryProvider.__new__(self.module.SupermemoryMemoryProvider)
+        provider._client, provider.queue = self.client, []
         note = {"target": "memory", "type": "explicit_memory"}
         self.switch({"autoCapture": True})
-        self.client.add_memory("The meeting moved to Thursday.", metadata=note)
-        sent = len(self.client.sent)
-        self.assertEqual(sent, 1)
+        for day in ("Thursday", "Friday"):
+            provider.on_memory_write("add", "memory", f"The meeting moved to {day}.", note)
+        provider.queue[0]()
+        self.assertEqual(len(self.client.sent), 1)
         self.switch({"autoCapture": False})
-        self.client.add_memory("The meeting moved to Friday.", metadata=note)
+        provider.queue[1]()
         self.client.write_document("doc", "The meeting moved to Friday.", {})
         self.client.forget_mirrored("memory", "The meeting moved to Thursday.", "made-up")
-        self.assertEqual(len(self.client.sent), sent)
-        self.client.add_memory("Asked for by the agent.", metadata={"type": "note"})
-        self.assertEqual(len(self.client.sent), sent + 1)
+        self.assertEqual(len(self.client.sent), 1)
+        self.client.add_memory("Asked for by the agent.", metadata=note)  # an agent's own save may carry the same metadata
+        self.assertEqual(len(self.client.sent), 2)
+
+    def test_a_helper_that_read_work_mail_makes_the_chat_private(self):
+        for child, private in (("read-mail", True), ("", True), ("ordinary", False)):
+            provider = self.module.SupermemoryMemoryProvider.__new__(self.module.SupermemoryMemoryProvider)
+            provider.private = False
+            provider.on_delegation("made-up task", "The meeting moved.", child_session_id=child)
+            self.assertEqual(provider.private, private, child)
 
     def test_a_config_with_a_byte_order_mark_is_read(self):
         text = (self.home / "supermemory.json").read_text(encoding="utf-8")

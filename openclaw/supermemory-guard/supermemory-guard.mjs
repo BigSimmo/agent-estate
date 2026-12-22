@@ -9,8 +9,8 @@
 //     name may already be there from an earlier turn, or sit too far away for the filter to pair them;
 //   - text with a Health WA mail address in it is refused;
 //   - once a session has used a Health WA mail or patient tool, none of it is saved and its memory tools are refused. The
-//     mark is an empty file in mail-sessions here, named by a hash of the session id, so it outlasts a restart. If this
-//     folder can't hold marks, automatic saving is off;
+//     same goes for a chat whose helper did, and for a helper of such a chat. Marks are files in mail-sessions here, named
+//     by a hash, so they outlast a restart. If this folder can't hold them, automatic saving is off;
 //   - every other client call (profile, forget) is checked too, because an agent chooses its ids and tags;
 //   - text is checked as written, with invisible characters taken out (the plugin drops some of them before sending), and
 //     with nested JSON opened up;
@@ -26,7 +26,7 @@
 //
 // Loaded with require(), so no top-level await in this file.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -179,21 +179,46 @@ export function usedPatientTool(value, depth = 0) {
   return usedPatientTool(value.content, depth + 1);
 }
 
-// Sessions that used such a tool. The messages are checked too, but compaction drops old ones.
+// Chats that used such a tool, by session id and by chat (sessionKey). The messages are checked too, but compaction
+// drops old ones. A helper's chat and the chat that started it share their marks: mail text can pass either way.
 function sessionMarks(folder) {
   const dir = path.join(folder, 'mail-sessions');
   const held = new Set();
-  const fileOf = (id) => path.join(dir, createHash('sha256').update(String(id)).digest('hex'));
-  const write = (file) => { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(file, '', { mode: 0o600 }); };
   let works = true;
-  try { write(path.join(dir, 'can-write')); } catch { works = false; }
+  const nameOf = (kind, value) => createHash('sha256').update(`${kind}:${value}`).digest('hex');
+  const write = (name, text = '') => {
+    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, name), text, { mode: 0o600 }); } catch { works = false; }
+  };
+  const marked = (name) => held.has(name) || existsSync(path.join(dir, name));
+  // The chat itself and the chats that started it, nearest first.
+  const line = (name) => {
+    const names = [];
+    for (let next = name; next && !names.includes(next);) {
+      names.push(next);
+      const link = path.join(dir, `${next}.from`);
+      next = '';
+      try { if (existsSync(link)) next = readFileSync(link, 'utf8'); } catch { works = false; }
+    }
+    return names;
+  };
+  const mark = (name) => { if (!marked(name)) write(name); held.add(name); };
+  const namesOf = ({ id, key }) => [...(id ? [nameOf('id', id)] : []), ...(key ? line(nameOf('chat', key)) : [])];
+  write('can-write');
   return {
     works: () => works,
-    has: (id) => id !== undefined && (held.has(id) || existsSync(fileOf(id))),
-    add(id) {
-      if (id === undefined || held.has(id)) return;
-      held.add(id);
-      try { write(fileOf(id)); } catch { works = false; }
+    has: (chat) => namesOf(chat).some(marked),
+    add: (chat) => namesOf(chat).forEach(mark),
+    helper(child, parent) {
+      const [from, to] = [nameOf('chat', child), nameOf('chat', parent)];
+      const early = marked(from); // the helper may have started before we heard of it
+      write(`${from}.from`, to);
+      if (early) line(to).forEach(mark);
+    },
+    // A chat that starts afresh. The old session id keeps its mark.
+    clear(key) {
+      const name = nameOf('chat', key);
+      held.delete(name);
+      try { rmSync(path.join(dir, name), { force: true }); } catch { works = false; }
     },
   };
 }
@@ -253,31 +278,39 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
 
   const marks = sessionMarks(folder);
   if (!marks.works()) warn('supermemory guard: this folder cannot hold work mail marks; automatic saving is off');
-  const sessionOf = (ctx) => ctx?.sessionId ?? ctx?.sessionKey;
+  const chatOf = (ctx) => ({ id: ctx?.sessionId, key: ctx?.sessionKey });
   const watchTools = (event, ctx) => {
     const name = String(event?.toolName ?? '');
-    if (PATIENT_TOOL_RE.test(name)) marks.add(sessionOf(ctx));
-    else if (/supermemory/i.test(name) && marks.has(sessionOf(ctx))) {
+    if (PATIENT_TOOL_RE.test(name)) marks.add(chatOf(ctx));
+    else if (/supermemory/i.test(name) && marks.has(chatOf(ctx))) {
       return { block: true, blockReason: 'Memory is off for a session that used work mail or patient records.' };
     }
     return undefined;
   };
 
-  // The same chat can go on under a new session id, for example after compaction. Only a fresh start drops the mark.
-  const carryMark = (event, ctx) => {
-    const next = event?.nextSessionId;
-    if (next && !['new', 'reset', 'idle', 'daily', 'deleted'].includes(event.reason) && marks.has(event.sessionId ?? sessionOf(ctx))) marks.add(next);
+  // Compaction gives the chat a new session id. The chat's own mark covers it even if this hook never runs, for example
+  // after a crash. Only a fresh start clears that mark.
+  const endOfSession = (event, ctx) => {
+    const [id, key, next] = [event?.sessionId ?? ctx?.sessionId, event?.sessionKey ?? ctx?.sessionKey, event?.nextSessionId];
+    if (['new', 'reset', 'idle', 'daily', 'deleted'].includes(event?.reason)) {
+      if (key && (event.nextSessionKey ?? key) === key) marks.clear(key);
+    } else if (next && marks.has({ id, key })) marks.add({ id: next });
+  };
+  const helperStarted = (event, ctx) => {
+    const [child, parent] = [event?.childSessionKey ?? ctx?.childSessionKey, ctx?.requesterSessionKey];
+    if (child && parent) marks.helper(child, parent);
   };
   const mayCapture = (messages, ctx) => {
-    if (usedPatientTool(messages)) marks.add(sessionOf(ctx));
-    return marks.works() && !marks.has(sessionOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
+    if (usedPatientTool(messages)) marks.add(chatOf(ctx));
+    return marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
   };
 
   return {
     register(api) {
       if (typeof api?.on === 'function') {
         api.on('before_tool_call', watchTools);
-        api.on('session_end', carryMark);
+        api.on('session_end', endOfSession);
+        api.on('subagent_spawned', helperStarted);
       }
       return register.call(this, api);
     },

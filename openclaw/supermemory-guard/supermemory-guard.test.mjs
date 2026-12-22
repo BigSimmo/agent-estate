@@ -418,6 +418,36 @@ test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not se
     assert.equal(save('made-up-next'), true);
     assert.equal(save('made-up-fresh'), undefined);
   });
+  await t.test('guard in place: a crash between compaction and its hook does not lose the mark', async (t2) => {
+    const { hooks, ctx } = await useReal(setUp({ plugin }), t2, { baseUrl: DEAD_URL });
+    const chat = { ...ctx, sessionKey: 'agent:main:made-up' };
+    const save = (c) => hooks.before_tool_call({ toolName: 'supermemory_store', params: {} }, c)?.block;
+    hooks.before_tool_call({ toolName: 'mail_read', params: {} }, chat);
+    const next = { ...chat, sessionId: 'made-up-next' };
+    assert.equal(save(next), true); // no session_end was seen
+    hooks.session_end({ sessionId: next.sessionId, sessionKey: chat.sessionKey, reason: 'daily' }, next);
+    assert.equal(save({ ...chat, sessionId: 'made-up-day-2' }), undefined);
+    assert.equal(save(chat), true); // the old session id stays marked
+  });
+  await t.test('guard in place: a helper that reads work mail marks the chat that started it, and the other way round', async (t2) => {
+    const { urls, hooks, ctx } = await useReal(setUp({ plugin }), t2, { baseUrl: DEAD_URL });
+    const chat = (name) => ({ ...ctx, sessionId: `id-${name}`, sessionKey: `agent:main:${name}` });
+    const started = (child, parent) => hooks.subagent_spawned({ childSessionKey: chat(child).sessionKey, runId: 'r' }, { requesterSessionKey: chat(parent).sessionKey });
+    const read = (name) => hooks.before_tool_call({ toolName: 'mail_read', params: {} }, chat(name));
+    const save = (name) => hooks.before_tool_call({ toolName: 'supermemory_store', params: {} }, chat(name))?.block;
+    started('child', 'parent'); started('grandchild', 'child'); started('sibling', 'other');
+    read('grandchild');
+    assert.deepEqual(['grandchild', 'child', 'parent', 'sibling', 'other'].map(save), [true, true, true, undefined, undefined]);
+    read('early'); started('early', 'late-parent'); // the helper was quicker than its own notice
+    assert.equal(save('late-parent'), true);
+    read('mail-parent'); started('told', 'mail-parent');
+    assert.equal(save('told'), true);
+    urls.length = 0;
+    await hooks.agent_end({ success: true, ...turn('What did the helper find?', 'The meeting moved to Thursday.') }, chat('parent'));
+    assert.equal(urls.length, 0);
+    await hooks.agent_end({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, chat('other'));
+    assert.equal(urls.length, 1);
+  });
   await t.test('guard in place: the real address and current API, capture off', async (t2) => {
     const { urls, hooks } = await useReal(setUp({ plugin, autosave: { autoCapture: false } }), t2, { baseUrl: DEAD_URL });
     assert.equal(hooks.agent_end, undefined);
