@@ -38,12 +38,46 @@ foreach ($s in @($manifest.signIns)) {
   $steps.Add([ordered]@{ stage = 'sign-in'; item = [string]$s; action = 'manual-owner'; status = 'pending-owner' })
 }
 
+function Update-ProcessPathFromRegistry {
+  $parts = New-Object System.Collections.Generic.List[string]
+  foreach ($raw in @($env:PATH, [Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'))) {
+    if ($raw) {
+      foreach ($seg in ($raw -split ';')) {
+        $trimmed = $seg.Trim()
+        if ($trimmed -and -not ($parts -contains $trimmed)) { $parts.Add($trimmed) }
+      }
+    }
+  }
+  if ($parts.Count -gt 0) {
+    $env:PATH = ($parts -join ';')
+  }
+}
+
+function Resolve-GitExecutable {
+  $cmd = Get-Command git -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source) { return [string]$cmd.Source }
+  foreach ($candidate in @(
+    (Join-Path $env:ProgramFiles 'Git\cmd\git.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd\git.exe')
+  )) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+  }
+  return $null
+}
+
 # 2. Programs via winget (single cached snapshot; idempotent check)
 $hasWinget = (-not $SkipSystemProbe) -and ($null -ne (Get-Command winget -ErrorAction SilentlyContinue))
 $wingetSnapshot = ''
+$wingetInstalledAny = $false
 if ($hasWinget) {
   try {
-    $wingetSnapshot = (winget list --accept-source-agreements 2>$null | Out-String)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $wingetSnapshot = (& winget list --accept-source-agreements 2>&1 | Out-String)
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
   } catch { $wingetSnapshot = '' }
 }
 foreach ($pkg in @($manifest.wingetPackages)) {
@@ -60,13 +94,27 @@ foreach ($pkg in @($manifest.wingetPackages)) {
   } elseif (-not $hasWinget) {
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'winget-missing'; status = 'blocked' })
   } else {
-    winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements
-    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'installed'; status = $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' }) })
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $wingetOut = $null
+    $rc = 1
+    try {
+      $wingetOut = & winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements 2>&1
+      $rc = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($rc -eq 0) { $wingetInstalledAny = $true }
+    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'installed'; status = $(if ($rc -eq 0) { 'ok' } else { 'failed' }) })
   }
 }
 
-# 3. Repositories (idempotent clone; never overwrites an existing checkout)
-$hasGit = $null -ne (Get-Command git -ErrorAction SilentlyContinue)
+# 3. Repositories (refresh PATH after winget installs so newly installed Git.Git is discovered)
+if ($wingetInstalledAny) {
+  Update-ProcessPathFromRegistry
+}
+$gitExe = Resolve-GitExecutable
+$hasGit = -not [string]::IsNullOrEmpty($gitExe)
 foreach ($repo in @($manifest.repositories)) {
   $target = Expand-WinPath ([string]$repo.target)
   $exists = Test-Path -LiteralPath (Join-Path $target '.git')
@@ -79,8 +127,17 @@ foreach ($repo in @($manifest.repositories)) {
   } else {
     $parent = Split-Path -Parent $target
     if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-    git clone --branch ([string]$repo.branch) ([string]$repo.remote) $target
-    $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "cloned ($target)"; status = $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' }) })
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $gitOut = $null
+    $rc = 1
+    try {
+      $gitOut = & $gitExe clone --branch ([string]$repo.branch) ([string]$repo.remote) $target 2>&1
+      $rc = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "cloned ($target)"; status = $(if ($rc -eq 0) { 'ok' } else { 'failed' }) })
   }
 }
 

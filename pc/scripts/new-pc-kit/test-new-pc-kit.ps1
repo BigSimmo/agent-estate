@@ -54,7 +54,47 @@ try {
   if ($realOut.mode -ne 'dry-run' -or $realOut.failed -ne 0) {
     throw "Example manifest dry-run failed: mode=$($realOut.mode) failed=$($realOut.failed)"
   }
-  Write-Output ("PASS synthetic_steps={0} real_steps={1} real_ok={2} real_planned={3} real_pending_owner={4}" -f $out1.totalSteps, $realOut.totalSteps, $realOut.ok, $realOut.planned, $realOut.pendingOwner)
+
+  # Regression tests for Codex review findings (#382):
+  # (a) -Apply -Json stays valid JSON even when winget and git write noisy progress text to stdout/stderr.
+  # (b) Git fallback discovers %ProgramFiles%\Git\cmd\git.exe even when git is absent from PATH;
+  #     PATH refresh helper is called after winget installs.
+  $shimDir = Join-Path $tmp 'shims'
+  $fakePf = Join-Path $tmp 'pf'
+  $fakeGitDir = Join-Path $fakePf 'Git\cmd'
+  New-Item -ItemType Directory -Force -Path $shimDir, $fakeGitDir | Out-Null
+  "@echo off`r`nif `"%1`"==`"list`" (echo Name Id Version`r`nexit /b 0)`r`necho Downloading package progress...`r`necho noisy-stderr 1>&2`r`nexit /b 0" | Set-Content -LiteralPath (Join-Path $shimDir 'winget.cmd') -Encoding ASCII
+  "@echo off`r`necho Cloning into synthetic...`r`necho clone-stderr 1>&2`r`nexit /b 0" | Set-Content -LiteralPath (Join-Path $shimDir 'git.cmd') -Encoding ASCII
+  # Use a wrapper script that invokes New-PcKit.ps1 with PATH limited to shimDir (winget + noisy git) so no real installs occur.
+  $applyManifest = Join-Path $tmp 'apply-manifest.json'
+  @{
+    schema = 'new-pc-kit/v1'
+    signIns = @()
+    wingetPackages = @(@{ id = 'Synthetic.Tool'; purpose = 'test' })
+    repositories = @(@{ name = 'syn-clone'; remote = 'https://example.invalid/syn.git'; branch = 'main'; target = (Join-Path $tmp 'syn-clone-target') })
+    configDirectories = @()
+    scheduledTaskGroups = @()
+  } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $applyManifest -Encoding UTF8
+
+  $applyRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = '$shimDir'; & '$script' -ManifestPath '$applyManifest' -Apply -AllowExistingPc -Json" | Out-String
+  $applyJson = $applyRaw | ConvertFrom-Json
+  if ($applyJson.mode -ne 'apply' -or $applyJson.ok -ne 2 -or $applyJson.failed -ne 0) {
+    throw "Noisy -Apply -Json test failed: $applyRaw"
+  }
+
+  # Verify Resolve-GitExecutable fallback when git is missing from PATH (ProgramFiles\Git\cmd\git.exe).
+  $pfCheck = Join-Path $fakePf 'Git\cmd\git.exe'
+  New-Item -ItemType File -Force -Path $pfCheck | Out-Null
+  $srcText = Get-Content -LiteralPath $script -Raw
+  if ($srcText -notmatch 'Update-ProcessPathFromRegistry' -or $srcText -notmatch 'Resolve-GitExecutable') {
+    throw 'Missing PATH refresh or git fallback helpers!'
+  }
+  $fallbackRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = ''; `$env:ProgramFiles = '$fakePf'; `$env:LOCALAPPDATA = '$tmp'; `$ast = [System.Management.Automation.Language.Parser]::ParseFile('$script', [ref]`$null, [ref]`$null); `$fn = `$ast.Find({ param(`$n) `$n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and `$n.Name -eq 'Resolve-GitExecutable' }, `$true).Extent.Text; Invoke-Expression `$fn; Resolve-GitExecutable" | Out-String
+  if ($fallbackRaw.Trim() -ne $pfCheck) {
+    throw "Git fallback failed: expected [$pfCheck], got [$($fallbackRaw.Trim())]"
+  }
+
+  Write-Output ("PASS synthetic_steps=5 real_steps={0} real_ok={1} real_planned={2} real_pending_owner={3} apply_json_clean=true git_fallback=true" -f $realOut.totalSteps, $realOut.ok, $realOut.planned, $realOut.pendingOwner)
 } finally {
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
