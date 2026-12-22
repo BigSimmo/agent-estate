@@ -1,4 +1,4 @@
-// VENDORED from BigSimmo/ai-rules patient-filter.mjs at 4772b0cab25f59c3343d12176760b2493373b09e (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
+// VENDORED from BigSimmo/ai-rules patient-filter.mjs at 21a75064329345e4e2706a4facffa87362ed4093 (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.
@@ -783,11 +783,12 @@ const PAPERCLIP_LOWER_LABEL_RE = new RegExp(
 // A label word joined to the next word by a tight hyphen is usually one ordinary word ("re-add file", "patient-number
 // filter adapters"). It is skipped only when every word it captures, every word around it and the two words on each side
 // of a short commit id are on this list of ordinary technical words, and the number is shaped like a commit id (lower-case
-// a-f then 7 digits). Any other word may be part of a name, so the text still counts. Never add a first name: a surname that
-// is also an ordinary word ("jane head") is caught by its first name (josh, 22 Dec 2026).
+// a-f then 7 digits). Any other word may be part of a name, so the text still counts. Never add a first name, however
+// technical it looks ("amber", "sha"): a surname that is also an ordinary word ("jane head") is caught by its first name
+// (josh, 22 Dec 2026).
 const TECHNICAL_WORDS = new Set((
   'a above access account across action active actor adapter adapters add added admin administrator affected after ' +
-  'afterwards again against agent agents ai alert alerts all allowed allowlist already also amber an and any ' +
+  'afterwards again against agent agents ai alert alerts all allowed allowlist already also an and any ' +
   'anything api app appdata applied apply approval approve approved approver approves approving apps archive ' +
   'archived archiving are as at attached audit auth authored auto automatic automation avoid back backup backups ' +
   'bak baseline batch be because been before begins behind binding blocked blocks board bot both boundary box ' +
@@ -808,40 +809,47 @@ const TECHNICAL_WORDS = new Set((
   'images import imported in inbox incident include included includes index infra inside install installed ' +
   'installer installing installs instead intact interval into invalid inventory is issue it item items its job jobs ' +
   'js json jsonl keeps kept key keys kind known label labels large last later latest launch launches layer layout ' +
-  'ledger left length less lets level library lifts line lines link links list listed listener listing live load ' +
-  'loaded loader loads local location lock locks log logged logic logs long loop lost mail main maintenance make ' +
-  'makes manifest manual map marked marker masked match matched matches matching maximum mcp md memory menu merge ' +
+  'left length less lets level library lifts line lines link links list listed listener listing live load ' +
+  'loaded loader loads local location lock locks log logged logic logs loop lost mail main maintenance make ' +
+  'makes manifest map marked marker masked match matched matches matching maximum mcp md memory menu merge ' +
   'merged merges message messages metadata method metric mib migrated migration minute minutes mismatch missed ' +
   'missing mjs mode modules monitor monitors more most move moved moves must name names near needed nested network ' +
   'never new next nightly no node noise normal not note notes nothing notification notifications notion now null ' +
-  'number numbers of off offline ok old on once one online only open opens operator option options or order origin ' +
+  'number of off offline old on once one online only open opens operator option options or order origin ' +
   'original other our output outside over override owned owner package packages pages panel parent parse parser ' +
-  'part partial passed passes password pasted patch path paths patient payload pc peer pending per perf performance ' +
-  'permission permissions phi phone pid pin pinned pipeline placed plain plan planned please plugin plugins points ' +
+  'part partial passed passes password pasted patch path paths patient payload pc pending per perf performance ' +
+  'permission permissions phi phone pid pinned pipeline placed plain plan planned please plugin plugins points ' +
   'policy poll polling pool port post posted pr prefix prepared present prevents previous primary private probe ' +
   'probes problem process processes profile project projects prompt proof protected provider proxy pruned ps public ' +
   'publish published pull purge push put py queue queued quiet range raw re read readme rebuild rebuilt recent ' +
-  'record recorded records recovery red reduce ref refresh refs refused registered registry regression rejoins ' +
+  'record recorded records recovery reduce ref refresh refs refused registered registry regression rejoins ' +
   'related relay release releases reload remain remaining remote removal remove removed removes renamed rendering ' +
   'repair repaired repeat replace replaced replaces replay reply repo report reports repos request required ' +
   'requires reset resolved resource response rest restart restarted restore restored result results retired retries ' +
   'retry returned returns reused revert review reviewed right role rollback root rotated round route routes rows ' +
   'rule rules run running runs safe safety same sample save saved saves scan scans schedule scheduled scheduler ' +
-  'schema scope scoped screen screens script scripted scripts search second seconds secret secrets section see seen ' +
+  'schema scope scoped screen screens script scripted scripts search second seconds secret secrets section seen ' +
   'selected send sends sent sequence server servers service services session sessions set settings setup several sh ' +
-  'sha shared shell short should show shown shows sidecar signature silent simple since single size skill skills ' +
-  'skip skipped small snapshot snapshots so some source sources space spec spend split sql stable stack stage ' +
+  'shared short should show shown shows sidecar signature silent simple since single size skill skills ' +
+  'skipped small snapshot snapshots so some source sources space spec spend split sql stable stack stage ' +
   'staged stale standard start started startup state status statuses stays step steps still stop stopped storage ' +
   'store stored strict string subset success such summary supersedes supervisor supported swarm switch switched ' +
   'sync synced system table target targets task tasks template temporary test tested testing tests text than that ' +
   'the their them then these they third thread threads three tidy time timeout timer times timestamp tmp to today ' +
-  'together token tokens toml tool tools total touched trace track tracked tracker tray trial tried trigger ' +
-  'triggered triggers true ts turn turned two type types unchanged under undo unique unit unknown unless unread ' +
+  'together token tokens toml tool tools total touched trace track tracked tracker trial tried trigger ' +
+  'triggered triggers ts turn turned two type types unchanged under undo unit unknown unless unread ' +
   'until untouched unused up update updated updater updates upload uploaded uploads url usage use used user users ' +
   'using valid validated validation value values variable vendor verified verify version versions via view views ' +
   'visible wait waiting waits wal warning warnings was watch watchdog watcher wave way webhook week weekly well ' +
   'were when where which while whole why wide window windows wired with without wording work worker workers ' +
   'workflow working works would wrapper write wrong wsearch xml yaml yes yesterday yet yml your zero zip zt'
+).split(' '));
+// A few unavoidable small words are also first names somewhere ("an", "can"). They stop counting as technical directly
+// before a word that is also a surname ("can green").
+const RARE_FIRST_NAMES = new Set('ai an can cloud so'.split(' '));
+const SURNAME_WORDS = new Set((
+  'box branch bridge cross fields green hand hands head hook key keys lock locks main ' +
+  'page park parent patch pool port post read root sample short small still stack wave way ways'
 ).split(' '));
 const COMPOUND_WORD_RE = new RegExp(
   "^(?:[Rr]e-(?:add|appl|arm|authenticat|authoris|authoriz|bas|boot|build|check|clon|connect|creat|deploy|download|enabl|export|fetch|generat|import|index|install|issu|load|merg|open|pair|post|prob|pull|push|queu|read|register|releas|request|resolv|review|run|scan|send|stag|start|sync|test|tri|try|upload|us|validat|vendor|verif)(?:e|ed|es|s|y|ied|ies|ing|ning|ation)?"
@@ -860,12 +868,16 @@ function noteWords(text) {
 function isTechnicalWord(word) {
   return TECHNICAL_WORDS.has(word.toLowerCase()) || CODE_IDENTIFIER_RE.test(word);
 }
+function areTechnicalWords(words) {
+  return words.every((w, i) => isTechnicalWord(w)
+    && !(i > 0 && RARE_FIRST_NAMES.has(words[i - 1].toLowerCase()) && SURNAME_WORDS.has(w.toLowerCase())));
+}
 // True when one of the two words directly before or after a commit-shaped id is not an ordinary technical word.
 export function hasNamelikeWordBesideCommitId(text) {
   for (const m of text.matchAll(COMMIT_ID_RE)) {
     const before = noteWords(text.slice(Math.max(0, m.index - 60), m.index));
     const after = noteWords(text.slice(m.index + m[0].length, m.index + m[0].length + 60));
-    if (![...before.slice(-2), ...after.slice(0, 2)].every(isTechnicalWord)) return true;
+    if (!areTechnicalWords(before.slice(-2)) || !areTechnicalWords(after.slice(0, 2))) return true;
   }
   return false;
 }
@@ -874,13 +886,13 @@ export function isTechnicalCompound(text, label, index) {
   const compound = COMPOUND_WORD_RE.exec(label);
   if (!compound) return false;
   const rest = noteWords(label.slice(compound[0].length));
-  if (!rest.every(isTechnicalWord)) return false;
+  if (!areTechnicalWords(rest)) return false;
   const from = Math.max(0, index - COMPOUND_CONTEXT_CHARS);
   // A word cut in half by the start of the window is left out.
   const before = noteWords(text.slice(from, index).replace(from > 0 ? /^[A-Za-z0-9\u00c0-\u024f'’]+/ : '', ''));
   const to = index + label.length + COMPOUND_CONTEXT_CHARS;
   const after = noteWords(text.slice(index + compound[0].length, to).replace(to < text.length ? /[A-Za-z0-9\u00c0-\u024f'’]+$/ : '', ''));
-  return before.every(isTechnicalWord) && after.every(isTechnicalWord);
+  return areTechnicalWords(before) && areTechnicalWords(after);
 }
 function paperclipLowerLabelSpans(text, compounds = null) {
   const spans = [];

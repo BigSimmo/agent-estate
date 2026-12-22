@@ -213,6 +213,8 @@ test('the technical-note exceptions never let a name through beside a hospital n
     'jane citizen a1234567 re-check file',
     're-check file, citizen, jane, a1234567',
     're-uploaded scan for jane head a1234567',
+    're-uploaded scan for amber green a1234567', 're-uploaded scan for can green a1234567',
+    'a1234567 re-check file for amber green',
     'a1234567 re-check file for jane head',
     're-check file for jane a1234567',
     'citizen_backup_a1234567.zip',
