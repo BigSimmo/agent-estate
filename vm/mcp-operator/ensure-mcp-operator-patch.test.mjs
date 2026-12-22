@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readEstop } from '../services/paperclip-ops-common.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const script = path.join(here, 'ensure-mcp-operator-patch.mjs');
@@ -236,4 +237,35 @@ test('tools: admission, ESTOP, company, state and hold checks', async (t) => {
   assert.equal(calls.at(-1), 'POST /agents/a/clear-error');
   fs.rmSync(allow);
   await isOff('switched off again, no restart');
+});
+
+test('ESTOP: never over here while the shared reader says it is active', async (t) => {
+  const f = fixture(t);
+  f.run();
+  const { operatorSettings, estopActive } = await import(pathToFileURL(path.join(f.dir, 'operator-capabilities.js')));
+  const stop = path.join(f.root, 'ESTOP');
+  operatorSettings.estopFile = stop;
+  assert.equal(readEstop(stop).active, false);
+  assert.equal(estopActive(), false);
+
+  const past = '2020-01-01T00:00:00Z';
+  const reasons = [undefined, 'maintenance', '', null, 0, 7, false, [], {}, { toString: null, valueOf: null }, [{ toString: 1, valueOf: 1 }]];
+  const expiries = [undefined, null, past, '2020-01-01T00:00:00.123Z', '2020-01-01T08:00:00+08:00', '2020-02-30T00:00:00Z',
+    '2020-01-01T24:00:00Z', '2020-01-01', '2020', 1577836800000, '2999-01-01T00:00:00Z', [past], { a: past }];
+  const texts = ['', ' ', 'stop', 'null', '[]', '{', `"${past}"`, `[{"expires_at":"${past}"}]`, `\uFEFF{"expires_at":"${past}"}`,
+    `{"expires_at":"2999-01-01T00:00:00Z","expires_at":"${past}"}`, `{"__proto__":{"expires_at":"${past}"}}`,
+    ...reasons.flatMap((reason) => expiries.map((expires_at) => JSON.stringify({ reason, since: past, expires_at })))];
+  for (const text of texts) {
+    fs.writeFileSync(stop, text);
+    if (readEstop(stop).active) assert.equal(estopActive(), true, text);
+  }
+
+  // The case the review found: the shared reader keeps this stop, so this one must too.
+  fs.writeFileSync(stop, JSON.stringify({ reason: { toString: null, valueOf: null }, expires_at: past }));
+  assert.equal(readEstop(stop).active, true);
+  assert.equal(estopActive(), true);
+  // A normal expired stop is over in both.
+  fs.writeFileSync(stop, JSON.stringify({ reason: 'maintenance', expires_at: past }));
+  assert.equal(readEstop(stop).active, false);
+  assert.equal(estopActive(), false);
 });

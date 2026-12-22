@@ -63,7 +63,10 @@ export function estopActive() {
         return error?.code !== "ENOENT"; // Cannot tell means stopped.
     }
     try {
-        const until = JSON.parse(readFileSync(operatorSettings.estopFile, "utf8")).expires_at;
+        const { expires_at: until, reason = "" } = JSON.parse(readFileSync(operatorSettings.estopFile, "utf8"));
+        // The shared reader (readEstop) keeps the stop when it cannot turn the reason into text. Any reason but text keeps it here.
+        if (typeof reason !== "string")
+            return true;
         // The date must survive a round trip, so 30 February is not read as 2 March.
         return !(typeof until === "string" && UTC_TIME.test(until) && new Date(until).toISOString().slice(0, 19) === until.slice(0, 19)
             && Date.now() >= Date.parse(until));
