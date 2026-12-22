@@ -7,7 +7,7 @@ function New-TrialTaskPlan([string[]]$Ids,[long]$StartMs) {
     $culture=[Globalization.CultureInfo]::InvariantCulture
     $csv=$Ids -join ','
     foreach ($n in 0..2) {
-        $name=if ($n -eq 0) {'SwitchboardSession.exe'} else {'SwitchboardSend.exe'}
+        $name=if ($n -eq 0) {'SwitchboardSession.exe'} else {'SwitchboardSendV2.exe'}
         $argument=if ($n -eq 0) {"0 $csv trial"} else {"$n $csv " + $StartMs.ToString($culture)}
         $limit=if ($n -eq 0) {'PT48H'} else {'PT4M'}
         $slots=if ($n -eq 0) {0} else {0..49 | Where-Object { $_ % 2 -eq $n % 2 }}

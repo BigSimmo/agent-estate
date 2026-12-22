@@ -36,7 +36,27 @@ function Prepare-TrialSlots([string[]]$Ids) {
     }
 }
 
-function Start-TrialDesktop {
+function Stop-OwnedTrialGuard($Guard) {
+    if ($null -eq $Guard) { return }
+    try {
+        if (!$Guard.HasExited) {
+            try { $Guard.Kill() }
+            catch [InvalidOperationException] { if (!$Guard.HasExited) { throw } }
+            if (!$Guard.WaitForExit(6000)) { throw 'Trial guard shutdown was not confirmed' }
+        }
+    } finally { $Guard.Dispose() }
+}
+
+function Wait-TrialDesktopPair($Desktop,$Guard,[Diagnostics.Stopwatch]$Clock) {
+    $bound = (48 * 60 + 10) * 60 * 1000
+    while (($remaining = $bound - $Clock.ElapsedMilliseconds) -gt 0) {
+        if ($Desktop.WaitForExit([int][Math]::Min(500, $remaining))) { return $Desktop.ExitCode }
+        if ($Guard.HasExited) { throw 'Trial guard exited before desktop shutdown' }
+    }
+    throw 'Trial desktop supervision timed out'
+}
+
+function Start-TrialDesktop([switch]$SuperviseGuard) {
     $ErrorActionPreference = 'Stop'
     if (Get-Variable -Name TrialDesktopLaunchAttempted -Scope Script -ErrorAction SilentlyContinue) {
         throw 'Trial desktop launch already attempted'
@@ -60,10 +80,35 @@ function Start-TrialDesktop {
     $working = "$root\release1"
     foreach ($path in 'C:\','C:\Program Files',$image) { Assert-TrialPath $path }
     Assert-SessionReleaseObject $working (New-SessionReleaseAcl ($ids + $desktop) -Directory) -Directory
-    $held = [IO.File]::Open($image,'Open','Read','Read')
+    $guard = $null
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
-        Assert-SessionReleaseObject $image (New-SessionReleaseAcl @($ids[0],$desktop)) $hash
-        $script:TrialDesktopLaunchAttempted = $true
-        Start-Process -FilePath $image -WorkingDirectory $working -ArgumentList 'desktop' -WindowStyle Hidden -PassThru
-    } finally { $held.Dispose() }
+        $held = [IO.File]::Open($image,'Open','Read','Read')
+        $guardHeld = $null
+        try {
+            Assert-SessionReleaseObject $image (New-SessionReleaseAcl @($ids[0],$desktop)) $hash
+            if ($SuperviseGuard) {
+                $guardImage = "$root\SwitchboardGuard.exe"
+                $guardHash = '641AAA6DBF0BDEC9D1BF0EB6F43E72142347A5AD1F2BDCA202747B6CCDF34812'
+                Assert-TrialPath $guardImage
+                $guardHeld = [IO.File]::Open($guardImage,'Open','Read','Read')
+                Assert-SessionReleaseObject $guardImage (New-SessionReleaseAcl @($ids[1],$ids[2],$desktop)) $guardHash
+            }
+            $script:TrialDesktopLaunchAttempted = $true
+            if ($SuperviseGuard) {
+                $guard = Start-Process -FilePath $guardImage -WorkingDirectory $working -ArgumentList ('desktop ' + ($ids -join ',')) -WindowStyle Hidden -PassThru
+                if ($guard.HasExited) { throw 'Trial guard exited during launch' }
+            }
+            $session = Start-Process -FilePath $image -WorkingDirectory $working -ArgumentList 'desktop' -WindowStyle Hidden -PassThru
+        } finally {
+            if ($null -ne $guardHeld) { $guardHeld.Dispose() }
+            $held.Dispose()
+        }
+        if (!$SuperviseGuard) { return $session }
+        Wait-TrialDesktopPair $session $guard $clock
+    } finally { Stop-OwnedTrialGuard $guard }
+}
+
+function Invoke-TrialDesktop {
+    Start-TrialDesktop -SuperviseGuard
 }

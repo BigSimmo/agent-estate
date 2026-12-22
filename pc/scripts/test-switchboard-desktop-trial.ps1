@@ -42,4 +42,17 @@ Assert-SlotRefused { Prepare-TrialSlots $testIds } 'Unexpected check ACL'
 Assert-SlotRefused { Prepare-TrialSlots @($testIds[0],$testIds[2],$testIds[1]) } 'Unexpected trial identities'
 $script:TrialDesktopLaunchAttempted = $true
 Assert-SlotRefused { Start-TrialDesktop } 'Trial desktop launch already attempted'
-'PASS trial slot mapping, protected reuse and once-only desktop launch gate'
+Assert-SlotRefused { Invoke-TrialDesktop } 'Trial desktop launch already attempted'
+
+$session = [pscustomobject]@{Exited=$true; ExitCode=78}
+$session | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Timeout) $this.Exited }
+$guard = [pscustomobject]@{HasExited=$false; Killed=$false; Disposed=$false}
+$guard | Add-Member -MemberType ScriptMethod -Name Kill -Value { $this.Killed=$true; $this.HasExited=$true }
+$guard | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Timeout) $this.HasExited }
+$guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed=$true }
+if ((Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew())) -ne 78) { throw 'Expected desktop exit status' }
+Stop-OwnedTrialGuard $guard
+if (!$guard.Killed -or !$guard.Disposed) { throw 'Expected owned guard cleanup' }
+$session.Exited=$false
+Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial guard exited before desktop shutdown'
+'PASS trial slot mapping, protected reuse and desktop supervision policy'

@@ -10,7 +10,7 @@ $StartMs=1000 * [DateTimeOffset]::UtcNow.AddMinutes(15).ToUnixTimeSeconds()
 function Assert-ReaderAdmin {}
 function Assert-OwnerStopClear {}
 function Assert-TrialPath($Path) {
-    if ($Path -cnotin "$TrialRoot\SwitchboardSession.exe","$TrialRoot\SwitchboardSend.exe") { throw 'Unexpected fixture path' }
+    if ($Path -cnotin "$TrialRoot\SwitchboardSession.exe","$TrialRoot\SwitchboardSendV2.exe") { throw 'Unexpected fixture path' }
 }
 function Get-TrialSids { $script:Ids }
 function Assert-ReaderSetup([string[]]$Ids) {

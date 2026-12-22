@@ -23,6 +23,9 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
     bindings: { MODE:'trial', ENABLED:'true', SWITCHBOARD_VERIFIERS:JSON.stringify(manifest) },
     hub: async () => Response.json({ ...flags, at: Date.now() }),
   })
+  // Start the local runtime before timing the actual relay handshake.
+  t.after(() => mf.dispose())
+  await mf.ready
   const up = new PassThrough(), down = new PassThrough()
   const wakes = []
   let ready = false, leaked = false
@@ -52,7 +55,6 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
     down.destroy()
     up.destroy()
     await Promise.all([relay, desktop])
-    await mf.dispose()
   })
   down.on('data', chunk => { if (Object.values(tokens).some(token => chunk.includes(token))) leaked = true })
   for (let n = 0; !ready && n < 200; n++) await delay(25)
