@@ -27,25 +27,27 @@ Three checks, each with a 5-minute period and 15 minutes of grace. Keep the name
 | --- | --- |
 | Hub (exists in the hub's own notes) | Telegram and Pushover at emergency priority |
 | Alert routes (new) | Telegram and Pushover at emergency priority |
-| Sweeper (new, see `README.md`) | Telegram and Pushover at normal priority |
+| Sweeper (new, see `README.md`) | Telegram, and Pushover without a sound |
 
 A check that has never been pinged may never alert, so the install isn't finished until all three show a recent ping. Losing the hub for more than 10 minutes also stops the server's agents, so one fault can raise more than one alarm.
 
 ## Install
 
+`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash, refuses to run between 20:30 and 03:30 or while the emergency stop is on, and never replaces a file that is already there and different.
+
 1. Check there is no change hold on the server.
 2. Create `/etc/paperclip/alert-routes.env`, owned by root, mode 0600, with `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY` and `HEALTHCHECKS_ALERT_ROUTES_PING_URL`. Take the values from 1Password. Never print them, and never put them on a command line. The Telegram settings are already in `/etc/paperclip/notify.env`, which the sweeper uses too.
-3. Copy `paperclip-alert-routes.mjs` to `/opt/paperclip/services/`. Check that `paperclip-ops-common.mjs`, `quiet-hours.mjs` and `quiet-hours.json` are already there and match this repository.
-4. Copy the `.service` and `.timer` to `/etc/systemd/system/`, then run `sudo systemctl daemon-reload`.
-5. Preview it as the service account. This sends nothing: `sudo systemd-run --pipe --wait --collect -p User=paperclip-auto -p EnvironmentFile=/etc/paperclip/paperclip.env -p EnvironmentFile=/etc/paperclip/notify.env -p EnvironmentFile=/etc/paperclip/alert-routes.env /usr/bin/node /opt/paperclip/services/paperclip-alert-routes.mjs --dry-run`. Both routes should show `true`.
-6. Run `sudo systemctl enable --now paperclip-alert-routes.timer`.
+3. As root, run the script with `check`, then with `install`. It adds the job, `quiet-hours.mjs` and `quiet-hours.json`, previews the job without sending anything, then turns on the timer. `quiet-hours.mjs` was not on the server on 22 Dec 2026. The server's older `paperclip-ops-common.mjs` works with this job, so it is left alone.
+4. It ends with `INSTALLED` only after a real run saved its state, reached both routes and pinged the outside watcher. If not, it undoes itself. Run it with `verify` at any time to check the last 10 minutes.
 
-Undo: `sudo systemctl disable --now paperclip-alert-routes.timer`. Then pause its Healthchecks.io check, or it will alert.
+The first run sends each route its silent daily test.
+
+Undo: run the script with `undo`. Then pause its Healthchecks.io check, or it will alert.
 
 ## Proof
 
 Do these at a time Josh has chosen, because each one makes a sound.
 
-1. Loud test: the same command as the preview, with `--loud-test`. Josh taps the Pushover alert.
-2. Telegram blocked: use a drop-in for this service that sets a wrong Telegram chat. Pushover should arrive within 15 minutes. Remove the drop-in and one "fixed" message should follow.
+1. Loud test: run the script with `loud-test`. Josh taps the Pushover alert.
+2. Telegram blocked: run the script with `block-telegram`, between 07:00 and 21:00. Pushover should arrive within 15 minutes. Run it with `unblock-telegram` and one "fixed" message should follow. This affects only this job, not other Telegram alerts.
 3. Watcher: stop the timer for 25 minutes. Healthchecks.io should alert on both routes. Start it again.
