@@ -18,7 +18,7 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { evaluate as evaluateReview, loadConfig as loadReviewConfig, compareHeads, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
+import { evaluate as evaluateReview, loadConfig as loadReviewConfig, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
 
 export const CONTEXT = 'pr-gate';
 const REVIEW_CONTEXT = 'guard-review';
@@ -276,6 +276,7 @@ export async function gather({ repo, number, token, api, pr, reviewConfig }) {
   const files = rawFiles.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
   // The same inputs guard-review gives itself, so a label never disagrees with the real check.
   const patches = new Map(rawFiles.filter((f) => f.status === 'modified' && !f.previous_filename).map((f) => [f.filename, f.patch]));
+  await dropChangedModes({ repo, token, api, pr, patches, config: reviewConfig });
   const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: reviewConfig });
   const prCommits = citedShas(comments, reviews).length
     ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
