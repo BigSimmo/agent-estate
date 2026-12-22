@@ -200,7 +200,7 @@ export function createGithubJob(job, { frozen, sensitive }) {
       const shipped = !path.isAbsolute(dir)
         && gitIn(r, ["cat-file", "-e", `refs/remotes/origin/${r.defaultBranch}:${dir}/${name}`], { ok: [0, 1, 128] }).status === 0;
       if (!present && (shipped || needed.includes(name))) throw new Refused(`The repository's ${name} check is missing from the checkout.`);
-      if (present) runHook(r, dir, name, args, stdin);
+      if (present) runHook(r, dir, name, args, stdin); // Git reports a hook it would skip (not executable) as an error here.
     }
   }
 
@@ -209,7 +209,7 @@ export function createGithubJob(job, { frozen, sensitive }) {
     writeFileSync(input, stdin);
     try {
       run(process.execPath, [job.codexJs, "sandbox", "-c", 'sandbox_mode="workspace-write"', "--",
-        job.git, "-c", `core.hooksPath=${hooks}`, "hook", "run", "--ignore-missing", `--to-stdin=${input}`, name, "--", ...args],
+        job.git, "-c", `core.hooksPath=${hooks}`, "hook", "run", `--to-stdin=${input}`, name, "--", ...args],
       { cwd: r.dir, timeout: 540_000 });
     } catch (error) {
       throw new Refused(`The repository's ${name} check did not pass. ${error.message}`);

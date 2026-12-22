@@ -239,6 +239,9 @@ test("repository checks run through the Codex sandbox, and a failing or removed 
   rmSync(join(dir, "block-push"));
   job.push({ repo: "alpha" });
   for (const call of w.hookCalls()) assert.deepEqual(call.slice(0, 4), ["sandbox", "-c", 'sandbox_mode="workspace-write"', "--"]);
+  chmodSync(join(dir, ".githooks", "pre-commit"), 0o644);
+  writeFileSync(join(dir, "a.txt"), "unchecked\n");
+  assert.throws(() => commit(), /pre-commit check did not pass/);
   rmSync(join(dir, ".githooks", "pre-commit"));
   writeFileSync(join(dir, "a.txt"), "again\n");
   assert.throws(() => commit(), /pre-commit check is missing/);
