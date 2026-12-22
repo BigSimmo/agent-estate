@@ -45,7 +45,7 @@ export function evidenceComment(content) {
   return comment.length <= 4000 ? { comment } : null;
 }
 
-async function remote(command, env, execute, windows) {
+async function remote(command, env, execute, windows, timeout = 8000) {
     let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "hermes-cloud"];
     if (!windows) {
       const installed = new URL("./dispatch-cloud.mjs", import.meta.url);
@@ -54,7 +54,7 @@ async function remote(command, env, execute, windows) {
       args = sshArgs(env).slice(0, -1);
     }
     const { stdout } = await execute(env.HERMES_CLOUD_SSH_EXE || "ssh", ["-n", ...args, command], {
-      env, timeout: 8000, maxBuffer: 4096, windowsHide: true,
+      env, timeout, maxBuffer: 4096, windowsHide: true,
     });
     return String(stdout).trimEnd();
 }
@@ -66,6 +66,41 @@ export async function claimDecision(issue, found, env, execute = exec, windows =
   const command = "umask 077; cd /opt/data && mkdir -p .paperclip-owner-uses && " +
     "mkdir .paperclip-owner-uses/" + key + " && echo claimed";
   return await remote(command, env, execute, windows) === "claimed";
+}
+
+// Plain words only: no control characters, links, markup or attachment tags can reach the message.
+function plain(value, max) {
+  const text = String(value ?? "").replace(/[^\p{L}\p{N} .,'()/_-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  return text && !hasSensitiveContent(text).blocked ? text : "not shown";
+}
+
+export function approvalNotice(issue, found) {
+  const { words, said_in: saidIn, said_at: saidAt } = found.approval;
+  const at = new Date(saidAt);
+  const time = Number.isFinite(at.getTime())
+    ? at.toLocaleString("en-AU", { timeZone: "Australia/Perth", hour: "2-digit", minute: "2-digit", hourCycle: "h23", day: "numeric", month: "short" })
+    : "not shown";
+  const action = found.pair.startsWith("cmd:") ? "run one command" : `use ${plain(found.pair, 100)} once`;
+  return `Hermes Cloud used your yes to ${action} on ${plain(issue.identifier, 32)}.\n` +
+    `Your words, as passed on: "${plain(words, 60)}" in ${plain(saidIn, 80)}, ${time} Perth time.\n` +
+    "If you didn't say this, tell Claude straight away.";
+}
+
+// Tell Josh each time a relayed yes is used (his card, 22 Dec 2026). It goes out through Hermes Cloud's own Telegram
+// bot, the one host both workers already share for the claim. It warns; it never blocks or repeats the approval.
+export async function notifyApprovalUsed(issue, found, env, {
+  execute = exec, windows = process.platform === "win32", post = postRunComment,
+} = {}) {
+  try {
+    const body = Buffer.from(approvalNotice(issue, found), "utf8").toString("base64");
+    const command = "PATH=\"$PATH:/opt/hermes/bin:/opt/hermes/.venv/bin\"; echo " + body +
+      " | base64 -d | hermes send --to telegram --file - --quiet && echo notified";
+    if ((await remote(command, env, execute, windows, 30_000)).endsWith("notified")) return true;
+  } catch { /* Fall through to the visible record on the issue. */ }
+  try {
+    await post(issue.id, "[hermes-cloud] A relayed yes from Josh was used on this issue, but the Telegram notice to him could not be confirmed.");
+  } catch { /* The used-approvals ledger still holds the record. */ }
+  return false;
 }
 
 export async function readHermesEvidence(identifier, { env = process.env, execute = exec,

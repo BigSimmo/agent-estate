@@ -27,7 +27,7 @@ import { approvalTarget, defaultLedgerPath, findCoveringApproval, loadUsed, reco
 import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
 import { dispatchGuardRetry } from "./dispatch-guard-retry.mjs";
-import { claimDecision, unsafeEvidence, evidenceComment, readHermesEvidence, reportHermesEvidence } from "./hermes-cloud-evidence.mjs";
+import { claimDecision, notifyApprovalUsed, unsafeEvidence, evidenceComment, readHermesEvidence, reportHermesEvidence } from "./hermes-cloud-evidence.mjs";
 
 // JOSA-560: this adapter also runs on the Linux cloud VM. There the "shell" is node itself, the dispatch script is
 // dispatch-cloud.mjs (same flags as dispatch-cloud.ps1), with no inbox fallback. Linux relays through its SSH transport.
@@ -534,13 +534,15 @@ export function waitingNote(event, issueIdentifier, reason) {
 
 export async function relayApproval(receipt, issue, comments, env, {
   claim = claimDecision, windows = IS_WINDOWS, execute = execChecked, ssh, ledger = defaultLedgerPath(env), freeze = checkFreezeMarker,
+  notify = notifyApprovalUsed,
 } = {}) {
   const event = pendingApproval(receipt);
   const runId = recheckableCloudRunId(receipt);
+  let found;
   if (!event || !runId || !issue?.id) return { ok: false, reason: "missing exact approval request" };
   if (freeze({ env }).frozen) return { ok: false, reason: "emergency stop active" };
   try {
-    const found = findCoveringApproval(comments, {
+    found = findCoveringApproval(comments, {
       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
     });
     if (!found.ok) return found;
@@ -550,6 +552,8 @@ export async function relayApproval(receipt, issue, comments, env, {
     if (!await claim(issue, found, env) || freeze({ env }).frozen) return { ok: false, reason: "shared decision reservation unavailable or used" };
   } catch { return { ok: false, reason: "approval ledger unavailable" }; }
   const { request_id, execution_generation: generation } = event;
+  // Sent whatever the answer below turns out to be: from here the yes has been used.
+  const notified = Promise.resolve().then(() => notify(issue, found, env)).catch(() => false);
   let result;
   try {
     if (windows) {
@@ -568,6 +572,7 @@ export async function relayApproval(receipt, issue, comments, env, {
       if (!answer.timedOut && answer.rc === 0) result = parseReceipt(answer.lines.at(-1));
     }
   } catch { /* Treat transport errors as uncertain. Never retry the same approval. */ }
+  await notified;
   const response = result?.response;
   if (result?.ok === true && result.run_id === runId && result.kind === "approval" && response?.run_id === runId &&
       ((response?.prompt_id === request_id && response.status === "resolved") ||
