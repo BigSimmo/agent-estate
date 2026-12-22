@@ -36,24 +36,35 @@ function Prepare-TrialSlots([string[]]$Ids) {
     }
 }
 
-function Stop-OwnedTrialGuard($Guard) {
-    if ($null -eq $Guard) { return }
+function Stop-OwnedTrialProcess($Process) {
+    if ($null -eq $Process) { return }
     try {
-        if (!$Guard.HasExited) {
-            try { $Guard.Kill() }
-            catch [InvalidOperationException] { if (!$Guard.HasExited) { throw } }
-            if (!$Guard.WaitForExit(6000)) { throw 'Trial guard shutdown was not confirmed' }
+        if (!$Process.HasExited) {
+            try { $Process.Kill() }
+            catch [InvalidOperationException] { if (!$Process.HasExited) { throw } }
+            finally {
+                if (!$Process.WaitForExit(6000)) { throw 'Trial process shutdown was not confirmed' }
+            }
         }
-    } finally { $Guard.Dispose() }
+    } finally { $Process.Dispose() }
+}
+
+function Stop-OwnedTrialPair($Desktop,$Guard) {
+    $failed = @()
+    try { Stop-OwnedTrialProcess $Desktop } catch { $failed += 'desktop' }
+    try { Stop-OwnedTrialProcess $Guard } catch { $failed += 'guard' }
+    if ($failed.Count) { throw ('Trial cleanup failed: ' + ($failed -join ', ')) }
 }
 
 function Wait-TrialDesktopPair($Desktop,$Guard,[Diagnostics.Stopwatch]$Clock) {
     $bound = (48 * 60 + 10) * 60 * 1000
-    while (($remaining = $bound - $Clock.ElapsedMilliseconds) -gt 0) {
-        if ($Desktop.WaitForExit([int][Math]::Min(500, $remaining))) { return $Desktop.ExitCode }
-        if ($Guard.HasExited) { throw 'Trial guard exited before desktop shutdown' }
-    }
-    throw 'Trial desktop supervision timed out'
+    try {
+        while (($remaining = $bound - $Clock.ElapsedMilliseconds) -gt 0) {
+            if ($Desktop.WaitForExit([int][Math]::Min(500, $remaining))) { return $Desktop.ExitCode }
+            if ($Guard.HasExited) { throw 'Trial guard exited before desktop shutdown' }
+        }
+        throw 'Trial desktop supervision timed out'
+    } finally { Stop-OwnedTrialPair $Desktop $Guard }
 }
 
 function Start-TrialDesktop([switch]$SuperviseGuard) {
@@ -80,7 +91,7 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
     $working = "$root\release1"
     foreach ($path in 'C:\','C:\Program Files',$image) { Assert-TrialPath $path }
     Assert-SessionReleaseObject $working (New-SessionReleaseAcl ($ids + $desktop) -Directory) -Directory
-    $guard = $null
+    $guard = $session = $null
     $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         $held = [IO.File]::Open($image,'Open','Read','Read')
@@ -104,9 +115,12 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
             if ($null -ne $guardHeld) { $guardHeld.Dispose() }
             $held.Dispose()
         }
-        if (!$SuperviseGuard) { return $session }
-        Wait-TrialDesktopPair $session $guard $clock
-    } finally { Stop-OwnedTrialGuard $guard }
+    } catch {
+        if ($SuperviseGuard) { Stop-OwnedTrialPair $session $guard }
+        throw
+    }
+    if (!$SuperviseGuard) { return $session }
+    Wait-TrialDesktopPair $session $guard $clock
 }
 
 function Invoke-TrialDesktop {

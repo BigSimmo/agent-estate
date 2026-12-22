@@ -44,15 +44,51 @@ $script:TrialDesktopLaunchAttempted = $true
 Assert-SlotRefused { Start-TrialDesktop } 'Trial desktop launch already attempted'
 Assert-SlotRefused { Invoke-TrialDesktop } 'Trial desktop launch already attempted'
 
-$session = [pscustomobject]@{Exited=$true; ExitCode=78}
-$session | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Timeout) $this.Exited }
-$guard = [pscustomobject]@{HasExited=$false; Killed=$false; Disposed=$false}
-$guard | Add-Member -MemberType ScriptMethod -Name Kill -Value { $this.Killed=$true; $this.HasExited=$true }
-$guard | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Timeout) $this.HasExited }
-$guard | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed=$true }
+function New-MockTrialProcess([switch]$Exited,[switch]$KillFails,[switch]$WaitFails) {
+    $process = [pscustomobject]@{
+        HasExited=[bool]$Exited; ExitCode=78; Killed=$false; Disposed=$false
+        KillFails=[bool]$KillFails; WaitFails=[bool]$WaitFails; Verified=$false
+    }
+    $process | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+        $this.Killed=$true
+        if ($this.KillFails) { throw 'Synthetic kill failed' }
+        $this.HasExited=$true
+    }
+    $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param($Timeout)
+        if ($Timeout -eq 6000) { $this.Verified=$true }
+        elseif ($this.WaitFails) { throw 'Synthetic supervisory wait failed' }
+        $this.HasExited
+    }
+    $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed=$true }
+    $process
+}
+
+$session = New-MockTrialProcess -Exited
+$guard = New-MockTrialProcess
 if ((Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew())) -ne 78) { throw 'Expected desktop exit status' }
-Stop-OwnedTrialGuard $guard
-if (!$guard.Killed -or !$guard.Disposed) { throw 'Expected owned guard cleanup' }
-$session.Exited=$false
+if ($session.Killed -or !$session.Disposed -or !$guard.Killed -or !$guard.Verified -or !$guard.Disposed) {
+    throw 'Expected cleanup after normal desktop exit'
+}
+
+$session = New-MockTrialProcess
+$guard = New-MockTrialProcess -Exited
 Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial guard exited before desktop shutdown'
+if (!$session.Killed -or !$session.Verified -or !$session.Disposed -or $guard.Killed -or !$guard.Disposed) {
+    throw 'Expected desktop shutdown when the guard exits first'
+}
+
+$session = New-MockTrialProcess -KillFails -WaitFails
+$guard = New-MockTrialProcess
+Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial cleanup failed: desktop'
+if (!$session.Killed -or !$session.Verified -or !$session.Disposed -or !$guard.Killed -or !$guard.Verified -or !$guard.Disposed) {
+    throw 'Expected verification of both processes despite desktop cleanup failure'
+}
+
+$session = New-MockTrialProcess -WaitFails
+$guard = New-MockTrialProcess -KillFails
+Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial cleanup failed: guard'
+if (!$session.Killed -or !$session.Verified -or !$session.Disposed -or !$guard.Killed -or !$guard.Verified -or !$guard.Disposed) {
+    throw 'Expected verification of both processes despite guard cleanup failure'
+}
 'PASS trial slot mapping, protected reuse and desktop supervision policy'
