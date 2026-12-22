@@ -1,6 +1,7 @@
 # Export verifier hashes only. Reuses the installed reader identities and restores disabled actions.
 [CmdletBinding()]
-param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession','Preflight','RestorePreflight','Permit','RestorePermit')][string]$CheckAction='Preview')
+param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession','Preflight','RestorePreflight','Permit','RestorePermit','Pair','RestorePair')][string]$CheckAction='Preview',
+      [long]$PairStartMs=0)
 $ErrorActionPreference='Stop'
 function Get-CheckAcl([string]$Sid) {
     $acl=New-TrialAcl $Sid
@@ -69,11 +70,21 @@ $pins=@{
     'protect-ward-flow.mjs'='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
     'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
 }
+$pairPins=@{}
+if ($CheckAction -in 'Pair','RestorePair') {
+    $pairPins=@{
+        'switchboard-pair-check.ps1'='DDB1AECE42E1F1DCFF8382A7181BC08C6FCC20858760200CDAB07DBE6CC77405'
+        'switchboard-desktop-trial.ps1'='08995E5E9199785506C559367B94B5CC2281589CBCA67CAEB25E748FAA6BEA16'
+        'switchboard-trial-tasks.ps1'='ACCECC4FA5BC01A719AF506D12CF4757E2D1850F958114BF7D9EE8353459BFA7'
+    }
+    $pins += $pairPins
+}
 $held=@()
 $phase=41
 try {
     foreach ($fileName in $pins.Keys) {
         $location=if ($fileName -in 'switchboard-reader-config.ps1','switchboard-reader-proof.ps1','switchboard-release.ps1','switchboard-session-task.ps1','switchboard-permit-install.ps1') { $PSScriptRoot } else { $target }
+        if ($pairPins.ContainsKey($fileName)) { $location=$PSScriptRoot }
         $file=Join-Path $location $fileName
         $held+=[IO.File]::Open($file,'Open','Read','Read')
         if ((Get-FileHash -LiteralPath $file).Hash -cne $pins[$fileName]) {throw 'Dependency mismatch'}
@@ -82,7 +93,10 @@ try {
     $ids=@(Get-TrialSids)
     $proofExe="$TrialRoot\reader-digest-v3.exe"
     Assert-TrialFiles $ids
-    if ($CheckAction -eq 'RestorePermit') {
+    if ($CheckAction -eq 'RestorePair') {
+        $phase=59
+        Restore-TrialPairCheck $ids
+    } elseif ($CheckAction -eq 'RestorePermit') {
         $proofExe="$TrialRoot\SwitchboardGuard.exe"
         foreach ($number in 1..2) { Restore-Probe $number }
     } elseif ($CheckAction -eq 'RestorePreflight') {
@@ -96,13 +110,13 @@ try {
         $phase=45
         Assert-ReaderSetup $ids
         Assert-OwnerStopClear
-        if ($CheckAction -notin 'Preflight','Permit') {
+        if ($CheckAction -notin 'Preflight','Permit','Pair') {
             $phase=46
             Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-digest.exe' $proofExe '4013EEB1B8DF821783823D79C0FE2EC63834A977C9EE91F6AAE84C3488EE5752'
             $phase=49
             Save-Checks
         }
-        if ($CheckAction -in 'Stage','Preflight','Permit') {
+        if ($CheckAction -in 'Stage','Preflight','Permit','Pair') {
             $phase=50
             Assert-OwnerStopClear
             $release=@{
@@ -126,7 +140,7 @@ try {
             Install-SessionRelease $ids ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) $release
             $phase=51
             Assert-OwnerStopClear
-            if ($CheckAction -eq 'Permit') {
+            if ($CheckAction -in 'Permit','Pair') {
                 $phase=54
                 $desktopSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
                 $manifest=@{
@@ -137,7 +151,14 @@ try {
                 Install-PermitRelease $ids $desktopSid $manifest
                 Assert-OwnerStopClear
                 $phase=56
-                Test-PermitTasks $ids $desktopSid $manifest['SwitchboardGuard.exe'].Hash
+                if ($CheckAction -eq 'Pair') {
+                    if ($PairStartMs -le 0) { throw 'Expected a coordinated preflight epoch' }
+                    $phase=57
+                    Prepare-TrialSlots $ids
+                    Invoke-TrialPairCheck $ids $PairStartMs
+                } else {
+                    Test-PermitTasks $ids $desktopSid $manifest['SwitchboardGuard.exe'].Hash
+                }
             } elseif ($CheckAction -eq 'Preflight') {
                 $proofExe="$TrialRoot\sender-preflight.exe"
                 Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-preflight.exe' $proofExe '6D5CC1AB669821593D9A781C1E75B91EA6E598C38F02B6BB39B896DC2F0E8707'
@@ -152,7 +173,7 @@ try {
     Assert-ReaderSetup $ids
     exit 0
 } catch {
-    if ($_.Exception.Message -in 'Rollback not verified','Session rollback not verified') {exit 58}
+    if ($_.Exception.Message -in 'Rollback not verified','Session rollback not verified','Pair preflight rollback not verified') {exit 58}
     if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-9]|8[0-8])$') {
         if ($CheckAction -eq 'Preflight') {exit (100*$number+[int]$Matches[1])}
         if ($CheckAction -eq 'Permit') {exit (100*$script:permitNumber+[int]$Matches[1])}
