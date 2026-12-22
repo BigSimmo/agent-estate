@@ -223,3 +223,54 @@ test("Item 8: validatePaperclipWritePayload enforces route policy at active pc-w
     (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_core",
   );
 });
+
+test("Item 8: touchLease refreshes verifiedCallerAuth.expiresAt within deadlineAt while unrenewed lease fails closed", async () => {
+  const { validatePaperclipWritePayload } = await import("../paperclip-pc-worker.mjs");
+  const { LeaseStore, buildLeaseVerifiedCallerAuth } = await import("../../../vm/services/paperclip-lease-sidecar.mjs");
+  const store = new LeaseStore(null);
+  const t0 = Date.now();
+  const ttlMs = 1_000;
+  const deadlineAt = t0 + 2_500;
+  const record = { title: "Renewed run", body: "Patient: Test Person, UMRN: Z9999999. Plan unchanged." };
+
+  store.addLease({
+    leaseId: "lease-renew-1",
+    issueId: "issue-1",
+    identifier: "JOSA-1",
+    agentId: "11111111-1111-4111-8111-111111111111",
+    agentSlug: "hermes-cloud",
+    runId: "run-1",
+    status: "in_progress",
+    kind: "remote_run",
+    claimedAt: t0,
+    lastHeartbeatAt: t0,
+    expiresAt: t0 + ttlMs,
+    deadlineAt,
+    heartbeatIntervalMs: 500,
+    timeoutMs: 2_500,
+    verifiedCallerAuth: buildLeaseVerifiedCallerAuth("hermes-cloud", t0 + ttlMs),
+  });
+  const unrenewedAuth = { ...store.state.activeLeases["lease-renew-1"].verifiedCallerAuth };
+
+  // Unrenewed/expired auth fails closed.
+  assert.throws(
+    () => validatePaperclipWritePayload(record, { callerAuth: { ...unrenewedAuth, expiresAt: t0 - 1 } }),
+    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "hidden_unverified_caller",
+  );
+  // Renewing at t0 + 900 extends expiresAt (epoch ms) to t0 + 1900; capped at deadlineAt when renewed at t0 + 2000.
+  const r1 = store.touchLease("lease-renew-1", ttlMs, t0 + 900);
+  assert.equal(r1.verifiedCallerAuth.expiresAt, t0 + 1_900);
+  assert.equal(typeof r1.verifiedCallerAuth.expiresAt, "number");
+  const ok = validatePaperclipWritePayload(record, { callerAuth: r1.verifiedCallerAuth });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.masked, true);
+
+  const r2 = store.touchLease("lease-renew-1", ttlMs, t0 + 2_000);
+  assert.equal(r2.verifiedCallerAuth.expiresAt, deadlineAt);
+
+  // ISO-string expiresAt preserves exact string type.
+  store.state.activeLeases["lease-renew-1"].verifiedCallerAuth.expiresAt = new Date(t0 + ttlMs).toISOString();
+  const rIso = store.touchLease("lease-renew-1", ttlMs, t0 + 2_100);
+  assert.equal(typeof rIso.verifiedCallerAuth.expiresAt, "string");
+  assert.equal(rIso.verifiedCallerAuth.expiresAt, new Date(deadlineAt).toISOString());
+});

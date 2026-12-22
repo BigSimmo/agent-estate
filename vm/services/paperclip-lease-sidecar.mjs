@@ -494,6 +494,13 @@ export class LeaseStore {
     if (now < lease.lastHeartbeatAt) return lease;
     lease.lastHeartbeatAt = now;
     lease.expiresAt = Math.min(now + ttlMs, lease.deadlineAt ?? Infinity);
+    if (lease.verifiedCallerAuth && typeof lease.verifiedCallerAuth === 'object' &&
+        !Array.isArray(lease.verifiedCallerAuth) && lease.verifiedCallerAuth.verified === true &&
+        lease.verifiedCallerAuth.expiresAt !== undefined && lease.verifiedCallerAuth.expiresAt !== null) {
+      lease.verifiedCallerAuth.expiresAt = typeof lease.verifiedCallerAuth.expiresAt === 'string'
+        ? new Date(lease.expiresAt).toISOString()
+        : lease.expiresAt;
+    }
     this.persist();
     return lease;
   }
