@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { PassThrough } from 'node:stream'
+import test from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { runLine } from './host.mjs'
+import { readRelayToken, runSession } from './pc-session.mjs'
+
+const token = 'a'.repeat(43)
+const within = { timeout: 3000 }
+
+test('relay token consumes exactly 44 bytes across chunks and leaves the next UTF-8 frame intact', within, async () => {
+  const input = new PassThrough()
+  const { signal } = new AbortController()
+  const pending = readRelayToken(input, signal)
+  input.write(token.slice(0, 20))
+  await nextTurn()
+  const nextFrame = '{"text":"✨"}\n'
+  input.write(token.slice(20) + '\n' + nextFrame)
+  assert.equal(await pending, token)
+  assert.equal(input.read().toString(), nextFrame)
+  input.destroy()
+})
+
+test('short, non-ASCII, CRLF and wrong-length relay credentials never reach the dial', within, async () => {
+  for (const prefix of [
+    token.slice(1) + '\n', token + '\r\n', token + 'a\n',
+    Buffer.concat([Buffer.from([0xe1]), Buffer.from(token.slice(1) + '\n')]),
+  ]) {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const pending = runSession('relay', input, output, { makeRelayDial() { assert.fail('unexpected dial') } })
+    input.end(prefix)
+    await assert.rejects(pending, /Invalid relay credential frame/)
+    assert.equal(input.destroyed, true)
+    assert.equal(output.readableLength, 0)
+  }
+})
+
+test('a parent pipe error during credential read stops the relay without output', within, async () => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const pending = runSession('relay', input, output, { makeRelayDial() { assert.fail('unexpected dial') } })
+  input.write(token.slice(0, 20))
+  output.destroy(Error('synthetic parent pipe error'))
+  await assert.rejects(pending, /Invalid relay credential frame/)
+  assert.equal(input.destroyed, true)
+  assert.equal(output.readableLength, 0)
+})
+
+test('relay dials once, exchanges only frames and closes on losing its parent pipes', within, async () => {
+  for (const closePipe of [input => input.end(), input => input.destroy(), (_, output) => output.destroy(),
+    input => input.destroy(Error('synthetic parent pipe error'))]) {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const sent = []
+    let dials = 0, closed = false
+    const gateway = Object.assign(new EventTarget(), {
+      readyState: 1, bufferedAmount: 0,
+      send(data) { sent.push(data) },
+      close() { closed = true },
+    })
+    const pending = runSession('relay', input, output, {
+      makeRelayDial(credential) {
+        assert.equal(credential, token)
+        return async () => { dials++; return gateway }
+      },
+    })
+    const ready = once(output, 'data')
+    input.write(token + '\n')
+    assert.equal((await ready)[0].toString(), 'READY\n')
+    input.write('{"request":"synthetic"}\n')
+    await nextTurn()
+    assert.deepEqual(sent, ['{"request":"synthetic"}'])
+    const response = once(output, 'data')
+    gateway.dispatchEvent(new MessageEvent('message', { data: '{"reply":"synthetic"}' }))
+    assert.equal((await response)[0].toString(), '{"reply":"synthetic"}\n')
+    closePipe(input, output)
+    await pending
+    assert.equal(dials, 1)
+    assert.equal(closed, true)
+    assert.equal(input.destroyed, true)
+  }
+})
+
+test('desktop accepts READY and a coalesced request directly, then closes its line at EOF', within, async () => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  let closed = false, dials = 0
+  const pending = runSession('desktop', input, output, {
+    makeRelayDial() { assert.fail('desktop must not dial the gateway') },
+    startDesktop(open, { onDisconnect }) {
+      const line = runLine({
+        dial(options) {
+          dials++
+          options.signal.addEventListener('abort', onDisconnect, { once: true })
+          return open(options)
+        },
+        agents: ['hermes-local'], stopped: () => false,
+        loaded: () => true, safe: () => true,
+        start() { assert.fail('unexpected launch') },
+      })
+      return { close() { closed = true; line.close() } }
+    },
+  })
+  const report = once(output, 'data')
+  const id = 'ed936413-6448-45c5-92ca-afe61bc68a01'
+  input.write('READY\n' + JSON.stringify({ agent: 'hermes-local', text: 'synthetic', id }) + '\n')
+  assert.deepEqual(JSON.parse((await report)[0]), { id, status: 'unresolved', reason: 'host full' })
+  input.end()
+  await pending
+  assert.equal(closed, true)
+  assert.equal(dials, 1)
+})

@@ -1,9 +1,10 @@
 using System;
+using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
-// Compile alongside switchboard-pipe.cs with /main:TestPipe. No pipe is opened.
+// Compile with switchboard-pipe.cs and switchboard-desktop.cs, /main:TestPipe.
 internal static class TestPipe
 {
     private static void Require(bool value)
@@ -25,8 +26,25 @@ internal static class TestPipe
         var ace = (CommonAce)acl[0];
         Require(ace.AceQualifier == AceQualifier.AccessAllowed && ace.SecurityIdentifier.Value == task);
         Require(ace.AccessMask == (int)(PipeAccessRights.ReadData | PipeAccessRights.WriteData |
-            PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize));
+            PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize));
         Require((ace.AccessMask & (int)PipeAccessRights.CreateNewInstance) == 0);
+
+        var processAcl = new RawAcl(GenericAcl.AclRevision, 2);
+        var explicitRule = new CommonAce(AceFlags.None, AceQualifier.AccessDenied, 0x20,
+            new SecurityIdentifier(other), false, null);
+        var inheritedRule = new CommonAce(AceFlags.Inherited, AceQualifier.AccessAllowed, 0x20000,
+            new SecurityIdentifier(user), false, null);
+        processAcl.InsertAce(0, explicitRule);
+        processAcl.InsertAce(1, inheritedRule);
+        var processDescriptor = new RawSecurityDescriptor(descriptor.ControlFlags, descriptor.Owner,
+            null, null, processAcl);
+        TrialPipe.AddProcessQueryRule(processDescriptor, task);
+        Require(processDescriptor.Owner.Value == user && processDescriptor.ControlFlags == descriptor.ControlFlags);
+        Require(processAcl.Count == 3 && processAcl[0].Equals(explicitRule) && processAcl[2].Equals(inheritedRule));
+        var query = (CommonAce)processAcl[1];
+        Require(query.AceQualifier == AceQualifier.AccessAllowed && query.SecurityIdentifier.Value == task &&
+            query.AceFlags == AceFlags.None && query.AccessMask == 0x1000);
+
         bool refused = false;
         try { TrialPipe.Descriptor("S-1-5-19", new SecurityIdentifier(user)); }
         catch (ArgumentException) { refused = true; }
@@ -39,6 +57,16 @@ internal static class TestPipe
         Require(!TrialPipe.DesktopMatches(user, "S-1-5-19", exe));
         Require(!TrialPipe.DesktopMatches(user, user, exe + ".bak"));
         Require(!TrialPipe.DesktopMatches(user, user, null));
-        Console.WriteLine("PASS synthetic pipe ACL and peer validators");
+
+        var desktop = new byte[] { 0x41, 0, 0x43 };
+        using (var pipe = new MemoryStream(desktop)) Require(Desktop.Exchange(pipe, true) == 0);
+        Require(desktop[1] == 0x42);
+        var host = new byte[] { 0, 0x42, 0 };
+        using (var pipe = new MemoryStream(host)) Require(Desktop.Exchange(pipe, false) == 0);
+        Require(host[0] == 0x41 && host[2] == 0x43);
+        using (var pipe = new MemoryStream(new byte[] { 0x41, 0, 0 }))
+            Require(Desktop.Exchange(pipe, true) == 1);
+        using (var pipe = new MemoryStream()) Require(Desktop.Exchange(pipe, true) == 1);
+        Console.WriteLine("PASS synthetic pipe ACL, peer validators and round trip");
     }
 }

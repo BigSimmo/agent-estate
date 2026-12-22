@@ -8,12 +8,17 @@ const reviewedOrigin = 'https://switchboard-test.joshsimpson.workers.dev'
 const pcFields = ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'USERNAME', 'TEMP', 'TMP',
   'SystemRoot', 'ProgramFiles', 'ProgramData']
 
-export function takeConnection(env) {
-  const { SWITCHBOARD_HOST_TOKEN, SWITCHBOARD_URL, NODE_TLS_REJECT_UNAUTHORIZED } = env
+export function scrubPcEnv(env) {
+  const insecure = env.NODE_TLS_REJECT_UNAUTHORIZED === '0'
   const keep = new Set([...pcFields, 'HARDSTOPS_STRICT', 'ESTOP_EDGE_REQUIRED',
     'HERMES_ESTOP_PATH', 'HERMES_AGENT_PAUSE_DIR'].map(name => name.toUpperCase()))
   for (const name of Object.keys(env)) if (!keep.has(name.toUpperCase())) delete env[name]
-  if (NODE_TLS_REJECT_UNAUTHORIZED === '0') throw Error('invalid TLS configuration')
+  if (insecure) throw Error('invalid TLS configuration')
+}
+
+export function takeConnection(env) {
+  const { SWITCHBOARD_HOST_TOKEN, SWITCHBOARD_URL } = env
+  scrubPcEnv(env)
   return { SWITCHBOARD_HOST_TOKEN, SWITCHBOARD_URL }
 }
 
@@ -46,7 +51,15 @@ export function createDial(env, Socket = WebSocket) {
   })
 }
 
-export function createRecipes(source, launch = spawn, kill = spawnSync) {
+export function createRelayDial(token) {
+  return createDial({ SWITCHBOARD_HOST_TOKEN: token, SWITCHBOARD_URL: reviewedOrigin })
+}
+
+function logCleanup(message) {
+  if (message) process.stderr.write(message)
+}
+
+export function createRecipes(source, launch = spawn, kill = spawnSync, reportCleanup = logCleanup) {
   const env = {}
   for (const key of pcFields) {
     if (source[key]) env[key] = source[key]
@@ -67,15 +80,18 @@ export function createRecipes(source, launch = spawn, kill = spawnSync) {
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
   let cleanupFailed = false, cancelling = false
+  function fence(message) {
+    cleanupFailed = true
+    reportCleanup(message)
+  }
   function killTree(child) {
     try {
       const result = kill(path.join(cwd, 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'],
         { ...options, stdio: 'ignore', timeout: 1500 })
       if (result.status === 0) return
     } catch {}
-    cleanupFailed = true
     try { child.kill('SIGKILL') } catch {}
-    process.stderr.write('Tree cleanup unconfirmed. PC launches disabled.\n')
+    fence('Tree cleanup unconfirmed. PC launches disabled.\n')
   }
   return {
     start(agent) {
@@ -87,7 +103,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync) {
       const child = launch(...recipe, { ...options, detached: true, stdio })
       if (agent === 'openclaw-cloud') child.once('exit', code => {
         // A lost gateway connection may leave the remote run active.
-        if (code === 78 || code === null) cleanupFailed = true
+        if (code === 78 || code === null) fence()
       })
       return child
     },
@@ -100,10 +116,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync) {
         clearTimeout(timer)
         child.off('message', ack)
         child.off('close', settle)
-        if (!confirmed) {
-          cleanupFailed = true
-          process.stderr.write('Cancellation unconfirmed. PC launches disabled.\n')
-        }
+        if (!confirmed) fence('Cancellation unconfirmed. PC launches disabled.\n')
         if (child.exitCode === null && child.signalCode === null) killTree(child)
         cancelling = false
       }
@@ -160,16 +173,17 @@ export function localStop(estopStatus, checkAgentPause) {
   }
 }
 
-async function main() {
-  const open = createDial(takeConnection(process.env))
-  if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24') throw Error('unsupported runtime')
+export async function startPcLine(open, {
+  rules = pathToFileURL(path.join(process.env.USERPROFILE, 'ai-rules') + '\\'),
+  onDisconnect, reportCleanup,
+} = {}) {
   const { runLine } = await import('./host.mjs')
-  const recipes = createRecipes(process.env)
-  const rules = path.join(process.env.USERPROFILE, 'ai-rules')
-  const { estopStatus } = await import(pathToFileURL(path.join(rules, 'protect-ward-flow.mjs')))
-  const { checkAgentPause } = await import(pathToFileURL(path.join(rules, 'hardstops.mjs')))
+  const recipes = createRecipes(process.env, undefined, undefined, reportCleanup)
+  const { estopStatus } = await import(new URL('protect-ward-flow.mjs', rules))
+  const { checkAgentPause } = await import(new URL('hardstops.mjs', rules))
   const stopped = localStop(estopStatus, checkAgentPause)
   function dial(options) {
+    if (onDisconnect) options.signal.addEventListener('abort', onDisconnect, { once: true })
     if (agents.every(stopped)) throw Error('stopped')
     return open(options)
   }
@@ -181,7 +195,14 @@ async function main() {
   const timer = setInterval(sample, 1000)
   // host.mjs always applies the shared filter on both sides of the child.
   const line = runLine({ ...recipes, dial, agents, stopped, loaded: pressure.loaded, safe: text => text.isWellFormed(), maxRuns: 1 })
-  function shutdown() { clearInterval(timer); line.close() }
+  return { close() { clearInterval(timer); line.close() } }
+}
+
+async function main() {
+  const open = createDial(takeConnection(process.env))
+  if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24') throw Error('unsupported runtime')
+  const line = await startPcLine(open)
+  const shutdown = () => line.close()
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
 }

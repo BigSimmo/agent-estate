@@ -1,7 +1,28 @@
 # Run one short read-only diagnostic per existing identity. No messages, schedules or token output.
 [CmdletBinding()]
-param([ValidateSet('Preview','Check','Restore')][string]$Operation='Preview')
+param([ValidateSet('Preview','Check','Restore','Pipe','RestorePipe')][string]$Operation='Preview')
 $ErrorActionPreference='Stop'
+$pipeHash='8776BAF94B8870112394CABE4BB8A781C772647E22BFD29D993AAB32A4F15AFA'
+function Install-PipeProof {
+    $desktop=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($desktop -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'Expected PC owner' }
+    $acl=New-TrialAcl $ids[0]
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($desktop),'ReadAndExecute','Allow'))
+    $source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\desktop-proof.exe'
+    if (!(Test-Path -LiteralPath $proofExe)) {
+        Assert-TrialPath $source
+        $locked=[IO.File]::Open($source,'Open','Read','Read')
+        try {
+            if ((Get-FileHash -LiteralPath $source).Hash -cne $pipeHash) {throw 'Unreviewed pipe binary'}
+            New-ReaderFile $proofExe $acl ([IO.File]::ReadAllBytes($source))
+        } finally { $locked.Dispose() }
+    }
+    Assert-TrialPath $proofExe
+    if ((Get-FileHash -LiteralPath $proofExe).Hash -cne $pipeHash -or
+        (Get-Acl -LiteralPath $proofExe).GetSecurityDescriptorSddlForm('Owner,Access').Replace('D:PAI(', 'D:P(') -cne
+        $acl.GetSecurityDescriptorSddlForm('Owner,Access')) {throw 'Invalid pipe executable'}
+}
 function Install-VerifiedFile($Source,$Destination,$Digest) {
     if (!(Test-Path -LiteralPath $Destination)) {
         Assert-TrialPath $Source
@@ -63,7 +84,7 @@ function Invoke-OneProof([int]$Number) {
             if ([DateTime]::UtcNow -gt $end) {throw 'Diagnostic timeout'}
         } until ($info.LastRunTime -gt $before -and $now.State -eq 'Ready' -and $info.LastTaskResult -ne 267009)
         if ($info.LastTaskResult -ne 0) {
-            if ($info.LastTaskResult -in (60..74)) {throw ('Proof status '+$info.LastTaskResult)}
+            if ($info.LastTaskResult -in (60..88)) {throw ('Proof status '+$info.LastTaskResult)}
             throw 'Reader did not complete'
         }
     } finally {
@@ -97,6 +118,23 @@ try {
     $ids=@(Get-TrialSids)
     $proofExe="$TrialRoot\reader-diagnostic-v2.exe"
     Assert-TrialFiles $ids
+    if ($Operation -in 'Pipe','RestorePipe') {
+        $proofExe="$TrialRoot\SwitchboardDesktop.exe"
+        if ($Operation -eq 'RestorePipe') {
+            Restore-Probe 0
+        } else {
+            $phase=45
+            Assert-ReaderSetup $ids
+            Assert-OwnerStopClear
+            $phase=46
+            Install-PipeProof
+            $phase=47
+            Invoke-OneProof 0
+        }
+        $phase=55
+        Assert-ReaderSetup $ids
+        exit 0
+    }
     if ($Operation -eq 'Restore') {
         foreach ($number in 0..2) { Restore-Probe $number }
         Assert-ReaderSetup $ids
@@ -131,7 +169,10 @@ try {
     exit 0
 } catch {
     if ($_.Exception.Message -eq 'Rollback not verified') {exit 58}
-    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-4])$') {exit (100*($number+1)+[int]$Matches[1])}
+    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-9]|8[0-8])$') {
+        if ($Operation -eq 'Pipe') {exit ([int]$Matches[1])}
+        exit (100*($number+1)+[int]$Matches[1])
+    }
     exit $phase
 } finally {
     foreach ($holder in $held) { $holder.Dispose() }

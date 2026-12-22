@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -12,10 +13,13 @@ using Microsoft.Win32.SafeHandles;
 internal static class TrialPipe
 {
     private const string Name = "SwitchboardTrial.Host.v1";
-    private const string Desktop = @"C:\Program Files\SwitchboardTrial\SwitchboardDesktop.exe";
+    private const string DesktopImage = @"C:\Program Files\SwitchboardTrial\SwitchboardDesktop.exe";
     private const int TimeoutMs = 5000;
+    private const int StartupTimeoutMs = 100000;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint DaclSecurityInformation = 4;
     private const PipeAccessRights Rights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
-        PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
+        PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes
@@ -41,19 +45,31 @@ internal static class TrialPipe
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
 
-    private static void ValidateTask(string sid)
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetKernelObjectSecurity(IntPtr handle, uint information,
+        [Out] byte[] descriptor, int length, out int needed);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor);
+
+    private static SecurityIdentifier ValidateTask(string sid)
     {
         if (String.IsNullOrEmpty(sid) || !sid.StartsWith("S-1-5-87-", StringComparison.Ordinal) ||
-            sid.Split('-').Length != 9 || new SecurityIdentifier(sid).Value != sid)
+            sid.Split('-').Length != 9)
             throw new ArgumentException("Expected canonical task SID");
+        var identity = new SecurityIdentifier(sid);
+        if (identity.Value != sid) throw new ArgumentException("Expected canonical task SID");
+        return identity;
     }
 
     internal static RawSecurityDescriptor Descriptor(string task, SecurityIdentifier owner)
     {
-        ValidateTask(task);
         var acl = new RawAcl(GenericAcl.AclRevision, 1);
         acl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
-            (int)Rights, new SecurityIdentifier(task), false, null));
+            (int)Rights, ValidateTask(task), false, null));
         return new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent |
             ControlFlags.DiscretionaryAclProtected | ControlFlags.SelfRelative, owner, null, null, acl);
     }
@@ -74,7 +90,37 @@ internal static class TrialPipe
     internal static bool DesktopMatches(string expected, string owner, string image)
     {
         return !String.IsNullOrEmpty(expected) && owner == expected &&
-            String.Equals(Desktop, image, StringComparison.OrdinalIgnoreCase);
+            String.Equals(DesktopImage, image, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static void AddProcessQueryRule(RawSecurityDescriptor descriptor, string task)
+    {
+        var sid = ValidateTask(task);
+        var acl = descriptor.DiscretionaryAcl;
+        if (acl == null) throw new UnauthorizedAccessException("Missing process DACL");
+        int index = 0;
+        while (index < acl.Count && (acl[index].AceFlags & AceFlags.Inherited) == 0) index++;
+        acl.InsertAce(index, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)ProcessQueryLimitedInformation, sid, false, null));
+    }
+
+    private static void GrantProcessQuery(string task)
+    {
+        var process = GetCurrentProcess();
+        int length;
+        GetKernelObjectSecurity(process, DaclSecurityInformation, null, 0, out length);
+        if (length <= 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var data = new byte[length];
+        if (!GetKernelObjectSecurity(process, DaclSecurityInformation, data, data.Length, out length))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        var descriptor = new RawSecurityDescriptor(data, 0);
+        AddProcessQueryRule(descriptor, task);
+        data = new byte[descriptor.BinaryLength];
+        descriptor.GetBinaryForm(data, 0);
+        // This grant exists only on the one-shot desktop process object.
+        if (!SetKernelObjectSecurity(process, DaclSecurityInformation, data))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
     private static NamedPipeServerStream Listen(string task)
@@ -101,56 +147,56 @@ internal static class TrialPipe
         catch { handle.Dispose(); throw; }
     }
 
-    private static void Wait(IAsyncResult operation)
+    private static void Wait(IAsyncResult operation, int timeoutMs)
     {
-        if (!operation.AsyncWaitHandle.WaitOne(TimeoutMs)) throw new TimeoutException("Pipe handshake timed out");
+        if (!operation.AsyncWaitHandle.WaitOne(timeoutMs)) throw new TimeoutException("Pipe operation timed out");
     }
 
-    // A fixed, non-secret byte lets Windows identify the last writer. No application
-    // bytes are accepted until both ends have completed their independent checks.
-    private static void Hello(Stream pipe, bool send)
+    internal static void WriteByte(Stream pipe, byte value)
     {
-        byte[] b = { 1 };
-        if (send)
-        {
-            var op = pipe.BeginWrite(b, 0, 1, null, null);
-            Wait(op);
-            pipe.EndWrite(op);
-        }
-        else
-        {
-            var op = pipe.BeginRead(b, 0, 1, null, null);
-            Wait(op);
-            if (pipe.EndRead(op) != 1 || b[0] != 1) throw new IOException("Invalid handshake");
-        }
+        var op = pipe.BeginWrite(new[] { value }, 0, 1, null, null);
+        Wait(op, TimeoutMs);
+        pipe.EndWrite(op);
+    }
+
+    internal static void ExpectByte(Stream pipe, byte value)
+    {
+        var data = new byte[1];
+        var op = pipe.BeginRead(data, 0, 1, null, null);
+        Wait(op, TimeoutMs);
+        if (pipe.EndRead(op) != 1 || data[0] != value) throw new IOException("Invalid pipe protocol byte");
     }
 
     internal static Stream Serve(string hostTaskSid)
     {
+        GrantProcessQuery(hostTaskSid);
         var pipe = Listen(hostTaskSid);
         try
         {
             var op = pipe.BeginWaitForConnection(null, null);
-            Wait(op);
+            Wait(op, StartupTimeoutMs);
             pipe.EndWaitForConnection(op);
-            Hello(pipe, false);
-            bool accepted = false;
-            pipe.RunAsClient(delegate
+            // Reading the client's hello gives Windows the last writer's identity.
+            ExpectByte(pipe, 1);
+            WindowsIdentity peer = null;
+            try
             {
-                using (var peer = WindowsIdentity.GetCurrent(true))
-                {
-                    if (peer == null || peer.ImpersonationLevel != TokenImpersonationLevel.Identification) return;
-                    var groups = new List<string>();
-                    foreach (IdentityReference group in peer.Groups) groups.Add(group.Value);
-                    accepted = HostMatches(hostTaskSid, peer.User.Value, groups) &&
-                        new WindowsPrincipal(peer).IsInRole(new SecurityIdentifier(hostTaskSid));
-                }
-            });
-            if (!accepted) throw new UnauthorizedAccessException("Unexpected pipe client");
-            Hello(pipe, true);
+                pipe.RunAsClient(delegate { peer = WindowsIdentity.GetCurrent(TokenAccessLevels.Query); });
+                if (peer.ImpersonationLevel != TokenImpersonationLevel.Identification || !HostMatches(hostTaskSid, peer))
+                    throw new UnauthorizedAccessException("Unexpected pipe client");
+            }
+            finally { if (peer != null) peer.Dispose(); }
+            WriteByte(pipe, 1);
             return pipe;
         }
         catch { pipe.Dispose(); throw; }
+    }
+
+    private static bool HostMatches(string task, WindowsIdentity peer)
+    {
+        var groups = new List<string>();
+        foreach (IdentityReference group in peer.Groups) groups.Add(group.Value);
+        return HostMatches(task, peer.User.Value, groups);
     }
 
     private static void VerifyDesktop(NamedPipeClientStream pipe, string expected)
@@ -159,7 +205,7 @@ internal static class TrialPipe
         uint pid;
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid) || pid == 0)
             throw new UnauthorizedAccessException("Missing desktop process");
-        var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
         if (process == IntPtr.Zero) throw new UnauthorizedAccessException("Cannot inspect desktop process");
         try
         {
@@ -177,11 +223,9 @@ internal static class TrialPipe
     internal static Stream Connect(string hostTaskSid, string expectedDesktopSid)
     {
         ValidateTask(hostTaskSid);
-        using (var me = WindowsIdentity.GetCurrent())
+        using (var me = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
         {
-            var groups = new List<string>();
-            foreach (IdentityReference group in me.Groups) groups.Add(group.Value);
-            if (!HostMatches(hostTaskSid, me.User.Value, groups))
+            if (!HostMatches(hostTaskSid, me))
                 throw new UnauthorizedAccessException("Unexpected reader identity");
         }
         var pipe = new NamedPipeClientStream(".", Name, Rights, PipeOptions.Asynchronous,
@@ -190,8 +234,8 @@ internal static class TrialPipe
         {
             pipe.Connect(TimeoutMs);
             VerifyDesktop(pipe, expectedDesktopSid);
-            Hello(pipe, true);
-            Hello(pipe, false);
+            WriteByte(pipe, 1);
+            ExpectByte(pipe, 1);
             return pipe;
         }
         catch { pipe.Dispose(); throw; }

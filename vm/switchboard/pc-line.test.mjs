@@ -139,8 +139,10 @@ test('T16: cancel only OpenClaw, fence late replies and reject starts across new
 })
 
 test('unconfirmed gateway cancellation blocks starts across reconnects', () => {
-  const recipes = createRecipes(pc, () => new PassThrough())
+  let failures = 0
+  const recipes = createRecipes(pc, () => new PassThrough(), undefined, () => { failures++ })
   recipes.start('openclaw-cloud').emit('exit', 78)
+  assert.equal(failures, 1)
   assert.throws(() => recipes.start('hermes-local'), /cleanup unconfirmed/)
 })
 
