@@ -448,12 +448,13 @@ test('in a technical note, a possible name far from a git commit id is allowed; 
   }
   // A number with any label or field name other than one for a commit is a record number.
   const note = `GitHub commit note. Jane Citizen. ${filler}`;
-  for (const label of ['UR: ', 'UR ', 'U.R. ', 'hospital_number: ', 'hospitalNumber: ', '{"patientUmrn": "', 'patient_umrn=', 'HRN: ', 'PID ', 'medicalRecordNumber: ', 'case: ', 'folder: ', 'Other label: ']) {
+  for (const label of ['UR: ', 'UR ', 'U.R. ', 'U/R ', 'U/R: ', 'U. R. ', 'hospital_number: ', 'hospitalNumber: ', '{"patientUmrn": "', 'patient_umrn=', 'HRN: ', 'PID ', 'medicalRecordNumber: ', 'case: ', 'folder: ', 'Other label: ', 'CRN: ', `CRN:${' '.repeat(30)}`, `CRN${' '.repeat(30)}: `, '| CRN | ', 'CRN\t', 'CRN \t ', 'CRN - ', 'CRN ']) {
     assert.equal(checkPaperclipPhi(`${note}${label}a1234567 noted`).blocked, true, label);
   }
   for (const field of ['hospital_number', 'hospitalNumber', 'ur', 'patientUmrn', 'caseNumber', 'recordNo', 'identifier', 'value']) {
     assert.equal(checkPaperclipPhi({ body: note, [field]: 'a1234567 noted' }).blocked, true, `${field} field`);
   }
+  assert.equal(checkPaperclipPhi({ body: note, identifier: 'a\u200b1234567 noted' }).blocked, true, 'hidden character in a field');
   for (const label of ['commit: ', 'Head: ', 'sha=', 'Merged at ']) {
     assert.equal(checkPaperclipPhi(`${note}${label}a1234567 noted`).blocked, false, label);
   }
@@ -467,5 +468,6 @@ test('in a technical note, a possible name far from a git commit id is allowed; 
   assert.ok(egress.reasons.includes('name_plus_dob') && egress.reasons.includes('name_plus_clinical_detail'), egress.reasons.join());
   const started = Date.now();
   checkPaperclipPhi('a1234567 '.repeat(20000) + 'x'.repeat(200) + ' Jane Citizen.'.repeat(20000));
+  for (const run of ['\t', '\t"', ' -', 'AB ', ': ']) checkPaperclipPhi(`git a1234567 ${run.repeat(50000)}z`);
   assert.ok(Date.now() - started < 1500, 'many ids and many names stay fast');
 });

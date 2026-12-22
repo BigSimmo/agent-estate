@@ -268,7 +268,7 @@ const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/
 const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
 // "Patient ID:      a1234567", "hospital number on file a1234567", "a1234567 (hospital number)". Any padding is allowed.
 // The same labels count on either side of the id, with up to two words between.
-const ID_LABEL_WORDS = '(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|u\\.?r\\.?|hrn|nhi|pid|case|folder|accession|episode|number|num|no|nos|id|ids|identifier|identification|ref|reference)s?';
+const ID_LABEL_WORDS = '(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|u[./]?\\s?r\\.?|hrn|nhi|pid|case|folder|accession|episode|number|num|no|nos|id|ids|identifier|identification|ref|reference)s?';
 const INTRODUCED_ID_RE = new RegExp(
   `\\b${ID_LABEL_WORDS}\\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\\d{7}(?![A-Za-z0-9])`
     + `|(?<![A-Za-z0-9])[a-f]\\d{7}[^A-Za-z0-9]+(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}${ID_LABEL_WORDS}\\b`,
@@ -307,7 +307,7 @@ const CARE_WORDS_RE = new RegExp(
 // Field names count too: {"dateOfBirth": ...}, {"presenting_problem": ...}, as real fields or as labels inside pasted text.
 const CARE_FIELD_RE = /\b(?:birth|dob|age|sex|gender|patient|diagnos[ei]s|medications?|allerg(?:y|ies)|symptoms?|problem|complaint|history|mental state|ward|bed|admission|admitted|discharge|treatment|clinician|consultant|doctor|referral|referrer|clinical)\b/i;
 const FIELD_LABEL_RE = /(?<![A-Za-z])[A-Za-z][A-Za-z ]{0,40}(?=\\*["']?\s{0,3}[:=])/g;
-const splitWords = (value) => value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+const splitWords = (value) => normalizeForScan(value).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
 function hasCareWords(text) {
   const words = splitWords(text);
   return CARE_WORDS_RE.test(text) || CARE_WORDS_RE.test(words)
@@ -322,15 +322,25 @@ function hasCareField(value) {
 // The same goes for a field that holds the id, unless it is an ordinary text field.
 const COMMIT_LABEL_RE = /\b(?:commits?|sha|head|base|hash|rev|revision|version|build|merged?|main|branch|live|deployed|tip|parent|git|from|to|at|now)$/i;
 const TEXT_FIELD_RE = /^(?:title|body|text|content|contents|comment|comments|description|message|messages|note|notes|summary|details?|reason|prompt|instructions|markdown|result|output|reply|params|arguments|args|input)$/i;
-const ID_LABEL_RE = /([A-Za-z][A-Za-z. ]{0,40})[\\"'*`]{0,4}\s{0,5}[:=#]\s{0,5}[\\"'*`(]{0,4}[a-f]\d{7}(?![A-Za-z0-9])/g;
+// Whitespace, quotes and brackets may stand between the label, its ":" (or "=", "#", "|", "→") and the id, in any amount.
+const LABELLED_ID_RE = /(?:[:=#|→>]|\s[-–—]|(?<![\s\\"'*`([{])[^\S\t]*\t)[\s\\"'*`([{]*[a-f]\d{7}(?![A-Za-z0-9])/g;
+// A short capital label needs no punctuation: "CRN a1234567".
+const CAPITAL_LABEL_RE = /(?<![A-Za-z])(?!(?:SHA|HEAD|PR|CI)\s)[A-Z]{2,6}\.?\s+[a-f]\d{7}(?![A-Za-z0-9])/;
+const LABEL_PADDING_RE = /[\s\\"'*`)\]}:=#|→>–—-]/;
 function hasLabelledId(words) {
-  return INTRODUCED_ID_RE.test(words) || HOSPITAL_NUMBER_WORDS_RE.test(words)
-    || [...words.matchAll(ID_LABEL_RE)].some(([, label]) => !COMMIT_LABEL_RE.test(label.trim()));
+  if (INTRODUCED_ID_RE.test(words) || HOSPITAL_NUMBER_WORDS_RE.test(words) || CAPITAL_LABEL_RE.test(words)) return true;
+  for (const { index } of words.matchAll(LABELLED_ID_RE)) {
+    let end = index;
+    while (end > 0 && LABEL_PADDING_RE.test(words[end - 1])) end -= 1;
+    const label = /[A-Za-z][A-Za-z./ ]*$/.exec(words.slice(Math.max(0, end - 40), end))?.[0];
+    if (label && !COMMIT_LABEL_RE.test(label)) return true;
+  }
+  return false;
 }
 function hasIdField(value, key = '') {
   if (Array.isArray(value)) return value.some((item) => hasIdField(item, key));
   if (value !== null && typeof value === 'object') return Object.entries(value).some(([name, inner]) => hasIdField(inner, name));
-  return typeof value === 'string' && key !== '' && value.search(COMMIT_ID_RE) !== -1
+  return typeof value === 'string' && key !== '' && normalizeForScan(value).search(COMMIT_ID_RE) !== -1
     && !TEXT_FIELD_RE.test(key) && !COMMIT_LABEL_RE.test(splitWords(key));
 }
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
