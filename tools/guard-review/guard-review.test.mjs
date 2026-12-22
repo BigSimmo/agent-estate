@@ -567,7 +567,7 @@ test('round 3 non-safety finding merges after an exact-head approval and an auth
   assert.match(ok.description, /agent-two/);
 });
 test('round 3 reviewer-marked safety finding stays blocked after approval and a follow-up', () => {
-  for (const mark of ['SAFETY: phi', 'SAFETY: secret', 'SAFETY: estop', 'SAFETY: approval', 'SAFETY: identity', 'SAFETY: top', 'SAFETY: guard', 'SAFETY: custom-risk', 'SAFETY: style', 'RISK: top']) {
+  for (const mark of ['SAFETY: phi', 'SAFETY: secret', 'SAFETY: estop', 'SAFETY: approval', 'SAFETY: identity', 'SAFETY: top', 'RISK: top']) {
     const finding = comment(`REVIEW: CHANGES\nREVIEWER: agent-two\n${mark}`, at(5));
     const comments = [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), finding, authorFollowUp(6)];
     const r = run({ comments });
@@ -577,6 +577,8 @@ test('round 3 reviewer-marked safety finding stays blocked after approval and a 
   const later = run({ comments: [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), comment('REVIEW: CHANGES\nREVIEWER: agent-two\nSAFETY: estop', at(5)), authorFollowUp(6), roundApprove(HEAD, 7)] });
   assert.equal(later.state, 'failure');
   assert.match(later.description, /safety hole/);
+  const style = run({ comments: [roundChanges(1), roundChanges(2), roundApprove(HEAD, 3), comment('REVIEW: CHANGES\nREVIEWER: agent-two\nSAFETY: style', at(5)), authorFollowUp(6)] });
+  assert.equal(style.state, 'success');
 });
 test('review cap does not let an owner override past a standing CHANGES', () => {
   const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, at(5));

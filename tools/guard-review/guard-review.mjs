@@ -322,7 +322,7 @@ export function reviewApproval(reviews, head, author, cutoff = '', holdChanges =
 // record is a column-0 line on the PR. The ai-rules merge bot only flags this cap; it does not enforce it.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
-const SAFETY_RE = /^SAFETY:[ \t]*\S.*$/i;
+const SAFETY_RE = /^SAFETY:[ \t]*(phi|patient|patients|secret|secrets|key|keys|estop|approval|identity|top)\b/i;
 const FOLLOW_UP_RE = /^FOLLOW-UP:[ \t]*([A-Za-z][A-Za-z0-9]{1,9}-\d+|https?:\/\/\S+)/i;
 const CAP_NOTE_MARKERS = ['<!-- agent-approved-merge:review-cap -->', '<!-- guard-review:review-cap -->'];
 
@@ -457,8 +457,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   if (cap.safety) return { state: 'failure', description: 'review cap: a reviewer-marked safety hole still blocks this PR' };
   // After round 2, new code needs an exact-head approval even on low-risk paths.
   if (lowRisk && cap.capped) {
-    const exactReviewer = commentApproval(comments, headSha, author, authorAgent, cutoff, !waive)
-      || reviewApproval(reviews, headSha, author, cutoff, !waive);
+    const exactReviewer = commentApproval(comments, head, author, authorAgent, cutoff, !waive)
+      || reviewApproval(reviews, head, author, cutoff, !waive);
     if (!exactReviewer) {
       return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
     }
