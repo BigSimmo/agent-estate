@@ -40,12 +40,151 @@ function decodePageString(bytes, encodingName) {
   }
   return { ok: true, text: out };
 }
+// Advance widths (1/1000 em) of the standard PDF fonts, WinAnsi codes 32-255, from the public Adobe font metrics.
+const STANDARD_WIDTHS = {
+  helvetica: '278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584,350,556,350,222,556,333,1000,556,556,333,1000,667,333,1000,350,611,350,350,222,222,333,333,350,556,1000,333,1000,500,333,944,350,500,667,278,333,556,556,556,556,260,556,333,737,370,556,584,333,737,333,400,584,333,333,333,556,537,278,333,333,365,556,834,834,834,611,667,667,667,667,667,667,1000,722,667,667,667,667,278,278,278,278,722,722,778,778,778,778,778,584,778,722,722,722,722,667,667,611,556,556,556,556,556,556,889,500,556,556,556,556,278,278,278,278,556,556,556,556,556,556,556,584,611,556,556,556,556,500,556,500',
+  helveticabold: '278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584,350,556,350,278,556,500,1000,556,556,333,1000,667,333,1000,350,611,350,350,278,278,500,500,350,556,1000,333,1000,556,333,944,350,500,667,278,333,556,556,556,556,280,556,333,737,370,556,584,333,737,333,400,584,333,333,333,611,556,278,333,333,365,556,834,834,834,611,722,722,722,722,722,722,1000,722,667,667,667,667,278,278,278,278,722,722,778,778,778,778,778,584,778,722,722,722,722,667,667,611,556,556,556,556,556,556,889,556,556,556,556,556,278,278,278,278,611,611,611,611,611,611,611,584,611,611,611,611,611,556,611,556',
+  times: '250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,500,500,333,389,278,500,500,722,500,500,444,480,200,480,541,350,500,350,333,500,444,1000,500,500,333,1000,556,333,889,350,611,350,350,333,333,444,444,350,500,1000,333,980,389,333,722,350,444,722,250,333,500,500,500,500,200,500,333,760,276,500,564,333,760,333,400,564,300,300,333,500,453,250,333,300,310,500,750,750,750,444,722,722,722,722,722,722,889,667,611,611,611,611,333,333,333,333,722,722,722,722,722,722,722,564,722,722,722,722,722,722,556,500,444,444,444,444,444,444,667,444,444,444,444,444,278,278,278,278,500,500,500,500,500,500,500,564,500,500,500,500,500,500,500,500',
+  timesbold: '250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520,350,500,350,333,500,500,1000,500,500,333,1000,556,333,1000,350,667,350,350,333,333,500,500,350,500,1000,333,1000,389,333,722,350,444,722,250,333,500,500,500,500,220,500,333,747,300,500,570,333,747,333,400,570,300,300,333,556,540,250,333,300,330,500,750,750,750,500,722,722,722,722,722,722,1000,722,667,667,667,667,389,389,389,389,722,722,778,778,778,778,778,570,778,722,722,722,722,722,611,556,500,500,500,500,500,500,722,444,444,444,444,444,278,278,278,278,500,556,500,500,500,500,500,570,500,556,556,556,556,500,556,500',
+  timesitalic: '250,333,420,500,500,833,778,214,333,333,500,675,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,675,675,675,500,920,611,611,667,722,611,611,722,722,333,444,667,556,833,667,722,611,722,611,500,556,722,611,833,611,556,556,389,278,389,422,500,333,500,500,444,500,444,278,500,500,278,278,444,278,722,500,500,500,500,389,389,278,500,444,667,444,444,389,400,275,400,541,350,500,350,333,500,556,889,500,500,333,1000,500,333,944,350,556,350,350,333,333,556,556,350,500,889,333,980,389,333,667,350,389,556,250,389,500,500,500,500,275,500,333,760,276,500,675,333,760,333,400,675,300,300,333,500,523,250,333,300,310,500,750,750,750,500,611,611,611,611,611,611,889,667,611,611,611,611,333,333,333,333,722,667,722,722,722,722,722,675,722,722,722,722,722,556,611,500,500,500,500,500,500,500,667,444,444,444,444,444,278,278,278,278,500,500,500,500,500,500,500,675,500,500,500,500,500,444,500,444',
+  timesbolditalic: '250,389,555,500,500,833,778,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,832,667,667,667,722,667,667,722,778,389,500,667,611,889,722,722,611,722,667,556,611,722,667,889,667,611,611,333,278,333,570,500,333,500,500,444,500,444,333,500,556,278,278,500,278,778,556,500,500,500,389,389,278,556,444,667,500,444,389,348,220,348,570,350,500,350,333,500,500,1000,500,500,333,1000,556,333,944,350,611,350,350,333,333,500,500,350,500,1000,333,1000,389,333,722,350,389,611,250,389,500,500,500,500,220,500,333,747,266,500,606,333,747,333,400,570,300,300,333,576,500,250,333,300,300,500,750,750,750,500,667,667,667,667,667,667,944,667,667,667,667,667,389,389,389,389,722,722,722,722,722,722,722,570,722,722,722,722,722,611,611,500,500,500,500,500,500,500,722,444,444,444,444,444,278,278,278,278,500,556,500,500,500,500,500,570,500,556,556,556,556,444,500,444',
+};
+const STANDARD_FONT_ALIASES = {
+  helvetica: 'helvetica', arial: 'helvetica', helveticaoblique: 'helvetica', arialitalic: 'helvetica',
+  helveticabold: 'helveticabold', arialbold: 'helveticabold', helveticaboldoblique: 'helveticabold', arialbolditalic: 'helveticabold',
+  timesroman: 'times', timesnewroman: 'times', timesbold: 'timesbold', timesnewromanbold: 'timesbold',
+  timesitalic: 'timesitalic', timesnewromanitalic: 'timesitalic', timesbolditalic: 'timesbolditalic', timesnewromanbolditalic: 'timesbolditalic',
+  courier: 'courier', courierbold: 'courier', courieroblique: 'courier', courierboldoblique: 'courier',
+  couriernew: 'courier', couriernewbold: 'courier', couriernewitalic: 'courier', couriernewbolditalic: 'courier',
+};
+const STANDARD_WIDTH_MAPS = Object.fromEntries(Object.entries(STANDARD_WIDTHS).map(([name, list]) => [
+  name, new Map(list.split(',').map((width, i) => [WINANSI_HIGH_MAP[i + 32] ?? String.fromCharCode(i + 32), Number(width)])),
+]));
+
+/** Advance width lookup for a standard font name, or null when the font is not one of the standard ones. */
+function standardWidthOf(baseFont) {
+  const key = String(baseFont || '').replace(/^[A-Z]{6}\+/, '').replace(/[ ,_-]/g, '').toLowerCase()
+    .replace(/^(timesnewroman|couriernew)ps/, '$1').replace(/mt$/, '');
+  if (!Object.hasOwn(STANDARD_FONT_ALIASES, key)) return null;
+  const name = STANDARD_FONT_ALIASES[key];
+  if (name === 'courier') return () => 600;
+  return (ch) => STANDARD_WIDTH_MAPS[name].get(ch) ?? 556;
+}
+
+// --- Page layout: what a reader sees, rebuilt from glyph positions ---
+// Drawing order and string boundaries say nothing reliable about words, so each glyph is placed on the page, sorted
+// along its baseline, and the gaps between glyphs decide where words break.
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const matMul = (m, n) => [
+  m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+  m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+  m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
+];
+const MIN_TEXT_POINTS = 2; // smaller drawn text is not legible, only a way to break up what the filter reads
+const WIDE_GAPS = [0.3, 0.45, 0.7, 1]; // gaps (em) at which short fragments are also tried as one word
+const isAlnum = (ch) => /[\p{L}\p{N}]/u.test(ch);
+
+/** Group glyphs into lines (same direction, same baseline) in reading order, top line first. */
+function groupLines(glyphs, checkTime) {
+  const byAngle = new Map();
+  for (const g of glyphs) {
+    let key = Math.round(g.angle * 1000);
+    if (key === -3142) key = 3142;
+    if (!byAngle.has(key)) byAngle.set(key, []);
+    byAngle.get(key).push(g);
+  }
+  const lines = [];
+  for (const [key, group] of byAngle) {
+    checkTime();
+    const cos = Math.cos(key / 1000); const sin = Math.sin(key / 1000);
+    for (const g of group) { g.along = g.x * cos + g.y * sin; g.across = g.y * cos - g.x * sin; }
+    group.sort((a, b) => b.across - a.across);
+    let line = null; let last = null;
+    for (const g of group) {
+      if (!line || last.across - g.across > 0.35 * Math.max(last.height, g.height)) { line = []; lines.push(line); }
+      line.push(g);
+      last = g;
+    }
+  }
+  for (const line of lines) { checkTime(); line.sort((a, b) => a.along - b.along); }
+  return lines;
+}
+
+/** Returns { texts, reasons }: the page text at several word-gap sizes, and why it cannot be relied on (if so). */
+function readPageLayout(glyphs, checkTime) {
+  const reasons = new Set();
+  const lines = [];
+  for (const line of groupLines(glyphs, checkTime)) {
+    const out = [];
+    let prev = null; let space = false;
+    for (const g of line) {
+      checkTime();
+      if (g.ch === ' ') { space = true; continue; }
+      if (prev) {
+        const step = g.along - prev.along;
+        if (step <= 0.3 * prev.advance) {
+          if (g.ch === prev.ch) continue; // the same letter drawn twice in place (simulated bold)
+          reasons.add('pdf_overlapping_text');
+        }
+        const gap = (step - prev.advance) / Math.max(prev.em, g.em);
+        if (space && gap < 0.1) reasons.add('pdf_cancelled_space'); // a space is written here but none is seen
+        out.push({ ch: g.ch, gap, space });
+      } else out.push({ ch: g.ch, gap: Infinity, space: false });
+      prev = g; space = false;
+    }
+    if (out.length) lines.push(out);
+  }
+
+  const atGap = (size) => lines.map((line) => line.map((g, i) => (i && g.gap >= size ? ` ${g.ch}` : g.ch)).join('')).join('\n');
+  const texts = [atGap(0.1), atGap(0.2)];
+
+  // Letters still standing alone are letter-spaced text (or boxes, one letter each): word breaks cannot be told.
+  let letters = 0; let digits = 0;
+  for (const token of texts[1].split(/\s+/)) {
+    if ([...token].length !== 1) { letters = 0; digits = 0; continue; }
+    if (/\p{N}/u.test(token)) digits += 1; else if (isAlnum(token)) letters += 1;
+    if ((letters && letters + digits >= 4) || digits >= 6) { reasons.add('pdf_letter_spaced_text'); break; }
+  }
+
+  // Words cut into short fragments with wider gaps: try each gap size that could separate words from fragments.
+  const chunkLines = lines.map((line) => {
+    const chunks = [];
+    for (const g of line) {
+      if (!chunks.length || g.gap >= 0.2) chunks.push({ text: g.ch, gap: g.gap, space: g.space });
+      else chunks[chunks.length - 1].text += g.ch;
+    }
+    return chunks;
+  });
+  for (const size of WIDE_GAPS) {
+    checkTime();
+    texts.push(chunkLines.map((chunks) => chunks.map((c, i) => {
+      if (!i) return c.text;
+      const whole = c.space || c.gap >= size || (c.text.length > 4 && chunks[i - 1].text.length > 4);
+      return whole ? ` ${c.text}` : c.text;
+    }).join('')).join('\n'));
+  }
+  return { texts: [...new Set(texts)], reasons };
+}
+
 const ATTACHMENT_NAMES = new Set(['EmbeddedFiles', 'Filespec', 'AF', 'EF']);
 const FORM_NAMES = new Set(['AcroForm', 'XFA']);
 const ACTIVE_NAMES = new Set([
   'JS', 'JavaScript', 'Launch', 'OpenAction', 'AA', 'RichMedia', 'Movie', 'Sound', '3D',
   'GoToR', 'GoToE', 'URI', 'SubmitForm', 'ImportData',
 ]);
+
+/**
+ * Inflate a stream that must be one zlib stream and nothing else. zlib stops quietly at the end of the compressed data,
+ * so any bytes after it would never be read; only one end-of-line marker (counted by some writers) is allowed there.
+ */
+export function inflateWhole(data, maxOutputLength) {
+  const { buffer, engine } = inflateSync(data, { maxOutputLength, info: true });
+  const rest = data.subarray(engine.bytesWritten).toString('latin1');
+  if (!['', '\n', '\r', '\r\n'].includes(rest)) {
+    throw Object.assign(new Error('bytes after the end of the compressed stream'), { code: 'PDF_TRAILING_STREAM_DATA' });
+  }
+  return buffer;
+}
 
 class PdfLimitError extends Error {
   constructor(code) { super(code); this.code = code; }
@@ -278,23 +417,140 @@ function collectNodeFlags(node, flags, checkTime) {
   for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
 }
 
-function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, checkTime, hidden) {
+const TEXT_STATE_OPS = { Tc: 'charSpace', Tw: 'wordSpace', Tz: 'scale', TL: 'leading', Ts: 'rise', Tr: 'mode' };
+
+function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime, hidden) {
   const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true, comments: hidden });
   const stack = [];
-  const fontStack = [];
+  const stateStack = [];
   const pieces = [];
-  let activeEncoding = null;
-  let hasInlineImage = false;
-  let hasDoOperator = false;
-  let hasMalformed = false;
-  let hasInvalidTextOp = false;
-  let hasUnsupportedEncoding = false;
-  const decodeArg = (node) => {
+  const glyphs = [];
+  const reasons = new Set();
+  let state = { font: null, size: 0, charSpace: 0, wordSpace: 0, scale: 100, leading: 0, rise: 0, mode: 0, ctm: IDENTITY };
+  let inText = false;
+  let tm = IDENTITY;
+  let lineMatrix = IDENTITY;
+  let positionUnsure = false; // Q inside a text object: readers disagree on whether it also restores the text position
+
+  const place = (matrix) => { tm = matrix; lineMatrix = matrix; };
+  const nextLine = (tx, ty) => {
+    if (positionUnsure) reasons.add('pdf_ambiguous_text_position');
+    place(matMul([1, 0, 0, 1, tx, ty], lineMatrix));
+  };
+  const advance = (tx) => { tm = matMul([1, 0, 0, 1, tx, 0], tm); };
+  const numbers = (count) => {
+    if (stack.length !== count || stack.some((n) => n.type !== 'number')) { reasons.add('pdf_malformed'); return null; }
+    return stack.map((n) => n.value);
+  };
+
+  const showString = (node) => {
     const bytes = node.rawBytes ?? Buffer.from(node.value || '', 'latin1');
-    const decoded = decodePageString(bytes, activeEncoding);
-    if (!decoded.ok) { hasUnsupportedEncoding = true; return ''; }
+    const decoded = decodePageString(bytes, state.font?.encoding);
+    if (!decoded.ok) { reasons.add('pdf_custom_font_encoding'); return ''; }
+    if (!inText) reasons.add('pdf_invalid_text_op');
+    if (positionUnsure) reasons.add('pdf_ambiguous_text_position');
+    const hScale = state.scale / 100;
+    for (let i = 0; i < bytes.length; i += 1) {
+      checkTime();
+      const raw = decoded.text[i];
+      if (raw === '\t' || raw === '\n' || raw === '\r') { advance(state.charSpace * hScale); continue; } // draws nothing
+      const ch = raw === '\u00a0' ? ' ' : raw;
+      const width = state.font.widthOf(bytes[i], raw);
+      if (width === null) { reasons.add('pdf_unknown_font_metrics'); continue; }
+      const m = matMul([state.size * hScale, 0, 0, state.size, 0, state.rise], matMul(tm, state.ctm));
+      const em = Math.hypot(m[0], m[1]);
+      const height = Math.hypot(m[2], m[3]);
+      if (ch !== ' ') {
+        if (!(em >= MIN_TEXT_POINTS && height >= MIN_TEXT_POINTS)) reasons.add('pdf_illegible_text');
+        if (state.mode === 3 || state.mode === 7) reasons.add('pdf_invisible_text');
+      }
+      glyphs.push({ ch, x: m[4], y: m[5], angle: Math.atan2(m[1], m[0]), em, height, advance: (width / 1000) * em });
+      advance(((width / 1000) * state.size + state.charSpace + (bytes[i] === 0x20 ? state.wordSpace : 0)) * hScale);
+    }
     return decoded.text;
   };
+
+  const runOperator = (op) => {
+    if (op === 'Do') { reasons.add('pdf_unread_xobject'); return; }
+    if (op === 'q') { stateStack.push({ ...state, tm }); return; }
+    if (op === 'Q') {
+      if (stateStack.length === 0) { reasons.add('pdf_malformed'); state = { ...state, font: null }; return; }
+      const { tm: savedTm, ...saved } = stateStack.pop();
+      if (inText && savedTm !== tm) positionUnsure = true;
+      state = saved;
+      return;
+    }
+    if (op === 'BT' || op === 'ET') {
+      if (inText === (op === 'BT')) reasons.add('pdf_malformed');
+      inText = op === 'BT';
+      if (inText) { place(IDENTITY); positionUnsure = false; }
+      return;
+    }
+    if (op === 'cm' || op === 'Tm') {
+      const m = numbers(6);
+      if (!m) return;
+      if (op === 'cm') state = { ...state, ctm: matMul(m, state.ctm) };
+      else { place(m); positionUnsure = false; }
+      return;
+    }
+    if (Object.hasOwn(TEXT_STATE_OPS, op)) {
+      const n = numbers(1);
+      if (n) state = { ...state, [TEXT_STATE_OPS[op]]: n[0] };
+      return;
+    }
+    if (op === 'Td' || op === 'TD') {
+      const n = numbers(2);
+      if (!n) return;
+      if (op === 'TD') state = { ...state, leading: -n[1] };
+      nextLine(n[0], n[1]);
+      return;
+    }
+    if (op === 'T*') { nextLine(0, -state.leading); return; }
+    if (op === 'Tf') {
+      const [fontNode, sizeNode] = stack.slice(-2);
+      const font = fontNode?.type === 'name' ? (pageFonts.get(fontNode.value) ?? null) : null;
+      if (!font) reasons.add('pdf_custom_font_encoding');
+      if (stack.length !== 2 || sizeNode.type !== 'number') { reasons.add('pdf_malformed'); state = { ...state, font: null }; return; }
+      state = { ...state, font, size: sizeNode.value };
+      return;
+    }
+    if (op === 'gs') {
+      const gsNode = stack[stack.length - 1];
+      const gs = gsNode?.type === 'name' ? pageExtGStates.get(gsNode.value) : null;
+      if (!gs || gs.invalid) { reasons.add('pdf_malformed'); state = { ...state, font: null }; }
+      else if (gs.hasFont) { reasons.add('pdf_custom_font_encoding'); state = { ...state, font: null }; }
+      return;
+    }
+    if (op === 'Tj' || op === "'") {
+      if (stack.length !== 1 || stack[0].type !== 'string') { reasons.add('pdf_invalid_text_op'); return; }
+      if (op === "'") nextLine(0, -state.leading);
+      pieces.push(showString(stack[0]));
+      return;
+    }
+    if (op === '"') {
+      if (stack.length !== 3 || stack[0].type !== 'number' || stack[1].type !== 'number' || stack[2].type !== 'string') {
+        reasons.add('pdf_invalid_text_op');
+        return;
+      }
+      state = { ...state, wordSpace: stack[0].value, charSpace: stack[1].value };
+      nextLine(0, -state.leading);
+      pieces.push(showString(stack[2]));
+      return;
+    }
+    if (op === 'TJ') {
+      if (stack.length !== 1 || stack[0].type !== 'array') { reasons.add('pdf_invalid_text_op'); return; }
+      let word = '';
+      for (const item of stack[0].items) {
+        if (item.type === 'string') word += showString(item);
+        else if (item.type === 'number') {
+          if (item.value < -150) word += ' ';
+          advance((-item.value / 1000) * state.size * (state.scale / 100));
+        } else { reasons.add('pdf_invalid_text_op'); return; }
+      }
+      pieces.push(word);
+    }
+  };
+
   try {
     while (true) {
       checkTime();
@@ -307,91 +563,18 @@ function extractPageContentText(streamText, pageFontEncodings, pageExtGStates, c
         if (stack.length > 256) stack.shift();
         continue;
       }
-      const op = val.value;
-      if (op === 'BI') { hasInlineImage = true; break; }
-      if (op === 'Do') { hasDoOperator = true; stack.length = 0; continue; }
-      if (op === 'q') {
-        if (fontStack.length >= 64) { hasMalformed = true; break; }
-        fontStack.push(activeEncoding);
-        stack.length = 0;
-        continue;
-      }
-      if (op === 'Q') {
-        if (fontStack.length === 0) { hasMalformed = true; activeEncoding = null; stack.length = 0; continue; }
-        activeEncoding = fontStack.pop();
-        stack.length = 0;
-        continue;
-      }
-      if (op === 'Tf') {
-        const fontNode = stack.length >= 2 ? stack[stack.length - 2] : null;
-        const enc = fontNode?.type === 'name' ? (pageFontEncodings.get(fontNode.value) ?? null) : null;
-        activeEncoding = enc;
-        if (!enc) hasUnsupportedEncoding = true;
-        stack.length = 0;
-        continue;
-      }
-      if (op === 'gs') {
-        const gsNode = stack.pop();
-        if (!gsNode || gsNode.type !== 'name') {
-          hasMalformed = true;
-          activeEncoding = null;
-          stack.length = 0;
-          continue;
-        }
-        const state = pageExtGStates.get(gsNode.value);
-        if (!state || state.invalid) {
-          hasMalformed = true;
-          activeEncoding = null;
-        } else if (state.hasFont) {
-          hasUnsupportedEncoding = true;
-          activeEncoding = null;
-        }
-        stack.length = 0;
-        continue;
-      }
-      if (op === 'Tj' || op === "'") {
-        if (stack.length !== 1 || stack[0].type !== 'string') {
-          hasInvalidTextOp = true;
-        } else {
-          pieces.push(decodeArg(stack[0]));
-        }
-        stack.length = 0;
-      } else if (op === '"') {
-        if (
-          stack.length !== 3
-          || stack[0].type !== 'number'
-          || stack[1].type !== 'number'
-          || stack[2].type !== 'string'
-        ) {
-          hasInvalidTextOp = true;
-        } else {
-          pieces.push(decodeArg(stack[2]));
-        }
-        stack.length = 0;
-      } else if (op === 'TJ') {
-        if (stack.length !== 1 || stack[0].type !== 'array') {
-          hasInvalidTextOp = true;
-        } else {
-          let word = '';
-          let valid = true;
-          for (const item of stack[0].items) {
-            if (item.type === 'string') word += decodeArg(item);
-            else if (item.type === 'number' && item.value < -150) word += ' ';
-            else if (item.type !== 'number') { valid = false; break; }
-          }
-          if (!valid) hasInvalidTextOp = true;
-          else pieces.push(word);
-        }
-        stack.length = 0;
-      } else {
-        stack.length = 0;
-      }
+      if (val.value === 'BI') { reasons.add('pdf_contains_images'); break; }
+      if (val.value === 'q' && stateStack.length >= 64) { reasons.add('pdf_malformed'); break; }
+      runOperator(val.value);
+      stack.length = 0;
     }
   } catch (err) {
     if (err instanceof PdfLimitError && err.code === 'pdf_parse_timeout') throw err;
-    hasMalformed = true;
+    reasons.add('pdf_malformed');
   }
-  return { pieces, hasInlineImage, hasDoOperator, hasMalformed, hasInvalidTextOp, hasUnsupportedEncoding };
+  const layout = readPageLayout(glyphs, checkTime);
+  for (const reason of layout.reasons) reasons.add(reason);
+  return { pieces, layoutTexts: layout.texts, reasons };
 }
 
 export function scanPdfDocument(buf, userLimits = {}) {
@@ -482,7 +665,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         else return fatal('pdf_malformed');
         const endIdx = raw.indexOf('endstream', sPos);
         if (endIdx === -1) return fatal('pdf_truncated_stream');
-        streamRaw = { start: sPos };
+        streamRaw = { start: sPos, end: endIdx };
         r.pos = endIdx + 9;
         r.skipWs();
         streamRanges.push([sPos, endIdx]);
@@ -561,6 +744,8 @@ export function scanPdfDocument(buf, userLimits = {}) {
       const sEnd = sStart + lenNode.value;
       if (sEnd > raw.length) throw new PdfLimitError('pdf_truncated_stream');
       if (!/^(?:\r\n|\n|\r)?endstream\b/.test(raw.slice(sEnd, sEnd + 16))) throw new PdfLimitError('pdf_malformed');
+      if (sEnd > obj.streamRaw.end) throw new PdfLimitError('pdf_malformed'); // the object was read as ending earlier
+      if (dict.has('F') || dict.has('FFilter')) throw new PdfLimitError('pdf_external_stream'); // data kept in another file
       if (dict.has('DecodeParms')) {
         const dp = resolveRef(dict.get('DecodeParms'));
         if (dp && dp.type !== 'null' && !(dp.type === 'dict' && dp.entries.size === 0)) {
@@ -584,11 +769,12 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (remaining <= 0) throw new PdfLimitError('pdf_decompression_limit');
         const cap = Math.min(limits.maxInflateBytes, remaining);
         try {
-          data = inflateSync(data, { maxOutputLength: cap });
+          data = inflateWhole(data, cap);
         } catch (err) {
           if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /cannot create a buffer|output length/i.test(err?.message || '')) {
             throw new PdfLimitError('pdf_decompression_limit');
           }
+          if (err?.code === 'PDF_TRAILING_STREAM_DATA') throw new PdfLimitError('pdf_trailing_stream_data');
           throw new PdfLimitError('pdf_stream_not_decodable');
         }
         totalInflated += data.length;
@@ -648,6 +834,22 @@ export function scanPdfDocument(buf, userLimits = {}) {
         return null;
       }
       return enc.value;
+    };
+
+    // Advance width of a drawn code, or null when it is not known for sure: a non-standard font without /Widths, a
+    // standard font whose /Widths disagree with its real metrics (readers differ on which wins), or an absurd width.
+    const fontWidths = (fd) => {
+      const standard = standardWidthOf(resolveRef(fd.entries.get('BaseFont'))?.value);
+      const list = resolveRef(fd.entries.get('Widths'));
+      const first = resolveRef(fd.entries.get('FirstChar'));
+      const declared = list?.type === 'array' && first?.type === 'number' ? list.items.map(resolveRef) : null;
+      if (fd.entries.has('Widths') && !declared) return () => null;
+      return (code, ch) => {
+        const node = declared?.[code - first.value];
+        if (node && node.type !== 'number') return null;
+        if (standard) return node && Math.abs(node.value - standard(ch)) > 50 ? null : standard(ch);
+        return node && node.value >= 100 && node.value <= 1500 ? node.value : null;
+      };
     };
 
     for (const obj of objects.values()) {
@@ -723,15 +925,15 @@ export function scanPdfDocument(buf, userLimits = {}) {
             else flags.add('pdf_unread_xobject');
           }
         }
-        const pageFontEncodings = new Map();
+        const pageFonts = new Map();
         const fonts = resolveRef(page.resources.entries.get('Font'));
         if (fonts && fonts.type === 'dict') {
           for (const [fName, fRef] of fonts.entries.entries()) {
-            const encName = validateFont(fRef);
-            if (encName) pageFontEncodings.set(fName, encName);
+            const encoding = validateFont(fRef);
+            if (encoding) pageFonts.set(fName, { encoding, widthOf: fontWidths(resolveRef(fRef)) });
           }
         }
-        page.fontEncodings = pageFontEncodings;
+        page.fonts = pageFonts;
         const pageExtGStates = new Map();
         if (page.resources.entries.has('ExtGState')) {
           const extGStates = resolveRef(page.resources.entries.get('ExtGState'));
@@ -754,7 +956,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         }
         page.extGStates = pageExtGStates;
       } else {
-        page.fontEncodings = new Map();
+        page.fonts = new Map();
         page.extGStates = new Map();
       }
 
@@ -773,12 +975,9 @@ export function scanPdfDocument(buf, userLimits = {}) {
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
       source.push(pageStreamParts.join('\n'));
-      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, page.extGStates, checkTime, hidden);
-      if (extracted.hasInlineImage) flags.add('pdf_contains_images');
-      if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
-      if (extracted.hasMalformed) flags.add('pdf_malformed');
-      if (extracted.hasInvalidTextOp) flags.add('pdf_invalid_text_op');
-      if (extracted.hasUnsupportedEncoding) flags.add('pdf_custom_font_encoding');
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fonts, page.extGStates, checkTime, hidden);
+      for (const reason of extracted.reasons) flags.add(reason);
+      texts.push(...extracted.layoutTexts);
       const joinedNoSpace = extracted.pieces.join('');
       const joinedSpaced = extracted.pieces.join(' ');
       if (!joinedSpaced.trim()) flags.add('pdf_image_only_or_empty_page');

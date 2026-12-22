@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
-import { scanUploadBody } from './paperclip-upload-scan.mjs';
+import { extractPdfText, scanUploadBody } from './paperclip-upload-scan.mjs';
 
 const localVendor = new URL('./vendor/patient-filter.mjs', import.meta.url);
 const repoVendor = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
@@ -363,7 +363,7 @@ test('Item 17c: q/Q graphics state saves and restores active font encoding and r
     [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>'],
     [6, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
     [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 6 0 R >> >> /Contents 5 0 R >>'],
-    [5, streamObj('', 'BT /F1 12 Tf q /F2 12 Tf (hi) Tj Q (Caf\x8e \x87 rota) Tj ET')],
+    [5, streamObj('', 'BT /F1 12 Tf q /F2 12 Tf (hi) Tj Q 1 0 0 1 72 700 Tm (Caf\x8e \x87 rota) Tj ET')],
   ]);
   assert.equal(scanPdf(switchClean).ok, true);
 
@@ -530,7 +530,7 @@ test('Item 17c: malformed text-show operations fail closed; valid Tj/TJ/quote/do
     [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
     [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
     [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
-    [5, streamObj('', 'BT /F1 12 Tf (Clean) Tj [(ward) -200 (summary)] TJ (line) \' 0 0 (end) " ET')],
+    [5, streamObj('', 'BT /F1 12 Tf 14 TL (Clean) Tj [(ward) -200 (summary)] TJ (line) \' 0 0 (end) " ET')],
   ]);
   const validRes = scanPdf(validOps);
   assert.equal(validRes.ok, true, JSON.stringify(validRes));
@@ -558,4 +558,108 @@ test('Item 17c: ordinary layout numbers, document id and wrapped lines still pas
     extraPageDict: ' /CropBox [0 0 612 792] /Rotate 0',
   }));
   assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+const PATIENT_LINE = 'Patient: Test Person UMRN: Z9999999 Ward';
+const HELVETICA = '/Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding';
+/** One-page PDF whose page content is exactly `stream`. */
+function contentPdf(stream, { font = HELVETICA, contentObj = null } = {}) {
+  return buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, `<< ${font} >>`],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, contentObj ?? streamObj('', stream)],
+  ]);
+}
+const courierX = (i, pitch = 7.2) => (72 + i * pitch).toFixed(2);
+const COURIER = HELVETICA.replace('/Helvetica', '/Courier');
+/** Each character as its own Tj at its own place; `order` changes only the drawing order. */
+const lettersAt = (text, { pitch = 7.2, order = (list) => list } = {}) => `BT /F1 12 Tf ${
+  order([...text].map((ch, i) => [ch, i]).filter(([ch]) => ch !== ' '))
+    .map(([ch, i]) => `1 0 0 1 ${courierX(i, pitch)} 700 Tm (${ch}) Tj`).join(' ')} ET`;
+
+test('Item 17c: patient details drawn letter by letter are refused', () => {
+  const chars = [...PATIENT_LINE];
+  const cases = {
+    // Every gap looks like a word gap to a reader of string boundaries, but not on the page.
+    tjPerLetter: contentPdf(lettersAt(PATIENT_LINE), { font: COURIER }),
+    reverseOrder: contentPdf(lettersAt(PATIENT_LINE, { order: (l) => l.reverse() }), { font: COURIER }),
+    interleaved: contentPdf(lettersAt(PATIENT_LINE, { order: (l) => [...l.filter((_, i) => i % 2), ...l.filter((_, i) => !(i % 2))] }), { font: COURIER }),
+    trackedTj: contentPdf(lettersAt(PATIENT_LINE, { pitch: 9 }), { font: COURIER }),
+    relativeMoves: contentPdf(`BT /F1 12 Tf 72 700 Td ${chars.map((ch) => (ch === ' ' ? '7.2 0 Td' : `(${ch}) Tj 7.2 0 Td`)).join(' ')} ET`, { font: COURIER }),
+    matrixMoves: contentPdf(chars.map((ch, i) => (ch === ' ' ? '' : `q 1 0 0 1 ${courierX(i)} 700 cm BT /F1 12 Tf (${ch}) Tj ET Q`)).join('\n'), { font: COURIER }),
+    // The gap after each letter is cancelled by negative character spacing.
+    tjArrayCancelled: contentPdf(`BT /F1 12 Tf -2.4 Tc 72 700 Td [${chars.map((ch) => `(${ch})`).join(' -200 ')}] TJ ET`),
+    tjArrayUmrn: contentPdf(`BT /F1 12 Tf 72 700 Td (Patient: Test Person UMRN: ) Tj [${[...'Z9999999'].map((ch) => `(${ch})`).join(' -200 ')}] TJ ( Ward) Tj ET`),
+    literalSpaces: contentPdf(`BT /F1 12 Tf 72 700 Td (${chars.join(' ')}) Tj ET`),
+    charSpacing: contentPdf(`BT /F1 12 Tf 6 Tc 72 700 Td (${PATIENT_LINE}) Tj ET`),
+    vertical: contentPdf(`BT /F1 12 Tf 14 TL 72 700 Td ${chars.filter((c) => c !== ' ').map((ch) => `(${ch}) '`).join(' ')} ET`),
+    pairs: contentPdf(`BT /F1 12 Tf 72 700 Td (Patient: Test Person UMRN: ) Tj [(Z9) -400 (99) -400 (99) -400 (99)] TJ ( Ward) Tj ET`),
+    cancelledSpaces: contentPdf('BT /F1 12 Tf 72 700 Td (Patient: Test Person UMRN: ) Tj -3.336 Tw (Z999 9999) Tj 0 Tw ( Ward) Tj ET'),
+    splitNumberOutOfOrder: contentPdf('BT /F1 12 Tf 1 0 0 1 72 700 Tm (Patient: Test Person UMRN: ) Tj 1 0 0 1 300 700 Tm (9999 Ward) Tj 1 0 0 1 272.65 700 Tm (Z999) Tj ET'),
+  };
+  for (const [name, pdf] of Object.entries(cases)) {
+    const res = scanPdf(pdf);
+    assert.equal(res.ok, false, name);
+    assert.ok(res.error === 'phi_blocked' || res.reasons.includes('pdf_letter_spaced_text'), `${name}: ${JSON.stringify(res)}`);
+  }
+  for (const name of ['tjPerLetter', 'reverseOrder', 'interleaved', 'relativeMoves', 'matrixMoves', 'tjArrayCancelled', 'pairs', 'cancelledSpaces', 'splitNumberOutOfOrder']) {
+    assert.equal(scanPdf(cases[name]).error, 'phi_blocked', name);
+  }
+});
+
+test('Item 17c: text whose place or look cannot be trusted is refused', () => {
+  const cases = {
+    pdf_overlapping_text: contentPdf('BT /F1 12 Tf 72 700 Td (Weekly) Tj 0 0 Td (Roster) Tj ET'),
+    pdf_cancelled_space: contentPdf('BT /F1 12 Tf -3.336 Tw 72 700 Td (Patient: Test Person UMRN: Z999 9999 Ward) Tj ET'),
+    pdf_illegible_text: contentPdf('BT /F1 12 Tf 72 700 Td (Week) Tj /F1 0.1 Tf (xx) Tj /F1 12 Tf (ly) Tj ET'),
+    pdf_invisible_text: contentPdf('BT /F1 12 Tf 72 700 Td (Week) Tj 3 Tr (xx) Tj 0 Tr (ly) Tj ET'),
+    pdf_ambiguous_text_position: contentPdf('BT /F1 12 Tf 72 700 Td q (Week) Tj Q (ly) Tj ET'),
+    pdf_malformed: contentPdf('BT /F1 12 Tf 72 Td (Weekly) Tj ET'),
+    pdf_unknown_font_metrics: contentPdf('BT /F1 12 Tf 72 700 Td (Weekly) Tj ET', { font: HELVETICA.replace('/Helvetica', '/Mystery') }),
+  };
+  for (const [reason, pdf] of Object.entries(cases)) {
+    const res = scanPdf(pdf);
+    assert.equal(res.ok, false, reason);
+    assert.ok(res.reasons.includes(reason), `${reason}: ${JSON.stringify(res)}`);
+  }
+  const lying = scanPdf(contentPdf('BT /F1 12 Tf 72 700 Td (Weekly) Tj ET', { font: `${HELVETICA} /FirstChar 32 /LastChar 126 /Widths [${Array(95).fill(1200).join(' ')}]` }));
+  assert.ok(lying.reasons?.includes('pdf_unknown_font_metrics'), JSON.stringify(lying));
+});
+
+test('Item 17c: ordinary kerning, tables, justified text, simulated bold and headings still pass', () => {
+  const at = (x, y, text) => `1 0 0 1 ${x} ${y} Tm (${text}) Tj`;
+  const cases = {
+    kerned: contentPdf('BT /F1 12 Tf 72 700 Td [(W) 40 (eekly ) -20 (r) 15 (oster f) 10 (or the T) 80 (eam) -278 (upda) 5 (te)] TJ ET'),
+    table: contentPdf(`BT /F1 10 Tf ${[['Shift', 'Mon', 'Tue', 'Beds'], ['Early', '12', '7', '30'], ['Late', '9', '11', '28'], ['Night', '4', '5', '30']]
+      .map((row, r) => row.map((cell, c) => at(72 + c * 80, 700 - r * 14, cell)).join(' ')).join(' ')} ET`),
+    justified: contentPdf('BT /F1 11 Tf 14 TL 1.7 Tw 72 700 Td (Weekly roster for the team is up to date) Tj T* -0.4 Tw (and it will be on the wall by the end of May) Tj ET'),
+    simulatedBold: contentPdf(`BT /F1 12 Tf ${at(72, 700, 'Weekly roster')} ${at(72.3, 700, 'Weekly roster')} ET`),
+    flippedPage: contentPdf('q 1 0 0 -1 0 792 cm BT /F1 12 Tf 1 0 0 -1 72 92 Tm (Weekly roster) Tj ET Q'),
+    scaledPage: contentPdf('q .1 0 0 .1 0 0 cm BT /F1 120 Tf 720 7000 Td (Weekly roster) Tj ET Q'),
+    declaredWidths: contentPdf('BT /F1 12 Tf 72 700 Td (abc cab) Tj ET', { font: `${HELVETICA.replace('/Helvetica', '/Calibri')} /FirstChar 32 /LastChar 99 /Widths [226 ${Array(64).fill(500).join(' ')} 479 525 423]` }),
+  };
+  for (const [name, pdf] of Object.entries(cases)) assert.equal(scanPdf(pdf).ok, true, `${name}: ${JSON.stringify(scanPdf(pdf))}`);
+});
+
+test('Item 17c: bytes hidden after the end of a compressed stream are refused', () => {
+  const data = deflateSync(Buffer.from('BT /F1 12 Tf 72 700 Td (Weekly roster) Tj ET'));
+  const withTail = (tail, dictExtra = '') => contentPdf('', {
+    contentObj: Buffer.concat([Buffer.from(`<< /Length ${data.length + tail.length} /Filter /FlateDecode${dictExtra} >>\nstream\n`), data, Buffer.from(tail, 'latin1'), Buffer.from('\nendstream')]),
+  });
+  for (const tail of [PATIENT_LINE, ' ', '\0', '\n\n', deflateSync(Buffer.from(PATIENT_LINE)).toString('latin1')]) {
+    const res = scanPdf(withTail(tail));
+    assert.equal(res.ok, false, JSON.stringify(tail));
+    assert.ok(res.reasons.includes('pdf_trailing_stream_data'), JSON.stringify(res));
+    assert.equal(extractPdfText(withTail(tail)).reason, 'pdf_trailing_stream_data');
+  }
+  for (const eol of ['', '\n', '\r\n']) assert.equal(scanPdf(withTail(eol)).ok, true, JSON.stringify(eol));
+
+  // Siblings: bytes between /Length and endstream, an early "endstream" inside the data, and data kept in another file.
+  const short = contentPdf('', { contentObj: Buffer.from(`<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 700 Td (Weekly roster) Tj ET\n${PATIENT_LINE}\nendstream`) });
+  assert.equal(scanPdf(short).ok, false);
+  const early = 'BT /F1 12 Tf 72 700 Td (Weekly roster) Tj ET\n%\nendstream\nendobj\n% tail';
+  assert.equal(scanPdf(contentPdf('', { contentObj: Buffer.from(`<< /Length ${early.length} >>\nstream\n${early}\nendstream`) })).ok, false);
+  assert.ok(scanPdf(withTail('', ' /F (other.bin)')).reasons.includes('pdf_external_stream'));
 });

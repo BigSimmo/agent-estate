@@ -3,8 +3,7 @@
 // patient checks over it. Fails closed: content that cannot be read, or that holds patient details (a binary
 // cannot be masked, so a mask would not help), is refused. Zero dependencies (node:zlib only).
 
-import { inflateSync } from 'node:zlib';
-import { scanPdfDocument } from './paperclip-pdf-parser.mjs';
+import { inflateWhole, scanPdfDocument } from './paperclip-pdf-parser.mjs';
 
 const MAX_SCAN_BYTES = 2 * 1024 * 1024; // total extracted text the filters will be asked to read
 const MAX_INFLATE_BYTES = 8 * 1024 * 1024;
@@ -207,10 +206,8 @@ export function extractPdfText(buf) {
       flag('pdf_unsupported_stream_filter'); continue;
     }
     if (filters.length === 1) {
-      try { data = inflateSync(data, { maxOutputLength: MAX_INFLATE_BYTES }); } catch {
-        try { data = inflateSync(data.subarray(0, Math.max(0, data.length - 1)), { maxOutputLength: MAX_INFLATE_BYTES }); } catch {
-          flag('pdf_stream_not_decodable'); continue;
-        }
+      try { data = inflateWhole(data, MAX_INFLATE_BYTES); } catch (err) {
+        flag(err?.code === 'PDF_TRAILING_STREAM_DATA' ? 'pdf_trailing_stream_data' : 'pdf_stream_not_decodable'); continue;
       }
     }
     const text = data.toString('latin1');
