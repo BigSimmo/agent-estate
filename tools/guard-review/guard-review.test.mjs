@@ -557,7 +557,7 @@ test('documents, tests and registry records are never flagged; rule files and mo
     assert.equal(run({ files: [f], pr: pr('AUTHOR-AGENT: agent-one\nRISK: top\n') }).state, 'failure', `${f} with RISK`);
   }
   for (const f of ['AGENTS.md', 'pc/CLAUDE.md', '.github/CODEOWNERS', 'pc/worker/vendor/sensitive-patterns.json', 'registry/estop.mjs',
-    '.github/workflows/test-anything.yml', '.githooks/test-push']) {
+    '.github/workflows/test-anything.yml', '.githooks/test-push', 'pc/clinical/dose-table.md']) {
     assert.equal(run({ files: [f] }).state, 'failure', f);
   }
   assert.equal(run({ files: ['docs/old-notes.md', GUARD[0]] }).state, 'failure', 'a guard file renamed into docs keeps its old name in the list');

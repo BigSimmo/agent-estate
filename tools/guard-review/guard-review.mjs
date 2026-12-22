@@ -84,6 +84,8 @@ export const isDocOrTest = (path) => {
   // Files that set agents' limits or name code to install are not documents, whatever their extension.
   // Nor is anything that GitHub or git runs by itself, such as a workflow named test-something.yml.
   if (/^\.git(hub|hooks)\//.test(low)) return false;
+  // Text kept in a clinical folder can feed a clinical answer, so it is content rather than a note about the work.
+  if (/(^|\/)clinical\//.test(low)) return false;
   if (/^(agents|claude|gemini)\.md$|^requirements.*\.txt$|^(codeowners|skill\.md)$/.test(base)) return false;
   return /\.(md|txt|rst)$/.test(base)
     || /(^|\/)(tests?|fixtures)\//.test(low) || /^test[-_]/.test(base) || /\.(test|spec|e2e)\.[a-z0-9]+$/.test(base) || /_test\.py$/.test(base);
