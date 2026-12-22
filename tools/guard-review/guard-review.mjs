@@ -170,12 +170,12 @@ export function shaMatches(approved, head) {
 // Carry-over (Josh, 21 Dec 2026 21:00 AWST and 22 Dec 2026 22:36 AWST: an approval still counts after a clean update
 // from the main branch, or edits only to documents, comments or tests). A verdict for an earlier head S still counts at
 // the current head H when the reviewed part of the PR is the same at both: the same files, status and changed lines with
-// the same surrounding lines. Line numbers are ignored, because main may move the text; documents, tests, blank lines and
-// whole-line comments are left out. Anything else that differs, a missing patch, or 300+ files means exact-head only.
+// the same surrounding lines at the same place in the original file (a repeated block looks the same everywhere else, so
+// the starting line is what tells two of them apart). Documents, tests, blank lines and whole-line comments are left out. Anything else that differs, a missing patch, or 300+ files means exact-head only.
 const reviewedPatch = (path, patch) => {
   const keep = new Set(changedLines(path, patch));
   return patch.split(/^(?=@@ )/m)
-    .map((hunk) => hunk.replace(/^@@ [^@]* @@/, '@@').split('\n').filter((l) => !/^[+-]/.test(l) || keep.has(l)))
+    .map((hunk) => hunk.replace(/^@@ -(\d+)[^@]* @@/, '@@ -$1 @@').split('\n').filter((l) => !/^[+-]/.test(l) || keep.has(l)))
     .filter((hunk) => hunk.some((l) => /^[+-]/.test(l)))
     .map((hunk) => hunk.join('\n').trimEnd())
     .join('\n');

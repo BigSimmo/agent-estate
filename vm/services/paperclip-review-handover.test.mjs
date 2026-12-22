@@ -210,6 +210,20 @@ test('incomplete or out-of-date requests are held, with no writes', async (t) =>
   }
 });
 
+test('a review kept for a person is never given to an agent', async (t) => {
+  const person = { stages: [{ type: 'review', participants: [{ type: 'user', userId: 'u1' }] }] };
+  for (const extra of [{ reviewPolicy: 'human_only' }, { reviewPolicy: { mode: 'human_only' } }, { executionPolicy: person }]) {
+    for (const assigneeAgentId of [null, 'id-hermes-cloud']) {
+      const b = board(t, { issue: job({}, { assigneeAgentId, ...extra }) });
+      await b.sweep(0);
+      assert.equal((await b.sweep(90)).held[0].reason, 'owner_only');
+      assert.deepEqual(b.writes, []);
+    }
+  }
+  const b = board(t, { issue: job({ reviewPolicy: 'human_only' }, { assigneeAgentId: null }) });
+  assert.equal((await b.sweep(0)).held[0].reason, 'owner_only');
+});
+
 test('a new commit restarts the clock and voids the old run as proof', async (t) => {
   const b = board(t, { runs: [run('running', 0)] });
   await b.sweep(0);

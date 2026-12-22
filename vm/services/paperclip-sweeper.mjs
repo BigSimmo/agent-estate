@@ -22,7 +22,7 @@ import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
-import { runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
+import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
 
@@ -1360,12 +1360,7 @@ function agentReviewAllowed(issue, nowMs = Date.now()) {
   if (String(kv.owner_only) === 'true' || String(kv.needs).toLowerCase() === 'josh') return false;
   if (usesReviewHandover(issue)) return false; // handled by runReviewHandoverPass
   if (kv.kind === 'tracker' || trackingOnly(issue) || issue.visibility === 'private') return false;
-  if (String(kv.reviewPolicy || kv.review_policy || '').toLowerCase() === 'human_only') return false;
-  const policy = issue?.reviewPolicy;
-  if (String(typeof policy === 'object' && policy ? policy.mode ?? policy.type ?? '' : policy ?? '').toLowerCase() === 'human_only') return false;
-  // A review stage with any person in it is that person's to run; the router never adds an agent beside them.
-  if ((issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
-      (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)))) return false;
+  if (humanReviewOnly(issue)) return false; // a person in the review stage runs it; no agent is added beside them
   return true;
 }
 

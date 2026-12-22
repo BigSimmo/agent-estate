@@ -485,7 +485,8 @@ test('diffSignature: order-free, fails closed on a missing patch or 300+ files',
   const b = { filename: 'b.md', status: 'added', sha: '2', patch: '@@ +1 @@\n+z' };
   assert.equal(diffSignature([a, b]), diffSignature([b, a]));
   assert.notEqual(diffSignature([a]), diffSignature([{ ...a, patch: '@@ -1 +1 @@\n-x\n+w' }]));
-  assert.equal(diffSignature([a]), diffSignature([{ ...a, sha: '3', patch: '@@ -9 +9 @@\n-x\n+y' }]), 'main moved the lines');
+  assert.notEqual(diffSignature([a]), diffSignature([{ ...a, sha: '3', patch: '@@ -9 +9 @@\n-x\n+y' }]), 'a repeated block changed elsewhere');
+  assert.equal(diffSignature([a]), diffSignature([{ ...a, sha: '3', patch: '@@ -1 +4 @@\n-x\n+y' }]), 'comments added above it');
   assert.equal(diffSignature([{ filename: 'bin.png', status: 'modified', sha: '4' }]), null);
   assert.equal(diffSignature(Array.from({ length: 300 }, (_, i) => ({ ...a, filename: `f${i}` }))), null);
   assert.equal(diffSignature(undefined), null);

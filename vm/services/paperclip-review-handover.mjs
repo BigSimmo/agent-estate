@@ -46,6 +46,16 @@ export function reviewHandoverMode(options = {}, env = process.env) {
 /** True once a task uses the handover labels: the older router and the 24-hour cadence then leave it alone. */
 export const usesReviewHandover = (issue) => ['auto', 'stuck'].includes(lower(labelsOf(issue).handover));
 
+/** The task's own rules leave the review to a person: agents never take it, whatever its labels say. */
+export function humanReviewOnly(issue) {
+  const kv = labelsOf(issue);
+  const policy = issue?.reviewPolicy;
+  return lower(kv.reviewPolicy || kv.review_policy) === 'human_only' ||
+    lower(typeof policy === 'object' && policy ? policy.mode ?? policy.type : policy) === 'human_only' ||
+    (issue?.executionPolicy?.stages || []).some((st) => st?.type === 'review' &&
+      (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)));
+}
+
 function enrolmentProblem(issue, agentsByName) {
   const kv = labelsOf(issue);
   if (lower(kv.kind) !== 'review') return 'not_marked_review';
@@ -55,7 +65,7 @@ function enrolmentProblem(issue, agentsByName) {
   if (!String(issue.description ?? '').toLowerCase().includes(lower(kv.head))) return 'text_out_of_date';
   if (!/^\d*$/.test(String(kv.handovers ?? '')) || !/^\d*$/.test(String(kv.round ?? ''))) return 'bad_counter';
   if (Number(kv.round || 1) > MAX_ROUNDS) return 'round_limit';
-  if (issue.visibility === 'private' || issue.assigneeUserId || lower(kv.needs) === 'josh' || lower(kv.owner_only) === 'true') return 'owner_only';
+  if (issue.visibility === 'private' || issue.assigneeUserId || lower(kv.needs) === 'josh' || lower(kv.owner_only) === 'true' || humanReviewOnly(issue)) return 'owner_only';
   return null;
 }
 
@@ -283,7 +293,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
 function sameJob(before, now) {
   const a = labelsOf(before);
   const b = labelsOf(now);
-  return before.id === now.id && OPEN.has(now.status) && now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId &&
+  return before.id === now.id && OPEN.has(now.status) && now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now) &&
     (before.assigneeAgentId ?? null) === (now.assigneeAgentId ?? null) && (before.description ?? '') === (now.description ?? '') &&
     ['head', 'author', 'handover', 'handovers', 'round', 'only', 'private', 'owner_only', 'size', 'pc'].every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
