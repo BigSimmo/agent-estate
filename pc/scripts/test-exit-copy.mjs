@@ -545,7 +545,7 @@ test('partial command output is cleaned up on non-zero exit and timeout', { time
   }
 });
 
-test('publishTempNoOverwrite refuses existing targets and fails closed when hard links are unsupported', async t => {
+test('publishTempNoOverwrite refuses existing targets and handles unsupported hard links safely per platform', async t => {
   const f = await fixture();
   const dir = join(f.drive, 'publish-test');
   await mkdir(dir, { recursive: true });
@@ -558,22 +558,76 @@ test('publishTempNoOverwrite refuses existing targets and fails closed when hard
   await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
   assert.equal(await readFile(dest, 'utf8'), 'existing-content');
 
-  // Simulate filesystem without hardlink support (ENOTSUP): must fail closed without calling rename.
+  // Simulate filesystem without hardlink support (ENOTSUP):
+  // - On Windows (e.g. FAT32 / DriveFS), falls back to atomic no-overwrite File.Move.
+  // - On POSIX, fails closed without calling rename.
   const linkMock = t.mock.method(fsPromises, 'link', async () => {
     throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' });
   });
   syncBuiltinESMExports();
   try {
-    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'ENOTSUP' });
-    assert.equal(await readFile(dest, 'utf8'), 'existing-content');
+    if (process.platform === 'win32') {
+      await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'EEXIST' });
+      assert.equal(await readFile(dest, 'utf8'), 'existing-content');
 
-    const dest2 = join(dir, 'target2.txt');
-    await assert.rejects(() => publishTempNoOverwrite(tmp1, dest2), { code: 'ENOTSUP' });
-    assert.equal(await exists(dest2), false);
+      const dest2 = join(dir, 'target2.txt');
+      const res = await publishTempNoOverwrite(tmp1, dest2);
+      assert.equal(res.published, true);
+      assert.equal(await readFile(dest2, 'utf8'), 'new-content');
+      assert.equal(await exists(tmp1), false);
+    } else {
+      await assert.rejects(() => publishTempNoOverwrite(tmp1, dest), { code: 'ENOTSUP' });
+      assert.equal(await readFile(dest, 'utf8'), 'existing-content');
+
+      const dest2 = join(dir, 'target2.txt');
+      await assert.rejects(() => publishTempNoOverwrite(tmp1, dest2), { code: 'ENOTSUP' });
+      assert.equal(await exists(dest2), false);
+    }
   } finally {
     linkMock.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test('post-publish temp cleanup failure does not mark published target as failed', async t => {
+  const f = await fixture();
+  const dir = join(f.drive, 'cleanup-warn');
+  await mkdir(dir, { recursive: true });
+  const tmp1 = join(dir, '.ec-warn.tmp');
+  const dest = join(dir, 'published.txt');
+  await writeFile(tmp1, 'durable-data');
+
+  const unlinkMock = t.mock.method(fsPromises, 'unlink', async () => {
+    throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+  });
+  syncBuiltinESMExports();
+  try {
+    const res = await publishTempNoOverwrite(tmp1, dest);
+    assert.equal(res.published, true);
+    assert.equal(res.tempRemoved, false);
+    assert.equal(res.cleanupWarning, 'EBUSY');
+    assert.equal(await readFile(dest, 'utf8'), 'durable-data');
+  } finally {
+    unlinkMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('file copy preserves POSIX source permission bits', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture();
+  const scriptSrc = join(f.src, 'run.sh');
+  await writeFile(scriptSrc, '#!/bin/sh\necho ok\n');
+  await chmod(scriptSrc, 0o755);
+  const config = join(f.root, 'mode.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'script', kind: 'file', path: scriptSrc },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 0);
+  assert.equal(json.ok, true);
+  const dest = join(f.drive, 'Exit copies', '2026', 'script', 'run.sh');
+  const st = await fsPromises.lstat(dest);
+  assert.equal(st.mode & 0o777, 0o755);
 });
 
 test('nonexistent export executable returns item failure, cleans up temp file, and continues other sources', { timeout: 15000 }, async () => {

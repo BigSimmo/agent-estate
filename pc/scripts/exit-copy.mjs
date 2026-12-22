@@ -235,21 +235,66 @@ async function removeTempFile(tempPath) {
 }
 
 // Publishes a verified temp file to target atomically without ever overwriting an existing destination.
-// If the filesystem cannot perform an atomic no-overwrite hard link, refuses publication rather than
-// falling back to a racy lstat + rename.
+// Uses atomic hard link first. On Windows filesystems that do not support hard links (e.g. FAT32 /
+// Google Drive for Desktop), uses .NET [System.IO.File]::Move without MOVEFILE_REPLACE_EXISTING,
+// which fails atomically with ERROR_ALREADY_EXISTS. On POSIX without hard-link support, fails closed
+// rather than falling back to a racy lstat + rename.
+async function moveFileNoOverwriteWin(tempPath, target) {
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    'try {',
+    '  [System.IO.File]::Move($env:EXIT_COPY_SRC, $env:EXIT_COPY_DST)',
+    '} catch {',
+    '  $e = $_.Exception',
+    '  $hr = if ($e.InnerException) { $e.InnerException.HResult } else { $e.HResult }',
+    '  if ($hr -eq -2147024713 -or $hr -eq -2147024816) { exit 17 }',
+    '  throw',
+    '}',
+  ].join('; ');
+  return new Promise((resolveMove, rejectMove) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      env: { ...process.env, EXIT_COPY_SRC: tempPath, EXIT_COPY_DST: target },
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let errText = '';
+    child.stderr.on('data', d => { if (errText.length < 512) errText += d.toString('utf8'); });
+    child.once('error', rejectMove);
+    child.once('close', code => {
+      if (code === 0) return resolveMove();
+      if (code === 17) {
+        const existsErr = new Error('destination already exists');
+        existsErr.code = 'EEXIST';
+        return rejectMove(existsErr);
+      }
+      rejectMove(new Error(`atomic no-overwrite move failed (code ${code})${errText ? ': ' + errText.trim() : ''}`));
+    });
+  });
+}
+
 export async function publishTempNoOverwrite(tempPath, target) {
   try {
     await link(tempPath, target);
   } catch (err) {
     if (LINK_FALLBACK_CODES.has(err.code)) {
+      if (isWin) {
+        await moveFileNoOverwriteWin(tempPath, target);
+        return { published: true, tempRemoved: true };
+      }
       const unsupportedErr = new Error(`atomic no-overwrite publish unsupported (${err.code})`);
       unsupportedErr.code = err.code;
       throw unsupportedErr;
     }
     throw err;
   }
-  await removeTempFile(tempPath);
-  return { published: true, tempRemoved: true };
+  // target is now durably published; if temp-link cleanup hits EBUSY/EACCES under AV or Drive sync,
+  // do not report the copy as failed.
+  try {
+    await removeTempFile(tempPath);
+    return { published: true, tempRemoved: true };
+  } catch (cleanupErr) {
+    return { published: true, tempRemoved: false, cleanupWarning: cleanupErr?.code ?? cleanupErr?.message ?? 'temp cleanup failed' };
+  }
 }
 
 async function writeAll(handle, buf, length) {
@@ -278,6 +323,7 @@ export async function hashFileStream(filePath) {
 
 async function streamFileToHandle(fromPath, tempHandle) {
   return openReadNoFollow(fromPath, async srcHandle => {
+    const srcMode = (await srcHandle.stat()).mode & 0o777;
     const h = createHash('sha256');
     const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
     let bytes = 0;
@@ -289,7 +335,7 @@ async function streamFileToHandle(fromPath, tempHandle) {
       await writeAll(tempHandle, buf, bytesRead);
       bytes += bytesRead;
     }
-    return { sha256: h.digest('hex'), bytes };
+    return { sha256: h.digest('hex'), bytes, mode: srcMode };
   });
 }
 
@@ -546,12 +592,16 @@ async function copyAtomic(pair, source, exportTimeoutMs) {
     let tempHandle = null;
     let tempCreated = false;
     let tempRemoved = false;
+    let published = false;
     try {
       tempHandle = await open(tempPath, TEMP_OPEN_EXCL, 0o600);
       tempCreated = true;
       const streamed = source.kind === 'command'
         ? await streamCommandToHandle(source.command, exportTimeoutMs, tempHandle)
         : await streamFileToHandle(pair.from, tempHandle);
+      if (streamed.mode !== undefined && !isWin) {
+        await tempHandle.chmod(streamed.mode);
+      }
       await tempHandle.sync();
       await closeHandle(tempHandle);
       tempHandle = null;
@@ -563,12 +613,13 @@ async function copyAtomic(pair, source, exportTimeoutMs) {
         return null;
       }
 
-      const published = await publishTempNoOverwrite(tempPath, target);
-      tempRemoved = published.tempRemoved;
+      const result = await publishTempNoOverwrite(tempPath, target);
+      published = result.published;
+      tempRemoved = result.tempRemoved;
       return verified.bytes;
     } finally {
       await closeHandle(tempHandle);
-      if (tempCreated && !tempRemoved) {
+      if (tempCreated && !tempRemoved && !published) {
         await removeTempFile(tempPath).catch(() => {});
       }
     }
