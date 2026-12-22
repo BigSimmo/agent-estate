@@ -446,6 +446,17 @@ test('in a technical note, a possible name far from a git commit id is allowed; 
     assert.equal(checkPaperclipPhi({ body: JSON.stringify(JSON.stringify(record)) }).blocked, true, `${field} as escaped JSON`);
     assert.equal(checkPaperclipPhi(`Jane Citizen. ${filler}GitHub commit a1234567 noted.\n${field}: x`).blocked, true, `${field} as a label`);
   }
+  // A number with any label or field name other than one for a commit is a record number.
+  const note = `GitHub commit note. Jane Citizen. ${filler}`;
+  for (const label of ['UR: ', 'UR ', 'U.R. ', 'hospital_number: ', 'hospitalNumber: ', '{"patientUmrn": "', 'patient_umrn=', 'HRN: ', 'PID ', 'medicalRecordNumber: ', 'case: ', 'folder: ', 'Other label: ']) {
+    assert.equal(checkPaperclipPhi(`${note}${label}a1234567 noted`).blocked, true, label);
+  }
+  for (const field of ['hospital_number', 'hospitalNumber', 'ur', 'patientUmrn', 'caseNumber', 'recordNo', 'identifier', 'value']) {
+    assert.equal(checkPaperclipPhi({ body: note, [field]: 'a1234567 noted' }).blocked, true, `${field} field`);
+  }
+  for (const label of ['commit: ', 'Head: ', 'sha=', 'Merged at ']) {
+    assert.equal(checkPaperclipPhi(`${note}${label}a1234567 noted`).blocked, false, label);
+  }
   // Outgoing text never gets the distance rule, even for a plainly technical note.
   const technical = `Jane Citizen. ${filler}GitHub commit a1234567 noted.`;
   assert.equal(checkPaperclipPhi(technical).blocked, false);

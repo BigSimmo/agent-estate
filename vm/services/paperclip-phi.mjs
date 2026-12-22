@@ -268,7 +268,7 @@ const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/
 const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
 // "Patient ID:      a1234567", "hospital number on file a1234567", "a1234567 (hospital number)". Any padding is allowed.
 // The same labels count on either side of the id, with up to two words between.
-const ID_LABEL_WORDS = '(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier|identification|ref|reference)s?';
+const ID_LABEL_WORDS = '(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|u\\.?r\\.?|hrn|nhi|pid|case|folder|accession|episode|number|num|no|nos|id|ids|identifier|identification|ref|reference)s?';
 const INTRODUCED_ID_RE = new RegExp(
   `\\b${ID_LABEL_WORDS}\\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\\d{7}(?![A-Za-z0-9])`
     + `|(?<![A-Za-z0-9])[a-f]\\d{7}[^A-Za-z0-9]+(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}${ID_LABEL_WORDS}\\b`,
@@ -318,12 +318,27 @@ function hasCareField(value) {
   if (value === null || typeof value !== 'object') return false;
   return Object.entries(value).some(([key, inner]) => CARE_FIELD_RE.test(splitWords(key)) || hasCareField(inner));
 }
+// Any other label in front of the id ("UR: a1234567", "hrn=a1234567") counts as a record number unless it names a commit.
+// The same goes for a field that holds the id, unless it is an ordinary text field.
+const COMMIT_LABEL_RE = /\b(?:commits?|sha|head|base|hash|rev|revision|version|build|merged?|main|branch|live|deployed|tip|parent|git|from|to|at|now)$/i;
+const TEXT_FIELD_RE = /^(?:title|body|text|content|contents|comment|comments|description|message|messages|note|notes|summary|details?|reason|prompt|instructions|markdown|result|output|reply|params|arguments|args|input)$/i;
+const ID_LABEL_RE = /([A-Za-z][A-Za-z. ]{0,40})[\\"'*`]{0,4}\s{0,5}[:=#]\s{0,5}[\\"'*`(]{0,4}[a-f]\d{7}(?![A-Za-z0-9])/g;
+function hasLabelledId(words) {
+  return INTRODUCED_ID_RE.test(words) || HOSPITAL_NUMBER_WORDS_RE.test(words)
+    || [...words.matchAll(ID_LABEL_RE)].some(([, label]) => !COMMIT_LABEL_RE.test(label.trim()));
+}
+function hasIdField(value, key = '') {
+  if (Array.isArray(value)) return value.some((item) => hasIdField(item, key));
+  if (value !== null && typeof value === 'object') return Object.entries(value).some(([name, inner]) => hasIdField(inner, name));
+  return typeof value === 'string' && key !== '' && value.search(COMMIT_ID_RE) !== -1
+    && !TEXT_FIELD_RE.test(key) && !COMMIT_LABEL_RE.test(splitWords(key));
+}
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
   const bare = stripUuidIds(text);
   LABELLED_UMRN_RE.lastIndex = 0;
   if (LABELLED_UMRN_RE.test(text) || OTHER_BARE_ID_RE.test(bare) || LONE_ID_RE.test(text)
-    || INTRODUCED_ID_RE.test(text) || HOSPITAL_NUMBER_WORDS_RE.test(text) || FILENAME_ID_RE.test(bare)
+    || hasLabelledId(text) || hasLabelledId(splitWords(text)) || FILENAME_ID_RE.test(bare)
     || CLINICAL_DETAIL_RE.test(text) || hasCareWords(text) || !TECHNICAL_NOTE_RE.test(text)) return null;
   return [...text.matchAll(COMMIT_ID_RE)].map((m) => m.index);
 }
@@ -398,7 +413,7 @@ export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreCon
   );
   const hasText = Boolean(joined.trim());
   const umrn = hasText && hasUmrnSignal(joined);
-  const nameKind = hasText ? hasNameSignal(joined, wholeText || hasCareField(payload) ? null : commitIdStarts(joined)) : null;
+  const nameKind = hasText ? hasNameSignal(joined, wholeText || hasCareField(payload) || hasIdField(payload) ? null : commitIdStarts(joined)) : null;
   const localBlocked = Boolean(umrn && nameKind);
 
   if (localBlocked || canonicalBlocked) {
