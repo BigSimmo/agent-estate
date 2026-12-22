@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { commandsIn, replay, decide, labelChanges, checksState, processPr, loadConfig, STATES } from './pr-gate.mjs';
+import { loadConfig as loadReviewConfig } from '../guard-review/guard-review.mjs';
+
+const config = { ...loadConfig(), since: '2026-12-22T00:00:00Z' };
+const reviewConfig = loadReviewConfig();
+const T = (h, m = 0) => new Date(Date.UTC(2026, 11, 22, h, m)).toISOString();
+const MINE = 'AUTHOR-AGENT: codex\nhttps://claude.ai/code/project/chan_01BaTuiGUafwqMfScjhxbqJx?thread=x';
+const OWN = 'owner: AI System';
+const HEAD = 'a'.repeat(40);
+const say = (at, body, more = {}) => ({ created_at: at, updated_at: at, body, author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' }, ...more });
+const label = (at, name, event = 'labeled', login = 'BigSimmo') => ({ created_at: at, event, label: { name }, actor: { login } });
+const run = (over = {}) => replay({ number: 789, body: MINE, comments: [], events: [], config, now: Date.parse(T(13)), ...over });
+const ok = [{ id: 1, name: 'tests', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }];
+const facts = (over = {}) => ({
+  repo: 'BigSimmo/agent-estate', files: ['docs/readme.md'], comments: [], events: [], reviews: [], checkRuns: ok, statuses: [], unresolved: 0,
+  config, reviewConfig, now: Date.parse(T(13)), ...over,
+  pr: { number: 789, draft: false, mergeable: true, body: MINE, user: { login: 'BigSimmo', type: 'User' }, head: { sha: HEAD }, labels: [], ...over.pr },
+});
+
+test('22 Dec case: a hold label taken off by hand still blocks and comes back', () => {
+  const events = [label(T(10), 'josh-merge'), label(T(12), 'josh-merge', 'unlabeled')];
+  const r = decide(facts({ events }));
+  assert.equal(r.status.state, 'failure');
+  assert.match(r.status.description, /removed by hand; still held/);
+  assert.ok(r.labels.includes('needs-josh'));
+  assert.ok(!r.labels.includes(STATES.ready));
+});
+
+test('a hold label removed before go-live stays lifted', () => {
+  const early = { ...config, since: T(12, 30) };
+  assert.equal(run({ events: [label(T(10), 'hold'), label(T(12), 'hold', 'unlabeled')], config: early }).joshHolds.size, 0);
+});
+
+test('deleting the hold comment does not lift the hold', () => {
+  const mirrored = label(T(9, 1), 'hold', 'labeled', 'github-actions[bot]');
+  assert.equal(run({ events: [mirrored] }).joshHolds.size, 1);
+  const hold = say(T(9), 'HOLD: codex | waiting');
+  assert.equal(run({ events: [mirrored], comments: [hold, say(T(10), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
+  assert.equal(run({ events: [label(T(9, 3), 'hold', 'labeled', 'github-actions[bot]')], comments: [hold, say(T(9, 2), 'UNHOLD: codex | done')] }).joshHolds.size, 0);
+});
+
+test('an agent lifts only its own hold', () => {
+  const hold = say(T(9), 'HOLD: codex | waiting for the restart');
+  assert.equal(run({ comments: [hold, say(T(10), 'UNHOLD: grokbot | looks fine')] }).agentHolds.size, 1);
+  assert.equal(run({ comments: [hold, say(T(10), 'UNHOLD: codex | restarted')] }).agentHolds.size, 0);
+});
+
+test('an UNHOLD never lifts a hand-set label or a NEEDS-JOSH', () => {
+  const comments = [say(T(9), 'NEEDS-JOSH: codex | ok to go live?'), say(T(10), 'UNHOLD: codex | done')];
+  assert.equal(run({ comments, events: [label(T(8), 'hold')] }).joshHolds.size, 2);
+});
+
+test("Josh's words lift a hold only for the PR they name", () => {
+  const events = [label(T(8), 'hold')];
+  const yes = (words) => run({ events, comments: [say(T(9), `JOSH-OK: codex\nJOSH-WORDS: "${words}" (22 Dec 17:05 AWST)`)] }).joshHolds.size;
+  assert.equal(yes('yes, merge ai-rules 789'), 0);
+  assert.equal(yes('yes, merge 7891'), 1);
+  assert.equal(yes('merge everything'), 1);
+  assert.equal(run({ events, comments: [say(T(9), 'JOSH-OK: codex')] }).joshHolds.size, 1);
+});
+
+test('a new hold after his yes holds again', () => {
+  const comments = [say(T(9), 'JOSH-OK: codex\nJOSH-WORDS: "merge 789" (17:00 AWST)'), say(T(10), 'HOLD: hermes | found a fault')];
+  assert.equal(run({ comments }).agentHolds.size, 1);
+});
+
+test('first claim wins, and the same agent name in the other project cannot release it', () => {
+  const comments = [say(T(10), 'CLAIM: claude | project: AI System'), say(T(10, 1), 'CLAIM: codex | project: AI System'), say(T(10, 2), 'RELEASE: claude | project: PR takeover')];
+  assert.equal(run({ comments, now: Date.parse(T(11)) }).claim.agent, 'claude');
+});
+
+test('ownership: by project link, otherwise the other project, and only the owner can claim', () => {
+  const claim = say(T(11), 'CLAIM: claude | project: ai system');
+  assert.equal(run({ comments: [claim] }).claim.agent, 'claude');
+  assert.equal(run({ body: 'AUTHOR-AGENT: codex' }).owner, 'PR takeover');
+  assert.equal(run({ body: '', comments: [claim] }).claim, null);
+  const handed = run({ comments: [claim, say(T(12), 'OWNER: claude | project: pr takeover')] });
+  assert.deepEqual([handed.owner, handed.claim], ['PR takeover', null]);
+});
+
+test('claims lapse, renew and are capped', () => {
+  const claim = say(T(1), 'CLAIM: codex | project: AI System');
+  assert.ok(run({ comments: [claim], now: Date.parse(T(4, 59)) }).claim);
+  assert.equal(run({ comments: [claim], now: Date.parse(T(5)) }).claim, null);
+  assert.ok(run({ comments: [claim, say(T(4), 'CLAIM: codex | project: AI System')], now: Date.parse(T(7)) }).claim);
+  assert.equal(run({ comments: [say(T(0), 'CLAIM: codex | project: AI System | hours: 99')], now: Date.parse(T(12)) }).claim, null);
+  assert.equal(run({ comments: [claim, say(T(6), 'CLAIM: hermes | project: AI System')], now: Date.parse(T(7)) }).claim.agent, 'hermes');
+});
+
+test('a claimed PR shows who is on it and cannot merge', () => {
+  const r = decide(facts({ comments: [say(T(12), 'CLAIM: codex | project: AI System')] }));
+  assert.deepEqual(r.labels, [OWN, 'working: codex']);
+  assert.equal(r.status.state, 'failure');
+  assert.match(r.status.description, /codex \(AI System\).*00:00 AWST/);
+});
+
+test('commands from strangers, quotes and code blocks do nothing', () => {
+  assert.equal(commandsIn(say(T(9), 'HOLD: x | y', { author_association: 'NONE' }), 1).length, 0);
+  assert.equal(commandsIn(say(T(9), '> HOLD: x | y\n```\nHOLD: x | y\n```\nplease HOLD: x | y'), 1).length, 0);
+  assert.equal(commandsIn(say(T(9), 'HOLD: x | y', { author_association: 'NONE', user: { login: 'bigsimmo-agents[bot]', type: 'Bot' } }), 1).length, 1);
+});
+
+test('each state', () => {
+  const only = (over) => decide(facts(over)).labels.filter((l) => l !== OWN);
+  assert.deepEqual(only({}), [STATES.ready]);
+  assert.deepEqual(only({ pr: { draft: true } }), [STATES.work]);
+  assert.deepEqual(only({ pr: { mergeable: false } }), [STATES.work]);
+  assert.deepEqual(only({ unresolved: 1 }), [STATES.work]);
+  assert.deepEqual(only({ checkRuns: [{ ...ok[0], conclusion: 'failure' }] }), [STATES.work]);
+  assert.deepEqual(only({ checkRuns: [{ ...ok[0], status: 'in_progress', conclusion: null }] }), [STATES.checks]);
+  assert.deepEqual(only({ checkRuns: [] }), [STATES.checks]);
+  assert.deepEqual(only({ unresolved: null }), [STATES.checks]);
+  assert.deepEqual(only({ files: ['vm/services/paperclip-phi.mjs'] }), [STATES.review]);
+  assert.deepEqual(only({ statuses: [{ context: 'guard-review', state: 'failure' }] }), [STATES.review]);
+  assert.deepEqual(only({ comments: [say(T(9), `REVIEW: CHANGES ${HEAD}\nREVIEWER: hermes`)] }), [STATES.work]);
+  assert.deepEqual(only({ files: ['vm/services/paperclip-phi.mjs'], comments: [say(T(9), `REVIEW: APPROVE ${HEAD}\nREVIEWER: hermes`)] }), [STATES.ready]);
+});
+
+test('a PsychSift database change waits for Josh but he can still press Merge', () => {
+  const r = decide(facts({ repo: 'BigSimmo/PsychSift', files: ['supabase/migrations/1.sql'] }));
+  assert.deepEqual(r.labels, [OWN, 'needs-josh']);
+  assert.equal(r.status.state, 'success');
+  const again = decide(facts({ repo: 'BigSimmo/PsychSift', files: ['supabase/migrations/1.sql'], events: [label(T(9), 'needs-josh', 'labeled', 'github-actions[bot]')] }));
+  assert.equal(again.status.state, 'success');
+});
+
+test('a re-run replaces the older failed check, and its own check is ignored', () => {
+  assert.equal(checksState([{ ...ok[0], conclusion: 'failure' }, { ...ok[0], id: 2 }], []), 'passed');
+  assert.equal(checksState([...ok, { id: 3, name: 'pr-gate / pr-gate', status: 'in_progress' }], []), 'passed');
+});
+
+test('labels it does not own are left alone', () => {
+  assert.deepEqual(labelChanges(['bug', 'hold', 'working: codex'], [STATES.ready]), { add: [STATES.ready], remove: ['hold', 'working: codex'] });
+  assert.deepEqual(labelChanges(['josh-merge'], ['needs-josh']), { add: ['needs-josh'], remove: [] });
+});
+
+function fakeApi(over = {}) {
+  const writes = [];
+  const pr = facts({ pr: { labels: [{ name: 'bug' }] } }).pr;
+  return {
+    writes,
+    call: async (method, path, _t, body) => {
+      if (method !== 'GET') { writes.push([method, path, body]); if (over.fail?.test(path)) throw new Error('boom'); return {}; }
+      if (path.includes('/check-runs')) return { total_count: 1, check_runs: ok };
+      if (path.includes('/status')) return { statuses: [] };
+      return pr;
+    },
+    paged: async (path) => (path.includes('/files') ? [{ filename: 'docs/a.md' }] : []),
+    unresolvedThreads: async () => 0,
+  };
+}
+const go = (api, mode) => processPr({ repo: 'o/r', number: 789, token: 't', api, config, reviewConfig, mode, now: Date.parse(T(13)) });
+
+test('report mode writes nothing', async () => {
+  const api = fakeApi();
+  assert.deepEqual((await go(api, 'report')).labels, [OWN, STATES.ready]);
+  assert.equal(api.writes.length, 0);
+});
+
+test('on mode sets the status before the labels, and goes red if labelling fails', async () => {
+  const api = fakeApi();
+  await go(api, 'on');
+  assert.match(api.writes[0][1], /statuses/);
+  assert.equal(api.writes[0][2].state, 'success');
+  assert.deepEqual(api.writes.at(-1)[2], { labels: [OWN, STATES.ready] });
+  const broken = fakeApi({ fail: /issues/ });
+  await assert.rejects(go(broken, 'on'));
+  assert.equal(broken.writes.at(-1)[2].state, 'failure');
+});
