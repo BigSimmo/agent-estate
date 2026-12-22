@@ -299,3 +299,45 @@ test('Item 17c: generation-mismatched and unresolved indirect references are ref
   assert.equal(biRes.ok, false);
   assert.ok(biRes.reasons.includes('pdf_malformed'), JSON.stringify(biRes));
 });
+
+test('Item 17c: faithful WinAnsi/MacRoman decoding catches encoded patient names; missing/unmapped encoding fails closed', () => {
+  // MacRoman byte 0x8E decodes faithfully to 'é' (distinct from Latin-1 'Ž'); verify UMRN+name still blocks.
+  const macPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Patient: Ren\x8e Test UMRN: Z9999999) Tj ET')],
+  ]);
+  const macRes = scanPdf(macPdf);
+  assert.equal(macRes.ok, false);
+  assert.equal(macRes.error, 'phi_blocked', JSON.stringify(macRes));
+
+  // WinAnsi non-ASCII clean note (0xE9 = 'é', 0x96 = '–') passes cleanly.
+  const winClean = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Caf\xe9 rota \x96 weekly summary) Tj ET')],
+  ]);
+  assert.equal(scanPdf(winClean).ok, true);
+
+  // Undefined WinAnsi byte (0x81) and unencoded high byte in StandardEncoding fail closed.
+  const undefWin = buildTextPdf(['Bad byte \x81 here']);
+  assert.equal(scanPdf(undefWin).ok, false);
+  assert.ok(scanPdf(undefWin).reasons.includes('pdf_custom_font_encoding'));
+
+  const stdHigh = buildTextPdf(['High byte \xe9'], {
+    fontDict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /StandardEncoding >>',
+  });
+  assert.equal(scanPdf(stdHigh).ok, false);
+  assert.ok(scanPdf(stdHigh).reasons.includes('pdf_custom_font_encoding'));
+
+  // Missing /Encoding fails closed (font's implicit built-in encoding is not guaranteed).
+  const noEnc = buildTextPdf(['Clean text'], {
+    fontDict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  });
+  assert.equal(scanPdf(noEnc).ok, false);
+  assert.ok(scanPdf(noEnc).reasons.includes('pdf_custom_font_encoding'));
+});

@@ -17,6 +17,29 @@ export const DEFAULT_PDF_LIMITS = Object.freeze({
 const ALLOWED_SIMPLE_FONT_SUBTYPES = new Set(['Type1', 'TrueType']);
 const ALLOWED_FONT_ENCODINGS = new Set(['WinAnsiEncoding', 'MacRomanEncoding', 'StandardEncoding']);
 const DISALLOWED_BASE_FONTS = new Set(['Symbol', 'ZapfDingbats']);
+// Exact PDF Annex D / Python cp1252 and mac_roman (excluding undefined 0x81,0x8D,0x8F,0x90,0x9D and MacRoman 0xF0) maps.
+const WINANSI_HIGH_MAP = {"128":"\u20ac","130":"\u201a","131":"\u0192","132":"\u201e","133":"\u2026","134":"\u2020","135":"\u2021","136":"\u02c6","137":"\u2030","138":"\u0160","139":"\u2039","140":"\u0152","142":"\u017d","145":"\u2018","146":"\u2019","147":"\u201c","148":"\u201d","149":"\u2022","150":"\u2013","151":"\u2014","152":"\u02dc","153":"\u2122","154":"\u0161","155":"\u203a","156":"\u0153","158":"\u017e","159":"\u0178","160":"\u00a0","161":"\u00a1","162":"\u00a2","163":"\u00a3","164":"\u00a4","165":"\u00a5","166":"\u00a6","167":"\u00a7","168":"\u00a8","169":"\u00a9","170":"\u00aa","171":"\u00ab","172":"\u00ac","173":"\u00ad","174":"\u00ae","175":"\u00af","176":"\u00b0","177":"\u00b1","178":"\u00b2","179":"\u00b3","180":"\u00b4","181":"\u00b5","182":"\u00b6","183":"\u00b7","184":"\u00b8","185":"\u00b9","186":"\u00ba","187":"\u00bb","188":"\u00bc","189":"\u00bd","190":"\u00be","191":"\u00bf","192":"\u00c0","193":"\u00c1","194":"\u00c2","195":"\u00c3","196":"\u00c4","197":"\u00c5","198":"\u00c6","199":"\u00c7","200":"\u00c8","201":"\u00c9","202":"\u00ca","203":"\u00cb","204":"\u00cc","205":"\u00cd","206":"\u00ce","207":"\u00cf","208":"\u00d0","209":"\u00d1","210":"\u00d2","211":"\u00d3","212":"\u00d4","213":"\u00d5","214":"\u00d6","215":"\u00d7","216":"\u00d8","217":"\u00d9","218":"\u00da","219":"\u00db","220":"\u00dc","221":"\u00dd","222":"\u00de","223":"\u00df","224":"\u00e0","225":"\u00e1","226":"\u00e2","227":"\u00e3","228":"\u00e4","229":"\u00e5","230":"\u00e6","231":"\u00e7","232":"\u00e8","233":"\u00e9","234":"\u00ea","235":"\u00eb","236":"\u00ec","237":"\u00ed","238":"\u00ee","239":"\u00ef","240":"\u00f0","241":"\u00f1","242":"\u00f2","243":"\u00f3","244":"\u00f4","245":"\u00f5","246":"\u00f6","247":"\u00f7","248":"\u00f8","249":"\u00f9","250":"\u00fa","251":"\u00fb","252":"\u00fc","253":"\u00fd","254":"\u00fe","255":"\u00ff"};
+const MACROMAN_HIGH_MAP = {"128":"\u00c4","129":"\u00c5","130":"\u00c7","131":"\u00c9","132":"\u00d1","133":"\u00d6","134":"\u00dc","135":"\u00e1","136":"\u00e0","137":"\u00e2","138":"\u00e4","139":"\u00e3","140":"\u00e5","141":"\u00e7","142":"\u00e9","143":"\u00e8","144":"\u00ea","145":"\u00eb","146":"\u00ed","147":"\u00ec","148":"\u00ee","149":"\u00ef","150":"\u00f1","151":"\u00f3","152":"\u00f2","153":"\u00f4","154":"\u00f6","155":"\u00f5","156":"\u00fa","157":"\u00f9","158":"\u00fb","159":"\u00fc","160":"\u2020","161":"\u00b0","162":"\u00a2","163":"\u00a3","164":"\u00a7","165":"\u2022","166":"\u00b6","167":"\u00df","168":"\u00ae","169":"\u00a9","170":"\u2122","171":"\u00b4","172":"\u00a8","173":"\u2260","174":"\u00c6","175":"\u00d8","176":"\u221e","177":"\u00b1","178":"\u2264","179":"\u2265","180":"\u00a5","181":"\u00b5","182":"\u2202","183":"\u2211","184":"\u220f","185":"\u03c0","186":"\u222b","187":"\u00aa","188":"\u00ba","189":"\u03a9","190":"\u00e6","191":"\u00f8","192":"\u00bf","193":"\u00a1","194":"\u00ac","195":"\u221a","196":"\u0192","197":"\u2248","198":"\u2206","199":"\u00ab","200":"\u00bb","201":"\u2026","202":"\u00a0","203":"\u00c0","204":"\u00c3","205":"\u00d5","206":"\u0152","207":"\u0153","208":"\u2013","209":"\u2014","210":"\u201c","211":"\u201d","212":"\u2018","213":"\u2019","214":"\u00f7","215":"\u25ca","216":"\u00ff","217":"\u0178","218":"\u2044","219":"\u20ac","220":"\u2039","221":"\u203a","222":"\ufb01","223":"\ufb02","224":"\u2021","225":"\u00b7","226":"\u201a","227":"\u201e","228":"\u2030","229":"\u00c2","230":"\u00ca","231":"\u00c1","232":"\u00cb","233":"\u00c8","234":"\u00cd","235":"\u00ce","236":"\u00cf","237":"\u00cc","238":"\u00d3","239":"\u00d4","241":"\u00d2","242":"\u00da","243":"\u00db","244":"\u00d9","245":"\u0131","246":"\u02c6","247":"\u02dc","248":"\u00af","249":"\u02d8","250":"\u02d9","251":"\u02da","252":"\u00b8","253":"\u02dd","254":"\u02db","255":"\u02c7"};
+
+function decodePageString(bytes, encodingName) {
+  if (!encodingName || !ALLOWED_FONT_ENCODINGS.has(encodingName)) return { ok: false, text: '' };
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    if (b === 0x09 || b === 0x0a || b === 0x0d || (b >= 0x20 && b <= 0x7e)) {
+      if (encodingName === 'StandardEncoding' && b === 0x27) out += '\u2019';
+      else if (encodingName === 'StandardEncoding' && b === 0x60) out += '\u2018';
+      else out += String.fromCharCode(b);
+      continue;
+    }
+    if (b >= 0x80) {
+      if (encodingName === 'WinAnsiEncoding' && WINANSI_HIGH_MAP[b]) { out += WINANSI_HIGH_MAP[b]; continue; }
+      if (encodingName === 'MacRomanEncoding' && MACROMAN_HIGH_MAP[b]) { out += MACROMAN_HIGH_MAP[b]; continue; }
+    }
+    return { ok: false, text: '' };
+  }
+  return { ok: true, text: out };
+}
 const ATTACHMENT_NAMES = new Set(['EmbeddedFiles', 'Filespec', 'AF', 'EF']);
 const FORM_NAMES = new Set(['AcroForm', 'XFA']);
 const ACTIVE_NAMES = new Set([
@@ -59,11 +82,12 @@ function decodePdfNameToken(rawName) {
 }
 
 class PdfReader {
-  constructor(raw, pos, checkTime, maxDepth) {
+  constructor(raw, pos, checkTime, maxDepth, { rawBytes = false } = {}) {
     this.raw = raw;
     this.pos = pos;
     this.checkTime = checkTime;
     this.maxDepth = maxDepth;
+    this.rawBytes = rawBytes;
   }
 
   skipWs() {
@@ -106,7 +130,10 @@ class PdfReader {
     }
     if (depth !== 0) throw new PdfLimitError('pdf_malformed');
     const inner = this.raw.slice(start, this.pos - 1);
-    return { type: 'string', value: decodePdfTextBytes(Buffer.from(unescapePdfLiteral(inner), 'latin1')) };
+    const buf = Buffer.from(unescapePdfLiteral(inner), 'latin1');
+    return this.rawBytes
+      ? { type: 'string', value: buf.toString('latin1'), rawBytes: buf }
+      : { type: 'string', value: decodePdfTextBytes(buf) };
   }
 
   readHexString() {
@@ -117,7 +144,10 @@ class PdfReader {
     if (!/^[0-9a-fA-F]*$/.test(hex)) throw new PdfLimitError('pdf_malformed');
     this.pos = close + 1;
     const even = hex.length % 2 ? `${hex}0` : hex;
-    return { type: 'string', value: decodePdfTextBytes(Buffer.from(even, 'hex')) };
+    const buf = Buffer.from(even, 'hex');
+    return this.rawBytes
+      ? { type: 'string', value: buf.toString('latin1'), rawBytes: buf }
+      : { type: 'string', value: decodePdfTextBytes(buf) };
   }
 
   readName() {
@@ -233,13 +263,21 @@ function collectNodeFlags(node, flags, checkTime) {
   for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
 }
 
-function extractPageContentText(streamText, checkTime) {
-  const reader = new PdfReader(streamText, 0, checkTime, 8);
+function extractPageContentText(streamText, pageFontEncodings, checkTime) {
+  const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true });
   const stack = [];
   const pieces = [];
+  let activeEncoding = null;
   let hasInlineImage = false;
   let hasDoOperator = false;
   let hasMalformed = false;
+  let hasUnsupportedEncoding = false;
+  const decodeArg = (node) => {
+    const bytes = node.rawBytes ?? Buffer.from(node.value || '', 'latin1');
+    const decoded = decodePageString(bytes, activeEncoding);
+    if (!decoded.ok) { hasUnsupportedEncoding = true; return ''; }
+    return decoded.text;
+  };
   try {
     while (true) {
       checkTime();
@@ -254,16 +292,24 @@ function extractPageContentText(streamText, checkTime) {
       const op = val.value;
       if (op === 'BI') { hasInlineImage = true; break; }
       if (op === 'Do') { hasDoOperator = true; stack.length = 0; continue; }
+      if (op === 'Tf') {
+        const fontNode = stack.length >= 2 ? stack[stack.length - 2] : null;
+        const enc = fontNode?.type === 'name' ? (pageFontEncodings.get(fontNode.value) ?? null) : null;
+        activeEncoding = enc;
+        if (!enc) hasUnsupportedEncoding = true;
+        stack.length = 0;
+        continue;
+      }
       if (op === 'Tj' || op === "'" || op === '"') {
         const arg = stack.pop();
-        if (arg?.type === 'string') pieces.push(arg.value);
+        if (arg?.type === 'string') pieces.push(decodeArg(arg));
         stack.length = 0;
       } else if (op === 'TJ') {
         const arg = stack.pop();
         if (arg?.type === 'array') {
           let word = '';
           for (const item of arg.items) {
-            if (item.type === 'string') word += item.value;
+            if (item.type === 'string') word += decodeArg(item);
             else if (item.type === 'number' && item.value < -150) word += ' ';
           }
           pieces.push(word);
@@ -277,7 +323,7 @@ function extractPageContentText(streamText, checkTime) {
     if (err instanceof PdfLimitError && err.code === 'pdf_parse_timeout') throw err;
     hasMalformed = true;
   }
-  return { pieces, hasInlineImage, hasDoOperator, hasMalformed };
+  return { pieces, hasInlineImage, hasDoOperator, hasMalformed, hasUnsupportedEncoding };
 }
 
 export function scanPdfDocument(buf, userLimits = {}) {
@@ -479,22 +525,25 @@ export function scanPdfDocument(buf, userLimits = {}) {
 
     const validateFont = (fontNode) => {
       const fd = resolveRef(fontNode);
-      if (!fd || fd.type !== 'dict') { flags.add('pdf_glyph_encoded_fonts'); return; }
+      if (!fd || fd.type !== 'dict') { flags.add('pdf_glyph_encoded_fonts'); return null; }
       const sub = resolveRef(fd.entries.get('Subtype'));
       if (!sub || sub.type !== 'name' || !ALLOWED_SIMPLE_FONT_SUBTYPES.has(sub.value)) {
         flags.add('pdf_glyph_encoded_fonts');
+        return null;
       }
       const base = resolveRef(fd.entries.get('BaseFont'));
       if (base?.type === 'name' && DISALLOWED_BASE_FONTS.has(base.value)) {
         flags.add('pdf_glyph_encoded_fonts');
+        return null;
       }
-      if (fd.entries.has('ToUnicode')) flags.add('pdf_custom_font_encoding');
-      if (fd.entries.has('Encoding')) {
-        const enc = resolveRef(fd.entries.get('Encoding'));
-        if (!enc || enc.type !== 'name' || !ALLOWED_FONT_ENCODINGS.has(enc.value)) {
-          flags.add('pdf_custom_font_encoding');
-        }
+      if (fd.entries.has('ToUnicode')) { flags.add('pdf_custom_font_encoding'); return null; }
+      if (!fd.entries.has('Encoding')) { flags.add('pdf_custom_font_encoding'); return null; }
+      const enc = resolveRef(fd.entries.get('Encoding'));
+      if (!enc || enc.type !== 'name' || !ALLOWED_FONT_ENCODINGS.has(enc.value)) {
+        flags.add('pdf_custom_font_encoding');
+        return null;
       }
+      return enc.value;
     };
 
     for (const obj of objects.values()) {
@@ -570,10 +619,17 @@ export function scanPdfDocument(buf, userLimits = {}) {
             else flags.add('pdf_unread_xobject');
           }
         }
+        const pageFontEncodings = new Map();
         const fonts = resolveRef(page.resources.entries.get('Font'));
         if (fonts && fonts.type === 'dict') {
-          for (const fRef of fonts.entries.values()) validateFont(fRef);
+          for (const [fName, fRef] of fonts.entries.entries()) {
+            const encName = validateFont(fRef);
+            if (encName) pageFontEncodings.set(fName, encName);
+          }
         }
+        page.fontEncodings = pageFontEncodings;
+      } else {
+        page.fontEncodings = new Map();
       }
 
       const contentsNode = page.node.entries.get('Contents');
@@ -590,10 +646,11 @@ export function scanPdfDocument(buf, userLimits = {}) {
         if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
-      const extracted = extractPageContentText(pageStreamParts.join('\n'), checkTime);
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fontEncodings, checkTime);
       if (extracted.hasInlineImage) flags.add('pdf_contains_images');
       if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
       if (extracted.hasMalformed) flags.add('pdf_malformed');
+      if (extracted.hasUnsupportedEncoding) flags.add('pdf_custom_font_encoding');
       const joinedNoSpace = extracted.pieces.join('');
       const joinedSpaced = extracted.pieces.join(' ');
       if (!joinedSpaced.trim()) flags.add('pdf_image_only_or_empty_page');
