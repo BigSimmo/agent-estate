@@ -53,6 +53,17 @@ jobs:
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
+      - name: Supermemory guards for Hermes and OpenClaw (made-up data, stand-in plugins)
+        shell: bash
+        run: |
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/645c498e7688fa66c276915b9db1ad0fa745a19e
+          export PATIENT_FILTER_DIR="$RUNNER_TEMP/patient-filter"
+          mkdir -p "$PATIENT_FILTER_DIR"
+          for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
+            curl --fail --silent --show-error --location "$source_url/$name" --output "$PATIENT_FILTER_DIR/$name"
+          done
+          python -B hermes/supermemory-guard/test_supermemory_guard.py
+          node --test openclaw/supermemory-guard/supermemory-guard.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
