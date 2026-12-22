@@ -78,6 +78,9 @@ export function inboxFallbackBudget(remainingMs) {
   const available = remainingMs - REPORT_RESERVE_MS;
   return available >= 90_000 ? Math.min(445_000, available) : 0;
 }
+// The process that made a reservation is gone well before this: its whole budget is CLOUD_WRAPPER_TIMEOUT_MS. An older
+// reservation is a send whose result was never settled (JOSA-1759, where Paperclip refused the finished result).
+export const STALE_RESERVATION_MS = 20 * 60_000;
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
 
@@ -807,10 +810,30 @@ export async function runHermesCloud() {
     process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
     process.exit(1);
   };
+  // Failing here makes Paperclip's recovery start the task again, and every start ends the same way. Once no sender can
+  // still be alive, block the task and say why, so it stops until someone looks. The reservation stays, so nothing is
+  // sent twice. A reviewer's or a mention's wake does not own the status, so those still only park.
+  const parkOccupied = async () => {
+    if (!reviewWake && !isMentionWakeReason(brief.wakeReason) && journal.ageMs() >= STALE_RESERVATION_MS) {
+      const blocked = await reportRunResult(brief.issue,
+        "[hermes-cloud] Not sent again: an earlier send of this task to Hermes Cloud has no recorded result. It may have " +
+        "finished, so check Hermes Cloud and this server's refused results for its answer.",
+        "blocked", {
+          wakeReason: brief.wakeReason, suppressFallbackComment: true,
+          unblockAction: "Find the earlier Hermes Cloud run and record its result. Clear this task's dispatch reservation " +
+            "only if the work must be sent again.",
+        });
+      if (blocked) {
+        process.stderr.write("[run-hermes-cloud] Unsettled earlier dispatch; task blocked instead of retried.\n");
+        process.exit(0);
+      }
+    }
+    park();
+  };
   try {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
-      if (journal.occupied()) park();
+      if (journal.occupied()) await parkOccupied();
       guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
       await stopAtGuardCap();
     }

@@ -1025,7 +1025,7 @@ function runWriteTimeoutMs(env = process.env) {
   return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 120_000) : RUN_WRITE_TIMEOUT_MS;
 }
 
-export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false, signal } = {}) {
+export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false, signal, readTimeoutMs = 12_000 } = {}) {
   const base = normalizedApiBase();
   const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
   const runId = process.env.PAPERCLIP_RUN_ID?.trim();
@@ -1055,7 +1055,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         method: normalizedMethod,
         headers,
         bodyText,
-        timeoutMs: includeRunId && normalizedMethod !== "GET" ? runWriteTimeoutMs() : 12_000,
+        timeoutMs: includeRunId && normalizedMethod !== "GET" ? runWriteTimeoutMs() : readTimeoutMs,
         signal,
       });
       let parsed = null;
@@ -1587,11 +1587,19 @@ function isPendingHumanInteraction(item) {
   );
 }
 
+// Reads made while reporting a finished run. On 22 Dec 2026 a busy Paperclip took 8 to 24 s to answer a task read, so the
+// usual 12 s limit gave up and a finished review was never written (JOSA-1759). Losing a result costs more than waiting.
+function reportReadTimeoutMs(env = process.env) {
+  const ms = Number(env.PAPERCLIP_REPORT_READ_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 60_000) : 30_000;
+}
+const reportRead = (route) => paperclipFetch(route, { readTimeoutMs: reportReadTimeoutMs() });
+
 async function hasPendingHumanReview(issueId) {
   const encoded = encodeURIComponent(issueId);
   const [interactionsRes, approvalsRes] = await Promise.all([
-    paperclipFetch(`/issues/${encoded}/interactions`),
-    paperclipFetch(`/issues/${encoded}/approvals`),
+    reportRead(`/issues/${encoded}/interactions`),
+    reportRead(`/issues/${encoded}/approvals`),
   ]);
   if ([interactionsRes, approvalsRes].some(({ ok, status, body }) =>
     ok ? !Array.isArray(body) : status !== 404)) {
@@ -1686,7 +1694,7 @@ function isResultFromRun(comment, agentId, runId) {
 async function findCurrentRunProof(route, issue) {
   const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
   const runId = process.env.PAPERCLIP_RUN_ID?.trim();
-  const result = await paperclipFetch(`${route}/comments?order=desc&limit=5`);
+  const result = await reportRead(`${route}/comments?order=desc&limit=5`);
   if (!result.ok || !Array.isArray(result.body)) return undefined;
   for (const comment of result.body) {
     if (!isResultFromRun(comment, agentId, runId)) continue;
@@ -1718,14 +1726,14 @@ function blockerIds(issue) {
 async function dependencyHold(route, issue, ids) {
   // Paperclip has no GET /issues/:id/children (404 on 2026.1207.0). List the open children through the company,
   // the same query the guard proxy uses. Only open ones are asked for, so a page limit cannot hide one.
-  const result = issue.companyId ? await paperclipFetch(`/companies/${encodeURIComponent(issue.companyId)}/issues` +
+  const result = issue.companyId ? await reportRead(`/companies/${encodeURIComponent(issue.companyId)}/issues` +
     `?view=rows&parentIds=${encodeURIComponent(issue.id)}&status=backlog,todo,in_progress,in_review,blocked`) : { ok: false };
   const children = result.body;
   if (!result.ok || !Array.isArray(children)) return "Could not verify all child issues.";
   // The query asks for open children only, so any row at all (even one shown as closed or malformed) holds the close.
   if (children.length) return "A child issue is outstanding or unverified.";
   if (!ids) return "Could not verify the blocker list.";
-  const blockers = await Promise.all(ids.map((id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`)));
+  const blockers = await Promise.all(ids.map((id) => reportRead(`/issues/${encodeURIComponent(id)}`)));
   if (blockers.some(({ ok, body: item }, i) => !ok || item?.id !== ids[i] || item.companyId !== issue.companyId ||
       !closedDependency(item))) return "A blocker is outstanding or unverified.";
   return null;
@@ -1794,7 +1802,7 @@ export function humanStatusHold(activity, runStartedAt = PROCESS_STARTED_AT) {
 }
 
 async function readHumanStatusHold(route, runStartedAt) {
-  const res = await paperclipFetch(`${route}/activity`);
+  const res = await reportRead(`${route}/activity`);
   // 401/403/404: this key cannot read the activity route; nothing to compare, and the guard proxy (which
   // reads activity with the board key) still refuses the write. Server or network errors fail closed below.
   if ([401, 403, 404].includes(res.status)) return null;
@@ -1808,7 +1816,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   const wakeReason = String(options?.wakeReason || issue?.wakeReason || process.env.PAPERCLIP_WAKE_REASON || "").trim();
   if (wakeReason === REVIEW_WAKE) return true;
   const route = `/issues/${encodeURIComponent(issue.id)}`;
-  const current = await paperclipFetch(route);
+  const current = await reportRead(route);
   if (!current.ok) {
     process.stderr.write(`[paperclip-wrapper] Could not read issue before reporting (HTTP ${current.status}).\n`);
     return false;
@@ -1830,7 +1838,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     if (!replyWake) {
       const runId = process.env.PAPERCLIP_RUN_ID?.trim();
       if (runId) {
-        const runRes = await paperclipFetch(`/heartbeat-runs/${encodeURIComponent(runId)}`);
+        const runRes = await reportRead(`/heartbeat-runs/${encodeURIComponent(runId)}`);
         if (runRes.ok && runRes.body && typeof runRes.body === "object") {
           const snap =
             runRes.body.contextSnapshot && typeof runRes.body.contextSnapshot === "object"
@@ -1860,7 +1868,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   // Recheck after the gate reads. The run-linked write is still arbitrated by
   // the server; this read is not a compare-and-swap.
   const stillOwns = async () => {
-    const latest = await paperclipFetch(route);
+    const latest = await reportRead(route);
     return latest.ok && latest.body?.id === issue.id && ownsActiveIssue(latest.body) &&
       !(latest.body.conversationAgentId && latest.body.conversationUserId) &&
       ["statusVersion", "executionRunId", "checkoutRunId"].every((key) => latest.body[key] === current.body[key])
@@ -1881,7 +1889,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const result = await paperclipFetch(route, { method: "PATCH", includeRunId: true, body });
     if (result.status !== 0) return result;
     const [latest, comments] = await Promise.all([
-      paperclipFetch(route), paperclipFetch(`${route}/comments?order=desc&limit=5`)]);
+      reportRead(route), reportRead(`${route}/comments?order=desc&limit=5`)]);
     const runId = process.env.PAPERCLIP_RUN_ID?.trim();
     const agentId = process.env.PAPERCLIP_AGENT_ID?.trim();
     const rows = Array.isArray(comments.body) ? comments.body : comments.body?.comments;
@@ -1995,7 +2003,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       if (doneRes.ok) {
         // Acknowledgement is not proof of the terminal transition or run-lock release.
         // Verify the board snapshot with the bounded GET policy; never write again here.
-        const failure = completionReadbackFailure(await paperclipFetch(route), current.body);
+        const failure = completionReadbackFailure(await reportRead(route), current.body);
         if (failure) process.stderr.write(`[paperclip-wrapper] Completion readback unverified: ${failure}.\n`);
         return failure === null;
       }

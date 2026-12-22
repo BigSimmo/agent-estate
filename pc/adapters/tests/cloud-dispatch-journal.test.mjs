@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -272,6 +272,52 @@ test("a refused status change still leaves the finished run on the task, and not
   assert.equal(f.comments.length, 1);
   assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
 });
+
+const ageReservation = (f, minutes) => {
+  const [name] = readdirSync(f.journal);
+  const then = new Date(Date.now() - minutes * 60_000);
+  utimesSync(join(f.journal, name), then, then);
+};
+
+test("an old unsettled reservation blocks the task once instead of failing every retry", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = true;
+  assert.equal((await f.start().result).code, 1);
+  f.rejectWrites = false;
+  f.writes.length = 0;
+  f.issue.executionRunId = "wake-2";
+  // A recent reservation may still have a live sender: park, write nothing.
+  assert.equal((await f.start().result).code, 1);
+  assert.deepEqual(f.writes, []);
+  ageReservation(f, 21);
+  f.issue.executionRunId = "wake-3";
+  const result = await f.start().result;
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
+  assert.match(f.writes[0].body.comment, /Not sent again/);
+  assert.equal(readdirSync(f.journal).length, 1, "the reservation stays");
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+});
+
+for (const [name, reason, reject] of [
+  ["a refused block", "issue_assigned", true],
+  ["a mention", "issue_comment_mentioned", false],
+]) {
+  test(`${name} on an old reservation still parks and sends nothing`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.rejectWrites = true;
+    assert.equal((await f.start().result).code, 1);
+    ageReservation(f, 21);
+    f.rejectWrites = reject;
+    f.writes.length = 0;
+    f.issue.executionRunId = "wake-2";
+    const result = await f.start(reason).result;
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /parked/);
+    assert.deepEqual(f.writes.map(({ method }) => method), reject ? ["PATCH"] : []);
+    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+  });
+}
 
 for (const [edit, change] of [
   ["made tracking-only", { description: "Tracking only, no automatic dispatch, retry or closure" }],
