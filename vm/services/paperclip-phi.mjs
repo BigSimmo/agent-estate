@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 // on import) if neither exists.
 const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
 const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
-const { checkObjectCoreContent, hasNamelikeWordBesideCommitId, isTechnicalCompound } = await import(
+const { checkObjectCoreContent } = await import(
   (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
 );
 if (typeof checkObjectCoreContent !== 'function') {
@@ -65,18 +65,6 @@ const NON_NAME_WORDS = new Set([
   'October', 'November', 'December', 'Form', 'Act', 'Review', 'Approved',
   'Status', 'Done', 'Todo', 'Backlog', 'Blocked', 'Urgent', 'Normal',
   'Clinical', 'Summary', 'Discharge', 'Referral', 'Triage', 'Note',
-]);
-
-// Software words. A capitalised pair is skipped only when both words are on this list ("Windows Search", "Access App") or
-// the pair is a Claude model name. One unknown word may be a name, so it still counts. The scan restarts at the second
-// word, so "Windows Search Jane Citizen" is still caught. Never add a word that is also a first name or surname.
-const PRODUCT_PAIR_RE = /^Claude (?:Code|Fable|Haiku|Opus|Sonnet)$/;
-const SOFTWARE_WORDS = new Set([
-  'Access', 'Added', 'Admin', 'Agent', 'App', 'Applied', 'Authored', 'Backup', 'Broker', 'Browser', 'Build', 'By', 'Changed',
-  'Cloudflare', 'Co', 'Commit', 'Config', 'Confirmed', 'Created',
-  'Dashboard', 'Database', 'Desktop', 'Deploy', 'Fixed', 'Folder', 'Installed', 'Installer', 'Menu', 'Merged', 'Notification',
-  'Opus', 'Plugin', 'Queue', 'Release', 'Remove', 'Removed', 'Restarted', 'Restore', 'Restored', 'Rollback', 'Scheduler', 'Script', 'Search', 'Server', 'Session', 'Settings', 'Startup',
-  'Sync', 'Task', 'Undo', 'Update', 'Updated', 'Verified', 'Watchdog', 'Windows', 'Workflow',
 ]);
 
 // --- Strict store_send patterns ---
@@ -228,7 +216,7 @@ export function stripUuidIds(text) {
 }
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 // A short git commit id (letter + 7 digits) is NOT exempted: it cannot be told apart from a real lowercase UMRN next to a
-// name, so it stays blocked (review of PR 112). Write commit ids with more than 8 characters or in a code field.
+// name, so it stays blocked near one (review of PR 112). See COMMIT_ID_NAME_CHARS for names further away.
 function hasUmrnSignal(text) {
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
@@ -251,17 +239,7 @@ const FILENAME_GENERIC_WORDS = new Set([
   'results', 'path', 'pathology', 'bloods', 'ecg', 'xray', 'ct', 'mri', 'v1', 'v2', 'v3', 'signed', 'updated',
   'new', 'old', 'attachment', 'file', 'image', 'page', 'pages', 'eform', 'email', 'msg', 'eml', 'html', 'xlsx', 'csv',
 ]);
-// Words from code, backup and release file names ("before_zt_app_d6628497.json", "phi-filter-a6729040-20261220").
-// A file name is skipped only when every word in it is generic or on this list, so "citizen_backup_a1234567" still counts.
-// Never add a word that is also a first name or surname.
-const FILENAME_TECH_WORDS = new Set([
-  'adapter', 'adapters', 'after', 'app', 'autonomy', 'backup', 'bak', 'before', 'branch', 'build', 'bundle', 'checkout', 'cloudflare', 'commit',
-  'config', 'deploy', 'filter', 'gateway', 'hash', 'hook', 'hooks', 'install', 'js', 'json', 'jsonl', 'log', 'logs',
-  'manifest', 'mcp', 'md', 'mjs', 'patch', 'phi', 'plan', 'proxy', 'ps', 'py', 'queue', 'release', 'restore', 'rollback',
-  'rules', 'script', 'server', 'sh', 'sha', 'sql', 'staged', 'swarm', 'sync', 'test', 'tests', 'tmp', 'toml', 'ts', 'undo',
-  'watchdog', 'yaml', 'yml', 'zip', 'zt',
-]);
-function hasFilenameNameSignal(text, technical) {
+function hasFilenameNameSignal(text, counts) {
   FILENAME_TOKEN_RE.lastIndex = 0;
   let m;
   while ((m = FILENAME_TOKEN_RE.exec(text)) !== null) {
@@ -273,50 +251,56 @@ function hasFilenameNameSignal(text, technical) {
       (p) => /^[A-Za-zÀ-ɏ']{2,24}$/.test(p) && !FILENAME_GENERIC_WORDS.has(p.toLowerCase())
         && !NON_NAME_WORDS.has(p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()),
     );
-    if (technical && words.every((p) => FILENAME_TECH_WORDS.has(p.toLowerCase()))) continue;
-    if (words.length >= 2) return true;
+    if (words.length >= 2 && counts(m.index, token.length)) return true;
   }
   return false;
 }
 
-// The technical-note exceptions apply only when every number in the text is shaped like a short commit id: a bare
-// lower-case a-f followed by 7 digits, with only ordinary technical words directly beside it. That is the shape the canonical filter already skips beside an unlabelled name
-// (josh, 19 Dec 2026 core filter). A labelled UMRN/MRN/URN, or a bare id starting with any other letter or a capital,
-// turns every exception off.
-function onlyCommitShapedIds(text) {
+// Git commit ids. A short commit id that is a-f followed by 7 digits ("d6628497") has the shape of a lower-case hospital
+// number. When every number in the text has that shape, a possible name counts only within COMMIT_ID_NAME_CHARS of one of
+// them, so a long technical note is not refused for two capitalised words elsewhere in it (josh, 22 Dec 2026). The whole
+// text still counts, as before, when any number is labelled UMRN/MRN/URN, is introduced as a number, record or id, stands
+// alone on a line or in a field, sits in a file name, starts with a capital or with any other letter.
+const COMMIT_ID_NAME_CHARS = 60;
+const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])/g;
+const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/;
+const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
+const INTRODUCED_ID_RE =
+  /\b(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier)\b[^A-Za-z0-9]{0,4}(?:(?:is|was)\s+)?[a-f]\d{7}(?![A-Za-z0-9])/i;
+const FILENAME_ID_RE = /[A-Za-z0-9][_.-][a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[_.-][A-Za-z0-9]/;
+// Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
+function commitIdStarts(text) {
+  const bare = stripUuidIds(text);
   LABELLED_UMRN_RE.lastIndex = 0;
-  if (LABELLED_UMRN_RE.test(text)) return false;
-  BARE_UMRN_RE.lastIndex = 0; // matchAll starts from lastIndex, and .test() above may have moved it
-  const bare = [...stripUuidIds(text).replace(JOSA_ID_RE, ' ').matchAll(BARE_UMRN_RE)];
-  return bare.every((m) => /[a-f]\d{7}$/.test(m[0]));
+  if (LABELLED_UMRN_RE.test(text) || OTHER_BARE_ID_RE.test(bare) || LONE_ID_RE.test(text)
+    || INTRODUCED_ID_RE.test(text) || FILENAME_ID_RE.test(bare)) return null;
+  return [...text.matchAll(COMMIT_ID_RE)].map((m) => m.index);
 }
-function hasNameSignal(text) {
-  const technical = onlyCommitShapedIds(text) && !hasNamelikeWordBesideCommitId(text);
+// `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.
+function hasNameSignal(text, commitIds = null) {
+  const counts = (index, length) => commitIds === null || commitIds.length === 0
+    || commitIds.some((at) => at - (index + length) <= COMMIT_ID_NAME_CHARS && index - (at + 8) <= COMMIT_ID_NAME_CHARS);
   LABELLED_NAME_RE.lastIndex = 0;
   for (const match of text.matchAll(LABELLED_NAME_RE)) {
-    if (technical && isTechnicalCompound(text, match[0], match.index)) continue;
+    if (!counts(match.index, match[0].length)) continue;
     RE_TOOL_LIST_HEADING_RE.lastIndex = match.index;
     if (!RE_TOOL_LIST_HEADING_RE.test(text)) return 'labelled_name';
   }
 
   TITLED_NAME_RE.lastIndex = 0;
-  if (TITLED_NAME_RE.test(text)) return 'titled_name';
+  for (const match of text.matchAll(TITLED_NAME_RE)) if (counts(match.index, match[0].length)) return 'titled_name';
 
   SURNAME_FIRST_RE.lastIndex = 0;
-  if (SURNAME_FIRST_RE.test(text)) return 'surname_first_name';
+  for (const match of text.matchAll(SURNAME_FIRST_RE)) if (counts(match.index, match[0].length)) return 'surname_first_name';
 
-  if (hasFilenameNameSignal(text, technical)) return 'filename_name_pair';
+  if (hasFilenameNameSignal(text, counts)) return 'filename_name_pair';
 
   UNLABELLED_PAIR_RE.lastIndex = 0;
   let m;
   while ((m = UNLABELLED_PAIR_RE.exec(text)) !== null) {
     const first = m[1];
     const second = m[2];
-    if (technical && ((SOFTWARE_WORDS.has(first) && SOFTWARE_WORDS.has(second)) || PRODUCT_PAIR_RE.test(`${first} ${second}`))) {
-      UNLABELLED_PAIR_RE.lastIndex = m.index + m[0].length - second.length - 1;
-      continue;
-    }
-    if (!NON_NAME_WORDS.has(first) && !NON_NAME_WORDS.has(second)) {
+    if (!NON_NAME_WORDS.has(first) && !NON_NAME_WORDS.has(second) && counts(m.index, m[0].length)) {
       return 'unlabelled_name_pair';
     }
   }
@@ -350,7 +334,7 @@ export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreCon
   );
   const hasText = Boolean(joined.trim());
   const umrn = hasText && hasUmrnSignal(joined);
-  const nameKind = hasText ? hasNameSignal(joined) : null;
+  const nameKind = hasText ? hasNameSignal(joined, commitIdStarts(joined)) : null;
   const localBlocked = Boolean(umrn && nameKind);
 
   if (localBlocked || canonicalBlocked) {

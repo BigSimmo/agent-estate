@@ -167,74 +167,6 @@ test('a short commit id next to a name is never exempted (it may be a real UMRN)
   }
 });
 
-test('technical notes with hyphenated words or code file names beside a commit id are not a patient match', () => {
-  for (const text of [
-    'Broker a2141658 approved the edit; please re-add file permissions afterwards.',
-    'Installed a6729040. Next: re-run the queue watchdog, then re-check scheduled alerts.',
-    'Re-installing the watchdog after commit d5475172 fixed the lock.',
-    'The patient-number filter adapters at a6729040 are live.',
-    'a2141658 (fd4203c8): restore DODownloadMode; re-add file:///D:/ via ISearchCrawlScopeManager and restart',
-    'Re-run job d1234567 after the lock clears.',
-    'Build b1234567 moves client-side rendering checks into the worker.',
-    'Saved before_zt_app_d6628497.json so the change can be undone.',
-    'Backup folder phi-filter-a6729040-20261220 is on the server.',
-    { note: 're-verified both hashes', reference: 'c1234567' },
-    'Restarted Windows Search and the Queue Watchdog after broker a2141658 approved it.',
-    'Access App d6628497 now returns 404. Co-Authored-By: Claude Opus.',
-  ]) {
-    assert.deepEqual(checkPaperclipPhi(text), { blocked: false, tier: 'paperclip', reasons: [] }, JSON.stringify(text));
-  }
-});
-
-test('the technical-note exceptions never let a name through beside a hospital number', () => {
-  for (const text of [
-    'Re: jane citizen a1234567',
-    'Re - jane citizen A1234567',
-    're-jane citizen a1234567',
-    'Re-Jane Citizen A1234567',
-    'RE-CITIZEN JANE A1234567',
-    'patient-jane citizen a1234567',
-    'Patient-Jane Citizen MRN 1234567',
-    'name-jane citizen a1234567',
-    'client-jane citizen a1234567',
-    're-add file\nfrom: jane citizen\na1234567',
-    're-check patient: jane citizen a1234567',
-    'patient-number filter, patient: jane citizen a1234567',
-    're-testa citizen a1234567',
-    're-add file for Jane Citizen A1234567',
-    're-add jane citizen a1234567',
-    're-check file for jane citizen UMRN 1234567',
-    'a1234567 client-side JANE CITIZEN',
-    "Agent Sean O'Brien a1234567",
-    're-registered jane citizen a1234567',
-    'patient-data jane citizen a1234567',
-    'a1234567 re-check jane citizen',
-    'a1234567 re-check the file for jane citizen',
-    'jane citizen a1234567 re-check file',
-    're-check file, citizen, jane, a1234567',
-    're-uploaded scan for jane head a1234567',
-    're-uploaded scan for amber green a1234567', 're-uploaded scan for can green a1234567',
-    'a1234567 re-check file for amber green',
-    'a1234567 re-check file for jane head',
-    're-check file for jane a1234567',
-    'citizen_backup_a1234567.zip',
-    'Update Citizen, commit a1234567 for jane citizen',
-    'Agent Citizen a1234567',
-    're-check file permissions A1234567',
-    're-check Mrs jane citizen a1234567',
-    'before_jane_citizen_a1234567.json',
-    'backup-citizen-jane-A1234567.pdf',
-    'phi-filter-a6729040-20261220 and citizen_jane_a1234567.pdf',
-    'Search Jane Citizen A1234567',
-    'Windows Search Jane Citizen a1234567',
-    'Backup Task Citizen_Jane a1234567',
-    'Update: Jane Citizen a1234567',
-    { title: 're-add file', body: 'patient: jane citizen', umrn: 'A1234567' },
-  ]) {
-    assert.equal(checkPaperclipPhi(text).blocked, true, JSON.stringify(text));
-  }
-});
-
 test('checkSecrets catches labelled credential lines assembled at run time (JOSA-1053)', () => {
   const pwLabel = 'pass' + 'word';
   const pwValue = ['Hunter2', 'Example!'].join('-');
@@ -445,4 +377,42 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
   }
   assert.deepEqual(checkStoreSendEgress('Routine status update: all green.'), { blocked: false, reasons: [] });
   assert.equal(redactForStoreSend('Routine status update: all green.'), 'Routine status update: all green.');
+});
+
+test('a possible name far from a git commit id is allowed; a name near one, or beside any other number, is not', () => {
+  const filler = 'the file was moved to the shared folder and the previous copy was removed after the backup ran ';
+  for (const text of [
+    `Merged commit a2141658 to main. ${filler}Access Broker restarted.`,
+    `Re-add file permissions first. ${filler}Then deploy commit a2141658.`,
+    `${filler}see release-notes-draft-20261220 for detail. ${filler}Live at d6628497 now.`,
+    { title: 'Independent review', body: `Head is d8190670 today. ${filler}Reviewer: name two reviewers.` },
+  ]) {
+    assert.deepEqual(checkPaperclipPhi(text), { blocked: false, tier: 'paperclip', reasons: [] }, JSON.stringify(text));
+  }
+  for (const text of [
+    // Near the number, in any order.
+    'Jane Citizen a1234567',
+    'a1234567 re-check file for amber green',
+    're-registered jane citizen a1234567',
+    'Jane Citizen was seen on the ward today and the result is back a1234567',
+    'CITIZEN, Jane seen today a1234567',
+    'Mrs jane citizen a1234567',
+    'citizen_jane_a1234567.pdf',
+    // Far away, but the number is not a plain commit id.
+    `Jane Citizen. ${filler}A1234567`,
+    `Jane Citizen. ${filler}g1234567`,
+    `Jane Citizen. ${filler}UMRN a1234567`,
+    `Jane Citizen. ${filler}Hospital number: a1234567`,
+    `Jane Citizen. ${filler}The patient id is a1234567.`,
+    `Jane Citizen. ${filler}See scan_a1234567 for detail.`,
+    `Jane Citizen. ${filler}Commit d6628497, result A1234567`,
+    `Jane Citizen\n${filler}\na1234567`,
+    { name: 'Jane Citizen', note: filler, id: 'a1234567' },
+    { note: `patient: jane citizen. ${filler}`, id: 'a1234567' },
+  ]) {
+    assert.equal(checkPaperclipPhi(text).blocked, true, JSON.stringify(text));
+  }
+  // The outgoing check still pairs a name anywhere with a birth date or clinical detail.
+  const egress = checkStoreSendEgress(`Jane Citizen. ${filler}Commit d6628497. DOB 01/02/1990, started clozapine.`);
+  assert.ok(egress.reasons.includes('name_plus_dob') && egress.reasons.includes('name_plus_clinical_detail'), egress.reasons.join());
 });

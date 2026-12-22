@@ -1,4 +1,4 @@
-// VENDORED from BigSimmo/ai-rules patient-filter.mjs at 21a75064329345e4e2706a4facffa87362ed4093 (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
+// VENDORED from BigSimmo/ai-rules patient-filter.mjs at cdb5dd92d46a7a012e19262c14712fa5c03bc5b1 (ai-rules main 20 Dec 2026: PR 731 PIN/passcode and escaped-quote JSON secrets on top of f8cacca). Do not edit; re-vendor from source.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.
@@ -780,123 +780,8 @@ const PAPERCLIP_LOWER_LABEL_RE = new RegExp(
   `\\b(?!client-side rendering(?:[ \\t]|$))(?:${['Re', 'Fwd', 'Fw', 'From', 'To', 'Dear', 'Attn', 'Patient', 'Pt', 'Client', 'Name', 'Patient name', 'Surname'].map(ciPhrase).join('|')})\\s*[:#-]+[ \\t]*(${PP_LOWER_WORD}(?:[ \\t]+${PP_LATER_WORD}){1,2})(?![A-Za-z\\u00c0-\\u00ff])`,
   'g',
 );
-// A label word joined to the next word by a tight hyphen is usually one ordinary word ("re-add file", "patient-number
-// filter adapters"). It is skipped only when every word it captures, every word around it and the two words on each side
-// of a short commit id are on this list of ordinary technical words, and the number is shaped like a commit id (lower-case
-// a-f then 7 digits). Any other word may be part of a name, so the text still counts. Never add a first name, however
-// technical it looks ("amber", "sha"): a surname that is also an ordinary word ("jane head") is caught by its first name
-// (josh, 22 Dec 2026).
-const TECHNICAL_WORDS = new Set((
-  'a above access account across action active actor adapter adapters add added admin administrator affected after ' +
-  'afterwards again against agent agents ai alert alerts all allowed allowlist already also an and any ' +
-  'anything api app appdata applied apply approval approve approved approver approves approving apps archive ' +
-  'archived archiving are as at attached audit auth authored auto automatic automation avoid back backup backups ' +
-  'bak baseline batch be because been before begins behind binding blocked blocks board bot both boundary box ' +
-  'branch bridge broker browser build builds bundle but by bytes cache cached called caller calls can canary ' +
-  'capacity card cause change changed changes check checked checkout checks checksum ci clean cleared clears cli ' +
-  'client clone cloned close closed closes cloud cmd cname code commands comment comments commit commits compare ' +
-  'compared completed component config confirm confirmed confirms connector container contains content context ' +
-  'copies copy correct corrected count counts covers created credentials cron cross current cut cutover daily ' +
-  'dashboard data database date db deadline default delete deleted deploy deployed desktop detached detail details ' +
-  'detect did direct disabled disk dist dns doc docker docs does done down download downloads draft drafts drift ' +
-  'drive drop dropped duplicate during each earlier edge edit edited editing edits elevated emptied empty enabled ' +
-  'end ended endpoint ensure entries entry env error errors estate every evidence exact excluded existing exists ' +
-  'exit expected expired explicit export exported external extra fail failed fallback false faults feature fetch ' +
-  'fields file filename files filter filters final finish finished first fix fixed fixes flag folder folders follow ' +
-  'following for force format found four free fresh freshness from front full function gateway generated get git ' +
-  'github gone green guard guards had hand handled handler handoff handoffs hardened has hash hashes have head heal ' +
-  'health held helper here hidden hold hook hooks host hosted hosts hour hours html http https hub id ids if image ' +
-  'images import imported in inbox incident include included includes index infra inside install installed ' +
-  'installer installing installs instead intact interval into invalid inventory is issue it item items its job jobs ' +
-  'js json jsonl keeps kept key keys kind known label labels large last later latest launch launches layer layout ' +
-  'left length less lets level library lifts line lines link links list listed listener listing live load ' +
-  'loaded loader loads local location lock locks log logged logic logs loop lost mail main maintenance make ' +
-  'makes manifest map marked marker masked match matched matches matching maximum mcp md memory menu merge ' +
-  'merged merges message messages metadata method metric mib migrated migration minute minutes mismatch missed ' +
-  'missing mjs mode modules monitor monitors more most move moved moves must name names near needed nested network ' +
-  'never new next nightly no node noise normal not note notes nothing notification notifications notion now null ' +
-  'number of off offline old on once one online only open opens operator option options or order origin ' +
-  'original other our output outside over override owned owner package packages pages panel parent parse parser ' +
-  'part partial passed passes password pasted patch path paths patient payload pc pending per perf performance ' +
-  'permission permissions phi phone pid pinned pipeline placed plain plan planned please plugin plugins points ' +
-  'policy poll polling pool port post posted pr prefix prepared present prevents previous primary private probe ' +
-  'probes problem process processes profile project projects prompt proof protected provider proxy pruned ps public ' +
-  'publish published pull purge push put py queue queued quiet range raw re read readme rebuild rebuilt recent ' +
-  'record recorded records recovery reduce ref refresh refs refused registered registry regression rejoins ' +
-  'related relay release releases reload remain remaining remote removal remove removed removes renamed rendering ' +
-  'repair repaired repeat replace replaced replaces replay reply repo report reports repos request required ' +
-  'requires reset resolved resource response rest restart restarted restore restored result results retired retries ' +
-  'retry returned returns reused revert review reviewed right role rollback root rotated round route routes rows ' +
-  'rule rules run running runs safe safety same sample save saved saves scan scans schedule scheduled scheduler ' +
-  'schema scope scoped screen screens script scripted scripts search second seconds secret secrets section seen ' +
-  'selected send sends sent sequence server servers service services session sessions set settings setup several sh ' +
-  'shared short should show shown shows sidecar signature silent simple since single size skill skills ' +
-  'skipped small snapshot snapshots so some source sources space spec spend split sql stable stack stage ' +
-  'staged stale standard start started startup state status statuses stays step steps still stop stopped storage ' +
-  'store stored strict string subset success such summary supersedes supervisor supported swarm switch switched ' +
-  'sync synced system table target targets task tasks template temporary test tested testing tests text than that ' +
-  'the their them then these they third thread threads three tidy time timeout timer times timestamp tmp to today ' +
-  'together token tokens toml tool tools total touched trace track tracked tracker trial tried trigger ' +
-  'triggered triggers ts turn turned two type types unchanged under undo unit unknown unless unread ' +
-  'until untouched unused up update updated updater updates upload uploaded uploads url usage use used user users ' +
-  'using valid validated validation value values variable vendor verified verify version versions via view views ' +
-  'visible wait waiting waits wal warning warnings was watch watchdog watcher wave way webhook week weekly well ' +
-  'were when where which while whole why wide window windows wired with without wording work worker workers ' +
-  'workflow working works would wrapper write wrong wsearch xml yaml yes yesterday yet yml your zero zip zt'
-).split(' '));
-// A few unavoidable small words are also first names somewhere ("an", "can"). They stop counting as technical directly
-// before a word that is also a surname ("can green").
-const RARE_FIRST_NAMES = new Set('ai an can cloud so'.split(' '));
-const SURNAME_WORDS = new Set((
-  'box branch bridge cross fields green hand hands head hook key keys lock locks main ' +
-  'page park parent patch pool port post read root sample short small still stack wave way ways'
-).split(' '));
-const COMPOUND_WORD_RE = new RegExp(
-  "^(?:[Rr]e-(?:add|appl|arm|authenticat|authoris|authoriz|bas|boot|build|check|clon|connect|creat|deploy|download|enabl|export|fetch|generat|import|index|install|issu|load|merg|open|pair|post|prob|pull|push|queu|read|register|releas|request|resolv|review|run|scan|send|stag|start|sync|test|tri|try|upload|us|validat|vendor|verif)(?:e|ed|es|s|y|ied|ies|ing|ning|ation)?"
-    + "|(?:[Pp]atient|[Cc]lient|[Nn]ame)-(?:and-number|data|detail|details|facing|filter|identifiable|level|number|numbers|record|records|safety|side(?= rendering)|specific))(?![A-Za-z\\u00c0-\\u024f'’-])",
-);
-const NOTE_WORD_RE = /[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’]*/g;
-// The first group of an ordinary UUID is not a commit id.
-const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])(?!-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/g;
-// "DevDriveVHDX", "DODownloadMode": code identifiers. "McDonald" and "O'Brien" do not match.
-const CODE_IDENTIFIER_RE = /^(?:[A-Za-z]*[a-z][A-Z][A-Za-z]*[a-z][A-Z][A-Za-z]*|[A-Z]{2,}[a-z]+[A-Z][A-Za-z]*)$/;
-const COMPOUND_CONTEXT_CHARS = 80;
-// The words of a slice, leaving out drive letters (D:/) and the letters inside hex ids such as fd4203c8.
-function noteWords(text) {
-  return text.replace(/(?<![A-Za-z0-9])(?:(?=[a-f]*\d)[0-9a-f]{6,}(?![A-Za-z0-9])|[A-Za-z]:(?=[\\/]))/g, ' ').match(NOTE_WORD_RE) || [];
-}
-function isTechnicalWord(word) {
-  return TECHNICAL_WORDS.has(word.toLowerCase()) || CODE_IDENTIFIER_RE.test(word);
-}
-function areTechnicalWords(words) {
-  return words.every((w, i) => isTechnicalWord(w)
-    && !(i > 0 && RARE_FIRST_NAMES.has(words[i - 1].toLowerCase()) && SURNAME_WORDS.has(w.toLowerCase())));
-}
-// True when one of the two words directly before or after a commit-shaped id is not an ordinary technical word.
-export function hasNamelikeWordBesideCommitId(text) {
-  for (const m of text.matchAll(COMMIT_ID_RE)) {
-    const before = noteWords(text.slice(Math.max(0, m.index - 60), m.index));
-    const after = noteWords(text.slice(m.index + m[0].length, m.index + m[0].length + 60));
-    if (!areTechnicalWords(before.slice(-2)) || !areTechnicalWords(after.slice(0, 2))) return true;
-  }
-  return false;
-}
-// `label` is the whole label match ("re-add file"), found at `index` in `text`.
-export function isTechnicalCompound(text, label, index) {
-  const compound = COMPOUND_WORD_RE.exec(label);
-  if (!compound) return false;
-  const rest = noteWords(label.slice(compound[0].length));
-  if (!areTechnicalWords(rest)) return false;
-  const from = Math.max(0, index - COMPOUND_CONTEXT_CHARS);
-  // A word cut in half by the start of the window is left out.
-  const before = noteWords(text.slice(from, index).replace(from > 0 ? /^[A-Za-z0-9\u00c0-\u024f'’]+/ : '', ''));
-  const to = index + label.length + COMPOUND_CONTEXT_CHARS;
-  const after = noteWords(text.slice(index + compound[0].length, to).replace(to < text.length ? /[A-Za-z0-9\u00c0-\u024f'’]+$/ : '', ''));
-  return areTechnicalWords(before) && areTechnicalWords(after);
-}
-function paperclipLowerLabelSpans(text, compounds = null) {
+function paperclipLowerLabelSpans(text) {
   const spans = [];
-  let besideId = null;
   PAPERCLIP_LOWER_LABEL_RE.lastIndex = 0;
   let m;
   while ((m = PAPERCLIP_LOWER_LABEL_RE.exec(text)) !== null) {
@@ -905,10 +790,7 @@ function paperclipLowerLabelSpans(text, compounds = null) {
     const lead = words.slice(0, 2);
     if (lead.every((w) => !isPaperclipStopword(w) && !/^(?:u?mrn|urn|dob)$/i.test(w))) {
       const start = m.index + m[0].length - m[1].length;
-      const span = [start, start + m[1].length];
-      if (compounds && isTechnicalCompound(text, m[0], m.index)
-        && !(besideId ??= hasNamelikeWordBesideCommitId(text))) compounds.push(span);
-      else spans.push(span);
+      spans.push([start, start + m[1].length]);
     }
   }
   return spans;
@@ -1026,13 +908,10 @@ function evaluateText(text, tier, spec) {
         ...(c.labelledUmrnRe ? findSpans(c.labelledUmrnRe, vt) : []),
       ];
       const readNames = findSpans(c.patientNameRe, vt);
-      const compounds = [];
-      const lowerLabels = paperclipLowerLabelSpans(vt, compounds);
       pushAll(prox, mapViewSpans([
         ...findProximitySpans(umrnSpans, readNames, c.proximityChars),
         ...findProximitySpans(broadUmrns, paperclipNameSpans(vt), PAPERCLIP_PROXIMITY_CHARS),
-        ...findProximitySpans(umrnSpans, lowerLabels, PAPERCLIP_PROXIMITY_CHARS),
-        ...findProximitySpans(broadUmrns, compounds, PAPERCLIP_PROXIMITY_CHARS),
+        ...findProximitySpans(umrnSpans, paperclipLowerLabelSpans(vt), PAPERCLIP_PROXIMITY_CHARS),
         ...labelledUmrnAfterNameSpans(vt, c.labelledUmrnRe ? findSpans(c.labelledUmrnRe, vt) : []),
       ], view.map, text.length));
     }
