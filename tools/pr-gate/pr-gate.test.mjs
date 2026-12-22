@@ -247,3 +247,28 @@ test('a PR GitHub has not judged yet is read again, not shown as checks running'
   const r = await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 });
   assert.ok(r.labels.includes(STATES.review), r.labels.join());
 });
+
+test('a must-fix closed after two review rounds shows ready, as the review check does', async () => {
+  const [one, two] = ['b'.repeat(40), 'c'.repeat(40)];
+  const sentBack = (at, sha) => say(at, `REVIEW: CHANGES ${sha}\nREVIEWER: hermes`);
+  const closed = say(T(12), `SELF-REVIEW: PASS ${HEAD}\nREVIEWER: codex\nMUST-FIX-CLOSED: ${HEAD}\nTEST: node --test passes`);
+  const show = async (comments) => {
+    const api = {
+      call: async (method, path) => {
+        if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
+        if (path.includes('/compare/')) return { files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
+        return { total_count: 1, check_runs: ok, statuses: [] };
+      },
+      paged: async (path) => {
+        if (path.endsWith('/files')) return [{ filename: '.github/workflows/x.yml', status: 'modified', patch: '+run: x' }];
+        if (path.endsWith('/commits')) return [one, two, HEAD].map((sha) => ({ sha }));
+        return path.endsWith('/comments') ? comments : [];
+      },
+      unresolvedThreads: async () => 0,
+    };
+    return (await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 })).labels;
+  };
+  const rounds = [sentBack(T(10), one), sentBack(T(11), two)];
+  assert.ok((await show(rounds)).includes(STATES.work));
+  assert.ok((await show([...rounds, closed])).includes(STATES.ready));
+});
