@@ -75,7 +75,8 @@ test('a queued run is not proof of a start; it is cancelled before the move', as
   const b = board(t, { runs: [run('queued', 0)] });
   await b.sweep(0);
   assert.equal((await b.sweep(31)).moved.length, 1);
-  assert.deepEqual(b.writes.map(([m, r]) => `${m} ${r}`), ['POST /api/heartbeat-runs/r1/cancel', 'PATCH /api/issues/i1']);
+  assert.deepEqual(b.writes.map(([m, r]) => `${m} ${r}`), ['POST /api/heartbeat-runs/r1/cancel', 'PATCH /api/issues/i1', 'PATCH /api/issues/i1']);
+  assert.deepEqual(b.writes.slice(1).map(([, , w]) => w.assigneeAgentId), [null, 'id-openclaw-cloud'], 'taken off the old reviewer before anyone else gets it');
 });
 
 test('a working reviewer keeps the job until its time limit, counted across continued runs', async (t) => {
@@ -281,4 +282,66 @@ test('review jobs that did not opt in are listed, not touched', async (t) => {
   assert.deepEqual((await b.sweep(500)).notEnrolled, ['JOSA-1']);
   assert.deepEqual(b.writes, []);
   assert.equal(usesReviewHandover(b.issue), false);
+});
+
+/** Starts a retry by the old reviewer at the moment the job is taken off it, after every earlier check has passed. */
+const retryAtPark = (status = 'running') => (m, r, body, x) => {
+  if (m === 'PATCH' && body.assigneeAgentId === null) x.runs = [...x.runs, run(status, 31, { id: 'r9' })];
+};
+
+test('a retry that starts as the job is taken over is stopped before the replacement is assigned', async (t) => {
+  const b = board(t, { onCall: retryAtPark('queued') });
+  await b.sweep(0);
+  assert.equal((await b.sweep(31)).moved.length, 1);
+  assert.deepEqual(b.writes.map(([m, , w]) => (m === 'POST' ? 'cancel' : w.assigneeAgentId)), [null, 'cancel', 'id-openclaw-cloud']);
+  assert.equal(b.runs.every((r) => r.status === 'cancelled'), true);
+});
+
+test('if that retry will not stop, nobody is assigned; a later sweep finishes the move, and an hour of waiting is reported once', async (t) => {
+  const b = board(t, { onCall: retryAtPark(), cancel: () => ({ statusCode: 200, json: {} }) });
+  await b.sweep(0);
+  assert.equal((await b.sweep(31)).held[0].reason, 'old_run_not_ended');
+  assert.equal(b.issue.assigneeAgentId, null);
+  assert.equal(b.issue.kvLabels.handovers, '1');
+  assert.equal((await b.sweep(60)).held.length, 1);
+  assert.equal(b.alerts.length, 0);
+  await b.sweep(91);
+  await b.sweep(96);
+  assert.equal(b.alerts.length, 1);
+  b.runs = [];
+  b.leases = [{ issueId: 'i1' }];
+  assert.equal((await b.sweep(98)).held[0].reason, 'old_worker_still_attached');
+  b.leases = [];
+  b.state = {}; // even after the sweeper loses its memory
+  assert.deepEqual((await b.sweep(100)).moved.map((m) => [m.from, m.to]), [['hermes-cloud', 'openclaw-cloud']], 'never back to the first reviewer');
+});
+
+test('a run of the old reviewer that appears as the replacement is assigned is stopped at once', async (t) => {
+  const b = board(t, { onCall: (m, r, body, x) => { if (m === 'PATCH' && body.assigneeAgentId === 'id-openclaw-cloud') x.runs = [run('running', 31)]; } });
+  await b.sweep(0);
+  await b.sweep(31);
+  assert.equal(b.runs[0].status, 'cancelled');
+});
+
+test('a fault from the replaced reviewer is recorded even if the replacement never answers', async (t) => {
+  const fault = note(`VERDICT ${HEAD}: CHANGES`, { createdAt: iso(T0 + 32 * MIN) });
+  const idle = board(t);
+  await idle.sweep(0);
+  await idle.sweep(30);
+  idle.comments = [fault];
+  assert.deepEqual((await idle.sweep(35)).verdicts, [{ id: 'JOSA-1', verdict: 'changes', by: 'hermes-cloud' }]);
+  assert.equal(idle.issue.status, 'done');
+
+  const busy = board(t);
+  await busy.sweep(0);
+  await busy.sweep(30);
+  busy.comments = [fault];
+  busy.runs = [run('running', 33, { id: 'r2', agentId: 'id-openclaw-cloud' })];
+  assert.equal((await busy.sweep(40)).verdicts.length, 0, 'a working replacement may finish');
+  assert.equal((await busy.sweep(63)).verdicts[0].verdict, 'changes', 'but not past its time limit');
+
+  const early = board(t, { onCall: (m, r, body, x) => { if (m === 'PATCH' && body.assigneeAgentId === null) x.comments = [note(`VERDICT ${HEAD}: CHANGES`)]; } });
+  await early.sweep(0);
+  assert.equal((await early.sweep(30)).verdicts[0].verdict, 'changes', 'a fault that lands during the move closes it');
+  assert.equal(early.issue.assigneeAgentId, null);
 });

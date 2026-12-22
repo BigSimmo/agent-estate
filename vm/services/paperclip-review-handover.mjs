@@ -7,7 +7,9 @@
 //   kind=review  handover=auto  author=<agent>  head=<full 40-character commit>
 // Everything else is left alone; review jobs that did not opt in are only counted, so they are visible.
 //
-// Safety: the old run is cancelled and confirmed ended, and its worker lease gone, before anyone else is assigned.
+// Safety: the old run is cancelled and confirmed ended, and its worker lease gone. The job is then taken off the old
+// reviewer, and all of that is checked again with nobody assigned, before anyone else gets it: a retry that slips in
+// between is caught, never left running beside the replacement.
 // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
 // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
 import { readEstop } from './paperclip-ops-common.mjs';
@@ -168,6 +170,65 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     return list;
   };
 
+  /** Stop every live run of a job and prove nothing still holds it. Returns why not, or null. */
+  const clear = async (issue, route) => {
+    const live = (await read(`${route}/runs`, 'runs')).filter((r) => !ENDED.has(r.status));
+    if (live.some((r) => typeof runId(r) !== 'string')) return 'run_id_missing';
+    for (const r of live) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
+    if (live.length && (await read(`${route}/runs`, 'runs')).some((r) => !ENDED.has(r.status))) return 'old_run_not_ended';
+    const leases = await readLeases();
+    if (!leases) return 'lease_state_unavailable';
+    return leases.some((l) => l.issueId === issue.id) ? 'old_worker_still_attached' : null;
+  };
+  const locked = (i) => Boolean(i.checkoutRunId || i.executionRunId || i.executionLockedAt);
+  const nameOf = (agentId) => agentsById.get(agentId)?.name ?? 'the earlier reviewer';
+  /** A replaced reviewer's late approval counts for nothing, but a fault it found in this same commit still does. */
+  const earlierFault = (issue, comments, head, since) => {
+    const reviewerId = labelsOf(issue).earlier_reviewer;
+    const found = reviewerId ? findVerdict(comments, { reviewerId, head, since }) : null;
+    return found?.verdict === 'changes' ? { ...found, by: nameOf(reviewerId) } : null;
+  };
+  /** Write the verdict on the task and close it. Returns why not, or null. */
+  const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
+    if (write) {
+      const fresh = await read(route, 'issue');
+      if (!sameJob(issue, fresh)) return 'changed';
+      await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
+        comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
+          `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });
+    }
+    out.verdicts.push({ id: issue.identifier ?? issue.id, verdict: verdict.verdict, by });
+    return null;
+  };
+  /** Give a job that nobody holds to `next`, after checking again that nothing of it is still running. */
+  const assign = async ({ issue, route, head, next, entry, due }) => {
+    const id = issue.identifier ?? issue.id;
+    const blocked = await clear(issue, route);
+    if (blocked) return blocked;
+    const since = entry.from ?? entry.at;
+    const fault = earlierFault(issue, await read(`${route}/comments`, 'comments'), head, lower(labelsOf(issue).verdict_head) === head ? since : 0);
+    if (fault) return record({ issue, route, head, verdict: fault, by: fault.by });
+    const fresh = await read(route, 'issue');
+    if (!sameJob(issue, fresh)) return 'changed';
+    if (locked(fresh)) return 'still_locked';
+    const earlier = labelsOf(fresh).earlier_reviewer;
+    const labels = { ...labelsOf(fresh) };
+    for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
+    await send('PATCH', route, { assigneeAgentId: next.id, assigneeUserId: null, status: 'todo', kvLabels: labels,
+      ...(earlier && { comment: `Review moved from ${nameOf(earlier)} to ${next.name} (${due}; only move allowed). The earlier run was stopped ` +
+        `and an approval from ${nameOf(earlier)} no longer counts. Review ${head} from the start.` }) });
+    attempts[issue.id] = { agentId: next.id, head, at: nowMs, since: nowMs, from: since };
+    if ((await read(route, 'issue')).assigneeAgentId !== next.id) throw new Error('move_unconfirmed');
+    if (earlier) out.moved.push({ id, from: nameOf(earlier), to: next.name, due });
+    else out.assigned.push({ id, to: next.name });
+    liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
+    // Last look: a run of anyone else on this job is stopped at once.
+    for (const r of await read(`${route}/runs`, 'runs')) {
+      if (!ENDED.has(r.status) && r.agentId !== next.id) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
+    }
+    return null;
+  };
+
   for (const issue of open.filter(usesReviewHandover).slice(0, MAX_JOBS_PER_SWEEP)) {
     const id = issue.identifier ?? issue.id;
     const route = `/api/issues/${encodeURIComponent(issue.id)}`;
@@ -182,18 +243,24 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       if (!issue.assigneeAgentId) {
         if (lower(kv.handover) !== 'auto') { hold('stuck'); continue; }
         if (limit) { hold(limit); continue; }
-        const first = chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowMs });
-        if (!first) { hold('no_reviewer_available'); continue; }
-        if (write) {
-          if (moves >= MAX_MOVES_PER_SWEEP) { hold('sweep_limit'); continue; }
-          moves += 1;
-          const fresh = await read(route, 'issue');
-          if (!sameJob(issue, fresh)) { hold('changed'); continue; }
-          attempts[issue.id] = { agentId: first.id, head, at: nowMs, since: nowMs };
-          await send('PATCH', route, { assigneeAgentId: first.id, assigneeUserId: null, status: 'todo' });
+        // Either a new job, or one taken off its reviewer on an earlier sweep and not yet handed on.
+        let entry = attempts[issue.id];
+        if (!entry || entry.agentId !== null || entry.head !== head) entry = attempts[issue.id] = { agentId: null, head, at: nowMs };
+        if (write && nowMs - entry.at >= 60 * MIN && !entry.reported) {
+          entry.reported = true;
+          newEscalations.push({ identifier: id, title: 'Review has no reviewer', reason: 'unassigned for an hour', firstAt: nowMs });
         }
-        out.assigned.push({ id, to: first.name });
-        liveRuns.set(first.id, (liveRuns.get(first.id) ?? 0) + 1);
+        const next = chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowMs, notId: kv.earlier_reviewer ?? null });
+        if (!next) { hold('no_reviewer_available'); continue; }
+        if (!write) {
+          out.assigned.push({ id, to: next.name });
+          liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
+          continue;
+        }
+        if (moves >= MAX_MOVES_PER_SWEEP) { hold('sweep_limit'); continue; }
+        moves += 1;
+        const reason = await assign({ issue, route, head, next, entry, due: entry.due ?? 'resumed' });
+        if (reason) hold(reason);
         continue;
       }
 
@@ -209,28 +276,27 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       // The agent and commit identify a verdict. A job reopened on a commit already judged needs a newer one.
       const mine = { reviewerId: reviewer.id, head, since: lower(kv.verdict_head) === head ? attempt.at : 0 };
       const verdict = findVerdict(comments, mine);
+      const fault = earlierFault(issue, comments, head, lower(kv.verdict_head) === head ? attempt.from ?? attempt.at : 0);
+      const live = runs.some((r) => !ENDED.has(r.status));
+      const unavailable = UNUSABLE.has(lower(reviewer.status)) || outOfUsage(reviewer);
+      const { due } = attemptState({ reviewer, runs, comments, attempt, nowMs, unavailable });
       if (verdict) {
-        // A replaced reviewer's late approval counts for nothing, but a fault it found in this same commit still does.
-        const earlier = kv.earlier_reviewer ? findVerdict(comments, { ...mine, reviewerId: kv.earlier_reviewer }) : null;
-        const overruled = verdict.verdict === 'approve' && earlier?.verdict === 'changes';
-        const result = overruled ? 'changes' : verdict.verdict;
         // Let the reviewer finish its own run; closing now would cancel it.
-        if (runs.some((r) => !ENDED.has(r.status))) { hold('verdict_given_run_finishing'); continue; }
-        if (write) {
-          const fresh = await read(route, 'issue');
-          if (!sameJob(issue, fresh)) { hold('changed'); continue; }
-          await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: result, verdict_head: head },
-            comment: `Review verdict recorded: ${result} for ${head}, by ${reviewer.name} (comment ${verdict.commentId}).` +
-              `${overruled ? ` It approved, but the earlier reviewer asked for changes to the same commit (comment ${earlier.commentId}).` : ''}\n` +
-              `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });
-        }
-        out.verdicts.push({ id, verdict: result, by: reviewer.name });
+        if (live) { hold('verdict_given_run_finishing'); continue; }
+        const overruled = verdict.verdict === 'approve' && fault;
+        const reason = await record({ issue, route, head, by: reviewer.name, verdict: overruled ? { ...verdict, verdict: 'changes' } : verdict,
+          extra: overruled ? ` It approved, but the earlier reviewer asked for changes to the same commit (comment ${fault.commentId}).` : '' });
+        if (reason) hold(reason);
+        continue;
+      }
+      // The commit already has a fault against it. Let a working replacement finish, but never lose the fault waiting for one.
+      if (fault && (!live || due)) {
+        const reason = await record({ issue, route, head, verdict: fault, by: fault.by });
+        if (reason) hold(reason);
         continue;
       }
       if (lower(kv.handover) === 'stuck') { hold('stuck'); continue; }
 
-      const unavailable = UNUSABLE.has(lower(reviewer.status)) || outOfUsage(reviewer);
-      const { due } = attemptState({ reviewer, runs, comments, attempt, nowMs, unavailable });
       if (!due) { out.onTime.push(id); continue; }
 
       const used = Number(kv.handovers || 0);
@@ -258,29 +324,22 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         newEscalations.push({ identifier: id, title: 'Review could not be moved', reason: due, firstAt: nowMs });
       }
 
-      // 1. End the old run. 2. Prove it ended and no worker still holds it. 3. Look once more for a verdict. 4. Assign.
+      // 1. End the old run and prove it. 2. Look once more for a verdict. 3. Take the job off the old reviewer.
+      // 4. With nobody assigned, check it all again, then assign. If step 4 can't finish, the next sweep carries on from there.
       if (!sameJob(issue, await read(route, 'issue'))) { hold('changed'); continue; }
-      const live = runs.filter((r) => !ENDED.has(r.status));
-      if (live.some((r) => typeof runId(r) !== 'string')) { hold('run_id_missing'); continue; }
-      for (const r of live) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
-      if ((await read(`${route}/runs`, 'runs')).some((r) => !ENDED.has(r.status))) { hold('old_run_not_ended'); continue; }
-      const leases = await readLeases();
-      if (!leases || leases.some((l) => l.issueId === issue.id)) { hold(leases ? 'old_worker_still_attached' : 'lease_state_unavailable'); continue; }
-      const late = findVerdict(await read(`${route}/comments`, 'comments'), mine);
-      if (late) { hold('verdict_arrived'); continue; } // recorded on the next sweep
+      const blocked = await clear(issue, route);
+      if (blocked) { hold(blocked); continue; }
+      if (findVerdict(await read(`${route}/comments`, 'comments'), mine)) { hold('verdict_arrived'); continue; } // recorded on the next sweep
       const fresh = await read(route, 'issue');
       if (!sameJob(issue, fresh)) { hold('changed'); continue; }
-      if (fresh.checkoutRunId || fresh.executionRunId || fresh.executionLockedAt) { hold('still_locked'); continue; }
+      if (locked(fresh)) { hold('still_locked'); continue; }
       const labels = { ...labelsOf(fresh), handovers: String(used + 1), earlier_reviewer: reviewer.id };
       for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
-      const lastRun = runs.filter((r) => r.agentId === reviewer.id).map(runId)[0] ?? 'none';
-      await send('PATCH', route, { assigneeAgentId: next.id, assigneeUserId: null, status: 'todo', kvLabels: labels,
-        comment: `Review moved from ${reviewer.name} to ${next.name} (${due}; only move allowed). The earlier run was stopped (last run ${lastRun}) ` +
-          `and an approval from ${reviewer.name} no longer counts. Review ${head} from the start.` });
-      attempts[issue.id] = { agentId: next.id, head, at: nowMs, since: nowMs };
-      if ((await read(route, 'issue')).assigneeAgentId !== next.id) throw new Error('move_unconfirmed');
-      out.moved.push({ id, from: reviewer.name, to: next.name, due });
-      liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
+      const parked = { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels };
+      await send('PATCH', route, parked);
+      const entry = attempts[issue.id] = { agentId: null, head, at: nowMs, from: attempt.at, due };
+      const reason = await assign({ issue: { ...fresh, ...parked }, route, head, next, entry, due });
+      if (reason) hold(reason);
     } catch (error) {
       const reason = String(error?.message ?? error).slice(0, 80);
       out.failures.push({ id, reason });

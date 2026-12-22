@@ -17,11 +17,12 @@ Create one Paperclip task per review. The older router and the 24-hour cadence l
 
 | Seen | Action |
 | --- | --- |
-| No start within 30 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, then move it |
+| No start within 30 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, take the job off that reviewer, check it all again, then assign the next one |
+| The old run restarts during the move | Stop it. If it won't stop, nobody is assigned; the next sweep carries on, and an hour's wait is reported once |
 | Run ended with no verdict | Same, after 10 minutes' grace |
 | Moved once already, or nobody suitable | Keep it where it is, label it `handover=stuck`, alert once |
 | Approval from the replaced reviewer | Does not count |
-| A fault the replaced reviewer found in the same commit | Still counts |
+| A fault the replaced reviewer found in the same commit | Still counts, and is recorded even if the replacement never answers |
 | Agent list, run feed or worker leases unreadable | Change nothing |
 
 Silence is never an approval. To move a job by hand, change the assignee first and comment afterwards: a comment can wake the old agent, which then blocks the move.

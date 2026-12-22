@@ -28,7 +28,7 @@ const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
 // self-review is still required and a standing REVIEW: CHANGES still blocks. Never write one without Josh's words.
 const OWNER_OVERRIDE_RE = /^OWNER-OVERRIDE: ([0-9a-fA-F]{40})$/;
-const JOSH_WORDS_RE = /^JOSH-WORDS: "[^"]{3,}" \(.+AWST\)$/;
+const JOSH_WORDS_RE = /^JOSH-WORDS: "([^"]{3,})" \(.+AWST\)$/;
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -87,8 +87,10 @@ export const isDocOrTest = (path) => {
   // Text kept in a clinical folder can feed a clinical answer, so it is content rather than a note about the work.
   if (/(^|\/)clinical\//.test(low)) return false;
   if (/^(agents|claude|gemini)\.md$|^requirements.*\.txt$|^(codeowners|skill\.md)$/.test(base)) return false;
+  // A test is known by its own name. A helper or data file in a tests/ or fixtures/ folder could be used by running code,
+  // so there the ordinary path rules decide.
   return /\.(md|txt|rst)$/.test(base)
-    || /(^|\/)(tests?|fixtures)\//.test(low) || /^test[-_]/.test(base) || /\.(test|spec|e2e)\.[a-z0-9]+$/.test(base) || /_test\.py$/.test(base);
+    || /^test[-_].*\.(mjs|cjs|js|ts|py)$/.test(base) || /\.(test|spec|e2e)\.[a-z0-9]+$/.test(base) || /_test\.py$/.test(base);
 };
 export function neverReviewed(path, config) {
   const low = path.toLowerCase();
@@ -98,16 +100,18 @@ export function neverReviewed(path, config) {
   return isDocOrTest(low) || (low.endsWith('.json') && (config.recordPrefixes || []).some((p) => low.startsWith(p.toLowerCase())));
 }
 
-// The +/- lines of a unified patch that are not blank or a whole-line comment. Where a comment-looking line could really
-// be part of a command or a text block (line continuations, template or triple-quoted text, heredocs), or could be an
-// instruction to a tool, every line counts as a real change.
-const COMMENT_LINE = [[/\.(mjs|cjs|js|ts)$/, /^\s*\/\//], [/\.(py|sh|ps1|ya?ml)$/, /^\s*#(?![!<>])/]];
+// The +/- lines of a unified patch that are not blank or a whole-line comment. A comment-looking line can really be text
+// inside a string that opened further up, so comments are only recognised when the patch is one block that starts at the
+// first line of the file, in JavaScript or Python, with no multi-line text, block comment or line continuation in it.
+// Anywhere else, and for an instruction to a tool, every line counts as a real change.
+const COMMENT_LINE = [[/\.(mjs|cjs|js|ts)$/, /^\s*\/\//], [/\.py$/, /^\s*#(?!!)/]];
 const DIRECTIVE = /@ts-|eslint|sourceMappingURL|coding[:=]|#\s*requires|type:\s*ignore|noqa|shellcheck|gitleaks|ggignore/i;
-const AMBIGUOUS = /\\\s*$|`|<<|"""|'''|@["']\s*$/m;
+const AMBIGUOUS = /\\\s*$|`|"""|'''|\/\*|\*\//m;
+const seenFromTheTop = (patch) => /^@@ -1(,\d+)? \+1(,\d+)? @@/.test(patch) && patch.split(/^@@ /m).length === 2;
 const isNoise = (path, text) => !text.trim()
   || (!DIRECTIVE.test(text) && COMMENT_LINE.some(([ext, re]) => ext.test(path.toLowerCase()) && re.test(text)));
 const changedLines = (path, patch) => {
-  const whole = AMBIGUOUS.test(patch);
+  const whole = !seenFromTheTop(patch) || AMBIGUOUS.test(patch);
   return patch.split('\n').filter((l) => /^[+-]/.test(l) && (whole || !isNoise(path, l.slice(1))));
 };
 
@@ -180,9 +184,11 @@ const reviewedPatch = (path, patch) => {
     .map((hunk) => hunk.join('\n').trimEnd())
     .join('\n');
 };
-export const diffSignature = (files) => {
+// `config` decides what is left out, by the same rule as the first review (neverReviewed). Without it nothing is.
+export const diffSignature = (files, config) => {
   if (!Array.isArray(files) || files.length >= 300) return null;
-  const code = files.filter((f) => !(isDocOrTest(f.filename) && (!f.previous_filename || isDocOrTest(f.previous_filename))));
+  const exempt = (path) => Boolean(config) && neverReviewed(path, config);
+  const code = files.filter((f) => !(exempt(f.filename) && (!f.previous_filename || exempt(f.previous_filename))));
   const rows = [];
   for (const f of code.length ? code : files) {
     if (typeof f.patch !== 'string' && f.status !== 'removed' && !(f.status === 'renamed' && f.changes === 0)) return null;
@@ -193,17 +199,17 @@ export const diffSignature = (files) => {
   return rows.sort().join('\u0001');
 };
 
-// Every 40-char sha named by a verdict line (approval, self-review or owner override) in a trusted comment,
-// plus the commit of each trusted formal APPROVED review.
+// Every 40-char sha named by a verdict line (approval, changes, self-review, closing note or owner override) in a trusted
+// comment, plus the commit of each trusted formal review that approved or asked for changes.
 export function citedShas(comments, reviews = []) {
   const out = new Set();
   for (const r of reviews) {
-    if (r.state === 'APPROVED' && TRUSTED_ASSOCIATIONS.has(r.author_association) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
+    if (['APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && TRUSTED_ASSOCIATIONS.has(r.author_association) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
   }
   for (const c of comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     for (const l of lines(c.body)) {
-      const m = APPROVE_RE.exec(l) || SELF_REVIEW_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l) || CLOSED_RE.exec(l);
+      const m = APPROVE_RE.exec(l) || SELF_REVIEW_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l) || CLOSED_RE.exec(l) || CHANGES_SHA_RE.exec(l);
       if (m) out.add(m[1].toLowerCase());
     }
   }
@@ -257,8 +263,12 @@ export function independentVerdicts(comments, reviews, author, authorAgent) {
   }
   return out.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
 }
-// One round = one commit that got a verdict, however many reviewers spoke about it.
-export const roundsUsed = (verdicts) => new Set(verdicts.map((v) => v.sha).filter(Boolean)).size;
+// One round = one of this PR's own commits that got a verdict, however many reviewers spoke about it. A sha that is not
+// on the PR (mistyped, invented, or dropped by a rewrite) never uses up a round; without the list, none do.
+export const roundsUsed = (verdicts, prCommits = []) => {
+  const own = new Set(prCommits.map((s) => s.toLowerCase()));
+  return new Set(verdicts.map((v) => v.sha).filter((s) => own.has(s))).size;
+};
 
 // The author's own record, written after the last changes request, that every must-fix is fixed and tested.
 export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
@@ -271,14 +281,16 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
   });
 }
 
-export function ownerOverride(comments, head, author, after = '') {
-  if (!head || !author) return false;
+// Josh's quoted words must name this PR by number, and the note must be newer than the last verdict of any kind.
+export function ownerOverride(comments, head, author, after = '', number = 0) {
+  if (!head || !author || !number) return false;
+  const namesPr = new RegExp(`(?<![0-9])${Number(number)}(?![0-9])`);
   return comments.some((c) => {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
     if (after && !(effectiveAt(c) > after)) return false;
     if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
     const ls = lines(c.body);
-    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    if (!ls.some((l) => namesPr.test(JOSH_WORDS_RE.exec(l)?.[1] ?? ''))) return false;
     return ls.some((l) => {
       const m = OWNER_OVERRIDE_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
@@ -421,7 +433,9 @@ const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
 
 // Pure: returns { state, description }.
 // `patches` maps a changed path to its patch text. A protected path without one is judged by its path alone.
-export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], patches = new Map() }) {
+// `prCommits` lists the PR's own commits; `changedSince` lists earlier heads proven to differ from this one in the
+// reviewed part. Left out, no round counts and no must-fix can be closed by its author.
+export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], patches = new Map(), prCommits = [], changedSince = [] }) {
   const headSha = pr.head?.sha || '';
   if (!headSha) return { state: 'failure', description: 'no head sha' };
   const head = [headSha, ...sameDiff.filter((s) => /^[0-9a-f]{40}$/i.test(s))];
@@ -451,9 +465,11 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   // A must-fix is never dropped. After the second round the author closes it with a tested fix instead of a third
   // review; on a low-risk PR, which needs no outside review at all, the author may do that after the first.
   const verdicts = independentVerdicts(comments, reviews, author, authorAgent);
-  const capped = roundsUsed(verdicts) >= MAX_ROUNDS;
+  const capped = roundsUsed(verdicts, prCommits) >= MAX_ROUNDS;
   const lastWasChanges = Boolean(verdicts.at(-1)?.changes) && verdicts.at(-1).at === cutoff;
-  if (!reviewer && lastWasChanges && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff)) {
+  // A fix means different reviewed code: the commit that was sent back can't be closed as it stands.
+  const fixed = lastWasChanges && changedSince.includes(verdicts.at(-1).sha);
+  if (!reviewer && fixed && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff)) {
     return { state: 'success', description: clip(`${capped ? 'two review rounds used' : 'low risk'}; must-fixes closed with a test by ${authorAgent} at ${headSha.slice(0, 12)}`) };
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until it is approved or closed.
@@ -470,7 +486,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   // Josh decides a disagreement: after two rounds his words, posted after the last changes request, settle it.
-  const override = ownerOverride(comments, head, author, cutoff) && selfReviewed(comments, head, author, authorAgent);
+  const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
+  const override = ownerOverride(comments, head, author, lastVerdictAt, pr.number) && selfReviewed(comments, head, author, authorAgent);
   if (override && (!cutoff || capped)) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
@@ -525,26 +542,30 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
 // `config` may be a loader function: it runs inside the per-head error handling, so an unreadable or malformed
 // config replaces any earlier success with `failure` instead of leaving a stale green status.
-// Earlier heads named by trusted verdicts whose diff against the current base equals the current head's.
-// Any API error or unreadable compare leaves that sha out (exact-head only). At most 10 cited shas are checked.
-export async function sameDiffHeads({ repo, token, api, pr, comments, reviews = [] }) {
+// Compares earlier heads named by trusted verdicts with the current head, each as a diff against the current base:
+// { same, changed }. Any API error or unreadable compare leaves that sha out of both. At most 10 are checked.
+export async function compareHeads({ repo, token, api, pr, comments, reviews = [], config }) {
   const head = (pr.head?.sha || '').toLowerCase();
   const base = pr.base?.sha;
-  if (!head || !base) return [];
+  const out = { same: [], changed: [] };
+  if (!head || !base) return out;
   const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
-  if (!cited.length) return [];
+  if (!cited.length) return out;
   const sig = async (sha) => {
     try {
       const cmp = await api.call('GET', `/repos/${repo}/compare/${base}...${sha}`, token);
-      return diffSignature(cmp.files);
+      return diffSignature(cmp.files, config);
     } catch { return null; }
   };
   const want = await sig(head);
-  if (!want) return [];
-  const out = [];
-  for (const s of cited) if ((await sig(s)) === want) out.push(s);
+  if (!want) return out;
+  for (const s of cited) {
+    const got = await sig(s);
+    if (got) out[got === want ? 'same' : 'changed'].push(s);
+  }
   return out;
 }
+export const sameDiffHeads = async (args) => (await compareHeads(args)).same;
 
 export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
   const post = (sha, state, description) =>
@@ -570,8 +591,10 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
     const cfg = typeof config === 'function' ? config() : config;
-    const sameDiff = await sameDiffHeads({ repo, token, api, pr, comments, reviews });
-    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, patches });
+    const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
+    const prCommits = citedShas(comments, reviews).length
+      ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
+    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, patches, prCommits, changedSince });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     await post(head, result.state, result.description);

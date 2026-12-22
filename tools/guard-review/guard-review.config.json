@@ -36,7 +36,7 @@
     "yolo"
   ],
   "phiBasenameWord": true,
-  "_neverReviewed": "Josh, 22 Dec 2026 22:36 AWST: judge what a change does, not which folder it is in. Documents and tests never need an outside review (the script recognises them), and neither do the JSON records under recordPrefixes: they hold neutral names and ids, and secret scanning checks them separately. An entry in paths or basenames always wins, so the agent rule files and the patient-filter patterns stay protected.",
+  "_neverReviewed": "Josh, 22 Dec 2026 22:36 AWST: judge what a change does, not which folder it is in. Documents and test files never need an outside review (the script recognises them by name, not by folder), and neither do the JSON records under recordPrefixes: they hold neutral names and ids, and secret scanning checks them separately. An entry in paths or basenames always wins, so the agent rule files and the patient-filter patterns stay protected.",
   "recordPrefixes": [
     "registry/"
   ],
