@@ -7,20 +7,23 @@
 
 <guard dir> holds supermemory_guard.py, patient_filter.py and sensitive-patterns.json. Keep it outside the plugin
 folder. Only `__init__.py` in the plugin folder changes: a marked block is added at its end. `remove` takes out that
-block and nothing else. No config is changed and nothing is restarted.
+block and turns off the switch in the guard folder (autosave.json), so a later install starts with saving off. No Hermes
+config is changed and nothing is restarted.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
 
-START = "# >>> agent-estate memory guard v1 >>>"
+START = "# >>> agent-estate memory guard >>>"
 END = "# <<< agent-estate memory guard <<<"
 GUARD_FILES = ("supermemory_guard.py", "patient_filter.py", "sensitive-patterns.json")
 
@@ -53,6 +56,14 @@ def strip(text: str) -> str:
     return before.rstrip("\n") + "\n" + rest.split(END, 1)[1].lstrip("\n")
 
 
+def switch_off(text: str) -> None:
+    """Turn off autosave.json in the guard folder that the installed block names. Does nothing if it was never on."""
+    found = re.search(r"^    folder = (.+)$", text[text.index(START):], re.M)
+    switch = Path(ast.literal_eval(found.group(1))) / "autosave.json" if found else None
+    if switch and switch.is_file():
+        write(switch, json.dumps({"autoCapture": False}) + "\n")
+
+
 def write(path: Path, text: str) -> None:
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".guard-")
     try:
@@ -83,7 +94,9 @@ def main(argv: list[str]) -> int:
         if START not in text:
             print("not installed")
             return 0
-        write(target, strip(text))
+        plain = strip(text)
+        switch_off(text)
+        write(target, plain)
         print("removed")
         return 0
     if args.guard is None or not args.guard.is_absolute():

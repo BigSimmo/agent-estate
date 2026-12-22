@@ -6,10 +6,15 @@
 
 - a write that the filter flags is not sent at all (nothing is masked and sent);
 - a search that the filter flags is not sent and finds nothing;
+- a call that holds a hospital number is refused even with no name in it. Each save joins one session, so the name may
+  already be there from an earlier turn, or sit too far away for the filter to pair them;
+- every other client call (read, forget, profile) is checked too, because an agent chooses its ids and tags;
+- text is checked as written, with invisible characters taken out, and with nested JSON opened up;
 - if the filter is missing, broken, running on its built-in fallback patterns, or too old to pass the self-test,
-  no write or search is sent;
-- automatic saving is on only when the filter passed its self-test AND the config has `filtered_auto_capture: true`.
-  The plugin's own `auto_capture` stays false in the config, so an update that drops the block leaves saving off.
+  no text is sent;
+- automatic saving is on only when the filter passed its self-test AND autosave.json in this folder says
+  {"autoCapture": true}. The plugin's own `auto_capture` stays false in the config, so an update that drops the block
+  leaves saving off. `apply.py remove` turns autosave.json off as well.
 
 Nothing here logs or raises with any of the text it checked.
 """
@@ -18,13 +23,16 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import inspect
+import json
 import logging
 from pathlib import Path
 import re
 from typing import Any, Callable
+import unicodedata
 
-VERSION = 1
-SWITCH = "filtered_auto_capture"
+VERSION = 2
+SWITCH_FILE = "autosave.json"
 logger = logging.getLogger(__name__)
 
 _WRITES = ("add_memory", "write_document")
@@ -33,6 +41,80 @@ _WRITE_NAME_RE = re.compile(r"^(?:add|batch|create|import|ingest|patch|post|put|
 
 class MemoryGuardBlocked(RuntimeError):
     """A Supermemory call was refused. The message never contains the text."""
+
+
+# Characters nobody sees. The plugins or the server may drop them, which would join up text that looked harmless here.
+_INVISIBLE_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff]"
+)
+# A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
+_HOSPITAL_NUMBER_RE = re.compile(
+    r"(?<![\w-])[A-Z][0-9]{7}(?![\w-])"
+    r"|(?<![A-Za-z])(?:[Uu]?[Mm][Rr][Nn]|[Uu][Rr][Nn])s?(?:[\s:=#\"',|*_-]|(?i:no\b|num\b|number|value|is\b)|\.)*"
+    r"[A-Za-z]?(?:[ -]?[0-9]){6,9}(?![0-9A-Za-z])"
+)
+
+
+def _visible(text: str) -> str:
+    return unicodedata.normalize("NFKC", _INVISIBLE_RE.sub("", text))
+
+
+def _opened(text: str) -> str:
+    """The text as it reads once JSON held inside JSON, to any depth, is opened."""
+    text = re.sub(r"\\+u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = re.sub(r"\\+[nrtbf]", " ", text)
+    return _visible(re.sub(r"\\+([\"'/])", r"\1", text))
+
+
+def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: int = 0) -> Any:
+    """A copy with `change` applied to every string and key. Adds each "key: value" to `texts`."""
+    if depth > 60:
+        raise ValueError("too deep")
+    if isinstance(value, dict):
+        out: dict = {}
+        for key, item in value.items():
+            name = change(str(key))
+            texts.append(name)
+            item = _mapped(item, change, texts, depth + 1)
+            if not isinstance(item, (dict, list)):
+                texts.append(f"{name}: {item}")
+            while name in out:  # two keys that read the same once cleaned are both kept
+                name += " "
+            out[name] = item
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_mapped(item, change, texts, depth + 1) for item in value]
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)  # 2123456701.0 is still a card number
+    if value is None or isinstance(value, (bool, int, float)):
+        texts.append(str(value))
+        return value
+    text = change(value if isinstance(value, str) else value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value))
+    texts.append(text)
+    return text
+
+
+def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
+    """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened."""
+    seen: list[Any] = []
+    for change in (str, _visible, _opened):
+        texts: list[str] = []
+        view = _mapped(value, change, texts)
+        if (view, texts) in seen:
+            continue
+        seen.append((view, texts))
+        if blocked(view) or any(_HOSPITAL_NUMBER_RE.search(text) for text in texts):
+            return True
+        if any(blocked(key) for key in _keys(view)):
+            return True
+    return False
+
+
+def _keys(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        return set(value).union(*(_keys(item) for item in value.values()))
+    return set().union(*(_keys(item) for item in value)) if isinstance(value, list) else set()
 
 
 def _self_test(check: Callable[[Any], dict]) -> str:
@@ -76,21 +158,39 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
     if problem:
         return None, f"patient filter failed its self-test: {problem}"
 
-    def blocked(value: Any) -> bool:
+    def stopped(value: Any) -> bool:
         # Anything but a clear "not blocked" counts as blocked.
+        result = check(value)
+        return not (isinstance(result, dict) and result.get("blocked") is False and not result.get("degraded"))
+
+    def blocked(value: Any) -> bool:
         try:
-            result = check(value)
-            return not (isinstance(result, dict) and result.get("blocked") is False and not result.get("degraded"))
+            return flagged(value, stopped)
         except Exception:
             return True
 
     return blocked, ""
 
 
+def autosave_on(folder: Path) -> bool:
+    try:
+        return json.loads((folder / SWITCH_FILE).read_text(encoding="utf-8")).get("autoCapture") is True
+    except Exception:
+        return False
+
+
+def _has_text(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_text(item) for pair in value.items() for item in pair)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_has_text(item) for item in value)
+    return isinstance(value, (str, bytes)) and bool(value)
+
+
 def install(plugin: dict, filter_path: Path | str) -> dict:
     """Wrap the plugin's client class and config loader in place. Raises when the plugin is not the shape we know."""
     client = plugin["_SupermemoryClient"]
-    load_config, as_bool = plugin["_load_supermemory_config"], plugin["_as_bool"]
+    load_config = plugin["_load_supermemory_config"]
     if getattr(client, "memory_guard_version", None) is not None:
         raise RuntimeError("memory guard is already installed")
     for name in (*_WRITES, "search_memories"):
@@ -136,9 +236,20 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     @functools.wraps(load_config)
     def guarded_config(*args, **kwargs):
         config = load_config(*args, **kwargs)
-        config["auto_capture"] = blocked is not None and as_bool(config.get(SWITCH), False)
+        config["auto_capture"] = blocked is not None and autosave_on(Path(filter_path).parent)
         return config
 
+    def guarded_other(call):
+        @functools.wraps(call)
+        def checked(self, *args, **kwargs):
+            if _has_text([args, kwargs]) and (why := refuse(args, kwargs)):
+                raise MemoryGuardBlocked(f"Not sent: {why}")
+            return call(self, *args, **kwargs)
+        return checked
+
+    for name, call in list(vars(client).items()):
+        if inspect.isfunction(call) and not name.startswith("_") and name not in (*_WRITES, "search_memories"):
+            setattr(client, name, guarded_other(call))
     client.add_memory, client.write_document, client.search_memories = guarded_add, guarded_write, guarded_search
     client.memory_guard_version = VERSION
     plugin["_load_supermemory_config"] = guarded_config

@@ -5,10 +5,16 @@
 // (patient-filter.mjs with sensitive-patterns.json beside it, both in this folder):
 //   - a save that the filter flags is not sent at all (nothing is masked and sent);
 //   - a search that the filter flags is not sent and finds nothing;
-//   - if the filter is missing, broken, on its built-in fallback patterns, or too old to pass the self-test, no save or
-//     search is sent;
+//   - a call that holds a hospital number is refused even with no name in it. Each turn is saved into one session, so the
+//     name may already be there from an earlier turn, or sit too far away for the filter to pair them;
+//   - every other client call (profile, forget) is checked too, because an agent chooses its ids and tags;
+//   - text is checked as written, with invisible characters taken out (the plugin drops some of them before sending), and
+//     with nested JSON opened up;
+//   - if the filter is missing, broken, on its built-in fallback patterns, or too old to pass the self-test, no text is
+//     sent;
 //   - automatic saving is on only when the filter passed its self-test AND autosave.json here says {"autoCapture": true}.
 //     The plugin's own autoCapture stays false in the OpenClaw config, so an update that drops the block leaves it off.
+//     `apply.mjs remove` turns autosave.json off as well.
 // Health probes ("reply with OK") are not saved. No message or error here holds any of the text it checked.
 //
 // Loaded with require(), so no top-level await in this file.
@@ -17,10 +23,59 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = 1;
+export const VERSION = 2;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WRITE_NAME_RE = /^(?:add|batch|create|import|ingest|patch|post|put|remember|save|send|store|update|upload|write)/i;
 const KNOWN_WRITES = new Set(['addMemory']);
+
+// Characters nobody sees. The plugin or the server may drop them, which would join up text that looked harmless here.
+const INVISIBLE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\xAD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF]/g;
+// A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
+const UMRN_RE = /(?<![\w-])[A-Z]\d{7}(?![\w-])/;
+const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_-]|no\b|num\b|number|value|is\b|\.)*[A-Za-z]?(?:[ -]?\d){6,9}(?![\dA-Za-z])/i;
+
+const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
+// The text as it reads once JSON held inside JSON, to any depth, is opened.
+const opened = (text) => visible(text
+  .replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+  .replace(/\\+[nrtbf]/g, ' ')
+  .replace(/\\+(["'/])/g, '$1'));
+
+// A copy with `change` applied to every string and key. Adds each key and each "key: value" to the lists.
+function mapped(value, change, texts, keys, depth = 0) {
+  if (depth > 60) throw new Error('too deep');
+  if (typeof value === 'string') { const text = change(value); texts.push(text); return text; }
+  if (value === null || typeof value !== 'object') { if (value !== undefined) texts.push(String(value)); return value; }
+  if (value instanceof Map || value instanceof Set) return mapped([...value], change, texts, keys, depth + 1);
+  if (Array.isArray(value)) return value.map((item) => mapped(item, change, texts, keys, depth + 1));
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    let name = change(key);
+    keys.add(name);
+    texts.push(name);
+    const next = mapped(item, change, texts, keys, depth + 1);
+    if (next === null || typeof next !== 'object') texts.push(`${name}: ${next}`);
+    while (Object.hasOwn(out, name)) name += ' '; // two keys that read the same once cleaned are both kept
+    out[name] = next;
+  }
+  return out;
+}
+
+/** True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened. */
+export function flagged(value, stopped) {
+  const seen = new Set();
+  for (const change of [(text) => text, visible, opened]) {
+    const texts = [];
+    const keys = new Set();
+    const view = mapped(value, change, texts, keys);
+    const same = JSON.stringify(texts);
+    if (seen.has(same)) continue;
+    seen.add(same);
+    if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
+    if (texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text))) return true;
+  }
+  return false;
+}
 
 // Made-up values only, put together here so that no file holds a whole one. Returns '' when the filter works.
 function selfTest(check) {
@@ -50,11 +105,12 @@ export function loadCheck(folder = HERE) {
     const problem = selfTest(check);
     if (problem) return { blocked: null, reason: `patient filter failed its self-test: ${problem}` };
     // Anything but a clear "not blocked" counts as blocked.
+    const stopped = (value) => {
+      const result = check(value);
+      return !(result?.blocked === false && !result.degraded);
+    };
     const blocked = (value) => {
-      try {
-        const result = check(value);
-        return !(result?.blocked === false && !result.degraded);
-      } catch { return true; }
+      try { return flagged(value, stopped); } catch { return true; }
     };
     return { blocked, reason: '' };
   } catch {
@@ -76,6 +132,9 @@ const PROBE_REPLY_RE = new RegExp(`^[\\s"'\`*]*${TOKEN}[\\s.!"'\`*]*$`, 'i');
 const PROBE_ASK_RE = new RegExp(
   `\\b(?:reply|respond|answer|return|output|say)\\b[^\\n]{0,60}\\b${TOKEN}\\b|\\b(?:health|liveness|connection|gate)[- ]?(?:check|probe|test)\\b|^\\s*ping\\b`, 'i');
 
+const REMEMBER_RE = /\b(?:remember|note|save|store|keep|prefer|always|never|from now on)\b/i;
+const hasText = (value) => (typeof value === 'string' ? value !== '' : Boolean(value) && typeof value === 'object' && Object.entries(value).some(([key, item]) => (!Array.isArray(value) && key !== '') || hasText(item)));
+
 /** The last turn is a health probe: the reply is only a token such as OK, and the message asked for it. */
 export function isProbeTurn(messages) {
   if (!Array.isArray(messages)) return false;
@@ -83,7 +142,8 @@ export function isProbeTurn(messages) {
   messages.forEach((m, i) => { if (m?.role === 'user') at = i; });
   if (at < 0) return false;
   const reply = messages.slice(at + 1).filter((m) => m?.role === 'assistant').map(textOf).join('\n');
-  return PROBE_REPLY_RE.test(reply) && PROBE_ASK_RE.test(textOf(messages[at]));
+  const ask = textOf(messages[at]);
+  return PROBE_REPLY_RE.test(reply) && PROBE_ASK_RE.test(ask) && !REMEMBER_RE.test(ask);
 }
 
 /**
@@ -104,6 +164,16 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
   if (!blocked) warn(`supermemory guard: ${reason}; nothing will be sent and automatic saving is off`);
   const refuse = (args) => (!blocked ? reason : blocked(args) ? 'the patient filter stopped this text' : '');
   const { addMemory, search, getProfile } = proto;
+  // Everything else the client can do. Its own debug log would hold the text, so this runs first.
+  for (const name of Object.getOwnPropertyNames(proto)) {
+    const call = Object.getOwnPropertyDescriptor(proto, name).value;
+    if (['constructor', 'addMemory', 'search', 'getProfile'].includes(name) || typeof call !== 'function') continue;
+    proto[name] = function guardedCall(...args) {
+      const why = hasText(args) ? refuse(args) : '';
+      if (why) throw new Error(`Not sent: ${why}`);
+      return call.apply(this, args);
+    };
+  }
 
   proto.addMemory = async function guardedAddMemory(...args) {
     const why = refuse(args);
@@ -117,6 +187,8 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
   };
   // The older API sends the query with the profile request, so a refused query is left out; the profile itself still loads.
   proto.getProfile = async function guardedGetProfile(query, ...rest) {
+    const tagWhy = hasText(rest) ? refuse(rest) : '';
+    if (tagWhy) throw new Error(`Not sent: ${tagWhy}`);
     const why = query ? refuse([query]) : '';
     if (why) warn(`supermemory guard: search not sent: ${why}`);
     return getProfile.call(this, why ? undefined : query, ...rest);
