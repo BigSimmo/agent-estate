@@ -563,12 +563,12 @@ test('Item 17c: ordinary layout numbers, document id and wrapped lines still pas
 const PATIENT_LINE = 'Patient: Test Person UMRN: Z9999999 Ward';
 const HELVETICA = '/Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding';
 /** One-page PDF whose page content is exactly `stream`. */
-function contentPdf(stream, { font = HELVETICA, contentObj = null } = {}) {
+function contentPdf(stream, { font = HELVETICA, contentObj = null, resources = '', pageExtra = '' } = {}) {
   return buildPdf([
     [1, '<< /Type /Catalog /Pages 2 0 R >>'],
     [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
     [3, `<< ${font} >>`],
-    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [4, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> ${resources} >> /Contents 5 0 R${pageExtra} >>`],
     [5, contentObj ?? streamObj('', stream)],
   ]);
 }
@@ -662,4 +662,148 @@ test('Item 17c: bytes hidden after the end of a compressed stream are refused', 
   const early = 'BT /F1 12 Tf 72 700 Td (Weekly roster) Tj ET\n%\nendstream\nendobj\n% tail';
   assert.equal(scanPdf(contentPdf('', { contentObj: Buffer.from(`<< /Length ${early.length} >>\nstream\n${early}\nendstream`) })).ok, false);
   assert.ok(scanPdf(withTail('', ' /F (other.bin)')).reasons.includes('pdf_external_stream'));
+});
+
+const helvAt = (x, y, text, size = 12) => `/F1 ${size} Tf 1 0 0 1 ${x} ${y} Tm (${text}) Tj`;
+/** Each non-space character at its own place, `pitch` points apart, in Helvetica. */
+const spreadAt = (text, { x = 72, y = 700, pitch = 20, down = 0 } = {}) => [...text]
+  .map((ch, i) => (ch === ' ' ? '' : helvAt(x + i * pitch, y - i * down, ch))).filter(Boolean).join(' ');
+
+test('Item 17c: single-letter labels, option lists and table headers pass', () => {
+  const quiz = [0, 1, 2].map((q) => [helvAt(72, 700 - q * 120, `Question ${q + 1}: which roster rule applies?`),
+    spreadAt('ABCD', { x: 82, y: 660 - q * 120, pitch: 60 })].join(' ')).join(' ');
+  const cases = {
+    answerBoxes: `BT ${helvAt(72, 700, 'Pick one answer')} ET ${[0, 1, 2, 3].map((i) => `${72 + i * 60} 650 30 30 re S BT ${helvAt(82 + i * 60, 660, 'ABCD'[i])} ET`).join(' ')}`,
+    quiz: `BT ${quiz} ET`,
+    optionsDown: `BT ${[...'ABCDE'].map((ch, i) => `${helvAt(72, 700 - i * 20, ch)} ${helvAt(100, 700 - i * 20, `option number ${i + 1}`)}`).join(' ')} ET`,
+    lettersOnlyDown: `BT ${spreadAt('ABCD', { pitch: 0, down: 30 })} ET`,
+    weekdays: `BT ${spreadAt('MTWTF', { x: 150, pitch: 40 })} ${helvAt(72, 680, 'Early')} ${spreadAt('34256', { x: 150, y: 680, pitch: 40 })} ${helvAt(72, 660, 'Late')} ${spreadAt('12121', { x: 150, y: 660, pitch: 40 })} ET`,
+    fullWeek: `BT ${spreadAt('SMTWTFS', { pitch: 40 })} ET`,
+    months: `BT ${spreadAt('JFMAMJJASOND', { pitch: 30 })} ET`,
+    answerKey: `BT ${[...'BCADB'].map((ch, i) => `${helvAt(72, 700 - i * 16, String(i + 1))} ${helvAt(120, 700 - i * 16, ch)}`).join(' ')} ET`,
+    yesNo: `BT ${helvAt(72, 700, 'Done')} ${spreadAt('YNYYN', { x: 150, pitch: 40 })} ET`,
+    proseLines: `BT ${['a ward', 'I think', 'a bed', 'I saw', 'a list'].map((t, i) => helvAt(72, 700 - i * 40, t)).join(' ')} ET`,
+  };
+  for (const [name, stream] of Object.entries(cases)) {
+    const res = scanPdf(contentPdf(stream));
+    assert.equal(res.ok, true, `${name}: ${JSON.stringify(res)}`);
+  }
+});
+
+test('Item 17c: widely spaced identifiers are refused, along lines and down columns', () => {
+  const name = helvAt(72, 740, 'Patient: Test Person');
+  const phi = {
+    boxedUmrn: `${name} ${spreadAt('Z9999999', { pitch: 24 })}`,
+    // The number is split by an unrelated word on each line, so only the column reads as a number.
+    columnUmrn: `${name} ${[...'Z9999999'].map((ch, i) => `${helvAt(72, 700 - i * 16, 'row')} ${helvAt(200, 700 - i * 16, ch)}`).join(' ')}`,
+    columnUnderLabel: `${name} ${helvAt(190, 716, 'UMRN')} ${[...'9999999'].map((ch, i) => `${helvAt(72, 700 - i * 16, 'row')} ${helvAt(200, 700 - i * 16, ch)}`).join(' ')}`,
+  };
+  for (const [key, stream] of Object.entries(phi)) assert.equal(scanPdf(contentPdf(`BT ${stream} ET`)).error, 'phi_blocked', key);
+  const refused = {
+    boxedName: `${helvAt(72, 740, 'Name:')} ${spreadAt('TEST PERSON', { pitch: 24 })}`,
+    boxedNameNoLabel: spreadAt('TEST PERSON', { pitch: 24 }),
+    monthLikeName: spreadAt('JASON', { pitch: 24 }),
+    alphabetStartName: spreadAt('STUART', { pitch: 24 }),
+    mixedCaseFromAtoE: spreadAt('Abed', { pitch: 24 }),
+    labelledFromAtoE: `${helvAt(72, 700, 'Name:')} ${spreadAt('ABED', { x: 150, pitch: 24 })}`,
+    labelledShort: `${helvAt(72, 700, 'Patient:')} ${spreadAt('Joe', { x: 150, pitch: 24 })}`,
+    downName: spreadAt('TESTPERSON', { pitch: 0, down: 20 }),
+    downNameBesideText: [...'PERSON'].map((ch, i) => `${helvAt(72, 700 - i * 16, ch)} ${helvAt(120, 700 - i * 16, 'row')}`).join(' '),
+    diagonalName: spreadAt('PERSON', { pitch: 24, down: 20 }),
+    phone: spreadAt('0400000000', { pitch: 24 }),
+    sixDigits: spreadAt('999999', { pitch: 24 }),
+    lettersThenDigits: spreadAt('WX99999', { pitch: 24 }),
+  };
+  for (const [key, stream] of Object.entries(refused)) {
+    const res = scanPdf(contentPdf(`BT ${stream} ET`));
+    assert.equal(res.ok, false, key);
+    assert.ok(res.error === 'phi_blocked' || res.reasons.includes('pdf_letter_spaced_text'), `${key}: ${JSON.stringify(res)}`);
+  }
+});
+
+/** "Patient: Test Person UMRN: Z999", a decoy, then "9999 Ward": `hide` wraps only the decoy. */
+const withDecoy = (hide, before = '') => `${before} BT ${helvAt(72, 700, 'Patient: Test Person UMRN: Z999')} ET ${hide(`BT ${helvAt(254.1, 700, 'xx')} ET`)} BT ${helvAt(266.1, 700, '9999 Ward')} ET`;
+
+test('Item 17c: an identifier split by hidden decoy letters is refused', () => {
+  assert.equal(scanPdf(contentPdf(withDecoy((d) => d))).ok, true, 'a visible decoy really does change the text');
+  const gs = (dict) => ({ resources: `/ExtGState << /GS1 << ${dict} >> >>` });
+  const spot = { resources: '/ColorSpace << /CS0 [/Separation /Spot /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>] >>' };
+  const cases = {
+    white: [(d) => `q 1 g ${d} Q`],
+    nearWhite: [(d) => `q .97 .96 .98 rg ${d} Q`],
+    whiteCmyk: [(d) => `q 0 0 0 0 k ${d} Q`],
+    whiteStroke: [(d) => `q 1 G 1 Tr ${d} Q`],
+    whiteNamedSpace: [(d) => `q /DeviceRGB cs 1 1 1 sc ${d} Q`],
+    spotNoInk: [(d) => `q /CS0 cs 0 scn ${d} Q`, '', spot],
+    sameAsFill: [(d) => `q .5 g ${d} Q`, 'q .5 g 60 690 500 30 re f Q'],
+    clippedAway: [(d) => `q 0 0 10 10 re W n ${d} Q`],
+    triangleClip: [(d) => `q 0 0 m 612 0 l 0 792 l h W n ${d} Q`],
+    coveredOver: [(d) => `${d} q 1 g 254 695 12.1 20 re f Q`],
+    transparent: [(d) => `q /GS1 gs ${d} Q`, '', gs('/ca 0')],
+    softMask: [(d) => `q /GS1 gs ${d} Q`, '', gs('/SMask << /S /Alpha >>')],
+    textClip: [(d) => `q BT /F1 12 Tf 4 Tr 72 100 Td (Week) Tj ET 0 Tr ${d} Q`],
+    twoWays: [() => `q 1 g BT ${helvAt(254.1, 700, 'x')} ET Q q 0 0 10 10 re W n BT ${helvAt(260.1, 700, 'x')} ET Q`],
+  };
+  for (const [name, [hide, before, opts]] of Object.entries(cases)) {
+    const res = scanPdf(contentPdf(withDecoy(hide, before), opts));
+    assert.equal(res.error, 'phi_blocked', `${name}: ${JSON.stringify(res)}`);
+  }
+  // Decoys past the page edge: the line runs off the crop box, and only what is inside is seen.
+  const edge = `BT ${helvAt(72, 700, 'Patient: Test Person UMRN: Z9999999123')} ET`;
+  assert.equal(scanPdf(contentPdf(edge)).ok, true);
+  assert.equal(scanPdf(contentPdf(edge, { pageExtra: ' /CropBox [0 0 281 792]' })).error, 'phi_blocked');
+  assert.ok(scanPdf(contentPdf(edge, { pageExtra: ' /CropBox [0 0 /x 792]' })).reasons.includes('pdf_malformed'));
+});
+
+test('Item 17c: ordinary coloured, clipped and highlighted pages still pass', () => {
+  const cases = {
+    whiteHeadingOnBanner: `q 0 0 .5 rg 60 690 500 30 re f 1 g BT ${helvAt(72, 700, 'Weekly roster')} ET Q BT ${helvAt(72, 660, 'All shifts are covered')} ET`,
+    clippedCells: `q 70 695 100 16 re W n BT ${helvAt(72, 700, 'Early')} ET Q q 170 695 100 16 re W n BT ${helvAt(172, 700, 'Late')} ET Q`,
+    roundedClip: `q 60 690 m 560 690 l 570 690 570 700 570 710 c 60 710 l h W n BT ${helvAt(72, 700, 'Weekly roster')} ET Q`,
+    highlightAfter: `BT ${helvAt(72, 700, 'Weekly roster')} ET q 1 1 0 rg 70 695 90 16 re f Q`,
+    blackRules: `0 g 60 690 500 1 re f BT ${helvAt(72, 700, 'Weekly roster')} ET 60 720 500 1 re f`,
+    whiteWeekHeader: `q 0 0 .5 rg 60 690 500 30 re f 1 g BT ${spreadAt('MTWTF', { pitch: 40 })} ET Q`,
+  };
+  for (const [name, stream] of Object.entries(cases)) assert.equal(scanPdf(contentPdf(stream)).ok, true, `${name}: ${JSON.stringify(scanPdf(contentPdf(stream)))}`);
+});
+
+/** Reference ASCII85 encoder for the tests. */
+function a85(buf) {
+  let out = '';
+  for (let i = 0; i < buf.length; i += 4) {
+    const chunk = buf.subarray(i, i + 4);
+    let n = Buffer.concat([chunk, Buffer.alloc(4 - chunk.length)]).readUInt32BE();
+    if (n === 0 && chunk.length === 4) { out += 'z'; continue; }
+    const digits = [];
+    for (let k = 0; k < 5; k += 1) { digits.unshift(String.fromCharCode(33 + (n % 85))); n = Math.floor(n / 85); }
+    out += digits.slice(0, chunk.length + 1).join('');
+  }
+  return `${out}~>`;
+}
+
+test('Item 17c: ASCII85 + Flate streams are read strictly', () => {
+  const page = (body, filter = '[ /ASCII85Decode /FlateDecode ]') => contentPdf('', {
+    contentObj: Buffer.from(`<< /Filter ${filter} /Length ${body.length} >>\nstream\n${body}endstream`, 'latin1'),
+  });
+  const packed = (text) => a85(deflateSync(Buffer.from(`BT /F1 12 Tf 72 700 Td (${text}) Tj ET`)));
+  for (const pad of ['', 'x', 'xx', 'xxx', 'xxxx']) assert.equal(scanPdf(page(packed(`Weekly roster${pad}`))).ok, true, pad);
+  assert.equal(scanPdf(page(packed('Weekly roster').replace(/(.{20})/g, '$1\n'))).ok, true, 'line breaks');
+  assert.equal(scanPdf(page(packed('Weekly roster'), '[/A85 /Fl]')).ok, true);
+  assert.equal(scanPdf(page(a85(Buffer.from('BT /F1 12 Tf 72 700 Td (Weekly roster\0\0\0\0\0\0\0\0) Tj ET')), '/ASCII85Decode')).ok, false, 'decoded NUL bytes are not text');
+  assert.equal(scanPdf(page(packed(PATIENT_LINE))).error, 'phi_blocked');
+
+  const good = packed('Weekly roster');
+  const bad = {
+    noEnd: good.slice(0, -2), afterEnd: `${good}${PATIENT_LINE}`, secondEnd: `${good}~>`, badChar: `${good.slice(0, 5)}v${good.slice(5)}`,
+    zInsideGroup: `${good.slice(0, 7)}z${good.slice(7)}`, loneFinalChar: `${a85(Buffer.from('abcd')).slice(0, -2)}!~>`, tooBig: 's8W-"~>', tooBigTail: 'uu~>',
+    splitEnd: good.replace('~>', '~ >'), trailingData: a85(Buffer.concat([deflateSync(Buffer.from('BT ET')), Buffer.from(PATIENT_LINE)])),
+  };
+  for (const [name, body] of Object.entries(bad)) {
+    const res = scanPdf(page(body));
+    assert.equal(res.error, 'attachment_unscannable', `${name}: ${JSON.stringify(res)}`);
+    assert.ok(res.reasons.some((r) => ['pdf_stream_not_decodable', 'pdf_trailing_stream_data'].includes(r)), `${name}: ${JSON.stringify(res)}`);
+  }
+  for (const filter of ['[/FlateDecode /ASCII85Decode]', '[/ASCII85Decode /ASCII85Decode]', '[/ASCII85Decode /LZWDecode]', '[/ASCIIHexDecode /FlateDecode]']) {
+    assert.ok(scanPdf(page(good, filter)).reasons.includes('pdf_unsupported_stream_filter'), filter);
+  }
 });

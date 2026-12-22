@@ -1,6 +1,7 @@
 // Strict zero-dependency PDF 1.0-2.0 structural parser for paperclip-upload-scan.mjs (Item 17c).
-// Allows a PDF ONLY when every page's text is structurally verified and extracted without unread images,
-// attachments, forms, active content, encryption, custom font encodings, or limit violations.
+// Allows a PDF ONLY when all of its text could be read and handed to the filters: no unread images, attachments, forms,
+// active content, encryption, custom font encodings, unsupported stream filters (only Flate, ASCII85, or ASCII85 then
+// Flate, are read) or limit violations. It reads text; it does not prove what a reader sees on the page.
 
 import { inflateSync } from 'node:zlib';
 
@@ -71,15 +72,28 @@ function standardWidthOf(baseFont) {
   return (ch) => STANDARD_WIDTH_MAPS[name].get(ch) ?? 556;
 }
 
-// --- Page layout: what a reader sees, rebuilt from glyph positions ---
+// --- Page layout: the page text rebuilt from glyph positions ---
 // Drawing order and string boundaries say nothing reliable about words, so each glyph is placed on the page, sorted
-// along its baseline, and the gaps between glyphs decide where words break.
+// along its baseline, and the gaps between glyphs decide where words break. This is not a renderer: it does not work
+// out what a reader can see. Glyphs that may not be visible (see `marks` below) are still read, and the text is
+// screened again without them, so a hidden decoy cannot split an identifier. Overprinting by strokes, shadings or
+// blend modes is not tracked.
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 const matMul = (m, n) => [
   m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
   m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
   m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
 ];
+const mapPoint = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+const boxOf = (points) => {
+  const box = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const [x, y] of points) {
+    box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y); box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y);
+  }
+  return box;
+};
+const overlapBox = (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+const inBox = (box, [x, y]) => x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3];
 const MIN_TEXT_POINTS = 2; // smaller drawn text is not legible, only a way to break up what the filter reads
 const WIDE_GAPS = [0.3, 0.45, 0.7, 1]; // gaps (em) at which short fragments are also tried as one word
 const isAlnum = (ch) => /[\p{L}\p{N}]/u.test(ch);
@@ -110,27 +124,129 @@ function groupLines(glyphs, checkTime) {
   return lines;
 }
 
-/** Returns { texts, reasons }: the page text at several word-gap sizes, and why it cannot be relied on (if so). */
-function readPageLayout(glyphs, checkTime) {
+// --- Letters and digits standing alone ---
+// They are either labels (answer boxes, option lists, weekday headers) or text written one character at a time.
+const WEEKDAY_LETTERS = 'MTWTFSSMTWTFSS';
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const MONTH_LETTERS = 'JFMAMJJASONDJFMAMJJASOND';
+const FIELD_LABEL_RE = /(?:^|[^\p{L}])(?:name|surname|patient|pt|client|dear|attn|mr|mrs|ms|miss|mx|dr|prof)[^\p{L}\p{N}]*$/iu;
+
+/** True when the letters split fully into label sequences: A B C D..., weekdays, all twelve months, one letter repeated. */
+function isLabelSequence(upper) {
+  const reach = [true];
+  for (let end = 1; end <= upper.length; end += 1) {
+    reach[end] = false;
+    for (let start = Math.max(0, end - 26); start <= end - 3 && !reach[end]; start += 1) {
+      const part = reach[start] ? upper.slice(start, end) : null;
+      reach[end] = part !== null && (ALPHABET.includes(part) || WEEKDAY_LETTERS.includes(part)
+        || (part.length === 12 && MONTH_LETTERS.includes(part)) || part === part[0].repeat(part.length));
+    }
+  }
+  return reach[upper.length];
+}
+
+/** Could this run of lone characters be a name or number written one character at a time? */
+function looksLetterSpaced({ text, before, sameLine }) {
+  const chars = [...text].filter(isAlnum);
+  const letters = chars.filter((ch) => !/\p{N}/u.test(ch)).join('');
+  if (chars.length - letters.length >= 6) return true;
+  if (sameLine && /\p{L}{1,3}\p{N}{5}/u.test(chars.join(''))) return true;
+  const labelled = FIELD_LABEL_RE.test(before);
+  if (letters.length < (labelled ? 3 : 4)) return false;
+  const upper = letters.normalize('NFD').replace(/\p{M}/gu, '').toUpperCase();
+  if (/^[B-DF-HJ-NP-TV-XZ]+$/.test(upper)) return false; // no vowel: not a word
+  if (/^[AI]+$/.test(upper)) return false; // the words "a" and "I" at the start of several lines
+  const oneCase = letters === letters.toUpperCase() || letters === letters.toLowerCase();
+  if (oneCase && (isLabelSequence(upper) || (!labelled && /^(?:[A-E]+|[YNX]+)$/.test(upper)))) return false; // also answer keys
+  return true;
+}
+
+const isLone = (chunk) => [...chunk.text].length === 1;
+const isShort = (chunk) => [...chunk.text].filter(isAlnum).length <= 1;
+
+/** Runs of lone characters in a list of chunks. Lone punctuation does not end a run. */
+function loneRuns(chunks, sameLine) {
+  const runs = [];
+  let run = null; let before = '';
+  for (const chunk of chunks) {
+    if (isLone(chunk)) {
+      if (!run) { run = { text: '', before, sameLine }; runs.push(run); }
+      run.text += chunk.text;
+    } else run = null;
+    before = `${before} ${chunk.text}`.slice(-40);
+  }
+  return runs;
+}
+
+/** Joins short chunks that follow each other. `size(chunk)` is the distance before it; 1.5 times the least breaks a word. */
+function rejoin(chunks, size) {
+  let out = '';
+  for (let i = 0; i < chunks.length;) {
+    let end = i + 1;
+    while (end < chunks.length && isShort(chunks[end]) && isShort(chunks[end - 1])) end += 1;
+    const sizes = size ? chunks.slice(i + 1, end).map(size) : [];
+    const least = sizes.reduce((a, b) => Math.min(a, b), Infinity);
+    out += (out ? ' ' : '') + chunks.slice(i, end).map((c, k) => (k && size && sizes[k - 1] >= 1.5 * least ? ' ' : '') + c.text).join('');
+    i = end;
+  }
+  return out;
+}
+
+/** Lone characters stacked in a column, top to bottom, each column with the text right above it. */
+function readColumns(chunkLines, checkTime) {
+  const lone = [];
+  chunkLines.forEach((chunks, row) => {
+    for (const chunk of chunks) if (isLone(chunk)) lone.push({ ...chunk, row, mid: (chunk.from + chunk.to) / 2, angle: chunks.angle });
+  });
+  lone.sort((a, b) => a.angle - b.angle || a.mid - b.mid);
+  const columns = [];
+  for (const chunk of lone) {
+    checkTime();
+    const column = columns.at(-1);
+    if (column && column[0].angle === chunk.angle && chunk.mid - column.at(-1).mid <= 0.3 * chunk.em) column.push(chunk);
+    else columns.push([chunk]);
+  }
+  return columns.filter((column) => column.length > 1).map((column) => {
+    checkTime();
+    column.sort((a, b) => a.row - b.row);
+    const head = column[0];
+    const above = chunkLines[head.row - 1];
+    const label = above?.angle === head.angle ? above.filter((c) => c.from <= head.mid && c.to >= head.mid).map((c) => c.text).join(' ') : '';
+    const adjacent = [];
+    column.forEach((c, i) => {
+      if (!i || c.row - column[i - 1].row > 1) adjacent.push({ text: '', before: i ? '' : label, sameLine: true });
+      adjacent.at(-1).text += c.text;
+    });
+    const stacked = column.map((c, i) => ({ text: c.text, step: i ? column[i - 1].across - c.across : 0 }));
+    return { adjacent, texts: [rejoin(stacked), rejoin(stacked, (c) => c.step)].map((text) => `${label} ${text}`.trim()) };
+  });
+}
+
+/**
+ * Returns { texts, reasons }: these glyphs as text at several word-gap sizes, and why it cannot be relied on (if so).
+ * Glyphs marked with a kind in `hidden` are left out; with `close`, the room they took up is not counted as a gap.
+ */
+function layoutText(glyphs, checkTime, hidden = new Set(), close = false) {
   const reasons = new Set();
   const lines = [];
   for (const line of groupLines(glyphs, checkTime)) {
     const out = [];
-    let prev = null; let space = false;
+    let prev = null; let space = false; let room = 0;
     for (const g of line) {
       checkTime();
+      if (g.marks.some((mark) => hidden.has(mark))) { if (close) room += g.advance; continue; }
       if (g.ch === ' ') { space = true; continue; }
       if (prev) {
-        const step = g.along - prev.along;
+        const step = g.along - prev.along - room;
         if (step <= 0.3 * prev.advance) {
           if (g.ch === prev.ch) continue; // the same letter drawn twice in place (simulated bold)
           reasons.add('pdf_overlapping_text');
         }
         const gap = (step - prev.advance) / Math.max(prev.em, g.em);
         if (space && gap < 0.1) reasons.add('pdf_cancelled_space'); // a space is written here but none is seen
-        out.push({ ch: g.ch, gap, space });
-      } else out.push({ ch: g.ch, gap: Infinity, space: false });
-      prev = g; space = false;
+        out.push({ g, ch: g.ch, gap, space });
+      } else out.push({ g, ch: g.ch, gap: Infinity, space: false });
+      prev = g; space = false; room = 0;
     }
     if (out.length) lines.push(out);
   }
@@ -138,23 +254,29 @@ function readPageLayout(glyphs, checkTime) {
   const atGap = (size) => lines.map((line) => line.map((g, i) => (i && g.gap >= size ? ` ${g.ch}` : g.ch)).join('')).join('\n');
   const texts = [atGap(0.1), atGap(0.2)];
 
-  // Letters still standing alone are letter-spaced text (or boxes, one letter each): word breaks cannot be told.
-  let letters = 0; let digits = 0;
-  for (const token of texts[1].split(/\s+/)) {
-    if ([...token].length !== 1) { letters = 0; digits = 0; continue; }
-    if (/\p{N}/u.test(token)) digits += 1; else if (isAlnum(token)) letters += 1;
-    if ((letters && letters + digits >= 4) || digits >= 6) { reasons.add('pdf_letter_spaced_text'); break; }
-  }
-
-  // Words cut into short fragments with wider gaps: try each gap size that could separate words from fragments.
   const chunkLines = lines.map((line) => {
     const chunks = [];
-    for (const g of line) {
-      if (!chunks.length || g.gap >= 0.2) chunks.push({ text: g.ch, gap: g.gap, space: g.space });
-      else chunks[chunks.length - 1].text += g.ch;
+    for (const { g, ch, gap, space } of line) {
+      const last = chunks.at(-1);
+      if (last && gap < 0.2) { last.text += ch; last.to = g.along + g.advance; }
+      else chunks.push({ text: ch, gap, space, from: g.along, to: g.along + g.advance, step: last ? g.along - last.from : 0, across: g.across, em: g.em });
     }
+    chunks.angle = Math.round(line[0].g.angle * 1000);
     return chunks;
   });
+
+  // Lone characters, rejoined along lines, from line to line, and down columns. The joins are screened like any other
+  // text; a join that could itself be a name or number is refused, because its word breaks cannot be told.
+  const flat = chunkLines.flat();
+  const columns = readColumns(chunkLines, checkTime);
+  const runs = [...chunkLines.flatMap((chunks) => loneRuns(chunks, true)), ...loneRuns(flat, false), ...columns.flatMap((c) => c.adjacent)];
+  if (runs.some(looksLetterSpaced)) reasons.add('pdf_letter_spaced_text');
+  const hasPairs = flat.some((c, i) => i && isShort(c) && isShort(flat[i - 1]));
+  for (const size of hasPairs ? [null, (c) => c.gap, (c) => c.step] : []) texts.push(chunkLines.map((chunks) => rejoin(chunks, size)).join('\n'));
+  for (const { text } of loneRuns(flat, false)) if (text.length > 1) texts.push(text);
+  for (const column of columns) texts.push(...column.texts);
+
+  // Words cut into short fragments with wider gaps: try each gap size that could separate words from fragments.
   for (const size of WIDE_GAPS) {
     checkTime();
     texts.push(chunkLines.map((chunks) => chunks.map((c, i) => {
@@ -164,6 +286,31 @@ function readPageLayout(glyphs, checkTime) {
     }).join('')).join('\n'));
   }
   return { texts: [...new Set(texts)], reasons };
+}
+
+/** Which kinds of possibly hidden glyph to leave out: every combination of a few kinds, else each one, all but one, all. */
+function hiddenCombinations(kinds) {
+  if (kinds.length <= 4) return Array.from({ length: 2 ** kinds.length - 1 }, (_, i) => new Set(kinds.filter((__, k) => ((i + 1) >> k) & 1)));
+  return [new Set(kinds), ...kinds.flatMap((kind) => [new Set([kind]), new Set(kinds.filter((k) => k !== kind))])];
+}
+
+/** The page text, plus the lines that read differently once possibly hidden glyphs are left out. */
+function readPageLayout(glyphs, checkTime) {
+  const { texts, reasons } = layoutText(glyphs, checkTime);
+  const kinds = [...new Set(glyphs.flatMap((g) => g.marks))];
+  if (!kinds.length) return { texts, reasons };
+  const seen = new Set(texts.flatMap((text) => text.split('\n')));
+  for (const hidden of hiddenCombinations(kinds)) {
+    const visible = layoutText(glyphs, checkTime, hidden);
+    for (const reason of visible.reasons) reasons.add(reason);
+    for (const text of [...visible.texts, ...layoutText(glyphs, checkTime, hidden, true).texts]) {
+      const lines = text.split('\n');
+      const changed = lines.map((line) => !seen.has(line));
+      if (changed.includes(true)) texts.push(lines.filter((_, i) => changed[i - 1] || changed[i] || changed[i + 1]).join('\n'));
+      for (const line of lines) seen.add(line);
+    }
+  }
+  return { texts, reasons };
 }
 
 const ATTACHMENT_NAMES = new Set(['EmbeddedFiles', 'Filespec', 'AF', 'EF']);
@@ -184,6 +331,26 @@ export function inflateWhole(data, maxOutputLength) {
     throw Object.assign(new Error('bytes after the end of the compressed stream'), { code: 'PDF_TRAILING_STREAM_DATA' });
   }
   return buffer;
+}
+
+/** Strict ASCII85 (PDF form): groups of five, `z` only between groups, one `~>` at the very end. Throws on anything else. */
+export function decodeAscii85(data) {
+  const text = data.toString('latin1').replace(/[\0\t\n\f\r ]+/g, (gap, at, all) => (all[at - 1] === '~' ? '?' : ''));
+  if (!/^[!-uz]*~>$/.test(text)) throw new Error('not ASCII85');
+  const out = Buffer.alloc(text.length * 4);
+  let size = 0;
+  for (let i = 0; i < text.length - 2;) {
+    if (text[i] === 'z') { size += 4; i += 1; continue; } // four zero bytes
+    const group = text.slice(i, Math.min(i + 5, text.length - 2));
+    if (group.length === 1 || group.includes('z')) throw new Error('broken ASCII85 group');
+    let value = 0;
+    for (const ch of group.padEnd(5, 'u')) value = value * 85 + ch.charCodeAt(0) - 33;
+    if (value > 0xffffffff) throw new Error('ASCII85 group too large');
+    out.writeUInt32BE(value, size);
+    size += group.length - 1;
+    i += 5;
+  }
+  return out.subarray(0, size);
 }
 
 class PdfLimitError extends Error {
@@ -417,16 +584,41 @@ function collectNodeFlags(node, flags, checkTime) {
   for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
 }
 
+const FULL_PLANE = [-Infinity, -Infinity, Infinity, Infinity];
+const SPACE_SIZES = { DeviceGray: 1, CalGray: 1, DeviceRGB: 3, CalRGB: 3, DeviceCMYK: 4 };
+const BLACK = { rgb: [0, 0, 0], kind: '' };
+const isNear = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 0.1);
+
+/** A plain colour as { rgb }, or one of a space not read here (spot, indexed, pattern) as its own `kind` of doubt. */
+function readColour(size, values, spaceName = '') {
+  if (size === values.length && values.every((v) => typeof v === 'number')) {
+    if (size === 1) return { rgb: [values[0], values[0], values[0]], kind: '' };
+    if (size === 3) return { rgb: values, kind: '' };
+    if (size === 4) return { rgb: values.slice(0, 3).map((v) => 1 - Math.min(1, v + values[3])), kind: '' };
+  }
+  return { rgb: null, kind: `colour:${spaceName}:${values.join(',')}` };
+}
+const COLOUR_OPS = { g: ['fill', 1], rg: ['fill', 3], k: ['fill', 4], G: ['stroke', 1], RG: ['stroke', 3], K: ['stroke', 4] };
+const PATH_POINTS = { m: 1, l: 1, v: 2, y: 2, c: 3 };
+const FILL_OPS = new Set(['f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+const PAINT_OPS = new Set([...FILL_OPS, 'S', 's', 'n']);
+
 const TEXT_STATE_OPS = { Tc: 'charSpace', Tw: 'wordSpace', Tz: 'scale', TL: 'leading', Ts: 'rise', Tr: 'mode' };
 
-function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime, hidden) {
+function extractPageContentText(streamText, { fonts: pageFonts, extGStates: pageExtGStates, colourSpaces, box: pageBox }, checkTime, hidden) {
   const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true, comments: hidden });
   const stack = [];
   const stateStack = [];
   const pieces = [];
   const glyphs = [];
   const reasons = new Set();
-  let state = { font: null, size: 0, charSpace: 0, wordSpace: 0, scale: 100, leading: 0, rise: 0, mode: 0, ctm: IDENTITY };
+  let state = { font: null, size: 0, charSpace: 0, wordSpace: 0, scale: 100, leading: 0, rise: 0, mode: 0, ctm: IDENTITY,
+    fill: BLACK, stroke: BLACK, fillSpace: 'DeviceGray', strokeSpace: 'DeviceGray', fillAlpha: 1, strokeAlpha: 1, masked: false,
+    clip: FULL_PLANE, clipKind: '' };
+  const fills = []; // painted areas so far: [bounding box, colour]
+  let path = { points: [], curved: false, clip: false };
+  let clipCount = 0;
+  let textClip = false;
   let inText = false;
   let tm = IDENTITY;
   let lineMatrix = IDENTITY;
@@ -441,6 +633,48 @@ function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime
   const numbers = (count) => {
     if (stack.length !== count || stack.some((n) => n.type !== 'number')) { reasons.add('pdf_malformed'); return null; }
     return stack.map((n) => n.value);
+  };
+
+  // Is the path one upright rectangle on the page?
+  const isPlainRect = () => {
+    let { points } = path;
+    if (points.length === 5 && points[4][0] === points[0][0] && points[4][1] === points[0][1]) points = points.slice(0, 4);
+    if (path.curved || points.length !== 4) return false;
+    const flat = points.map((p, i) => {
+      const next = points[(i + 1) % 4];
+      return (Math.abs(p[0] - next[0]) < 0.01 ? 'v' : '') + (Math.abs(p[1] - next[1]) < 0.01 ? 'h' : '');
+    }).join('');
+    return flat === 'vhvh' || flat === 'hvhv';
+  };
+  const endPath = (filled) => {
+    const box = path.points.length ? boxOf(path.points) : null;
+    if (box && filled) {
+      for (const g of glyphs) if (!g.marks.includes('covered') && inBox(box, g.middle)) g.marks.push('covered');
+      fills.push([box, state.fill.rgb]);
+    }
+    if (path.clip) {
+      state = { ...state, clip: overlapBox(state.clip, box ?? [0, 0, 0, 0]) };
+      if (!isPlainRect()) { clipCount += 1; state.clipKind = `clip:${clipCount}`; }
+    }
+    path = { points: [], curved: false, clip: false };
+  };
+
+  // Reasons to doubt that a glyph can be seen. None refuses the file: the text is also screened without these glyphs.
+  const doubts = (corners, middle) => {
+    const marks = new Set();
+    if (corners.some((p) => !inBox(pageBox, p))) marks.add('off_page');
+    if (corners.some((p) => !inBox(state.clip, p))) marks.add('clipped');
+    if (state.clipKind) marks.add(state.clipKind);
+    const inks = [];
+    if (![1, 5].includes(state.mode)) inks.push([state.fill, state.fillAlpha]);
+    if ([1, 2, 5, 6].includes(state.mode)) inks.push([state.stroke, state.strokeAlpha]);
+    for (const [{ rgb, kind }, alpha] of inks) {
+      if (kind) marks.add(kind);
+      if (alpha < 0.2 || state.masked) marks.add('transparent');
+      if (rgb && Math.min(...rgb) >= 0.85) marks.add('white');
+      if (rgb && fills.some(([box, colour]) => colour && isNear(colour, rgb) && inBox(box, middle))) marks.add('same_as_fill');
+    }
+    return [...marks];
   };
 
   const showString = (node) => {
@@ -464,7 +698,11 @@ function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime
         if (!(em >= MIN_TEXT_POINTS && height >= MIN_TEXT_POINTS)) reasons.add('pdf_illegible_text');
         if (state.mode === 3 || state.mode === 7) reasons.add('pdf_invisible_text');
       }
-      glyphs.push({ ch, x: m[4], y: m[5], angle: Math.atan2(m[1], m[0]), em, height, advance: (width / 1000) * em });
+      const w = width / 1000;
+      const middle = mapPoint(m, w / 2, 0.25);
+      const corners = [mapPoint(m, w * 0.1, 0.05), mapPoint(m, w * 0.9, 0.05), mapPoint(m, w * 0.1, 0.45), mapPoint(m, w * 0.9, 0.45)];
+      if (state.mode >= 4) textClip = true;
+      glyphs.push({ ch, x: m[4], y: m[5], angle: Math.atan2(m[1], m[0]), em, height, advance: w * em, middle, marks: doubts(corners, middle) });
       advance(((width / 1000) * state.size + state.charSpace + (bytes[i] === 0x20 ? state.wordSpace : 0)) * hScale);
     }
     return decoded.text;
@@ -484,6 +722,46 @@ function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime
       if (inText === (op === 'BT')) reasons.add('pdf_malformed');
       inText = op === 'BT';
       if (inText) { place(IDENTITY); positionUnsure = false; }
+      else if (textClip) { clipCount += 1; state = { ...state, clipKind: `clip:${clipCount}` }; textClip = false; }
+      return;
+    }
+    if (Object.hasOwn(PATH_POINTS, op)) {
+      const n = numbers(PATH_POINTS[op] * 2);
+      if (!n) return;
+      for (let i = 0; i < n.length; i += 2) path.points.push(mapPoint(state.ctm, n[i], n[i + 1]));
+      if (n.length > 2) path.curved = true;
+      return;
+    }
+    if (op === 're') {
+      const n = numbers(4);
+      if (!n) return;
+      const [x, y, w, h] = n;
+      for (const [px, py] of [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) path.points.push(mapPoint(state.ctm, px, py));
+      return;
+    }
+    if (op === 'W' || op === 'W*') { path.clip = true; return; }
+    if (PAINT_OPS.has(op)) { endPath(FILL_OPS.has(op)); return; }
+    if (op === 'sh') { // paints the whole clip area
+      for (const g of glyphs) if (!g.marks.includes('covered') && inBox(state.clip, g.middle)) g.marks.push('covered');
+      return;
+    }
+    if (Object.hasOwn(COLOUR_OPS, op)) {
+      const [use, size] = COLOUR_OPS[op];
+      const n = numbers(size);
+      if (n) state = { ...state, [use]: readColour(size, n), [`${use}Space`]: ['', 'DeviceGray', '', 'DeviceRGB', 'DeviceCMYK'][size] };
+      return;
+    }
+    if (op === 'cs' || op === 'CS') {
+      const use = op === 'cs' ? 'fill' : 'stroke';
+      const name = stack.at(-1)?.type === 'name' ? stack.at(-1).value : '';
+      const plain = SPACE_SIZES[name] ?? colourSpaces.get(name);
+      state = { ...state, [`${use}Space`]: name, [use]: plain ? BLACK : readColour(0, ['initial'], name) };
+      return;
+    }
+    if (['sc', 'scn', 'SC', 'SCN'].includes(op)) {
+      const use = op[0] === 's' ? 'fill' : 'stroke';
+      const name = state[`${use}Space`];
+      state = { ...state, [use]: readColour(SPACE_SIZES[name] ?? colourSpaces.get(name) ?? 0, stack.map((n) => n.value), name) };
       return;
     }
     if (op === 'cm' || op === 'Tm') {
@@ -519,6 +797,7 @@ function extractPageContentText(streamText, pageFonts, pageExtGStates, checkTime
       const gs = gsNode?.type === 'name' ? pageExtGStates.get(gsNode.value) : null;
       if (!gs || gs.invalid) { reasons.add('pdf_malformed'); state = { ...state, font: null }; }
       else if (gs.hasFont) { reasons.add('pdf_custom_font_encoding'); state = { ...state, font: null }; }
+      else state = { ...state, ...gs.look };
       return;
     }
     if (op === 'Tj' || op === "'") {
@@ -761,6 +1040,11 @@ export function scanPdfDocument(buf, userLimits = {}) {
         } else throw new PdfLimitError('pdf_unsupported_stream_filter');
       }
       let data = Buffer.from(raw.slice(sStart, sEnd), 'latin1');
+      if (['ASCII85Decode', 'A85'].includes(filters[0])) {
+        try { data = decodeAscii85(data); } catch { throw new PdfLimitError('pdf_stream_not_decodable'); }
+        if (data.length > limits.maxInflateBytes) throw new PdfLimitError('pdf_decompression_limit');
+        filters = filters.slice(1);
+      }
       if (filters.length > 1 || (filters.length === 1 && !['FlateDecode', 'Fl'].includes(filters[0]))) {
         throw new PdfLimitError('pdf_unsupported_stream_filter');
       }
@@ -868,7 +1152,14 @@ export function scanPdfDocument(buf, userLimits = {}) {
 
     const leafPages = [];
     const seenPageTreeIds = new Set();
-    const walkPages = (nodeRef, inheritedResources, depth) => {
+    // The visible part of a page: CropBox within MediaBox, both inheritable.
+    const readBox = (node) => {
+      const list = resolveRef(node);
+      const n = list?.type === 'array' ? list.items.map(resolveRef) : [];
+      if (n.length !== 4 || n.some((v) => v?.type !== 'number')) throw new PdfLimitError('pdf_malformed');
+      return boxOf([[n[0].value, n[1].value], [n[2].value, n[3].value]]);
+    };
+    const walkPages = (nodeRef, inheritedResources, inheritedBoxes, depth) => {
       checkTime();
       const nodeObj = lookupRefObject(nodeRef);
       if (!nodeObj || depth > limits.maxDepth || seenPageTreeIds.has(nodeObj.num)) throw new PdfLimitError('pdf_malformed');
@@ -876,22 +1167,24 @@ export function scanPdfDocument(buf, userLimits = {}) {
       const node = nodeObj.value;
       if (!node || node.type !== 'dict') throw new PdfLimitError('pdf_malformed');
       const resources = resolveRef(node.entries.get('Resources')) ?? inheritedResources;
+      const boxes = ['MediaBox', 'CropBox'].map((name, i) => node.entries.get(name) ?? inheritedBoxes[i]);
       const typeName = node.entries.get('Type')?.value;
       if (typeName === 'Pages') {
         const kids = resolveRef(node.entries.get('Kids'));
         if (!kids || kids.type !== 'array') throw new PdfLimitError('pdf_malformed');
         for (const kid of kids.items) {
           if (kid.type !== 'ref') throw new PdfLimitError('pdf_malformed');
-          walkPages(kid, resources, depth + 1);
+          walkPages(kid, resources, boxes, depth + 1);
         }
       } else if (typeName === 'Page') {
-        leafPages.push({ nodeId: nodeObj.num, node, resources });
+        const media = readBox(boxes[0]);
+        leafPages.push({ nodeId: nodeObj.num, node, resources, box: boxes[1] ? overlapBox(media, readBox(boxes[1])) : media });
         if (leafPages.length > limits.maxPages) throw new PdfLimitError('pdf_too_many_pages');
       } else {
         throw new PdfLimitError('pdf_malformed');
       }
     };
-    walkPages(pagesRef, null, 0);
+    walkPages(pagesRef, null, [], 0);
 
     if (leafPages.length === 0) return fatal('pdf_no_pages');
     if (leafPages.length !== declaredCount.value) return fatal('pdf_malformed');
@@ -949,15 +1242,31 @@ export function scanPdfDocument(buf, userLimits = {}) {
                 flags.add('pdf_custom_font_encoding');
                 pageExtGStates.set(gsName, { hasFont: true });
               } else {
-                pageExtGStates.set(gsName, { safe: true });
+                const look = {};
+                const [fillAlpha, strokeAlpha, mask] = ['ca', 'CA', 'SMask'].map((name) => resolveRef(gsDict.entries.get(name)));
+                if (fillAlpha) look.fillAlpha = fillAlpha.type === 'number' ? fillAlpha.value : 0;
+                if (strokeAlpha) look.strokeAlpha = strokeAlpha.type === 'number' ? strokeAlpha.value : 0;
+                if (mask) look.masked = mask.value !== 'None';
+                pageExtGStates.set(gsName, { look });
               }
             }
           }
         }
         page.extGStates = pageExtGStates;
+        // Colour spaces with plain grey, RGB or CMYK parts, by number of parts. Any other space is left out.
+        page.colourSpaces = new Map();
+        const spaces = resolveRef(page.resources.entries.get('ColorSpace'));
+        for (const [csName, csRef] of spaces?.type === 'dict' ? spaces.entries : []) {
+          const space = resolveRef(csRef);
+          const family = space?.type === 'array' ? resolveRef(space.items[0])?.value : space?.value;
+          const profile = family === 'ICCBased' ? resolveRef(space.items[1]) : null;
+          const size = SPACE_SIZES[family] ?? (profile?.type === 'dict' ? resolveRef(profile.entries.get('N'))?.value : null);
+          if ([1, 3, 4].includes(size)) page.colourSpaces.set(csName, size);
+        }
       } else {
         page.fonts = new Map();
         page.extGStates = new Map();
+        page.colourSpaces = new Map();
       }
 
       const contentsNode = page.node.entries.get('Contents');
@@ -975,7 +1284,7 @@ export function scanPdfDocument(buf, userLimits = {}) {
         pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
       }
       source.push(pageStreamParts.join('\n'));
-      const extracted = extractPageContentText(pageStreamParts.join('\n'), page.fonts, page.extGStates, checkTime, hidden);
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), page, checkTime, hidden);
       for (const reason of extracted.reasons) flags.add(reason);
       texts.push(...extracted.layoutTexts);
       const joinedNoSpace = extracted.pieces.join('');

@@ -165,9 +165,12 @@ the issue to `in_progress` for that run, and the run report set it back to `bloc
   unchanged, and a human cancelled/done decision that lands during the write is restored with the board key. Leave it
   off until the upstream transition can be made conditional. Closing still needs the `[PROOF]` checks.
   Attachment uploads (G32): plain text files (strict UTF-8) and multipart text parts are scanned (text and file names)
-  with the shared secret and patient filters and forwarded untouched. Every PDF is refused for now
-  (`pdf_coverage_unverified`: the scanner cannot prove it read every page), as are patient details, secrets and other
-  content that cannot be read (images, archives), all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
+  with the shared secret and patient filters and forwarded untouched. A PDF passes only if all its text
+  could be read (`paperclip-pdf-parser.mjs`: standard fonts and encodings, Flate and ASCII85 streams, no images, forms or
+  attachments) and the filters find nothing. Text that may be hidden (white, clipped, covered, off the page) is still
+  screened, and the page is screened again without it; the scanner does not prove what a reader sees. Names or numbers
+  written one character at a time are refused; answer boxes, option lists and weekday headers are not. Everything else
+  that cannot be read is refused, as are patient details and secrets, all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
   refusal; there is no name-only exception for unreadable files. Status-change refusals are HTTP 409
   `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
   change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
