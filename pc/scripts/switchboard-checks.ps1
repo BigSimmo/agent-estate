@@ -1,6 +1,6 @@
 # Export verifier hashes only. Reuses the installed reader identities and restores disabled actions.
 [CmdletBinding()]
-param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession')][string]$CheckAction='Preview')
+param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession','Preflight','RestorePreflight')][string]$CheckAction='Preview')
 $ErrorActionPreference='Stop'
 function Get-CheckAcl([string]$Sid) {
     $acl=New-TrialAcl $Sid
@@ -81,7 +81,10 @@ try {
     $ids=@(Get-TrialSids)
     $proofExe="$TrialRoot\reader-digest-v3.exe"
     Assert-TrialFiles $ids
-    if ($CheckAction -eq 'RestoreSession') {
+    if ($CheckAction -eq 'RestorePreflight') {
+        $proofExe="$TrialRoot\sender-preflight.exe"
+        foreach ($number in 1..2) { Restore-Probe $number }
+    } elseif ($CheckAction -eq 'RestoreSession') {
         Restore-SessionCheck $ids
     } elseif ($CheckAction -eq 'RestoreDigest') {
         foreach ($number in 0..2) { Restore-Probe $number }
@@ -89,11 +92,13 @@ try {
         $phase=45
         Assert-ReaderSetup $ids
         Assert-OwnerStopClear
-        $phase=46
-        Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-digest.exe' $proofExe '4013EEB1B8DF821783823D79C0FE2EC63834A977C9EE91F6AAE84C3488EE5752'
-        $phase=49
-        Save-Checks
-        if ($CheckAction -eq 'Stage') {
+        if ($CheckAction -ne 'Preflight') {
+            $phase=46
+            Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\v3-digest.exe' $proofExe '4013EEB1B8DF821783823D79C0FE2EC63834A977C9EE91F6AAE84C3488EE5752'
+            $phase=49
+            Save-Checks
+        }
+        if ($CheckAction -in 'Stage','Preflight') {
             $phase=50
             Assert-OwnerStopClear
             $release=@{
@@ -117,7 +122,14 @@ try {
             Install-SessionRelease $ids ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) $release
             $phase=51
             Assert-OwnerStopClear
-            Invoke-SessionCheck $ids
+            if ($CheckAction -eq 'Preflight') {
+                $proofExe="$TrialRoot\sender-preflight.exe"
+                Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-preflight.exe' $proofExe '6D5CC1AB669821593D9A781C1E75B91EA6E598C38F02B6BB39B896DC2F0E8707'
+                foreach ($number in 1..2) {
+                    $phase=51+$number
+                    Invoke-OneProof $number
+                }
+            } else { Invoke-SessionCheck $ids }
         }
     }
     $phase=55
@@ -125,7 +137,10 @@ try {
     exit 0
 } catch {
     if ($_.Exception.Message -in 'Rollback not verified','Session rollback not verified') {exit 58}
-    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-9]|8[0-8])$') {exit ([int]$Matches[1])}
+    if ($_.Exception.Message -match '^Proof status (6[0-9]|7[0-9]|8[0-8])$') {
+        if ($CheckAction -eq 'Preflight') {exit (100*$number+[int]$Matches[1])}
+        exit ([int]$Matches[1])
+    }
     exit $phase
 } finally {
     foreach ($holder in $held) { $holder.Dispose() }

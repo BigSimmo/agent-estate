@@ -1,0 +1,42 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Security.Principal;
+
+// Runs the installed sender's preflight under its own task SID. No key lookup,
+// traffic, receipt creation or agent start. Only the process exit code escapes.
+internal static class SenderReadiness
+{
+    private const string Release = @"C:\Program Files\SwitchboardTrial\release1";
+    private const string Check =
+        "import {senderStop} from './vm/switchboard/pc-send.mjs';" +
+        "import {estopStatus} from './guards/protect-ward-flow.mjs';" +
+        "import {checkAgentPause} from './guards/hardstops.mjs';" +
+        "const blocked=senderStop(process.env,estopStatus,checkAgentPause);" +
+        "process.exitCode=['openclaw-cloud','hermes-local'].every(id=>blocked(id)===false)?0:77;";
+
+    public static int Main(string[] args)
+    {
+        try {
+            if (args.Length != 2 || (args[0] != "1" && args[0] != "2")) return 60;
+            int n = args[0][0] - '0';
+            using (var user = WindowsIdentity.GetCurrent()) {
+                if (!Probe.Identity(n, args[1].Split(','), user.User.Value,
+                    user.Groups.Select(g => g.Value).ToArray())) return 61;
+            }
+            if (!ReaderProof.ContainChildren()) return 74;
+            var start = ScheduledSend.ChildStart(n, 1, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                File.ReadAllBytes(Release + @"\guards\sender-paths.txt"), Environment.GetEnvironmentVariable);
+            start.Arguments = "--no-addons --input-type=module -e \"" + Check + "\"";
+            using (var child = Process.Start(start)) {
+                child.StandardInput.Close();
+                var output = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+                if (!child.WaitForExit(25000)) return 80;
+                if (!System.Threading.Tasks.Task.WaitAll(new[] {output, errors}, 2000)) return 86;
+                return child.ExitCode == 0 ? 0 : child.ExitCode == 77 ? 77 : 76;
+            }
+        } catch { return 75; }
+    }
+}
