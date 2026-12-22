@@ -451,6 +451,15 @@ function matchesOrigin(saved, issue) {
   return Boolean(saved && current && Object.keys(current).every((key) => saved[key] === current[key]));
 }
 
+// A later wake for the same assignment is a new Paperclip run, so its run ids always differ from the ones saved with the
+// dispatch. Comparing them refused every re-attach, so an OpenClaw job longer than one wake lost its answer. The task,
+// agent and status version must still match, and dispatchOrigin already proves this run is the one working on the task.
+export function sameAssignment(saved, issue) {
+  const current = dispatchOrigin(issue);
+  return Boolean(saved && current &&
+    ["issueId", "companyId", "agentId", "statusVersion"].every((key) => saved[key] === current[key]));
+}
+
 function dispatchFile(issue) {
   if (!issue.companyId) throw new Error("Missing OpenClaw dispatch identity; nothing sent.");
   // A target, route, assignee, or wake change cannot authorize a second send for the task.
@@ -463,7 +472,7 @@ function readDispatch(issue, target, stop) {
   const reservation = readRunRecord(reservationFile);
   if (reservation?.unreadable || (reservation && (!/^[0-9a-f]{16}$/.test(reservation.token) ||
       !["local", "cloud"].includes(reservation.target) || !["dpapi", "tray"].includes(reservation.route) ||
-      !matchesOrigin(reservation.origin, issue)))) {
+      !sameAssignment(reservation.origin, issue)))) {
     stop("the saved reservation is unreadable, unbound, or belongs to a different issue generation");
   }
   const runTarget = reservation?.target ?? target;
@@ -471,7 +480,7 @@ function readDispatch(issue, target, stop) {
   if (readPendingRun(runTarget === "local" ? "cloud" : "local", issue.id)) {
     stop("a receipt exists under the other OpenClaw target");
   }
-  if (savedRun && (savedRun.unreadable || !matchesOrigin(savedRun.origin, issue) ||
+  if (savedRun && (savedRun.unreadable || !sameAssignment(savedRun.origin, issue) ||
       (reservation && savedRun.token !== reservation.token))) {
     stop("the saved receipt is unreadable, unbound, or conflicts with the original dispatch");
   }
@@ -693,7 +702,7 @@ if (!parsed.checkOnly && !parsed.dryRun) {
 const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
   parsedArgs: parsed,
   verifyIssueSnapshot: (full) => {
-    if (originalDispatch && !matchesOrigin(originalDispatch, full)) {
+    if (originalDispatch && !sameAssignment(originalDispatch, full)) {
       stopForReconciliation("the issue changed before receipt recovery");
     }
     if (full.companyId) readDispatch(full, target, stopForReconciliation);

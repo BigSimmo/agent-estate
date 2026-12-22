@@ -1,0 +1,118 @@
+// End to end: a long OpenClaw run is parked by one Paperclip run and its answer is collected by the next one.
+import assert from "node:assert/strict";
+import test from "node:test";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ANSWER = "Both files were read and the report is finished.";
+
+// Stands in for the OpenClaw gateway helper: logs each call, never answers the send, answers a wait when told to.
+const STUB = `import json, os, sys
+a = sys.argv[1:]
+token = a[a.index("--token") + 1]
+session = a[a.index("--session") + 1]
+with open(os.environ["STUB_LOG"], "a") as f: f.write(json.dumps({"mode": a[0], "token": token, "session": session}) + "\\n")
+key = "agent:main:peer-" + session
+if a[0] == "wait" and os.environ.get("STUB_READY") == "1":
+    print(json.dumps({"ok": True, "reply": ${JSON.stringify(ANSWER)}, "runToken": token, "sessionKey": key}))
+else:
+    print(json.dumps({"ok": False, "pending": True, "runToken": token, "sessionKey": key}))
+`;
+
+async function setup(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-long-run-"));
+  const repo = path.join(HERE, "..", "..");
+  for (const part of ["pc/adapters", "pc/worker", "vm/services"]) cpSync(path.join(repo, part), path.join(dir, part), { recursive: true });
+  const adapters = path.join(dir, "pc", "adapters");
+  writeFileSync(path.join(adapters, "openclaw-dpapi-task.py"), STUB);
+  const key = path.join(dir, "key");
+  writeFileSync(key, "made-up");
+  const issue = {
+    id: "issue-1", identifier: "TEST-1", companyId: "co", assigneeAgentId: "agent", assigneeUserId: null, title: "Read two files",
+    description: "Read two files and report.", status: "in_progress", statusVersion: 4, executionRunId: null, checkoutRunId: null,
+  };
+  const patches = [];
+  const server = http.createServer((req, res) => {
+    let text = "";
+    req.on("data", (d) => { text += d; });
+    req.on("end", () => {
+      const send = (body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+      if (req.url.includes("/comments")) return send([]);
+      if (req.method === "PATCH") {
+        const body = JSON.parse(text);
+        patches.push(body);
+        if (body.status && body.status !== issue.status) { issue.status = body.status; issue.statusVersion += 1; }
+        if (body.executionPolicy) issue.executionPolicy = body.executionPolicy;
+        return send(issue);
+      }
+      if (/\/issues\/issue-1$/.test(req.url)) return send(issue);
+      return send({});
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  const log = path.join(dir, "calls.jsonl");
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  // Each wake is a new Paperclip run, which holds the task while it works.
+  const wake = async (runId, { ready = false, agent = "agent" } = {}) => {
+    Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
+    const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
+      env: {
+        PATH: process.env.PATH, HOME: dir, STUB_LOG: log, STUB_READY: ready ? "1" : "0",
+        PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "made-up", PAPERCLIP_COMPANY_ID: "co",
+        PAPERCLIP_AGENT_ID: agent, PAPERCLIP_RUN_ID: runId, PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: "issue_monitor_due",
+        PAPERCLIP_RUN_STARTED_AT: new Date().toISOString(), PAPERCLIP_OPENCLAW_PENDING_DIR: path.join(dir, "pending"),
+        PAPERCLIP_BRIDGE_TELEMETRY_LOG: path.join(dir, "telemetry.jsonl"), PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+        OPENCLAW_DEVICE_KEY_FILE: key, OPENCLAW_CLOUD_TOKEN_FILE: key,
+      },
+    });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    await new Promise((r) => child.on("close", r));
+    return out;
+  };
+  return { issue, patches, calls, wake };
+}
+
+const opts = { skip: process.platform === "win32" ? "the Windows adapter uses fixed PC paths" : false };
+
+test("the next wake collects a long run's answer without sending the task again", opts, async (t) => {
+  const { patches, calls, wake } = await setup(t);
+  await wake("run-1");
+  assert.deepEqual(calls().map((c) => c.mode), ["send"]);
+  assert.ok(patches.at(-1).executionPolicy.monitor.nextCheckAt, "the first run parks the task");
+
+  await wake("run-2"); // still working: parked again, nothing resent
+  assert.deepEqual(calls().map((c) => c.mode), ["send", "wait"]);
+  assert.equal(patches.length, 2);
+  assert.ok(patches.at(-1).executionPolicy.monitor.nextCheckAt);
+
+  const out = await wake("run-3", { ready: true });
+  assert.deepEqual(calls().map((c) => c.mode), ["send", "wait", "wait"]);
+  assert.equal(new Set(calls().map((c) => c.token)).size, 1, "every wait follows the original send");
+  assert.ok(patches.some((p) => String(p.comment).includes(ANSWER)), `the answer is posted: ${out}`);
+});
+
+test("a long run is not collected once the task has moved on", opts, async (t) => {
+  for (const [why, change] of Object.entries({
+    "its status changed": (issue) => { issue.statusVersion += 2; },
+    "another agent has it": (issue) => { issue.assigneeAgentId = "other"; },
+  })) {
+    await t.test(why, async (t2) => {
+      const { issue, patches, calls, wake } = await setup(t2);
+      await wake("run-1");
+      const before = patches.length;
+      change(issue);
+      const out = await wake("run-2", { ready: true, agent: issue.assigneeAgentId });
+      assert.match(out, /dispatch_needs_reconciliation/);
+      assert.deepEqual(calls().map((c) => c.mode), ["send"]);
+      assert.equal(patches.length, before);
+    });
+  }
+});
