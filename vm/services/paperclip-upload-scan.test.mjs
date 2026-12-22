@@ -1,0 +1,269 @@
+// Focused tests for strict structural PDF scanning in paperclip-upload-scan.mjs (Item 17c).
+// Synthetic fixtures only — zero real patient data, keys, or documents.
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { test } from 'node:test';
+import { deflateSync } from 'node:zlib';
+import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { scanUploadBody } from './paperclip-upload-scan.mjs';
+
+const localVendor = new URL('./vendor/patient-filter.mjs', import.meta.url);
+const repoVendor = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
+const { redactObjectPatientData } = await import((existsSync(localVendor) ? localVendor : repoVendor).href);
+
+const CHECKERS = { checkSecrets, redactObjectPatientData, checkPaperclipPhi };
+const SYNTHETIC_KEY = 'sk-proj-' + 'AbCdEfGhIjKlMnOpQrStUvWx012345';
+
+/** Build a valid classic PDF 1.4 with real xref table, trailer, startxref, and %%EOF. */
+function buildPdf(objects, { rootId = 1, trailerExtra = '', eofExtra = '' } = {}) {
+  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')];
+  let offset = parts[0].length;
+  const offsets = new Map();
+
+  for (const [id, content] of objects) {
+    offsets.set(id, offset);
+    const head = Buffer.from(`${id} 0 obj\n`);
+    const body = Buffer.isBuffer(content) ? content : Buffer.from(content, 'latin1');
+    const tail = Buffer.from('\nendobj\n');
+    parts.push(head, body, tail);
+    offset += head.length + body.length + tail.length;
+  }
+
+  const maxId = Math.max(...offsets.keys());
+  const xrefOffset = offset;
+  let xref = `xref\n0 ${maxId + 1}\n0000000000 65535 f \n`;
+  for (let id = 1; id <= maxId; id += 1) {
+    const off = offsets.get(id);
+    xref += off !== undefined
+      ? `${String(off).padStart(10, '0')} 00000 n \n`
+      : '0000000000 65535 f \n';
+  }
+  const trailer = `trailer\n<< /Size ${maxId + 1} /Root ${rootId} 0 R${trailerExtra} >>\nstartxref\n${xrefOffset}\n%%EOF\n${eofExtra}`;
+  parts.push(Buffer.from(xref + trailer, 'latin1'));
+  return Buffer.concat(parts);
+}
+
+function streamObj(dictExtra, rawContent, { compress = true } = {}) {
+  const data = compress ? deflateSync(Buffer.from(rawContent, 'latin1')) : Buffer.from(rawContent, 'latin1');
+  const filter = compress ? ' /Filter /FlateDecode' : '';
+  return Buffer.concat([
+    Buffer.from(`<< /Length ${data.length}${filter}${dictExtra} >>\nstream\n`, 'latin1'),
+    data,
+    Buffer.from('\nendstream', 'latin1'),
+  ]);
+}
+
+function buildTextPdf(pageTexts, { extraCatalog = '', extraObjects = [], extraPageDict = '', fontDict = null, compress = true, trailerExtra = '' } = {}) {
+  const objs = [];
+  const pageIds = [];
+  let nextId = 4;
+
+  const fontId = 3;
+  objs.push([
+    fontId,
+    fontDict ?? '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+  ]);
+
+  for (const text of pageTexts) {
+    const pageId = nextId++;
+    const contentId = nextId++;
+    pageIds.push(pageId);
+    const stream = text === null ? null : `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+    if (stream !== null) {
+      objs.push([contentId, streamObj('', stream, { compress })]);
+      objs.push([
+        pageId,
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R${extraPageDict} >>`,
+      ]);
+    } else {
+      objs.push([
+        pageId,
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >>${extraPageDict} >>`,
+      ]);
+    }
+  }
+
+  for (const [fn] of extraObjects) {
+    fn(objs, () => nextId++);
+  }
+
+  objs.unshift([2, `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`]);
+  objs.unshift([1, `<< /Type /Catalog /Pages 2 0 R${extraCatalog} >>`]);
+  return buildPdf(objs, { trailerExtra });
+}
+
+function scanPdf(buf, opts = {}) {
+  return scanUploadBody({
+    rawBody: buf,
+    contentType: 'application/pdf',
+    pathname: '/api/issues/synthetic/attachments',
+    urlFilename: 'synthetic.pdf',
+    disposition: '',
+    checkers: CHECKERS,
+    ...opts,
+  });
+}
+
+test('Item 17c: clean multi-page text PDF passes', () => {
+  const pdf = buildTextPdf([
+    'Weekly ward operational summary page one',
+    'Weekly ward operational summary page two',
+  ]);
+  const res = scanPdf(pdf);
+  assert.equal(res.ok, true, JSON.stringify(res));
+});
+
+test('Item 17c: synthetic patient name + UMRN on last page is refused', () => {
+  const pdf = buildTextPdf([
+    'Routine service schedule page one',
+    'All meetings confirmed page two',
+    'Patient: Test Person UMRN: Z9999999',
+  ]);
+  const res = scanPdf(pdf);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'phi_blocked');
+});
+
+test('Item 17c: synthetic API key in form field is refused', () => {
+  // Clean form field without secrets stays refused as unscannable.
+  const objs = [
+    [1, `<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>`],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean cover page) Tj ET')],
+    [6, `<< /Type /Annot /Subtype /Widget /FT /Tx /T (api_note) /V (${SYNTHETIC_KEY}) >>`],
+  ];
+  const formPdf = buildPdf(objs);
+  const res = scanPdf(formPdf);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'secret_blocked');
+
+  // Even a clean form field without secrets stays refused as unscannable.
+  const cleanForm = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean cover page) Tj ET')],
+    [6, '<< /Type /Annot /Subtype /Widget /FT /Tx /T (note) /V (harmless) >>'],
+  ]);
+  const cleanFormRes = scanPdf(cleanForm);
+  assert.equal(cleanFormRes.ok, false);
+  assert.equal(cleanFormRes.error, 'attachment_unscannable');
+  assert.ok(cleanFormRes.reasons.includes('pdf_contains_forms'));
+});
+
+test('Item 17c: image-only page, inline image, and empty page are refused', () => {
+  const imagePdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Page one text) Tj ET')],
+    [6, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 7 0 R >> >> /Contents 8 0 R >>'],
+    [7, streamObj(' /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8', '\x00', { compress: false })],
+    [8, streamObj('', 'q 100 0 0 100 0 0 cm /Im1 Do Q')],
+  ]);
+  const imgRes = scanPdf(imagePdf);
+  assert.equal(imgRes.ok, false);
+  assert.equal(imgRes.error, 'attachment_unscannable');
+  assert.ok(imgRes.reasons.includes('pdf_contains_images'));
+
+  const inlineImgPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Clean header) Tj ET BI /W 1 /H 1 /CS /G /BPC 8 ID x EI')],
+  ]);
+  const inlineRes = scanPdf(inlineImgPdf);
+  assert.equal(inlineRes.ok, false);
+  assert.ok(inlineRes.reasons.includes('pdf_contains_images'));
+
+  const emptyPagePdf = buildTextPdf(['Page one readable', null]);
+  const emptyRes = scanPdf(emptyPagePdf);
+  assert.equal(emptyRes.ok, false);
+  assert.ok(emptyRes.reasons.includes('pdf_image_only_or_empty_page'));
+});
+
+test('Item 17c: encrypted PDF, attachment PDF, oversized PDF, too many pages, damaged PDF, and timeout are refused', () => {
+  const encPdf = buildTextPdf(['Hidden text'], { trailerExtra: ' /Encrypt 99 0 R' });
+  const encRes = scanPdf(encPdf);
+  assert.equal(encRes.ok, false);
+  assert.ok(encRes.reasons.includes('pdf_encrypted'));
+
+  const attachPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 6 0 R] >> >> >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Cover page) Tj ET')],
+    [6, '<< /Type /Filespec /F (a.txt) /EF << /F 7 0 R >> >>'],
+    [7, streamObj(' /Type /EmbeddedFile', 'attached secret text')],
+  ]);
+  const attRes = scanPdf(attachPdf);
+  assert.equal(attRes.ok, false);
+  assert.ok(attRes.reasons.includes('pdf_contains_attachments'));
+
+  const tooManyPages = buildTextPdf(Array.from({ length: 51 }, (_, i) => `Page ${i + 1}`));
+  const pagesRes = scanPdf(tooManyPages);
+  assert.equal(pagesRes.ok, false);
+  assert.ok(pagesRes.reasons.includes('pdf_too_many_pages'));
+
+  const oversized = buildTextPdf(['A'.repeat(10)]);
+  const bigRes = scanPdf(oversized, { pdfLimits: { maxBytes: 100 } });
+  assert.equal(bigRes.ok, false);
+  assert.ok(bigRes.reasons.includes('pdf_oversized'));
+
+  const timeoutPdf = buildTextPdf(['Clean page']);
+  const toRes = scanPdf(timeoutPdf, { pdfLimits: { maxParseMs: -1 } });
+  assert.equal(toRes.ok, false);
+  assert.ok(toRes.reasons.includes('pdf_parse_timeout'));
+
+  const countMismatch = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 2 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf (Single page) Tj ET')],
+  ]);
+  const cmRes = scanPdf(countMismatch);
+  assert.equal(cmRes.ok, false);
+  assert.equal(cmRes.error, 'attachment_unscannable');
+
+  // Custom /Differences encoding could disguise glyphs and must fail closed.
+  const customFontPdf = buildTextPdf(['Benign text'], {
+    fontDict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /B] >> >>',
+  });
+  const cfRes = scanPdf(customFontPdf);
+  assert.equal(cfRes.ok, false);
+  assert.ok(cfRes.reasons.includes('pdf_custom_font_encoding'));
+
+  // Decompression limit, incremental update, Type0 CID font, and circular /Pages tree all fail closed.
+  const bombPdf = buildTextPdf(['A'.repeat(2000)]);
+  const bombRes = scanPdf(bombPdf, { pdfLimits: { maxTotalInflateBytes: 100 } });
+  assert.equal(bombRes.ok, false);
+  assert.ok(bombRes.reasons.includes('pdf_decompression_limit'));
+
+  const incPdf = Buffer.concat([buildTextPdf(['Page one']), Buffer.from('\n%%EOF\n')]);
+  const incRes = scanPdf(incPdf);
+  assert.equal(incRes.ok, false);
+  assert.ok(incRes.reasons.includes('pdf_incremental_update'));
+
+  const type0Pdf = buildTextPdf(['Glyph text'], {
+    fontDict: '<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H >>',
+  });
+  const t0Res = scanPdf(type0Pdf);
+  assert.equal(t0Res.ok, false);
+  assert.ok(t0Res.reasons.includes('pdf_glyph_encoded_fonts'));
+
+  const cyclePdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [2 0 R] /Count 1 >>'],
+  ]);
+  const cycRes = scanPdf(cyclePdf);
+  assert.equal(cycRes.ok, false);
+  assert.equal(cycRes.error, 'attachment_unscannable');
+});

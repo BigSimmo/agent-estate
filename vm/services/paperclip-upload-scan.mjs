@@ -4,6 +4,7 @@
 // cannot be masked, so a mask would not help), is refused. Zero dependencies (node:zlib only).
 
 import { inflateSync } from 'node:zlib';
+import { scanPdfDocument } from './paperclip-pdf-parser.mjs';
 
 const MAX_SCAN_BYTES = 2 * 1024 * 1024; // total extracted text the filters will be asked to read
 const MAX_INFLATE_BYTES = 8 * 1024 * 1024;
@@ -235,7 +236,7 @@ function classifyFile({ filename, contentType, body }) {
  * @returns {{ok: true, scanned: string} | {ok: false, error: string, message: string, reasons?: string[]}}
  */
 export function scanUploadBody({
-  rawBody, contentType, contentEncoding, pathname, urlFilename, disposition, checkers,
+  rawBody, contentType, contentEncoding, pathname, urlFilename, disposition, checkers, pdfLimits,
 }) {
   const refuse = (error, message, reasons) => ({ ok: false, error, message, reasons });
   if (contentEncoding && String(contentEncoding).toLowerCase() !== 'identity') {
@@ -247,7 +248,9 @@ export function scanUploadBody({
   const meta = [String(pathname || ''), String(urlFilename || ''), String(topDisp['filename*'] ?? topDisp.filename ?? ''), ...Object.values(topDisp)];
   const texts = [];
   const reasons = [];
+  const fatalReasons = [];
   const files = [];
+  let sawPdf = false;
 
   if (ct.startsWith('multipart/form-data')) {
     if ((String(contentType || '').match(/boundary\s*=/gi) || []).length !== 1) {
@@ -275,20 +278,23 @@ export function scanUploadBody({
     if (kind === 'text') {
       const t = charsetSupported(file.contentType) ? strictText(file.body) : null;
       if (t === null) reasons.push('text_not_utf8'); else texts.push(t);
-    }
-    else if (kind === 'pdf') {
-      // PDFs stay closed (Codex review of PR 293): the string extractor cannot prove it read every page
-      // (font encodings, object streams, form XObjects), so every PDF is refused as unscannable. The
-      // extractor only picks the most specific reason; it never lets a PDF through.
-      const pdf = extractPdfText(file.body);
-      reasons.push(pdf.opaque ? pdf.reason : 'pdf_coverage_unverified');
+    } else if (kind === 'pdf') {
+      sawPdf = true;
+      const pdf = scanPdfDocument(file.body, pdfLimits);
+      if (pdf.fatalOpaque) {
+        fatalReasons.push(...pdf.reasons);
+      } else {
+        texts.push(...pdf.texts);
+        if (!pdf.ok) reasons.push(...pdf.reasons);
+      }
     } else reasons.push('content_not_readable');
   }
-  // Unreadable content is always refused: only scanned content is let through (G32).
-  if (reasons.length) {
-    return refuse('attachment_unscannable', 'The upload holds content the filter cannot read, so it is refused', [...new Set(reasons)]);
+  if (fatalReasons.length) {
+    return refuse('attachment_unscannable', 'The upload holds content the filter cannot read, so it is refused', [...new Set([...fatalReasons, ...reasons])]);
   }
 
+  // Run secret & patient checks over all extracted text first so a secret or UMRN in a form field or last page
+  // returns secret_blocked / phi_blocked before structural refusal reasons.
   const all = [...meta.filter(Boolean), ...texts];
   if (all.reduce((n, t) => n + t.length, 0) > MAX_SCAN_BYTES) {
     return refuse('attachment_unscannable', 'The upload holds more text than the filter will scan', ['too_large_to_scan']);
@@ -302,5 +308,9 @@ export function scanUploadBody({
   }
   const phi = checkers.checkPaperclipPhi(payload);
   if (phi.blocked) return refuse('phi_blocked', 'The upload appears to contain patient details', phi.reasons);
-  return { ok: true, scanned: 'content' };
+  // Unreadable structural features still fail closed even when extracted text looks clean.
+  if (reasons.length) {
+    return refuse('attachment_unscannable', 'The upload holds content the filter cannot read, so it is refused', [...new Set(reasons)]);
+  }
+  return { ok: true, scanned: sawPdf ? 'pdf_text' : 'content' };
 }

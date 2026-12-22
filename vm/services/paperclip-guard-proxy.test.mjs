@@ -1340,11 +1340,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
     const b = 'XBOUNDARYX';
     return [Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`), body, Buffer.from(`\r\n--${b}--\r\n`)]), `multipart/form-data; boundary=${b}`];
   };
-  // PDFs stay closed (Codex review of PR 293): even a clean PDF is refused, because the scanner cannot prove it
-  // read every page.
+  // Incomplete PDF snippets without a valid Catalog/Pages/xref structure stay closed (fail closed as pdf_malformed).
   const clean = pdf('BT (Weekly ward roster summary) Tj ET', true);
   { const r = await send(clean, 'application/pdf'); assert.equal(r.status, 422);
-    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_coverage_unverified')); }
+    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_malformed')); }
   const cleanText = Buffer.from('Weekly ward roster summary');
   assert.equal((await send(cleanText, 'text/plain')).status, 200);
   assert.deepEqual(received.at(-1), cleanText, 'bytes forwarded untouched');

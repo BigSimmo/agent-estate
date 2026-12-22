@@ -1,0 +1,591 @@
+// Strict zero-dependency PDF 1.0-2.0 structural parser for paperclip-upload-scan.mjs (Item 17c).
+// Allows a PDF ONLY when every page's text is structurally verified and extracted without unread images,
+// attachments, forms, active content, encryption, custom font encodings, or limit violations.
+
+import { inflateSync } from 'node:zlib';
+
+export const DEFAULT_PDF_LIMITS = Object.freeze({
+  maxBytes: 5 * 1024 * 1024,
+  maxPages: 50,
+  maxObjects: 2000,
+  maxDepth: 16,
+  maxInflateBytes: 8 * 1024 * 1024,
+  maxTotalInflateBytes: 8 * 1024 * 1024,
+  maxParseMs: 2000,
+});
+
+const ALLOWED_SIMPLE_FONT_SUBTYPES = new Set(['Type1', 'TrueType']);
+const ALLOWED_FONT_ENCODINGS = new Set(['WinAnsiEncoding', 'MacRomanEncoding', 'StandardEncoding']);
+const DISALLOWED_BASE_FONTS = new Set(['Symbol', 'ZapfDingbats']);
+const ATTACHMENT_NAMES = new Set(['EmbeddedFiles', 'Filespec', 'AF', 'EF']);
+const FORM_NAMES = new Set(['AcroForm', 'XFA']);
+const ACTIVE_NAMES = new Set([
+  'JS', 'JavaScript', 'Launch', 'OpenAction', 'AA', 'RichMedia', 'Movie', 'Sound', '3D',
+  'GoToR', 'GoToE', 'URI', 'SubmitForm', 'ImportData',
+]);
+
+class PdfLimitError extends Error {
+  constructor(code) { super(code); this.code = code; }
+}
+
+const isPdfWs = (ch) => ch === 0x00 || ch === 0x09 || ch === 0x0a || ch === 0x0c || ch === 0x0d || ch === 0x20;
+const isPdfDelim = (ch) => ch === 0x28 || ch === 0x29 || ch === 0x3c || ch === 0x3e || ch === 0x5b || ch === 0x5d || ch === 0x7b || ch === 0x7d || ch === 0x2f || ch === 0x25;
+
+function unescapePdfLiteral(raw) {
+  return raw
+    .replace(/\\([nrtbf])/g, (_, c) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }[c]))
+    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8) & 255))
+    .replace(/\\\r?\n/g, '')
+    .replace(/\\(.)/gs, '$1');
+}
+
+function decodePdfTextBytes(bytes) {
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const body = Buffer.from(bytes.subarray(2, bytes.length - (bytes.length % 2)));
+    body.swap16();
+    return body.toString('utf16le');
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return bytes.subarray(2, bytes.length - (bytes.length % 2)).toString('utf16le');
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return bytes.subarray(3).toString('utf8');
+  }
+  return bytes.toString('latin1').replace(/\u0000/g, '');
+}
+
+function decodePdfNameToken(rawName) {
+  return rawName.replace(/#([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+class PdfReader {
+  constructor(raw, pos, checkTime, maxDepth) {
+    this.raw = raw;
+    this.pos = pos;
+    this.checkTime = checkTime;
+    this.maxDepth = maxDepth;
+  }
+
+  skipWs() {
+    const raw = this.raw;
+    const len = raw.length;
+    while (this.pos < len) {
+      this.checkTime();
+      const ch = raw.charCodeAt(this.pos);
+      if (isPdfWs(ch)) { this.pos += 1; continue; }
+      if (ch === 0x25) {
+        while (this.pos < len && raw.charCodeAt(this.pos) !== 0x0a && raw.charCodeAt(this.pos) !== 0x0d) this.pos += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  readWord() {
+    this.skipWs();
+    const start = this.pos;
+    while (this.pos < this.raw.length) {
+      const ch = this.raw.charCodeAt(this.pos);
+      if (isPdfWs(ch) || isPdfDelim(ch)) break;
+      this.pos += 1;
+    }
+    return this.raw.slice(start, this.pos);
+  }
+
+  readLiteralString() {
+    this.pos += 1;
+    const start = this.pos;
+    let depth = 1;
+    while (this.pos < this.raw.length && depth > 0) {
+      this.checkTime();
+      const ch = this.raw.charCodeAt(this.pos);
+      if (ch === 0x5c) { this.pos += 2; continue; }
+      if (ch === 0x28) depth += 1;
+      else if (ch === 0x29) depth -= 1;
+      this.pos += 1;
+    }
+    if (depth !== 0) throw new PdfLimitError('pdf_malformed');
+    const inner = this.raw.slice(start, this.pos - 1);
+    return { type: 'string', value: decodePdfTextBytes(Buffer.from(unescapePdfLiteral(inner), 'latin1')) };
+  }
+
+  readHexString() {
+    this.pos += 1;
+    const close = this.raw.indexOf('>', this.pos);
+    if (close === -1) throw new PdfLimitError('pdf_malformed');
+    const hex = this.raw.slice(this.pos, close).replace(/\s+/g, '');
+    if (!/^[0-9a-fA-F]*$/.test(hex)) throw new PdfLimitError('pdf_malformed');
+    this.pos = close + 1;
+    const even = hex.length % 2 ? `${hex}0` : hex;
+    return { type: 'string', value: decodePdfTextBytes(Buffer.from(even, 'hex')) };
+  }
+
+  readName() {
+    this.pos += 1;
+    const start = this.pos;
+    while (this.pos < this.raw.length) {
+      const ch = this.raw.charCodeAt(this.pos);
+      if (isPdfWs(ch) || isPdfDelim(ch)) break;
+      this.pos += 1;
+    }
+    return { type: 'name', value: decodePdfNameToken(this.raw.slice(start, this.pos)) };
+  }
+
+  readValue(depth = 0) {
+    if (depth > this.maxDepth) throw new PdfLimitError('pdf_malformed');
+    this.checkTime();
+    this.skipWs();
+    if (this.pos >= this.raw.length) throw new PdfLimitError('pdf_malformed');
+    const ch = this.raw.charCodeAt(this.pos);
+    if (ch === 0x3c && this.raw.charCodeAt(this.pos + 1) === 0x3c) {
+      this.pos += 2;
+      const entries = new Map();
+      while (true) {
+        this.skipWs();
+        if (this.pos >= this.raw.length) throw new PdfLimitError('pdf_malformed');
+        if (this.raw.charCodeAt(this.pos) === 0x3e && this.raw.charCodeAt(this.pos + 1) === 0x3e) {
+          this.pos += 2;
+          return { type: 'dict', entries };
+        }
+        if (this.raw.charCodeAt(this.pos) !== 0x2f) throw new PdfLimitError('pdf_malformed');
+        const entryName = this.readName().value;
+        if (entries.has(entryName)) throw new PdfLimitError('pdf_duplicate_dict_entry');
+        entries.set(entryName, this.readValue(depth + 1));
+      }
+    }
+    if (ch === 0x5b) {
+      this.pos += 1;
+      const items = [];
+      while (true) {
+        this.skipWs();
+        if (this.pos >= this.raw.length) throw new PdfLimitError('pdf_malformed');
+        if (this.raw.charCodeAt(this.pos) === 0x5d) {
+          this.pos += 1;
+          return { type: 'array', items };
+        }
+        items.push(this.readValue(depth + 1));
+      }
+    }
+    if (ch === 0x28) return this.readLiteralString();
+    if (ch === 0x3c) return this.readHexString();
+    if (ch === 0x2f) return this.readName();
+    const word = this.readWord();
+    if (!word) throw new PdfLimitError('pdf_malformed');
+    if (word === 'true') return { type: 'bool', value: true };
+    if (word === 'false') return { type: 'bool', value: false };
+    if (word === 'null') return { type: 'null', value: null };
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+      const n = Number(word);
+      if (/^\d+$/.test(word)) {
+        const saved = this.pos;
+        const genWord = this.readWord();
+        if (/^\d+$/.test(genWord)) {
+          const rWord = this.readWord();
+          if (rWord === 'R') return { type: 'ref', num: Number(word), gen: Number(genWord) };
+        }
+        this.pos = saved;
+      }
+      return { type: 'number', value: n };
+    }
+    return { type: 'keyword', value: word };
+  }
+}
+
+function collectNodeStrings(node, out, checkTime) {
+  if (!node) return;
+  checkTime();
+  if (node.type === 'string') { out.push(node.value); return; }
+  if (node.type === 'array') { for (const item of node.items) collectNodeStrings(item, out, checkTime); return; }
+  if (node.type === 'dict') {
+    for (const [name, val] of node.entries) {
+      out.push(name);
+      collectNodeStrings(val, out, checkTime);
+    }
+  }
+}
+
+function collectNodeFlags(node, flags, checkTime) {
+  if (!node) return;
+  checkTime();
+  if (node.type === 'array') { for (const item of node.items) collectNodeFlags(item, flags, checkTime); return; }
+  if (node.type !== 'dict') return;
+  const e = node.entries;
+  if (e.has('Encrypt')) flags.add('pdf_encrypted');
+  for (const name of e.keys()) {
+    if (ATTACHMENT_NAMES.has(name)) flags.add('pdf_contains_attachments');
+    if (FORM_NAMES.has(name)) flags.add('pdf_contains_forms');
+    if (ACTIVE_NAMES.has(name)) flags.add('pdf_active_or_embedded_content');
+    if (name === 'ImageMask') flags.add('pdf_contains_images');
+  }
+  const typeVal = e.get('Type');
+  if (typeVal?.type === 'name') {
+    if (typeVal.value === 'EmbeddedFile' || typeVal.value === 'Filespec') flags.add('pdf_contains_attachments');
+    if (typeVal.value === 'ObjStm') flags.add('pdf_unsupported_object_stream');
+    if (typeVal.value === 'XRef') flags.add('pdf_unsupported_xref_stream');
+  }
+  const subVal = e.get('Subtype');
+  if (subVal?.type === 'name') {
+    if (subVal.value === 'Image') flags.add('pdf_contains_images');
+    if (subVal.value === 'Form') flags.add('pdf_contains_form_xobject');
+    if (subVal.value === 'Widget') flags.add('pdf_contains_forms');
+    if (subVal.value === 'FileAttachment') flags.add('pdf_contains_attachments');
+  }
+  for (const v of e.values()) collectNodeFlags(v, flags, checkTime);
+}
+
+function extractPageContentText(streamText, checkTime) {
+  const reader = new PdfReader(streamText, 0, checkTime, 8);
+  const stack = [];
+  const pieces = [];
+  let hasInlineImage = false;
+  let hasDoOperator = false;
+  let hasMalformed = false;
+  try {
+    while (true) {
+      checkTime();
+      reader.skipWs();
+      if (reader.pos >= streamText.length) break;
+      const val = reader.readValue(0);
+      if (val.type !== 'keyword') {
+        stack.push(val);
+        if (stack.length > 256) stack.shift();
+        continue;
+      }
+      const op = val.value;
+      if (op === 'BI') { hasInlineImage = true; break; }
+      if (op === 'Do') { hasDoOperator = true; stack.length = 0; continue; }
+      if (op === 'Tj' || op === "'" || op === '"') {
+        const arg = stack.pop();
+        if (arg?.type === 'string') pieces.push(arg.value);
+        stack.length = 0;
+      } else if (op === 'TJ') {
+        const arg = stack.pop();
+        if (arg?.type === 'array') {
+          let word = '';
+          for (const item of arg.items) {
+            if (item.type === 'string') word += item.value;
+            else if (item.type === 'number' && item.value < -150) word += ' ';
+          }
+          pieces.push(word);
+        }
+        stack.length = 0;
+      } else {
+        stack.length = 0;
+      }
+    }
+  } catch (err) {
+    if (err instanceof PdfLimitError && err.code === 'pdf_parse_timeout') throw err;
+    hasMalformed = true;
+  }
+  return { pieces, hasInlineImage, hasDoOperator, hasMalformed };
+}
+
+export function scanPdfDocument(buf, userLimits = {}) {
+  const limits = { ...DEFAULT_PDF_LIMITS, ...userLimits };
+  const deadline = Date.now() + limits.maxParseMs;
+  const checkTime = () => {
+    if (Date.now() > deadline) throw new PdfLimitError('pdf_parse_timeout');
+  };
+  const fatal = (code) => ({ ok: false, fatalOpaque: true, texts: [], reasons: [code] });
+
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return fatal('pdf_malformed');
+  if (buf.length > limits.maxBytes) return fatal('pdf_oversized');
+
+  try {
+    checkTime();
+    const raw = buf.toString('latin1');
+    if (!/^%PDF-(?:1\.[0-7]|2\.0)[\r\n]/.test(raw)) return fatal('pdf_malformed');
+
+    const eofMatches = raw.match(/%%EOF/g) || [];
+    if (eofMatches.length === 0) return fatal('pdf_malformed');
+    if (eofMatches.length > 1) return fatal('pdf_incremental_update');
+    if (!/%%EOF\s*$/.test(raw)) return fatal('pdf_malformed');
+
+    const startxrefMatch = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(raw);
+    if (!startxrefMatch) return fatal('pdf_malformed');
+    const xrefOffset = Number(startxrefMatch[1]);
+    if (!Number.isInteger(xrefOffset) || xrefOffset < 0 || xrefOffset >= raw.length) return fatal('pdf_malformed');
+    if (!/^xref[\r\n ]/.test(raw.slice(xrefOffset, xrefOffset + 10))) return fatal('pdf_unsupported_xref_stream');
+
+    const pos = xrefOffset + 4;
+    const inUse = new Map();
+    const trailerIdx = raw.indexOf('trailer', pos);
+    if (trailerIdx === -1) return fatal('pdf_malformed');
+    const xrefLines = raw.slice(pos, trailerIdx).split(/\r\n|\n|\r/).filter((l) => l.length > 0);
+    let li = 0;
+    while (li < xrefLines.length) {
+      checkTime();
+      const hdr = /^(\d+)\s+(\d+)\s*$/.exec(xrefLines[li]);
+      if (!hdr) return fatal('pdf_malformed');
+      const firstObj = Number(hdr[1]);
+      const count = Number(hdr[2]);
+      if (count > limits.maxObjects || inUse.size + count > limits.maxObjects * 2) return fatal('pdf_too_many_objects');
+      li += 1;
+      for (let k = 0; k < count; k += 1) {
+        checkTime();
+        if (li >= xrefLines.length) return fatal('pdf_malformed');
+        const entry = /^(\d{10}) (\d{5}) ([nf]) ?$/.exec(xrefLines[li]);
+        if (!entry) return fatal('pdf_malformed');
+        li += 1;
+        if (entry[3] === 'n') {
+          const objNum = firstObj + k;
+          if (inUse.has(objNum)) return fatal('pdf_malformed');
+          inUse.set(objNum, { offset: Number(entry[1]), gen: Number(entry[2]) });
+          if (inUse.size > limits.maxObjects) return fatal('pdf_too_many_objects');
+        }
+      }
+    }
+
+    const trailer = new PdfReader(raw, trailerIdx + 7, checkTime, limits.maxDepth).readValue(0);
+    if (trailer.type !== 'dict') return fatal('pdf_malformed');
+    if (trailer.entries.has('Prev')) return fatal('pdf_incremental_update');
+    if (trailer.entries.has('XRefStm')) return fatal('pdf_unsupported_xref_stream');
+    if (trailer.entries.has('Encrypt')) return fatal('pdf_encrypted');
+    const rootRef = trailer.entries.get('Root');
+    if (!rootRef || rootRef.type !== 'ref') return fatal('pdf_malformed');
+
+    const objects = new Map();
+    const streamRanges = [];
+    for (const [objNum, info] of inUse) {
+      checkTime();
+      if (info.offset < 0 || info.offset >= raw.length) return fatal('pdf_malformed');
+      const r = new PdfReader(raw, info.offset, checkTime, limits.maxDepth);
+      if (Number(r.readWord()) !== objNum || Number(r.readWord()) !== info.gen || r.readWord() !== 'obj') {
+        return fatal('pdf_malformed');
+      }
+      const value = r.readValue(0);
+      r.skipWs();
+      let streamRaw = null;
+      if (raw.slice(r.pos, r.pos + 6) === 'stream') {
+        if (value.type !== 'dict') return fatal('pdf_malformed');
+        let sPos = r.pos + 6;
+        if (raw[sPos] === '\r' && raw[sPos + 1] === '\n') sPos += 2;
+        else if (raw[sPos] === '\n' || raw[sPos] === '\r') sPos += 1;
+        else return fatal('pdf_malformed');
+        const endIdx = raw.indexOf('endstream', sPos);
+        if (endIdx === -1) return fatal('pdf_truncated_stream');
+        streamRaw = { start: sPos };
+        r.pos = endIdx + 9;
+        r.skipWs();
+        streamRanges.push([sPos, endIdx]);
+      }
+      if (r.readWord() !== 'endobj') return fatal('pdf_malformed');
+      objects.set(objNum, { num: objNum, gen: info.gen, value, streamRaw, decoded: null });
+    }
+
+    const isInStream = (idx) => streamRanges.some(([s, e]) => idx >= s && idx < e);
+    const objDeclRe = /(?:^|[\r\n])\s*(\d+)\s+(\d+)\s+obj\b/g;
+    let dm;
+    while ((dm = objDeclRe.exec(raw)) !== null) {
+      checkTime();
+      if (isInStream(dm.index)) continue;
+      if (!inUse.has(Number(dm[1]))) return fatal('pdf_unreferenced_objects');
+    }
+
+    const resolveRef = (node) => (!node || node.type !== 'ref' ? node : (objects.get(node.num)?.value ?? null));
+
+    let totalInflated = 0;
+    const decodeObjectStream = (obj) => {
+      if (!obj.streamRaw) return null;
+      if (obj.decoded !== null) return obj.decoded;
+      const dict = obj.value.entries;
+      const lenNode = resolveRef(dict.get('Length'));
+      if (!lenNode || lenNode.type !== 'number' || !Number.isInteger(lenNode.value) || lenNode.value < 0) {
+        throw new PdfLimitError('pdf_malformed');
+      }
+      const sStart = obj.streamRaw.start;
+      const sEnd = sStart + lenNode.value;
+      if (sEnd > raw.length) throw new PdfLimitError('pdf_truncated_stream');
+      if (!/^(?:\r\n|\n|\r)?endstream\b/.test(raw.slice(sEnd, sEnd + 16))) throw new PdfLimitError('pdf_malformed');
+      if (dict.has('DecodeParms')) {
+        const dp = resolveRef(dict.get('DecodeParms'));
+        if (dp && dp.type !== 'null' && !(dp.type === 'dict' && dp.entries.size === 0)) {
+          throw new PdfLimitError('pdf_unsupported_decode_parms');
+        }
+      }
+      const filterNode = resolveRef(dict.get('Filter'));
+      let filters = [];
+      if (filterNode) {
+        if (filterNode.type === 'name') filters = [filterNode.value];
+        else if (filterNode.type === 'array' && filterNode.items.every((i) => i.type === 'name')) {
+          filters = filterNode.items.map((i) => i.value);
+        } else throw new PdfLimitError('pdf_unsupported_stream_filter');
+      }
+      let data = Buffer.from(raw.slice(sStart, sEnd), 'latin1');
+      if (filters.length > 1 || (filters.length === 1 && !['FlateDecode', 'Fl'].includes(filters[0]))) {
+        throw new PdfLimitError('pdf_unsupported_stream_filter');
+      }
+      if (filters.length === 1) {
+        const remaining = limits.maxTotalInflateBytes - totalInflated;
+        if (remaining <= 0) throw new PdfLimitError('pdf_decompression_limit');
+        const cap = Math.min(limits.maxInflateBytes, remaining);
+        try {
+          data = inflateSync(data, { maxOutputLength: cap });
+        } catch (err) {
+          if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /cannot create a buffer|output length/i.test(err?.message || '')) {
+            throw new PdfLimitError('pdf_decompression_limit');
+          }
+          throw new PdfLimitError('pdf_stream_not_decodable');
+        }
+        totalInflated += data.length;
+      } else {
+        totalInflated += data.length;
+        if (totalInflated > limits.maxTotalInflateBytes) throw new PdfLimitError('pdf_decompression_limit');
+      }
+      obj.decoded = data;
+      return data;
+    };
+
+    const flags = new Set();
+    const texts = [];
+    for (const obj of objects.values()) {
+      checkTime();
+      collectNodeStrings(obj.value, texts, checkTime);
+      collectNodeFlags(obj.value, flags, checkTime);
+    }
+
+    if (flags.has('pdf_encrypted')) return fatal('pdf_encrypted');
+    if (flags.has('pdf_unsupported_object_stream')) return fatal('pdf_unsupported_object_stream');
+    if (flags.has('pdf_unsupported_xref_stream')) return fatal('pdf_unsupported_xref_stream');
+
+    const validateFont = (fontNode) => {
+      const fd = resolveRef(fontNode);
+      if (!fd || fd.type !== 'dict') { flags.add('pdf_glyph_encoded_fonts'); return; }
+      const sub = resolveRef(fd.entries.get('Subtype'));
+      if (!sub || sub.type !== 'name' || !ALLOWED_SIMPLE_FONT_SUBTYPES.has(sub.value)) {
+        flags.add('pdf_glyph_encoded_fonts');
+      }
+      const base = resolveRef(fd.entries.get('BaseFont'));
+      if (base?.type === 'name' && DISALLOWED_BASE_FONTS.has(base.value)) {
+        flags.add('pdf_glyph_encoded_fonts');
+      }
+      if (fd.entries.has('ToUnicode')) flags.add('pdf_custom_font_encoding');
+      if (fd.entries.has('Encoding')) {
+        const enc = resolveRef(fd.entries.get('Encoding'));
+        if (!enc || enc.type !== 'name' || !ALLOWED_FONT_ENCODINGS.has(enc.value)) {
+          flags.add('pdf_custom_font_encoding');
+        }
+      }
+    };
+
+    for (const obj of objects.values()) {
+      checkTime();
+      if (obj.value.type === 'dict' && obj.value.entries.get('Type')?.value === 'Font') validateFont(obj.value);
+    }
+
+    const catalog = objects.get(rootRef.num)?.value;
+    if (!catalog || catalog.type !== 'dict' || catalog.entries.get('Type')?.value !== 'Catalog') return fatal('pdf_malformed');
+    const pagesRef = catalog.entries.get('Pages');
+    if (!pagesRef || pagesRef.type !== 'ref') return fatal('pdf_malformed');
+    const pagesRoot = objects.get(pagesRef.num)?.value;
+    if (!pagesRoot || pagesRoot.type !== 'dict' || pagesRoot.entries.get('Type')?.value !== 'Pages') return fatal('pdf_malformed');
+    const declaredCount = resolveRef(pagesRoot.entries.get('Count'));
+    if (!declaredCount || declaredCount.type !== 'number' || !Number.isInteger(declaredCount.value)) return fatal('pdf_malformed');
+
+    const leafPages = [];
+    const seenPageTreeIds = new Set();
+    const walkPages = (nodeId, inheritedResources, depth) => {
+      checkTime();
+      if (depth > limits.maxDepth || seenPageTreeIds.has(nodeId)) throw new PdfLimitError('pdf_malformed');
+      seenPageTreeIds.add(nodeId);
+      const node = objects.get(nodeId)?.value;
+      if (!node || node.type !== 'dict') throw new PdfLimitError('pdf_malformed');
+      const resources = resolveRef(node.entries.get('Resources')) ?? inheritedResources;
+      const typeName = node.entries.get('Type')?.value;
+      if (typeName === 'Pages') {
+        const kids = resolveRef(node.entries.get('Kids'));
+        if (!kids || kids.type !== 'array') throw new PdfLimitError('pdf_malformed');
+        for (const kid of kids.items) {
+          if (kid.type !== 'ref') throw new PdfLimitError('pdf_malformed');
+          walkPages(kid.num, resources, depth + 1);
+        }
+      } else if (typeName === 'Page') {
+        leafPages.push({ nodeId, node, resources });
+        if (leafPages.length > limits.maxPages) throw new PdfLimitError('pdf_too_many_pages');
+      } else {
+        throw new PdfLimitError('pdf_malformed');
+      }
+    };
+    walkPages(pagesRef.num, null, 0);
+
+    if (leafPages.length === 0) return fatal('pdf_no_pages');
+    if (leafPages.length !== declaredCount.value) return fatal('pdf_malformed');
+
+    for (const [objNum, obj] of objects) {
+      if (obj.value.type === 'dict' && obj.value.entries.get('Type')?.value === 'Page' && !seenPageTreeIds.has(objNum)) {
+        return fatal('pdf_unlinked_page');
+      }
+    }
+
+    for (const page of leafPages) {
+      checkTime();
+      const annots = resolveRef(page.node.entries.get('Annots'));
+      if (annots && annots.type === 'array' && annots.items.length > 0) {
+        for (const aRef of annots.items) {
+          const a = resolveRef(aRef);
+          const sub = a?.type === 'dict' ? a.entries.get('Subtype')?.value : null;
+          if (sub === 'Widget') flags.add('pdf_contains_forms');
+          else if (sub === 'FileAttachment') flags.add('pdf_contains_attachments');
+          else flags.add('pdf_contains_annotations');
+        }
+      }
+      if (page.resources && page.resources.type === 'dict') {
+        const xobjs = resolveRef(page.resources.entries.get('XObject'));
+        if (xobjs && xobjs.type === 'dict' && xobjs.entries.size > 0) {
+          for (const xoRef of xobjs.entries.values()) {
+            const xo = resolveRef(xoRef);
+            const sub = xo?.type === 'dict' ? xo.entries.get('Subtype')?.value : null;
+            if (sub === 'Image') flags.add('pdf_contains_images');
+            else if (sub === 'Form') flags.add('pdf_contains_form_xobject');
+            else flags.add('pdf_unread_xobject');
+          }
+        }
+        const fonts = resolveRef(page.resources.entries.get('Font'));
+        if (fonts && fonts.type === 'dict') {
+          for (const fRef of fonts.entries.values()) validateFont(fRef);
+        }
+      }
+
+      const contentsNode = page.node.entries.get('Contents');
+      if (!contentsNode) { flags.add('pdf_image_only_or_empty_page'); continue; }
+      const streamRefs = contentsNode.type === 'ref'
+        ? (resolveRef(contentsNode)?.type === 'array' ? resolveRef(contentsNode).items : [contentsNode])
+        : (contentsNode.type === 'array' ? contentsNode.items : null);
+      if (!streamRefs || streamRefs.length === 0) { flags.add('pdf_image_only_or_empty_page'); continue; }
+
+      const pageStreamParts = [];
+      for (const sr of streamRefs) {
+        if (sr.type !== 'ref') return fatal('pdf_malformed');
+        const sObj = objects.get(sr.num);
+        if (!sObj || !sObj.streamRaw) return fatal('pdf_malformed');
+        pageStreamParts.push(decodeObjectStream(sObj).toString('latin1'));
+      }
+      const extracted = extractPageContentText(pageStreamParts.join('\n'), checkTime);
+      if (extracted.hasInlineImage) flags.add('pdf_contains_images');
+      if (extracted.hasDoOperator) flags.add('pdf_unread_xobject');
+      if (extracted.hasMalformed) flags.add('pdf_malformed');
+      const joinedNoSpace = extracted.pieces.join('');
+      const joinedSpaced = extracted.pieces.join(' ');
+      if (!joinedSpaced.trim()) flags.add('pdf_image_only_or_empty_page');
+      else texts.push(joinedNoSpace, joinedSpaced);
+    }
+
+    for (const obj of objects.values()) {
+      checkTime();
+      if (!obj.streamRaw || obj.decoded !== null) continue;
+      const sub = obj.value.entries.get('Subtype')?.value;
+      if (sub === 'Image') flags.add('pdf_contains_images');
+      else if (obj.value.entries.get('Type')?.value === 'EmbeddedFile') flags.add('pdf_contains_attachments');
+      else {
+        texts.push(decodeObjectStream(obj).toString('latin1'));
+        flags.add('pdf_unread_stream');
+      }
+    }
+
+    const reasons = [...flags];
+    return { ok: reasons.length === 0, fatalOpaque: false, pageCount: leafPages.length, texts, reasons };
+  } catch (err) {
+    if (err instanceof PdfLimitError) return fatal(err.code);
+    return fatal('pdf_malformed');
+  }
+}
