@@ -1,0 +1,254 @@
+diff --git a/@paperclipai/server/dist/db-errors.js b/@paperclipai/server/dist/db-errors.js
+index a7fce02..c690b63 100644
+--- a/@paperclipai/server/dist/db-errors.js
++++ b/@paperclipai/server/dist/db-errors.js
+@@ -36,12 +36,14 @@ export function isUniqueViolation(error, constraintName) {
+  * that carries the code is reachable only through `cause`. This helper walks
+  * the `cause` chain, the same way `isUniqueViolation` does.
+  */
+-export function isForeignKeyViolation(error) {
++export function isForeignKeyViolation(error, constraintName) {
+     let current = error;
+     for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth += 1) {
+         const candidate = current;
+-        if (candidate.code === FOREIGN_KEY_VIOLATION)
++        if (candidate.code === FOREIGN_KEY_VIOLATION
++            && (!constraintName || (candidate.constraint ?? candidate.constraint_name) === constraintName)) {
+             return true;
++        }
+         current = candidate.cause;
+     }
+     return false;
+diff --git a/@paperclipai/server/dist/routes/issues.js b/@paperclipai/server/dist/routes/issues.js
+index 6483847..f1070e7 100644
+--- a/@paperclipai/server/dist/routes/issues.js
++++ b/@paperclipai/server/dist/routes/issues.js
+@@ -8586,6 +8586,7 @@ export function issueRoutes(db, storage, opts = {}) {
+             body: req.body.body,
+             changeSummary: req.body.changeSummary ?? null,
+             baseRevisionId: req.body.baseRevisionId ?? null,
++            expectedDocumentId: req.body.expectedDocumentId,
+             createdByAgentId: actor.agentId ?? null,
+             createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+             createdByRunId: actor.runId ?? null,
+diff --git a/@paperclipai/server/dist/services/documents.js b/@paperclipai/server/dist/services/documents.js
+index 05b5cc6..67d3e93 100644
+--- a/@paperclipai/server/dist/services/documents.js
++++ b/@paperclipai/server/dist/services/documents.js
+@@ -2,11 +2,11 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+ import { assertAgentInteraction } from "./agent-interaction-policy.js";
+ import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+ import { randomUUID } from "node:crypto";
+-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
++import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+ import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+ import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+ import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
+-import { isUniqueViolation } from "../db-errors.js";
++import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
+ import { insertRowsInChunks } from "./batch-insert.js";
+ import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
+ // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
+@@ -211,6 +211,11 @@ export function documentService(db) {
+         },
+         upsertIssueDocument: async (input, options = {}) => {
+             const key = normalizeDocumentKey(input.key);
++            const expectedDocumentId = input.expectedDocumentId;
++            const baseRevisionId = input.baseRevisionId;
++            if (expectedDocumentId !== undefined && !baseRevisionId) {
++                throw conflict("Exact document updates require baseRevisionId", { key });
++            }
+             const issue = await db
+                 .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId,
+                 responsibleUserId: issues.responsibleUserId })
+@@ -219,50 +224,38 @@ export function documentService(db) {
+                 .then((rows) => rows[0] ?? null);
+             if (!issue)
+                 throw notFound("Issue not found");
+-            const maxAttempts = input.lockedDocumentStrategy === "create_new_document" ? 3 : 1;
++            const allowLockedRedirect = expectedDocumentId === undefined
++                && input.lockedDocumentStrategy === "create_new_document";
++            const maxAttempts = allowLockedRedirect ? 3 : 1;
+             for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+                 try {
+                     return await db.transaction(async (tx) => {
+-                        await notifyStatusCardIssueChange(tx, issue.companyId);
++                        if (expectedDocumentId === undefined)
++                            await notifyStatusCardIssueChange(tx, issue.companyId);
+                         const now = new Date();
+-                        const existing = await tx
+-                            .select({
+-                            id: documents.id,
+-                            companyId: documents.companyId,
+-                            issueId: issueDocuments.issueId,
+-                            key: issueDocuments.key,
+-                            title: documents.title,
+-                            format: documents.format,
+-                            latestBody: documents.latestBody,
+-                            latestRevisionId: documents.latestRevisionId,
+-                            latestRevisionNumber: documents.latestRevisionNumber,
+-                            createdByAgentId: documents.createdByAgentId,
+-                            createdByUserId: documents.createdByUserId,
+-                            updatedByAgentId: documents.updatedByAgentId,
+-                            updatedByUserId: documents.updatedByUserId,
+-                            lockedAt: documents.lockedAt,
+-                            lockedByAgentId: documents.lockedByAgentId,
+-                            lockedByUserId: documents.lockedByUserId,
+-                            sourceTrust: documents.sourceTrust,
+-                            createdAt: documents.createdAt,
+-                            updatedAt: documents.updatedAt,
+-                        })
++                        const destination = and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key));
++                        const documentQuery = () => tx
++                            .select(issueDocumentSelect)
+                             .from(issueDocuments)
+-                            .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+-                            .where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key)))
+-                            .then((rows) => rows[0] ?? null);
++                            .innerJoin(documents, eq(issueDocuments.documentId, documents.id));
++                        const exactDestination = expectedDocumentId === undefined ? undefined : and(destination, eq(issueDocuments.companyId, issue.companyId), eq(documents.companyId, issue.companyId), eq(documents.id, expectedDocumentId));
++                        let [existing] = await documentQuery().where(exactDestination ?? destination);
+                         await assertAgentInteraction(tx, {
+                             companyId: issue.companyId, actorAgentId: input.createdByAgentId,
+-                            operation: options.initialTaskCreation && !existing ? "mention" : "edit", issueId: issue.id,
++                            operation: options.initialTaskCreation && expectedDocumentId === undefined && !existing ? "mention" : "edit",
++                            issueId: issue.id,
+                             texts: [
+                                 ...(!existing || input.body !== existing.latestBody ? [input.body] : []),
+                                 ...(input.title !== undefined && input.title !== existing?.title ? [input.title ?? ""] : []),
+                                 input.changeSummary ?? "",
+                             ], lock: true,
+                         });
++                        if (exactDestination && !existing) {
++                            throw conflict("Expected document no longer exists at this key", { key });
++                        }
+                         if (existing) {
+                             if (existing.lockedAt) {
+-                                if (input.lockedDocumentStrategy === "create_new_document") {
++                                if (allowLockedRedirect) {
+                                     const issueDocumentKeys = await tx
+                                         .select({ key: issueDocuments.key })
+                                         .from(issueDocuments)
+@@ -353,17 +346,18 @@ export function documentService(db) {
+                                     lockedAt: existing.lockedAt,
+                                 });
+                             }
+-                            if (!input.baseRevisionId) {
++                            if (!baseRevisionId) {
+                                 throw conflict("Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.", {
+                                     currentRevisionId: existing.latestRevisionId,
+                                 });
+                             }
+-                            if (input.baseRevisionId !== existing.latestRevisionId) {
++                            if (baseRevisionId !== existing.latestRevisionId) {
+                                 throw conflict("Document was updated by someone else", {
+                                     currentRevisionId: existing.latestRevisionId,
+                                 });
+                             }
+-                            await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
++                            if (!exactDestination)
++                                await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
+                             const nextRevisionNumber = existing.latestRevisionNumber + 1;
+                             const [revision] = await tx
+                                 .insert(documentRevisions)
+@@ -381,7 +375,29 @@ export function documentService(db) {
+                                 createdAt: now,
+                             })
+                                 .returning();
+-                            await tx
++                            if (exactDestination) {
++                                // Legacy writers insert the next revision before updating the
++                                // document. Keep their order so a blocked insert never holds a
++                                // document lock. A failed recheck rolls back the provisional row.
++                                const [current] = await documentQuery().where(exactDestination)
++                                    .for("no key update", { noWait: true }).catch((error) => {
++                                    const failure = error;
++                                    if ((failure?.cause?.code ?? failure?.code) === "55P03") {
++                                        throw conflict("Document is being changed by someone else", { key });
++                                    }
++                                    throw error;
++                                });
++                                if (!current)
++                                    throw conflict("Expected document no longer exists at this key", { key });
++                                if (current.lockedAt)
++                                    throw conflict("Document is locked", { key, documentId: current.id });
++                                if (current.latestRevisionId !== baseRevisionId
++                                    || current.latestRevisionNumber !== existing.latestRevisionNumber) {
++                                    throw conflict("Document was updated by someone else", { currentRevisionId: current.latestRevisionId });
++                                }
++                                existing = current;
++                            }
++                            const update = tx
+                                 .update(documents)
+                                 .set({
+                                 title: input.title ?? null,
+@@ -393,8 +409,17 @@ export function documentService(db) {
+                                 updatedByUserId: input.createdByUserId ?? null,
+                                 sourceTrust: input.sourceTrust ?? null,
+                                 updatedAt: now,
+-                            })
+-                                .where(eq(documents.id, existing.id));
++                            });
++                            if (exactDestination) {
++                                const [updated] = await update.where(and(eq(documents.id, existing.id), eq(documents.companyId, issue.companyId), eq(documents.latestRevisionId, baseRevisionId), isNull(documents.lockedAt))).returning({ id: documents.id });
++                                if (!updated)
++                                    throw conflict("Document is being changed by someone else", { key });
++                                await notifyStatusCardIssueChange(tx, issue.companyId);
++                                await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
++                            }
++                            else {
++                                await update.where(eq(documents.id, existing.id));
++                            }
+                             await tx
+                                 .update(issueDocuments)
+                                 .set({ updatedAt: now })
+@@ -509,11 +534,19 @@ export function documentService(db) {
+                 }
+                 catch (error) {
+                     if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")) {
+-                        if (input.lockedDocumentStrategy === "create_new_document" && attempt < maxAttempts - 1) {
++                        if (allowLockedRedirect && attempt < maxAttempts - 1) {
+                             continue;
+                         }
+                         throw conflict("Document key already exists on this issue", { key });
+                     }
++                    if (expectedDocumentId !== undefined
++                        && isUniqueViolation(error, "document_revisions_document_revision_uq")) {
++                        throw conflict("Document was updated by someone else", { key });
++                    }
++                    if (expectedDocumentId !== undefined
++                        && isForeignKeyViolation(error, "document_revisions_document_id_documents_id_fk")) {
++                        throw conflict("Expected document no longer exists at this key", { key });
++                    }
+                     throw error;
+                 }
+             }
+diff --git a/@paperclipai/server/dist/services/public-mcp/expanded-capabilities.js b/@paperclipai/server/dist/services/public-mcp/expanded-capabilities.js
+index 91c61ff..a4fdc69 100644
+--- a/@paperclipai/server/dist/services/public-mcp/expanded-capabilities.js
++++ b/@paperclipai/server/dist/services/public-mcp/expanded-capabilities.js
+@@ -73,8 +73,8 @@ export const expandedMcpCapabilities = [
+     },
+     {
+         name: "paperclip_write_document", write: true, destructive: true,
+-        description: "Create or update a durable Markdown task document. Read it first and supply latestRevisionId as baseRevisionId; use null only for a new document. A stale revision is rejected. For videos or binary files use paperclip_get_upload_url.",
+-        schema: z.object({ ...task, requestId, key, document: upsertIssueDocumentSchema.extend({ baseRevisionId: z.uuid().nullable() }).strict() }).strict(),
++        description: "Create or update a durable Markdown task document. Read it first and supply latestRevisionId as baseRevisionId; use null only for a new document. A stale revision is rejected. Supply expectedDocumentId with baseRevisionId to require the exact existing document and prevent replacement. For videos or binary files use paperclip_get_upload_url.",
++        schema: z.object({ ...task, requestId, key, document: upsertIssueDocumentSchema.safeExtend({ baseRevisionId: z.uuid().nullable() }).strict() }).strict(),
+         run: async (p, a, api) => ({ document: pick(await api(p, "PUT", `/issues/${pathId(a.taskId)}/documents/${pathId(a.key)}`, a.document), documentFields) }),
+     },
+     {
+diff --git a/@paperclipai/shared/dist/validators/issue.js b/@paperclipai/shared/dist/validators/issue.js
+index 6ddd8a9..974e80a 100644
+--- a/@paperclipai/shared/dist/validators/issue.js
++++ b/@paperclipai/shared/dist/validators/issue.js
+@@ -2155,5 +2155,9 @@ export const upsertIssueDocumentSchema = z.object({
+     body: multilineTextSchema.pipe(z.string().max(524288)),
+     changeSummary: z.string().trim().max(500).nullable().optional(),
+     baseRevisionId: z.string().guid().nullable().optional(),
++    expectedDocumentId: z.uuid().optional().describe("Update only this existing document at the requested key. Requires baseRevisionId and never creates a replacement."),
++}).refine((input) => input.expectedDocumentId === undefined || Boolean(input.baseRevisionId), {
++    message: "Exact document updates require baseRevisionId",
++    path: ["baseRevisionId"],
+ });
+ export const restoreIssueDocumentRevisionSchema = z.object({});

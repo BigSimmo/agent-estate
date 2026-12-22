@@ -1,0 +1,45 @@
+{
+  "upstream": "89c6e38ad182962d6deb99f58580b822131316f2",
+  "reviewed": "f5eba602cb06c7125c18804e86321721658a1d6f",
+  "sourcePatch": "048768039092b9df6ede8fdf4c12c7be390beb91009644c967b626e0a7ff7ea0",
+  "vm": {
+    "version": "2026.1207.0",
+    "files": [
+      {
+        "path": "@paperclipai/server/dist/db-errors.js",
+        "before": "e6b76762d98b9beee91dca38c8f49fff322cc0743f5e1c5ba88d5ae07b22a897",
+        "after": "727211cec3c581558044a57bbf717baaf0d79be307d3493a300579f4bca40295"
+      },
+      {
+        "path": "@paperclipai/server/dist/routes/issues.js",
+        "before": "504bcee0a60a2dab4e3f992b0069b7daaf667256b938369779493918e2338726",
+        "after": "b2cba1b717e10dbcbd5e7f46efd4d479971eff83669da42ba6df8aee2df48f8a"
+      },
+      {
+        "path": "@paperclipai/server/dist/services/documents.js",
+        "before": "cc57f2f4d7db939f8f0d222c66171505e638b36118d11e4357ee0798aac7dda8",
+        "after": "ee818f47d9781ce8398d883e47c0509b1d4167b2bb03e7b1964912228a9a7df8"
+      },
+      {
+        "path": "@paperclipai/server/dist/services/public-mcp/expanded-capabilities.js",
+        "before": "69de86f5bc465fe4a2d8475d77e5f6ca01e0428a9f3089e6f72ceef6817b775c",
+        "after": "242e55b85151e59fa1db35156e9f93e8538454f8cc3bcd2e8706e87a1d17af01"
+      },
+      {
+        "path": "@paperclipai/shared/dist/validators/issue.js",
+        "before": "18934ac470f91958545da0637942bb5d096e08e0abe629a20667b091226067cc",
+        "after": "cadc4d4927331c8c0908908d8c3867624c095c3344649e7eb9a5eaa0239b90d3"
+      }
+    ]
+  },
+  "pc": {
+    "version": "2026.1117.0",
+    "files": [
+      {
+        "path": "tools.js",
+        "before": "c6de2814855199f779a308d8e51bdfb82826b3e50518324c1b76779a89f66822",
+        "after": "816f903dd92a4b5d8e7a757bf4295d517d5bf19c9da62c1dc3addbadcc2c0dff"
+      }
+    ]
+  }
+}
