@@ -18,12 +18,14 @@ internal static class TrialPipe
 #else
     private const string DesktopImage = @"C:\Program Files\SwitchboardTrial\SwitchboardDesktop.exe";
 #endif
+    private const string GuardImage = @"C:\Program Files\SwitchboardTrial\SwitchboardGuard.exe";
     private const int TimeoutMs = 5000;
     private const int StartupTimeoutMs = 100000;
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint DaclSecurityInformation = 4;
     private const PipeAccessRights Rights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
         PipeAccessRights.ReadAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize;
+    private static readonly object ProcessAclLock = new object();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes
@@ -59,7 +61,7 @@ internal static class TrialPipe
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool SetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor);
 
-    private static SecurityIdentifier ValidateTask(string sid)
+    internal static SecurityIdentifier ValidateTask(string sid)
     {
         if (String.IsNullOrEmpty(sid) || !sid.StartsWith("S-1-5-87-", StringComparison.Ordinal) ||
             sid.Split('-').Length != 9)
@@ -93,8 +95,25 @@ internal static class TrialPipe
 
     internal static bool DesktopMatches(string expected, string owner, string image)
     {
+        return DesktopMatches(expected, owner, image, DesktopImage);
+    }
+
+    internal static bool GuardMatches(string expected, string owner, string image)
+    {
+        return DesktopMatches(expected, owner, image, GuardImage);
+    }
+
+    private static bool DesktopMatches(string expected, string owner, string image, string expectedImage)
+    {
         return !String.IsNullOrEmpty(expected) && owner == expected &&
-            String.Equals(DesktopImage, image, StringComparison.OrdinalIgnoreCase);
+            String.Equals(expectedImage, image, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string SenderPipeName(int sender)
+    {
+        if (sender == 1) return "SwitchboardTrial.Guard.1.v1";
+        if (sender == 2) return "SwitchboardTrial.Guard.2.v1";
+        throw new ArgumentOutOfRangeException("sender");
     }
 
     internal static void AddProcessQueryRule(RawSecurityDescriptor descriptor, string task)
@@ -102,10 +121,13 @@ internal static class TrialPipe
         var sid = ValidateTask(task);
         var acl = descriptor.DiscretionaryAcl;
         if (acl == null) throw new UnauthorizedAccessException("Missing process DACL");
+        var grant = new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)ProcessQueryLimitedInformation, sid, false, null);
+        foreach (GenericAce entry in acl)
+            if (entry.Equals(grant)) return;
         int index = 0;
         while (index < acl.Count && (acl[index].AceFlags & AceFlags.Inherited) == 0) index++;
-        acl.InsertAce(index, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
-            (int)ProcessQueryLimitedInformation, sid, false, null));
+        acl.InsertAce(index, grant);
     }
 
     private static void GrantProcessQuery(string task)
@@ -127,7 +149,7 @@ internal static class TrialPipe
             throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    private static NamedPipeServerStream Listen(string task)
+    private static NamedPipeServerStream Listen(string task, string name)
     {
         RawSecurityDescriptor descriptor;
         using (var user = WindowsIdentity.GetCurrent()) descriptor = Descriptor(task, user.User);
@@ -140,7 +162,7 @@ internal static class TrialPipe
             var sa = new SecurityAttributes { Size = Marshal.SizeOf(typeof(SecurityAttributes)),
                 Descriptor = pin.AddrOfPinnedObject(), Inherit = 0 };
             // DUPLEX | FIRST_PIPE_INSTANCE | OVERLAPPED, byte mode | REJECT_REMOTE_CLIENTS.
-            handle = CreateNamedPipe(@"\\.\pipe\" + Name, 0x40080003, 0x08, 1, 8192, 8192, 0, ref sa);
+            handle = CreateNamedPipe(@"\\.\pipe\" + name, 0x40080003, 0x08, 1, 8192, 8192, 0, ref sa);
         }
         finally { pin.Free(); }
         try
@@ -173,12 +195,23 @@ internal static class TrialPipe
 
     internal static Stream Serve(string hostTaskSid)
     {
-        GrantProcessQuery(hostTaskSid);
-        var pipe = Listen(hostTaskSid);
+        return Serve(hostTaskSid, Name);
+    }
+
+    internal static Stream Serve(string taskSid, int sender)
+    {
+        return Serve(taskSid, SenderPipeName(sender));
+    }
+
+    private static Stream Serve(string taskSid, string name)
+    {
+        lock (ProcessAclLock) GrantProcessQuery(taskSid);
+        var pipe = Listen(taskSid, name);
         try
         {
             var op = pipe.BeginWaitForConnection(null, null);
-            Wait(op, StartupTimeoutMs);
+            try { Wait(op, StartupTimeoutMs); }
+            catch (TimeoutException) { throw new AcceptTimeoutException(); }
             pipe.EndWaitForConnection(op);
             // Reading the client's hello gives Windows the last writer's identity.
             ExpectByte(pipe, 1);
@@ -186,7 +219,7 @@ internal static class TrialPipe
             try
             {
                 pipe.RunAsClient(delegate { peer = WindowsIdentity.GetCurrent(TokenAccessLevels.Query); });
-                if (peer.ImpersonationLevel != TokenImpersonationLevel.Identification || !HostMatches(hostTaskSid, peer))
+                if (peer.ImpersonationLevel != TokenImpersonationLevel.Identification || !HostMatches(taskSid, peer))
                     throw new UnauthorizedAccessException("Unexpected pipe client");
             }
             finally { if (peer != null) peer.Dispose(); }
@@ -196,6 +229,8 @@ internal static class TrialPipe
         catch { pipe.Dispose(); throw; }
     }
 
+    internal sealed class AcceptTimeoutException : TimeoutException { }
+
     private static bool HostMatches(string task, WindowsIdentity peer)
     {
         var groups = new List<string>();
@@ -203,7 +238,7 @@ internal static class TrialPipe
         return HostMatches(task, peer.User.Value, groups);
     }
 
-    private static void VerifyDesktop(NamedPipeClientStream pipe, string expected)
+    private static void VerifyDesktop(NamedPipeClientStream pipe, string expected, string expectedImage)
     {
         var owner = pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Value;
         uint pid;
@@ -218,7 +253,7 @@ internal static class TrialPipe
             uint current;
             if (!QueryFullProcessImageName(process, 0, image, ref length) ||
                 !GetNamedPipeServerProcessId(pipe.SafePipeHandle, out current) || current != pid ||
-                !DesktopMatches(expected, owner, image.ToString()))
+                !DesktopMatches(expected, owner, image.ToString(), expectedImage))
                 throw new UnauthorizedAccessException("Unexpected desktop process");
         }
         finally { CloseHandle(process); }
@@ -226,18 +261,28 @@ internal static class TrialPipe
 
     internal static Stream Connect(string hostTaskSid, string expectedDesktopSid)
     {
-        ValidateTask(hostTaskSid);
+        return Connect(hostTaskSid, expectedDesktopSid, Name, DesktopImage);
+    }
+
+    internal static Stream Connect(string taskSid, string expectedDesktopSid, int sender)
+    {
+        return Connect(taskSid, expectedDesktopSid, SenderPipeName(sender), GuardImage);
+    }
+
+    private static Stream Connect(string taskSid, string expectedDesktopSid, string name, string expectedImage)
+    {
+        ValidateTask(taskSid);
         using (var me = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
         {
-            if (!HostMatches(hostTaskSid, me))
+            if (!HostMatches(taskSid, me))
                 throw new UnauthorizedAccessException("Unexpected reader identity");
         }
-        var pipe = new NamedPipeClientStream(".", Name, Rights, PipeOptions.Asynchronous,
+        var pipe = new NamedPipeClientStream(".", name, Rights, PipeOptions.Asynchronous,
             TokenImpersonationLevel.Identification, HandleInheritability.None);
         try
         {
             pipe.Connect(TimeoutMs);
-            VerifyDesktop(pipe, expectedDesktopSid);
+            VerifyDesktop(pipe, expectedDesktopSid, expectedImage);
             WriteByte(pipe, 1);
             ExpectByte(pipe, 1);
             return pipe;

@@ -13,7 +13,13 @@ internal static class ScheduledSend
     const string Release = Root + @"\release1";
     const string GuardDirectory = Release + @"\guards";
     const string SenderPaths = GuardDirectory + @"\sender-paths.txt";
-    const int SlotMs = 3456000, OpeningMs = 300000, MaxElapsedMs = 110000, ChildMs = 115000;
+    const int SlotMs = 3456000, OpeningMs = 300000, MaxElapsedMs = 110000;
+#if CHECKED
+    // Include the desktop checks and leave time for the reader within the four-minute task limit.
+    const int ChildMs = 150000;
+#else
+    const int ChildMs = 115000;
+#endif
     const int MaxReceiptBytes = 256;
     static readonly string[] Directions = { null, "hermes-local->openclaw-cloud", "openclaw-cloud->hermes-local" };
     static readonly Regex ReceiptShape = new Regex(
@@ -55,7 +61,7 @@ internal static class ScheduledSend
         return lines;
     }
 
-    static byte[] ReadPaths()
+    internal static byte[] ReadPaths()
     {
         foreach (string directory in new[] { Release, GuardDirectory })
         {
@@ -70,8 +76,12 @@ internal static class ScheduledSend
 
     internal static ProcessStartInfo ChildStart(int reader, long start, string windows, byte[] config, Func<string, string> environment)
     {
-        string[] paths = ParsePaths(config);
         var child = RuntimeHost.ChildStart(false, windows, null);
+#if CHECKED
+        child.Arguments = "--no-addons \"" + Root + @"\pc-send-checked.mjs" + "\" " +
+            Decimal(reader) + " " + Decimal(start);
+#else
+        string[] paths = ParsePaths(config);
         child.Arguments = "--no-addons \"" + Release + @"\vm\switchboard\pc-send.mjs" + "\" " +
             Decimal(reader) + " " + Decimal(start);
         string[] names = { "HERMES_ESTOP_PATH", "HERMES_AGENT_PAUSE_DIR" };
@@ -87,6 +97,7 @@ internal static class ScheduledSend
             string value = environment(name);
             if (!String.IsNullOrEmpty(value) && value != "0") throw new InvalidOperationException();
         }
+#endif
         return child;
     }
 
@@ -124,8 +135,12 @@ internal static class ScheduledSend
     static byte[] Run(int reader, long start, string credential)
     {
         if (Console.InputEncoding.GetPreamble().Length != 0) throw new InvalidOperationException();
+#if CHECKED
+        var launch = ChildStart(reader, start, Environment.GetFolderPath(Environment.SpecialFolder.Windows), null, null);
+#else
         var launch = ChildStart(reader, start, Environment.GetFolderPath(Environment.SpecialFolder.Windows), ReadPaths(),
             Environment.GetEnvironmentVariable);
+#endif
         using (var child = new Process { StartInfo = launch })
         {
             if (!child.Start()) throw new InvalidOperationException();

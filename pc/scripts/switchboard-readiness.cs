@@ -9,7 +9,7 @@ using System.Security.Principal;
 internal static class SenderReadiness
 {
     private const string Release = @"C:\Program Files\SwitchboardTrial\release1";
-    private const string Check =
+    internal const string Check =
         "import {senderStop} from './vm/switchboard/pc-send.mjs';" +
         "import {estopStatus} from './guards/protect-ward-flow.mjs';" +
         "import {checkAgentPause} from './guards/hardstops.mjs';" +

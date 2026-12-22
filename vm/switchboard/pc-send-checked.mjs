@@ -1,0 +1,44 @@
+import { spawnSync } from 'node:child_process';
+
+const root = 'C:\\Program Files\\SwitchboardTrial';
+const guard = root + '\\SwitchboardGuard.exe';
+const loadInstalledSender = () => import('./release1/vm/switchboard/pc-send.mjs');
+
+export function checkedStop(reader, launch = spawnSync) {
+  return agent => {
+    if ((reader !== '1' && reader !== '2') || (agent !== 'hermes-local' && agent !== 'openclaw-cloud')) return true;
+    try {
+      // The desktop verifies both agents. The argument identifies this reader's channel.
+      const result = launch(guard, ['query', reader], {
+        cwd: root, windowsHide: true, shell: false, stdio: 'ignore', timeout: 6_000,
+        env: { SystemRoot: process.env.SystemRoot },
+      });
+      return result?.status !== 0 || Boolean(result.error || result.signal);
+    } catch {
+      return true;
+    }
+  };
+}
+
+export async function runCheckedSender(args, input, {
+  loadSender = loadInstalledSender, launch, now, makeClient,
+} = {}) {
+  const { runScheduledSender } = await loadSender();
+  return runScheduledSender(args, input, { stopped: checkedStop(args[0], launch), now, makeClient });
+}
+
+if (import.meta.main) {
+  try {
+    if (process.platform !== 'win32' || process.versions.node.split('.')[0] !== '24') throw Error('Unsupported runtime');
+    process.stdin.on('error', () => {});
+    const line = await runCheckedSender(process.argv.slice(2), process.stdin);
+    if (line !== null) {
+      process.stdout.on('error', () => {});
+      await new Promise((resolve, reject) => {
+        process.stdout.write(line, error => error ? reject(error) : resolve());
+      });
+    }
+  } catch {
+    process.exitCode = 2;
+  }
+}

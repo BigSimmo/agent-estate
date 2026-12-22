@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Text;
 
-// Compile with /main:TestScheduledSend. No files, processes or actual readers.
+// Compile with /main:TestScheduledSend with and without /define:CHECKED. No files, processes or actual readers.
 internal static class TestScheduledSend
 {
     const long Start = 1800000000000L;
@@ -41,19 +41,25 @@ internal static class TestScheduledSend
         Check(ScheduledSend.SlotAt(2, Start, Start + 50L * SlotMs) == -1);
 
         const string marker = @"C:\fixture\stop", pauses = @"C:\fixture\pauses";
+#if CHECKED
+        var child = ScheduledSend.ChildStart(2, Start, @"C:\Windows", null, name => { throw new Exception("Unexpected environment lookup"); });
+        Check(child.Arguments == "--no-addons \"C:\\Program Files\\SwitchboardTrial\\pc-send-checked.mjs\" 2 1800000000000");
+        Check(child.EnvironmentVariables.Count == 1 && child.EnvironmentVariables["SystemRoot"] == @"C:\Windows");
+#else
         byte[] config = Encoding.UTF8.GetBytes(marker + "\n" + pauses + "\n");
         var child = ScheduledSend.ChildStart(2, Start, @"C:\Windows", config, name => null);
         Check(child.Arguments == "--no-addons \"C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\pc-send.mjs\" 2 1800000000000");
         Check(child.EnvironmentVariables.Count == 3 && child.EnvironmentVariables["HERMES_ESTOP_PATH"] == marker &&
             child.EnvironmentVariables["HERMES_AGENT_PAUSE_DIR"] == pauses);
+        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", config, name => name == "HARDSTOPS_STRICT" ? "1" : null));
+        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", config, name => name == "HERMES_ESTOP_PATH" ? pauses : null));
+#endif
         Check(ScheduledSend.ParsePaths(Encoding.UTF8.GetBytes(marker + "\r\n" + pauses))[1] == pauses);
         foreach (string bad in new[] { marker, marker + "\n" + marker, marker + "\n" + pauses + "\n\n",
             "\uFEFF" + marker + "\n" + pauses, "relative\n" + pauses, @"C:\fixture\..\stop" + "\n" + pauses,
             marker + "\n" + pauses + "\\", marker + "\n" + pauses + ":other" })
             Reject(() => ScheduledSend.ParsePaths(Encoding.UTF8.GetBytes(bad)));
         Reject(() => ScheduledSend.ParsePaths(new byte[1025]));
-        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", config, name => name == "HARDSTOPS_STRICT" ? "1" : null));
-        Reject(() => ScheduledSend.ChildStart(2, Start, @"C:\Windows", config, name => name == "HERMES_ESTOP_PATH" ? pauses : null));
 
         string valid = "{\"id\":\"trial-1800000000000-0\",\"index\":0,\"direction\":\"openclaw-cloud->hermes-local\","
             + "\"status\":\"answered\",\"elapsedMs\":110000,\"startMs\":1,\"endMs\":2}\n";
