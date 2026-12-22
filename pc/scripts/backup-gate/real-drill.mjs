@@ -20,7 +20,7 @@
 // Config JSON: {"paperclip":"DIR","hermes":"DIR","openclaw":"DIR","ocenc":"DIR" or ["DIR",...],"browsernode":"DIR","wardflow":"DIR"}
 //   (flags override). hermes/openclaw/ocenc all use the ocenc restore and the same DRILL_OCENC_PRIVATE_KEY; each folder is its
 //   own result entry: `hermes`, `openclaw`, `ocenc` (single string, as before) or `ocenc:<folder name>` (a list or repeated --ocenc).
-//   --timeout-ms (default 600000) is the limit for each kind AND for each child process (git, age, tar) inside it.
+//   --timeout-ms (default 600000) is the limit for each kind; the child processes (git, age, tar) inside it share it.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,6 +94,10 @@ function run(bin, args, { input, cwd, tmp, timeoutMs }) {
   return r;
 }
 
+// One budget shared by all the children of a restore: each gets only the time still left, so a slow restore ends
+// inside its own limit and runs its normal clean-up.
+const budget = (timeoutMs) => { const until = Date.now() + timeoutMs; return () => Math.max(1, until - Date.now()); };
+
 // ---- minimal ZIP reader (central directory + CRC32), for the BrowserNode inner archive ----
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 const crc32 = (b) => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -126,14 +130,15 @@ export const RESTORE = {
     if (!key) throw new DrillError('key unavailable');
     // tar runs in tmp with relative names: GNU tar reads a Windows 'D:\\…' path as a remote host (JOSA-1008).
     const tgz = path.join(tmp, 'restored.tar.gz');
-    const d = run('age', ['-d', '-i', '-', '-o', tgz, file], { input: key + '\n', tmp, timeoutMs });
+    const left = budget(timeoutMs);
+    const d = run('age', ['-d', '-i', '-', '-o', tgz, file], { input: key + '\n', tmp, timeoutMs: left() });
     if (d.status !== 0) throw new DrillError('decrypt failed');
-    const list = run('tar', ['-tzf', 'restored.tar.gz'], { cwd: tmp, tmp, timeoutMs });
+    const list = run('tar', ['-tzf', 'restored.tar.gz'], { cwd: tmp, tmp, timeoutMs: left() });
     if (list.status !== 0) throw new DrillError('integrity check failed');
     const entries = list.stdout.toString('utf8').split('\n').filter(Boolean);
     if (!entries.every(isSafeTarMember)) throw new DrillError('integrity check failed');
     const out = path.join(tmp, 'x'); fs.mkdirSync(out);
-    if (run('tar', ['-xzf', 'restored.tar.gz', '-C', 'x'], { cwd: tmp, tmp, timeoutMs }).status !== 0) throw new DrillError('integrity check failed');
+    if (run('tar', ['-xzf', 'restored.tar.gz', '-C', 'x'], { cwd: tmp, tmp, timeoutMs: left() }).status !== 0) throw new DrillError('integrity check failed');
     const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce((n, e) => {
       if (e.isDirectory()) return n + walk(path.join(dir, e.name));
       if (e.isFile()) return n + 1;
@@ -160,7 +165,8 @@ export const RESTORE = {
     try { const n = verifyZip(zip); if (!n) throw new Error('empty'); return n; } catch { throw new DrillError('integrity check failed'); }
   },
   async 'wardflow-bundle'({ file, tmp, timeoutMs }) {
-    const git = (cwd, ...a) => run('git', a, { cwd, tmp, timeoutMs });
+    const left = budget(timeoutMs);
+    const git = (cwd, ...a) => run('git', a, { cwd, tmp, timeoutMs: left() });
     const scratch = path.join(tmp, 'scratch'); fs.mkdirSync(scratch);
     git(scratch, 'init', '-q'); // `bundle verify` needs a repository
     if (git(scratch, 'bundle', 'verify', file).status !== 0) throw new DrillError('integrity check failed');

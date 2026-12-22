@@ -1061,9 +1061,10 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.equal(first.morningBrief, preview.morningBrief);
   assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
   const body = first.morningBrief;
-  assert.match(body, /Needs you\n1\. JOSA-2.*Choose a destination/);
+  assert.match(body, /Needs you \(9\)\n1\. JOSA-2.*Choose a destination/);
   assert.match(body, /Recommended answer: Approve this draft/);
-  assert.match(body, /\d+ more/);
+  assert.match(body, /## Needs you \(9\)\n(?:\d\. .*\n){9}\n## Left out of Needs you\n- None\n/);
+  assert.doesNotMatch(body, /\d+ more/);
   assert.doesNotMatch(body, /Leaky free text/);
   assert.doesNotMatch(body, /x{141}/);
   assert.match(body, /Recommended answer: x{140}\n/);
@@ -1078,6 +1079,75 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
   await sweepOnce(input);
   assert.deepEqual(writes().map(([method, url]) => [method, url]), [...reopen, ['PUT', route]]);
+});
+
+const askForJosh = (id, fields = {}, kv = {}) => ({ id, identifier: `JOSA-${id}`, title: `Task ${id}`, status: 'todo',
+  ...fields, kvLabels: { needs: 'josh', ...kv } });
+const briefOf = (issues) => formatMorningBrief({ issues, completed: [], failures: [], agents: [],
+  nowMs: Date.parse('2026-12-21T23:00:00Z') });
+
+test('Needs you leaves out later, put-off and closed asks, says which, and counts what it lists', () => {
+  const body = briefOf([
+    askForJosh('1'),
+    askForJosh('2', {}, { revisit: '2026-12-23' }),
+    askForJosh('3', {}, { revisit: '2026-12-22' }),
+    askForJosh('4', { labels: [{ name: 'deferred' }] }),
+    askForJosh('5', {}, { deferred: 'until asked' }),
+    askForJosh('6', {}, { deferred: 'was parked', revisit: '2026-12-14' }),
+    askForJosh('7', { status: 'done' }),
+    askForJosh('8', { labels: ['deferred-until:2027-01-05'] }),
+    askForJosh('9', {}, { revisit: '2026-02-30' }),
+    askForJosh('10', { visibility: 'private' }, { put_off: 'false' }),
+  ]);
+  const needs = body.split('## Needs you (5)\n')[1].split('\n\n')[0].split('\n');
+  assert.deepEqual(needs.map((line) => /JOSA-\d+/.exec(line)[0]).sort(), ['JOSA-1', 'JOSA-10', 'JOSA-3', 'JOSA-6', 'JOSA-9']);
+  assert.match(body, /## Left out of Needs you\n- 2 revisit date after today: JOSA-2 \(2026-12-23\), JOSA-8 \(2027-01-05\)\n- 2 put off, no revisit date: JOSA-4, JOSA-5\n- 1 closed: JOSA-7\n/);
+});
+
+test('Needs you puts urgent asks first, then dated ones by date, then the rest', () => {
+  const body = briefOf([
+    askForJosh('1'),
+    askForJosh('2', {}, { revisit: '2026-12-20' }),
+    askForJosh('3', {}, { revisit: '2026-12-14' }),
+    askForJosh('4', { priority: 'high' }),
+    askForJosh('5', { priority: 'critical' }),
+  ]);
+  assert.deepEqual([...body.split('## Left out')[0].matchAll(/^\d+\. (JOSA-\d+)/gm)].map((m) => m[1]),
+    ['JOSA-5', 'JOSA-4', 'JOSA-3', 'JOSA-2', 'JOSA-1']);
+  assert.match(body, /1\. JOSA-5 — Task 5 \[critical\]\n/);
+});
+
+test('a failed task-list read saves an unknown brief, and a later sweep replaces it', async (t) => {
+  const route = '/api/issues/daily/documents/morning-brief-2026-12-13';
+  let listWorks = false;
+  let doc = null;
+  const daily = { id: 'daily', identifier: 'JOSA-1', title: 'Daily brief', projectId: 'ops', status: 'backlog' };
+  const list = () => (listWorks ? [daily] : { statusCode: 503 });
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': list,
+    '/api/issues': list,
+    '/api/issues/daily': daily,
+    '/api/companies/company/projects': [{ id: 'ops', name: 'Agent Ops' }],
+    [route]: ({ method }, body) => {
+      if (method === 'PUT') { doc = { ...body, latestRevisionId: 'r1' }; return {}; }
+      return doc ?? { statusCode: 404 };
+    },
+  });
+  const input = { ...options, automationCheck: false, writerKey: 'synthetic', agentOpsProjectId: 'ops',
+    briefIssueId: 'daily', joshUserId: 'josh', nowMs: Date.parse('2026-12-12T23:00:00Z'), notify: () => ({ sent: true }) };
+
+  await assert.rejects(sweepOnce(input), /Could not read open Paperclip issues/);
+  assert.match(doc.body, /## Needs you \(unknown\)\nUnknown/);
+  await assert.rejects(sweepOnce(input), /Could not read open Paperclip issues/);
+  assert.equal(writes().filter(([, url]) => url === route).length, 1);
+
+  doc = { ...doc, body: `${doc.body}\n## Sunday review\nSynthetic appended line\n` };
+  listWorks = true;
+  await sweepOnce(input);
+  assert.doesNotMatch(doc.body, /unknown/i);
+  assert.match(doc.body, /## Needs you \(0\)\n- None\n/);
+  assert.match(doc.body, /Synthetic appended line/);
+  assert.equal(doc.baseRevisionId, 'r1');
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
