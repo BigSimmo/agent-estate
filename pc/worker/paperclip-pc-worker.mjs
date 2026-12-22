@@ -5,7 +5,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkPaperclipPhiTier, redactForStoreSend } from "./phi-filter.mjs";
+import { applyItem8RoutePolicy, redactForStoreSend } from "./phi-filter.mjs";
 
 // Per-worker key file (written once from the cloud key store; user-only ACL). Never logged.
 export const DEFAULT_WORKER_TOKEN_FILE = path.join(os.homedir(), ".paperclip", "secrets", "pc-worker.key");
@@ -666,17 +666,21 @@ export function resolveWorktreePath({ worktreeBase = DEFAULT_WORKTREE_BASE, issu
 }
 
 /**
- * Validate outbound Paperclip payload with Option A `paperclip` PHI tier.
+ * Validate outbound Paperclip payload with the Item 8 route policy (verified allowlisted own-agent masks name+UMRN;
+ * secrets/cards/TFN/Medicare/passport stay blocked everywhere; unverified/unlisted callers are blocked).
  */
-export function validatePaperclipWritePayload(payload) {
-  const check = checkPaperclipPhiTier(payload);
-  if (!check.allowed) {
-    const err = new Error(`Option A paperclip PHI tier blocked write: ${check.reason}`);
+export function validatePaperclipWritePayload(payload, { callerAuth = null, allowlist, allowedBoardUserIds } = {}) {
+  const policy = applyItem8RoutePolicy(payload, callerAuth, {
+    ...(allowlist ? { allowlist } : {}),
+    ...(allowedBoardUserIds ? { allowedBoardUserIds } : {}),
+  });
+  if (!policy.allowed) {
+    const err = new Error(`Item 8 patient/secret policy blocked write: ${policy.outcome}`);
     err.statusCode = 422;
-    err.phiCheck = check;
+    err.phiCheck = policy;
     throw err;
   }
-  return check;
+  return policy;
 }
 
 /**
@@ -1353,7 +1357,12 @@ export class PaperclipPcWorker {
     // the run hangs until lease expiry. The rejected content is never sent or logged.
     let outputWithheld = false;
     try {
-      validatePaperclipWritePayload(summaryPayload);
+      const checked = validatePaperclipWritePayload(summaryPayload, {
+        callerAuth: lease?.verifiedCallerAuth || null,
+      });
+      if (checked.masked && checked.value && typeof checked.value.body === "string") {
+        summaryPayload.body = checked.value.body;
+      }
     } catch {
       outputWithheld = true;
       summaryPayload.body = "output withheld: patient identifier check failed";

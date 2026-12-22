@@ -181,3 +181,43 @@ test("Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
     assert.equal(res.value, null, JSON.stringify(blockedPayload));
   }
 });
+
+test("Item 8: validatePaperclipWritePayload enforces route policy at active pc-worker entry point", async () => {
+  const { validatePaperclipWritePayload } = await import("../paperclip-pc-worker.mjs");
+  const nowMs = Date.now();
+  const future = nowMs + 60_000;
+  const record = { title: "Run log", body: "Patient: Test Person, UMRN: Z9999999. Plan unchanged." };
+
+  // Listed verified own-agent masks name+UMRN and allows the rest.
+  const ok = validatePaperclipWritePayload(record, {
+    callerAuth: { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: future },
+  });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.masked, true);
+  assert.ok(ok.value.body.includes("Plan unchanged."));
+  assert.ok(!ok.value.body.includes("Test Person"));
+  assert.ok(!ok.value.body.includes("Z9999999"));
+
+  // Missing callerAuth, unlisted verified agent, and forged headers throw 422 hidden_unverified_caller.
+  for (const callerAuth of [
+    null,
+    { verified: true, verificationMethod: "bearer_token", agentId: "external-unlisted-bot", expiresAt: future },
+    { verified: false, verificationMethod: "header", agentId: "hermes-cloud", expiresAt: future },
+  ]) {
+    assert.throws(
+      () => validatePaperclipWritePayload(record, { callerAuth }),
+      (err) => err.statusCode === 422 && err.phiCheck?.outcome === "hidden_unverified_caller",
+    );
+  }
+
+  // Secret and Medicare stay blocked even for verified allowlisted own-agent.
+  const listed = { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: future };
+  assert.throws(
+    () => validatePaperclipWritePayload({ title: "x", body: "api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345" }, { callerAuth: listed }),
+    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_secret",
+  );
+  assert.throws(
+    () => validatePaperclipWritePayload({ title: "x", body: "Medicare: 2123 45678 1" }, { callerAuth: listed }),
+    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_core",
+  );
+});
