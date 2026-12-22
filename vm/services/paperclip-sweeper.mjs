@@ -1931,6 +1931,55 @@ function trustedTimestamp(value) {
   return Date.parse(value);
 }
 
+function calendarDay(value) {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(value ?? '') ? value : '';
+  return day && Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day ? day : '';
+}
+
+/** The later of kvLabels.revisit and any deferred-until: label, or '' when the task carries no valid date. */
+function revisitDay(issue) {
+  const until = issueLabels(issue).map((label) => calendarDay(/^deferred-until:(.+)$/i.exec(label || '')?.[1]));
+  return [calendarDay(issue.kvLabels?.revisit), ...until].sort().at(-1);
+}
+
+const PUT_OFF_KEY = /^(?:deferred|put[-_]?off|parked|snoozed)$/i;
+
+/**
+ * Why a task that asks for Josh is not listed today, or null when it is.
+ * A put-off tag stops counting once the task's revisit date has arrived.
+ */
+export function needsJoshExclusion(issue, nowMs) {
+  if (issue.status && !OPEN_STATUSES.includes(issue.status)) return 'closed';
+  const day = revisitDay(issue);
+  if (day) return day > toAwstParts(nowMs).dateStr ? 'later' : null;
+  const tagged = issueLabels(issue).some((label) => PUT_OFF_KEY.test(label || '')) ||
+    Object.entries(issue.kvLabels || {}).some(([key, value]) =>
+      PUT_OFF_KEY.test(key) && !['', 'false', 'no'].includes(String(value ?? '').trim().toLowerCase()));
+  return tagged ? 'put_off' : null;
+}
+
+const PRIORITY_RANK = { critical: 0, urgent: 0, high: 1 };
+const priorityRank = (issue) => PRIORITY_RANK[issue.priority] ?? 2;
+
+const UNKNOWN_NEEDS_HEADING = '## Needs you (unknown)';
+function unknownBrief(dateStr) {
+  return `# Morning brief — ${dateStr}\n\n${UNKNOWN_NEEDS_HEADING}\n` +
+    'Unknown: Paperclip could not be read. This is not an empty list.\n';
+}
+
+/** Create-only placeholder for a failed task-list read; publishMorningBrief replaces it later the same day. */
+async function publishUnknownBrief({ call, issueId, projectId, nowMs }) {
+  const { dateStr } = toAwstParts(nowMs);
+  const issueRoute = `/api/issues/${encodeURIComponent(issueId)}`;
+  const target = await call('GET', issueRoute);
+  if (target.statusCode !== 200 || target.json?.title !== 'Daily brief' || target.json.projectId !== projectId) return;
+  const route = `${issueRoute}/documents/morning-brief-${dateStr}`;
+  if ((await call('GET', route)).statusCode !== 404) return;
+  await call('PUT', route, {
+    title: `Morning brief — ${dateStr}`, format: 'markdown', body: unknownBrief(dateStr), baseRevisionId: null,
+  });
+}
+
 export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
@@ -1938,10 +1987,22 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   for (const issue of issues) {
     for (const id of new Set(issue.blockedByIssueIds || [])) counts.set(id, (counts.get(id) || 0) + 1);
   }
-  const needs = issues.filter((i) =>
+  const asks = issues.filter((i) =>
     (joshUserId && i.assigneeUserId === joshUserId) || i.kvLabels?.needs === 'josh' ||
-    issueLabels(i).some(label => ['needs-josh', 'needs=josh', 'needs_josh'].includes(label)))
-    .sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || issueLine(a).localeCompare(issueLine(b)));
+    issueLabels(i).some(label => ['needs-josh', 'needs=josh', 'needs_josh'].includes(label)));
+  const needs = asks.filter((i) => !needsJoshExclusion(i, nowMs))
+    .sort((a, b) => priorityRank(a) - priorityRank(b) ||
+      (revisitDay(a) || '9999').localeCompare(revisitDay(b) || '9999') ||
+      (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || issueLine(a).localeCompare(issueLine(b)));
+  const leftOut = [
+    ['later', 'revisit date after today'],
+    ['put_off', 'put off, no revisit date'],
+    ['closed', 'closed'],
+  ].flatMap(([reason, text]) => {
+    const found = asks.filter((i) => needsJoshExclusion(i, nowMs) === reason);
+    const ids = found.map((i) => issueLine({ ...i, title: '' }) + (reason === 'later' ? ` (${revisitDay(i)})` : ''));
+    return found.length ? [`- ${found.length} ${text}: ${ids.sort().join(', ')}`] : [];
+  });
   const deferred = issues.filter((i) => issueLabels(i).includes('deferred') &&
     /^\d{4}-\d{2}-\d{2}$/.test(i.kvLabels?.revisit || '') &&
     Number.isFinite(Date.parse(i.kvLabels.revisit)) &&
@@ -1950,15 +2011,16 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   const doneLine = ({ issue, proof }) => `${issueLine(issue)} — ${proof ? `proof comment ${proof.id}` : '(no proof)'}`;
   const lines = [`# Morning brief — ${dateStr}`];
   const section = (title, entries) => lines.push('', `## ${title}`, ...(entries.length ? entries : ['- None']));
-  const needsLines = needs.slice(0, 5).map((issue, index) => {
+  const needsLines = needs.map((issue, index) => {
     // Only structured kvLabels may supply a recommendation; never mine free-text descriptions.
     const answer = issue.visibility !== 'private' &&
       briefText(issue.kvLabels?.recommended ?? issue.kvLabels?.recommendedAnswer, 140);
     const ask = issue.visibility !== 'private' && briefText(issue.kvLabels?.josh_ask, 240);
-    return `${index + 1}. ${issueLine(issue)}${ask ? ` — ${ask}` : ''}${answer ? ` — Recommended answer: ${answer}` : ''}`;
+    const flags = `${priorityRank(issue) < 2 ? ` [${issue.priority}]` : ''}${revisitDay(issue) ? ` (date ${revisitDay(issue)})` : ''}`;
+    return `${index + 1}. ${issueLine(issue)}${flags}${ask ? ` — ${ask}` : ''}${answer ? ` — Recommended answer: ${answer}` : ''}`;
   });
-  if (needs.length > 5) needsLines.push(`- ${needs.length - 5} more`);
-  section('Needs you', needsLines);
+  section(`Needs you (${needs.length})`, needsLines);
+  section('Left out of Needs you', leftOut);
   if (spendSummary) section('Spend meter', [spendSummary]);
   section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
     .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
@@ -2023,11 +2085,13 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const documentPath = `/api/issues/${encodeURIComponent(briefing.issueId)}/documents/morning-brief-${dateStr}`;
   const existing = await call('GET', documentPath);
-  if (existing.statusCode === 200) {
+  const placeholder = existing.statusCode === 200 && !existing.json?.lockedAt && existing.json?.latestRevisionId &&
+    existing.json.body?.includes(UNKNOWN_NEEDS_HEADING) ? existing.json : null;
+  if (existing.statusCode === 200 && !placeholder) {
     if (!dryRun) state.lastMorningBriefDate = dateStr;
     return;
   }
-  if (existing.statusCode !== 404) throw new Error(`Morning brief lookup failed (HTTP ${existing.statusCode})`);
+  if (existing.statusCode !== 200 && existing.statusCode !== 404) throw new Error(`Morning brief lookup failed (HTTP ${existing.statusCode})`);
   const target = issues.find((issue) => issue.id === briefing.issueId);
   if (target?.title !== 'Daily brief' || !briefing.projectId || target.projectId !== briefing.projectId) {
     throw new Error('Morning brief requires the standing Daily brief issue in Agent Ops');
@@ -2086,10 +2150,18 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
   if (dryRun) return;
 
   // A date-specific key and create-only revision reconcile retries after an uncertain response.
+  let body = report.morningBrief;
+  if (placeholder) {
+    // Keep anything another job appended to the placeholder.
+    let extra = placeholder.body.replace(unknownBrief(dateStr).trimEnd(), '').trim();
+    if (/^## Spend meter$/m.test(body)) extra = extra.replace(/^## Spend meter\n(?:(?!#).*(?:\n|$))*/m, '').trim();
+    if (extra) body += `\n${extra}\n`;
+  }
   const saved = await call('PUT', documentPath, {
-    title: `Morning brief — ${dateStr}`, format: 'markdown', body: report.morningBrief, baseRevisionId: null,
+    title: `Morning brief — ${dateStr}`, format: 'markdown', body,
+    baseRevisionId: placeholder ? placeholder.latestRevisionId : null,
   });
-  if (saved.statusCode === 409 && (await call('GET', documentPath)).statusCode === 200 ||
+  if (!placeholder && saved.statusCode === 409 && (await call('GET', documentPath)).statusCode === 200 ||
       saved.statusCode >= 200 && saved.statusCode < 300) {
     state.lastMorningBriefDate = dateStr;
     return;
@@ -2173,18 +2245,31 @@ export async function sweepOnce(options = {}) {
   // 2. Fetch open issues. Checks that need done issues fetch them separately.
   const companyId = options.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? '';
   const openQuery = `?status=${OPEN_STATUSES.join(',')}`;
-  let issuesRes =
-    companyId && companyId !== 'default'
-      ? await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders)
-      : null;
   const hasValidIssuesShape = (res) =>
     Boolean(res && res.statusCode < 400 && (Array.isArray(res.json) || Array.isArray(res.json?.issues)));
-  if (!hasValidIssuesShape(issuesRes)) {
-    issuesRes = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
-  }
   const asList = (res) => (Array.isArray(res?.json) ? res.json : Array.isArray(res?.json?.issues) ? res.json.issues : []);
-  // Filter client-side too, in case a server ignores the status query.
-  if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
+  let issuesRes = null;
+  try {
+    if (companyId && companyId !== 'default') {
+      issuesRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
+    }
+    if (!hasValidIssuesShape(issuesRes)) {
+      issuesRes = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
+    }
+    // Filter client-side too, in case a server ignores the status query.
+    if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
+  } catch (error) {
+    const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
+    const issueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID;
+    const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
+    if (!dryRun && writerKey && issueId && projectId && toAwstParts(nowMs).hour >= 7) {
+      // Best effort: the read failure is what gets reported.
+      await publishUnknownBrief({ issueId, projectId, nowMs,
+        call: (method, route, body) => paperclip(method, route, { authorization: `Bearer ${writerKey}` }, body),
+      }).catch(() => {});
+    }
+    throw error;
+  }
   const companyPath = `/api/companies/${encodeURIComponent(companyId)}`;
   // The existing automation credential is scoped to status and lease operations.
   const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;

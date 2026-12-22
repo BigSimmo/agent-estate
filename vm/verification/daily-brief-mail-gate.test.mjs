@@ -589,3 +589,16 @@ test("Check 2 does not count board-owned blocked issues the publisher excludes (
   assert.equal(data.checks.brief_counts_right.status, "PASS");
   assert.equal(data.checks.brief_counts_right.liveCount, 0);
 });
+
+test("Check 2 skips later and put-off asks like the publisher, and fails an unknown brief", async () => {
+  const { isNeedsYouIssue, parseBriefNeedsYouCount } = await import("./daily-brief-mail-gate.mjs");
+  const nowMs = Date.parse("2026-12-20T07:00:00+08:00");
+  const ask = (kv) => ({ id: "a", status: "todo", kvLabels: { needs: "josh", ...kv } });
+  assert.equal(isNeedsYouIssue(ask({}), { nowMs }), true);
+  assert.equal(isNeedsYouIssue(ask({ revisit: "2026-12-20" }), { nowMs }), true);
+  assert.equal(isNeedsYouIssue(ask({ revisit: "2026-12-21" }), { nowMs }), false);
+  assert.equal(isNeedsYouIssue(ask({ deferred: "until asked" }), { nowMs }), false);
+  const unknown = parseBriefNeedsYouCount("# Morning brief\n\n## Needs you (unknown)\nUnknown: not read.\n");
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.reason, /unknown/);
+});
