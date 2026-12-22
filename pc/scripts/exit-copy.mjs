@@ -13,7 +13,10 @@ const DIR_OPEN = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const DIR_OPEN_NOFOLLOW = DIR_OPEN | (constants.O_NOFOLLOW ?? 0);
 const FILE_OPEN_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 const TEMP_OPEN_EXCL = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
-const LINK_FALLBACK_CODES = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS', 'EPERM']);
+// EISDIR: how Node reports Windows ERROR_INVALID_FUNCTION, which FAT-type disks (Google Drive for Desktop) return for hard links.
+const LINK_FALLBACK_CODES = new Set(['EISDIR', 'EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS', 'EPERM']);
+// A full disk fails every later file as well, so the copy stops there.
+const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT']);
 // All-dot names ('.', '..') would escape the service folder, so they become '_'.
 const sanitise = name => { const s = String(name).replace(/[^A-Za-z0-9._-]/g, '_'); return /^\.*$/.test(s) ? '_' : s; };
 
@@ -46,7 +49,8 @@ function globToRegExp(glob) {
     else if ('+.^${}()|[]\\'.includes(c)) re += '\\' + c;
     else re += c;
   }
-  return new RegExp(re + '$');
+  // Windows and Google Drive names ignore case, so '**/.env' must also exclude '.ENV'.
+  return new RegExp(re + '$', 'i');
 }
 
 function matchGlob(pattern, posixPath) {
@@ -582,10 +586,8 @@ export async function plan(config, { driveRoot, year, skipExcludedWalk = false }
     if (!entry.error) {
       try {
         for (const pair of entry.pairs) {
-          if (await present(pair.to)) {
-            entry.exists = true;
-            break;
-          }
+          pair.exists = await present(pair.to);
+          if (pair.exists) entry.exists = true;
         }
       } catch (err) {
         entry.error = 'destination unreadable: ' + (err.code ?? err.message);
@@ -645,26 +647,60 @@ async function copyAtomic(pair, source, exportTimeoutMs) {
   });
 }
 
-async function applyItem(source, item, exportTimeoutMs) {
-  if (item.error) return { name: item.name, ok: false, files: 0, bytes: 0, reason: item.error };
-  if (item.exists) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'exists' };
-  if (item.pairs.some(p => p.unsupported) || item.unsupported.length) return { name: item.name, ok: false, files: 0, bytes: 0, reason: 'unsupported entry (not a regular file)' };
-  let files = 0;
-  let bytes = 0;
-  try {
-    for (const pair of item.pairs) {
-      const copiedBytes = await copyAtomic(pair, source, exportTimeoutMs);
-      if (copiedBytes === null) {
-        return { name: item.name, ok: false, files, bytes, reason: 'hash mismatch: ' + pair.to };
-      }
-      files++;
-      bytes += copiedBytes;
-    }
-  } catch (err) {
-    const reason = err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message);
-    return { name: item.name, ok: false, files, bytes, reason };
+// True only when the destination is a regular file with the same content as the source.
+async function sameContent(pair) {
+  return withDestination(pair.to, false, async target => {
+    if (!(await lstat(target)).isFile()) return false;
+    const [have, want] = [await hashFileStream(target), await hashFileStream(pair.from)];
+    return have.bytes === want.bytes && have.sha256 === want.sha256;
+  });
+}
+
+// An export can't be compared without running it again, and two runs may differ byte for byte. Exports are
+// published only once complete, so a non-empty one is kept and reported as not compared.
+async function exportPresent(pair) {
+  return withDestination(pair.to, false, async target => {
+    const info = await lstat(target);
+    return info.isFile() && info.size > 0;
+  });
+}
+
+// Copies one pair, or accepts what an earlier run already copied. Never replaces an existing destination.
+async function applyPair(pair, source, exportTimeoutMs) {
+  if (pair.exists) {
+    if (source.kind === 'command') return await exportPresent(pair) ? { notCompared: 1 } : { reason: 'exists' };
+    return await sameContent(pair) ? { alreadyCopied: 1 } : { reason: 'exists' };
   }
-  return { name: item.name, ok: true, files, bytes };
+  const bytes = await copyAtomic(pair, source, exportTimeoutMs);
+  return bytes === null ? { reason: 'hash mismatch: ' + pair.to } : { files: 1, bytes };
+}
+
+async function applyItem(source, item, exportTimeoutMs) {
+  const totals = { files: 0, bytes: 0, alreadyCopied: 0, notCompared: 0 };
+  if (item.error) return { name: item.name, ok: false, ...totals, reason: item.error };
+  if (item.pairs.some(p => p.unsupported) || item.unsupported.length) return { name: item.name, ok: false, ...totals, reason: 'unsupported entry (not a regular file)' };
+  // One bad file must not strand the rest of the folder: carry on, then report every failure.
+  const failed = [];
+  for (const pair of item.pairs) {
+    let result;
+    let diskFull = false;
+    try {
+      result = await applyPair(pair, source, exportTimeoutMs);
+    } catch (err) {
+      diskFull = DISK_FULL_CODES.has(err.code);
+      result = { reason: err.code === 'EEXIST' ? 'exists' : err.killed ? 'export timed out' : 'error: ' + (err.code ?? err.message) };
+    }
+    if (result.reason) failed.push({ destination: pair.to, reason: result.reason });
+    for (const key of Object.keys(totals)) totals[key] += result[key] ?? 0;
+    if (diskFull) break;
+  }
+  return { name: item.name, ok: failed.length === 0, ...totals, ...(failed.length && { reason: failed[0].reason, failed }) };
+}
+
+// The Drive folder must already be there: a mistyped or unmounted one would otherwise be created on the local disk.
+async function requireDriveRoot(driveRoot) {
+  const info = await lstatPath(driveRoot).catch(() => null);
+  if (!info?.isDirectory()) throw new Error('drive root is not an existing folder: ' + driveRoot);
 }
 
 export async function main(argv, env = process.env, write = s => process.stdout.write(s)) {
@@ -673,22 +709,24 @@ export async function main(argv, env = process.env, write = s => process.stdout.
   try {
     opts = parseArgs(argv, env);
     config = JSON.parse(await readFile(opts.config, 'utf8'));
-    if (!Array.isArray(config.sources)) throw new Error('config needs a "sources" array');
+    if (!Array.isArray(config.sources) || !config.sources.length) throw new Error('config needs a non-empty "sources" array');
+    await requireDriveRoot(opts.driveRoot);
   } catch (err) {
     write(JSON.stringify({ error: err.message }) + '\n');
     return 2;
   }
   const items = await plan(config, opts);
   if (!opts.apply) {
+    const ok = items.every(item => !item.error);
     write(JSON.stringify({
-      mode: 'dry-run', year: opts.year, driveRoot: opts.driveRoot,
+      mode: 'dry-run', ok, year: opts.year, driveRoot: opts.driveRoot,
       items: items.map(({ name, kind, source, destination, bytes, excludedBytes, excludedBytesComplete, unsupported, exists, error }) => ({
         name, kind, source, destination, bytes, excludedBytes, unsupported, exists,
         ...(excludedBytesComplete === false && { excludedBytesComplete }),
         ...(error && { error }),
       })),
     }, null, 2) + '\n');
-    return 0;
+    return ok ? 0 : 1;
   }
   const results = [];
   for (const [i, item] of items.entries()) results.push(await applyItem(config.sources[i], item, opts.exportTimeoutMs));
