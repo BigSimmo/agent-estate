@@ -1,6 +1,8 @@
 {
   "_comment": "High-risk list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
   "scope": "guard",
+  "requireDifferentLogin": false,
+  "_requireDifferentLogin": "Keep false until JOSA-1704/JOSA-1705 live Paperclip bot test confirms codex and grokbot can review BigSimmo-authored PRs as bigsimmo-agents[bot] without lock-out; flip true only after that test and owner approval.",
   "_scope": "guard = only high-risk PRs need an independent REVIEW: APPROVE <head sha> (Josh, 21 Dec 2026: \"only require a review for high risk PRs\"); all = every PR. Narrowed 21 Dec 2026 (friction item 22): words, topWords, topSegments and topCodeWords match WHOLE path tokens (path split on / . _ -; a multi-token entry such as guard-proxy must match consecutive tokens), never substrings. paths/basenames are exact; prefixes are directories.",
   "exemptAuthors": [
     "dependabot[bot]",
@@ -50,7 +52,8 @@
     "agents.md",
     "claude.md",
     "gemini.md",
-    "pc/bridges/paperclip-review-autoclose.py"
+    "pc/bridges/paperclip-review-autoclose.py",
+    "vm/services/paperclip-upload-scan.mjs"
   ],
   "basenames": [
     "sensitive-patterns.json",
@@ -104,6 +107,43 @@
   "topPaths": [
     "pc/scripts/deployed-vs-repo-check.mjs",
     "pc/scripts/test-deployed-vs-repo-check.mjs",
-    "pc/scripts/uninstall-pc-door-service.ps1"
+    "pc/scripts/uninstall-pc-door-service.ps1",
+    "vm/services/paperclip-upload-scan.mjs"
+  ],
+  "ownerWordsPaths": [
+    "tools/guard-review/guard-review.mjs",
+    "tools/guard-review/guard-review.config.json",
+    ".github/workflows/guard-review.yml",
+    "vm/services/paperclip-upload-scan.mjs",
+    "pc/adapters/owner-approval.mjs",
+    "vm/services/paperclip-phi.mjs",
+    "pc/worker/phi-filter.mjs"
+  ],
+  "ownerWordsBasenames": [
+    "sensitive-patterns.json",
+    "paperclip-upload-scan.mjs"
+  ],
+  "ownerWordsWords": [
+    "estop",
+    "e-stop",
+    "hardstop",
+    "hard-stop",
+    "emergency-stop",
+    "hard-line",
+    "hardline",
+    "phi",
+    "patient",
+    "patient-filter",
+    "secret",
+    "secrets",
+    "secret-scan",
+    "secret-scanner",
+    "owner-approval",
+    "approvals",
+    "guard-review",
+    "agent-approved-merge",
+    "notaryrules",
+    "channel-approval",
+    "approval-record"
   ]
 }
