@@ -68,6 +68,18 @@ On Sundays the task adds two invented jobs (`--drill`); the alert must name both
 
 Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.
 
+## Weekly connector sign-in tests
+
+A Claude scheduled task makes one harmless read through every connector whose `registry/connections/` record names a `testCall`, on Sundays at 10:40 AWST, and writes the private JOSA-770 document `connector-signin-tests` with `registry/signin_tests.py`. It stores only the result: `worked`, `failed` (the service refused the sign-in) or `could not test` (timeout, sleeping PC, or a connector the task does not hold). The checker then:
+
+- keeps one alert, for `connector-signin-tests`, naming each connector that refused the sign-in or that used to work and could not be tested two weeks running. It closes when the list is clear;
+- lists every untested connector as not covered on the Automation freshness page, never as working;
+- treats a document over nine days old as stale, and refuses one whose digest, format or time is wrong.
+
+After repairing a connector, run the task by hand so its alert closes without waiting a week. Connectors that exist only on the PC stay "could not test".
+
+**Switching it on:** the record starts `paused`. Install `paperclip-connector-signins.mjs`, then the checker, run the task once, check the document, and only then set `registry/automations/connector-signin-tests.json` to `active`. Undo: set it back to `paused`.
+
 ## Fleet publisher check-in (JOSA-1282)
 
 In the existing standalone Codex fleet-register job, run the following once after

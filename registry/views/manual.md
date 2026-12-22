@@ -105,6 +105,7 @@ Credentials and renewals are shown as counts only.
 | Refresh Local Chats every 4 hours | - | not checked |
 | Retry Remember dispatch (30m) | - | not checked |
 | Weekly Atlas review (PC-only; needs local Codex) | codex | not checked |
+| Weekly connector sign-in tests | - | not checked |
 | Crosswalk OpenClaw connector (removed 18 Dec 2026) | hermes-cloud | not checked |
 | Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
@@ -349,6 +350,8 @@ Credentials and renewals are shown as counts only.
 | figma | josh | not checked |
 | gh-cli | josh | not checked |
 | github-mcp-server | josh | not checked |
+| gmail | josh | 2026-12-22 |
+| google-drive | josh | 2026-12-22 |
 | hermes | hermes-cloud | not checked |
 | hermes-cloud (connection) | hermes-cloud | not checked |
 | hugging_face | josh | not checked |
@@ -358,6 +361,7 @@ Credentials and renewals are shown as counts only.
 | josh-mcp-comms | hermes-cloud | not checked |
 | josh-mcp-control | hermes-cloud | not checked |
 | local-chats | hermes-local | not checked |
+| microsoft-365 | josh | 2026-12-22 |
 | node_repl | hermes-local | not checked |
 | notion | josh | not checked |
 | onepassword | josh | not checked |
@@ -375,6 +379,7 @@ Credentials and renewals are shown as counts only.
 | supermemory | josh | not checked |
 | supermemory-docs | josh | not checked |
 | telegram | josh | not checked |
+| todoist | josh | 2026-12-22 |
 | vercel | josh | not checked |
 | wispr-flow | josh | not checked |
 | zotero | hermes-local | not checked |

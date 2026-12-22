@@ -1,12 +1,12 @@
 {
   "generatedAt": "2026-12-22",
   "counts": {
-    "total": 616,
+    "total": 621,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
     "retired": 2,
-    "stale": 575
+    "stale": 576
   },
   "items": [
     {
@@ -217,6 +217,24 @@
       "stale": true
     },
     {
+      "id": "connections:gmail",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
+    {
+      "id": "connections:google-drive",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
+    {
       "id": "connections:hermes-cloud",
       "kind": "connections",
       "owner": "hermes-cloud",
@@ -296,6 +314,15 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "connections:microsoft-365",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
     },
     {
       "id": "connections:node_repl",
@@ -449,6 +476,15 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "connections:todoist",
+      "kind": "connections",
+      "owner": "josh",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
     },
     {
       "id": "connections:vercel",
