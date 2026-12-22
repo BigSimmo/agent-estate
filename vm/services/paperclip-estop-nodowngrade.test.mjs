@@ -71,6 +71,10 @@ test('readEstop and writeEstop fail closed on non-ISO or invalid expires_at valu
     '2020-01-01T00:00:60Z',
     '2020-01-01T00:00:00+24:00',
     '2020-01-01T00:00:00+08:60',
+    '2020-01-01T00:00:00.0001Z',
+    '2020-01-01T00:00:00.123456Z',
+    '9999-12-31T23:59:59-01:00',
+    '0000-01-01T00:00:00+01:00',
     '2020-01-01T00:00:00',
     ' 2020-01-01T00:00:00Z',
     '2020-01-01T00:00:00Z ',
@@ -89,6 +93,17 @@ test('readEstop and writeEstop fail closed on non-ISO or invalid expires_at valu
   const ws = readEstop(wFile);
   assert.equal(ws.active, true);
   assert.equal(ws.expires_at, undefined);
+
+  // Offset overflow past UTC year 9999 passed to writeEstop fails closed as a permanent stop.
+  const oFile = tmp(t);
+  writeEstop('overflow-exp', 'tester', oFile, '9999-12-31T23:59:59-01:00');
+  const osRes = readEstop(oFile);
+  assert.equal(osRes.active, true);
+  assert.equal(osRes.expires_at, undefined);
+
+  // Boundary UTC years 0000 and 9999 remain valid strict ISO timestamps (no expanded year).
+  assert.equal(Number.isFinite(parseStrictIsoTimestampMs('0000-01-01T00:00:00.000Z')), true);
+  assert.equal(Number.isFinite(parseStrictIsoTimestampMs('9999-12-31T23:59:59.999Z')), true);
 
   // Valid past UTC and offset ISO-8601 timestamps expire cleanly.
   for (const v of ['2020-01-01T00:00:00Z', '2020-01-01T08:00:00+08:00', '2020-02-29T12:00:00.500Z']) {

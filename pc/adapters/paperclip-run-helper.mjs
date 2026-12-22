@@ -267,7 +267,7 @@ export function formatRouteEnvelope({ correlationId, hops = 0, visited = [], mod
   return `[HERMES_ROUTE cid=${cid} hops=${Math.max(0, Number.parseInt(String(hops), 10) || 0)} visited=${visitedCsv} mode=${normMode}]`;
 }
 
-const STRICT_ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const STRICT_ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
 /**
  * Parses a strict ISO-8601 timestamp string (YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM))
@@ -301,7 +301,10 @@ export function parseStrictIsoTimestampMs(value) {
     if (offHour > 23 || offMin > 59) return NaN;
   }
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : NaN;
+  if (!Number.isFinite(parsed)) return NaN;
+  const utcYear = new Date(parsed).getUTCFullYear();
+  if (utcYear < 0 || utcYear > 9999) return NaN;
+  return parsed;
 }
 
 /**
