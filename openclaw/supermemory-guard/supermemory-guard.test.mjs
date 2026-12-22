@@ -223,6 +223,7 @@ test('a session that used work mail or patient tools is not saved', async (t) =>
     'tool call block': { role: 'assistant', content: [{ type: 'toolCall', name: 'josh-mail__mail_search', arguments: {} }] },
     'tool result': { role: 'toolResult', toolName: 'mcp_josh_mail_mail_read', content: [{ type: 'text', text: CLEAN }] },
     'local Outlook': { role: 'assistant', content: [{ type: 'tool_use', name: 'outlook-local__outlook_read', input: {} }] },
+    'search that returns mail': { role: 'assistant', content: [{ type: 'toolCall', name: 'mcp__search-everywhere__search_everywhere', arguments: {} }] },
   })) {
     await t.test(label, async (t2) => {
       const p = await load(setUp(), t2);

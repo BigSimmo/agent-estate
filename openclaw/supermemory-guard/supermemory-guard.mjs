@@ -47,8 +47,8 @@ const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_[(-]|no\b
 
 // A Health WA mail address: the text came from, or is about, work mail.
 const WORK_ADDRESS_RE = /@(?:[\w-]+\.)*health\.wa\.gov\.au/i;
-// Tools that read Health WA mail or patient records: the local Outlook tools and the Josh Mail connector, by any prefix.
-const PATIENT_TOOL_RE = /outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?:^|[^a-z])mail[_-]|documents_search/i;
+// Tools that read Health WA mail or patient records: the local Outlook tools, the Josh Mail connector and search_everywhere (it returns mail snippets), by any prefix.
+const PATIENT_TOOL_RE = /outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?:^|[^a-z])mail[_-]|documents_search|search[ _-]?everywhere/i;
 
 const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
 // The text as it reads once JSON held inside JSON, to any depth, is opened.
