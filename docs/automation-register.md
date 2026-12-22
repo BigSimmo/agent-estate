@@ -66,6 +66,8 @@ On Sundays the task adds two invented jobs (`--drill`); the alert must name both
 
 "Started" on a Claude task proves only that the run began. Systems the census cannot read (now Cloudflare, Supabase, Railway and three GitHub repositories) are named on the Automation freshness page. PC, Codex, ChatGPT, Hermes and OpenClaw schedules still come from the Schedule directory documents.
 
+This repository is public, so a job in a private repository is listed as `github-private-<hash>` with a neutral name. `observe_github.private_id(repo, workflow)` gives the file name.
+
 Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.
 
 ## Weekly connector sign-in tests

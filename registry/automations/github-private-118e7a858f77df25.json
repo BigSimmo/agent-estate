@@ -1,7 +1,7 @@
 {
-  "name": "hermes-config-checks",
+  "name": "Scheduled job in a private repository",
   "source": "Daily automation census",
   "checkedOn": "2026-12-22",
-  "host": "GitHub \u00b7 agent-backups",
+  "host": "GitHub \u00b7 private repository",
   "cadence": "23 2 * * 1 UTC"
 }
