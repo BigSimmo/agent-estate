@@ -19,7 +19,8 @@ export function proofSources(value, config = sources) {
   if (!value) return config;
   const hours = Number(value);
   if (!(hours > 0 && Number.isFinite(hours))) throw new Error('max_age_hours must be a positive number');
-  return config.map(source => source.check === 'r2' ? { ...source, maxAgeHours: hours } : source);
+  // Never loosen it: the checker trusts the newest run, so a looser one would hide an old backup.
+  return config.map(source => source.check === 'r2' ? { ...source, maxAgeHours: Math.min(hours, source.maxAgeHours) } : source);
 }
 
 // Read by the automation checker. The verdict survives a later issue-write error.

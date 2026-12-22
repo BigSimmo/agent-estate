@@ -212,6 +212,7 @@ test('a proof run tightens only the R2 limit and rejects a bad number', () => {
   assert.equal(proofSources(undefined, config), config);
   assert.equal(proofSources('', config), config);
   assert.deepEqual(proofSources('1', config).map(source => source.maxAgeHours), [undefined, 1]);
+  assert.deepEqual(proofSources('9999', config).map(source => source.maxAgeHours), [undefined, 26]);
   for (const bad of ['0', '-1', 'soon', 'Infinity', ' ']) assert.throws(() => proofSources(bad, config), /positive number/);
 });
 
