@@ -21,7 +21,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { claimOwnerApproval, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -1040,7 +1040,8 @@ let prompt = await (async () => {
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
     const out = withOwnerApprovalLine(boardPrompt, list, {
       issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
-      onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
+      onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
+        ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });
     approvalMatch = out.match;
     return out.prompt;
@@ -1372,10 +1373,11 @@ if (reservationFile) {
     process.exit(0);
   }
 }
-// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used, ledger unwritable),
+// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used here or by
+// another worker, task record or ledger not writable),
 // send the task without the approval line: the run then asks again, exactly as when no approval exists.
 if (approvalMatch) {
-  const claim = claimOwnerApproval(approvalMatch);
+  const claim = await claimOwnerApprovalOnTask(approvalMatch, { issueId, fetchApi: paperclipFetch });
   if (!claim.ok) {
     process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; dispatching without it\n`);
     prompt = noRecord();

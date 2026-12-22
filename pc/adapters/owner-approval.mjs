@@ -18,7 +18,7 @@
 // Never answers "always" or "session", never an ESTOP release. The vital set is still enforced by Hermes Cloud's
 // own deny list and the PC hardstops; this only carries Josh's yes to the prompt.
 import { createHash, createPublicKey, randomBytes, verify as edVerify } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmdirSync } from "node:fs";
 import path from "node:path";
 
 export const MARKER = "[JOSH-APPROVAL v1]";
@@ -379,7 +379,7 @@ export function loadRunLedger(ledgerPath) {
 // opts.onRefusal(code, recordId) (code and id only, never the record's words).
 // Single use: this is a LOOKUP only and writes nothing, so a wake that never forwards the approval does not spend it. A
 // record already in the ledger is refused "already-used"; an unreadable ledger refuses everything. The caller must call
-// claimOwnerApproval(match) immediately before it actually sends the task, and must not send the approval if that fails.
+// claimOwnerApprovalOnTask(match) immediately before it actually sends the task, and must not send the approval if that fails.
 // Exact 7 AUTO_HOLD rules from ai-rules/scripts/admin-broker/admin-core.mjs:387-395 (Option B, Josh 22 Dec 2026).
 // Zero new hold categories added; mirrors autoHoldReason() so held commands require Josh's typed words, not a card tap.
 export const HELD_COMMAND_RULES = Object.freeze([
@@ -427,7 +427,10 @@ export function findOwnerApprovalForRun(comments, { issue, target = "cloud", pub
   let last = "no v2 approval record on this issue";
   if (!request.target) return { ok: false, reason: "no issue identifier", record: null, request, heldReason };
   let acted;
-  try { acted = loadRunLedger(ledgerPath); } catch { return { ok: false, reason: "ledger-unreadable", record: null, request, heldReason }; }
+  try { acted = loadRunLedger(ledgerPath); } catch {
+    if (typeof onRefusal === "function") { try { onRefusal("ledger-unreadable", ""); } catch { /* logging only */ } }
+    return { ok: false, reason: "ledger-unreadable", record: null, request, heldReason };
+  }
   for (const c of (Array.isArray(comments) ? comments : [])) {
     const rec = parseRecordComment(c?.body);
     if (!rec) continue;
@@ -444,8 +447,9 @@ export function findOwnerApprovalForRun(comments, { issue, target = "cloud", pub
   return { ok: false, reason: last, record: null, request, heldReason };
 }
 
-// Consume a looked-up approval: re-read the ledger (narrows the race with a concurrent claim), refuse if the key is
-// already present, then append it. Fails closed: any read or write error returns ok:false and nothing is claimed.
+// Consume a looked-up approval on this computer. An exclusive marker file per key lets exactly one process win; the ledger
+// line then lets later lookups see the use. Fails closed: any read or write error returns ok:false. A marker whose ledger
+// line could not be written stays, so that approval counts as used.
 export function claimOwnerApproval(match, { ledgerPath, now = Date.now() } = {}) {
   const key = typeof match === "string" ? match : match?.claimKey;
   const file = ledgerPath || (typeof match === "object" && match?.ledgerPath) || defaultRunLedgerPath();
@@ -454,10 +458,43 @@ export function claimOwnerApproval(match, { ledgerPath, now = Date.now() } = {})
     if (loadRunLedger(file).has(key)) return { ok: false, reason: "already-used" };
   } catch { return { ok: false, reason: "ledger-unreadable" }; }
   try {
-    mkdirSync(path.dirname(file), { recursive: true });
+    mkdirSync(`${file}.claims`, { recursive: true });
+    closeSync(openSync(path.join(`${file}.claims`, createHash("sha256").update(key).digest("hex")), "wx", 0o600));
+  } catch (err) { return { ok: false, reason: err?.code === "EEXIST" ? "already-used" : "ledger-unwritable" }; }
+  try {
     appendFileSync(file, `${JSON.stringify({ key, at: new Date(now).toISOString() })}\n`, "utf8");
   } catch { return { ok: false, reason: "ledger-unwritable" }; }
   return { ok: true, reason: null, key };
+}
+
+// Key of the task document that records the use. Letters only, so no number filter can alter it; "zz-" sorts it last, so it
+// does not displace real documents from a run's brief.
+export function usedDocumentKey(claimKey) {
+  const hex = createHash("sha256").update(String(claimKey)).digest("hex").slice(0, 40);
+  return `zz-approval-used-${hex.replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)))}`;
+}
+
+// Consume an approval everywhere: first create its document on the Paperclip task, which every worker shares, then claim it
+// on this computer. Paperclip keeps one document per task and key and answers 409 to a second create, so one worker wins.
+// Only a clear "created, with this key" counts: Paperclip redirects a write on a locked document to a different key.
+// Any other answer (used, refused, unreachable, unclear) returns ok:false and the caller sends without the approval.
+// fetchApi is paperclipFetch from paperclip-run-helper.mjs.
+export async function claimOwnerApprovalOnTask(match, { issueId, fetchApi, ledgerPath, now } = {}) {
+  const claimKey = match?.claimKey;
+  if (typeof claimKey !== "string" || !claimKey) return { ok: false, reason: "no-claim-key" };
+  if (!issueId || typeof fetchApi !== "function") return { ok: false, reason: "task-record-unavailable" };
+  const key = usedDocumentKey(claimKey);
+  let res;
+  try {
+    res = await fetchApi(`/issues/${encodeURIComponent(issueId)}/documents/${key}`, {
+      method: "PUT", includeRunId: true,
+      body: { title: "One-time permission used", format: "markdown", baseRevisionId: null,
+        body: "Adapter record: a one-time permission on this task has been used and cannot be used again. This gives no permission. Please keep it." },
+    });
+  } catch { res = null; }
+  if (res?.status === 409) return { ok: false, reason: "already-used" };
+  if (res?.status !== 201 || res.body?.key !== key || res.body?.latestRevisionNumber !== 1) return { ok: false, reason: "task-record-unavailable" };
+  return claimOwnerApproval(match, { ledgerPath, now });
 }
 
 // ---- forged approval claims -------------------------------------------------------------------------------------
