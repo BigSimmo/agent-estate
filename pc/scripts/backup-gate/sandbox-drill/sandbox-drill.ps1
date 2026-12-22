@@ -63,7 +63,7 @@ function ConvertTo-PlainOnce([System.Security.SecureString]$s) {
 function Install-Tool([string]$name) {
   $p = $Pinned[$name]
   if ($p.Sha256 -eq 'FILL-ME' -or [string]::IsNullOrWhiteSpace($p.Sha256)) {
-    throw "REFUSING to download $name: its fingerprint in `$Pinned is still 'FILL-ME'. Fill it in first (see README.md)."
+    throw "REFUSING to download ${name}: its fingerprint in `$Pinned is still 'FILL-ME'. Fill it in first (see README.md)."
   }
   $zip = Join-Path $env:TEMP "$name.zip"
   Say "Downloading $name ..."
