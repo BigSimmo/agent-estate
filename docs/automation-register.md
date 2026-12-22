@@ -54,6 +54,20 @@ A job with no recorded evidence counts as stale unless its fixed `firstEvidenceD
 
 Refresh Local Chats runs every four hours. The checker uses the server timestamp of the scheduled receipt posted by the responsible account on JOSA-722. This measures run reporting. JOSA-722 tracks Work, ChatGPT and Dot outcomes. If Paperclip cannot read the receipts, the checker holds this job's alert state and continues checking the other jobs.
 
+## Cloud census of real schedules
+
+A Claude scheduled task runs `registry/census.py` daily at 09:10 AWST, with no PC involved. It reads every scheduled GitHub workflow and Claude task, compares them with `registry/automations/`, and writes the private JOSA-770 document `schedule-census`. The checker then:
+
+- uses each job's real last run as evidence, matched by the census id (`gha-<repo>-<workflow>` or `claude-task-<id>`), which can be a record's id or alias;
+- keeps one alert, for `cloud-schedule-census`, listing jobs that run but are not listed here, missed their schedule, failed, or are listed but gone from their scheduler. It closes when the list is clear;
+- treats a census over 30 hours old as stale, and refuses one whose digest, format or time is wrong.
+
+On Sundays the task adds two invented jobs (`--drill`); the alert must name both that day and drop them the next.
+
+"Started" on a Claude task proves only that the run began. Systems the census cannot read (now Cloudflare, Supabase, Railway and three GitHub repositories) are named on the Automation freshness page. PC, Codex, ChatGPT, Hermes and OpenClaw schedules still come from the Schedule directory documents.
+
+Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.
+
 ## Fleet publisher check-in (JOSA-1282)
 
 In the existing standalone Codex fleet-register job, run the following once after
