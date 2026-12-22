@@ -267,7 +267,73 @@ export function formatRouteEnvelope({ correlationId, hops = 0, visited = [], mod
   return `[HERMES_ROUTE cid=${cid} hops=${Math.max(0, Number.parseInt(String(hops), 10) || 0)} visited=${visitedCsv} mode=${normMode}]`;
 }
 
-export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) {
+const STRICT_ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Parses a strict ISO-8601 timestamp string (YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM))
+ * with exact calendar, time, and offset range validation. Returns NaN for any non-string,
+ * non-ISO, timezone-less, or calendar-invalid input so callers fail closed.
+ */
+export function parseStrictIsoTimestampMs(value) {
+  if (typeof value !== "string") return NaN;
+  const m = STRICT_ISO_8601_RE.exec(value);
+  if (!m) return NaN;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return NaN;
+  if (hour > 23 || minute > 59 || second > 59) return NaN;
+  const checkUtc = new Date(0);
+  checkUtc.setUTCFullYear(year, month - 1, day);
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    return NaN;
+  }
+  if (m[8] !== "Z") {
+    const offHour = Number(m[10]);
+    const offMin = Number(m[11]);
+    if (offHour > 23 || offMin > 59) return NaN;
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return NaN;
+  const utcYear = new Date(parsed).getUTCFullYear();
+  if (utcYear < 0 || utcYear > 9999) return NaN;
+  return parsed;
+}
+
+/**
+ * True only when the hold object carries a strict ISO-8601 expires_at at or before nowMs.
+ * Every missing, non-string, non-ISO, timezone-less, or invalid expiry returns false (fail closed).
+ */
+export function cloudStopHoldExpired(hold, nowMs = Date.now()) {
+  if (!hold || typeof hold !== "object" || Array.isArray(hold)) return false;
+  const expMs = parseStrictIsoTimestampMs(hold.expires_at);
+  return Number.isFinite(expMs) && nowMs >= expMs;
+}
+
+/**
+ * True only when the cloud ESTOP marker is JSON with a valid strict ISO-8601 expires_at at or before nowMs
+ * (same rule as vm/services/paperclip-ops-common.mjs readEstop). Every other case, including read or parse
+ * errors, is false, so the caller keeps the stop.
+ */
+export function cloudEstopExpired(file, nowMs = Date.now()) {
+  try {
+    const raw = readFileSync(file, "utf8").trim();
+    if (!raw.startsWith("{")) return false;
+    const j = JSON.parse(raw);
+    return cloudStopHoldExpired(j, nowMs);
+  } catch {
+    return false;
+  }
+}
+
+export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs = Date.now() } = {}) {
   const envMap = env && typeof env === "object" ? env : {};
   const overrideDir = String(envMap.HERMES_FREEZE_DIR ?? "").trim();
   const baseDir = freezeDir ? String(freezeDir) : overrideDir || DEFAULT_HERMES_FREEZE_DIR;
@@ -278,11 +344,15 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
   const estopPath = path.join(baseDir, "ESTOP");
   const reasonCode = existsSync(estopPath) ? "estop_freeze_active" : "stop_all_agents_freeze_active";
   if (!IS_WINDOWS) {
-    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker is a plain file (paperclip-ops-common.mjs
-    // readEstop): any file there, readable or not, is a stop. HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
+    // Cloud VM: no Windows ai-rules checker. The cloud ESTOP marker follows paperclip-ops-common.mjs readEstop:
+    // any file there is a stop, except a JSON marker whose valid expires_at has passed (a temporary stop the
+    // sidecar and guard already treat as over). Unreadable, unparsable or no/invalid expiry => stop (fail closed).
+    // HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
     const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
     try {
-      if (existsSync(cloudEstop)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      if (existsSync(cloudEstop) && !cloudEstopExpired(cloudEstop, nowMs)) {
+        return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      }
     } catch (err) {
       return { frozen: true, reason: "estop_freeze_active", detail: `estop check failed: ${err?.message ?? err}` };
     }
@@ -291,9 +361,8 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env } = {}) 
     if (existsSync(holdPath)) {
       try {
         const hold = JSON.parse(readFileSync(holdPath, "utf8"));
-        if (hold && typeof hold === "object" && hold.active === true) {
-          const expMs = hold.expires_at ? Date.parse(String(hold.expires_at)) : NaN;
-          if (!(Number.isFinite(expMs) && Date.now() >= expMs)) {
+        if (hold && typeof hold === "object" && !Array.isArray(hold) && hold.active === true) {
+          if (!cloudStopHoldExpired(hold, nowMs)) {
             return { frozen: true, reason: "stop_all_agents_freeze_active", detail: "stop-all-agents hold active" };
           }
         }
@@ -1629,6 +1698,13 @@ async function findCurrentRunProof(route, issue) {
   }
 }
 
+/** Identifies what an assignment asks for, so a result can be tied to the text its run was sent. */
+export function assignmentTextDigest(issue) {
+  return createHash("sha256").update(JSON.stringify([
+    issue?.title ?? "", issue?.description ?? "", issue?.acceptanceCriteria ?? [],
+  ])).digest("hex");
+}
+
 const closedDependency = (item) => item?.status === "done" || item?.status === "cancelled";
 
 function blockerIds(issue) {
@@ -1674,10 +1750,16 @@ function completionReadbackFailure(result, before) {
   return null;
 }
 
+// options.dispatchedAssignment: assignmentTextDigest of the text the run was sent. A "done" is held for review when the
+// issue now asks for something else.
 // options.suppressFallbackComment: when the status change fails, never post the result as a plain comment instead
 // (this branch posts one only after a validation rejection, and only while the run still owns the issue).
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
 // result, and a second comment would only wake the task again (JOSA-306).
+// options.recordIfRefused: the first report of a result nothing on the task names yet. If a blocked or review write
+// fails and the issue is unchanged, its text included (so nothing was saved), post it as a comment. The report still returns false.
+// options.finishedDiagnostic: a "blocked" for a finished run without proof. On an acknowledgement-only issue, as it
+// reads just before the write, post the comment and leave the status alone.
 // 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent
 // (Paperclip core moved it to in_progress) and this report then set it to "blocked", overwriting the
 // cancel. A run report never overrides a human: if the human's latest status decision is cancelled or
@@ -1785,7 +1867,12 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       ? latest.body : null;
   };
   const postAfterRejection = async (result) => {
-    if (!options.suppressFallbackComment && isValidationRejection(result) && await stillOwns()) await post();
+    const wanted = options.recordIfRefused || (!options.suppressFallbackComment && isValidationRejection(result));
+    if (!wanted) return;
+    // The text and tracking label can change while the write is refused, without moving the status version. The result
+    // answers the old text, so don't publish it to a task that now asks for something else.
+    const latest = await stillOwns();
+    if (latest && !trackingOnly(latest) && assignmentTextDigest(latest) === assignmentTextDigest(current.body)) await post();
   };
 
   // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
@@ -1807,7 +1894,9 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   };
 
   const recordBlocked = async (owner, unblockAction) => {
-    if (!await stillOwns()) return false;
+    const latest = await stillOwns();
+    if (!latest) return false;
+    if (options.finishedDiagnostic && isAckOnlyIssue(latest)) return post();
     const result = await patchStatus({
       status: "blocked",
       comment,
@@ -1883,7 +1972,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     }
     const hasPublishableProof = Boolean(doneComment);
     let hold;
-    if (hasPublishableProof) {
+    // The assignment can be edited while the run works without moving its status version (JOSA-1500).
+    if (options.dispatchedAssignment && options.dispatchedAssignment !== assignmentTextDigest(current.body)) {
+      hold = "The assignment was edited after this run was sent, so its proof does not close the current version.";
+    } else if (hasPublishableProof) {
       const ids = blockerIds(current.body);
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {

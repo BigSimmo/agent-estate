@@ -19,6 +19,7 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 | 9 | Healthchecks.io | Out (outside) | External service | Pages Josh if the hub or sweeper stops pinging |
 | 10 | Hermes gateway | In and out | Hermes | Josh talks to Hermes in Telegram |
 | 11 | Comms MCP channel list | Read only | `josh-mcp-comms` | Names two channels; sending is off |
+| 12 | Alert routes watch | Out | Paperclip VM | Server disks, emergency stop, a broken alert route, and one silent test a day ([install notes](alert-routes.md)) |
 
 ## Detail
 

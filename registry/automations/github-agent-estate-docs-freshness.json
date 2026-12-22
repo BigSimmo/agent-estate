@@ -1,0 +1,7 @@
+{
+  "name": "docs-freshness",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "GitHub \u00b7 agent-estate",
+  "cadence": "30 23 * * * UTC"
+}

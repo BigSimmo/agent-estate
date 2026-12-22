@@ -1,0 +1,21 @@
+name: Estate checks (Windows)
+# Windows half of estate-checks.yml: every push to the default branch, and pull requests that touch code run on the PC.
+# Not a required check, so a PR that skips it can still merge; the push to review-base then runs it.
+# vm/ code runs on the Linux VM. The one vm/ file listed is imported by tools/intent, which the PC also runs.
+on:
+  pull_request:
+    paths:
+      - pc/**
+      - tools/intent/**
+      - vm/services/paperclip-phi.mjs
+      - .github/workflows/estate-checks.yml
+      - .github/workflows/estate-checks-windows.yml
+  push:
+    branches: [review-base]
+permissions:
+  contents: read
+jobs:
+  windows:
+    uses: ./.github/workflows/estate-checks.yml
+    with:
+      os: windows-latest

@@ -15,6 +15,13 @@ An archived delivery failure can have both a report and a receipt already on the
 
 This takes the inbox lock, requires an idle journal, and verifies the report, receipt and request hashes before retiring the original to the terminal directory as a `.request` file. It retains the archive and logs the verified retirement. A missing file, mismatch, expired admission or ambiguous archive stops the operation. Leave old delivery failures held for review if admission has expired.
 
+## Cleanup turn
+
+The poll holds the shared lock for up to 270 of every 300 seconds, and the cleanup used to try it once. `cleanup_turn.py` patches a copy of the installed `inbox_unwedge.py` so that it waits up to 285 seconds for the gap between two polls. The lock, the 15-minute minimum age and the new worker's own ten-minute return are unchanged. While the cleanup holds the lock, one poll can be skipped, as before.
+
+    python -B cleanup_turn.py <copy-of-inbox_unwedge.py> <new-candidate-file>
+    HERMES_INBOX_CLEANUP=<copy-of-inbox_unwedge.py> python -B -m unittest -v test_cleanup_turn
+
 ## Signed deployment and undo
 
 Review both exact candidate diffs. Save permission-preserving baseline copies, and stage the forward and reverse bundles under `/opt/data/cache/scratch`. A native bundle is a JSON list with one `path`, `before`, `after` and `source` per file. Use destination paths relative to `/opt/data`, and keep each candidate or backup beside its corresponding manifest. Bind approval to the exact manifest SHA-256. The installed `scripts/pc_inbox.sh` is guarded, so use the native signed Apply guard proof for the bundle.

@@ -8,8 +8,11 @@ import path from "node:path";
 import {
   checkAndAdvanceRoute,
   checkFreezeMarker,
+  cloudEstopExpired,
+  cloudStopHoldExpired,
   formatRouteEnvelope,
   parseRouteEnvelope,
+  parseStrictIsoTimestampMs,
 } from "../paperclip-run-helper.mjs";
 import { tryRouteLocalCodingSpecialist } from "../run-hermes-cloud.mjs";
 
@@ -183,6 +186,118 @@ test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and igno
     writeFileSync(stateFile, JSON.stringify({ active: true, expires_at: pastIso }), "utf8");
     const allowedExpired = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env: {}, freezeDir: dir });
     assert.equal(allowedExpired.allowed, true);
+  });
+});
+
+// Cloud (non-Windows) branch: same expiry rule as vm/services/paperclip-ops-common.mjs readEstop.
+test("cloud checkFreezeMarker honours an expired JSON ESTOP marker and fails closed otherwise", { skip: process.platform === "win32" }, () => {
+  withTempFreezeDir((dir) => {
+    const estop = path.join(dir, "ESTOP");
+    const env = { PAPERCLIP_ESTOP_FILE: estop };
+    const now = Date.parse("2026-12-22T01:40:00Z");
+    const frozen = (body) => {
+      writeFileSync(estop, body, "utf8");
+      return checkFreezeMarker({ freezeDir: dir, env, nowMs: now }).frozen;
+    };
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T01:31:26Z" })), false, "expired => clear");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T01:40:00Z" })), false, "expiry == now => clear (readEstop uses >=)");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "2026-12-22T02:00:00Z" })), true, "future expiry => stop");
+    assert.equal(frozen(JSON.stringify({ reason: "test" })), true, "no expiry => permanent stop");
+    assert.equal(frozen(JSON.stringify({ reason: "test", expires_at: "not a date" })), true, "invalid expiry => stop");
+    assert.equal(frozen("{not json"), true, "unparsable => stop");
+    assert.equal(frozen("manual stop"), true, "plain text => stop");
+    assert.equal(frozen(""), true, "empty file => stop");
+    const blocked = checkAndAdvanceRoute({ caller: "paperclip", target: "codex", env, freezeDir: dir });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.reason, "estop_freeze_active");
+    rmSync(estop);
+    mkdirSync(estop);
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env, nowMs: now }).frozen, true, "unreadable (directory) => stop");
+  });
+});
+
+// Cross-platform (runs on win32 too): strict ISO-8601 parsing prevents V8 Date.parse fail-open bugs.
+test("parseStrictIsoTimestampMs, cloudEstopExpired, and cloudStopHoldExpired fail closed on non-ISO or invalid timestamps", () => {
+  const now = Date.parse("2026-12-22T01:40:00Z");
+  const badValues = [
+    "1",
+    1,
+    "0",
+    0,
+    "2",
+    "100",
+    [1],
+    ["2020-01-01T00:00:00Z"],
+    { toString: () => "2020-01-01T00:00:00Z" },
+    "test 1",
+    "foo 2020",
+    "2020-02-30T00:00:00Z",
+    "2021-02-29T00:00:00Z",
+    "2020-04-31T00:00:00Z",
+    "2020-13-01T00:00:00Z",
+    "2020-00-01T00:00:00Z",
+    "2020-01-32T00:00:00Z",
+    "2020-01-01T24:00:00Z",
+    "2020-01-01T00:60:00Z",
+    "2020-01-01T00:00:60Z",
+    "2020-01-01T00:00:00+24:00",
+    "2020-01-01T00:00:00-25:00",
+    "2020-01-01T00:00:00+08:60",
+    "2020-01-01T00:00:00.0001Z",
+    "2026-12-22T01:40:00.0001Z",
+    "2020-01-01T00:00:00.123456Z",
+    "9999-12-31T23:59:59-01:00",
+    "0000-01-01T00:00:00+01:00",
+    "2020-01-01T00:00:00",
+    "2020-01-01t00:00:00z",
+    " 2020-01-01T00:00:00Z",
+    "2020-01-01T00:00:00Z ",
+    "",
+    null,
+    undefined,
+    true,
+    false,
+  ];
+  withTempFreezeDir((dir) => {
+    const estop = path.join(dir, "ESTOP");
+    for (const v of badValues) {
+      assert.equal(Number.isNaN(parseStrictIsoTimestampMs(v)), true, `parseStrictIsoTimestampMs should reject ${JSON.stringify(v)}`);
+      assert.equal(cloudStopHoldExpired({ active: true, expires_at: v }, now), false, `hold should stay active for ${JSON.stringify(v)}`);
+      writeFileSync(estop, JSON.stringify({ reason: "test", expires_at: v }), "utf8");
+      assert.equal(cloudEstopExpired(estop, now), false, `cloud ESTOP should stay active for ${JSON.stringify(v)}`);
+    }
+    assert.equal(cloudStopHoldExpired(null, now), false);
+    assert.equal(cloudStopHoldExpired([], now), false);
+    assert.equal(cloudStopHoldExpired({ active: true }, now), false);
+    writeFileSync(estop, "[]", "utf8");
+    assert.equal(cloudEstopExpired(estop, now), false);
+
+    // Valid past/present ISO-8601 UTC and offset timestamps expire; future stays active.
+    const validPast = [
+      "2026-12-22T01:31:26Z",
+      "2026-12-22T01:40:00Z",
+      "2026-12-22T01:39:59.999Z",
+      "2026-12-22T09:30:00+08:00",
+      "2026-12-21T20:10:00-05:30",
+      "2020-02-29T00:00:00Z",
+    ];
+    for (const v of validPast) {
+      assert.equal(Number.isFinite(parseStrictIsoTimestampMs(v)), true, `parseStrictIsoTimestampMs should accept ${v}`);
+      assert.equal(cloudStopHoldExpired({ active: true, expires_at: v }, now), true, `hold should expire for ${v}`);
+      writeFileSync(estop, JSON.stringify({ reason: "test", expires_at: v }), "utf8");
+      assert.equal(cloudEstopExpired(estop, now), true, `cloud ESTOP should expire for ${v}`);
+    }
+    const validFuture = [
+      "2026-12-22T01:40:01Z",
+      "2026-12-22T09:40:01+08:00",
+      "2026-12-21T20:10:01-05:30",
+    ];
+    for (const v of validFuture) {
+      assert.equal(Number.isFinite(parseStrictIsoTimestampMs(v)), true, `parseStrictIsoTimestampMs should accept ${v}`);
+      assert.equal(cloudStopHoldExpired({ active: true, expires_at: v }, now), false, `hold should stay active for future ${v}`);
+      writeFileSync(estop, JSON.stringify({ reason: "test", expires_at: v }), "utf8");
+      assert.equal(cloudEstopExpired(estop, now), false, `cloud ESTOP should stay active for future ${v}`);
+    }
   });
 });
 
