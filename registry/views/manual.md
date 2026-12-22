@@ -110,7 +110,7 @@ Credentials and renewals are shown as counts only.
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
 | Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
-| Weekly backup integrity checks for OpenClaw/Hermes config backups | - | not checked |
+| Weekly backup integrity checks for OpenClaw/Hermes config backups | claude | not checked |
 | hermes-config-checks | - | 2026-12-22 |
 | secret-scan | - | 2026-12-22 |
 | backup-freshness | - | 2026-12-22 |

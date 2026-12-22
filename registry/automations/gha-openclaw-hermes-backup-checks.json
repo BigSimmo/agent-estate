@@ -5,7 +5,7 @@
     "id": "gha-openclaw-hermes-backup-checks",
     "aliases": [
       "077a9f6bb5ff1a55",
-      "GitHub · openclaw-hermes-config-backups 077a9f6bb5ff1a55",
+      "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55",
       "gha-openclaw-hermes-config-backups-backup-checks"
     ],
     "owner": "github-actions",
@@ -17,9 +17,12 @@
     "purpose": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
     "maxGapMinutes": 11520,
     "evidence": "GitHub Actions run list for backup-checks.yml",
-    "status": "active",
+    "status": "retired",
     "undo": "Disable the workflow or revert the schedule line",
-    "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
+    "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml; repository archived, replaced by hermes-config-checks in agent-backups (confirmed 2026-12-22)"
   },
-  "checkerOrder": 19
+  "checkerOrder": 19,
+  "owner": "claude",
+  "removeOn": "2026-12-22",
+  "deletion": "already-removed"
 }

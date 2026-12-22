@@ -140,8 +140,11 @@ def compare(jobs, repos, unreadable, keys):
     }
 
 
-def observe(repos, get=github_get, keys=None, now=None):
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
+    """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
     def attempt(repo):
+        if repo in archived:
+            return [], None
         try:
             return observe_repo(repo, get), None
         except Unreadable as error:

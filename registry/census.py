@@ -74,14 +74,16 @@ def due_times(cron, before):
 
 
 def find_repos(skip, get=observe_github.github_get):
-    names, page = [], 1
+    """Every repository, and which of them are archived."""
+    names, archived, page = [], set(), 1
     while True:
         found = get(FIND_REPOS + str(page))
         names += [item["full_name"] for item in found["items"]]
+        archived |= {item["full_name"] for item in found["items"] if item.get("archived")}
         if found.get("incomplete_results") or not names:
             raise observe_github.Unreadable("repository list incomplete")
         if len(names) >= found["total_count"] or not found["items"]:
-            return sorted(name for name in names if name.split("/")[1].lower() not in skip)
+            return sorted(name for name in names if name.split("/")[1].lower() not in skip), archived
         page += 1
 
 
@@ -210,9 +212,9 @@ def main(argv=None):
         return
     now = datetime.datetime.now(UTC)
     not_read = dict(item.split("=", 1) for item in options.not_read)
-    repos = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
+    repos, archived = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
     claude = claude_jobs(json.loads(Path(options.claude).read_text(encoding="utf-8"))) if options.claude else None
-    github = observe_github.observe(repos)
+    github = observe_github.observe(repos, archived=archived)
     text = render(payload(with_drill(github, now) if options.drill else github, claude, not_read, now, claude_registered()))
     if options.output:
         Path(options.output).write_text(text, encoding="utf-8")

@@ -64,6 +64,10 @@ class ObserveGithub(unittest.TestCase):
         out = og.observe(["o/r", "o/r-x"], fake({"b.yml": WORKFLOW}, fail="/o/r-x/"), keys)
         self.assertEqual((out["vanished"], out["unreadable"]), ([], {"o/r-x": "HTTP 403"}))
 
+    def test_jobs_listed_in_an_archived_repo_have_vanished(self):
+        out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}), {("r", "a"): "rec-a"}, archived={"o/r"})
+        self.assertEqual((out["jobs"], out["vanished"]), ([], ["rec-a"]))
+
     def test_an_unreadable_repo_never_makes_jobs_vanish(self):
         for part in ("/workflows?", "/contents/", "/runs?"):
             out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}, fail=part), {("r", "old"): "rec-old"})

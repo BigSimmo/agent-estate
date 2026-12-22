@@ -55,6 +55,15 @@
       "stale": true
     },
     {
+      "id": "automations:gha-openclaw-hermes-backup-checks",
+      "kind": "automations",
+      "owner": "claude",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
       "id": "automations:paperclip-morning-brief",
       "kind": "automations",
       "owner": "paperclip-ops",

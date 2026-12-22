@@ -351,9 +351,9 @@
       "purpose": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
       "maxGapMinutes": 11520,
       "evidence": "GitHub Actions run list for backup-checks.yml",
-      "status": "active",
+      "status": "retired",
       "undo": "Disable the workflow or revert the schedule line",
-      "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
+      "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml; repository archived, replaced by hermes-config-checks in agent-backups (confirmed 2026-12-22)"
     },
     {
       "id": "pc-josh-ai-rules-daily-check",

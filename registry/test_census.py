@@ -80,9 +80,9 @@ class Census(unittest.TestCase):
                          {"gha-tracker-drill-unlisted": ["unlisted"], "gha-tracker-drill-overdue": ["unlisted", "late"]})
 
     def test_repository_list_must_be_complete(self):
-        found = {"total_count": 3, "items": [{"full_name": "o/a"}, {"full_name": "o/B"}]}
+        found = {"total_count": 3, "items": [{"full_name": "o/a"}, {"full_name": "o/B", "archived": True}]}
         pages = {"1": found, "2": {"total_count": 3, "items": [{"full_name": "o/c"}]}}
-        self.assertEqual(census.find_repos({"b"}, lambda path: pages[path[-1]]), ["o/a", "o/c"])
+        self.assertEqual(census.find_repos({"b"}, lambda path: pages[path[-1]]), (["o/a", "o/c"], {"o/B"}))
         for bad in ({"total_count": 0, "items": []}, {**found, "incomplete_results": True}):
             with self.assertRaises(observe_github.Unreadable):
                 census.find_repos(set(), lambda path: bad)
