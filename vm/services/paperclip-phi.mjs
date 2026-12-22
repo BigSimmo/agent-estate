@@ -291,7 +291,7 @@ const TECHNICAL_NOTE_RE =
   /\b(?:git(?:hub)?|commit(?:s|ted)?|merged?\s+(?:PRs?|into|to|main)|rebased?|PRs?\s*#?\d+|pull\s+requests?|repo(?:s|sitory|sitories)?|(?:head|base|feature)\s+(?:sha|commit|branch)|npm|[\w-]{1,60}\.(?:mjs|js|ts|tsx|py|sh|ps1|json|ya?ml|sql))\b/i;
 const CARE_WORDS_RE = new RegExp(
   '(?<![A-Za-z])(?:' + [
-    'born', 'births?', 'birth\\s*(?:date|day)', 'd\\.?\\s?o\\.?\\s?b', 'ages?[\\s:=]{0,5}\\d+', 'aged', 'year[s\\s-]*old', '\\d{1,3}\\s{0,3}(?:yo|y/o|yrs?)', 'gender', 'pronouns?',
+    'born', 'births?', 'birth\\s*(?:date|day)', 'd\\.?\\s?o\\.?\\s?b', 'age[sd]?', 'year[s\\s-]*old', '\\d{1,3}\\s{0,3}(?:yo|y/o|yrs?)', 'gender', 'pronouns?',
     'patients?(?![\\s_-]*(?:filter|data|detail|identif|info|safety|check|privacy|content|name|text|record|word|rule))', 'inpatients?', 'outpatients?', 'clients?\\s+(?:is|was|has|had|reports?|states?|denie[sd])',
     'ward(?![\\s_-]*flow)', 'bed\\s*\\d+', 'admi(?:t|ts|tted|tting|ssions?)', 'discharg(?:e|es|ed|ing)', 'transferred', 'clinics?', 'clinicians?', 'doctors?', 'nurses?', 'nursing', 'GP', 'registrar', 'consultant', 'psychiatrists?', 'psychologists?', 'psychiatric', 'case\\s*(?:manager|worker)s?', 'carers?', 'next\\s+of\\s+kin', 'mother', 'father', 'wife', 'husband', 'daughter', 'son', 'sister', 'brother',
     'was\\s+seen', 'seen\\s+(?:by|in|at|on|for|today|yesterday)', 'appointments?', 'referr(?:al|als|ed)', 'follow[\\s-]*up\\s+(?:with|in|at)', 'present(?:s|ed|ing)\\s+(?:with|to|complaint)', 'complain(?:s|ed|ing)\\s+of', 'consultation',
@@ -304,13 +304,19 @@ const CARE_WORDS_RE = new RegExp(
   ].join('|') + ')(?![A-Za-z])|(?<!\\d)(?:0?[1-9]|[12]\\d|3[01])[/.-](?:0?[1-9]|1[0-2])[/.-](?:19)?\\d{2}(?!\\d)|(?<!\\d)19\\d\\d(?!\\d)',
   'i',
 );
-// Field names count too: {"dateOfBirth": ...}, {"presenting_problem": ...}. They are split into words first.
+// Field names count too: {"dateOfBirth": ...}, {"presenting_problem": ...}, as real fields or as labels inside pasted text.
 const CARE_FIELD_RE = /\b(?:birth|dob|age|sex|gender|patient|diagnos[ei]s|medications?|allerg(?:y|ies)|symptoms?|problem|complaint|history|mental state|ward|bed|admission|admitted|discharge|treatment|clinician|consultant|doctor|referral|referrer|clinical)\b/i;
+const FIELD_LABEL_RE = /(?<![A-Za-z])[A-Za-z][A-Za-z ]{0,40}(?=\\*["']?\s{0,3}[:=])/g;
+const splitWords = (value) => value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+function hasCareWords(text) {
+  const words = splitWords(text);
+  return CARE_WORDS_RE.test(text) || CARE_WORDS_RE.test(words)
+    || (words.match(FIELD_LABEL_RE) ?? []).some((label) => CARE_FIELD_RE.test(label));
+}
 function hasCareField(value) {
   if (Array.isArray(value)) return value.some(hasCareField);
   if (value === null || typeof value !== 'object') return false;
-  return Object.entries(value).some(([key, inner]) =>
-    CARE_FIELD_RE.test(key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ')) || hasCareField(inner));
+  return Object.entries(value).some(([key, inner]) => CARE_FIELD_RE.test(splitWords(key)) || hasCareField(inner));
 }
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
@@ -318,7 +324,7 @@ function commitIdStarts(text) {
   LABELLED_UMRN_RE.lastIndex = 0;
   if (LABELLED_UMRN_RE.test(text) || OTHER_BARE_ID_RE.test(bare) || LONE_ID_RE.test(text)
     || INTRODUCED_ID_RE.test(text) || HOSPITAL_NUMBER_WORDS_RE.test(text) || FILENAME_ID_RE.test(bare)
-    || CLINICAL_DETAIL_RE.test(text) || CARE_WORDS_RE.test(text) || !TECHNICAL_NOTE_RE.test(text)) return null;
+    || CLINICAL_DETAIL_RE.test(text) || hasCareWords(text) || !TECHNICAL_NOTE_RE.test(text)) return null;
   return [...text.matchAll(COMMIT_ID_RE)].map((m) => m.index);
 }
 // `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.

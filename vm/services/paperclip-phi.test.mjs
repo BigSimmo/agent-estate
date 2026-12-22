@@ -432,7 +432,7 @@ test('in a technical note, a possible name far from a git commit id is allowed; 
   // Not a technical note, or a technical note with care, age or birth wording or a clinical field: the whole text counts.
   assert.equal(checkPaperclipPhi(`Jane Citizen. ${filler}See a1234567 today.`).blocked, true, 'no technical word');
   for (const detail of [
-    'Born 3 March 1961.', 'Aged 45.', 'A 45 year old man.', '45yo.', 'Birthday is 03/04/61.', 'Seen in clinic yesterday.', 'Admitted overnight.',
+    'Born 3 March 1961.', 'Aged 45.', 'Age is 45.', 'Age around 45.', 'A 45 year old man.', '45yo.', 'Birthday is 03/04/61.', 'Seen in clinic yesterday.', 'Admitted overnight.',
     'Reports hearing voices.', 'He feels hopeless.', 'She takes her tablets at night.', 'Started sertraline 50 mg.', 'Took an overdose.', 'Bed 12.',
     'Has diabetes.', 'Head injury on Monday.', 'Brought in by family.', 'Low mood since Monday.', 'Referred by the GP.',
   ]) {
@@ -442,6 +442,9 @@ test('in a technical note, a possible name far from a git commit id is allowed; 
   for (const field of ['dateOfBirth', 'presenting_problem', 'currentMedications', 'bedNumber', 'mentalState']) {
     const record = { title: 'Jane Citizen', body: `${filler}GitHub commit a1234567 noted.`, meta: { [field]: 'x' } };
     assert.equal(checkPaperclipPhi(record).blocked, true, field);
+    assert.equal(checkPaperclipPhi({ body: JSON.stringify(record) }).blocked, true, `${field} as pasted JSON`);
+    assert.equal(checkPaperclipPhi({ body: JSON.stringify(JSON.stringify(record)) }).blocked, true, `${field} as escaped JSON`);
+    assert.equal(checkPaperclipPhi(`Jane Citizen. ${filler}GitHub commit a1234567 noted.\n${field}: x`).blocked, true, `${field} as a label`);
   }
   // Outgoing text never gets the distance rule, even for a plainly technical note.
   const technical = `Jane Citizen. ${filler}GitHub commit a1234567 noted.`;
