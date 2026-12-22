@@ -14,11 +14,12 @@
    ]
   },
   {
-   "repo": "openclaw-pc-integrations",
-   "path": "README.md",
+   "repo": "agent-estate",
+   "path": "pc/adapters/tests/openclaw-pc-fixture/README.md",
    "kind": "guide",
    "watches": [
-    "pc_workflow.py"
+    "pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py",
+    "pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py"
    ]
   },
   {

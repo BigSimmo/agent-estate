@@ -18,7 +18,7 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { evaluate as evaluateReview, loadConfig as loadReviewConfig, sameDiffHeads, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
+import { evaluate as evaluateReview, loadConfig as loadReviewConfig, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
 
 export const CONTEXT = 'pr-gate';
 const REVIEW_CONTEXT = 'guard-review';
@@ -68,6 +68,7 @@ export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 
   const c = JSON.parse(readFileSync(path, 'utf8'));
   if (Number.isNaN(Date.parse(c.since))) throw new Error('pr-gate config "since" must be a date');
   if (!(c.claimHours > 0 && c.maxClaimHours >= c.claimHours)) throw new Error('pr-gate config claim hours are not valid');
+  if (!Array.isArray(c.liveRepos)) throw new Error('pr-gate config needs a list of live repositories');
   if (!Array.isArray(c.projects)) throw new Error('pr-gate config needs a list of projects');
   return c;
 }
@@ -189,7 +190,7 @@ const clip = (s) => (s.length > 140 ? `${s.slice(0, 137)}...` : s);
 const awst = (ms) => `${new Date(ms + 8 * 3600e3).toISOString().slice(11, 16)} AWST`;
 
 // Pure: the labels a PR should carry and the status it should show.
-export function decide({ repo, pr, files, comments, events, reviews, checkRuns, statuses, unresolved, sameDiff = [], config, reviewConfig, now }) {
+export function decide({ repo, pr, files, comments, events, reviews, checkRuns, statuses, unresolved, sameDiff = [], changedSince = [], patches = new Map(), prCommits = [], config, reviewConfig, now }) {
   const joshPath = (config.joshPaths?.[repo] || []).find((p) => files.some((f) => f.startsWith(p)));
   const { owner, agentHolds, joshHolds, claim, liftedByHand } = replay({ repo, number: pr.number, body: pr.body || '', comments, events, config, now, joshPath });
   const labels = new Set([OWNER + (owner || 'not set')]);
@@ -200,11 +201,11 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   const held = agentHolds.size > 0 || joshHolds.size > 0;
 
   const checks = checksState(checkRuns, statuses);
-  const review = evaluateReview({ pr, files, comments, reviews, config: reviewConfig, sameDiff });
+  const review = evaluateReview({ pr, files, comments, reviews, config: reviewConfig, sameDiff, changedSince, patches, prCommits });
   const own = statuses.find((s) => s.context === REVIEW_CONTEXT); // the repository's own review check wins if it says no
   const reviewed = review.state === 'success' && (!own || own.state === 'success');
   let state;
-  if (pr.draft || pr.mergeable === false || checks === 'failed' || unresolved > 0 || /^REVIEW: CHANGES|; REVIEW: CHANGES/.test(review.description)) state = STATES.work;
+  if (pr.draft || pr.mergeable === false || checks === 'failed' || unresolved > 0 || /^REVIEW: CHANGES|; REVIEW: CHANGES|^two review rounds used(; fix| and)/.test(review.description)) state = STATES.work;
   else if (checks === 'waiting' || pr.mergeable == null || unresolved == null) state = STATES.checks;
   else state = reviewed ? STATES.ready : STATES.review;
 
@@ -259,7 +260,7 @@ async function unresolvedThreads(repo, number, token) {
 
 export const github = { call, paged, unresolvedThreads };
 
-export async function gather({ repo, number, token, api, pr }) {
+export async function gather({ repo, number, token, api, pr, reviewConfig }) {
   const head = pr.head.sha;
   const [rawFiles, comments, events, reviews, runs, combined, unresolved] = await Promise.all([
     api.paged(`/repos/${repo}/pulls/${number}/files`, token),
@@ -273,17 +274,39 @@ export async function gather({ repo, number, token, api, pr }) {
   // More than one page of checks: treat as still running rather than miss a failed one.
   const checkRuns = runs.total_count > runs.check_runs.length ? [...runs.check_runs, { id: 0, name: 'more checks', status: 'queued' }] : runs.check_runs;
   const files = rawFiles.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
-  const sameDiff = await sameDiffHeads({ repo, token, api, pr, comments, reviews });
-  return { repo, pr, files, comments, events, reviews, checkRuns, statuses: combined.statuses || [], unresolved, sameDiff };
+  // The same inputs guard-review gives itself, so a label never disagrees with the real check.
+  const patches = new Map(rawFiles.filter((f) => f.status === 'modified' && !f.previous_filename).map((f) => [f.filename, f.patch]));
+  await dropChangedModes({ repo, token, api, pr, patches, config: reviewConfig });
+  const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: reviewConfig });
+  const prCommits = citedShas(comments, reviews).length
+    ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
+  return { repo, pr, files, comments, events, reviews, checkRuns, statuses: combined.statuses || [], unresolved, sameDiff, changedSince, patches, prCommits };
 }
 
-export async function processPr({ repo, number, token, api, config, reviewConfig, mode, now = Date.now() }) {
+// GitHub sometimes answers 5xx for a moment. Reads are safe to repeat, so try three times before showing a failure.
+async function steady(read, pause) {
+  for (let tries = 1; ; tries++) {
+    try { return await read(); } catch (e) {
+      if (tries === 3 || !(e.status >= 500)) throw e;
+      await new Promise((done) => { setTimeout(done, tries * pause); });
+    }
+  }
+}
+
+export async function processPr({ repo, number, token, api, config, reviewConfig, mode, now = Date.now(), pause = 3000 }) {
   const post = (sha, s) => api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { ...s, context: CONTEXT });
   let head;
   try {
-    const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
+    const read = () => steady(() => api.call('GET', `/repos/${repo}/pulls/${number}`, token), pause);
+    let pr = await read();
     head = pr.head.sha; // known before anything else is read, so a failed read still turns the status red
-    const facts = await gather({ repo, number, token, api, pr });
+    // GitHub works out "can this merge" only when asked, so the first answer is often null. Ask again before believing it.
+    for (let tries = 1; pr.mergeable === null && tries <= 3; tries++) {
+      await new Promise((done) => { setTimeout(done, pause); });
+      pr = await read();
+    }
+    head = pr.head.sha;
+    const facts = await steady(() => gather({ repo, number, token, api, pr, reviewConfig }), pause);
     const result = decide({ ...facts, config, reviewConfig, now });
     const change = labelChanges(facts.pr.labels.map((l) => l.name), result.labels);
     const line = `#${number} ${result.status.state}: ${result.labels.join(', ') || 'no label'} (${result.status.description})`;
@@ -307,13 +330,15 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
   }
 }
 
+export const modeFor = (repo, config, asked) => (asked === 'on' || config.liveRepos.some((r) => same(r, repo)) ? 'on' : 'report');
+
 export async function main(env = process.env, argv = process.argv.slice(2), api = github) {
   const { GITHUB_TOKEN: token, GITHUB_REPOSITORY: repo } = env;
-  const mode = env.PR_GATE_MODE === 'on' ? 'on' : 'report';
   const scan = argv.includes('--scan');
   const one = Number(env.PR_NUMBER);
   if (!token || !repo || !(one || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan'); return 1; }
   const config = loadConfig();
+  const mode = modeFor(repo, config, env.PR_GATE_MODE);
   const reviewConfig = loadReviewConfig();
   const numbers = scan ? (await api.paged(`/repos/${repo}/pulls?state=open`, token)).map((p) => p.number) : [one];
   const lines = [];

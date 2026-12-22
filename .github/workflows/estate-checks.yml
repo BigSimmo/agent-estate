@@ -32,6 +32,8 @@ jobs:
           python-version: '3.12'
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: Check OpenClaw PC branch naming (synthetic fixture)
+        run: python -B -m unittest discover -s pc/adapters/tests/openclaw-pc-fixture -v
       - name: File-tidy tools (B13/B16, made-up files)
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
@@ -49,16 +51,29 @@ jobs:
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/cdb5dd92d46a7a012e19262c14712fa5c03bc5b1
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/0a9319a7c9959a8f25105a06d1623bc3928c7de4
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
+      - name: Supermemory guards for Hermes and OpenClaw (made-up data, stand-in plugins)
+        shell: bash
+        run: |
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/645c498e7688fa66c276915b9db1ad0fa745a19e
+          export PATIENT_FILTER_DIR="$RUNNER_TEMP/patient-filter"
+          mkdir -p "$PATIENT_FILTER_DIR"
+          for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
+            curl --fail --silent --show-error --location "$source_url/$name" --output "$PATIENT_FILTER_DIR/$name"
+          done
+          python -B hermes/supermemory-guard/test_supermemory_guard.py
+          node --test openclaw/supermemory-guard/supermemory-guard.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
         run: node --test vm/services/paperclip-runaway-stop.test.mjs
+      - name: Run the review handover tests (synthetic, no network)
+        run: node --test vm/services/paperclip-review-handover.test.mjs
       - name: Run the alert routes tests (synthetic, no network)
         run: node --test vm/services/paperclip-alert-routes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository

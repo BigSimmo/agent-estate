@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, STATES } from './pr-gate.mjs';
+import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, modeFor, STATES } from './pr-gate.mjs';
 import { loadConfig as loadReviewConfig } from '../guard-review/guard-review.mjs';
 
 const config = { ...loadConfig(), since: '2026-12-22T00:00:00Z' };
@@ -211,4 +211,84 @@ test('when comments cannot be read the status turns red, not left green', async 
   };
   await assert.rejects(processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'on' }));
   assert.deepEqual(sent.map((s) => s.state), ['failure']);
+});
+
+test('labels are only written in the repositories listed as live', () => {
+  const live = { liveRepos: ['BigSimmo/agent-estate'] };
+  assert.equal(modeFor('bigsimmo/agent-estate', live, 'report'), 'on');
+  assert.equal(modeFor('BigSimmo/ai-rules', live, 'report'), 'report');
+  assert.equal(modeFor('BigSimmo/ai-rules', live, undefined), 'report');
+});
+
+test('a brief GitHub fault is retried, and a refusal is not', async () => {
+  const attempt = async (status, failures) => {
+    let reads = 0;
+    const api = {
+      call: async (method) => (method === 'GET' ? { number: 789, head: { sha: HEAD }, user: { login: 'BigSimmo' }, labels: [], check_runs: [], statuses: [] } : {}),
+      paged: async (path) => { if (path.includes('/comments') && reads++ < failures) throw Object.assign(new Error('x'), { status }); return []; },
+      unresolvedThreads: async () => 0,
+    };
+    await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 });
+    return reads;
+  };
+  assert.equal(await attempt(503, 2), 3);
+  await assert.rejects(attempt(503, 3));
+  await assert.rejects(attempt(403, 1));
+});
+
+test('a PR GitHub has not judged yet is read again, not shown as checks running', async () => {
+  let reads = 0;
+  const pr = () => ({ ...facts().pr, mergeable: reads++ ? true : null });
+  const api = {
+    call: async (method, path) => (path.endsWith('/pulls/789') ? pr() : { total_count: 1, check_runs: ok, statuses: [] }),
+    paged: async (path) => (path.endsWith('/files') ? [{ filename: '.github/workflows/x.yml' }] : []),
+    unresolvedThreads: async () => 0,
+  };
+  const r = await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 });
+  assert.ok(r.labels.includes(STATES.review), r.labels.join());
+});
+
+test('a must-fix closed after two review rounds shows ready, as the review check does', async () => {
+  const [one, two] = ['b'.repeat(40), 'c'.repeat(40)];
+  const sentBack = (at, sha) => say(at, `REVIEW: CHANGES ${sha}\nREVIEWER: hermes`);
+  const closed = say(T(12), `SELF-REVIEW: PASS ${HEAD}\nREVIEWER: codex\nMUST-FIX-CLOSED: ${HEAD}\nTEST: node --test passes`);
+  const show = async (comments) => {
+    const api = {
+      call: async (method, path) => {
+        if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
+        if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: '.github/workflows/x.yml', mode: '100644' }] };
+        if (path.includes('/compare/')) return { merge_base_commit: { sha: 'd'.repeat(40) }, files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
+        return { total_count: 1, check_runs: ok, statuses: [] };
+      },
+      paged: async (path) => {
+        if (path.endsWith('/files')) return [{ filename: '.github/workflows/x.yml', status: 'modified', patch: '+run: x' }];
+        if (path.endsWith('/commits')) return [one, two, HEAD].map((sha) => ({ sha }));
+        return path.endsWith('/comments') ? comments : [];
+      },
+      unresolvedThreads: async () => 0,
+    };
+    return (await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 })).labels;
+  };
+  const rounds = [sentBack(T(10), one), sentBack(T(11), two)];
+  assert.ok((await show(rounds)).includes(STATES.work));
+  assert.ok((await show([...rounds, closed])).includes(STATES.ready));
+});
+
+test('a comment edit that also changes a protected file\'s mode never shows ready', async () => {
+  const file = 'pc/adapters/estop-guard.mjs';
+  const show = async (mode) => {
+    const api = {
+      call: async (method, path) => {
+        if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
+        if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: file, mode: path.includes(HEAD) ? mode : '100644' }] };
+        if (path.includes('/compare/')) return { merge_base_commit: { sha: 'd'.repeat(40) }, files: [] };
+        return { total_count: 1, check_runs: ok, statuses: [] };
+      },
+      paged: async (path) => (path.endsWith('/files') ? [{ filename: file, status: 'modified', patch: '@@ -1 +1 @@\n-// a\n+// b' }] : []),
+      unresolvedThreads: async () => 0,
+    };
+    return (await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 })).labels;
+  };
+  assert.ok((await show('100644')).includes(STATES.ready));
+  assert.ok(!(await show('100755')).includes(STATES.ready));
 });

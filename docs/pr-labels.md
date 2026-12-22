@@ -26,7 +26,7 @@ Start the line at the left edge of a PR comment.
 | Before your first push | `CLAIM: codex \| project: AI System` |
 | You need longer than 4 hours | Post the same line again, or add ` \| hours: 8` (12 at most) |
 | You have stopped pushing | `RELEASE: codex \| project: AI System` |
-| Another project should take it over | `OWNER: codex \| project: Ward Flow` |
+| Another project should take it over | `OWNER: codex \| project: AI System` |
 | It must not merge yet | `HOLD: codex \| waiting for the server restart` |
 | Your own hold is over | `UNHOLD: codex \| server restarted` |
 | Only Josh can decide | `NEEDS-JOSH: codex \| is it all right to go live?` |
@@ -46,10 +46,11 @@ Start the line at the left edge of a PR comment.
 
 ## Turning it on
 
-1. Merge this change. It starts in `report` mode, which prints what it would do and changes nothing.
-2. Set `since` in `tools/pr-gate/pr-gate.config.json` to the go-live time, and the default mode in `pr-gate.yml` to `on`.
-3. Make `pr-gate` a required check in each repository's ruleset.
-4. In every other repository, add `pr-gate-ping.yml` and the caller below. Private repositories pay for each run, so they check on the hour, not half-hourly.
+It only prints (`report` mode) except in the repositories listed under `liveRepos` in `tools/pr-gate/pr-gate.config.json`.
+
+1. Add the repository to `liveRepos`. For the first one, set `since` to the go-live time.
+2. Watch the labels for a while, then make `pr-gate` a required check in that repository's ruleset. Until then the labels are advice.
+3. In every repository except this one, add `pr-gate-ping.yml` and the caller below. Private repositories pay for each run, so there use `7 */3 * * *` (every three hours). New comments and pushes still update the labels straight away.
 
 ```yaml
 name: pr-gate
@@ -61,10 +62,9 @@ jobs:
   gate:
     permissions: { contents: read, checks: read, statuses: write, issues: write, pull-requests: write }
     uses: BigSimmo/agent-estate/.github/workflows/pr-gate.yml@review-base
-    with: { mode: on }
 ```
 
-Undo: remove `pr-gate` from the required checks, then set the mode back to `report`.
+Undo: remove `pr-gate` from the required checks, then take the repository out of `liveRepos`.
 
 If `agent-estate` becomes private, allow the other repositories to use its workflows in its Actions settings, and give the checkout step access, or the gate stops and required checks block every merge.
 

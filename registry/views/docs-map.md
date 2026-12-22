@@ -43,7 +43,6 @@ Each system repository's AGENTS.md, which every coding agent reads first.
 - [outlook-local-mcp/AGENTS.md](https://github.com/BigSimmo/outlook-local-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [zotero-local-mcp/AGENTS.md](https://github.com/BigSimmo/zotero-local-mcp/blob/HEAD/AGENTS.md) - agent-instructions
 - [cloud-docling-mcp/AGENTS.md](https://github.com/BigSimmo/cloud-docling-mcp/blob/HEAD/AGENTS.md) - agent-instructions
-- [openclaw-pc-integrations/AGENTS.md](https://github.com/BigSimmo/openclaw-pc-integrations/blob/HEAD/AGENTS.md) - agent-instructions
 - [agent-backups/AGENTS.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/AGENTS.md) - agent-instructions
 - [agent-backups/hermes-config/AGENTS.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/AGENTS.md) - agent-instructions
 - [hermes-agent/AGENTS.md](https://github.com/BigSimmo/hermes-agent/blob/HEAD/AGENTS.md) - agent-instructions
@@ -178,7 +177,7 @@ Josh's readable guides in Notion: Atlas home, agent field guide and system map. 
 OpenClaw's managed rules, health checks and PC integrations.
 
 - [ai-rules/openclaw/README.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/openclaw/README.md) - guide (describes: `openclaw`)
-- [openclaw-pc-integrations/README.md](https://github.com/BigSimmo/openclaw-pc-integrations/blob/HEAD/README.md) - guide (describes: `pc_workflow.py`)
+- [agent-estate/pc/adapters/tests/openclaw-pc-fixture/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/pc/adapters/tests/openclaw-pc-fixture/README.md) - guide (describes: `pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py`, `pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py`)
 - [agent-backups/hermes-config/README.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/README.md) - guide
 
 ## Paperclip task tracker
