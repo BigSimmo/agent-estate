@@ -412,10 +412,11 @@ async function present(path) {
 }
 
 export function parseArgs(argv, env = {}) {
-  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000 };
+  const opts = { apply: false, config: undefined, driveRoot: env.EXIT_COPY_DRIVE_ROOT, year: new Date().getFullYear(), exportTimeoutMs: 10 * 60 * 1000, skipExcludedWalk: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--apply') opts.apply = true;
+    else if (arg === '--skip-excluded-walk') opts.skipExcludedWalk = true;
     else if (arg === '--config') opts.config = argv[++i];
     else if (arg === '--drive-root') opts.driveRoot = argv[++i];
     else if (arg === '--year') opts.year = Number(argv[++i]);
@@ -453,7 +454,7 @@ async function openDirHandle(absDir, cache) {
 }
 
 // Iterative folder walk. Never follows symlinks or junctions. Depth uses a stack, not the call stack.
-async function listFiles(dir, exclude = []) {
+async function listFiles(dir, exclude = [], skipExcludedWalk = false) {
   const files = [];
   const unsupported = [];
   let excludedBytes = 0;
@@ -505,6 +506,10 @@ async function listFiles(dir, exclude = []) {
           continue;
         }
         if (info.isDirectory()) {
+          if (excluded && skipExcludedWalk) {
+            excludedBytesComplete = false;
+            continue;
+          }
           stack.push({ abs: childAbs, rel: nextRel, excluded });
           continue;
         }
@@ -526,7 +531,7 @@ async function listFiles(dir, exclude = []) {
 }
 
 // Expands a source into [{from, to, bytes}] file pairs (from is null for commands).
-async function expand(source, destDir) {
+async function expand(source, destDir, skipExcludedWalk = false) {
   if (source.kind === 'command') {
     return { pairs: [{ from: null, to: join(destDir, sanitise(source.name) + '.export'), bytes: null }], excludedBytes: 0, unsupported: [] };
   }
@@ -546,7 +551,7 @@ async function expand(source, destDir) {
     return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: info.size }], excludedBytes: 0, unsupported: [] };
   }
   if (info.isDirectory()) {
-    const listed = await listFiles(path, exclude);
+    const listed = await listFiles(path, exclude, skipExcludedWalk);
     return {
       pairs: listed.files.map(f => ({ from: join(path, f.rel), to: join(destDir, f.rel), bytes: f.bytes, unsupported: f.unsupported })),
       excludedBytes: listed.excludedBytes,
@@ -557,14 +562,14 @@ async function expand(source, destDir) {
   return { pairs: [{ from: path, to: join(destDir, basename(path)), bytes: 0, unsupported: true }], excludedBytes: 0, unsupported: [basename(path)] };
 }
 
-export async function plan(config, { driveRoot, year }) {
+export async function plan(config, { driveRoot, year, skipExcludedWalk = false }) {
   const items = [];
   for (const source of config.sources ?? []) {
     const destDir = join(driveRoot, 'Exit copies', String(year), sanitise(source.name));
     const entry = { name: source.name, kind: source.kind, // Only the command's program name is shown, never its arguments (they may carry a token).
       source: source.kind === 'command' ? basename(String(source.command?.[0] ?? '')) : source.path, destination: destDir, bytes: 0, excludedBytes: 0, unsupported: [], exists: false, pairs: [], error: undefined };
     try {
-      const expanded = await expand(source, destDir);
+      const expanded = await expand(source, destDir, skipExcludedWalk);
       entry.pairs = expanded.pairs;
       entry.excludedBytes = expanded.excludedBytes;
       if (expanded.excludedBytesComplete === false) entry.excludedBytesComplete = false;
