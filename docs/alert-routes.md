@@ -38,7 +38,7 @@ A check that has never been pinged may never alert, so the install isn't finishe
 1. Check there is no change hold on the server.
 2. Create `/etc/paperclip/alert-routes.env`, owned by root, mode 0600, with `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY` and `HEALTHCHECKS_ALERT_ROUTES_PING_URL`. Take the values from 1Password. Never print them, and never put them on a command line. The Telegram settings are already in `/etc/paperclip/notify.env`, which the sweeper uses too.
 3. As root, run the script with `check`, then with `install`. It adds the job, `quiet-hours.mjs` and `quiet-hours.json`, previews the job without sending anything, then turns on the timer. `quiet-hours.mjs` was not on the server on 22 Dec 2026. The server's older `paperclip-ops-common.mjs` works with this job, so it is left alone.
-4. Run it with `verify`. The last line should show both routes `true` and `"pinged":true`.
+4. It ends with `INSTALLED` only after a real run saved its state, reached both routes and pinged the outside watcher. If not, it undoes itself. Run it with `verify` at any time to check the last 10 minutes.
 
 The first run sends each route its silent daily test.
 
