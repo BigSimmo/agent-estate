@@ -91,3 +91,12 @@ test('names cannot carry markup into the page or an alert', () => {
   assert.doesNotMatch(text.replace(/^\*\*.*\*\*$/m, ''), /[[\]@`|<>]/);
   assert.equal(parseCensus(body(census()), NOW, 0).jobs.length, 1);
 });
+
+test('a malformed row makes the census unreadable without stopping the other checks', async () => {
+  for (const bad of [census([null]), census([row(7)]), census([row('a', { problems: 'late' })]), census([row('a', { lastRunAt: 5 })]),
+    census(undefined, { sources: [null] }), census(undefined, { sources: [{ name: 'GitHub', problem: {} }] }), census(undefined, { vanished: [null] })]) {
+    const { report, state } = await check({ text: body(bad) });
+    assert.ok(report.failures.some((f) => f.id === CENSUS_JOB && f.reason === 'schedule census unreadable'));
+    assert.equal(state.old, 'fresh');
+  }
+});

@@ -25,6 +25,14 @@ export function parseCensus(body, nowMs, maxSkewMs) {
   if (!Array.isArray(payload.jobs) || !payload.jobs.length || !Array.isArray(payload.sources) || !Array.isArray(payload.vanished)) {
     throw new Error('incomplete census');
   }
+  // One malformed row must make the census unreadable, not stop the whole check.
+  const text = (value) => typeof value === 'string' && value !== '';
+  const textOrNull = (value) => value === null || text(value);
+  if (!payload.jobs.every((job) => text(job?.id) && text(job.name) && text(job.lastResult) && textOrNull(job.lastRunAt)
+      && Array.isArray(job.problems) && job.problems.every(text))
+    || !payload.sources.every((source) => text(source?.name) && textOrNull(source.problem)) || !payload.vanished.every(text)) {
+    throw new Error('malformed census row');
+  }
   return { ...payload, readAt };
 }
 
