@@ -219,3 +219,19 @@ test('labels are only written in the repositories listed as live', () => {
   assert.equal(modeFor('BigSimmo/ai-rules', live, 'report'), 'report');
   assert.equal(modeFor('BigSimmo/ai-rules', live, undefined), 'report');
 });
+
+test('a brief GitHub fault is retried, and a refusal is not', async () => {
+  const attempt = async (status, failures) => {
+    let reads = 0;
+    const api = {
+      call: async (method) => (method === 'GET' ? { number: 789, head: { sha: HEAD }, user: { login: 'BigSimmo' }, labels: [], check_runs: [], statuses: [] } : {}),
+      paged: async (path) => { if (path.includes('/comments') && reads++ < failures) throw Object.assign(new Error('x'), { status }); return []; },
+      unresolvedThreads: async () => 0,
+    };
+    await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 });
+    return reads;
+  };
+  assert.equal(await attempt(503, 2), 3);
+  await assert.rejects(attempt(503, 3));
+  await assert.rejects(attempt(403, 1));
+});

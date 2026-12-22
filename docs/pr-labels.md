@@ -50,7 +50,7 @@ It only prints (`report` mode) except in the repositories listed under `liveRepo
 
 1. Add the repository to `liveRepos`. For the first one, set `since` to the go-live time.
 2. Watch the labels for a while, then make `pr-gate` a required check in that repository's ruleset. Until then the labels are advice.
-3. In every repository except this one, add `pr-gate-ping.yml` and the caller below. Private repositories pay for each run, so they check on the hour, not half-hourly.
+3. In every repository except this one, add `pr-gate-ping.yml` and the caller below. Private repositories pay for each run, so there use `7 */3 * * *` (every three hours). New comments and pushes still update the labels straight away.
 
 ```yaml
 name: pr-gate

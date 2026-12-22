@@ -278,13 +278,23 @@ export async function gather({ repo, number, token, api, pr }) {
   return { repo, pr, files, comments, events, reviews, checkRuns, statuses: combined.statuses || [], unresolved, sameDiff };
 }
 
-export async function processPr({ repo, number, token, api, config, reviewConfig, mode, now = Date.now() }) {
+// GitHub sometimes answers 5xx for a moment. Reads are safe to repeat, so try three times before showing a failure.
+async function steady(read, pause) {
+  for (let tries = 1; ; tries++) {
+    try { return await read(); } catch (e) {
+      if (tries === 3 || !(e.status >= 500)) throw e;
+      await new Promise((done) => { setTimeout(done, tries * pause); });
+    }
+  }
+}
+
+export async function processPr({ repo, number, token, api, config, reviewConfig, mode, now = Date.now(), pause = 3000 }) {
   const post = (sha, s) => api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { ...s, context: CONTEXT });
   let head;
   try {
-    const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
+    const pr = await steady(() => api.call('GET', `/repos/${repo}/pulls/${number}`, token), pause);
     head = pr.head.sha; // known before anything else is read, so a failed read still turns the status red
-    const facts = await gather({ repo, number, token, api, pr });
+    const facts = await steady(() => gather({ repo, number, token, api, pr }), pause);
     const result = decide({ ...facts, config, reviewConfig, now });
     const change = labelChanges(facts.pr.labels.map((l) => l.name), result.labels);
     const line = `#${number} ${result.status.state}: ${result.labels.join(', ') || 'no label'} (${result.status.description})`;
