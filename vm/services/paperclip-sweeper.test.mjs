@@ -45,6 +45,14 @@ test('outside watch appends /fail to the URL path when the sweep throws', async 
   assert.equal(options.method, 'GET');
 });
 
+test('outside watch records a log event, not a success, when automation checks are overdue', async (t) => {
+  const fetch = t.mock.fn(async () => new Response(null));
+  await pingSweeperHealthcheck({ pingUrl, withheld: true, fetch });
+  assert.equal(String(fetch.mock.calls[0].arguments[0]), `${pingUrl}/log`);
+  await pingSweeperHealthcheck({ pingUrl, withheld: true, failed: true, fetch });
+  assert.equal(String(fetch.mock.calls[1].arguments[0]), `${pingUrl}/fail`);
+});
+
 test('outside watch ignores invalid URLs and logs without revealing them', async (t) => {
   const fetch = t.mock.fn();
   const warn = t.mock.fn();
