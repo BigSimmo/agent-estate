@@ -438,6 +438,59 @@ test('exclude globs skip matching files and dry-run reports excluded bytes per s
   assert.equal(await exists(join(base, 'other', 'ward-flow-old.zip')), false);
 });
 
+test('--skip-excluded-walk prunes excluded directories without descending and marks excludedBytesComplete false', async t => {
+  const f = await fixture();
+  const src = join(f.src, 'bulk-fast');
+  await mkdir(join(src, '_restic-historical', 'deep'), { recursive: true });
+  await mkdir(join(src, 'keep', 'node_modules', 'pkg'), { recursive: true });
+  await mkdir(join(src, 'keep', 'src'), { recursive: true });
+  await writeFile(join(src, '_restic-historical', 'deep', 'old.bin'), Buffer.alloc(11, 1));
+  await writeFile(join(src, 'ward-flow-notes.zip'), Buffer.alloc(13, 2));
+  await writeFile(join(src, 'keep', 'node_modules', 'pkg', 'index.js'), Buffer.alloc(17, 3));
+  await writeFile(join(src, 'keep', 'src', 'ok.txt'), 'hello');
+  const config = join(f.root, 'exclude-fast.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'bulk-fast', kind: 'folder', path: src, exclude: ['_restic-historical/**', 'ward-flow-*.zip', '**/node_modules/**'] },
+  ] }));
+
+  const origReaddir = fsPromises.readdir;
+  let readdirCalls = 0;
+  const readdirMock = t.mock.method(fsPromises, 'readdir', async (...args) => {
+    readdirCalls++;
+    return origReaddir(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const fast = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--skip-excluded-walk']);
+    const fastReaddirCalls = readdirCalls;
+    assert.equal(fast.code, 0);
+    assert.equal(fast.json.items[0].bytes, 5);
+    assert.equal(fast.json.items[0].excludedBytes, 13);
+    assert.equal(fast.json.items[0].excludedBytesComplete, false);
+    assert.deepEqual(fast.json.items[0].unsupported, []);
+    assert.equal(fastReaddirCalls, 3);
+
+    readdirCalls = 0;
+    const full = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(full.code, 0);
+    assert.equal(full.json.items[0].bytes, 5);
+    assert.equal(full.json.items[0].excludedBytes, 11 + 13 + 17);
+    assert.equal(full.json.items[0].excludedBytesComplete, undefined);
+    assert.ok(readdirCalls > fastReaddirCalls);
+  } finally {
+    readdirMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--skip-excluded-walk', '--apply']);
+  assert.equal(applied.code, 0);
+  const base = join(f.drive, 'Exit copies', '2026', 'bulk-fast');
+  assert.equal(await exists(join(base, 'keep', 'src', 'ok.txt')), true);
+  assert.equal(await exists(join(base, '_restic-historical')), false);
+  assert.equal(await exists(join(base, 'ward-flow-notes.zip')), false);
+  assert.equal(await exists(join(base, 'keep', 'node_modules')), false);
+});
+
 test('a wide folder does not keep one open handle per pending child', { timeout: 30000, skip: process.platform !== 'linux' }, async () => {
   const f = await fixture();
   const src = join(f.src, 'wide');
