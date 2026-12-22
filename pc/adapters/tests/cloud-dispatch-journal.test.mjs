@@ -79,6 +79,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
     writes.push({ method: req.method, body });
+    state.onWrite?.(req.method);
     if (state.rejectWrites === true || state.rejectWrites === req.method) return res.writeHead(503).end();
     if (req.url === '/api/companies/synthetic-company/issues' && body.idempotencyKey) {
       state.escalations ??= new Map();
@@ -271,6 +272,24 @@ test("a refused status change still leaves the finished run on the task, and not
   assert.equal(f.comments.length, 1);
   assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
 });
+
+for (const [edit, change] of [
+  ["made tracking-only", { description: "Tracking only, no automatic dispatch, retry or closure" }],
+  ["labelled tracking-only", { kvLabels: { "tracking-only": "true" } }],
+  ["given another description", { description: "A different synthetic task" }],
+  ["retitled", { title: "A different synthetic assignment" }],
+]) {
+  test(`a task ${edit} during the refused status change does not get the old result`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.rejectWrites = "PATCH";
+    f.onWrite = method => { if (method === "PATCH") Object.assign(f.issue, change); };
+    assert.equal((await f.start().result).code, 1);
+    assert.deepEqual(f.writes.map(({ method }) => method), ["PATCH"]);
+    assert.deepEqual(f.comments, []);
+    assert.equal(readdirSync(f.journal).length, 1);
+    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+  });
+}
 
 test("a pending marker that appears during health check prevents a fresh send", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);

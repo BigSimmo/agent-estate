@@ -1757,7 +1757,7 @@ function completionReadbackFailure(result, before) {
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
 // result, and a second comment would only wake the task again (JOSA-306).
 // options.recordIfRefused: the first report of a result nothing on the task names yet. If a blocked or review write
-// fails and the issue is unchanged (so nothing was saved), post it as a comment. The report still returns false.
+// fails and the issue is unchanged, its text included (so nothing was saved), post it as a comment. The report still returns false.
 // options.finishedDiagnostic: a "blocked" for a finished run without proof. On an acknowledgement-only issue, as it
 // reads just before the write, post the comment and leave the status alone.
 // 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent
@@ -1868,7 +1868,11 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   };
   const postAfterRejection = async (result) => {
     const wanted = options.recordIfRefused || (!options.suppressFallbackComment && isValidationRejection(result));
-    if (wanted && await stillOwns()) await post();
+    if (!wanted) return;
+    // The text and tracking label can change while the write is refused, without moving the status version. The result
+    // answers the old text, so don't publish it to a task that now asks for something else.
+    const latest = await stillOwns();
+    if (latest && !trackingOnly(latest) && assignmentTextDigest(latest) === assignmentTextDigest(current.body)) await post();
   };
 
   // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
