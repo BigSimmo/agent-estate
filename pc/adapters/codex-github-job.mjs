@@ -16,6 +16,7 @@ import path from "node:path";
 export const OWNER = "BigSimmo";
 export const DEFAULT_ROOT = "D:\\Worktrees\\codex-jobs";
 export const BRANCH_PREFIX = "codex/";
+const HOOKS = ["pre-commit", "commit-msg", "pre-push"];
 const MAX_REPOS = 4;
 const MAX_OUTPUT = 60_000;
 const REPO_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
@@ -91,10 +92,27 @@ function fetchAll(git, dir) {
 }
 
 /**
+ * Where Git would look for hooks in `from` (the project folder, or the store for other repositories), local and
+ * global settings included. A folder inside the project becomes relative, so the job's own copy is the one checked.
+ */
+function hookFolders({ git, from, project = "" }) {
+  const shown = run(git, [...from, "rev-parse", "--git-path", "hooks"]).stdout.trim();
+  const full = path.resolve(project || path.sep, shown);
+  let dir = full;
+  if (project) {
+    const top = path.resolve(run(git, [...from, "rev-parse", "--show-toplevel"]).stdout.trim());
+    const rel = path.relative(top, existsSync(full) ? realpathSync(full) : full).replace(/\\/g, "/");
+    if (inside(path.resolve(top, rel), top) && rel.split("/")[0] !== ".git") dir = rel;
+  }
+  const set = { dir, needed: HOOKS.filter((name) => existsSync(path.join(full, name))) };
+  return set.dir === ".githooks" ? [set] : [set, { dir: ".githooks", needed: [] }];
+}
+
+/**
  * Create or reopen this job's own checkout of `repo` on branch codex/<key>.
  * Checkouts are never removed here: a later run of the same task carries on in the same one.
  */
-export function openJobRepo({ root, key, repo, git, remoteBase = `https://github.com/${OWNER}/` }) {
+export function openJobRepo({ root, key, repo, git, project = "", remoteBase = `https://github.com/${OWNER}/` }) {
   if (!REPO_RE.test(repo)) throw new Refused("Unknown repository name.");
   const cache = cacheDir(root, repo);
   const url = `${remoteBase}${repo}.git`;
@@ -122,7 +140,8 @@ export function openJobRepo({ root, key, repo, git, remoteBase = `https://github
     run(git, [...base, "worktree", "add", "--quiet", "--no-track", ...(has(`refs/heads/${branch}`) ? [dir, branch] : ["-b", branch, dir, from])]);
   }
   const gitDir = findWorktreeGitDir({ git, cache, dir, branch });
-  return { repo, dir: realpathSync(dir), cache, gitDir, branch, defaultBranch, url };
+  const hooks = hookFolders({ git, project, from: project ? ["-C", project] : ["--git-dir", cache] });
+  return { repo, dir: realpathSync(dir), cache, gitDir, branch, defaultBranch, url, hooks };
 }
 
 // The store's own record says which Git folder belongs to the checkout. The checkout's .git file is not consulted.
@@ -176,17 +195,16 @@ export function createGithubJob(job, { frozen, sensitive }) {
   };
 
   function hook(r, name, args = [], stdin = "") {
-    const configured = run(job.git, ["--git-dir", r.gitDir, "config", "--get", "core.hooksPath"], { ok: [0, 1] }).stdout.trim();
-    const hooks = configured || ".githooks";
-    if (path.isAbsolute(hooks) || hooks.startsWith("~")) {
-      if (!existsSync(path.join(hooks.replace(/^~/, process.env.USERPROFILE || process.env.HOME || ""), name))) return;
-    } else {
-      const file = `${hooks.replace(/\\/g, "/").replace(/\/+$/, "")}/${name}`;
-      const shipped = gitIn(r, ["cat-file", "-e", `refs/remotes/origin/${r.defaultBranch}:${file}`], { ok: [0, 1, 128] }).status === 0;
-      const present = existsSync(path.join(r.dir, file));
-      if (shipped && !present) throw new Refused(`The repository's ${name} check is missing from the checkout.`);
-      if (!present) return;
+    for (const { dir, needed } of r.hooks) {
+      const present = existsSync(path.resolve(r.dir, dir, name));
+      const shipped = !path.isAbsolute(dir)
+        && gitIn(r, ["cat-file", "-e", `refs/remotes/origin/${r.defaultBranch}:${dir}/${name}`], { ok: [0, 1, 128] }).status === 0;
+      if (!present && (shipped || needed.includes(name))) throw new Refused(`The repository's ${name} check is missing from the checkout.`);
+      if (present) runHook(r, dir, name, args, stdin);
     }
+  }
+
+  function runHook(r, hooks, name, args, stdin) {
     const input = path.join(r.gitDir, "hook-input");
     writeFileSync(input, stdin);
     try {
@@ -332,7 +350,7 @@ export function codexGithubJob({
   mkdirSync(root, { recursive: true });
   for (const repo of wanted) {
     try {
-      repos.push(openJobRepo({ root, key: jobKey(key), repo, git, remoteBase }));
+      repos.push(openJobRepo({ root, key: jobKey(key), repo, git, remoteBase, project: repoFromUrl(projectUrl) === repo ? projectCwd : "" }));
     } catch (error) {
       if (repoFromUrl(projectUrl) === repo) throw error;
       skipped.push(repo);

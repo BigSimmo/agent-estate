@@ -244,6 +244,39 @@ test("repository checks run through the Codex sandbox, and a failing or removed 
   assert.throws(() => commit(), /pre-commit check is missing/);
 });
 
+test("checks set up only in the project folder still apply to the job's checkout", { skip }, (t) => {
+  const failing = "#!/bin/sh\nexit 1\n";
+  const attempt = (setup) => {
+    const w = world(t);
+    setup(w);
+    const made = w.make();
+    writeFileSync(join(made.cwd, "a.txt"), "two\n");
+    return { w, commit: () => createGithubJob(configOf(made), clear).commit({ repo: "alpha", message: "m", files: ["a.txt"] }) };
+  };
+  const cases = {
+    "a separate hooks folder": (w) => {
+      mkdirSync(join(w.base, "shared-hooks"));
+      writeFileSync(join(w.base, "shared-hooks", "pre-commit"), failing, { mode: 0o755 });
+      sh(w.project, "config", "core.hooksPath", join(w.base, "shared-hooks"));
+    },
+    "the project's own .git/hooks": (w) => {
+      mkdirSync(join(w.project, ".git", "hooks"), { recursive: true });
+      writeFileSync(join(w.project, ".git", "hooks", "pre-commit"), failing, { mode: 0o755 });
+    },
+  };
+  for (const [name, setup] of Object.entries(cases)) {
+    const { w, commit } = attempt(setup);
+    assert.throws(commit, /pre-commit check did not pass/, name);
+    assert.equal(w.hookCalls().length, 1, name);
+  }
+  // Generated hooks (husky) are not in a fresh checkout, so the step is refused, not skipped.
+  assert.throws(attempt((w) => {
+    mkdirSync(join(w.project, ".husky", "_"), { recursive: true });
+    writeFileSync(join(w.project, ".husky", "_", "pre-commit"), failing, { mode: 0o755 });
+    sh(w.project, "config", "core.hooksPath", ".husky/_");
+  }).commit, /pre-commit check is missing/);
+});
+
 // Real Codex CLI with a scripted model. Set CODEX_E2E_JS to @openai/codex/bin/codex.js to run it. No sign-in or network is used.
 test("real Codex: the sandbox blocks a direct commit and the helper completes it", { skip: skip || !process.env.CODEX_E2E_JS }, async (t) => {
   const w = world(t, { codexJs: process.env.CODEX_E2E_JS, hooks: { "pre-commit": "! touch ../../../escaped 2>/dev/null" } });
