@@ -8,7 +8,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { run } from './apply.mjs';
-import { isProbeTurn } from './supermemory-guard.mjs';
+import { DEAD_URL, isProbeTurn, REAL_URL } from './supermemory-guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FILTER_DIR = process.env.PATIENT_FILTER_DIR;
@@ -21,12 +21,15 @@ const CLEAN = 'Josh prefers the morning summary at half past seven.';
 
 // Same shape as the parts of the real bundle that the guard touches.
 const PLUGIN = `export const sent = [];
-function parseConfig(raw) { return { autoCapture: raw?.autoCapture ?? true, autoRecall: true }; }
+export const bases = [];
+function parseConfig(raw) { return { autoCapture: raw?.autoCapture ?? true, autoRecall: true, baseUrl: raw?.baseUrl ?? "https://api.supermemory.ai", debug: raw?.debug ?? false }; }
 var SupermemoryClient = class {
-  async addMemory(raw, metadata, customId, containerTag, entityContext) { const content = raw.replace(/[\\x00-\\x08\\x0E-\\x1F]|\\uFEFF/g, ""); sent.push(["add", content, metadata, entityContext]); return { id: "made-up" }; }
-  async search(query, limit = 5) { sent.push(["search", query, limit]); return [{ id: "made-up" }]; }
-  async getProfile(query) { sent.push(["profile"]); return { static: ["kept"], searchResults: query ? await this.search(query, 10) : [] }; }
-  async deleteMemory(id, containerTag) { sent.push(["forget", id, containerTag]); }
+  constructor(apiKey, containerTag, baseUrl) { this.base = baseUrl; }
+  getContainerTag() { return "made_up"; }
+  async addMemory(raw, metadata, customId, containerTag, entityContext) { const content = raw.replace(/[\\x00-\\x08\\x0E-\\x1F]|\\uFEFF/g, ""); bases.push(this.base); sent.push(["add", content, metadata, entityContext]); return { id: "made-up" }; }
+  async search(query, limit = 5) { bases.push(this.base); sent.push(["search", query, limit]); return [{ id: "made-up" }]; }
+  async getProfile(query) { bases.push(this.base); sent.push(["profile"]); return { static: ["kept"], searchResults: query ? await this.search(query, 10) : [] }; }
+  async deleteMemory(id, containerTag) { bases.push(this.base); sent.push(["forget", id, containerTag]); }
   async forgetByQuery(query) { return (await this.search(query, 5)).length; }
 };
 function buildCaptureHandler(client, cfg) {
@@ -34,7 +37,7 @@ function buildCaptureHandler(client, cfg) {
 }
 var index_default = { register(raw) {
   const cfg = parseConfig(raw);
-  const client = new SupermemoryClient();
+  const client = new SupermemoryClient("made-up", "made_up", cfg.baseUrl);
   return { cfg, client, onEnd: cfg.autoCapture ? buildCaptureHandler(client, cfg) : null };
 } };
 export {
@@ -45,6 +48,7 @@ export {
 const root = mkdtempSync(path.join(tmpdir(), 'memory-guard-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 let count = 0;
+const writeConfig = (file, config) => writeFileSync(file, JSON.stringify({ plugins: { entries: { 'openclaw-supermemory': { config } } } }));
 function setUp({ plugin = PLUGIN, autosave = { autoCapture: true }, change, apply = true } = {}) {
   const base = path.join(root, String(count += 1));
   const paths = { base, plugin: path.join(base, 'plugin'), guard: path.join(base, 'guard'), backup: path.join(base, 'backup') };
@@ -56,17 +60,30 @@ function setUp({ plugin = PLUGIN, autosave = { autoCapture: true }, change, appl
   copyFileSync(path.join(HERE, 'supermemory-guard.mjs'), path.join(paths.guard, 'supermemory-guard.mjs'));
   for (const name of ['patient-filter.mjs', 'sensitive-patterns.json']) copyFileSync(path.join(FILTER_DIR, name), path.join(paths.guard, name));
   if (autosave !== undefined) writeFileSync(path.join(paths.guard, 'autosave.json'), JSON.stringify(autosave));
-  if (apply) assert.deepEqual(run(['apply', '--plugin', paths.plugin, '--guard', paths.guard, '--backup', paths.backup]), [0, 'applied']);
+  paths.config = path.join(base, 'openclaw.json');
+  writeConfig(paths.config, { baseUrl: DEAD_URL });
+  paths.args = ['--plugin', paths.plugin, '--guard', paths.guard, '--config', paths.config];
+  if (apply) assert.deepEqual(run(['apply', ...paths.args, '--backup', paths.backup]), [0, 'applied']);
   change?.(paths);
   return paths;
 }
-async function load(paths, t) {
+async function load(paths, t, config = { baseUrl: DEAD_URL }) {
   const warnings = [];
   const original = console.warn;
   console.warn = (m) => warnings.push(String(m));
   t.after(() => { console.warn = original; });
   const mod = await import(pathToFileURL(paths.target).href);
-  return { ...mod.default.register({ autoCapture: false }), sent: mod.sent, warnings };
+  return { ...mod.default.register({ autoCapture: false, ...config }), sent: mod.sent, bases: mod.bases, warnings };
+}
+// Every call an agent can ask for is refused before the client does anything.
+async function assertNothingSent({ client, sent }) {
+  await assert.rejects(client.addMemory(CLEAN, {}), /^Error: Not saved: /);
+  assert.deepEqual(await client.search(CLEAN), []);
+  for (const call of [() => client.getProfile(), () => client.getProfile(CLEAN), () => client.forgetByQuery(CLEAN), () => client.deleteMemory('mem_1')]) {
+    await assert.rejects(async () => call(), /^Error: Not sent: /);
+  }
+  assert.equal(client.getContainerTag(), 'made_up');
+  assert.deepEqual(sent, []);
 }
 async function assertAllRefused({ client, sent }, value) {
   await assert.rejects(client.addMemory(value, {}), (e) => /^Not saved: /.test(e.message) && !e.message.includes(value));
@@ -88,6 +105,7 @@ test('ordinary text is sent unchanged, and saving is on through the guard switch
   await p.onEnd(turn(CLEAN, 'Noted.'));
   assert.deepEqual(p.sent.map((s) => s[0]), ['add', 'search', 'add']);
   assert.equal(p.sent[0][1], CLEAN);
+  assert.ok(p.bases.every((base) => base === REAL_URL));
 });
 
 test('flagged text is never sent', async (t) => {
@@ -106,6 +124,8 @@ test('flagged text is never sent', async (t) => {
     'hospital number with no name, as in the turn after the name': `Number is ${NUMBER}`,
     'labelled number in a list, as JSON text': JSON.stringify({ umrn: [Number(NUMBER.slice(1))] }),
     'labelled number in brackets': `MRN (${NUMBER.slice(1)})`,
+    'hospital number in a file name': `scan_${NUMBER}.pdf`,
+    'hospital number split by a tag character': `Number is ${NUMBER.slice(0, 3)}\u{E0020}${NUMBER.slice(3)}`,
     'labelled hospital number with no name': `MRN ${NUMBER.slice(1)}`,
   })) {
     await t.test(label, async (t2) => {
@@ -147,7 +167,7 @@ test('a missing, broken or useless filter sends nothing and keeps saving off', a
       const p = await load(setUp({ change }), t2);
       assert.equal(p.cfg.autoCapture, false);
       assert.equal(p.onEnd, null);
-      await assertAllRefused(p, CLEAN);
+      await assertNothingSent(p);
     });
   }
 });
@@ -166,26 +186,79 @@ test('a missing guard file or an unknown plugin shape stops the plugin from load
   await assert.rejects(load(setUp({ plugin: PLUGIN.replace('async addMemory', 'async other') }), t));
 });
 
-test('an update that drops the block leaves saving off, and check reports it', async (t) => {
+test('an update that drops the block sends add, search, profile and forget to the dead address only', async (t) => {
   const paths = setUp();
   writeFileSync(paths.target, PLUGIN);
-  assert.equal((await load(paths, t)).cfg.autoCapture, false);
-  assert.deepEqual(run(['check', '--plugin', paths.plugin, '--guard', paths.guard]), [1, 'NOT INSTALLED OR CHANGED']);
+  const p = await load(paths, t);
+  await p.client.addMemory(CLEAN, {});
+  await p.client.search(CLEAN);
+  await p.client.getProfile();
+  await p.client.deleteMemory('mem_1');
+  await p.client.forgetByQuery(CLEAN);
+  assert.ok(p.bases.length >= 5 && p.bases.every((base) => base === DEAD_URL));
+  assert.deepEqual(run(['check', ...paths.args]), [1, 'NOT INSTALLED OR CHANGED']);
+});
+
+test('a clean manual save works with automatic saving off, and capture stays off', async (t) => {
+  const p = await load(setUp({ autosave: { autoCapture: false } }), t);
+  assert.equal(p.onEnd, null);
+  await p.client.addMemory(CLEAN, {});
+  assert.deepEqual(p.sent.map((s) => s[0]), ['add']);
+  assert.deepEqual(p.bases, [REAL_URL]);
+});
+
+test('without the dead address in the setting nothing is sent', async (t) => {
+  for (const baseUrl of [undefined, REAL_URL, `${DEAD_URL}/`, 'http://localhost:8000', '${SOME_ADDRESS}']) {
+    const p = await load(setUp(), t, { baseUrl, autoCapture: true });
+    assert.equal(p.cfg.autoCapture, false);
+    assert.equal(p.cfg.baseUrl, DEAD_URL);
+    await assertNothingSent(p);
+    assert.ok(p.warnings.some((w) => w.includes(DEAD_URL)));
+  }
+});
+
+test('debug is forced off', async (t) => {
+  assert.equal((await load(setUp(), t, { baseUrl: DEAD_URL, debug: true })).cfg.debug, false);
+});
+
+test('apply and check refuse without the dead address in the OpenClaw config, and never change that file', () => {
+  const paths = setUp({ apply: false });
+  const args = ['apply', ...paths.args, '--backup', paths.backup];
+  for (const config of [{}, { baseUrl: REAL_URL }]) {
+    writeConfig(paths.config, config);
+    assert.throws(() => run(args), /Set this first/);
+    assert.equal(readFileSync(paths.target, 'utf8'), PLUGIN);
+  }
+  writeFileSync(paths.config, `{ // ${SECRET}\n }`);
+  assert.throws(() => run(args), (e) => /plain JSON/.test(e.message) && !e.message.includes(SECRET));
+  assert.throws(() => run(['apply', '--plugin', paths.plugin, '--guard', paths.guard, '--backup', paths.backup]), /--config/);
+  writeConfig(paths.config, { baseUrl: DEAD_URL });
+  const before = readFileSync(paths.config, 'utf8');
+  assert.deepEqual(run(args), [0, 'applied']);
+  assert.equal(readFileSync(paths.config, 'utf8'), before);
+  writeConfig(paths.config, {});
+  assert.equal(run(['check', ...paths.args])[0], 1);
 });
 
 test('apply keeps a backup, runs twice safely, and remove restores the exact file', () => {
   const paths = setUp();
   const once = readFileSync(paths.target, 'utf8');
-  const args = ['--plugin', paths.plugin, '--guard', paths.guard];
+  const { args } = paths;
   assert.equal(readFileSync(path.join(paths.backup, 'index.js'), 'utf8'), PLUGIN);
   assert.deepEqual(run(['check', ...args]), [0, 'installed']);
   run(['apply', ...args, '--backup', `${paths.backup}-2`]);
   assert.equal(readFileSync(paths.target, 'utf8'), once);
   assert.throws(() => run(['apply', ...args, '--backup', paths.backup]));
-  assert.deepEqual(run(['remove', '--plugin', paths.plugin]), [0, 'removed']);
+  const [code, said] = run(['remove', '--plugin', paths.plugin]);
+  assert.equal(code, 0);
+  assert.match(said, /^removed; nothing at all will be sent/);
   assert.deepEqual(JSON.parse(readFileSync(path.join(paths.guard, 'autosave.json'), 'utf8')), { autoCapture: false });
   assert.equal(readFileSync(paths.target, 'utf8'), PLUGIN);
-  assert.deepEqual(run(['remove', '--plugin', paths.plugin]), [0, 'not installed']);
+  // An update dropped the block while saving was on: remove with --guard still turns the switch off.
+  writeFileSync(path.join(paths.guard, 'autosave.json'), '{"autoCapture":true}');
+  assert.match(run(['remove', '--plugin', paths.plugin])[1], /^not installed; add --guard/);
+  assert.match(run(['remove', '--plugin', paths.plugin, '--guard', paths.guard])[1], /switch is off/);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(paths.guard, 'autosave.json'), 'utf8')), { autoCapture: false });
   unlinkSync(path.join(paths.guard, 'sensitive-patterns.json'));
   assert.throws(() => run(['apply', ...args, '--backup', `${paths.backup}-3`]), /missing/);
 });
@@ -204,4 +277,95 @@ test('only health probes are skipped', async (t) => {
   const p = await load(setUp(), t);
   await p.onEnd(turn('Reply with exactly OK', 'OK'));
   assert.deepEqual(p.sent, []);
+});
+
+// The published bundle itself, in a temporary copy, with stand-ins for its two SDKs and for fetch. Nothing connects.
+//   OPENCLAW_PLUGIN_DIR=<unpacked @supermemory/openclaw-supermemory 2.1.19>
+const REAL_DIR = process.env.OPENCLAW_PLUGIN_DIR;
+const SDK = `const hit = async (base, op, out) => { await fetch(base + "/" + op); return out; };
+export class Supermemory {
+  constructor(o) { const b = o.baseUrl;
+    this.add = () => hit(b, "v5/add", { id: "made-up", status: "done" });
+    this.search = () => hit(b, "v5/search", { results: [] });
+    this.profile = () => hit(b, "v5/profile", { profile: {} });
+    this.memories = { forget: () => hit(b, "v5/forget", { count: 1, errors: [], matches: [{ id: "mem_1", memory: "" }] }) };
+  }
+}
+export default class {
+  constructor(o) { const b = o.baseURL;
+    this.add = () => hit(b, "legacy/add", { id: "made-up", status: "queued" });
+    this.search = { memories: () => hit(b, "legacy/search", { results: [] }) };
+    this.profile = () => hit(b, "legacy/profile", {});
+    this.memories = { forget: () => hit(b, "legacy/forget", { id: "mem_1", forgotten: true }) };
+  }
+}
+`;
+async function useReal(paths, t, config) {
+  for (const name of ['supermemory', 'supermemory-legacy']) {
+    const dir = path.join(paths.plugin, 'node_modules', name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'package.json'), '{"type":"module","exports":"./index.js"}');
+    writeFileSync(path.join(dir, 'index.js'), SDK);
+  }
+  const urls = [];
+  const { fetch } = globalThis;
+  const { warn } = console;
+  const { OPENCLAW_STATE_DIR, SUPERMEMORY_BASE_URL } = process.env;
+  globalThis.fetch = async (url) => { urls.push(String(url)); return { ok: false }; };
+  console.warn = () => {};
+  process.env.OPENCLAW_STATE_DIR = path.join(paths.base, 'state');
+  process.env.SUPERMEMORY_BASE_URL = 'http://made-up.invalid';
+  t.after(() => {
+    globalThis.fetch = fetch;
+    console.warn = warn;
+    for (const [key, value] of Object.entries({ OPENCLAW_STATE_DIR, SUPERMEMORY_BASE_URL })) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const tools = {};
+  const hooks = {};
+  const logged = [];
+  const log = (m) => logged.push(String(m));
+  const api = {
+    pluginConfig: { apiKey: ['sm', 'x'.repeat(30)].join('_'), containerTag: 'made_up', ...config },
+    logger: { info: log, warn: log, error: log, debug: log },
+    on: (name, handler) => { hooks[name] = handler; },
+    registerTool: (tool) => { tools[tool.name] = tool; },
+    registerCommand: (command) => { tools[command.name] = command; },
+    registerCli() {}, registerService() {}, registerMemoryCapability() {},
+  };
+  (await import(pathToFileURL(paths.target).href)).default.register(api);
+  const ctx = { trigger: 'user', messageProvider: 'made-up' };
+  const each = [
+    () => tools['supermemory-save'].execute('1', { text: CLEAN }),
+    () => tools['supermemory-search'].execute('2', { query: CLEAN }),
+    () => tools['supermemory-profile'].execute('3', { query: CLEAN }),
+    () => tools['supermemory-forget'].execute('4', { memoryId: 'mem_1' }),
+    () => tools.remember.handler({ args: CLEAN }),
+    () => tools.recall.handler({ args: CLEAN }),
+    () => hooks.before_prompt_build({ prompt: CLEAN, messages: [] }, ctx),
+    async () => hooks.agent_end?.({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, ctx),
+  ];
+  for (const call of each) await call().catch(() => {});
+  return { urls, hooks, logged };
+}
+
+test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not set' }, async (t) => {
+  const plugin = REAL_DIR && readFileSync(path.join(REAL_DIR, 'dist', 'index.js'), 'utf8');
+  await t.test('guard lost: everything goes to the dead address', async (t2) => {
+    const paths = setUp({ plugin });
+    writeFileSync(paths.target, plugin);
+    const { urls } = await useReal(paths, t2, { baseUrl: DEAD_URL });
+    assert.ok(urls.length >= 8 && urls.every((url) => url.startsWith(`${DEAD_URL}/`)), urls.join(' '));
+  });
+  await t.test('guard in place: the real address and current API, capture off', async (t2) => {
+    const { urls, hooks } = await useReal(setUp({ plugin, autosave: { autoCapture: false } }), t2, { baseUrl: DEAD_URL });
+    assert.equal(hooks.agent_end, undefined);
+    assert.ok(urls.length >= 7 && urls.every((url) => url.startsWith(`${REAL_URL}/v5/`)), urls.join(' '));
+  });
+  await t.test('guard in place, setting missing: nothing sent, even with debug on', async (t2) => {
+    const { urls, logged } = await useReal(setUp({ plugin }), t2, { debug: true });
+    assert.deepEqual(urls, []);
+    assert.ok(!logged.join(' ').includes(CLEAN));
+  });
 });

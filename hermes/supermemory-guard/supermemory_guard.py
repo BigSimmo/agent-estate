@@ -12,9 +12,11 @@
 - text is checked as written, with invisible characters taken out, and with nested JSON opened up;
 - if the filter is missing, broken, running on its built-in fallback patterns, or too old to pass the self-test,
   no text is sent;
-- automatic saving is on only when the filter passed its self-test AND autosave.json in this folder says
-  {"autoCapture": true}. The plugin's own `auto_capture` stays false in the config, so an update that drops the block
-  leaves saving off. `apply.py remove` turns autosave.json off as well.
+- the plugin's own config holds a dead address (`apply.py` puts it there), so an update that drops the block sends
+  nothing anywhere. Only this guard swaps in the real address, and only when the filter works and the dead one is there.
+  A client pointed at any other address is refused;
+- automatic saving and the mirroring of memory notes are on only when the filter passed its self-test AND
+  autosave.json in this folder says {"autoCapture": true}. `apply.py remove` turns autosave.json off as well.
 
 Nothing here logs or raises with any of the text it checked.
 """
@@ -31,11 +33,15 @@ import re
 from typing import Any, Callable
 import unicodedata
 
-VERSION = 2
+VERSION = 3
 SWITCH_FILE = "autosave.json"
+DEAD_URL = "http://127.0.0.1:9"  # kept as base_url in the plugin's config; apply.py holds the same value
+REAL_URL = "https://api.supermemory.ai"  # the only address the guard lets anything go to
 logger = logging.getLogger(__name__)
 
 _WRITES = ("add_memory", "write_document")
+# Everything the provider sends without being asked: session saves, mirrored notes and their retries.
+_AUTOMATIC = ("_capture", "_capture_speakers", "_mirror", "on_memory_write")
 _WRITE_NAME_RE = re.compile(r"^(?:add|batch|create|import|ingest|patch|post|put|remember|save|send|store|update|upload|write)", re.I)
 
 
@@ -46,11 +52,12 @@ class MemoryGuardBlocked(RuntimeError):
 # Characters nobody sees. The plugins or the server may drop them, which would join up text that looked harmless here.
 _INVISIBLE_RE = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
-    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff]"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff\U000e0000-\U000e0fff]"
 )
-# A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
+# A hospital number by itself: a UMRN (capital letter and seven digits, also inside a file name, but not the start of a
+# UUID), or any number labelled as one.
 _HOSPITAL_NUMBER_RE = re.compile(
-    r"(?<![\w-])[A-Z][0-9]{7}(?![\w-])"
+    r"(?<![A-Za-z0-9])[A-Z][0-9]{7}(?![A-Za-z0-9])(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"
     r"|(?<![A-Za-z])(?:[Uu]?[Mm][Rr][Nn]|[Uu][Rr][Nn])s?(?:[\s:=#\"',|*_\[(-]|(?i:no\b|num\b|number|value|is\b)|\.)*"
     r"[A-Za-z]?(?:[ -]?[0-9]){6,9}(?![0-9A-Za-z])"
 )
@@ -191,8 +198,9 @@ def _has_text(value: Any) -> bool:
 
 
 def install(plugin: dict, filter_path: Path | str) -> dict:
-    """Wrap the plugin's client class and config loader in place. Raises when the plugin is not the shape we know."""
+    """Wrap the plugin's client, provider and config loader in place. Raises when the plugin is not the shape we know."""
     client = plugin["_SupermemoryClient"]
+    provider = plugin.get("SupermemoryMemoryProvider")
     load_config = plugin["_load_supermemory_config"]
     if getattr(client, "memory_guard_version", None) is not None:
         raise RuntimeError("memory guard is already installed")
@@ -203,11 +211,22 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     if unknown:
         raise RuntimeError(f"Supermemory client has writes this guard does not know: {', '.join(sorted(unknown))}")
 
+    for name in _AUTOMATIC:
+        if not callable(getattr(provider, name, None)):
+            raise RuntimeError(f"Supermemory provider has no {name}")
+
     blocked, reason = load_check(Path(filter_path))
     if blocked is None:
         logger.error("Supermemory guard: %s; nothing will be sent and automatic saving is off", reason)
 
-    def refuse(args: tuple, kwargs: dict) -> str:
+    def saving() -> bool:
+        return blocked is not None and autosave_on(Path(filter_path).parent)
+
+    def refuse(self, args: tuple, kwargs: dict) -> str:
+        if str(getattr(self, "_base_url", "")).rstrip("/") != REAL_URL:
+            return reason or "the Supermemory address is not the expected one"
+        if not _has_text([args, kwargs]):
+            return ""
         if blocked is None:
             return reason
         return "the patient filter stopped this text" if blocked([list(args), kwargs]) else ""
@@ -216,7 +235,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
 
     @functools.wraps(add_memory)
     def guarded_add(self, *args, **kwargs):
-        if why := refuse(args, kwargs):
+        if why := refuse(self, args, kwargs):
             raise MemoryGuardBlocked(f"Not saved: {why}")
         return add_memory(self, *args, **kwargs)
 
@@ -224,14 +243,17 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     # normally: the plugin moves on, and nothing is kept or sent.
     @functools.wraps(write_document)
     def guarded_write(self, *args, **kwargs):
-        if why := refuse(args, kwargs):
+        if why := refuse(self, args, kwargs):
             logger.warning("Supermemory guard: session not saved: %s", why)
             return None
         return write_document(self, *args, **kwargs)
 
     @functools.wraps(search)
     def guarded_search(self, *args, **kwargs):
-        if why := refuse(args, kwargs):
+        query = args[0] if args else kwargs.get("query")
+        # The client cuts a long query. A cut can leave a number standing alone that was part of a word before it.
+        cut = query[:plugin.get("_MAX_QUERY_CHARS", 2000)] if isinstance(query, str) else ""
+        if why := refuse(self, (*args, cut), kwargs):
             logger.warning("Supermemory guard: search not sent: %s", why)
             return []
         return search(self, *args, **kwargs)
@@ -239,13 +261,27 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     @functools.wraps(load_config)
     def guarded_config(*args, **kwargs):
         config = load_config(*args, **kwargs)
-        config["auto_capture"] = blocked is not None and autosave_on(Path(filter_path).parent)
+        dead = str(config.get("base_url") or "").rstrip("/") == DEAD_URL
+        if blocked is not None and dead:
+            config["base_url"], config["auto_capture"] = REAL_URL, saving()
+            return config
+        # With no home the loader gives bare defaults, which never hold the dead address: refuse quietly.
+        if not dead and (args[0] if args else kwargs.get("hermes_home")) is not None:
+            logger.error("Supermemory guard: the config address is not the dead one apply.py sets; nothing will be sent")
+        config["base_url"], config["auto_capture"] = DEAD_URL, False
         return config
+
+    # The switch is read each time, so turning it off also stops a running Hermes, retries and shutdown included.
+    def only_when_saving(call):
+        @functools.wraps(call)
+        def checked(self, *args, **kwargs):
+            return call(self, *args, **kwargs) if saving() else None
+        return checked
 
     def guarded_other(call):
         @functools.wraps(call)
         def checked(self, *args, **kwargs):
-            if _has_text([args, kwargs]) and (why := refuse(args, kwargs)):
+            if why := refuse(self, args, kwargs):
                 raise MemoryGuardBlocked(f"Not sent: {why}")
             return call(self, *args, **kwargs)
         return checked
@@ -255,6 +291,8 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
             setattr(client, name, guarded_other(call))
     client.add_memory, client.write_document, client.search_memories = guarded_add, guarded_write, guarded_search
     client.memory_guard_version = VERSION
+    for name in _AUTOMATIC:
+        setattr(provider, name, only_when_saving(getattr(provider, name)))
     plugin["_load_supermemory_config"] = guarded_config
     status = {"version": VERSION, "filter_ok": blocked is not None, "reason": reason}
     plugin["MEMORY_GUARD_STATUS"] = status

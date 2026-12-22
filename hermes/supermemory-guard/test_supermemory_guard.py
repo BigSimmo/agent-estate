@@ -26,11 +26,15 @@ CARD = "2" + "123" + "45670" + "1"
 TFN = "123" + " 456 " + "782"
 SECRET = "password: " + "Walrus" + "-Teapot" + "-5513"
 CLEAN = "Josh prefers the morning summary at half past seven."
+DEAD = "http://127.0.0.1:9"
+REAL = "https://api.supermemory.ai"
+OTHER = "https://memory.example.invalid"
 
 # Same shape as the parts of the real plugin that the guard touches.
 PLUGIN = '''\
 from pathlib import Path
 import json
+import os
 
 
 def _as_bool(value, default):
@@ -38,43 +42,81 @@ def _as_bool(value, default):
 
 
 def _load_supermemory_config(hermes_home=None):
-    config = {"auto_capture": True, "auto_recall": True}
+    config = {"base_url": "", "auto_capture": True, "auto_recall": True}
     if hermes_home is not None:
-        config.update(json.loads((Path(hermes_home) / "supermemory.json").read_text()))
+        for name in ("supermemory.json", "supermemory/config.json"):
+            path = Path(hermes_home) / name
+            if path.is_file():
+                config.update({k: v for k, v in json.loads(path.read_text()).items() if v is not None})
     return config
 
 
+def _resolve_base_url(config_value):
+    return config_value or os.environ.get("SUPERMEMORY_BASE_URL") or "https://api.supermemory.ai"
+
+
+def _build_client(api_key, config, namespace):
+    return _SupermemoryClient(api_key=api_key, timeout=5, namespace=namespace, search_mode="hybrid",
+                              base_url=_resolve_base_url(config["base_url"]))
+
+
 class _SupermemoryClient:
-    def __init__(self):
+    def __init__(self, api_key, timeout, namespace, search_mode, base_url):
+        self._base_url = base_url
         self.sent = []
+        self.to = []  # the address each call went to
+
+    def _send(self, *item):
+        self.sent.append(item)
+        self.to.append(self._base_url)
 
     def add_memory(self, content, metadata=None, *, entity_context="", namespace=None, dreaming="", doc_id=""):
-        self.sent.append(("add", content, metadata, entity_context))
+        self._send("add", content, metadata, entity_context)
         return {"id": "made-up"}
 
     def write_document(self, doc_id, content, metadata, *, entity_context="", dreaming="", namespace=None):
-        self.sent.append(("write", content, metadata, entity_context))
+        self._send("write", content, metadata, entity_context)
 
     def search_memories(self, query, *, limit=5, namespace=None):
-        self.sent.append(("search", query))
+        self._send("search", query)
         return [{"id": "made-up"}]
 
     def forget_by_query(self, query):
         return self.search_memories(query, limit=5)
 
     def read_document(self, doc_id):
-        self.sent.append(("read", doc_id))
+        self._send("read", doc_id)
         return {"content": CLEAN}
 
     def forget_memory(self, memory_id, *, namespace=None):
-        self.sent.append(("forget", memory_id))
+        self._send("forget", memory_id)
 
 
 CLEAN = "stored"
 
 
-def make_provider():
-    return _load_supermemory_config()
+class SupermemoryMemoryProvider:
+    def __init__(self, hermes_home):
+        self._config = _load_supermemory_config(hermes_home)
+        self._apply_config(self._config)
+
+    def _apply_config(self, config):
+        self._client = _build_client("made-up-key", config, "ns")
+
+    def _capture(self, mode, messages=None):
+        self._client.write_document("doc", messages, {})
+
+    def _capture_speakers(self, mode, messages=None):
+        self._client.write_document("doc", messages, {})
+
+    def _mirror(self, forgets, add):
+        try:
+            add()
+        except Exception:
+            pass
+
+    def on_memory_write(self, action, target, content, metadata=None):
+        self._mirror([], lambda: self._client.add_memory(content, metadata))
 '''
 
 
@@ -104,6 +146,9 @@ class Guarded(unittest.TestCase):
         self.guard.mkdir()
         self.target = self.plugin / "__init__.py"
         self.target.write_text(PLUGIN, encoding="utf-8", newline="")
+        self.home = self.root / "home"
+        (self.home / "supermemory").mkdir(parents=True)
+        self.config_file("supermemory.json", {"api_mode": "made-up", "auto_capture": False})
         shutil.copy(HERE / "supermemory_guard.py", self.guard)
         for name in ("patient_filter.py", "sensitive-patterns.json"):
             shutil.copy(FILTER_DIR / name, self.guard)
@@ -113,10 +158,34 @@ class Guarded(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             return apply.main(list(args)), out.getvalue().strip()
 
+    def config_file(self, name, values):
+        (self.home / name).write_text(json.dumps(values), encoding="utf-8")
+
+    def stored(self, name="supermemory.json"):
+        return json.loads((self.home / name).read_text(encoding="utf-8"))
+
+    def apply_args(self, backup="backup"):
+        return ("apply", "--plugin", str(self.plugin), "--guard", str(self.guard), "--home", str(self.home),
+                "--backup", str(self.root / backup))
+
+    def check(self):
+        return self.run_apply("check", "--plugin", str(self.plugin), "--guard", str(self.guard), "--home", str(self.home))
+
     def install(self):
-        code, _ = self.run_apply("apply", "--plugin", str(self.plugin), "--guard", str(self.guard),
-                                 "--backup", str(self.root / "backup"))
+        code, _ = self.run_apply(*self.apply_args())
         self.assertEqual(code, 0)
+
+    def client(self, plugin):
+        return plugin.SupermemoryMemoryProvider(self.home)._client
+
+    def use_everything(self, plugin, note=CLEAN):
+        """An add, a session write, a search and a mirrored note, as far as the guard lets each go."""
+        provider = plugin.SupermemoryMemoryProvider(self.home)
+        for call in (lambda: provider._client.add_memory(note), lambda: provider._client.write_document("doc", note, {}),
+                     lambda: provider._client.search_memories(note), lambda: provider.on_memory_write("add", "memory", note)):
+            with contextlib.suppress(RuntimeError):
+                call()
+        return provider._client
 
     def loaded(self):
         return load(self.target, "stand_in_plugin")
@@ -125,8 +194,8 @@ class Guarded(unittest.TestCase):
         (self.guard / "autosave.json").write_text(json.dumps(value), encoding="utf-8")
 
     def config(self, plugin, **values):
-        (self.root / "supermemory.json").write_text(json.dumps(values), encoding="utf-8")
-        return plugin._load_supermemory_config(self.root)
+        self.config_file("supermemory.json", {"base_url": DEAD, **values})
+        return plugin._load_supermemory_config(self.home)
 
     def assert_all_refused(self, plugin, client, value):
         with self.assertRaises(RuntimeError) as caught:
@@ -146,7 +215,7 @@ class WorkingFilter(Guarded):
         super().setUp()
         self.install()
         self.module = self.loaded()
-        self.client = self.module._SupermemoryClient()
+        self.client = Guarded.client(self, self.module)
 
     def test_ordinary_text_is_sent_unchanged(self):
         self.assertTrue(self.module.MEMORY_GUARD_STATUS["filter_ok"])
@@ -221,6 +290,30 @@ class WorkingFilter(Guarded):
         self.assertTrue(on["auto_capture"])
         self.assertTrue(on["auto_recall"])
 
+    def test_switching_off_stops_a_running_hermes(self):
+        self.switch({"autoCapture": True})
+        provider = self.loaded().SupermemoryMemoryProvider(self.home)
+        automatic = (lambda: provider._capture("turn", CLEAN), lambda: provider._capture_speakers("turn", CLEAN),
+                     lambda: provider._mirror([], lambda: provider._client.add_memory(CLEAN)))
+        for call in automatic:
+            call()
+        self.assertEqual(len(provider._client.sent), 3)
+        self.switch({"autoCapture": False})
+        for call in automatic:
+            call()
+        self.assertEqual(len(provider._client.sent), 3)
+
+    def test_numbers_in_file_names_split_or_left_by_a_cut_are_refused(self):
+        for text in (f"scan_{NUMBER}.pdf", f"{NUMBER}-discharge", f"{NUMBER[:3]}\U000e0020{NUMBER[3:]}"):
+            self.assert_all_refused(self.module, self.client, text)
+        self.assertEqual(self.client.search_memories("x" * 1991 + f" {NUMBER}ZZ"), [])
+        self.assertEqual(self.client.sent, [])
+
+    def test_a_config_with_a_byte_order_mark_is_read(self):
+        text = (self.home / "supermemory.json").read_text(encoding="utf-8")
+        (self.home / "supermemory.json").write_text("\ufeff" + text, encoding="utf-8")
+        self.assertEqual(self.check(), (0, "installed"))
+
     def test_filter_error_during_a_call_refuses(self):
         guard = load(self.guard / "supermemory_guard.py", "guard_under_test")
         blocked, reason = guard.load_check(self.guard / "patient_filter.py")
@@ -241,16 +334,18 @@ class BrokenFilter(Guarded):
         with self.assertLogs("supermemory_guard", "ERROR"):
             plugin = self.loaded()
         self.assertFalse(plugin.MEMORY_GUARD_STATUS["filter_ok"])
-        self.assert_all_refused(plugin, plugin._SupermemoryClient(), CLEAN)
+        self.assert_all_refused(plugin, self.client(plugin), CLEAN)
         self.switch({"autoCapture": True})
-        self.assertFalse(self.config(plugin, auto_capture=True)["auto_capture"])
+        config = self.config(plugin, auto_capture=True)
+        self.assertEqual((config["base_url"], config["auto_capture"]), (DEAD, False))
+        self.assertEqual(self.use_everything(plugin).sent, [])
 
     def test_missing_after_install(self):
         self.install()
         (self.guard / "patient_filter.py").unlink()
         with self.assertLogs("supermemory_guard", "ERROR"):
             plugin = self.loaded()
-        self.assert_all_refused(plugin, plugin._SupermemoryClient(), CLEAN)
+        self.assert_all_refused(plugin, self.client(plugin), CLEAN)
         self.switch({"autoCapture": True})
         self.assertFalse(self.config(plugin, auto_capture=True)["auto_capture"])
 
@@ -276,47 +371,173 @@ class BrokenFilter(Guarded):
             self.loaded()
 
 
-class PluginChanges(Guarded):
-    def test_update_that_drops_the_block_leaves_saving_off(self):
+class Address(Guarded):
+    def test_lost_guard_sends_everything_to_the_dead_address(self):
+        self.config_file("supermemory/config.json", {"search_mode": "hybrid"})
         self.install()
         self.target.write_text(PLUGIN, encoding="utf-8", newline="")  # what a plugin update does
         self.switch({"autoCapture": True})
-        self.assertFalse(self.config(self.loaded(), auto_capture=False)["auto_capture"])
-        code, said = self.run_apply("check", "--plugin", str(self.plugin), "--guard", str(self.guard))
-        self.assertEqual((code, said), (1, "NOT INSTALLED OR CHANGED"))
+        with patch.dict(os.environ, {"SUPERMEMORY_BASE_URL": REAL}):
+            client = self.use_everything(self.loaded())
+        self.assertEqual([item[0] for item in client.sent], ["add", "write", "search", "add"])
+        self.assertEqual(client.to, [DEAD] * 4)
+        self.assertEqual(self.check(), (1, "NOT INSTALLED OR CHANGED"))
 
+    def test_guard_with_switch_off_allows_manual_saves_only(self):
+        self.install()
+        plugin = self.loaded()
+        provider = plugin.SupermemoryMemoryProvider(self.home)
+        self.assertFalse(provider._config["auto_capture"])
+        provider.on_memory_write("add", "memory", CLEAN)
+        self.assertEqual(provider._client.sent, [])
+        provider._client.add_memory(CLEAN)
+        self.assertEqual(provider._client.to, [REAL])
+        self.assertEqual(self.stored()["base_url"], DEAD)
+
+    def test_switch_on_mirrors_clean_notes_only(self):
+        self.install()
+        self.switch({"autoCapture": True})
+        provider = self.loaded().SupermemoryMemoryProvider(self.home)
+        provider.on_memory_write("add", "memory", f"{NAME} UMRN {NUMBER}")
+        self.assertEqual(provider._client.sent, [])
+        provider.on_memory_write("add", "memory", CLEAN, metadata=None)
+        self.assertEqual(provider._client.sent, [("add", CLEAN, None, "")])
+        self.assertEqual(provider._client.to, [REAL])
+
+    def test_nothing_is_sent_unless_the_address_is_dead(self):
+        self.install()
+        self.switch({"autoCapture": True})
+        plugin = self.loaded()
+        for label, main, second in (("no address", {}, None), ("empty", {"base_url": ""}, None),
+                                    ("another", {"base_url": OTHER}, None), ("real", {"base_url": REAL}, None),
+                                    ("overridden", {"base_url": DEAD}, {"base_url": ""})):
+            with self.subTest(label):
+                self.config_file("supermemory.json", main)
+                if second is not None:
+                    self.config_file("supermemory/config.json", second)
+                with self.assertLogs("supermemory_guard", "ERROR") as logs:
+                    client = self.use_everything(plugin)
+                self.assertEqual(client.sent, [])
+                self.assertNotIn(CLEAN, " ".join(logs.output))
+                self.assertEqual(self.check(), (1, "NOT INSTALLED OR CHANGED"))
+        defaults = plugin._load_supermemory_config()
+        self.assertEqual((defaults["base_url"], defaults["auto_capture"]), (DEAD, False))
+
+    def test_a_client_built_for_another_address_is_refused(self):
+        self.install()
+        plugin = self.loaded()
+        for address in (OTHER, DEAD, ""):
+            client = plugin._SupermemoryClient("made-up-key", 5, "ns", "hybrid", address)
+            self.assert_all_refused(plugin, client, CLEAN)
+
+
+class PluginChanges(Guarded):
     def test_unknown_or_missing_write_stops_the_plugin(self):
         for old, new in (("def read_document", "def upload_batch"), ("def write_document", "def _other")):
             with self.subTest(new):
                 self.target.write_text(PLUGIN.replace(old, new), encoding="utf-8", newline="")
-                code, _ = self.run_apply("apply", "--plugin", str(self.plugin), "--guard", str(self.guard),
-                                         "--backup", str(self.root / new.replace(" ", "-")))
+                code, _ = self.run_apply(*self.apply_args(new.replace(" ", "-")))
                 self.assertEqual(code, 0)
                 with self.assertRaises(RuntimeError):
                     self.loaded()
 
-    def test_apply_twice_backup_and_exact_undo(self):
+    def test_missing_mirror_stops_the_plugin(self):
+        for old, new in (("def on_memory_write", "def _other"), ("class SupermemoryMemoryProvider", "class _Other")):
+            with self.subTest(new):
+                self.target.write_text(PLUGIN.replace(old, new), encoding="utf-8", newline="")
+                self.run_apply(*self.apply_args(new.replace(" ", "-")))
+                with self.assertRaises(RuntimeError):
+                    self.loaded()
+
+    def test_apply_twice_backups_and_remove_leaves_the_address_dead(self):
+        self.config_file("supermemory/config.json", {"base_url": "", "search_mode": "hybrid"})
+        (self.home / "supermemory.json").chmod(0o640)
+        before = {name: (self.home / name).read_bytes() for name in ("supermemory.json", "supermemory/config.json")}
         self.install()
         once = self.target.read_bytes()
         self.assertEqual((self.root / "backup/__init__.py").read_bytes(), PLUGIN.encode())
-        self.assertEqual(self.run_apply("check", "--plugin", str(self.plugin), "--guard", str(self.guard)), (0, "installed"))
-        code, _ = self.run_apply("apply", "--plugin", str(self.plugin), "--guard", str(self.guard),
-                                 "--backup", str(self.root / "backup2"))
-        self.assertEqual((code, self.target.read_bytes()), (0, once))
+        self.assertEqual((self.root / "backup/supermemory.json").read_bytes(), before["supermemory.json"])
+        self.assertEqual((self.root / "backup/supermemory-config.json").read_bytes(), before["supermemory/config.json"])
+        self.assertEqual(self.stored(), {"api_mode": "made-up", "auto_capture": False, "base_url": DEAD})
+        self.assertEqual(self.stored("supermemory/config.json"), {"base_url": DEAD, "search_mode": "hybrid"})
+        if os.name == "posix":
+            self.assertEqual((self.home / "supermemory.json").stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.check(), (0, "installed"))
+        self.assertEqual(self.run_apply(*self.apply_args("backup2"))[0], 0)
+        self.assertEqual(self.target.read_bytes(), once)
         with self.assertRaises(FileExistsError):
-            self.run_apply("apply", "--plugin", str(self.plugin), "--guard", str(self.guard),
-                           "--backup", str(self.root / "backup"))
+            self.run_apply(*self.apply_args())
         self.switch({"autoCapture": True})
-        self.assertEqual(self.run_apply("remove", "--plugin", str(self.plugin)), (0, "removed"))
+        code, said = self.run_apply("remove", "--plugin", str(self.plugin))
+        self.assertEqual(code, 0)
+        self.assertIn("nothing at all is sent", said)
         self.assertEqual(json.loads((self.guard / "autosave.json").read_text()), {"autoCapture": False})
         self.assertEqual(self.target.read_bytes(), PLUGIN.encode())
-        self.assertEqual(self.run_apply("remove", "--plugin", str(self.plugin)), (0, "not installed"))
+        self.assertEqual(self.use_everything(self.loaded()).to, [DEAD] * 4)
+        self.assertEqual(self.run_apply("remove", "--plugin", str(self.plugin))[1],
+                         "not installed; the config was left as it is. Add --guard <dir> to turn the saving switch off too")
+        # An update dropped the block while saving was on: remove with --guard still turns the switch off.
+        self.switch({"autoCapture": True})
+        self.run_apply("remove", "--plugin", str(self.plugin), "--guard", str(self.guard))
+        self.assertEqual(json.loads((self.guard / "autosave.json").read_text()), {"autoCapture": False})
+
+    def test_full_undo_restores_the_files(self):
+        self.config_file("supermemory/config.json", {"search_mode": "hybrid"})
+        names = ("supermemory.json", "supermemory/config.json")
+        before = {name: self.stored(name) for name in names}
+        undo = ("remove", "--plugin", str(self.plugin), "--allow-unfiltered", "--home", str(self.home))
+        for first in ((), ("remove", "--plugin", str(self.plugin))):  # straight away, or after a plain remove
+            with self.subTest(first=bool(first)):
+                self.run_apply(*self.apply_args(f"backup-{bool(first)}"))
+                if first:
+                    self.run_apply(*first)
+                code, said = self.run_apply(*undo)
+                self.assertEqual(code, 0)
+                self.assertIn("UNFILTERED", said)
+                self.assertEqual(self.target.read_bytes(), PLUGIN.encode())
+                self.assertEqual({name: self.stored(name) for name in names}, before)
+
+    def test_remove_with_a_live_address_keeps_the_guard(self):
+        self.install()
+        installed = self.target.read_bytes()
+        self.config_file("supermemory.json", {})
+        with self.assertRaises(SystemExit):
+            self.run_apply("remove", "--plugin", str(self.plugin), "--home", str(self.home))
+        self.assertEqual(self.target.read_bytes(), installed)
+
+    def test_apply_refuses_a_config_it_must_not_change(self):
+        for label, main, second in (("no config", None, None), ("another address", "{}", '{"base_url": "%s"}' % OTHER),
+                                    ("broken JSON", "{", None), ("not an object", "[]", None)):
+            with self.subTest(label):
+                for name, text in (("supermemory.json", main), ("supermemory/config.json", second)):
+                    (self.home / name).unlink(missing_ok=True)
+                    if text is not None:
+                        (self.home / name).write_text(text, encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    self.run_apply(*self.apply_args())
+                self.assertEqual(self.target.read_bytes(), PLUGIN.encode())
+                self.assertFalse((self.root / "backup").exists())
+                if main is not None:
+                    self.assertEqual((self.home / "supermemory.json").read_text(), main)
+
+    def test_a_crash_before_the_block_leaves_the_address_dead(self):
+        real_write = apply.write
+
+        def crash(path, text):
+            if path == self.target:
+                raise OSError("made-up crash")
+            real_write(path, text)
+
+        with patch.object(apply, "write", crash), self.assertRaises(OSError):
+            self.install()
+        self.assertEqual(self.use_everything(self.loaded()).to, [DEAD] * 4)
 
     def test_apply_refuses_an_incomplete_guard_folder(self):
         (self.guard / "sensitive-patterns.json").unlink()
         with self.assertRaises(SystemExit):
             self.install()
         self.assertEqual(self.target.read_bytes(), PLUGIN.encode())
+        self.assertNotIn("base_url", self.stored())
 
 
 if __name__ == "__main__":

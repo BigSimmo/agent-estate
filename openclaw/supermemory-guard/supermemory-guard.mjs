@@ -12,9 +12,12 @@
 //     with nested JSON opened up;
 //   - if the filter is missing, broken, on its built-in fallback patterns, or too old to pass the self-test, no text is
 //     sent;
-//   - automatic saving is on only when the filter passed its self-test AND autosave.json here says {"autoCapture": true}.
-//     The plugin's own autoCapture stays false in the OpenClaw config, so an update that drops the block leaves it off.
-//     `apply.mjs remove` turns autosave.json off as well.
+//   - automatic saving is on only when the filter passed its self-test AND autosave.json here says {"autoCapture": true};
+//     `apply.mjs remove` turns autosave.json off as well;
+//   - the plugin's own `baseUrl` setting in the OpenClaw config is DEAD_URL, an address where nothing listens. Only this
+//     guard swaps in the real one, and only with a working filter. An update that drops the block therefore sends
+//     nothing anywhere. Without that setting the guard sends nothing either;
+//   - the plugin's `debug` setting is forced off, because some of its commands log text before the guard sees it.
 // Health probes ("reply with OK") are not saved. No message or error here holds any of the text it checked.
 //
 // Loaded with require(), so no top-level await in this file.
@@ -23,15 +26,18 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = 2;
+export const VERSION = 3;
+export const DEAD_URL = 'http://127.0.0.1:9';
+export const REAL_URL = 'https://api.supermemory.ai';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WRITE_NAME_RE = /^(?:add|batch|create|import|ingest|patch|post|put|remember|save|send|store|update|upload|write)/i;
 const KNOWN_WRITES = new Set(['addMemory']);
 
 // Characters nobody sees. The plugin or the server may drop them, which would join up text that looked harmless here.
-const INVISIBLE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\xAD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF]/g;
-// A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
-const UMRN_RE = /(?<![\w-])[A-Z]\d{7}(?![\w-])/;
+const INVISIBLE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\xAD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF\u{E0000}-\u{E0FFF}]/gu;
+// A hospital number by itself: a UMRN (capital letter and seven digits, also inside a file name, but not the start of a
+// UUID), or any number labelled as one.
+const UMRN_RE = /(?<![A-Za-z0-9])[A-Z]\d{7}(?![A-Za-z0-9])(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/;
 const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_[(-]|no\b|num\b|number|value|is\b|\.)*[A-Za-z]?(?:[ -]?\d){6,9}(?![\dA-Za-z])/i;
 
 const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
@@ -154,7 +160,7 @@ export function isProbeTurn(messages) {
 }
 
 /**
- * Wrap the plugin in place. Returns the replacements for its parseConfig and buildCaptureHandler.
+ * Wrap the plugin in place. Returns the replacements for its client class, parseConfig and buildCaptureHandler.
  * Throws when the plugin is not the shape we know, which stops the plugin from loading.
  */
 export function installGuard({ Client, parseConfig, buildCaptureHandler, folder = HERE, warn = (m) => console.warn(m) }) {
@@ -169,34 +175,37 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
 
   const { blocked, reason } = loadCheck(folder);
   if (!blocked) warn(`supermemory guard: ${reason}; nothing will be sent and automatic saving is off`);
-  const refuse = (args) => (!blocked ? reason : blocked(args) ? 'the patient filter stopped this text' : '');
+  const builtWith = new WeakMap(); // client -> the address it was built with
+  const closed = (client) => (!blocked ? reason : builtWith.get(client) === REAL_URL ? '' : 'the client was not built with the Supermemory address');
+  const refuse = (client, args) => closed(client) || (blocked(args) ? 'the patient filter stopped this text' : '');
   const { addMemory, search, getProfile } = proto;
   // Everything else the client can do. Its own debug log would hold the text, so this runs first.
   for (const name of Object.getOwnPropertyNames(proto)) {
     const call = Object.getOwnPropertyDescriptor(proto, name).value;
-    if (['constructor', 'addMemory', 'search', 'getProfile'].includes(name) || typeof call !== 'function') continue;
+    // getContainerTag only reads a setting back.
+    if (['constructor', 'addMemory', 'search', 'getProfile', 'getContainerTag'].includes(name) || typeof call !== 'function') continue;
     proto[name] = function guardedCall(...args) {
-      const why = hasText(args) ? refuse(args) : '';
+      const why = hasText(args) ? refuse(this, args) : closed(this);
       if (why) throw new Error(`Not sent: ${why}`);
       return call.apply(this, args);
     };
   }
 
   proto.addMemory = async function guardedAddMemory(...args) {
-    const why = refuse(args);
+    const why = refuse(this, args);
     if (why) throw new Error(`Not saved: ${why}`);
     return addMemory.apply(this, args);
   };
   proto.search = async function guardedSearch(...args) {
-    const why = refuse(args);
+    const why = refuse(this, args);
     if (why) { warn(`supermemory guard: search not sent: ${why}`); return []; }
     return search.apply(this, args);
   };
   // The older API sends the query with the profile request, so a refused query is left out; the profile itself still loads.
   proto.getProfile = async function guardedGetProfile(query, ...rest) {
-    const tagWhy = hasText(rest) ? refuse(rest) : '';
+    const tagWhy = hasText(rest) ? refuse(this, rest) : closed(this);
     if (tagWhy) throw new Error(`Not sent: ${tagWhy}`);
-    const why = query ? refuse([query]) : '';
+    const why = query ? refuse(this, [query]) : '';
     if (why) warn(`supermemory guard: search not sent: ${why}`);
     return getProfile.call(this, why ? undefined : query, ...rest);
   };
@@ -204,7 +213,17 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
 
   return {
     status: { version: VERSION, filterOk: Boolean(blocked), reason },
-    parseConfig: (...args) => ({ ...parseConfig(...args), autoCapture: Boolean(blocked) && autosaveOn(folder) }),
+    Client: class extends Client {
+      constructor(...args) { super(...args); builtWith.set(this, args[2]); }
+    },
+    parseConfig: (raw, ...rest) => {
+      const armed = raw?.baseUrl === DEAD_URL;
+      if (blocked && !armed) warn(`supermemory guard: set the plugin's baseUrl to ${DEAD_URL}; nothing will be sent until then`);
+      const open = Boolean(blocked) && armed;
+      // The real address goes in before parsing, so the plugin picks its API version from it and not from the dead one.
+      const cfg = parseConfig(open ? { ...raw, baseUrl: REAL_URL } : raw, ...rest);
+      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && autosaveOn(folder), debug: false };
+    },
     buildCaptureHandler: (...args) => {
       const handler = buildCaptureHandler(...args);
       return async (event, ctx) => (isProbeTurn(event?.messages) ? undefined : handler(event, ctx));
