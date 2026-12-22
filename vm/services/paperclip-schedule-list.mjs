@@ -136,7 +136,9 @@ export function collect({ run = systemctl, root = '/', previous = new Map(), now
   source(CRON_SOURCES[0], () => crontabs([[at('etc/crontab'), 'crontab'],
     ...names(at('etc/cron.d')).filter((n) => CRON_FILE.test(n)).map((n) => [at(`etc/cron.d/${n}`), n])], true));
   source(CRON_SOURCES[1], () => crontabs(names(at('var/spool/cron/crontabs')).filter((n) => !n.startsWith('tmp.') && !n.startsWith('.'))
-    .map((n) => [at(`var/spool/cron/crontabs/${n}`), n]), false));
+    
+    // Ids are copied into a public register, so only root is named.
+    .map((n) => [at(`var/spool/cron/crontabs/${n}`), n === 'root' ? n : `user-x${hash(n)}`]), false));
   source(CRON_SOURCES[2], () => ({ jobs: FOLDERS.flatMap((period) => names(at(`etc/cron.${period}`))
     .filter((n) => CRON_FILE.test(n) && fs.statSync(at(`etc/cron.${period}/${n}`)).mode & 0o111)
     .map((n) => row(`server-cron-${period}-${part(n)}`, `${n} (cron.${period})`, `@${period}`))) }));

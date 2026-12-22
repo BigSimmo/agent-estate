@@ -70,7 +70,8 @@ test('lists timers and cron jobs without arguments, paths, settings or addresses
   assert.equal(read.jobs.filter((j) => /^server-timer-x[0-9a-f]{8}$/.test(j.id)).length, 1);
   assert.equal(read.jobs.filter((j) => /^server-cron-twice-[0-9a-f]{8}(-2)?$/.test(j.id)).length, 2);
   assert.ok(read.jobs.some((j) => /^server-cron-crontab-[0-9a-f]{8}$/.test(j.id)));
-  assert.ok(read.jobs.some((j) => /^server-cron-worker-[0-9a-f]{8}$/.test(j.id)));
+  assert.ok(read.jobs.some((j) => /^server-cron-user-x[0-9a-f]{8}-[0-9a-f]{8}$/.test(j.id)));
+  assert.doesNotMatch(JSON.stringify(read.jobs), /worker/, 'account names stay out of ids and names');
   assert.ok(by.has('server-cron-daily-tidy'));
   assert.ok(!by.has('server-cron-daily-notes'));
 });
@@ -81,7 +82,7 @@ test('a source that fails is marked and the others are still listed, with no err
   put('etc/cron.d/odd', 'nonsense SECRETVALUE\n');
   const payload = collect({ run: () => { throw new Error('SECRETVALUE'); }, root, nowMs: NOW });
   assert.deepEqual(payload.sources.map((s) => s.problem), ['unreadable', 'some lines not understood', 'unreadable', null]);
-  assert.ok(payload.jobs.some((j) => j.id.startsWith('server-cron-worker-')));
+  assert.ok(payload.jobs.some((j) => j.id.startsWith('server-cron-user-x')));
   assert.ok(!JSON.stringify(payload).includes('SECRETVALUE'));
 });
 
