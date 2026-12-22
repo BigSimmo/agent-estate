@@ -6,6 +6,7 @@ Puts the shared patient filter in front of everything the OpenClaw Supermemory p
 - Text is checked as written, with invisible characters taken out (the plugin drops some before sending), and with JSON inside JSON opened up. Metadata names, tags, ids and the other client calls are checked too.
 - A hospital number is refused even with no name beside it. Each turn is saved into one session, so the name may be there from an earlier turn.
 - A missing, broken, fallback-only or outdated filter means nothing is sent. The self-test includes a Medicare number held in JSON, so a filter from before ai-rules PR 796 is refused.
+- Text with a Health WA mail address in it is refused. Once a session has used the Outlook tools, the Josh Mail connector or patient lookup, nothing from it is saved and its memory tools are refused, until a new session. After a gateway restart this rests on the tool calls still in the chat, so a chat that was also compacted can be saved again.
 - Health probes ("reply with OK", "GATE check") are not saved. Both the question and the reply must look like a probe, so "remember this" answered with "OK" is still saved.
 - The filter only knows what the shared filter knows. A name on its own, or clinical wording with no number, passes, and so does a password with no label.
 

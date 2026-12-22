@@ -126,6 +126,7 @@ test('flagged text is never sent', async (t) => {
     'labelled number in brackets': `MRN (${NUMBER.slice(1)})`,
     'hospital number in a file name': `scan_${NUMBER}.pdf`,
     'hospital number split by a tag character': `Number is ${NUMBER.slice(0, 3)}\u{E0020}${NUMBER.slice(3)}`,
+    'Health WA address': `Reply to ${['made.up', 'health.wa.gov.au'].join('@')}`,
     'labelled hospital number with no name': `MRN ${NUMBER.slice(1)}`,
   })) {
     await t.test(label, async (t2) => {
@@ -215,6 +216,23 @@ test('without the dead address in the setting nothing is sent', async (t) => {
     await assertNothingSent(p);
     assert.ok(p.warnings.some((w) => w.includes(DEAD_URL)));
   }
+});
+
+test('a session that used work mail or patient tools is not saved', async (t) => {
+  for (const [label, tool] of Object.entries({
+    'tool call block': { role: 'assistant', content: [{ type: 'toolCall', name: 'josh-mail__mail_search', arguments: {} }] },
+    'tool result': { role: 'toolResult', toolName: 'mcp_josh_mail_mail_read', content: [{ type: 'text', text: CLEAN }] },
+    'local Outlook': { role: 'assistant', content: [{ type: 'tool_use', name: 'outlook-local__outlook_read', input: {} }] },
+  })) {
+    await t.test(label, async (t2) => {
+      const p = await load(setUp(), t2);
+      await p.onEnd({ messages: [tool, ...turn(CLEAN, 'Noted.').messages] });
+      assert.deepEqual(p.sent, []);
+    });
+  }
+  const p = await load(setUp(), t);
+  await p.onEnd({ messages: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'gmail__search', arguments: {} }] }, ...turn('Please check why mail_search is slow.', 'Noted.').messages] });
+  assert.equal(p.sent.length, 1);
 });
 
 test('debug is forced off', async (t) => {
@@ -335,7 +353,7 @@ async function useReal(paths, t, config) {
     registerCli() {}, registerService() {}, registerMemoryCapability() {},
   };
   (await import(pathToFileURL(paths.target).href)).default.register(api);
-  const ctx = { trigger: 'user', messageProvider: 'made-up' };
+  const ctx = { trigger: 'user', messageProvider: 'made-up', sessionId: 'made-up-1' };
   const each = [
     () => tools['supermemory-save'].execute('1', { text: CLEAN }),
     () => tools['supermemory-search'].execute('2', { query: CLEAN }),
@@ -347,7 +365,7 @@ async function useReal(paths, t, config) {
     async () => hooks.agent_end?.({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, ctx),
   ];
   for (const call of each) await call().catch(() => {});
-  return { urls, hooks, logged };
+  return { urls, hooks, logged, ctx };
 }
 
 test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not set' }, async (t) => {
@@ -357,6 +375,20 @@ test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not se
     writeFileSync(paths.target, plugin);
     const { urls } = await useReal(paths, t2, { baseUrl: DEAD_URL });
     assert.ok(urls.length >= 8 && urls.every((url) => url.startsWith(`${DEAD_URL}/`)), urls.join(' '));
+  });
+  await t.test('guard in place: after a mail tool, that session saves nothing and its memory tools are refused', async (t2) => {
+    const { urls, hooks, ctx } = await useReal(setUp({ plugin }), t2, { baseUrl: DEAD_URL });
+    const other = { ...ctx, sessionId: 'made-up-2' };
+    const save = { toolName: 'supermemory_store', params: {} };
+    assert.equal(hooks.before_tool_call(save, ctx), undefined);
+    assert.equal(hooks.before_tool_call({ toolName: 'josh-mail__mail_search', params: {} }, ctx), undefined);
+    assert.equal(hooks.before_tool_call(save, ctx).block, true);
+    assert.equal(hooks.before_tool_call(save, other), undefined);
+    urls.length = 0;
+    await hooks.agent_end({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, ctx);
+    assert.deepEqual(urls, []);
+    await hooks.agent_end({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, other);
+    assert.equal(urls.length, 1);
   });
   await t.test('guard in place: the real address and current API, capture off', async (t2) => {
     const { urls, hooks } = await useReal(setUp({ plugin, autosave: { autoCapture: false } }), t2, { baseUrl: DEAD_URL });

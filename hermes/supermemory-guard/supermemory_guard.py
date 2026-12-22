@@ -8,6 +8,9 @@
 - a search that the filter flags is not sent and finds nothing;
 - a call that holds a hospital number is refused even with no name in it. Each save joins one session, so the name may
   already be there from an earlier turn, or sit too far away for the filter to pair them;
+- text with a Health WA mail address in it is refused;
+- the plugin keeps a session out of memory once it used a patient mail tool. Its own list misses the Josh Mail connector,
+  so the guard's longer list takes its place;
 - every other client call (read, forget, profile) is checked too, because an agent chooses its ids and tags;
 - text is checked as written, with invisible characters taken out, and with nested JSON opened up;
 - if the filter is missing, broken, running on its built-in fallback patterns, or too old to pass the self-test,
@@ -62,6 +65,13 @@ _HOSPITAL_NUMBER_RE = re.compile(
     r"[A-Za-z]?(?:[ -]?[0-9]){6,9}(?![0-9A-Za-z])"
 )
 
+# A Health WA mail address: the text came from, or is about, work mail.
+_WORK_ADDRESS_RE = re.compile(r"@(?:[\w-]+\.)*health\.wa\.gov\.au", re.I)
+# Tools that read Health WA mail or patient records: the local Outlook tools and the Josh Mail connector, by any prefix.
+# mail_notifications only switches alerts, and the plugin leaves it out too.
+_PATIENT_TOOL_RE = re.compile(
+    r"^(?!(?:.*_)?mail_notifications$).*(?:outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?<![a-z])mail[_-]|documents_search)", re.I)
+
 
 def _visible(text: str) -> str:
     return unicodedata.normalize("NFKC", _INVISIBLE_RE.sub("", text))
@@ -114,7 +124,7 @@ def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
         if (view, texts) in seen:
             continue
         seen.append((view, texts))
-        if blocked(view) or any(_HOSPITAL_NUMBER_RE.search(text) for text in texts):
+        if blocked(view) or any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts):
             return True
         if any(blocked(key) for key in _keys(view)):
             return True
@@ -214,6 +224,10 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     for name in _AUTOMATIC:
         if not callable(getattr(provider, name, None)):
             raise RuntimeError(f"Supermemory provider has no {name}")
+
+    if not isinstance(plugin.get("_PATIENT_TOOL_RE"), re.Pattern) or not callable(plugin.get("_uses_patient_tools")):
+        raise RuntimeError("Supermemory plugin no longer keeps patient mail sessions out of memory")
+    plugin["_PATIENT_TOOL_RE"] = _PATIENT_TOOL_RE
 
     blocked, reason = load_check(Path(filter_path))
     if blocked is None:

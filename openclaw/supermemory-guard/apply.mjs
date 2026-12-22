@@ -28,11 +28,12 @@ ${START}
   const folder = ${JSON.stringify(guard)};
   const load = process.getBuiltinModule("node:module").createRequire(folder + "/");
   const guarded = load(folder + "/supermemory-guard.mjs").installGuard({
-    Client: SupermemoryClient, parseConfig, buildCaptureHandler, folder
+    Client: SupermemoryClient, parseConfig, buildCaptureHandler, register: index_default.register, folder
   });
   SupermemoryClient = guarded.Client;
   parseConfig = guarded.parseConfig;
   buildCaptureHandler = guarded.buildCaptureHandler;
+  index_default.register = guarded.register;
 }
 ${END}
 `;

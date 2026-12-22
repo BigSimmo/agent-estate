@@ -35,6 +35,13 @@ PLUGIN = '''\
 from pathlib import Path
 import json
 import os
+import re
+
+_PATIENT_TOOL_RE = re.compile("outlook_")
+
+
+def _uses_patient_tools(message):
+    return bool(_PATIENT_TOOL_RE.search(message.get("name", "")))
 
 
 def _as_bool(value, default):
@@ -309,6 +316,17 @@ class WorkingFilter(Guarded):
         self.assertEqual(self.client.search_memories("x" * 1991 + f" {NUMBER}ZZ"), [])
         self.assertEqual(self.client.sent, [])
 
+    def test_a_health_wa_address_is_refused(self):
+        self.assert_all_refused(self.module, self.client, "Reply to " + "made.up@" + "health.wa.gov.au")
+
+    def test_every_mail_tool_marks_the_session_as_patient_mail(self):
+        used = self.module._uses_patient_tools
+        for name in ("mcp_josh_mail_mail_search", "mcp__Josh-Mail__mail_read", "mail_thread", "outlook_read", "patient_lookup",
+                     "mcp_outlook_local_documents_search"):
+            self.assertTrue(used({"name": name}), name)
+        for name in ("mail_notifications", "mcp_outlook_mail_notifications", "gmail_search", "web_search", "supermemory-save"):
+            self.assertFalse(used({"name": name}), name)
+
     def test_a_config_with_a_byte_order_mark_is_read(self):
         text = (self.home / "supermemory.json").read_text(encoding="utf-8")
         (self.home / "supermemory.json").write_text("\ufeff" + text, encoding="utf-8")
@@ -440,6 +458,12 @@ class PluginChanges(Guarded):
                 self.assertEqual(code, 0)
                 with self.assertRaises(RuntimeError):
                     self.loaded()
+
+    def test_losing_the_patient_mail_rule_stops_the_plugin(self):
+        self.target.write_text(PLUGIN.replace("_PATIENT_TOOL_RE", "_GONE_RE"), encoding="utf-8", newline="")
+        self.install()
+        with self.assertRaises(RuntimeError):
+            self.loaded()
 
     def test_missing_mirror_stops_the_plugin(self):
         for old, new in (("def on_memory_write", "def _other"), ("class SupermemoryMemoryProvider", "class _Other")):

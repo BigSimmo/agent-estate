@@ -8,6 +8,7 @@ Puts the shared patient filter in front of everything the Hermes Supermemory plu
 - A missing, broken, fallback-only or outdated filter means nothing is sent. The self-test includes a Medicare number held in JSON, so a filter from before ai-rules PR 796 is refused.
 - Nothing is sent unless the plugin's config holds the dead address (below) and the guard can swap in `https://api.supermemory.ai`. The address is fixed: `SUPERMEMORY_BASE_URL` and any other value are not followed.
 - Session saves resend the whole session. Once one turn is flagged, that session is not saved again.
+- Text with a Health WA mail address in it is refused. A session that used the local Outlook tools, the Josh Mail connector or patient lookup is kept out of memory: the plugin does this, and the guard gives it the full list of tools. A plugin that no longer does it is not loaded.
 - The plugin's own checks (patient tools, `<private>`, secrets) still run first.
 - The filter only knows what the shared filter knows. A name on its own, or clinical wording with no number, passes, and so does a password with no label.
 

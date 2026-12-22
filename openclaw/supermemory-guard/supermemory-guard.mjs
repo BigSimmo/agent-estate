@@ -7,6 +7,8 @@
 //   - a search that the filter flags is not sent and finds nothing;
 //   - a call that holds a hospital number is refused even with no name in it. Each turn is saved into one session, so the
 //     name may already be there from an earlier turn, or sit too far away for the filter to pair them;
+//   - text with a Health WA mail address in it is refused;
+//   - once a session has used a Health WA mail or patient tool, none of it is saved and its memory tools are refused;
 //   - every other client call (profile, forget) is checked too, because an agent chooses its ids and tags;
 //   - text is checked as written, with invisible characters taken out (the plugin drops some of them before sending), and
 //     with nested JSON opened up;
@@ -39,6 +41,11 @@ const INVISIBLE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\xAD\u034F\u061C\u115F
 // UUID), or any number labelled as one.
 const UMRN_RE = /(?<![A-Za-z0-9])[A-Z]\d{7}(?![A-Za-z0-9])(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})/;
 const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_[(-]|no\b|num\b|number|value|is\b|\.)*[A-Za-z]?(?:[ -]?\d){6,9}(?![\dA-Za-z])/i;
+
+// A Health WA mail address: the text came from, or is about, work mail.
+const WORK_ADDRESS_RE = /@(?:[\w-]+\.)*health\.wa\.gov\.au/i;
+// Tools that read Health WA mail or patient records: the local Outlook tools and the Josh Mail connector, by any prefix.
+const PATIENT_TOOL_RE = /outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?:^|[^a-z])mail[_-]|documents_search/i;
 
 const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
 // The text as it reads once JSON held inside JSON, to any depth, is opened.
@@ -85,7 +92,7 @@ export function flagged(value, stopped) {
     if (seen.has(same)) continue;
     seen.add(same);
     if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
-    if (texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text))) return true;
+    if (texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
   }
   return false;
 }
@@ -159,13 +166,24 @@ export function isProbeTurn(messages) {
   return PROBE_REPLY_RE.test(reply) && PROBE_ASK_RE.test(ask) && !REMEMBER_RE.test(ask);
 }
 
+/** True when a message, or a block in it, is a call to a Health WA mail or patient tool, or its result. */
+export function usedPatientTool(value, depth = 0) {
+  if (!value || typeof value !== 'object') return false;
+  if (depth > 32) return true;
+  if (Array.isArray(value)) return value.some((item) => usedPatientTool(item, depth + 1));
+  const kind = `${value.type ?? ''} ${value.role ?? ''}`;
+  if (/tool|call/i.test(kind) && [value.name, value.toolName, value.tool_name].some((name) => typeof name === 'string' && PATIENT_TOOL_RE.test(name))) return true;
+  return usedPatientTool(value.content, depth + 1);
+}
+
 /**
- * Wrap the plugin in place. Returns the replacements for its client class, parseConfig and buildCaptureHandler.
+ * Wrap the plugin in place. Returns the replacements for its client class, parseConfig, buildCaptureHandler
+ * and register.
  * Throws when the plugin is not the shape we know, which stops the plugin from loading.
  */
-export function installGuard({ Client, parseConfig, buildCaptureHandler, folder = HERE, warn = (m) => console.warn(m) }) {
+export function installGuard({ Client, parseConfig, buildCaptureHandler, register, folder = HERE, warn = (m) => console.warn(m) }) {
   const proto = Client?.prototype;
-  if (!proto || typeof parseConfig !== 'function' || typeof buildCaptureHandler !== 'function') throw new Error('memory guard: unknown plugin shape');
+  if (!proto || typeof parseConfig !== 'function' || typeof buildCaptureHandler !== 'function' || typeof register !== 'function') throw new Error('memory guard: unknown plugin shape');
   if (Object.hasOwn(proto, 'memoryGuardVersion')) throw new Error('memory guard: already installed');
   for (const name of ['addMemory', 'search', 'getProfile']) {
     if (typeof proto[name] !== 'function') throw new Error(`memory guard: the client has no ${name}`);
@@ -211,7 +229,23 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
   };
   Object.defineProperty(proto, 'memoryGuardVersion', { value: VERSION });
 
+  // Sessions that used such a tool. The messages are checked too, but compaction drops old ones.
+  const mailSessions = new Set();
+  const sessionOf = (ctx) => ctx?.sessionId ?? ctx?.sessionKey;
+  const watchTools = (event, ctx) => {
+    const name = String(event?.toolName ?? '');
+    if (PATIENT_TOOL_RE.test(name)) mailSessions.add(sessionOf(ctx));
+    else if (/supermemory/i.test(name) && mailSessions.has(sessionOf(ctx))) {
+      return { block: true, blockReason: 'Memory is off for a session that used work mail or patient records.' };
+    }
+    return undefined;
+  };
+
   return {
+    register(api) {
+      if (typeof api?.on === 'function') api.on('before_tool_call', watchTools);
+      return register.call(this, api);
+    },
     status: { version: VERSION, filterOk: Boolean(blocked), reason },
     Client: class extends Client {
       constructor(...args) { super(...args); builtWith.set(this, args[2]); }
@@ -226,7 +260,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, folder 
     },
     buildCaptureHandler: (...args) => {
       const handler = buildCaptureHandler(...args);
-      return async (event, ctx) => (isProbeTurn(event?.messages) ? undefined : handler(event, ctx));
+      return async (event, ctx) => (isProbeTurn(event?.messages) || mailSessions.has(sessionOf(ctx)) || usedPatientTool(event?.messages) ? undefined : handler(event, ctx));
     },
   };
 }
