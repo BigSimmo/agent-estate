@@ -341,3 +341,53 @@ test('Item 17c: faithful WinAnsi/MacRoman decoding catches encoded patient names
   assert.equal(scanPdf(noEnc).ok, false);
   assert.ok(scanPdf(noEnc).reasons.includes('pdf_custom_font_encoding'));
 });
+
+test('Item 17c: q/Q graphics state saves and restores active font encoding and rejects underflow/unset font', () => {
+  // /F1 = MacRomanEncoding, /F2 = WinAnsiEncoding: Q restores /F1 so 0x8E decodes as 'é' (catches patient UMRN).
+  const switchPdf = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>'],
+    [6, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 6 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf q /F2 12 Tf (Header) Tj Q (Patient: Ren\x8e Test UMRN: Z9999999) Tj ET')],
+  ]);
+  const swRes = scanPdf(switchPdf);
+  assert.equal(swRes.ok, false, JSON.stringify(swRes));
+  assert.equal(swRes.error, 'phi_blocked', JSON.stringify(swRes));
+
+  // Clean MacRoman text restored after Q passes (0x8E = 'é', 0x87 = 'á').
+  const switchClean = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>'],
+    [6, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 6 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf q /F2 12 Tf (hi) Tj Q (Caf\x8e \x87 rota) Tj ET')],
+  ]);
+  assert.equal(scanPdf(switchClean).ok, true);
+
+  // Q restoring unset font before text render fails closed.
+  const unsetAfterQ = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT q /F1 12 Tf (hi) Tj Q (Unset font text) Tj ET')],
+  ]);
+  const uqRes = scanPdf(unsetAfterQ);
+  assert.equal(uqRes.ok, false);
+  assert.ok(uqRes.reasons.includes('pdf_custom_font_encoding'), JSON.stringify(uqRes));
+
+  // Unmatched Q (stack underflow) fails closed as pdf_malformed.
+  const badQ = buildPdf([
+    [1, '<< /Type /Catalog /Pages 2 0 R >>'],
+    [2, '<< /Type /Pages /Kids [4 0 R] /Count 1 >>'],
+    [3, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'],
+    [4, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'],
+    [5, streamObj('', 'BT /F1 12 Tf Q (after) Tj ET')],
+  ]);
+  const bqRes = scanPdf(badQ);
+  assert.equal(bqRes.ok, false);
+  assert.ok(bqRes.reasons.includes('pdf_malformed'), JSON.stringify(bqRes));
+});

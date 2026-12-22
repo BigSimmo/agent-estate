@@ -266,6 +266,7 @@ function collectNodeFlags(node, flags, checkTime) {
 function extractPageContentText(streamText, pageFontEncodings, checkTime) {
   const reader = new PdfReader(streamText, 0, checkTime, 8, { rawBytes: true });
   const stack = [];
+  const fontStack = [];
   const pieces = [];
   let activeEncoding = null;
   let hasInlineImage = false;
@@ -292,6 +293,18 @@ function extractPageContentText(streamText, pageFontEncodings, checkTime) {
       const op = val.value;
       if (op === 'BI') { hasInlineImage = true; break; }
       if (op === 'Do') { hasDoOperator = true; stack.length = 0; continue; }
+      if (op === 'q') {
+        if (fontStack.length >= 64) { hasMalformed = true; break; }
+        fontStack.push(activeEncoding);
+        stack.length = 0;
+        continue;
+      }
+      if (op === 'Q') {
+        if (fontStack.length === 0) { hasMalformed = true; activeEncoding = null; stack.length = 0; continue; }
+        activeEncoding = fontStack.pop();
+        stack.length = 0;
+        continue;
+      }
       if (op === 'Tf') {
         const fontNode = stack.length >= 2 ? stack[stack.length - 2] : null;
         const enc = fontNode?.type === 'name' ? (pageFontEncodings.get(fontNode.value) ?? null) : null;
