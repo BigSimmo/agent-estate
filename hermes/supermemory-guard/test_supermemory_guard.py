@@ -81,6 +81,9 @@ class _SupermemoryClient:
         self._send("add", content, metadata, entity_context)
         return {"id": "made-up"}
 
+    def forget_mirrored(self, target, content, namespace):
+        self._send("forget", target, content)
+
     def write_document(self, doc_id, content, metadata, *, entity_context="", dreaming="", namespace=None):
         self._send("write", content, metadata, entity_context)
 
@@ -226,6 +229,7 @@ class WorkingFilter(Guarded):
 
     def test_ordinary_text_is_sent_unchanged(self):
         self.assertTrue(self.module.MEMORY_GUARD_STATUS["filter_ok"])
+        self.switch({"autoCapture": True})
         self.assertEqual(self.client.add_memory(CLEAN, {"type": "note"}, entity_context="ctx"), {"id": "made-up"})
         self.client.write_document("doc", CLEAN, {"session_id": "20261222_190112_ab12"})
         self.assertEqual(self.client.search_memories(CLEAN), [{"id": "made-up"}])
@@ -326,6 +330,20 @@ class WorkingFilter(Guarded):
             self.assertTrue(used({"name": name}), name)
         for name in ("mail_notifications", "mcp_outlook_mail_notifications", "gmail_search", "web_search", "supermemory-save"):
             self.assertFalse(used({"name": name}), name)
+
+    def test_a_queued_automatic_write_stops_when_the_switch_goes_off(self):
+        note = {"target": "memory", "type": "explicit_memory"}
+        self.switch({"autoCapture": True})
+        self.client.add_memory("The meeting moved to Thursday.", metadata=note)
+        sent = len(self.client.sent)
+        self.assertEqual(sent, 1)
+        self.switch({"autoCapture": False})
+        self.client.add_memory("The meeting moved to Friday.", metadata=note)
+        self.client.write_document("doc", "The meeting moved to Friday.", {})
+        self.client.forget_mirrored("memory", "The meeting moved to Thursday.", "made-up")
+        self.assertEqual(len(self.client.sent), sent)
+        self.client.add_memory("Asked for by the agent.", metadata={"type": "note"})
+        self.assertEqual(len(self.client.sent), sent + 1)
 
     def test_a_config_with_a_byte_order_mark_is_read(self):
         text = (self.home / "supermemory.json").read_text(encoding="utf-8")

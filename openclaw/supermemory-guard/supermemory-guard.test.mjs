@@ -67,12 +67,12 @@ function setUp({ plugin = PLUGIN, autosave = { autoCapture: true }, change, appl
   change?.(paths);
   return paths;
 }
-async function load(paths, t, config = { baseUrl: DEAD_URL }) {
+async function load(paths, t, config = { baseUrl: DEAD_URL }, again = '') {
   const warnings = [];
   const original = console.warn;
   console.warn = (m) => warnings.push(String(m));
   t.after(() => { console.warn = original; });
-  const mod = await import(pathToFileURL(paths.target).href);
+  const mod = await import(pathToFileURL(paths.target).href + again);
   return { ...mod.default.register({ autoCapture: false, ...config }), sent: mod.sent, bases: mod.bases, warnings };
 }
 // Every call an agent can ask for is refused before the client does anything.
@@ -235,6 +235,25 @@ test('a session that used work mail or patient tools is not saved', async (t) =>
   assert.equal(p.sent.length, 1);
 });
 
+test('a work mail mark outlasts a restart and compaction', async (t) => {
+  const box = setUp();
+  const first = await load(box, t);
+  const mail = [{ role: 'assistant', content: [{ type: 'toolCall', name: 'mail_read', arguments: {} }] }, ...turn(CLEAN, 'Noted.').messages];
+  await first.onEnd({ messages: mail }, { sessionId: 'made-up-1' });
+  assert.deepEqual(first.sent, []);
+  const second = await load(box, t, undefined, '?restarted'); // loaded again: the tool call is gone from the chat
+  await second.onEnd(turn(CLEAN, 'Noted.'), { sessionId: 'made-up-1' });
+  assert.deepEqual(second.sent, []);
+  await second.onEnd(turn(CLEAN, 'Noted.'), { sessionId: 'made-up-2' });
+  assert.equal(second.sent.length, 1);
+});
+
+test('a folder that cannot hold marks turns automatic saving off', async (t) => {
+  const box = setUp();
+  writeFileSync(path.join(box.guard, 'mail-sessions'), 'a file, not a folder');
+  assert.equal((await load(box, t)).onEnd, null);
+});
+
 test('debug is forced off', async (t) => {
   assert.equal((await load(setUp(), t, { baseUrl: DEAD_URL, debug: true })).cfg.debug, false);
 });
@@ -389,6 +408,15 @@ test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not se
     assert.deepEqual(urls, []);
     await hooks.agent_end({ success: true, ...turn(CLEAN, 'Noted, thank you.') }, other);
     assert.equal(urls.length, 1);
+  });
+  await t.test('guard in place: the mark follows the chat to a new session id, but not into a fresh chat', async (t2) => {
+    const { hooks, ctx } = await useReal(setUp({ plugin }), t2, { baseUrl: DEAD_URL });
+    const save = (sessionId) => hooks.before_tool_call({ toolName: 'supermemory_store', params: {} }, { ...ctx, sessionId })?.block;
+    hooks.before_tool_call({ toolName: 'mail_read', params: {} }, ctx);
+    hooks.session_end({ sessionId: ctx.sessionId, reason: 'compaction', nextSessionId: 'made-up-next' }, ctx);
+    hooks.session_end({ sessionId: ctx.sessionId, reason: 'new', nextSessionId: 'made-up-fresh' }, ctx);
+    assert.equal(save('made-up-next'), true);
+    assert.equal(save('made-up-fresh'), undefined);
   });
   await t.test('guard in place: the real address and current API, capture off', async (t2) => {
     const { urls, hooks } = await useReal(setUp({ plugin, autosave: { autoCapture: false } }), t2, { baseUrl: DEAD_URL });

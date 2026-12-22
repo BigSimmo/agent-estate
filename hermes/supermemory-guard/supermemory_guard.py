@@ -214,7 +214,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     load_config = plugin["_load_supermemory_config"]
     if getattr(client, "memory_guard_version", None) is not None:
         raise RuntimeError("memory guard is already installed")
-    for name in (*_WRITES, "search_memories"):
+    for name in (*_WRITES, "search_memories", "forget_mirrored"):
         if not callable(getattr(client, name, None)):
             raise RuntimeError(f"Supermemory client has no {name}")
     unknown = [n for n in vars(client) if _WRITE_NAME_RE.match(n) and n not in _WRITES and callable(getattr(client, n))]
@@ -247,8 +247,12 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
 
     add_memory, write_document, search = client.add_memory, client.write_document, client.search_memories
 
+    # Mirrored notes ("explicit_memory") are automatic. One can be queued when the switch goes off, so look again here.
     @functools.wraps(add_memory)
     def guarded_add(self, *args, **kwargs):
+        metadata = kwargs.get("metadata") or (args[1] if len(args) > 1 else None)
+        if isinstance(metadata, dict) and metadata.get("type") == "explicit_memory" and "target" in metadata and not saving():
+            return None
         if why := refuse(self, args, kwargs):
             raise MemoryGuardBlocked(f"Not saved: {why}")
         return add_memory(self, *args, **kwargs)
@@ -257,6 +261,8 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     # normally: the plugin moves on, and nothing is kept or sent.
     @functools.wraps(write_document)
     def guarded_write(self, *args, **kwargs):
+        if not saving():
+            return None
         if why := refuse(self, args, kwargs):
             logger.warning("Supermemory guard: session not saved: %s", why)
             return None
@@ -304,6 +310,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
         if inspect.isfunction(call) and not name.startswith("_") and name not in (*_WRITES, "search_memories"):
             setattr(client, name, guarded_other(call))
     client.add_memory, client.write_document, client.search_memories = guarded_add, guarded_write, guarded_search
+    client.forget_mirrored = only_when_saving(client.forget_mirrored)
     client.memory_guard_version = VERSION
     for name in _AUTOMATIC:
         setattr(provider, name, only_when_saving(getattr(provider, name)))

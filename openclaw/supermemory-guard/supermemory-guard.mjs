@@ -8,7 +8,9 @@
 //   - a call that holds a hospital number is refused even with no name in it. Each turn is saved into one session, so the
 //     name may already be there from an earlier turn, or sit too far away for the filter to pair them;
 //   - text with a Health WA mail address in it is refused;
-//   - once a session has used a Health WA mail or patient tool, none of it is saved and its memory tools are refused;
+//   - once a session has used a Health WA mail or patient tool, none of it is saved and its memory tools are refused. The
+//     mark is an empty file in mail-sessions here, named by a hash of the session id, so it outlasts a restart. If this
+//     folder can't hold marks, automatic saving is off;
 //   - every other client call (profile, forget) is checked too, because an agent chooses its ids and tags;
 //   - text is checked as written, with invisible characters taken out (the plugin drops some of them before sending), and
 //     with nested JSON opened up;
@@ -23,7 +25,8 @@
 // Health probes ("reply with OK") are not saved. No message or error here holds any of the text it checked.
 //
 // Loaded with require(), so no top-level await in this file.
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -176,6 +179,25 @@ export function usedPatientTool(value, depth = 0) {
   return usedPatientTool(value.content, depth + 1);
 }
 
+// Sessions that used such a tool. The messages are checked too, but compaction drops old ones.
+function sessionMarks(folder) {
+  const dir = path.join(folder, 'mail-sessions');
+  const held = new Set();
+  const fileOf = (id) => path.join(dir, createHash('sha256').update(String(id)).digest('hex'));
+  const write = (file) => { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(file, '', { mode: 0o600 }); };
+  let works = true;
+  try { write(path.join(dir, 'can-write')); } catch { works = false; }
+  return {
+    works: () => works,
+    has: (id) => id !== undefined && (held.has(id) || existsSync(fileOf(id))),
+    add(id) {
+      if (id === undefined || held.has(id)) return;
+      held.add(id);
+      try { write(fileOf(id)); } catch { works = false; }
+    },
+  };
+}
+
 /**
  * Wrap the plugin in place. Returns the replacements for its client class, parseConfig, buildCaptureHandler
  * and register.
@@ -229,21 +251,34 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   };
   Object.defineProperty(proto, 'memoryGuardVersion', { value: VERSION });
 
-  // Sessions that used such a tool. The messages are checked too, but compaction drops old ones.
-  const mailSessions = new Set();
+  const marks = sessionMarks(folder);
+  if (!marks.works()) warn('supermemory guard: this folder cannot hold work mail marks; automatic saving is off');
   const sessionOf = (ctx) => ctx?.sessionId ?? ctx?.sessionKey;
   const watchTools = (event, ctx) => {
     const name = String(event?.toolName ?? '');
-    if (PATIENT_TOOL_RE.test(name)) mailSessions.add(sessionOf(ctx));
-    else if (/supermemory/i.test(name) && mailSessions.has(sessionOf(ctx))) {
+    if (PATIENT_TOOL_RE.test(name)) marks.add(sessionOf(ctx));
+    else if (/supermemory/i.test(name) && marks.has(sessionOf(ctx))) {
       return { block: true, blockReason: 'Memory is off for a session that used work mail or patient records.' };
     }
     return undefined;
   };
 
+  // The same chat can go on under a new session id, for example after compaction. Only a fresh start drops the mark.
+  const carryMark = (event, ctx) => {
+    const next = event?.nextSessionId;
+    if (next && !['new', 'reset', 'idle', 'daily', 'deleted'].includes(event.reason) && marks.has(event.sessionId ?? sessionOf(ctx))) marks.add(next);
+  };
+  const mayCapture = (messages, ctx) => {
+    if (usedPatientTool(messages)) marks.add(sessionOf(ctx));
+    return marks.works() && !marks.has(sessionOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
+  };
+
   return {
     register(api) {
-      if (typeof api?.on === 'function') api.on('before_tool_call', watchTools);
+      if (typeof api?.on === 'function') {
+        api.on('before_tool_call', watchTools);
+        api.on('session_end', carryMark);
+      }
       return register.call(this, api);
     },
     status: { version: VERSION, filterOk: Boolean(blocked), reason },
@@ -256,11 +291,11 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
       const open = Boolean(blocked) && armed;
       // The real address goes in before parsing, so the plugin picks its API version from it and not from the dead one.
       const cfg = parseConfig(open ? { ...raw, baseUrl: REAL_URL } : raw, ...rest);
-      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && autosaveOn(folder), debug: false };
+      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autosaveOn(folder), debug: false };
     },
     buildCaptureHandler: (...args) => {
       const handler = buildCaptureHandler(...args);
-      return async (event, ctx) => (isProbeTurn(event?.messages) || mailSessions.has(sessionOf(ctx)) || usedPatientTool(event?.messages) ? undefined : handler(event, ctx));
+      return async (event, ctx) => (mayCapture(event?.messages, ctx) ? handler(event, ctx) : undefined);
     },
   };
 }
