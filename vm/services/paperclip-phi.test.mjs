@@ -463,3 +463,42 @@ test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
     assert.equal(res.value, null, JSON.stringify(blockedPayload));
   }
 });
+
+test('Item 8: a saved write loses both the name and the number, whichever fields or distance separate them', () => {
+  const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
+  const filler = 'Slept well and ate breakfast with no concerns raised by staff overnight. '.repeat(6);
+  const name = 'Test Person is settled. Plan unchanged.';
+  const number = 'Review of UMRN Z9999999';
+  const mustSave = [
+    { title: number, description: name },
+    { title: 'Test Person', description: number },
+    { description: number, comment: name },
+    { description: name, comment: number },
+    { comments: [{ body: number }, { body: name }] },
+    { comments: [{ body: name }, { body: number }] },
+    { name: 'noop_note', arguments: { title: number, description: name } },
+    { title: 'TEST PERSON', description: number },
+    { title: 'jane citizen', description: 'UMRN: Z9999999' },
+    { title: "Mary-Ann O'Brien", description: number },
+    { description: `Patient: Test Person, UMRN: Z9999999. ${filler}Test Person left. ${filler}Z9999999 filed, test person seen.` },
+    { patient: { name: 'jane citizen', umrn: 9999999 }, note: 'Later jane citizen was settled.' },
+  ];
+  for (const payload of mustSave) {
+    const res = applyItem8RoutePolicy(payload, caller);
+    assert.equal(res.outcome, 'masked_own_agent', JSON.stringify(payload));
+    assert.doesNotMatch(JSON.stringify(res.value), /test person|jane|citizen|mary|brien|9999999/i);
+    assert.deepEqual(Object.keys(res.value), Object.keys(payload));
+  }
+  // A field name cannot be masked, so an identifier in one is refused.
+  const keyed = applyItem8RoutePolicy({ 'Test Person': 'Seen', note: 'Test Person UMRN Z9999999' }, caller);
+  assert.equal(keyed.allowed, false);
+  assert.equal(keyed.value, null);
+  // Ids, status words and clinical prose come through unchanged.
+  const id = '11111111-1111-4111-8111-111111111111';
+  const kept = applyItem8RoutePolicy({ issueId: id, status: 'in_progress', priority: 2, description: `${PAIR_TEXT} ${filler}` }, caller);
+  assert.equal(kept.value.issueId, id);
+  assert.equal(kept.value.status, 'in_progress');
+  assert.equal(kept.value.priority, 2);
+  assert.ok(kept.value.description.includes(filler.trim()));
+});
+const PAIR_TEXT = 'Patient: Test Person, UMRN: Z9999999.';

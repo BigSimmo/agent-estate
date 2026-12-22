@@ -666,11 +666,27 @@ export function resolveWorktreePath({ worktreeBase = DEFAULT_WORKTREE_BASE, issu
 }
 
 /**
+ * The caller proof for a lease, carried to the expiry its last confirmed heartbeat returned. Every renewal is checked
+ * (same lease, expiry ahead) before it reaches here; without one the proof keeps the expiry it was granted with. A
+ * receipt that names a different or unverified caller drops the proof, so the output is withheld.
+ */
+export function renewedCallerAuth(callerAuth, renewal) {
+  if (!callerAuth || typeof callerAuth !== "object" || Array.isArray(callerAuth) || callerAuth.verified !== true) return null;
+  if (!renewal || !Number.isFinite(renewal.expiresAt)) return callerAuth;
+  const now = renewal.callerAuth;
+  if (now !== undefined && (now?.verified !== true || now.agentId !== callerAuth.agentId ||
+      now.verificationMethod !== callerAuth.verificationMethod)) return null;
+  if (callerAuth.expiresAt === undefined || callerAuth.expiresAt === null) return callerAuth;
+  return { ...callerAuth, expiresAt: renewal.expiresAt };
+}
+
+/**
  * Validate outbound Paperclip payload with the Item 8 route policy (verified allowlisted own-agent masks name+UMRN;
  * secrets/cards/TFN/Medicare/passport stay blocked everywhere; unverified/unlisted callers are blocked).
  */
-export function validatePaperclipWritePayload(payload, { callerAuth = null, allowlist, allowedBoardUserIds } = {}) {
+export function validatePaperclipWritePayload(payload, { callerAuth = null, context, allowlist, allowedBoardUserIds } = {}) {
   const policy = applyItem8RoutePolicy(payload, callerAuth, {
+    context,
     ...(allowlist ? { allowlist } : {}),
     ...(allowedBoardUserIds ? { allowedBoardUserIds } : {}),
   });
@@ -1065,7 +1081,7 @@ export class PaperclipPcWorker {
           const now = Date.now();
           if (signal.aborted || now >= deadline) return unavailable;
           return receipt?.ok === true && receipt.lease?.leaseId === leaseId && Number.isFinite(expiresAt) && expiresAt > now
-            ? { status: 200, expiresAt }
+            ? { status: 200, expiresAt, callerAuth: receipt.lease.verifiedCallerAuth }
             : { status: 200, reason: "unverified_heartbeat" };
         })(),
       ]);
@@ -1171,6 +1187,7 @@ export class PaperclipPcWorker {
     const abortController = new AbortController();
     const renewController = new AbortController();
     let expiresAt = confirmation.expiresAt;
+    let renewal = confirmation;
     let leaseLoss;
     let freezeRelay;
     let hbTimer;
@@ -1256,6 +1273,7 @@ export class PaperclipPcWorker {
         if (receivedAt >= expiresAt) return loseLease(expired);
         if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
         expiresAt = hb.expiresAt;
+        renewal = hb;
         armExpiryTimer();
         scheduleHeartbeat();
       }, Math.min(this.heartbeatMs, (expiresAt - Date.now()) / 2));
@@ -1358,7 +1376,9 @@ export class PaperclipPcWorker {
     let outputWithheld = false;
     try {
       const checked = validatePaperclipWritePayload(summaryPayload, {
-        callerAuth: lease?.verifiedCallerAuth || null,
+        callerAuth: renewedCallerAuth(lease.verifiedCallerAuth, renewal),
+        // The task's own text is not sent, but a name here and a number there still identify the patient.
+        context: { issueTitle: issue?.title ?? "", description: issue?.description ?? "", leaseDescription: lease.description ?? "" },
       });
       if (checked.masked && checked.value && typeof checked.value.body === "string") {
         summaryPayload.body = checked.value.body;

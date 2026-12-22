@@ -16,9 +16,12 @@
 
 import {
   checkObjectPatientData,
+  checkPatientData,
   hasCoreNonPatientReason,
   PAPERCLIP_WRITE_TIER,
+  PATIENT_MASK,
   redactObjectPatientData,
+  redactPatientData,
 } from "./vendor/patient-filter.mjs";
 
 // JOSA-1095: the name+identifier verdict is ALSO taken from the canonical ai-rules filter
@@ -329,11 +332,174 @@ export function classifyItem8Caller(
   return { ownAgent: false, callerId: agentId || userId || null, reason: "unlisted_caller" };
 }
 
+// --- Item 8 whole-payload masking (this block is the same in pc/worker/phi-filter.mjs and vm/services/paperclip-phi.mjs;
+// a test compares the two copies). The shared filter masks a name and number that sit close together, and clears a pair
+// split across fields by masking the number alone. A saved write must lose both wherever they sit, so every text field
+// is read again beside a made-up identifier: the shared filter then marks each name and each hospital number in it.
+const ITEM8_MARK = '\uE0F0';
+const ITEM8_PROBE = `${ITEM8_MARK}Patient: Jane Citizen UMRN Z0000000${ITEM8_MARK}`;
+const ITEM8_PROBE_RE = new RegExp(`${ITEM8_MARK}[^${ITEM8_MARK}]*${ITEM8_MARK}`, 'g');
+const ITEM8_PROBE_STEP = 100;
+const ITEM8_ID_KEY_RE = /^(?:u?mrn|urn|(?:u?mrn|urn)[-_ ]?(?:no|number)|(?:patient|client|pt)[-_ ]?(?:u?mrn|id))$/i;
+const ITEM8_NAME_KEY_RE = /^(?:(?:patient|person|client|full)[-_ ]?name|name|patient)$/i;
+const ITEM8_TITLED_RE = /\b(?:mr|mrs|ms|miss|mx|dr|prof)\.?\s+[a-z][a-z'’-]+(?:\s+[a-z][a-z'’-]+){1,2}\b/gi;
+const ITEM8_LABELLED_ID_START_RE = /^\W*(?:umrn|mrn|urn)\b/i;
+const ITEM8_WORD = "\\p{L}[\\p{L}'’-]{1,40}";
+const ITEM8_CAPITAL_RUN_RE = new RegExp(`(?<![\\p{L}])\\p{Lu}[\\p{L}'’-]{1,40}(?:[\\s_,-]+\\p{Lu}[\\p{L}'’-]{1,40}){1,3}`, 'gu');
+const ITEM8_LABELLED_RUN_RE = new RegExp(`\\b(?:re|fwd|fw|from|to|dear|attn|patient|pt|client|name|surname)\\s*[:#-]+\\s*(${ITEM8_WORD}(?:[ \\t]+${ITEM8_WORD}){1,2})`, 'giu');
+const ITEM8_TWO_WORDS_RE = new RegExp(`^\\s*(?:\\p{L}\\.|${ITEM8_WORD})\\s+${ITEM8_WORD}\\W*$`, 'u');
+const ITEM8_TAIL_PAIR_RE = new RegExp(`([\\n|,;:([]\\s*)((?:\\p{L}\\.|${ITEM8_WORD})[ \\t]+${ITEM8_WORD})(\\W*)$`, 'u');
+
+function item8Blocked(text) {
+  return checkPatientData(text, { tier: 'paperclip_write' }).blocked;
+}
+
+function item8Texts(value, key = '', out = [], depth = 0) {
+  if (depth > 64) throw new Error('item8_payload_too_deep');
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') {
+    out.push({ key, text: String(value) });
+  } else if (Array.isArray(value)) {
+    for (const item of value) item8Texts(item, key, out, depth + 1);
+  } else if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) item8Texts(v, k, out, depth + 1);
+  }
+  return out;
+}
+
+const item8Words = (text) => [...text.matchAll(/\p{L}[\p{L}'’]+/gu)].map((m) => ({
+  start: m.index, end: m.index + m[0].length, word: m[0].toLowerCase().replace(/['’]s?$/, ''),
+}));
+const item8PairKey = (a, b) => (a < b ? `${a} ${b}` : `${b} ${a}`);
+
+// Names the original fields pair with an identifier, as word pairs that match in any case and in either order. One word
+// may be an ordinary one (a surname such as West); a pair of two ordinary words is a heading, not a name.
+function item8KnownNames(texts) {
+  const verdicts = new Map();
+  const isNameWord = (word) => {
+    if (!verdicts.has(word)) {
+      const w = word.charAt(0).toUpperCase() + word.slice(1);
+      verdicts.set(word, item8Blocked(`${w} ${w} UMRN Z0000000`));
+    }
+    return verdicts.get(word);
+  };
+  const pairs = new Set();
+  const add = (run) => {
+    const words = item8Words(run).map(({ word }) => word).slice(0, 12);
+    words.forEach((a, i) => words.slice(i + 1).forEach((b) => {
+      if (a !== b && (isNameWord(a) || isNameWord(b))) pairs.add(item8PairKey(a, b));
+    }));
+  };
+  const countRuns = (text) => {
+    const runs = new Map();
+    for (const m of [...text.matchAll(ITEM8_CAPITAL_RUN_RE), ...text.matchAll(ITEM8_LABELLED_RUN_RE)]) {
+      const run = m[1] ?? m[0];
+      runs.set(run, (runs.get(run) ?? 0) + 1);
+    }
+    return runs;
+  };
+  for (const { key, text } of texts) {
+    if (ITEM8_NAME_KEY_RE.test(key)) add(text.slice(0, 200));
+    // In a long field only a name close to a number counts; a short field (a title) can pair with any other field.
+    const near = text.length <= 200 ? new Map()
+      : countRuns(redactPatientData(text, { tier: 'paperclip_write', replacement: ITEM8_MARK }).text);
+    for (const [run, count] of countRuns(text)) {
+      if ((near.get(run) ?? 0) < count) add(run);
+    }
+  }
+  return pairs;
+}
+
+function item8MaskKnown(text, known) {
+  if (!known.size) return text;
+  const words = item8Words(text);
+  let out = '';
+  let cursor = 0;
+  // Only spacing, punctuation or a middle initial may sit between the two words.
+  const isPair = (a, b) => Boolean(b) && b.start - a.end <= 12 && known.has(item8PairKey(a.word, b.word))
+    && /^[\s,_.\-\u200B-\u200F\u2060\uFEFF]+(?:\p{L}\.?\s+)?$/u.test(text.slice(a.end, b.start));
+  for (let i = 0; i < words.length; i += 1) {
+    const { start } = words[i];
+    if (!isPair(words[i], words[i + 1])) continue;
+    while (isPair(words[i], words[i + 1])) i += 1; // a name of three or more words goes whole
+    out += text.slice(cursor, start) + PATIENT_MASK;
+    cursor = words[i].end;
+  }
+  return out + text.slice(cursor);
+}
+
+function item8WithProbes(text, offset) {
+  let out = ITEM8_PROBE;
+  let cursor = 0;
+  const boundary = /[^\p{L}\p{N}_'’-]/gu;
+  for (;;) {
+    boundary.lastIndex = cursor + (cursor === 0 && offset ? offset : ITEM8_PROBE_STEP);
+    const m = boundary.lastIndex < text.length ? boundary.exec(text) : null;
+    if (!m) return out + text.slice(cursor) + ITEM8_PROBE;
+    out += text.slice(cursor, m.index) + ITEM8_PROBE;
+    cursor = m.index;
+  }
+}
+
+function item8MaskText(text, known, beforeLabelledId) {
+  if (text.includes(ITEM8_MARK)) throw new Error('item8_reserved_character');
+  let out = item8MaskKnown(text, known).replace(ITEM8_TITLED_RE, PATIENT_MASK);
+  // Two passes with different probe positions, so a name that one pass splits is whole in the other.
+  for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
+    out = redactPatientData(item8WithProbes(out, offset), { tier: 'paperclip_write', replacement: PATIENT_MASK })
+      .text.replace(ITEM8_PROBE_RE, '');
+    if (out.includes(ITEM8_MARK)) throw new Error('item8_probe_not_cleared');
+  }
+  // An unlabelled lower-case name is known only by the labelled number after it, which can be the next field.
+  if (ITEM8_TWO_WORDS_RE.test(out) && item8Blocked(`${out} | UMRN: Z0000000`)) return PATIENT_MASK;
+  if (beforeLabelledId) {
+    out = out.slice(0, -120) + out.slice(-120).replace(ITEM8_TAIL_PAIR_RE, (all, lead, pair, end) => (
+      item8Blocked(`${pair} | UMRN: Z0000000`) ? lead + PATIENT_MASK + end : all));
+  }
+  return out;
+}
+
+/**
+ * Mask every likely name and every hospital number in `value`. `originals` is everything the write is read beside (the
+ * unmasked payload and any task context); it supplies the known names and is never returned. Throws when a field still
+ * holds a name or number afterwards, so the caller withholds the write.
+ */
+export function maskItem8Payload(value, originals) {
+  const texts = item8Texts(originals);
+  const known = item8KnownNames(texts);
+  const beforeLabelledId = texts.some(({ key, text }) => ITEM8_LABELLED_ID_START_RE.test(text)
+    || (ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text)));
+  const maskText = (text) => item8MaskText(text, known, beforeLabelledId);
+  let changed = false;
+  const walk = (v, key = '') => {
+    if (typeof v === 'string' || ((typeof v === 'number' || typeof v === 'bigint') && ITEM8_ID_KEY_RE.test(key))) {
+      const text = String(v);
+      const masked = ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text) ? PATIENT_MASK : maskText(text);
+      if (masked === text) return v;
+      if (maskText(masked) !== masked) throw new Error('item8_mask_incomplete');
+      changed = true;
+      return masked;
+    }
+    if (Array.isArray(v)) return v.map((item) => walk(item, key));
+    if (v && typeof v === 'object') {
+      // A field name cannot be masked without changing what the write means, so a name or number in one is refused.
+      return Object.fromEntries(Object.entries(v).map(([k, item]) => {
+        if (maskText(k) !== k) throw new Error('item8_identifier_in_field_name');
+        return [k, walk(item, k)];
+      }));
+    }
+    return v;
+  };
+  return { value: walk(value), changed };
+}
+// --- end Item 8 whole-payload masking
+
 /**
  * Item 8 route outcome using existing shared filter patterns unchanged:
  * - Secrets, bank/card, TFN, Medicare, and passport stay blocked for EVERY caller.
  * - Verified allowlisted own-agent routes mask name+UMRN and return the rest (fail closed if unmaskable).
  * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
+ * - `options.context` is task text the write is read beside (its description). It is never returned, and secrets or
+ *   identity numbers in it do not count against the write; a name or number in the write that pairs with it does.
  */
 export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const joined = typeof payload === "string" ? payload : collectStrings(payload).map((e) => e.text).join("\n");
@@ -347,7 +513,23 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   if (hasCoreNonPatientReason(coreReasons)) {
     return { allowed: false, hidden: true, masked: false, outcome: "blocked_core", value: null, reasons: coreReasons };
   }
-  const hasPatientData = Boolean(!phiRes.allowed || masked.blocked || masked.changed);
+  let hasPatientData = Boolean(!phiRes.allowed || masked.blocked || masked.changed);
+  let final = null;
+  let pairedWithContext = false;
+  if (options.context !== undefined && options.context !== null) {
+    const beside = checkPaperclipPhiTier({ payload, context: options.context });
+    pairedWithContext = (beside.umrnHits.length > 0 && beside.nameHits.length > 0)
+      || beside.canonicalReasons.includes("paperclip_umrn_and_name")
+      || beside.canonicalReasons.some((r) => typeof r === "string" && r.startsWith("canonical_filter_"));
+  }
+  if (hasPatientData || pairedWithContext) {
+    try {
+      final = maskItem8Payload(masked.changed ? masked.value : payload, { payload, context: options.context });
+    } catch {
+      hasPatientData = true; // could not be cleared: withheld below
+    }
+    if (pairedWithContext && (final?.changed || phiRes.umrnHits.length > 0 || phiRes.nameHits.length > 0)) hasPatientData = true;
+  }
   if (!hasPatientData) {
     return { allowed: true, hidden: false, masked: false, outcome: "pass_clean", value: payload, reasons: [] };
   }
@@ -363,7 +545,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
       reasons: coreReasons.length ? coreReasons : [phiRes.reason],
     };
   }
-  if (masked.blocked || !masked.changed) {
+  if (!final || masked.blocked || !(masked.changed || (pairedWithContext && phiRes.allowed && final.changed))) {
     return {
       allowed: false,
       hidden: true,
@@ -373,11 +555,11 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
       reasons: coreReasons.length ? coreReasons : [phiRes.reason],
     };
   }
-  const postJoined = typeof masked.value === "string"
-    ? masked.value
-    : collectStrings(masked.value).map((e) => e.text).join("\n");
+  const postJoined = typeof final.value === "string"
+    ? final.value
+    : collectStrings(final.value).map((e) => e.text).join("\n");
   const postSecrets = detectSecrets(postJoined);
-  const postPhi = checkPaperclipPhiTier(masked.value);
+  const postPhi = checkPaperclipPhiTier(final.value);
   if (postSecrets.length > 0 || !postPhi.allowed) {
     return {
       allowed: false,
@@ -394,7 +576,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
     masked: true,
     outcome: "masked_own_agent",
     callerId: caller.callerId,
-    value: masked.value,
-    reasons: masked.reasons,
+    value: final.value,
+    reasons: masked.reasons.length ? masked.reasons : ["paperclip_umrn_and_name"],
   };
 }
