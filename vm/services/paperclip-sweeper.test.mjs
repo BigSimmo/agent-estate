@@ -2334,7 +2334,7 @@ test('queued hold: releases an in-progress task taken over by the board', async 
 });
 
 test('queued hold: cancels a capacity run on a done issue without changing the issue', async (t) => {
-  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, status: 'done' }, comments: [] });
+  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, status: 'done', completedAt: '2026-12-11T12:00:00Z' }, comments: [] });
   const report = await sweepOnce(options);
   assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }]);
   assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']]);
@@ -2363,6 +2363,86 @@ test('queued hold: unclear board follow-up is held and reported', async (t) => {
   const report = await sweepOnce(options);
   assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'board_followup_unclear' }]);
   assert.deepEqual(writes(), []);
+});
+
+test('queued hold: a plain board status note after the takeover does not block the release', async (t) => {
+  for (const body of ['Progress: two of three files are finished.', 'Status - PR 12 opened, checks are green.',
+    "I'm still working on this in-thread.", '[PROOF] command="node --test" exit_code=0',
+    'Released a stale execution lock (sweeper): run r-1 is failed, ended 30+ minutes ago, ' +
+      'with no live run or worker lease on this issue. Assignee and status are unchanged.']) {
+    const { options } = await queuedSweep(t, { comments: [olderBoardNote, { ...boardNote, id: 'c2', body }] });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.queuedHolds.released, [{ issueId: 'Q1', runIds: ['run-q1'] }], body);
+  }
+});
+
+test('queued hold: a board note that could redirect the work still holds the release', async (t) => {
+  for (const body of ['Looks good.', 'Progress: finished my part, Codex next.', 'Status: done here, please pick this up.',
+    'Update: I can\u2019t finish this.', 'Progress: is this still wanted?', 'Status: leave the queued run alone.', 'Progress: passed to Sam.', 'Update: ready for the agent.',
+    "I'm still working on this\nAntigravity to do the rest", 'Progress: first half finished, over to @antigravity',
+    '[PROOF] command="node --test" exit_code=0\nResume the agent now.', '']) {
+    const { options, writes } = await queuedSweep(t, { comments: [olderBoardNote, { ...boardNote, id: 'c2', body }] });
+    const report = await sweepOnce(options);
+    assert.equal(report.queuedHolds.released.length, 0, body);
+    assert.equal(report.queuedHolds.held.length, 1, body);
+    assert.deepEqual(writes(), [], body);
+  }
+});
+
+const runReadsOf = (requests) => requests.filter(([, route]) => /^\/api\/issues\/[^/]+\/runs$/.test(route)).map(([, route]) => route.split('/')[3]);
+const doneIssue = (n, minutesAgo = n) => ({ ...qhIssue, id: `D${n}`, status: 'done',
+  completedAt: new Date(at('05:20:00') - minutesAgo * 60_000).toISOString() });
+
+test('queued hold: done tasks never crowd out open ones and add at most 10 run reads', async (t) => {
+  const done = Array.from({ length: 320 }, (_, n) => doneIssue(n));
+  const { options, requests } = await queuedSweep(t, { extraIssues: done, extraRoutes: {
+    // An old completed task is still checked when the run feed already shows a queued run on it.
+    '/api/companies/company/heartbeat-runs': done.slice(300).map((i) => qhRun({ runId: `feed-${i.id}`, issueId: i.id })),
+  } });
+  const report = await sweepOnce({ ...options, dryRun: true });
+  const reads = runReadsOf(requests);
+  assert.ok(reads.includes('Q1'), 'the open task is read');
+  assert.equal(reads.filter((id) => id.startsWith('D')).length, 10);
+  assert.ok(reads.filter((id) => id.startsWith('D')).every((id) => Number(id.slice(1)) >= 300), 'known queued runs come first');
+  assert.equal(report.queuedHolds.held[0].issueId, 'Q1', 'open tasks are handled first');
+});
+
+test('queued hold: a task finished over a day ago is not read unless the run feed shows a queued run', async (t) => {
+  const { options, requests } = await queuedSweep(t, { extraIssues: [doneIssue(1), doneIssue(2, 25 * 60), { ...doneIssue(3), completedAt: null }] });
+  await sweepOnce({ ...options, dryRun: true });
+  assert.deepEqual(runReadsOf(requests).filter((id) => id.startsWith('D')), ['D1']);
+});
+
+test('queued hold: in-progress tasks add at most 10 run reads and locked tasks add none', async (t) => {
+  const busy = Array.from({ length: 30 }, (_, n) => ({ ...qhIssue, id: `P${n}`, status: 'in_progress', updatedAt: '2026-12-12T05:19:00Z' }));
+  const locked = Array.from({ length: 5 }, (_, n) => ({ ...qhIssue, id: `L${n}`, checkoutRunId: 'lock' }));
+  const { options, requests } = await queuedSweep(t, { extraIssues: [...busy, ...locked] });
+  await sweepOnce({ ...options, dryRun: true });
+  const reads = runReadsOf(requests);
+  assert.equal(reads.filter((id) => id.startsWith('P')).length, 10);
+  assert.equal(reads.filter((id) => id.startsWith('L')).length, 0);
+});
+
+test('queued hold: issue and board notes are re-read before every cancel, not only the first', async (t) => {
+  let cancelled = false;
+  const second = qhRun({ runId: 'run-q2' });
+  for (const change of ['reopened', 'hand_back']) {
+    cancelled = false;
+    const done = change === 'reopened';
+    const issue = { ...qhIssue, ...(done && { status: 'done', completedAt: '2026-12-11T12:00:00Z' }) };
+    const { options, writes } = await queuedSweep(t, { issue,
+      cancel: () => { cancelled = true; return { id: 'run-q1', status: 'cancelled' }; },
+      extraRoutes: {
+        '/api/issues/Q1': () => cancelled && done ? { ...issue, status: 'todo' } : issue,
+        '/api/issues/Q1/comments': () => cancelled ? [boardNote, { ...boardNote, id: 'c2', body: 'Please run this now.' }] : [boardNote],
+        '/api/issues/Q1/runs': () => cancelled ? [qhRun({ status: 'cancelled' }), second] : [qhRun(), second],
+      },
+    });
+    const report = await sweepOnce(options);
+    assert.deepEqual(writes().map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/run-q1/cancel']], change);
+    assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: done ? 'issue_changed' : 'board_hand_back' }]);
+    assert.ok(report.pendingReconciliation.some((p) => p.reason === 'partial_cancel'));
+  }
 });
 
 test('queued hold: rechecks board comments before cancelling', async (t) => {
@@ -2425,7 +2505,9 @@ test('queued hold: diagnoses a non-capacity cause', async (t) => {
 });
 
 test('queued hold: diagnoses an execution lock', async (t) => {
-  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, checkoutRunId: 'lock' } });
+  const { options, writes } = await queuedSweep(t, { issue: { ...qhIssue, checkoutRunId: 'lock' }, extraRoutes: {
+    '/api/companies/company/heartbeat-runs': [qhRun({ issueId: 'Q1' })],
+  } });
   const report = await sweepOnce(options);
   assert.deepEqual(report.queuedHolds.held, [{ issueId: 'Q1', reason: 'execution_locked' }]);
   assert.deepEqual(writes(), []);

@@ -770,12 +770,21 @@ function runEndedMs(run) {
 // Results: report.queuedHolds.
 export const QUEUED_HOLD_MAX_RELEASES_PER_PASS = 10;
 export const QUEUED_HOLD_MARKER = /^\s*TAKEN IN-THREAD\b/i;
-const QUEUED_HOLD_STATUSES = new Set(['todo', 'backlog', 'in_progress', 'done']);
 const BOARD_HAND_BACK = /\b(?:hand(?:ed|ing)? (?:it |this |the task )?back|reassign(?:ed|ing)?|reopen(?:ed|ing)? for|please (?:run|resume|continue|start|take over)|you (?:can|should) (?:run|resume|continue|start|take over))\b/i;
 export const QUEUED_HOLD_BACKLOG_COUNT = 10;
 export const QUEUED_HOLD_BACKLOG_AGE_MIN = 60;
 const QUEUED_HOLD_MAX_ISSUES_SCANNED = 300;
+// Run reads added on top of the todo/backlog scan: at most this many in-progress and this many done tasks.
+const QUEUED_HOLD_MAX_EXTRA_READS = 10;
+const QUEUED_HOLD_DONE_WINDOW_MS = DAY_MS;
 const QUEUED_HOLD_RECEIPT = /^Released a queued-run hold \(sweeper\): cancelled never-started queued run [\w-]+(?:, [\w-]+)* after a board note that the task was taken over in-thread\. The assignee was cleared; status is unchanged\.$/;
+const STALE_LOCK_RECEIPT = /^Released a stale execution lock \(sweeper\): [^\n]+ with no live run or worker lease on this issue\. Assignee and status are unchanged\.$/;
+// A later board note is harmless only if it opens as a plain status note and nothing in it could direct the
+// work: no question, mention, agent name or instruction word. Anything else holds the release.
+const BOARD_STATUS_NOTE = /^\s*(?:\[PROOF\]|(?:progress|status|update|evidence|fyi)\s*[:\u2013-]|(?:I am|I['\u2019]m) still (?:on|working on) )/i;
+const BOARD_DIRECTION = /[?@]|n['\u2019]t\b|\b(?:please|kindly|can|cannot|could|should|must|will|need(?:s|ed)?|let|you|your|not|no|agents?|codex|claude|hermes|antigravity|openclaw|grok\w*|dot|duet|back|again|over|next|instead|someone|anyone|(?:re)?assign\w*|(?:re)?open\w* (?:it|this|the task)|resum\w*|continu\w*|retry\w*|(?:re)?start\w*|(?:re)?run\w*|take\w*|pick\w*|pass(?:ed|ing)? (?:it|this|to|on|over)|if|would|may|might|want\w*|ready|giv\w*|gave|return\w*|transfer\w*|delegat\w*|send\w*|sent|ask\w*|tell\w*|until|after|unless|block\w*|revert\w*|proceed\w*|go ahead|finish (?:it|this)|hand\w*|free\w*|releas\w*|cancel\w*|stop\w*|paus\w*|wait\w*|hold\w*|undo\w*|abandon\w*|drop\w*|leav\w*|keep\w*|queue\w*)\b/i;
+const isHarmlessBoardNote = (body) => QUEUED_HOLD_RECEIPT.test(body) || STALE_LOCK_RECEIPT.test(body) ||
+  (BOARD_STATUS_NOTE.test(body) && !BOARD_DIRECTION.test(body));
 
 export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
   const raw = options.queuedHoldRelease ?? env.PAPERCLIP_QUEUED_HOLD_RELEASE ?? 'on';
@@ -835,9 +844,9 @@ function boardTakeoverHold(response) {
     if (BOARD_HAND_BACK.test(comment.body)) return 'board_hand_back';
   }
   // A board comment that cannot be ordered before the takeover might change who owns the work.
-  // Ignore the exact receipt emitted by this pass using the board credential.
+  // Ignore the sweeper's own receipts (posted with the board credential) and plain status notes.
   const followup = board.some(c => Date.parse(c.createdAt) >= latestMarker &&
-    !QUEUED_HOLD_MARKER.test(c.body) && !QUEUED_HOLD_RECEIPT.test(c.body));
+    !QUEUED_HOLD_MARKER.test(c.body) && !isHarmlessBoardNote(c.body));
   return followup ? 'board_followup_unclear' : null;
 }
 
@@ -870,14 +879,29 @@ export async function mapLimit(items, limit, fn) {
 // Most recent done issues checked for [PROOF] comments per pass; the rest are counted, not read.
 export const HYGIENE_MAX_DONE_COMMENT_CHECKS = 150;
 
-export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
+export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null,
+  doneIssues = [], queuedIds = new Set() }) {
   const qh = report.queuedHolds = { enabled: queuedHoldReleaseEnabled(options), report: [], released: [], held: [], failures: [] };
   try {
     const cap = Number.isInteger(options.queuedHoldMaxReleases) && options.queuedHoldMaxReleases >= 0
       ? options.queuedHoldMaxReleases : QUEUED_HOLD_MAX_RELEASES_PER_PASS;
     const held = (issue, reason) => qh.held.push({ issueId: issue.id, reason });
-    const scanned = issues.filter(i => QUEUED_HOLD_STATUSES.has(i.status) &&
-      (i.status === 'done' || i.assigneeAgentId)).slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED);
+    // Tasks whose queued run the company run feed already shows come first within each small cap.
+    const knownFirst = (a, b) => Number(queuedIds.has(b.id)) - Number(queuedIds.has(a.id));
+    const owned = issues.filter((i) => i.assigneeAgentId);
+    // A locked task cannot be released, so it is reported when known to be queued but never read.
+    for (const i of owned) {
+      if (['todo', 'backlog', 'in_progress'].includes(i.status) && executionLocked(i) && queuedIds.has(i.id)) held(i, 'execution_locked');
+    }
+    const free = owned.filter((i) => !executionLocked(i));
+    const recentDone = doneIssues.filter((i) => i.status === 'done' && !executionLocked(i) &&
+      (queuedIds.has(i.id) || nowMs - Date.parse(i.completedAt) <= QUEUED_HOLD_DONE_WINDOW_MS));
+    const scanned = [
+      ...free.filter((i) => ['todo', 'backlog'].includes(i.status)).slice(0, QUEUED_HOLD_MAX_ISSUES_SCANNED),
+      ...free.filter((i) => i.status === 'in_progress').sort(knownFirst).slice(0, QUEUED_HOLD_MAX_EXTRA_READS),
+      ...recentDone.sort((a, b) => knownFirst(a, b) || (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0))
+        .slice(0, QUEUED_HOLD_MAX_EXTRA_READS),
+    ];
     const candidates = [];
     const allQueued = [];
     const runResponses = await mapLimit(scanned, READ_CONCURRENCY,
@@ -901,7 +925,6 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
     for (const { issue, runs } of candidates) {
       if (stopped) break;
       if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
-      if (executionLocked(issue)) { held(issue, 'execution_locked'); continue; }
       const holds = onlyQueuedHolds(runs);
       if (!holds) { held(issue, 'run_started_or_other_hold'); continue; }
       if (!holds.every(isAtCapacityRun)) { held(issue, 'queued_cause_not_agent_at_capacity'); continue; }
@@ -920,22 +943,22 @@ export async function runQueuedHoldPass({ report, issues, call, dryRun, writerKe
       const fail = (reason) => qh.failures.push({ issueId: issue.id, reason });
       if (!writerKey) { fail('writer credential required'); continue; }
       if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
-      // Re-read board intent, issue and runs just before writing.
-      const freshBoardHold = await readBoardHold();
-      if (freshBoardHold) { held(issue, freshBoardHold); continue; }
-      const reread = await call('GET', route).catch(() => null);
-      const fresh = reread?.json?.issue ?? reread?.json;
-      if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); continue; }
-      if (fresh.status !== issue.status || fresh.assigneeAgentId !== issue.assigneeAgentId ||
-          fresh.assigneeUserId !== issue.assigneeUserId || executionLocked(fresh) || trackingOnly(fresh)) {
-        held(issue, 'issue_changed'); continue;
-      }
       const remaining = new Set(holds.map(r => r.runId ?? r.id));
       if (remaining.size !== holds.length || [...remaining].some(id => typeof id !== 'string' || !id)) {
         held(issue, 'run_id_unavailable'); continue;
       }
       const cancelled = [];
       for (const runId of remaining) {
+        // Re-read board intent, issue and runs (last) before every cancel.
+        const freshBoardHold = await readBoardHold();
+        if (freshBoardHold) { held(issue, freshBoardHold); break; }
+        const reread = await call('GET', route).catch(() => null);
+        const fresh = reread?.json?.issue ?? reread?.json;
+        if (reread?.statusCode !== 200 || fresh?.id !== issue.id) { held(issue, 'issue_state_unavailable'); break; }
+        if (fresh.status !== issue.status || fresh.assigneeAgentId !== issue.assigneeAgentId ||
+            fresh.assigneeUserId !== issue.assigneeUserId || executionLocked(fresh) || trackingOnly(fresh)) {
+          held(issue, 'issue_changed'); break;
+        }
         const current = completeProofList(await call('GET', `${route}/runs`).catch(() => null), 'runs');
         const live = current && onlyQueuedHolds(current);
         if (!live || live.length !== remaining.size || new Set(live.map(r => r.runId ?? r.id)).size !== remaining.size ||
@@ -2260,16 +2283,6 @@ export async function sweepOnce(options = {}) {
   const readIssues = (status) => {
     if (!issueReads.has(status)) {
       const pending = (async () => {
-        if (status === 'done') {
-          const companyDone = companyId === 'default' ? null :
-            completeProofList(await call('GET', `${companyPath}/issues?status=done`).catch(() => null), 'issues');
-          const done = companyDone ??
-            completeProofList(await call('GET', '/api/issues?status=done').catch(() => null), 'issues');
-          if (!done || done.some(issue => typeof issue?.id !== 'string' || typeof issue.status !== 'string')) {
-            throw new Error('Done issues unavailable');
-          }
-          return done;
-        }
         const result = await call('GET', `${companyPath}/issues?status=${status}`);
         if (!hasValidIssuesShape(result)) throw new Error(`Issue lookup failed (HTTP ${result.statusCode})`);
         return asList(result);
@@ -2481,21 +2494,14 @@ export async function sweepOnce(options = {}) {
     report.staleLocks.error = String(error?.message || error).slice(0, 200);
   }
 
-  let queuedHoldIssues = issues;
-  let doneIssuesUnavailable = false;
-  if (queuedHoldReleaseEnabled(options)) {
-    const done = await readIssues('done').catch(() => null);
-    doneIssuesUnavailable = !done;
-    const completed = (done ?? []).filter(i => i.status === 'done');
-    // Prefer known queued issues within the existing scan limit, then recent completed issues.
-    const queuedIds = new Set([...runHistoryByIssue].filter(([, runs]) => runs.some(isNeverStartedQueued)).map(([id]) => id));
-    completed.sort((a, b) => (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0));
-    queuedHoldIssues = [...issues, ...completed].sort((a, b) => Number(queuedIds.has(b.id)) - Number(queuedIds.has(a.id)));
-  }
+  // The memoized done list is the one the hygiene pass reads anyway.
+  const doneIssues = queuedHoldReleaseEnabled(options) ? await readIssues('done').catch(() => null) : [];
+  const queuedIds = new Set([...runHistoryByIssue].filter(([, runs]) => runs.some(isNeverStartedQueued)).map(([id]) => id));
   // The retry-cap pass reuses the latest comment response from the queued-hold pass.
   const commentCache = new Map();
-  await runQueuedHoldPass({ report, issues: queuedHoldIssues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
-  if (doneIssuesUnavailable) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
+  await runQueuedHoldPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache,
+    doneIssues: doneIssues ?? [], queuedIds });
+  if (!doneIssues) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
 
