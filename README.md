@@ -199,7 +199,7 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 
 ## Retired components
 
-Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The old Telegram `remote_ask` / `/admin yes` approval route is retired; since 19 Dec 2026 (JOSA-993), verified Telegram owner approvals go through `ai-rules` `channel_approval.py` (numeric ID allowlist), while ESTOP release and agent resume remain owner-only. `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The old Telegram `remote_ask` / `/admin yes` approval route is retired; since 19 Dec 2026 (JOSA-993), verified Telegram owner approvals are designed to go through `ai-rules` `channel_approval.py` (numeric ID allowlist; live adapters are not yet built), while ESTOP release and agent resume remain owner-only. `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
 
 ## Model switchboard (F201)
 
