@@ -30,27 +30,60 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
+      # Linux runs every test found by name (tools/test-run). The named steps below it are the Windows list.
+      - name: Fetch the pinned shared files the tests read
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          raw=https://raw.githubusercontent.com/BigSimmo/ai-rules
+          mkdir -p vm/services/vendor "$RUNNER_TEMP/patient-filter"
+          for name in patient-filter.mjs sensitive-patterns.json; do
+            curl --fail --silent --show-error --location "$raw/f33002d382a1fd3abdd6cb6c3673e0452ee2a896/$name" --output "vm/services/vendor/$name"
+          done
+          for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
+            curl --fail --silent --show-error --location "$raw/645c498e7688fa66c276915b9db1ad0fa745a19e/$name" --output "$RUNNER_TEMP/patient-filter/$name"
+          done
+          git init --quiet "$RUNNER_TEMP/ai-rules"
+          git -C "$RUNNER_TEMP/ai-rules" fetch --quiet --depth 1 https://github.com/BigSimmo/ai-rules.git f33002d382a1fd3abdd6cb6c3673e0452ee2a896
+          git -C "$RUNNER_TEMP/ai-rules" checkout --quiet FETCH_HEAD
+      - name: Run every test found by name, and fail on any test that is neither run nor listed
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export PATIENT_FILTER_DIR="$RUNNER_TEMP/patient-filter" AI_RULES_DIR="$RUNNER_TEMP/ai-rules"
+          node tools/test-run/run-tests.mjs
       - name: Check vendor patch fingerprints on synthetic files
+        if: runner.os == 'Windows'
         run: node --test pc/scripts/check-vendor-patch.test.mjs
       - name: Check OpenClaw PC branch naming (synthetic fixture)
+        if: runner.os == 'Windows'
         run: python -B -m unittest discover -s pc/adapters/tests/openclaw-pc-fixture -v
       - name: File-tidy tools (B13/B16, made-up files)
+        if: runner.os == 'Windows'
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
+        if: runner.os == 'Windows'
         run: node --test pc/scripts/save-this/test-save-this.mjs
       - name: Yearly exit-copy (synthetic folders, Windows and Ubuntu)
+        if: runner.os == 'Windows'
         run: node --test pc/scripts/test-exit-copy.mjs
       - name: Registry status poster and task ownership (synthetic credentials and scheduler)
+        if: runner.os == 'Windows'
         run: node --test pc/scripts/registry-status-post.test.mjs
       - name: B16 library gate (fake local server, made-up data)
+        if: runner.os == 'Windows'
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
+        if: runner.os == 'Windows'
         run: node --test tools/intent/*.test.mjs
       - name: PR labels and merge gate (made-up PRs)
+        if: runner.os == 'Windows'
         run: node --test tools/pr-gate/pr-gate.test.mjs
       - name: Cloud worker start gate (made-up keys, stand-in Telegram)
+        if: runner.os == 'Windows'
         run: python -B -m unittest vm/worker/tests/test_start_gate.py
       - name: Run guard proxy, ESTOP and PHI tests
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/f33002d382a1fd3abdd6cb6c3673e0452ee2a896
@@ -60,6 +93,7 @@ jobs:
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Supermemory guards for Hermes and OpenClaw (made-up data, stand-in plugins)
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/645c498e7688fa66c276915b9db1ad0fa745a19e
@@ -71,21 +105,17 @@ jobs:
           python -B hermes/supermemory-guard/test_supermemory_guard.py
           node --test openclaw/supermemory-guard/supermemory-guard.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
+        if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
+        if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-runaway-stop.test.mjs
       - name: Run the review handover tests (synthetic, no network)
+        if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-review-handover.test.mjs
       - name: Run the alert routes tests (synthetic, no network)
+        if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-alert-routes.test.mjs
-      - name: Verify staged release receipts in an isolated Git repository
-        if: runner.os == 'Linux'
-        run: python -B -W error tools/deployment-receipt/test_verify.py
-      - name: Two routes to the PC (fakes only)
-        if: runner.os == 'Linux'
-        run: |
-          python -B cloud/pc-route/test_pc_route.py
-          python -B cloud/pc-route/test_health.py
       - name: Run the synthetic backup gate
         if: runner.os == 'Windows'
         shell: pwsh

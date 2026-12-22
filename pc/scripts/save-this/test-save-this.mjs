@@ -1050,7 +1050,8 @@ test('auto-file undo: a same-byte copy put back unverified (changed id) stays pe
   const bytes = readFileSync(ban.to);
   const filed = join(s.inbox, '.filed'); const archived = join(filed, readdirSync(filed)[0], 'banana bread recipe.txt');
   writeFileSync(ban.from, readFileSync(archived)); unlinkSync(archived);
-  unlinkSync(ban.to); writeFileSync(ban.to, bytes); // new inode, same bytes
+  // new inode, same bytes: write beside it and rename over, so a file system cannot hand back the freed id
+  writeFileSync(`${ban.to}.new`, bytes); renameSync(`${ban.to}.new`, ban.to);
   writeFileSync(j, readFileSync(j, 'utf8') + [
     { seq, status: 'undo-restored', sha256: shaHex(readFileSync(ban.from)), from: 'archive' },
     { seq, status: 'undo-archive-removed' },
