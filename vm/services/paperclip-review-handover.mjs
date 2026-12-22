@@ -250,6 +250,15 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
           entry.reported = true;
           newEscalations.push({ identifier: id, title: 'Review has no reviewer', reason: 'unassigned for an hour', firstAt: nowMs });
         }
+        // A fault already found settles the job, whether or not anyone is free to take it.
+        if (kv.earlier_reviewer) {
+          const fault = earlierFault(issue, await read(`${route}/comments`, 'comments'), head, lower(kv.verdict_head) === head ? entry.from ?? entry.at : 0);
+          if (fault) {
+            const reason = await record({ issue, route, head, verdict: fault, by: fault.by });
+            if (reason) hold(reason);
+            continue;
+          }
+        }
         const next = chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowMs, notId: kv.earlier_reviewer ?? null });
         if (!next) { hold('no_reviewer_available'); continue; }
         if (!write) {
@@ -273,6 +282,15 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         attempt = attempts[issue.id] = { agentId: reviewer.id, head, at: nowMs, since: attempt ? nowMs - 5 * MIN : 0 };
       }
       const [comments, runs] = [await read(`${route}/comments`, 'comments'), await read(`${route}/runs`, 'runs')];
+      // A run of the replaced reviewer that could not be stopped before is tried again on every sweep.
+      if (write && kv.earlier_reviewer && kv.earlier_reviewer !== reviewer.id) {
+        for (const r of runs.filter((x) => x.agentId === kv.earlier_reviewer && !ENDED.has(x.status))) {
+          try { await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`); } catch (error) {
+            if (error.message === 'estop_active') throw error;
+            out.failures.push({ id, reason: 'earlier_run_not_stopped' });
+          }
+        }
+      }
       // The agent and commit identify a verdict. A job reopened on a commit already judged needs a newer one.
       const mine = { reviewerId: reviewer.id, head, since: lower(kv.verdict_head) === head ? attempt.at : 0 };
       const verdict = findVerdict(comments, mine);

@@ -578,6 +578,7 @@ test('a protected file with only comment changes needs no review; anything else 
     ['@@ -1,2 +1,3 @@\n a = """\n+# text\n """', 'vm/phi/check.py'],
     ['@@ -1,2 +1,2 @@\n-# old\n+# new\n a: 1', 'pc/estop/rules.yaml'],
     ['@@ -1,2 +1,3 @@\n run \\\n+# breaks the command\n   --strict', 'pc/estop/stop.sh'],
+    ['@@ -1 +1,2 @@\n+/// <reference path="other.ts" />\n const a = 1;', 'vm/phi/check.ts'], // tells the compiler what to load
     ['@@ -1 +1,2 @@\n+// @ts-ignore\n const a = 1;']]) assert.equal(go(patch, file), 'failure', patch);
   assert.equal(go(undefined), 'failure');
   assert.equal(go(''), 'failure');
@@ -622,7 +623,7 @@ test('carry-over survives document, test and comment edits, but not code or rule
   assert.notEqual(diffSignature([code, md]), diffSignature([code]), 'no config: nothing is left out');
   assert.notEqual(sig([code, { filename: 'docs/a.md', previous_filename: 'pc/a.mjs', status: 'renamed', changes: 0 }]), base);
   assert.notEqual(sig([{ ...code, patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n other' }]), base, 'surrounding code differs');
-  assert.notEqual(sig([md]), sig([{ ...md, patch: '@@ -1 +1 @@\n-a\n+c' }]), 'a documents-only PR is compared in full');
+  assert.equal(sig([md]), sig([{ ...md, patch: '@@ -1 +1 @@\n-a\n+c' }]), 'a documents-only PR has nothing reviewed to compare');
 });
 const at = (n) => ({ updated_at: `2026-12-22T0${n}:00:00Z` });
 const verdict = (word, sha, n, who = 'agent-two') => comment(`REVIEW: ${word} ${sha}\nREVIEWER: ${who}`, at(n));
@@ -695,6 +696,14 @@ test('owner override: the quoted words must name this PR and be newer than the l
   }
   const later = [verdict('CHANGES', OLD, 1), words('override review on PR 7', 2), verdict('APPROVE', THIRD, 3), self];
   assert.equal(go2({ comments: later }).state, 'failure', 'posted before the last verdict');
+});
+test('a PR of documents only: an approval survives an edit, and an edit is no proof that reviewed code changed', async () => {
+  const doc = (line) => [{ filename: 'docs/estop.md', status: 'modified', patch: `@@ -5 +5 @@\n-x\n+${line}` }];
+  const files = { [HEAD]: doc('new'), [OLD]: doc('old'), [THIRD]: [...doc('old'), { filename: 'a.mjs', status: 'added', patch: '@@ -0,0 +1 @@\n+x' }] };
+  const api = { async call(_m, path) { return { files: files[path.slice(-40)] }; } };
+  const got = await compareHeads({ repo: 'o/r', token: 't', api, pr: { head: { sha: HEAD }, base: { sha: 'base1' } }, config,
+    comments: [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)] });
+  assert.deepEqual(got, { same: [OLD], changed: [THIRD] });
 });
 test('compareHeads reports earlier commits as same or changed, and an unreadable one as neither', async () => {
   const file = (patch) => ({ filename: 'a.mjs', status: 'modified', patch });

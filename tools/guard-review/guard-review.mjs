@@ -104,7 +104,7 @@ export function neverReviewed(path, config) {
 // inside a string that opened further up, so comments are only recognised when the patch is one block that starts at the
 // first line of the file, in JavaScript or Python, with no multi-line text, block comment or line continuation in it.
 // Anywhere else, and for an instruction to a tool, every line counts as a real change.
-const COMMENT_LINE = [[/\.(mjs|cjs|js|ts)$/, /^\s*\/\//], [/\.py$/, /^\s*#(?!!)/]];
+const COMMENT_LINE = [[/\.(mjs|cjs|js|ts)$/, /^\s*\/\/(?!\/)/], [/\.py$/, /^\s*#(?!!)/]];
 const DIRECTIVE = /@ts-|eslint|sourceMappingURL|coding[:=]|#\s*requires|type:\s*ignore|noqa|shellcheck|gitleaks|ggignore/i;
 const AMBIGUOUS = /\\\s*$|`|"""|'''|\/\*|\*\//m;
 const seenFromTheTop = (patch) => /^@@ -1(,\d+)? \+1(,\d+)? @@/.test(patch) && patch.split(/^@@ /m).length === 2;
@@ -190,13 +190,14 @@ export const diffSignature = (files, config) => {
   const exempt = (path) => Boolean(config) && neverReviewed(path, config);
   const code = files.filter((f) => !(exempt(f.filename) && (!f.previous_filename || exempt(f.previous_filename))));
   const rows = [];
-  for (const f of code.length ? code : files) {
+  for (const f of code) {
     if (typeof f.patch !== 'string' && f.status !== 'removed' && !(f.status === 'renamed' && f.changes === 0)) return null;
     const patch = typeof f.patch === 'string' ? reviewedPatch(f.filename, f.patch) : '';
     if (f.status === 'modified' && f.patch && !patch) continue; // only comments changed in this file
     rows.push([f.filename, f.previous_filename || '', f.status, patch].join('\u0000'));
   }
-  return rows.sort().join('\u0001');
+  // Never empty: a PR with nothing to review has one fixed signature, so editing its documents changes nothing here.
+  return ['reviewed part', ...rows.sort()].join('\u0001');
 };
 
 // Every 40-char sha named by a verdict line (approval, changes, self-review, closing note or owner override) in a trusted

@@ -345,3 +345,33 @@ test('a fault from the replaced reviewer is recorded even if the replacement nev
   assert.equal((await early.sweep(30)).verdicts[0].verdict, 'changes', 'a fault that lands during the move closes it');
   assert.equal(early.issue.assigneeAgentId, null);
 });
+
+test('a fault found by the replaced reviewer is recorded even when nobody is free to take the job', async (t) => {
+  const agents = [agent('hermes-cloud'), agent('openclaw-cloud')];
+  const b = board(t, { agents, onCall: (m, r, body) => (m === 'PATCH' && body.assigneeAgentId === 'id-openclaw-cloud' ? { statusCode: 500 } : null) });
+  await b.sweep(0);
+  await b.sweep(30);
+  assert.equal(b.issue.assigneeAgentId, null);
+  agents[1].status = 'paused';
+  assert.equal((await b.sweep(35)).held[0].reason, 'no_reviewer_available');
+  b.comments = [note(`VERDICT ${HEAD}: CHANGES`, { createdAt: iso(T0 + 36 * MIN) })];
+  assert.equal((await b.sweep(40)).verdicts[0].verdict, 'changes');
+  assert.equal(b.issue.status, 'done');
+});
+
+test('a run of the replaced reviewer that would not stop is tried again on the next sweep, without holding up the new one', async (t) => {
+  let refuse = true;
+  const b = board(t, { onCall: (m, r, body, x) => {
+    if (m === 'PATCH' && body.assigneeAgentId === 'id-openclaw-cloud') x.runs = [run('running', 31)];
+    return refuse && r.endsWith('/cancel') ? { statusCode: 409 } : null;
+  } });
+  await b.sweep(0);
+  assert.equal((await b.sweep(31)).failures[0].reason, 'HTTP 409');
+  assert.equal(b.issue.assigneeAgentId, 'id-openclaw-cloud');
+  const next = await b.sweep(36);
+  assert.equal(next.failures[0].reason, 'earlier_run_not_stopped');
+  assert.deepEqual(next.onTime, ['JOSA-1']);
+  refuse = false;
+  await b.sweep(41);
+  assert.equal(b.runs[0].status, 'cancelled');
+});
