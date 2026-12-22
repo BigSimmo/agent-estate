@@ -3988,3 +3988,19 @@ test('review router: a future revisit date parks the review; today or past still
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
 });
+
+test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {
+  const head = 'c'.repeat(40);
+  const issue = rrIssue({ status: 'todo', assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
+    kvLabels: { kind: 'review', handover: 'auto', author: 'codex', head, size: 'small', reviewer: 'hermes-cloud', risk: 'high' } });
+  const m = await routerSweep(t, { issue, routerOptions: { reviewHandover: 'on' } });
+  const first = await m.sweep();
+  assert.deepEqual(first.reviewHandover.failures, []);
+  assert.deepEqual(first.reviewHandover.onTime, ['JOSA-1']);
+  assert.deepEqual([first.reviewRouter.pending, first.reviewRouter.asked], [[], []]);
+  const later = await m.sweep(31 * RR_MIN);
+  assert.deepEqual(later.reviewHandover.held.concat(later.reviewHandover.failures), []);
+  assert.equal(later.reviewHandover.moved[0].to, 'openclaw-cloud');
+  assert.equal(m.issue().assigneeAgentId, 'id-openclaw-cloud');
+  assert.equal(m.reviewerName(), 'openclaw-cloud');
+});
