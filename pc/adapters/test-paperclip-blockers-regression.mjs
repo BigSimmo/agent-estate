@@ -657,3 +657,23 @@ test("CLI wrapper regression: preceding CLI flags do not bypass Paperclip PHI gu
     assert.ok(dryJson.args.includes("safe check"));
   }
 });
+
+test("reviews labelled for Hermes Cloud are not routed to a local coding agent", () => {
+  const issue = {
+    id: "33333333-3333-4333-8333-333333333333",
+    title: "Independent code review of a pull request",
+    description: "Review only: read the TypeScript changes in the pull request and report the findings here.",
+  };
+  assert.equal(shouldAutoRouteLocalCoding(issue, issue.description), true, "unlabelled wording still routes");
+  for (const kvLabels of [
+    { kind: "review" },
+    { kind: " Review " },
+    { reviewer: "hermes-cloud" },
+    { kind: "check", reviewer: "Hermes-Cloud" },
+  ]) {
+    assert.equal(shouldAutoRouteLocalCoding({ ...issue, kvLabels }, issue.description), false, JSON.stringify(kvLabels));
+  }
+  for (const kvLabels of [{}, null, { kind: "build" }, { reviewer: "codex" }, { for: "hermes-cloud" }]) {
+    assert.equal(shouldAutoRouteLocalCoding({ ...issue, kvLabels }, issue.description), true, JSON.stringify(kvLabels));
+  }
+});
