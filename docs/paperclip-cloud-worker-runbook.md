@@ -72,6 +72,23 @@ The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (H
 6. Recheck all drain conditions before restarting `paperclip-lease-sidecar`. Resume intake only after health verification. `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
 7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault. Run the pair command with the token and key in a temporary root-only folder (the worker user cannot create the key in `/run/paperclip-secrets`), save the key to the vault, then remove the folder.
 
+## When the worker keeps failing to start
+
+Every start reads all the worker's keys from 1Password, whose daily limit is shared by every agent. `vm/worker/start-gate.sh` runs first (`ExecCondition`) and limits the retries: quick failures in a row wait 15 s, 30 s, 1, 2, 4, 8 and then 15 minutes, and the ninth start is not made. The unit then stays `inactive` and one Telegram message goes out through `/etc/paperclip/notify.env`. A run of 10 minutes or more clears the count, so a single crash restarts in 15 seconds as before.
+
+- **While it is stopped, nothing takes Hermes Cloud or OpenClaw Cloud jobs.** Read `journalctl -u paperclip-cloud-worker -n 50`, fix the cause, then `systemctl start paperclip-cloud-worker`. That start has a clean count.
+- To skip a wait in progress: `systemctl stop paperclip-cloud-worker; rm -f /run/paperclip-cloud-worker.starts; systemctl start paperclip-cloud-worker`.
+- `systemctl start` returns only when the wait is over; add `--no-block` if a count is already running.
+
+**Add it to a running worker** (one restart; do not use `install-worker.sh`, which also replaces the sidecar):
+
+1. Check that 1Password answers and that no cloud job is running. Back up `/opt/paperclip/worker/fetch-cloud-secrets.sh` and `/etc/systemd/system/paperclip-cloud-worker.service`.
+2. Install `start-gate.sh` and `fetch-cloud-secrets.sh` (root, 0755) into `/opt/paperclip/worker/`, then the unit file (root, 0644), then `systemctl daemon-reload`. The gate must be there before the unit that calls it.
+3. `systemd-analyze verify paperclip-cloud-worker.service`, then `systemctl restart paperclip-cloud-worker`.
+4. Check: `active`, the log says how many secret files were written, `/run/paperclip-cloud-worker.starts` starts with `0`, and the sidecar shows a fresh cloud poll.
+
+Undo: put both backups back, `systemctl daemon-reload`, `systemctl restart paperclip-cloud-worker`, then remove `start-gate.sh`.
+
 ## Verify (before cutover)
 
 - `systemctl enable --now paperclip-cloud-worker` (enable, so it starts again after a VM reboot; `install-worker.sh` only installs the unit), confirm `systemctl is-enabled paperclip-cloud-worker` says `enabled`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.

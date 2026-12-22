@@ -48,6 +48,8 @@ jobs:
         run: node --test tools/intent/*.test.mjs
       - name: PR labels and merge gate (made-up PRs)
         run: node --test tools/pr-gate/pr-gate.test.mjs
+      - name: Cloud worker start gate (made-up keys, stand-in Telegram)
+        run: python -B -m unittest vm/worker/tests/test_start_gate.py
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
