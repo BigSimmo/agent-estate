@@ -113,6 +113,7 @@ function Send-TelegramDirectLocal([string]$msgText) {
     try {
       [IO.File]::WriteAllText($tmpMsg, $msgText, (New-Object Text.UTF8Encoding($false)))
       $p = Start-Process -FilePath $tgPy -ArgumentList @('-I', "`"$tgSender`"", '--profile', 'default', '--chat-id', "$chatId", '--text-file', "`"$tmpMsg`"") -NoNewWindow -PassThru -RedirectStandardOutput "$tmpMsg.out" -RedirectStandardError "$tmpMsg.err"
+      $null = $p.Handle  # cache the handle, or ExitCode stays null and a sent alert is sent again (PowerShell #5421)
       if ($p.WaitForExit(20000) -and $p.ExitCode -eq 0) { return $true }
       if (-not $p.HasExited) { try { $p.Kill() } catch { } }
     } catch { }
