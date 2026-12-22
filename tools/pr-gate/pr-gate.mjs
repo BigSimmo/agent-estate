@@ -24,6 +24,7 @@ export const CONTEXT = 'pr-gate';
 const REVIEW_CONTEXT = 'guard-review';
 const BOT = 'github-actions[bot]';
 // Agent comments posted through these apps have no OWNER/MEMBER association.
+const UNHYPHENATED_REPOS = new Set(['psychsift', 'communication', 'medications', 'yarn']);
 const TRUSTED_BOTS = new Set(['bigsimmo-agents[bot]']);
 const JOSH_LABELS = ['needs-josh', 'josh-merge']; // josh-merge is the older name and still counts
 const HOLD_LABELS = ['hold', ...JOSH_LABELS];
@@ -70,8 +71,20 @@ const same = (a, b) => a.toLowerCase() === b.toLowerCase();
 const trusted = (c) => TRUSTED_ASSOCIATIONS.has(c.author_association)
   || (c.user?.type === 'Bot' && TRUSTED_BOTS.has((c.user.login || '').toLowerCase()));
 
+// His words must name this PR, so a yes to one PR can never lift the hold on another. The same number exists in several
+// repositories, so when he names a repository beside the number it has to be this one.
+export function namesPr(words, number, repo) {
+  const name = repo.split('/').pop().toLowerCase();
+  const re = new RegExp(`(?:([A-Za-z0-9._-]+)(/pull/|\\s*#\\s*|\\s+))?(?<![0-9.])${number}(?![0-9])`, 'g');
+  return [...words.matchAll(re)].some(([, before = '', gap = '']) => {
+    const word = before.toLowerCase();
+    const isRepo = gap === '#' || gap === '/pull/' || word.includes('-') || UNHYPHENATED_REPOS.has(word);
+    return !word || !isRepo || word === name;
+  });
+}
+
 // Commands count only as whole lines at the first column, outside fenced code, so quoting one does nothing.
-export function commandsIn(comment, number) {
+export function commandsIn(comment, number, repo = '') {
   if (!trusted(comment)) return [];
   const at = Date.parse(comment.updated_at || comment.created_at);
   const lines = [];
@@ -80,9 +93,7 @@ export function commandsIn(comment, number) {
     if (/^\s*(```|~~~)/.test(l)) fenced = !fenced;
     else if (!fenced) lines.push(l);
   }
-  // His words must name this PR, so a yes to one PR can never lift the hold on another.
-  const named = new RegExp(`(?<![0-9])${number}(?![0-9])`);
-  const joshNamedIt = lines.some((l) => named.test(JOSH_WORDS_RE.exec(l)?.[1] || ''));
+  const joshNamedIt = lines.some((l) => namesPr(JOSH_WORDS_RE.exec(l)?.[1] || '', number, repo));
   const out = [];
   for (const l of lines) {
     for (const [kind, re] of Object.entries(LINE)) {
@@ -95,9 +106,9 @@ export function commandsIn(comment, number) {
 }
 
 // Replays comments and label changes in time order. Returns what is in force now.
-export function replay({ number, body = '', comments, events, config, now, joshPath = '' }) {
+export function replay({ repo, number, body = '', comments, events, config, now, joshPath = '' }) {
   const since = Date.parse(config.since);
-  const steps = comments.flatMap((c) => commandsIn(c, number));
+  const steps = comments.flatMap((c) => commandsIn(c, number, repo));
   for (const e of events) {
     if ((e.event !== 'labeled' && e.event !== 'unlabeled') || !HOLD_LABELS.includes(e.label?.name)) continue;
     const mine = e.actor?.login === BOT;
@@ -164,7 +175,7 @@ const awst = (ms) => `${new Date(ms + 8 * 3600e3).toISOString().slice(11, 16)} A
 // Pure: the labels a PR should carry and the status it should show.
 export function decide({ repo, pr, files, comments, events, reviews, checkRuns, statuses, unresolved, sameDiff = [], config, reviewConfig, now }) {
   const joshPath = (config.joshPaths?.[repo] || []).find((p) => files.some((f) => f.startsWith(p)));
-  const { owner, agentHolds, joshHolds, claim, liftedByHand } = replay({ number: pr.number, body: pr.body || '', comments, events, config, now, joshPath });
+  const { owner, agentHolds, joshHolds, claim, liftedByHand } = replay({ repo, number: pr.number, body: pr.body || '', comments, events, config, now, joshPath });
   const labels = new Set([OWNER + owner]);
   if (agentHolds.size || joshHolds.has('hold')) labels.add('hold');
   if (joshPath || [...joshHolds.keys()].some((k) => k !== 'hold')) labels.add('needs-josh');

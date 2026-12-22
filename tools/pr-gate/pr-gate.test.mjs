@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandsIn, replay, decide, labelChanges, checksState, processPr, loadConfig, STATES } from './pr-gate.mjs';
+import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, STATES } from './pr-gate.mjs';
 import { loadConfig as loadReviewConfig } from '../guard-review/guard-review.mjs';
 
 const config = { ...loadConfig(), since: '2026-12-22T00:00:00Z' };
@@ -11,7 +11,7 @@ const OWN = 'owner: AI System';
 const HEAD = 'a'.repeat(40);
 const say = (at, body, more = {}) => ({ created_at: at, updated_at: at, body, author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' }, ...more });
 const label = (at, name, event = 'labeled', login = 'BigSimmo') => ({ created_at: at, event, label: { name }, actor: { login } });
-const run = (over = {}) => replay({ number: 789, body: MINE, comments: [], events: [], config, now: Date.parse(T(13)), ...over });
+const run = (over = {}) => replay({ repo: 'BigSimmo/ai-rules', number: 789, body: MINE, comments: [], events: [], config, now: Date.parse(T(13)), ...over });
 const ok = [{ id: 1, name: 'tests', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }];
 const facts = (over = {}) => ({
   repo: 'BigSimmo/agent-estate', files: ['docs/readme.md'], comments: [], events: [], reviews: [], checkRuns: ok, statuses: [], unresolved: 0,
@@ -59,6 +59,17 @@ test("Josh's words lift a hold only for the PR they name", () => {
   assert.equal(yes('yes, merge 7891'), 1);
   assert.equal(yes('merge everything'), 1);
   assert.equal(run({ events, comments: [say(T(9), 'JOSH-OK: codex')] }).joshHolds.size, 1);
+});
+
+test('a yes for the same number in another repository does not count', () => {
+  const list = 'I approve clinical-rag-mcp#53, agent-estate#376 and edge-platform#162.';
+  assert.ok(namesPr(list, 53, 'BigSimmo/clinical-rag-mcp'));
+  assert.ok(!namesPr(list, 53, 'BigSimmo/josh-mcp-gateway'));
+  assert.ok(!namesPr('merge ward-flow 162', 162, 'BigSimmo/edge-platform'));
+  assert.ok(!namesPr('merge PsychSift 162', 162, 'BigSimmo/edge-platform'));
+  assert.ok(namesPr('yes, merge PR 162', 162, 'BigSimmo/edge-platform'));
+  assert.ok(namesPr('yes https://github.com/BigSimmo/edge-platform/pull/162', 162, 'BigSimmo/edge-platform'));
+  assert.ok(!namesPr('yes https://github.com/BigSimmo/ai-rules/pull/162', 162, 'BigSimmo/edge-platform'));
 });
 
 test('a new hold after his yes holds again', () => {

@@ -34,7 +34,7 @@ Start the line at the left edge of a PR comment.
 
 - Each PR belongs to the project that built it (Josh, 22 Dec 2026). The robot works this out from the project link in the PR text; a PR with no such link belongs to the PR takeover project.
 - Only the owning project can claim. The first claim wins. A claim lapses by itself, so an agent that stops cannot block a PR for long.
-- You can lift only your own hold. Every other hold needs Josh's words, and they must include the PR number.
+- You can lift only your own hold. Every other hold needs Josh's words, and they must include the PR number. If they name a repository, it must be this one.
 - Taking a hold label off by hand, or deleting the hold comment, does nothing: the PR stays blocked and the label comes back.
 
 ## What it does not do
