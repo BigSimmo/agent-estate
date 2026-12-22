@@ -38,6 +38,9 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const RUN_FEED_LIMIT = 200;
 const REQUEST_TIMEOUT_MS = 15_000;
+// The board computes blocker, review and recovery details for every open issue before it answers, so a
+// whole-list read takes longer than any other call (15.5 and 17.9 s live on 22 Dec 2026).
+const ISSUE_LIST_TIMEOUT_MS = 60_000;
 
 export const ESCALATION_THRESHOLDS_HOURS = {
   urgent: [1, 4],
@@ -2114,8 +2117,12 @@ export async function sweepOnce(options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const startedAt = performance.now();
   const timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  const issueListTimeoutMs = options.issueListTimeoutMs ?? options.requestTimeoutMs ?? ISSUE_LIST_TIMEOUT_MS;
+  // Only whole-list reads get the longer limit; writes and single-issue reads keep the short one.
+  const isIssueList = (method, route) => method === 'GET' && /^\/api\/(?:companies\/[^/]+\/)?issues\?/.test(route);
   const paperclip = (method, route, headers, body = null) =>
-    httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
+    httpJson(paperclipHost, paperclipPort, method, route, headers, body,
+      isIssueList(method, route) ? issueListTimeoutMs : timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
   const reassignMode = stuckReassignMode(options);

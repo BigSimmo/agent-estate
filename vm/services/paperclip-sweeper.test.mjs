@@ -1292,6 +1292,23 @@ test('a dripping response body cannot outlast the request deadline', async (t) =
   assert.ok(sent < 15, 'the deadline must abort the response before it finishes');
   assert.deepEqual(writes(), []);
 });
+
+test('a slow issue list outlasts the ordinary request limit, but still has its own limit', async (t) => {
+  let listDelayMs = 250;
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': (_req, _body, res) => { setTimeout(() => res.end('[]'), listDelayMs); },
+    '/worker-leases/status': (_req, _body, res) => { setTimeout(() => res.end('{"activeLeases":[]}'), 250); },
+  });
+  const limits = { ...options, automationCheck: false, requestTimeoutMs: 100 };
+  const report = await sweepOnce({ ...limits, issueListTimeoutMs: 5000 });
+  assert.equal(report.leaseCheckUnavailable, true, 'other reads keep the short limit');
+  listDelayMs = 1000;
+  requests.length = 0;
+  await assert.rejects(sweepOnce({ ...limits, issueListTimeoutMs: 100 }), /aborted/);
+  assert.equal(requests.filter(([, route]) => /\/issues\?/.test(route)).length, 1, 'a timed-out list read is not repeated');
+  assert.deepEqual(writes(), []);
+});
+
 test('stored proof never overrides a lease, execution lock or recovery hold', async (t) => {
   const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier:id, statusVersion:3 }));
   issues[1].executionLockedAt = lockedAt;
