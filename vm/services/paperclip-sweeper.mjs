@@ -1773,7 +1773,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       const noteAskFailure = (error) => {
         const why = String(error?.message || error).slice(0, 80);
         rr.failures.push({ issueId: issue.id, identifier, reason: why });
-        if (why === 'estop_active' || why === 'writer credential required' || /^HTTP 40[13]$/.test(why)) stopped = true;
+        if (why === 'estop_active' || why === 'writer credential required' || /^(?:flag )?HTTP 40[13]$/.test(why)) stopped = true;
       };
       let outcome = 'no_reviewer';
       if (current && authors.has(current.id)) outcome = 'reviewer_is_author';

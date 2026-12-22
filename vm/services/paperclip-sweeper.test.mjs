@@ -3791,6 +3791,38 @@ test('review router: a failed escalation flag retry stays on that issue and late
   assert.ok(mock.requests.some(([, url]) => url.startsWith('/api/issues/rv-2')), JSON.stringify(mock.requests));
 });
 
+for (const statusCode of [401, 403]) {
+  test(`review router: a needs=josh flag refused with HTTP ${statusCode} stops the pass`, async (t) => {
+    const issues = Object.fromEntries(['rv-1', 'rv-2'].map((id, i) => [id, rrIssue({ id, identifier: `JOSA-${i + 1}` })]));
+    const routes = {
+      '/api/companies/company/issues': ({ url }) => (url.includes('status=done') ? [] : Object.values(issues)),
+      '/api/companies/company/agents': () => rrAgents(),
+      '/api/companies/company/heartbeat-runs': () => [],
+    };
+    for (const id of Object.keys(issues)) {
+      routes[`/api/issues/${id}`] = ({ method }, body) => {
+        if (method === 'PATCH') {
+          if (body?.kvLabels?.needs === 'josh') return { statusCode };
+          return (issues[id] = { ...issues[id], ...body });
+        }
+        return issues[id];
+      };
+      routes[`/api/issues/${id}/comments`] = ({ method }) => (method === 'POST' ? { statusCode: 503 } : []);
+    }
+    const mock = await mockSweep(t, routes);
+    const estopFile = join(mock.options.stateFile, '..', 'estop');
+    const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', estopFile, automationCheck: false,
+      taskHygieneCheck: false, staleLockRelease: 'off', reviewRouter: 'on', notify: async () => ({ sent: true }) });
+    assert.deepEqual(report.reviewRouter.failures, [{ issueId: 'rv-1', identifier: 'JOSA-1', reason: `flag HTTP ${statusCode}` }]);
+    assert.equal(issues['rv-1'].kvLabels?.reviewer, 'hermes-cloud');
+    assert.equal(issues['rv-2'].kvLabels?.reviewer, undefined);
+    // The missed flag stays pending, so a later sweep retries it once the credential works.
+    const state = JSON.parse(readFileSync(mock.options.stateFile, 'utf8'));
+    assert.equal(state.reviewRouter['rv-1'].commentFailed, mock.options.nowMs);
+    assert.equal(state.reviewRouter['rv-1'].commentFlagged, undefined);
+  });
+}
+
 test('review router: a completed assignment still counts toward the ask cap when comment and flag both fail', async (t) => {
   const issues = Object.fromEntries(Array.from({ length: 7 }, (_, i) => {
     const n = i + 1;
