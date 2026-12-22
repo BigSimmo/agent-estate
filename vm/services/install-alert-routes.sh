@@ -2,7 +2,7 @@
 # Installs the alert routes job on the Paperclip server. Run as root: bash -s <check|install|verify|block-telegram|unblock-telegram|undo>
 # Holds no secrets. /etc/paperclip/alert-routes.env must already exist (see docs/alert-routes.md).
 set -euo pipefail
-SHA=fb45fa7821a52bf6eef1b9ca7527c139912be820
+SHA=80916d49d89228b014f0443e225901c423acadf8
 RAW="${RAW:-https://raw.githubusercontent.com/BigSimmo/agent-estate/$SHA/vm/services}"
 R="${ROOT:-}"                       # test prefix only
 SVC=$R/opt/paperclip/services; UNIT=$R/etc/systemd/system; ENVD=$R/etc/paperclip
@@ -10,8 +10,8 @@ BK=$R/root/audit-fix-backups/alert-routes
 NAME=paperclip-alert-routes; OWNER="${OWNER:-root:root}"
 DROP=$UNIT/$NAME.service.d
 FILES="
-858fe81229d48342cf35d8e8d6a37217437f4531c8c06a2b3c42b37ab8af0250 $NAME.mjs $SVC
-e3d35f089402506db41b9572afc4824bbb7c7562ac2c29690453c87d525a33c7 quiet-hours.mjs $SVC
+888e1db98ee06eb1554c24257e54bee5653c0bdacafbb033cf5c8db779f5e5c2 $NAME.mjs $SVC
+43120ce58db11f55d50915d59a51a91c204f8fb13ce9cfb1f451d82b0bde7359 quiet-hours.mjs $SVC
 e5f6ad5e92f609d83382f75304ae73c156da49653f6b739a31fbe1e7971ddaf5 quiet-hours.json $SVC
 89e4700965fdf01aa5327e5ac90ece6f0771d0dd329ecef9d7687ee890fa79e5 $NAME.service $UNIT
 74c737a0935e6fb79633ed635237444834042704e53c3ecfc37c9647c92fd40e $NAME.timer $UNIT
