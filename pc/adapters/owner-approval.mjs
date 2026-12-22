@@ -395,8 +395,22 @@ export const HELD_COMMAND_RULES = Object.freeze([
 export function detectHeldCommandReason(text) {
   const s = String(text ?? "");
   const hit = HELD_COMMAND_RULES.find(([re]) => re.test(s));
-  return hit ? hit[1] : "";
+  return hit ? hit[1] : irreversibleReason(s);
 }
+
+// Josh, 22 Dec 2026: a command that wipes a disk always needs his own typed yes, for every agent. The whole disk, boot and
+// restore-point rule above, plus these further spellings, is therefore the "unrecoverable-delete" hard line, so only a typed
+// record signed as a hard line counts. Mirrors irreversibleReason() in ai-rules scripts/admin-broker/admin-core.mjs
+// (the two lines below are kept identical to it): change both together.
+export const IRREVERSIBLE_HARD_LINE = "unrecoverable-delete";
+const DISK_HOLD = HELD_COMMAND_RULES.find(([, why]) => why.startsWith("touches disks"));
+const DISK_MORE_RE = /(?<![\w$.-])format(?:\.com|\.exe)?(?:\s+\/\S+)*\s+(?:[a-z]:\\?(?=[\s"'`;|&)}]|$)|\\\\[.?]\\)|\b(?:Reset-PhysicalDisk|Remove-VirtualDisk|Remove-StoragePool|diskshadow|systemreset)\b|\bshadowcopy\b[^;|&\n]*\bdelete\b|\bWin32_ShadowCopy\b[\s\S]*(?:\bDelete\b|Remove-(?:CimInstance|WmiObject))|\bWin32_Volume\b[\s\S]*\bFormat\b\s*(?:\(|$)|\bMSFT_(?:Disk|PhysicalDisk|VirtualDisk|StoragePool|Partition|Volume)\b[\s\S]*(?:Invoke-(?:Cim|Wmi)Method|Remove-CimInstance)|\bof=\\\\[.?]\\|\bOpenWrite\b[^;|\n]*\bPhysicalDrive\d/i;
+const unquoted = s => s.replace(/["']\s*\+\s*["']/g, '').replace(/[`^"']/g, '');
+export function irreversibleReason(text) {
+  const s = String(text ?? "");
+  return [s, unquoted(s)].some(x => DISK_HOLD[0].test(x) || DISK_MORE_RE.test(x)) ? DISK_HOLD[1] : "";
+}
+export const detectHardLine = text => (irreversibleReason(text) ? IRREVERSIBLE_HARD_LINE : null);
 
 // Refusals in verifyOwnerApprovalV2 that run AFTER the hard-line-needs-typed-words check.
 const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "already-used"]);
@@ -513,8 +527,9 @@ export function withOwnerApprovalLine(prompt, comments, opts = {}) {
   const heldCommandReason = rest.heldCommandReason === undefined
     ? (detectHeldCommandReason(prompt) || null)
     : (rest.heldCommandReason || null);
+  const hard_line = rest.hard_line === undefined ? detectHardLine(prompt) : rest.hard_line;
   let r;
-  try { r = findOwnerApprovalForRun(comments, { ...rest, heldCommandReason }); } catch { r = { ok: false, reason: "verification error", heldReason: heldCommandReason }; }
+  try { r = findOwnerApprovalForRun(comments, { ...rest, heldCommandReason, hard_line }); } catch { r = { ok: false, reason: "verification error", heldReason: heldCommandReason }; }
   const nonce = freshNonce(prompt, nonceGen);
   const rec = r.ok ? r.record : null;
   const line = rec

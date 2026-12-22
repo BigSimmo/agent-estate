@@ -21,7 +21,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { claimOwnerApproval, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApproval, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -1021,13 +1021,14 @@ const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and th
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
 const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
 const heldCommandReason = detectHeldCommandReason(rawPrompt) || null;
+const hard_line = detectHardLine(rawPrompt); // disk, boot or restore-point task: only Josh's typed hard-line record counts
 const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}${keepGoingLimit(brief.issue) > 0 ? `\n${BLOCKER_NOTE}` : ""}\n\n${rawPrompt}` : rawPrompt;
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
 // The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
 // Lookup only: the approval is claimed (single use) just before the task is really sent, see below.
 let approvalMatch = null;
-const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map(), heldCommandReason }).prompt;
+const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map(), heldCommandReason, hard_line }).prompt;
 let prompt = await (async () => {
   if (!boardPrompt) return boardPrompt;
   if (!brief.issue?.id) return noRecord();
@@ -1038,7 +1039,7 @@ let prompt = await (async () => {
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, target, publicKeys: keys, heldCommandReason,
+      issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
     });
     approvalMatch = out.match;

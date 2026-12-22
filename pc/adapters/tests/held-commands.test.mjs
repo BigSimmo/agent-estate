@@ -14,6 +14,7 @@ import {
   MARKER_V2,
   RUN_STEP,
   canonicalV2,
+  detectHardLine,
   detectHeldCommandReason,
   findOwnerApprovalForRun,
   loadOwnerPublicKeys,
@@ -245,10 +246,38 @@ test("security refusal order is preserved on held commands", () => {
 test("run-openclaw.mjs wires detectHeldCommandReason(rawPrompt) into withOwnerApprovalLine", () => {
   const src = readFileSync(path.join(dir, "..", "run-openclaw.mjs"), "utf8");
   assert.match(src, /import\s*\{[^}]*\bdetectHeldCommandReason\b[^}]*\}\s*from\s*"\.\/owner-approval\.mjs"/);
+  assert.match(src, /const\s+hard_line\s*=\s*detectHardLine\(rawPrompt\);/);
   assert.match(src, /const\s+heldCommandReason\s*=\s*detectHeldCommandReason\(rawPrompt\)\s*\|\|\s*null;/);
   const calls = src.match(/withOwnerApprovalLine\([\s\S]*?\}\)/g) || [];
   assert.equal(calls.length, 2, "expected noRecord and comment-lookup calls");
   for (const call of calls) {
     assert.match(call, /\bheldCommandReason\b/, `call passes heldCommandReason: ${call}`);
+    assert.match(call, /\bhard_line\b/, `call passes hard_line: ${call}`);
   }
+});
+
+// Josh, 22 Dec 2026 (job 29): disk, boot and restore-point tasks are the unrecoverable-delete hard line.
+test("disk tasks need a typed record signed as a hard line; the other six held kinds are unchanged", () => {
+  const opts = { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION };
+  for (const text of [HELD_CASES[3][1], "please run: cmd /c format d: /q /y", "CLEAR-DISK -Number 1", "cmd /c disk^part /s x.txt", "Reset-PhysicalDisk x"]) {
+    assert.equal(detectHardLine(text), "unrecoverable-delete", text);
+    assert.equal(detectHeldCommandReason(text), HELD_CASES[3][2], text);
+    assert.equal(withOwnerApprovalLine(text, [comment(signRec())], opts).reason, "hard-line-needs-hard-line-record", text);
+    assert.equal(withOwnerApprovalLine(text, [comment(mkCard({ risk: "hard_line" }))], opts).reason, "hard-line-needs-typed-words", text);
+    assert.ok(withOwnerApprovalLine(text, [comment(signRec({ risk: "hard_line", words: "yes, erase disk 1" }))], opts).line, text);
+  }
+  for (const [label, text] of HELD_CASES.filter((_, i) => i !== 3)) {
+    assert.equal(detectHardLine(text), null, label);
+    assert.ok(withOwnerApprovalLine(text, [comment(signRec())], opts).line, label);
+  }
+  for (const text of [...ORDINARY_CASES, "Get-Disk", "Get-Date -Format D", "dotnet format D:\\repo"]) assert.equal(detectHardLine(text), null, text);
+});
+
+test("the further disk spellings match the admin helper line for line when it is present", () => {
+  const core = process.env.ADMIN_CORE_PATH || "C:\\Users\\joshs\\ai-rules\\scripts\\admin-broker\\admin-core.mjs";
+  if (!existsSync(core)) return;
+  const pick = file => readFileSync(file, "utf8").split(/\r?\n/).filter(l => /^const (?:DISK_MORE_RE|unquoted) = /.test(l));
+  const theirs = pick(core);
+  if (!theirs.length) return; // an older helper without these lines
+  assert.deepEqual(pick(path.join(dir, "..", "owner-approval.mjs")), theirs);
 });
