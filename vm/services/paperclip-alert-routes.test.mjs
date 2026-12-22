@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  FIXED, LOUD_TEST_TEXT, MESSAGES, TEST_TEXT, loudTest, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+  FIXED, LOUD_TEST_TEXT, MESSAGES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
 
 const MIN = 60_000;
@@ -26,6 +26,7 @@ function rig(overrides = {}) {
     freeGb: async (dir) => { const v = dir === '/' ? w.main : w.data; if (v === null) throw new Error('unreadable'); return v; },
     estop: () => ({ active: w.stop, reason: 'synthetic private reason' }),
     telegram: route('telegram'), pushover: route('pushover'),
+    choices: async () => w.choices ?? null,
     ping: async (_address, suffix) => { w.pings.push(suffix); return w.pingUp; },
     log: () => {}, ...extra,
   });
@@ -336,4 +337,72 @@ test('the units run every five minutes, as the service account, with a private s
   for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/notify.env', 'EnvironmentFile=/etc/paperclip/alert-routes.env']) {
     assert.ok(service.split(/\r?\n/).includes(line), line);
   }
+});
+
+const pick = (alerts, now = NOON) => readChoices({ version: 1, alerts }, now);
+
+test('a silenced alert waits, then is sent when the silence ends if it is still wrong', async () => {
+  const w = rig({ main: 1.5, choices: pick({ 'main-disk': { route: 'both', hours: 'day', silencedUntil: NOON + 60 * MIN } }) });
+  for (let i = 0; i < 6; i++) await w.pass(NOON + i * 10 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 61 * MIN);
+  assert.deepEqual(w.take().map((m) => m.name), ['telegram', 'pushover']);
+});
+
+test('no choice can quiet the emergency stop or a data disk that is almost full', async () => {
+  const quiet = { route: 'telegram', hours: 'day', silencedUntil: NIGHT + 600 * MIN };
+  const w = rig({ stop: true, data: 0.4, choices: { ...pick({ 'data-disk': quiet }, NIGHT), stop: quiet } });
+  await w.pass(NIGHT);
+  assert.deepEqual(w.take().map((m) => `${m.name}:${m.level}`).sort(), ['pushover:now', 'pushover:now', 'telegram:now', 'telegram:now']);
+});
+
+test('the chosen route goes first, and the other still carries an alert it refuses', async () => {
+  const w = rig({ main: 0.9, choices: pick({ 'main-disk': { route: 'pushover', hours: 'any', silencedUntil: null } }, NIGHT) });
+  await w.pass(NIGHT);
+  assert.deepEqual(w.take().map((m) => m.name), ['pushover'], 'at night, because he chose any hour');
+  const b = rig({ main: 0.9, pushoverSendFails: true, choices: w.choices });
+  await b.pass(NOON);
+  assert.deepEqual(b.take().map((m) => m.name), ['telegram']);
+});
+
+test('if the hub gives no answer, the last good choices still apply', async () => {
+  const w = rig({ choices: pick({ 'main-disk': { silencedUntil: NOON + 60 * MIN } }) });
+  await w.pass(NOON);
+  Object.assign(w, { choices: null, main: 1.5 });
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 10 * MIN, { choices: async () => { throw new Error('synthetic'); } });
+  assert.deepEqual(w.take(), []);
+});
+
+test('turning the hub link off drops an old silence at once', async () => {
+  const w = rig({ choices: pick({ 'main-disk': { silencedUntil: NOON + 60 * MIN } }) });
+  await w.pass(NOON);
+  w.main = 0.9;
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 10 * MIN, { choices: undefined }); // the real reader, with no token file set
+  assert.equal(w.take().length, 2);
+});
+
+test('bad choices fall back to standard behaviour', () => {
+  assert.equal(readChoices(null, NOON), null);
+  assert.equal(readChoices({ version: 2, alerts: {} }, NOON), null);
+  assert.deepEqual(pick({ stop: { silencedUntil: NOON + MIN }, telegram: { route: 'page', hours: 'x', silencedUntil: NOON + 91 * 24 * 60 * MIN } }),
+    { telegram: { route: null, hours: null, silencedUntil: null } });
+});
+
+test('the hub is asked only when a token file is set', async () => {
+  let asked = 0;
+  assert.deepEqual(await fetchChoices({}, NOON, async () => { asked++; }), {});
+  assert.equal(await fetchChoices({ EDGE_HUB_TOKEN_FILE: '/nonexistent/token' }, NOON, async () => { asked++; }), null);
+  assert.equal(asked, 0);
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-token-')), 't');
+  writeFileSync(file, 'synthetic\n');
+  const calls = [];
+  const got = await fetchChoices({ EDGE_HUB_TOKEN_FILE: file }, NOON, async (c) => { calls.push(c); return { ok: true, json: { version: 1, alerts: {} } }; });
+  assert.deepEqual(got, {});
+  assert.equal(calls[0].host, 'edge.joshsimpson.me');
+  assert.equal(calls[0].headers.authorization, 'Bearer synthetic');
+  assert.equal(await fetchChoices({ EDGE_HUB_TOKEN_FILE: file }, NOON, async () => ({ ok: false, json: null })), null);
 });

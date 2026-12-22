@@ -23,6 +23,7 @@ const FAILS_BEFORE_ALERT = 2;
 const PASSES_BEFORE_CLEAR = 2;
 const MAX_UNCONFIRMED_SENDS = 2; // a message whose result was never saved is repeated at most once
 const HUB = 'https://edge.joshsimpson.me';
+const MAX_SILENCE_MS = 90 * 24 * HOUR_MS;
 
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-alert-routes/state.json';
 // `any` levels: 1 = low, 2 = nearly full (daytime), 3 = any hour. clearGb stops a reading that hovers from flapping.
@@ -73,12 +74,12 @@ export function renderMessage(key) {
 }
 
 /** One HTTPS call. Resolves { ok, status, json }; never throws and never exposes the address, which can hold a key. */
-export function httpsCall({ host, method = 'GET', reqPath, json, timeoutMs = 15_000 }) {
+export function httpsCall({ host, method = 'GET', reqPath, json, timeoutMs = 15_000, headers = {} }) {
   return new Promise((resolve) => {
     const body = json === undefined ? null : JSON.stringify(json);
     // family 4: the server has no IPv6 route.
     const req = https.request({ hostname: host, family: 4, method, path: reqPath, timeout: timeoutMs,
-      headers: body === null ? {} : { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) } },
+      headers: body === null ? headers : { ...headers, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) } },
     (res) => {
       let text = '';
       res.setEncoding('utf8');
@@ -146,6 +147,53 @@ export function watcherAddress(value) {
   return { host: url.host, reqPath: url.pathname.replace(/\/$/, '') };
 }
 
+const ADJUSTABLE = ['data-disk', 'main-disk', 'disk-check', 'telegram', 'pushover', 'watcher']; // never the stop
+
+/** Josh's choices from the hub page, checked again here. Null means the answer can't be used. */
+export function readChoices(json, nowMs) {
+  if (json?.version !== 1 || !json.alerts || typeof json.alerts !== 'object') return null;
+  const choices = {};
+  for (const id of ADJUSTABLE) {
+    const raw = Object.hasOwn(json.alerts, id) ? json.alerts[id] : null;
+    if (!raw || typeof raw !== 'object') continue;
+    const until = raw.silencedUntil;
+    choices[id] = {
+      route: ['both', 'telegram', 'pushover'].includes(raw.route) ? raw.route : null,
+      hours: ['any', 'day'].includes(raw.hours) ? raw.hours : null,
+      silencedUntil: Number.isFinite(until) && until > nowMs && until <= nowMs + MAX_SILENCE_MS ? until : null,
+    };
+  }
+  return choices;
+}
+
+/**
+ * Asks the hub for his choices. A failure gives null, and the last good copy stays in use. With no token file
+ * set the link is turned off, so old choices are dropped and the standard behaviour applies.
+ */
+export async function fetchChoices(env, nowMs, call = httpsCall) {
+  if (!env.EDGE_HUB_TOKEN_FILE) return {};
+  let token = '';
+  try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { return null; }
+  if (!/^[\x21-\x7e]+$/.test(token)) return null;
+  const r = await call({ host: new URL(HUB).host, reqPath: '/api/alert-settings', timeoutMs: 10_000, headers: { authorization: `Bearer ${token}` } });
+  return r.ok ? readChoices(r.json, nowMs) : null;
+}
+
+/** How one message goes out: the routes in order, how many must take it, and whether it waits. */
+export function plan(id, fault, choice, nowMs, hold) {
+  const level = fault.fixed ? 'fixed' : MESSAGES[`${id}:${fault.level}`][0];
+  const standard = { level, order: ['telegram', 'pushover'], needed: level === 'amber' || level === 'fixed' ? 1 : 2, wait: level !== 'now' && hold('amber', nowMs) };
+  if (!choice || level === 'now' || !ADJUSTABLE.includes(id)) return standard;
+  // The chosen route goes first. The other is used only if it refuses, so a choice can't lose an alert.
+  const route = level === 'fixed' && choice.route === 'both' ? null : choice.route;
+  return {
+    level,
+    order: route === 'pushover' ? ['pushover', 'telegram'] : standard.order,
+    needed: route === 'both' ? 2 : route ? 1 : standard.needed,
+    wait: (choice.silencedUntil !== null && choice.silencedUntil > nowMs) || (choice.hours === 'any' ? false : standard.wait),
+  };
+}
+
 function diskLevel(disk, freeGb, previousLevel) {
   const level = disk.limitsGb.filter((limit) => freeGb < limit).length;
   // Between the first limit and clearGb, an open warning stays open at its lowest level.
@@ -192,6 +240,7 @@ export async function runPass({
   pushover = pushoverRoute(env),
   ping = async (address, suffix) => (await httpsCall({ host: address.host, reqPath: `${address.reqPath}${suffix}`, timeoutMs: 10_000 })).ok,
   hold = (category, at) => shouldHold(category, at),
+  choices = () => fetchChoices(env, nowMs),
   save = saveState,
   dryRun = false,
   log = console.log,
@@ -211,6 +260,9 @@ export async function runPass({
       return { ok: false, stateSaved: false, sent: [] };
     }
   }
+
+  // His choices never hold anything up: with no answer, the last good copy or the standard behaviour applies.
+  state.choices = (await choices().catch(() => null)) ?? state.choices ?? {};
 
   // 1. Test both routes.
   const up = {};
@@ -295,15 +347,15 @@ export async function runPass({
   };
   for (const [id, fault] of Object.entries(state.faults)) {
     const key = `${id}:${fault.level}`;
-    const level = fault.fixed ? 'fixed' : MESSAGES[key][0];
     if (!fault.fixed && (fault.level <= fault.sentLevel || fault.clear > 0)) continue; // improved or clearing: stay quiet
-    if (level !== 'now' && hold('outage', nowMs)) continue;
+    const { level, order, needed, wait } = plan(id, fault, state.choices[id], nowMs, hold);
+    if (wait) continue;
     const text = fault.fixed ? FIXED[id] : renderMessage(key);
-    const oneIsEnough = level === 'amber' || level === 'fixed'; // Telegram first, Pushover if Telegram won't take it
-    for (const name of ['telegram', 'pushover']) {
+    const oneIsEnough = needed === 1;
+    for (const name of order) {
       if (fault.routes[name]) continue;
       if (dryRun) {
-        if (oneIsEnough && !up[name] && name === 'telegram') continue;
+        if (oneIsEnough && !up[name] && name === order[0]) continue;
       } else {
         if (!stateSaved || !(await trySend(fault, name, text, level))) {
           if (level === 'fixed' && !fault.fixed) break; // the refusal itself withdrew this message
@@ -317,7 +369,7 @@ export async function runPass({
     }
     if (dryRun) continue;
     const delivered = ['telegram', 'pushover'].filter((name) => fault.routes[name]).length;
-    if (delivered >= (oneIsEnough ? 1 : 2)) {
+    if (delivered >= needed) {
       if (fault.fixed) delete state.faults[id];
       else fault.sentLevel = fault.level;
     }

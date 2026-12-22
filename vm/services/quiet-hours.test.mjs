@@ -21,7 +21,9 @@ test('quiet-hours boundaries: 20:59 open, 21:00 hold, 06:59 hold, 07:00 open', (
 
 test('never holds ESTOP, safety alerts, or direct replies even at 02:00 AWST', () => {
   const twoAm = awst('02:00');
-  for (const cat of ['estop', 'ESTOP', 'safety_alert', 'safety', 'red', 'critical', 'direct_reply', 'reply']) {
+  for (const cat of ['estop', 'ESTOP', 'safety_alert', 'safety', 'red', 'critical', 'direct_reply', 'reply',
+    'security', 'owner_reply', 'reply_to_josh', 'outage', 'dead_man', 'guard_trip', 'phi_stop', 'secret_leak', 'failed_backup',
+    'failed_restore', 'unknown', '', null, undefined]) {
     assert.equal(shouldHold(cat, twoAm), false, `${cat} must never be held`);
   }
 });
