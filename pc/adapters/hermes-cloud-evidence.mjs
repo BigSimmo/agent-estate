@@ -45,7 +45,7 @@ export function evidenceComment(content) {
   return comment.length <= 4000 ? { comment } : null;
 }
 
-async function remote(command, env, execute, windows) {
+async function remote(command, env, execute, windows, timeout = 8000) {
     let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "hermes-cloud"];
     if (!windows) {
       const installed = new URL("./dispatch-cloud.mjs", import.meta.url);
@@ -54,7 +54,7 @@ async function remote(command, env, execute, windows) {
       args = sshArgs(env).slice(0, -1);
     }
     const { stdout } = await execute(env.HERMES_CLOUD_SSH_EXE || "ssh", ["-n", ...args, command], {
-      env, timeout: 8000, maxBuffer: 4096, windowsHide: true,
+      env, timeout, maxBuffer: 4096, windowsHide: true,
     });
     return String(stdout).trimEnd();
 }
@@ -66,6 +66,39 @@ export async function claimDecision(issue, found, env, execute = exec, windows =
   const command = "umask 077; cd /opt/data && mkdir -p .paperclip-owner-uses && " +
     "mkdir .paperclip-owner-uses/" + key + " && echo claimed";
   return await remote(command, env, execute, windows) === "claimed";
+}
+
+// Fixed fields only. Free text from the approval (its words, where it was said) can hold anything, so it stays on the issue.
+export function approvalNotice(issue, found) {
+  const at = new Date(found.approval.said_at);
+  const time = Number.isFinite(at.getTime())
+    ? at.toLocaleString("en-AU", { timeZone: "Australia/Perth", hour: "2-digit", minute: "2-digit", hourCycle: "h23", day: "numeric", month: "short" })
+    : "an unknown time";
+  // A dot would let Telegram turn a server name into a link.
+  const tool = String(found.pair).replaceAll(".", "_");
+  const action = tool.startsWith("cmd:") ? "run one command"
+    : /^[a-z0-9_-]+\/[a-z0-9_-]+$/i.test(tool) && !hasSensitiveContent(tool).blocked ? `use ${tool} once` : "use one tool once";
+  const where = ISSUE_IDENTIFIER.test(issue.identifier ?? "") ? issue.identifier : "a Paperclip task";
+  return `A yes passed on as yours is being used to ask Hermes Cloud to ${action}, on ${where}. This doesn't show whether it went ahead.\n` +
+    `It is recorded as given at ${time} Perth time. The words are on that task.\n` +
+    "If you didn't say this, tell Claude straight away.";
+}
+
+// Tell Josh each time a relayed yes is used (his card, 22 Dec 2026). It goes out through Hermes Cloud's own Telegram
+// bot, the one host both workers already share for the claim. It warns; it never blocks or repeats the approval.
+export async function notifyApprovalUsed(issue, found, env, {
+  execute = exec, windows = process.platform === "win32", post = postRunComment,
+} = {}) {
+  try {
+    const body = Buffer.from(approvalNotice(issue, found), "utf8").toString("base64");
+    const command = "PATH=\"$PATH:/opt/hermes/bin:/opt/hermes/.venv/bin\"; echo " + body +
+      " | base64 -d | hermes send --to telegram --file - --quiet && echo notified";
+    if ((await remote(command, env, execute, windows, 30_000)).endsWith("notified")) return true;
+  } catch { /* Fall through to the visible record on the issue. */ }
+  try {
+    await post(issue.id, "[hermes-cloud] A relayed yes from Josh was used on this issue, but the Telegram notice to him could not be confirmed.");
+  } catch { /* The caller keeps its own record. */ }
+  return false;
 }
 
 export async function readHermesEvidence(identifier, { env = process.env, execute = exec,

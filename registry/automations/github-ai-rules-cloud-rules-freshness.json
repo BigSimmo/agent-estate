@@ -1,0 +1,7 @@
+{
+  "name": "cloud-rules-freshness",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "GitHub \u00b7 ai-rules",
+  "cadence": "17 3 * * * UTC"
+}

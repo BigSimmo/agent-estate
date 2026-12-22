@@ -100,7 +100,9 @@ test("a skipped repair and refused reports preserve evidence without additional 
     assert.equal(writes.length, 4);
     assert.match(writes[2][1].body, /was not delivered/);
     assert.equal(writes[2][0], "POST");
-    assert.match(writes[3][1].body, /Synthetic cloud diagnostic after preflight blip/);
+    assert.equal(writes[3][0], "PATCH");
+    assert.equal(writes[3][1].status, "blocked");
+    assert.match(writes[3][1].comment, /Synthetic cloud diagnostic after preflight blip/);
   }
 });
 

@@ -1,0 +1,14 @@
+{
+  "name": "gmail",
+  "source": "Claude connector settings (claude.ai)",
+  "owner": "josh",
+  "signInMethod": "OAuth",
+  "expiresOn": null,
+  "clients": [
+    "claude-ai"
+  ],
+  "renewOn": "2027-01-10",
+  "replacementPath": "consent",
+  "testCall": "list_labels",
+  "checkedOn": "2026-12-22"
+}

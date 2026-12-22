@@ -1698,6 +1698,13 @@ async function findCurrentRunProof(route, issue) {
   }
 }
 
+/** Identifies what an assignment asks for, so a result can be tied to the text its run was sent. */
+export function assignmentTextDigest(issue) {
+  return createHash("sha256").update(JSON.stringify([
+    issue?.title ?? "", issue?.description ?? "", issue?.acceptanceCriteria ?? [],
+  ])).digest("hex");
+}
+
 const closedDependency = (item) => item?.status === "done" || item?.status === "cancelled";
 
 function blockerIds(issue) {
@@ -1743,10 +1750,16 @@ function completionReadbackFailure(result, before) {
   return null;
 }
 
+// options.dispatchedAssignment: assignmentTextDigest of the text the run was sent. A "done" is held for review when the
+// issue now asks for something else.
 // options.suppressFallbackComment: when the status change fails, never post the result as a plain comment instead
 // (this branch posts one only after a validation rejection, and only while the run still owns the issue).
 // A recovering adapter (one that re-reads a run it already reported) sets it: its earlier comment already holds the
 // result, and a second comment would only wake the task again (JOSA-306).
+// options.recordIfRefused: the first report of a result nothing on the task names yet. If a blocked or review write
+// fails and the issue is unchanged, its text included (so nothing was saved), post it as a comment. The report still returns false.
+// options.finishedDiagnostic: a "blocked" for a finished run without proof. On an acknowledgement-only issue, as it
+// reads just before the write, post the comment and leave the status alone.
 // 19 Dec 2026 (JOSA-804): a board user cancelled an issue with a comment; the comment woke the agent
 // (Paperclip core moved it to in_progress) and this report then set it to "blocked", overwriting the
 // cancel. A run report never overrides a human: if the human's latest status decision is cancelled or
@@ -1854,7 +1867,12 @@ export async function reportRunResult(issue, summary, disposition, options = {})
       ? latest.body : null;
   };
   const postAfterRejection = async (result) => {
-    if (!options.suppressFallbackComment && isValidationRejection(result) && await stillOwns()) await post();
+    const wanted = options.recordIfRefused || (!options.suppressFallbackComment && isValidationRejection(result));
+    if (!wanted) return;
+    // The text and tracking label can change while the write is refused, without moving the status version. The result
+    // answers the old text, so don't publish it to a task that now asks for something else.
+    const latest = await stillOwns();
+    if (latest && !trackingOnly(latest) && assignmentTextDigest(latest) === assignmentTextDigest(current.body)) await post();
   };
 
   // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
@@ -1876,7 +1894,9 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   };
 
   const recordBlocked = async (owner, unblockAction) => {
-    if (!await stillOwns()) return false;
+    const latest = await stillOwns();
+    if (!latest) return false;
+    if (options.finishedDiagnostic && isAckOnlyIssue(latest)) return post();
     const result = await patchStatus({
       status: "blocked",
       comment,
@@ -1952,7 +1972,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     }
     const hasPublishableProof = Boolean(doneComment);
     let hold;
-    if (hasPublishableProof) {
+    // The assignment can be edited while the run works without moving its status version (JOSA-1500).
+    if (options.dispatchedAssignment && options.dispatchedAssignment !== assignmentTextDigest(current.body)) {
+      hold = "The assignment was edited after this run was sent, so its proof does not close the current version.";
+    } else if (hasPublishableProof) {
       const ids = blockerIds(current.body);
       hold = await dependencyHold(route, current.body, ids);
       if (!hold) {

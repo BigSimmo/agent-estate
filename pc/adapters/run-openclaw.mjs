@@ -381,11 +381,15 @@ export function readSessionChoice(file, { keep = false } = {}) {
 
 export const LONG_RUN_MONITOR_NOTES = "OpenClaw long run still working; re-attach on this wake (no resend).";
 
+/** Names the parked dispatch, so the run that this monitor wakes can prove it follows on from it. */
+export const monitorNotes = (token) =>
+  `${LONG_RUN_MONITOR_NOTES} dispatch=${createHash("sha256").update(String(token)).digest("hex").slice(0, 16)}`;
+
 /** Park a long OpenClaw run on a Paperclip monitor; refused once the task has a newer dispatch generation. */
-export function setLongRunMonitor(issueId, summary, delaySec, { origin, ...opts } = {}) {
+export function setLongRunMonitor(issueId, summary, delaySec, { origin, token, ...opts } = {}) {
   return setIssueMonitor(issueId, summary, delaySec, {
     ...opts,
-    notes: LONG_RUN_MONITOR_NOTES,
+    notes: token ? monitorNotes(token) : LONG_RUN_MONITOR_NOTES,
     ...(origin ? { stillCurrent: issue => matchesOrigin(origin, issue) } : {}),
   });
 }
@@ -451,6 +455,20 @@ function matchesOrigin(saved, issue) {
   return Boolean(saved && current && Object.keys(current).every((key) => saved[key] === current[key]));
 }
 
+// The wake after a park is a new Paperclip run, so its run ids always differ from the ones saved with the dispatch. That
+// alone used to refuse every re-attach, and an OpenClaw job longer than one wake lost its answer. A different run may
+// re-attach only when Paperclip's own record of the fired monitor names this dispatch, and the task, agent and status
+// version are unchanged. A monitor wake reason by itself proves nothing.
+export function followsDispatch(record, issue) {
+  const saved = record?.origin;
+  if (matchesOrigin(saved, issue)) return true;
+  const current = dispatchOrigin(issue);
+  const monitor = issue?.executionState?.monitor;
+  return Boolean(saved && current && record.token &&
+    ["issueId", "companyId", "agentId", "statusVersion"].every((key) => saved[key] === current[key]) &&
+    monitor?.status === "triggered" && monitor.scheduledBy === "assignee" && monitor.notes === monitorNotes(record.token));
+}
+
 function dispatchFile(issue) {
   if (!issue.companyId) throw new Error("Missing OpenClaw dispatch identity; nothing sent.");
   // A target, route, assignee, or wake change cannot authorize a second send for the task.
@@ -463,7 +481,7 @@ function readDispatch(issue, target, stop) {
   const reservation = readRunRecord(reservationFile);
   if (reservation?.unreadable || (reservation && (!/^[0-9a-f]{16}$/.test(reservation.token) ||
       !["local", "cloud"].includes(reservation.target) || !["dpapi", "tray"].includes(reservation.route) ||
-      !matchesOrigin(reservation.origin, issue)))) {
+      !followsDispatch(reservation, issue)))) {
     stop("the saved reservation is unreadable, unbound, or belongs to a different issue generation");
   }
   const runTarget = reservation?.target ?? target;
@@ -471,7 +489,7 @@ function readDispatch(issue, target, stop) {
   if (readPendingRun(runTarget === "local" ? "cloud" : "local", issue.id)) {
     stop("a receipt exists under the other OpenClaw target");
   }
-  if (savedRun && (savedRun.unreadable || !matchesOrigin(savedRun.origin, issue) ||
+  if (savedRun && (savedRun.unreadable || !followsDispatch(savedRun, issue) ||
       (reservation && savedRun.token !== reservation.token))) {
     stop("the saved receipt is unreadable, unbound, or conflicts with the original dispatch");
   }
@@ -687,13 +705,13 @@ if (!parsed.checkOnly && !parsed.dryRun) {
       stopForReconciliation("the wake issue could not be verified");
     }
     const saved = readDispatch(current.body, target, stopForReconciliation);
-    originalDispatch = saved.reservation?.origin ?? saved.savedRun?.origin ?? null;
+    originalDispatch = saved.reservation ?? saved.savedRun ?? null;
   }
 }
 const brief = parsed.checkOnly || parsed.dryRun ? null : await resolvePaperclipTaskBrief({
   parsedArgs: parsed,
   verifyIssueSnapshot: (full) => {
-    if (originalDispatch && !matchesOrigin(originalDispatch, full)) {
+    if (originalDispatch && !followsDispatch(originalDispatch, full)) {
       stopForReconciliation("the issue changed before receipt recovery");
     }
     if (full.companyId) readDispatch(full, target, stopForReconciliation);
@@ -900,9 +918,9 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
   });
 };
 
-const parkPendingRun = async (summary) => {
+const parkPendingRun = async (summary, token) => {
   // Preferred: a Paperclip monitor (durable wait Paperclip accepts, wakes us itself).
-  const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds(), { origin });
+  const monitor = await setLongRunMonitor(issueId, summary, rewakeDelaySeconds(), { origin, token });
   if (monitor.ok) {
     process.stderr.write(`[run-openclaw] Long run parked with a Paperclip monitor (next check ${monitor.nextCheckAt}).\n`);
     return true;
@@ -1011,6 +1029,7 @@ if (pendingRun) {
   if (reservation && !savedRun) writePendingRun(runTarget, issueId, pendingRun);
   const parked = await parkPendingRun(
     `[openclaw-${target}] Original run has no confirmed final reply (session ${pendingRun.sessionSlug}). Nothing was resent.`,
+    pendingRun.token,
   );
   if (!parked) process.exit(1);
   process.stdout.write(
@@ -1196,6 +1215,7 @@ if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
   });
   const parked = await parkPendingRun(
     `[openclaw-${target}] Still working on a long run (session ${usedSessionSlug}). A wake can re-attach only while the original dispatch is still owned; nothing is resent.`,
+    runToken,
   );
   if (!parked) process.exit(res.exitCode || 1);
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
