@@ -4,7 +4,7 @@ import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
-  CANCELLED_ALERT_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister } from './paperclip-automation-checker.mjs';
+  CANCELLED_ALERT_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -561,7 +561,8 @@ test('the reviewed register is used when sound and the installed copy when it is
   assert.equal(used.check.matches, false);
   assert.ok(used.register.jobs.some((j) => j.id === 'e'));
   const gutted = { ...installed, jobs: installed.jobs.slice(2) };
-  for (const bad of [from(gutted), from({ jobs: [] }), from('not json'), from('', 404), from({ jobs: [job('a'), job('a')] }),
+  const unwatched = { ...installed, jobs: installed.jobs.map((j) => ({ ...j, maxGapMinutes: 'unknown' })) };
+  for (const bad of [from(gutted), from(unwatched), from({ jobs: [] }), from('not json'), from('', 404), from({ jobs: [job('a'), job('a')] }),
     resolveRegister(installed, { request: async () => { throw new Error('offline'); } })]) {
     const { register: kept, check } = await bad;
     assert.equal(kept, installed);
@@ -570,7 +571,7 @@ test('the reviewed register is used when sound and the installed copy when it is
   }
 });
 
-test('a check is complete only when every source was read and every write landed', async () => {
+test('a check is complete only when the directory was read and every write landed', async () => {
   const good = fakePaperclip({ directory: dirText });
   assert.equal((await runAutomationCheck(args({ call: good.call, issues: [], dryRun: false }))).complete, true);
   const refused = async (method, route, body) => (method === 'PUT' ? { statusCode: 500, json: {} } : good.call(method, route, body));
@@ -631,4 +632,33 @@ test('sweepOnce: a check that is stopped or broken for three hours is reported a
     assert.equal((await sweep(old, { automationRegister: undefined, automationRegisterPath: '/does/not/exist' })).automationCheckOverdue, true);
     assert.equal((await sweep({ lastAutomationCompleteAt: NOW - 60_000 }, { automationCheck: false })).automationCheckOverdue, false);
   } finally { server.close(); }
+});
+
+test('the fallback list never cancels alerts, and the checker cancelling one does not pause the job', async () => {
+  const open = [{ id: 'i-gone', title: staleIssueTitle('gone'), status: 'todo' }, { id: 'i-nogap', title: staleIssueTitle('nogap'), status: 'todo' }];
+  const f = fakePaperclip({ directory: dirText });
+  const fallback = await runAutomationCheck(args({ call: f.call, issues: open, dryRun: false, registerCheck: { problem: 'HTTP 503' } }));
+  assert.deepEqual(fallback.closed, []);
+  const g = fakePaperclip({ directory: dirText });
+  await runAutomationCheck(args({ call: g.call, issues: open, dryRun: false }));
+  const cancel = g.calls.find((c) => c.route.endsWith('/i-gone')).body;
+  assert.equal(cancel.status, 'cancelled');
+  const back = { hubIssue: 'JOSA-770', jobs: [job('gone'), job('fresh')] };
+  const again = await runAutomationCheck(args({ call: fakePaperclip({ directory: dirText }).call, register: back, dryRun: false,
+    issues: [{ id: 'i-gone', issueNumber: 1, title: staleIssueTitle('gone'), projectId: 'ops', updatedAt: iso(1), ...cancel }] }));
+  assert.deepEqual([again.created, again.paused], [['gone'], []]);
+});
+
+test('a job whose own source stays unreadable for a day gets an alert, and recovery clears the clock', async () => {
+  const id = 'gha-ai-rules-agent-approved-merge';
+  const run = (unreadableSince, response, dryRun = false) => runAutomationCheck(args({ register: { jobs: [job(id), job('fresh')] }, dryRun,
+    call: fakePaperclip({ directory: dirText }).call, issues: [], unreadableSince, request: async () => response }));
+  const clock = {};
+  const first = await run(clock, new Response(null, { status: 403 }));
+  assert.deepEqual([clock[id], first.created, first.complete], [NOW, [], true]);
+  clock[id] = NOW - UNREADABLE_ALERT_MS;
+  const day = await run(clock, new Response(null, { status: 403 }));
+  assert.deepEqual([day.unreadable, day.created], [[id], [id]]);
+  await run(clock, Response.json({ total_count: 1, workflow_runs: [{ event: 'schedule', status: 'completed', conclusion: 'success', created_at: iso(5) }] }));
+  assert.deepEqual(clock, {});
 });

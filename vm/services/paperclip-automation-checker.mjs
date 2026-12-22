@@ -33,10 +33,12 @@ export const COMPLETE_CHECK_MAX_AGE_MS = 3 * 60 * 60 * 1000;
 export const REVIEWED_REGISTER_URL = 'https://raw.githubusercontent.com/BigSimmo/agent-estate/review-base/docs/automation-register.json';
 const MAX_REGISTER_BYTES = 2 * 1024 * 1024;
 const FAILED_RUN_RE = /^(?:error|failed|failure|timed out)\b/i;
-const NEEDS_ALERT = new Set(['stale', 'failed']);
-// These leave the check itself complete: every job was still judged and the page was written.
-const REPORTED_ONLY = new Set(['duplicate open alerts require confirmation', 'create cap reached',
-  'GitHub scheduled runs unreadable', 'scheduled receipt source unreadable']);
+const NEEDS_ALERT = new Set(['stale', 'failed', 'unreadable']);
+// A job whose own evidence source cannot be read for this long gets an alert of its own.
+export const UNREADABLE_ALERT_MS = 24 * 60 * 60 * 1000;
+const UNREADABLE_SOURCES = new Set(['GitHub scheduled runs unreadable', 'scheduled receipt source unreadable']);
+// These leave the check itself complete. An unreadable single source is alerted per job instead (UNREADABLE_ALERT_MS).
+const REPORTED_ONLY = new Set(['duplicate open alerts require confirmation', 'create cap reached', ...UNREADABLE_SOURCES]);
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
 const KNOWN = (v) => v !== undefined && v !== null && String(v).toLowerCase() !== 'unknown' && v !== '';
 const EDGE_INBOX_JOB = 'edge-hub-inbox-drain';
@@ -109,7 +111,7 @@ export async function resolveRegister(installed, { request = fetch, url = REVIEW
   } catch {
     return keep('reviewed list unreadable or invalid');
   }
-  const active = (reg) => reg.jobs.filter((job) => job.status === 'active').map((job) => job.id);
+  const active = (reg) => reg.jobs.filter((job) => job.status === 'active' && Number(job.maxGapMinutes) > 0).map((job) => job.id);
   const kept = new Set(active(reviewed));
   const before = active(installed);
   const dropped = before.filter((id) => !kept.has(id));
@@ -256,11 +258,15 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
 
 export function staleIssueTitle(id) { return `${STALE_TITLE_PREFIX}${id}`; }
 
-const alertOpenings = (id) => [`Automation \`${id}\` has no fresh evidence.`, `Automation \`${id}\` ran, but its last run failed.`];
+const alertOpening = (id, state) => `Automation \`${id}\` ${{ failed: 'ran, but its last run failed.',
+  unreadable: 'could not be checked: its evidence source is unreadable.' }[state] ?? 'has no fresh evidence.'}`;
+const alertOpenings = (id) => [...NEEDS_ALERT].map((state) => alertOpening(id, state));
+// Written when the checker itself cancels an alert, so its own cancellation is never mistaken for a person's.
+const checkerCancelled = (id) => `Automation \`${id}\` is no longer checked.`;
 
 export function staleIssueBody(job, entry, register, nowMs) {
   return [
-    alertOpenings(job.id)[entry.state === 'failed' ? 1 : 0],
+    alertOpening(job.id, entry.state),
     '',
     `- Owner: ${job.owner || 'unknown'} · Host: ${job.host || 'unknown'}`,
     `- Schedule: ${job.schedule?.cron ?? 'unknown'} (${job.schedule?.tz ?? 'unknown'})`,
@@ -328,9 +334,9 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS,
-  registerCheck = null }) {
+  registerCheck = null, unreadableSince = {} }) {
   // `complete` is true only when every source was judged and every write landed. The outside watch depends on it.
-  const report = { checked: 0, stale: [], failed: [], paused: [], created: [], updated: [], closed: [], overviewWritten: false,
+  const report = { checked: 0, stale: [], failed: [], unreadable: [], paused: [], created: [], updated: [], closed: [], overviewWritten: false,
     failures: [], skipped: null, complete: false, registerCheck };
   if (!hubIssueId) { report.skipped = 'hub issue not found'; return report; }
   const directory = new Map();
@@ -411,6 +417,16 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
     [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
   }, { ignoreDirectory, failedRuns });
+  // `unreadableSince` is saved between passes: the first time each job's own source could not be read.
+  const unreadable = report.failures.filter((f) => UNREADABLE_SOURCES.has(f.reason));
+  for (const { id } of unreadable) {
+    const since = unreadableSince[id] ?? nowMs;
+    if (!dryRun) unreadableSince[id] = since;
+    if (nowMs - since < UNREADABLE_ALERT_MS) continue;
+    const { owner, host, status, maxGapMinutes } = register.jobs.find((job) => job.id === id);
+    results.push({ id, owner, host, status, state: 'unreadable', maxGapMinutes, lastEvidenceAt: null, ageMinutes: null });
+  }
+  if (!dryRun) for (const id of Object.keys(unreadableSince)) if (!unreadable.some((f) => f.id === id)) delete unreadableSince[id];
   report.checked = results.length;
   report.results = results;
   const byId = new Map(register.jobs.map((j) => [j.id, j]));
@@ -456,7 +472,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
           ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, { description: body })));
       } else {
         const prior = previous.get(entry.id);
-        if (prior?.status === 'cancelled') {
+        if (prior?.status === 'cancelled' && !prior.description?.startsWith(checkerCancelled(entry.id))) {
           // Someone chose to stop this alert. Respect that for a while, then raise a new one instead of reopening theirs.
           // An unreadable date counts as expired: silence must never be the default.
           const until = Date.parse(prior.cancelledAt ?? prior.updatedAt) + CANCELLED_ALERT_PAUSE_MS;
@@ -475,6 +491,9 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
           projectId, ...(owner ? { assigneeAgentId: owner.id } : {}),
         })));
       }
+    } else if (open && entry.state !== 'fresh' && registerCheck?.problem) {
+      // Using the fallback list, which may be out of date: keep the alert until the reviewed list can be read.
+      continue;
     } else if (open && entry.state !== 'awaiting-first-evidence') {
       // Only fresh evidence is a verified completion; paused, retired or unmonitored jobs are cancelled.
       const fresh = entry.state === 'fresh';
@@ -484,22 +503,21 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
           `[PROOF] command=paperclip-automation-checker job=${entry.id} last_evidence_at=${entry.lastEvidenceAt} verified_at=${checked}`
         : `Cancelled by the automation checker: job is now ${entry.state}, so it is no longer monitored (checked ${checked}).`;
       await write('closed', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
-        status: fresh ? 'done' : 'cancelled', comment })));
+        status: fresh ? 'done' : 'cancelled', comment, ...(fresh ? {} : { description: checkerCancelled(entry.id) }) })));
     }
   }
   if (directoryProblem) return report;
 
   // Issues for ids no longer in the register are closed too.
   for (const [id, open] of existing) {
-    if (byId.has(id)) continue;
+    if (byId.has(id) || registerCheck?.problem) continue;
     await write('closed', id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(open.id)}`, {
       // Retired, not proven: cancel rather than claim a verified completion (the guard requires [PROOF] for done).
-      status: 'cancelled', comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
+      status: 'cancelled', description: checkerCancelled(id),
+      comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
   }
 
-  const observedIds = new Set(results.map((entry) => entry.id));
-  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused,
-    unreadable: report.failures.filter((f) => byId.has(f.id) && !observedIds.has(f.id)) });
+  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused, unreadable });
   const finish = () => { report.complete = report.failures.every((f) => REPORTED_ONLY.has(f.reason)); return report; };
   if (checkStoreSendEgress(overview).blocked) { report.failures.push({ id: OVERVIEW_KEY, reason: 'phi_filter' }); return report; }
   if (dryRun) { report.overview = overview; return report; }
