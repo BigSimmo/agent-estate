@@ -167,6 +167,59 @@ test('a short commit id next to a name is never exempted (it may be a real UMRN)
   }
 });
 
+test('technical notes with hyphenated words or code file names beside a commit id are not a patient match', () => {
+  for (const text of [
+    'Broker a2141658 approved the edit; please re-add file permissions afterwards.',
+    'Installed a6729040. Next: re-run the queue watchdog, then re-check scheduled alerts.',
+    'Re-installing the watchdog after commit d5475172 fixed the lock.',
+    'The patient-number filter adapters at a6729040 are live.',
+    'Re-run job d1234567 after the lock clears.',
+    'Build b1234567 moves client-side rendering checks into the worker.',
+    'Saved before_zt_app_d6628497.json so the change can be undone.',
+    'Backup folder phi-filter-a6729040-20261220 is on the server.',
+    { note: 're-verified both hashes', reference: 'c1234567' },
+    'Restarted Windows Search and the Queue Watchdog after broker a2141658 approved it.',
+    'Access App d6628497 now returns 404. Co-Authored-By: Claude Opus.',
+  ]) {
+    assert.deepEqual(checkPaperclipPhi(text), { blocked: false, tier: 'paperclip', reasons: [] }, JSON.stringify(text));
+  }
+});
+
+test('the technical-note exceptions never let a name through beside a hospital number', () => {
+  for (const text of [
+    'Re: jane citizen a1234567',
+    'Re - jane citizen A1234567',
+    're-jane citizen a1234567',
+    'Re-Jane Citizen A1234567',
+    'RE-CITIZEN JANE A1234567',
+    'patient-jane citizen a1234567',
+    'Patient-Jane Citizen MRN 1234567',
+    'name-jane citizen a1234567',
+    'client-jane citizen a1234567',
+    're-add file\nfrom: jane citizen\na1234567',
+    're-check patient: jane citizen a1234567',
+    'patient-number filter, patient: jane citizen a1234567',
+    're-testa citizen a1234567',
+    're-add file for Jane Citizen A1234567',
+    're-add jane citizen a1234567',
+    're-check file for jane citizen UMRN 1234567',
+    'a1234567 client-side JANE CITIZEN',
+    "Agent Sean O'Brien a1234567",
+    're-check file permissions A1234567',
+    're-check Mrs jane citizen a1234567',
+    'before_jane_citizen_a1234567.json',
+    'backup-citizen-jane-A1234567.pdf',
+    'phi-filter-a6729040-20261220 and citizen_jane_a1234567.pdf',
+    'Search Jane Citizen A1234567',
+    'Windows Search Jane Citizen a1234567',
+    'Backup Task Citizen_Jane a1234567',
+    'Update: Jane Citizen a1234567',
+    { title: 're-add file', body: 'patient: jane citizen', umrn: 'A1234567' },
+  ]) {
+    assert.equal(checkPaperclipPhi(text).blocked, true, JSON.stringify(text));
+  }
+});
+
 test('checkSecrets catches labelled credential lines assembled at run time (JOSA-1053)', () => {
   const pwLabel = 'pass' + 'word';
   const pwValue = ['Hunter2', 'Example!'].join('-');

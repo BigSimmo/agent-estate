@@ -1,4 +1,4 @@
-// VENDORED from BigSimmo/ai-rules patient-filter.mjs at cdb5dd92d46a7a012e19262c14712fa5c03bc5b1 (ai-rules main 20 Dec 2026: PR 731 PIN/passcode and escaped-quote JSON secrets on top of f8cacca). Do not edit; re-vendor from source.
+// VENDORED from BigSimmo/ai-rules patient-filter.mjs at 44d32072cd37224d2f044dc08d2ab48f188e25cd (PR branch, 22 Dec 2026: hyphenated words such as "re-add file" are not name labels beside a short commit id). Do not edit; re-vendor from source.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
 // if the JSON file is missing or corrupt.
@@ -780,7 +780,14 @@ const PAPERCLIP_LOWER_LABEL_RE = new RegExp(
   `\\b(?!client-side rendering(?:[ \\t]|$))(?:${['Re', 'Fwd', 'Fw', 'From', 'To', 'Dear', 'Attn', 'Patient', 'Pt', 'Client', 'Name', 'Patient name', 'Surname'].map(ciPhrase).join('|')})\\s*[:#-]+[ \\t]*(${PP_LOWER_WORD}(?:[ \\t]+${PP_LATER_WORD}){1,2})(?![A-Za-z\\u00c0-\\u00ff])`,
   'g',
 );
-function paperclipLowerLabelSpans(text) {
+// A label word joined to the next word by a tight hyphen is usually one ordinary word ("re-add file", "patient-number
+// filter adapters"), so it is only a broad name guess: a short commit id (lower-case a-f then 7 digits) beside it is not a
+// UMRN. A labelled UMRN/MRN/URN or any other bare id beside it still counts (josh, 22 Dec 2026).
+const PAPERCLIP_COMPOUND_RE = new RegExp(
+  "^(?:[Rr]e-(?:add|appl|arm|authenticat|authoris|authoriz|bas|boot|build|check|clon|connect|creat|deploy|download|enabl|export|fetch|generat|import|index|install|issu|load|merg|open|pair|post|prob|pull|push|queu|read|register|releas|request|resolv|review|run|scan|send|stag|start|sync|test|tri|try|upload|us|validat|vendor|verif)(?:e|ed|es|s|y|ied|ies|ing|ning|ation)?"
+    + "|(?:[Pp]atient|[Cc]lient|[Nn]ame)-(?:and-number|data|detail|details|facing|filter|identifiable|level|number|numbers|record|records|safety|specific))(?![A-Za-z\\u00c0-\\u024f'’-])",
+);
+function paperclipLowerLabelSpans(text, compounds = null) {
   const spans = [];
   PAPERCLIP_LOWER_LABEL_RE.lastIndex = 0;
   let m;
@@ -790,7 +797,9 @@ function paperclipLowerLabelSpans(text) {
     const lead = words.slice(0, 2);
     if (lead.every((w) => !isPaperclipStopword(w) && !/^(?:u?mrn|urn|dob)$/i.test(w))) {
       const start = m.index + m[0].length - m[1].length;
-      spans.push([start, start + m[1].length]);
+      const span = [start, start + m[1].length];
+      if (compounds && PAPERCLIP_COMPOUND_RE.test(m[0])) compounds.push(span);
+      else spans.push(span);
     }
   }
   return spans;
@@ -908,10 +917,13 @@ function evaluateText(text, tier, spec) {
         ...(c.labelledUmrnRe ? findSpans(c.labelledUmrnRe, vt) : []),
       ];
       const readNames = findSpans(c.patientNameRe, vt);
+      const compounds = [];
+      const lowerLabels = paperclipLowerLabelSpans(vt, compounds);
       pushAll(prox, mapViewSpans([
         ...findProximitySpans(umrnSpans, readNames, c.proximityChars),
         ...findProximitySpans(broadUmrns, paperclipNameSpans(vt), PAPERCLIP_PROXIMITY_CHARS),
-        ...findProximitySpans(umrnSpans, paperclipLowerLabelSpans(vt), PAPERCLIP_PROXIMITY_CHARS),
+        ...findProximitySpans(umrnSpans, lowerLabels, PAPERCLIP_PROXIMITY_CHARS),
+        ...findProximitySpans(broadUmrns, compounds, PAPERCLIP_PROXIMITY_CHARS),
         ...labelledUmrnAfterNameSpans(vt, c.labelledUmrnRe ? findSpans(c.labelledUmrnRe, vt) : []),
       ], view.map, text.length));
     }
