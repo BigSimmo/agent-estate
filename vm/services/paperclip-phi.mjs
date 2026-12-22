@@ -285,13 +285,40 @@ const NAME_WORDS_BEFORE_RE = /((?:(?<![\p{L}\d])\p{Lu}[\p{L}\p{M}'’-]{0,24}[ _
 // Names the plain pair misses ("Jane O'Brien", "Jane McDonald", "Zoë Citizen"). Used only once a commit id has narrowed the check.
 const WIDE_NAME = "(?:\\p{Lu}['’]|Ma?c)?\\p{Lu}[\\p{Ll}\\p{M}'’-]{1,24}";
 const WIDE_PAIR_RE = new RegExp(`(?<![\\p{L}\\d])(${WIDE_NAME})[ _-]{1,3}(${WIDE_NAME})(?![\\p{L}\\d])`, 'gu');
+// The distance rule is for technical notes only: the text must name git or code work, and must hold no everyday word for a
+// person's care, age or birth. Anything clinical or unclear keeps the whole-text check (review of PR 393).
+const TECHNICAL_NOTE_RE =
+  /\b(?:git(?:hub)?|commit(?:s|ted)?|merged?\s+(?:PRs?|into|to|main)|rebased?|PRs?\s*#?\d+|pull\s+requests?|repo(?:s|sitory|sitories)?|(?:head|base|feature)\s+(?:sha|commit|branch)|npm|[\w-]{1,60}\.(?:mjs|js|ts|tsx|py|sh|ps1|json|ya?ml|sql))\b/i;
+const CARE_WORDS_RE = new RegExp(
+  '(?<![A-Za-z])(?:' + [
+    'born', 'births?', 'birth\\s*(?:date|day)', 'd\\.?\\s?o\\.?\\s?b', 'ages?[\\s:=]{0,5}\\d+', 'aged', 'year[s\\s-]*old', '\\d{1,3}\\s{0,3}(?:yo|y/o|yrs?)', 'gender', 'pronouns?',
+    'patients?(?![\\s_-]*(?:filter|data|detail|identif|info|safety|check|privacy|content|name|text|record|word|rule))', 'inpatients?', 'outpatients?', 'clients?\\s+(?:is|was|has|had|reports?|states?|denie[sd])',
+    'ward(?![\\s_-]*flow)', 'bed\\s*\\d+', 'admi(?:t|ts|tted|tting|ssions?)', 'discharg(?:e|es|ed|ing)', 'transferred', 'clinics?', 'clinicians?', 'doctors?', 'nurses?', 'nursing', 'GP', 'registrar', 'consultant', 'psychiatrists?', 'psychologists?', 'psychiatric', 'case\\s*(?:manager|worker)s?', 'carers?', 'next\\s+of\\s+kin', 'mother', 'father', 'wife', 'husband', 'daughter', 'son', 'sister', 'brother',
+    'was\\s+seen', 'seen\\s+(?:by|in|at|on|for|today|yesterday)', 'appointments?', 'referr(?:al|als|ed)', 'follow[\\s-]*up\\s+(?:with|in|at)', 'present(?:s|ed|ing)\\s+(?:with|to|complaint)', 'complain(?:s|ed|ing)\\s+of', 'consultation',
+    'diagnos(?:is|es|ed|e)', 'dx', 'hx', 'rx', 'symptoms?', 'medications?', 'medicines?', 'meds', 'prescri(?:be|bes|bed|bing|ption|ptions)', 'dos(?:e|es|age)', '\\d{1,6}\\s{0,3}(?:mg|mcg|ml|mmol)', 'tablets?', 'injections?', 'depot', 'treatments?', 'treated', 'therap(?:y|ies|ist)', 'allerg(?:y|ies|ic)', 'bloods?', 'pathology', 'x-?ray', 'ECG', 'MRI', 'surgery', 'operation\\s+on', 'procedure\\s+on',
+    'depress(?:ed|ion|ive)', 'anxi(?:ety|ous)', 'mani[ac]c?', 'hypomani[ac]c?', 'psychos[ie]s', 'psychotic', 'schizo\\w+', 'bipolar', 'delusions?', 'hallucinat\\w+', 'paranoi[ad]', 'self[\\s-]*harm\\w*', 'overdos(?:e|es|ed)', 'suicid\\w+', 'dementia', 'autis\\w+', 'adhd', 'ptsd', 'eating\\s+disorder', 'substance', 'alcohol', 'pregnan\\w+', 'postnatal', 'perinatal', 'pain', 'illness', 'relapse[ds]?', 'mood', 'sleep(?:s|ing)\\s', 'insomnia',
+    'she', 'hers?', 'he\\s+(?:feels|felt|reports|reported|denie[sd]|takes|took|lives|lived|presented|appear(?:s|ed)|remains|became|has\\s+been|(?:is|was)\\s+(?:not|very|in|at))', 'injur\\w+', 'family', 'scripts?\\s+(?:written|for)', 'voices', 'feel(?:s|ing)\\s+(?:low|unsafe|hopeless|sad|worse|better|unwell|sick)', 'hopeless', 'tearful', 'unsafe', 'not\\s+eating', 'harm\\s+to', 'end(?:ing)?\\s+(?:my|their)\\s+life',
+    'lives\\s+(?:alone|with|at|in)', 'interpreter\\s+(?:needed|required)', 'wheelchair', 'hostel', 'homeless', 'cannabis', 'drinks\\s+heavily', 'fever', 'cough', 'asthma', 'epilep\\w+', 'diabet\\w+', 'cancer', 'fractur\\w+', 'broken\\s+(?:hip|leg|arm|wrist|ankle)', 'seizures?', 'stroke', 'infection', 'vaccinat\\w+', 'weigh(?:t|s)\\s+\\d{1,3}', '\\d{1,3}\\s?kg',
+    'involuntary', 'mental\\s+(?:health\\s+act|state)', 'detained', 'MHA', 'CTO', 'medicare', 'emergency\\s+department', 'ED',
+    'clozapine|lithium|olanzapine|risperidone|paliperidone|quetiapine|aripiprazole|haloperidol|valproate|lamotrigine|sertraline|fluoxetine|escitalopram|venlafaxine|mirtazapine|diazepam|lorazepam|methadone|buprenorphine',
+  ].join('|') + ')(?![A-Za-z])|(?<!\\d)(?:0?[1-9]|[12]\\d|3[01])[/.-](?:0?[1-9]|1[0-2])[/.-](?:19)?\\d{2}(?!\\d)|(?<!\\d)19\\d\\d(?!\\d)',
+  'i',
+);
+// Field names count too: {"dateOfBirth": ...}, {"presenting_problem": ...}. They are split into words first.
+const CARE_FIELD_RE = /\b(?:birth|dob|age|sex|gender|patient|diagnos[ei]s|medications?|allerg(?:y|ies)|symptoms?|problem|complaint|history|mental state|ward|bed|admission|admitted|discharge|treatment|clinician|consultant|doctor|referral|referrer|clinical)\b/i;
+function hasCareField(value) {
+  if (Array.isArray(value)) return value.some(hasCareField);
+  if (value === null || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, inner]) =>
+    CARE_FIELD_RE.test(key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ')) || hasCareField(inner));
+}
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
   const bare = stripUuidIds(text);
   LABELLED_UMRN_RE.lastIndex = 0;
   if (LABELLED_UMRN_RE.test(text) || OTHER_BARE_ID_RE.test(bare) || LONE_ID_RE.test(text)
     || INTRODUCED_ID_RE.test(text) || HOSPITAL_NUMBER_WORDS_RE.test(text) || FILENAME_ID_RE.test(bare)
-    || CLINICAL_DETAIL_RE.test(text) || DOB_RE.test(text)) return null;
+    || CLINICAL_DETAIL_RE.test(text) || CARE_WORDS_RE.test(text) || !TECHNICAL_NOTE_RE.test(text)) return null;
   return [...text.matchAll(COMMIT_ID_RE)].map((m) => m.index);
 }
 // `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.
@@ -343,9 +370,9 @@ function hasNameSignal(text, commitIds = null) {
  * Routes through the canonical ai-rules core filter (`checkObjectCoreContent`)
  * while keeping local heuristics in force (tighten-only: blocked if either
  * the canonical filter or the local check blocks). Fails closed on canonical
- * filter errors or malformed verdicts.
+ * filter errors or malformed verdicts. `wholeText` turns the commit id distance rule off.
  */
-export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
+export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent, wholeText = false } = {}) {
   let canonical;
   try {
     canonical = canonicalCheck(payload ?? '');
@@ -365,7 +392,7 @@ export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreCon
   );
   const hasText = Boolean(joined.trim());
   const umrn = hasText && hasUmrnSignal(joined);
-  const nameKind = hasText ? hasNameSignal(joined, commitIdStarts(joined)) : null;
+  const nameKind = hasText ? hasNameSignal(joined, wholeText || hasCareField(payload) ? null : commitIdStarts(joined)) : null;
   const localBlocked = Boolean(umrn && nameKind);
 
   if (localBlocked || canonicalBlocked) {
@@ -424,7 +451,7 @@ export function checkStoreSendEgress(text) {
   const norm = normalizeForScan(text);
   const reasons = [];
 
-  const phi = checkPaperclipPhi(norm);
+  const phi = checkPaperclipPhi(norm, { wholeText: true }); // outgoing text never gets the commit id distance rule
   if (phi.blocked) reasons.push(...phi.reasons);
 
   for (const { id, re } of STORE_SEND_PATTERNS) {

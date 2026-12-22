@@ -379,7 +379,7 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
   assert.equal(redactForStoreSend('Routine status update: all green.'), 'Routine status update: all green.');
 });
 
-test('a possible name far from a git commit id is allowed; a name near one, or beside any other number, is not', () => {
+test('in a technical note, a possible name far from a git commit id is allowed; a name near one, or beside any other number, is not', () => {
   const filler = 'the file was moved to the shared folder and the previous copy was removed after the backup ran ';
   for (const text of [
     `Merged commit a2141658 to main. ${filler}Access Broker restarted.`,
@@ -427,7 +427,27 @@ test('a possible name far from a git commit id is allowed; a name near one, or b
     { note: `patient: jane citizen. ${filler}`, id: 'a1234567' },
   ]) {
     assert.equal(checkPaperclipPhi(text).blocked, true, JSON.stringify(text));
+    if (typeof text === 'string') assert.equal(checkPaperclipPhi(`GitHub commit note. ${text}`).blocked, true, `technical: ${text}`);
   }
+  // Not a technical note, or a technical note with care, age or birth wording or a clinical field: the whole text counts.
+  assert.equal(checkPaperclipPhi(`Jane Citizen. ${filler}See a1234567 today.`).blocked, true, 'no technical word');
+  for (const detail of [
+    'Born 3 March 1961.', 'Aged 45.', 'A 45 year old man.', '45yo.', 'Birthday is 03/04/61.', 'Seen in clinic yesterday.', 'Admitted overnight.',
+    'Reports hearing voices.', 'He feels hopeless.', 'She takes her tablets at night.', 'Started sertraline 50 mg.', 'Took an overdose.', 'Bed 12.',
+    'Has diabetes.', 'Head injury on Monday.', 'Brought in by family.', 'Low mood since Monday.', 'Referred by the GP.',
+  ]) {
+    const text = `GitHub commit note. Jane Citizen. ${filler}${detail} See a1234567 today.`;
+    assert.equal(checkPaperclipPhi(text).blocked, true, detail);
+  }
+  for (const field of ['dateOfBirth', 'presenting_problem', 'currentMedications', 'bedNumber', 'mentalState']) {
+    const record = { title: 'Jane Citizen', body: `${filler}GitHub commit a1234567 noted.`, meta: { [field]: 'x' } };
+    assert.equal(checkPaperclipPhi(record).blocked, true, field);
+  }
+  // Outgoing text never gets the distance rule, even for a plainly technical note.
+  const technical = `Jane Citizen. ${filler}GitHub commit a1234567 noted.`;
+  assert.equal(checkPaperclipPhi(technical).blocked, false);
+  assert.equal(checkPaperclipPhi(technical, { wholeText: true }).blocked, true);
+  assert.equal(checkStoreSendEgress(technical).blocked, true);
   // The outgoing check still pairs a name anywhere with a birth date or clinical detail.
   const egress = checkStoreSendEgress(`Jane Citizen. ${filler}Commit d6628497. DOB 01/02/1990, started clozapine.`);
   assert.ok(egress.reasons.includes('name_plus_dob') && egress.reasons.includes('name_plus_clinical_detail'), egress.reasons.join());
