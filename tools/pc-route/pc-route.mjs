@@ -6,15 +6,15 @@
 //   probe       resolves when the route works, rejects when it does not.
 //   submit      { state: "accepted" | "deferred" | "completed", result? }. A rejection with notSent === true means the
 //               plan certainly did not leave. Any other rejection means nobody knows.
-//   status      the same states, or { state: "absent" } when the route is certain it never had the plan.
+//   status      the same states, or { state: "absent" } when the route does not have the plan now.
+//   close       optional. Resolves true only when the route never had the plan and will refuse a copy that arrives late.
+//               Without it, a send that got no answer is never repeated: "not there" cannot rule out "still on its way".
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 export const CHECK_INTERVAL_MS = 5 * 60_000;
 const FAILURES_BEFORE_DOWN = 2;
-// A send still unanswered inside this window may be in flight in another process, so it is not second-guessed.
-const SEND_WINDOW_MS = 2 * 60_000;
 const PLAN_ID = /^[A-Za-z0-9-]{1,120}$/;
 const HELD = new Set(["accepted", "deferred", "completed"]);
 
@@ -97,19 +97,23 @@ export function createPcRouter({ dir, routes, alert = () => {}, now = Date.now }
       let answer;
       try { answer = await route(last.route).status(plan.id); } catch { /* still unknown */ }
       if (HELD.has(answer?.state)) return settle(plan.id, tried.length, last, answer);
-      const mayBeInFlight = last.state === "sending" && now() - last.at < SEND_WINDOW_MS;
-      // Only a certain "never had it" from the same route allows another send, and never after it was accepted.
-      if (answer?.state !== "absent" || mayBeInFlight || HELD.has(last.state)) {
-        return { state: HELD.has(last.state) ? last.state : "uncertain", route: last.route };
+      if (HELD.has(last.state)) return { state: last.state, route: last.route };
+      // Another send is allowed only once the same route has shut the door on this one, however late it arrives.
+      let closed = false;
+      if (answer?.state === "absent") {
+        try { closed = await route(last.route).close?.(plan.id) === true; } catch { /* still unknown */ }
       }
-      replace(`${plan.id}.${tried.length}.json`, { ...last, state: "not_sent" });
+      if (!closed) return { state: "uncertain", route: last.route };
+      tried[tried.length - 1] = { ...last, state: "not_sent", closed: true };
+      replace(`${plan.id}.${tried.length}.json`, tried.at(-1));
     }
 
     const saved = health();
     const failed = new Set();
     let number = tried.length;
     for (const r of routes) {
-      if (saved[r.name]?.down || failed.has(r.dependency)) continue;
+      // A route that shut the door on this plan would refuse it now too.
+      if (saved[r.name]?.down || failed.has(r.dependency) || tried.some((a) => a.route === r.name && a.closed)) continue;
       const attempt = { digest, route: r.name, state: "sending", at: now() };
       number += 1;
       // Another process took this turn: leave the plan to it.
@@ -117,7 +121,8 @@ export function createPcRouter({ dir, routes, alert = () => {}, now = Date.now }
       let answer;
       try { answer = await r.submit(plan); } catch (e) {
         if (e?.notSent !== true) return { state: "uncertain", route: r.name };
-        replace(`${plan.id}.${number}.json`, { ...attempt, state: "not_sent" });
+        // Another caller may have closed this attempt while it hung: keep that mark.
+        replace(`${plan.id}.${number}.json`, { ...attempt, ...read(`${plan.id}.${number}.json`), state: "not_sent" });
         failed.add(r.dependency);
         continue;
       }

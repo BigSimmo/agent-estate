@@ -5,7 +5,7 @@ Picks a route to the PC, checks each route, and sends each plan once (JOSA-872, 
     node --test tools/pc-route/pc-route.test.mjs
 
 - **Independent routes.** Each route names what it depends on. The local Hermes API runs through the same SSH link as guarded SSH, so when one fails to connect the other is skipped and the plan goes to a route that does not use that link, such as the Paperclip queue.
-- **One send.** The turn to send is claimed on disk before anything leaves. If a reply is lost, only the same route is asked what happened. Another route is tried only when the first is certain it never had the plan.
+- **One send.** The turn to send is claimed on disk before anything leaves. If a reply is lost, only the same route is asked what happened. Another route is tried only when the first never had the plan and has agreed to refuse a late copy. A route that can't do that leaves the plan as "uncertain" for a person to settle.
 - **Overload.** "Deferred" counts as delivered: the PC holds the work and runs it when it has room.
 - **Health.** `check()` is meant to run every five minutes. Two failures in a row mark a route down and raise one alert; one more follows on recovery. `feed()` reports a route as unknown once its last check is over ten minutes old.
 
