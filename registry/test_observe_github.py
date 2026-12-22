@@ -82,7 +82,7 @@ class ObserveGithub(unittest.TestCase):
 
     def test_only_known_public_repositories_are_named(self):
         public = {"agent-estate", "ai-rules", "edge-platform", "hermes-agent", "psychsift", "ward-flow"}
-        allowed = public | {"private repository", "medications"}  # medications: listed earlier, visibility not checked
+        allowed = public | {"private repository", "medications"}
         for file in (og.ROOT / "automations").glob("*.json"):
             host = json.loads(file.read_text(encoding="utf-8")).get("host") or ""
             if host.startswith("GitHub · "):
