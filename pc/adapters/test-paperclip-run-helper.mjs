@@ -293,14 +293,14 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
   const planId = "SYNTHETIC-PLAN";
   const good = { ok: true, status: "completed", run_id: runId, plan_id: planId, reply: `Work verified.\n${PROOF}` };
   for (const [receipt, res, useApi, acceptedRunId, expected] of [
-    [{ ...good, reply: "ACK: task received. No work performed." }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, reply: "PAPERCLIP-DONE" }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, plan_id: "WRONG-PLAN" }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, []],
-    [good, { exitCode: 0, stdout: good.reply }, false, null, []],
+    [{ ...good, reply: "ACK: task received. No work performed." }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, reply: "PAPERCLIP-DONE" }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, plan_id: "WRONG-PLAN" }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [good, { exitCode: 0, stdout: good.reply }, false, null, ["blocked"]],
     [good, { exitCode: 1, timedOut: true }, true, runId, ["blocked"]],
-    [{ ...good, reply: `${partial}\n${STEP}` }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, reply: `JOSA-543 remains in progress. The rollout is not ready for acceptance.\n${PROOF}` }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, reply: `${partial}\n${STEP}` }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, reply: `JOSA-543 remains in progress. The rollout is not ready for acceptance.\n${PROOF}` }, { exitCode: 0 }, true, runId, ["blocked"]],
     [{ ...good, reply: "Work verified.\n[PROOF] command=node --test fixture.mjs verified_at=2026-12-12T01:00:00Z scope=assignment" }, { exitCode: 0 }, true, runId, ["done"]],
     [good, { exitCode: 0 }, true, runId, ["done"]],
   ]) {

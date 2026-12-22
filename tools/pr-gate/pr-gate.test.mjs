@@ -256,7 +256,8 @@ test('a must-fix closed after two review rounds shows ready, as the review check
     const api = {
       call: async (method, path) => {
         if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
-        if (path.includes('/compare/')) return { files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
+        if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: '.github/workflows/x.yml', mode: '100644' }] };
+        if (path.includes('/compare/')) return { merge_base_commit: { sha: 'd'.repeat(40) }, files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
         return { total_count: 1, check_runs: ok, statuses: [] };
       },
       paged: async (path) => {
@@ -271,4 +272,23 @@ test('a must-fix closed after two review rounds shows ready, as the review check
   const rounds = [sentBack(T(10), one), sentBack(T(11), two)];
   assert.ok((await show(rounds)).includes(STATES.work));
   assert.ok((await show([...rounds, closed])).includes(STATES.ready));
+});
+
+test('a comment edit that also changes a protected file\'s mode never shows ready', async () => {
+  const file = 'pc/adapters/estop-guard.mjs';
+  const show = async (mode) => {
+    const api = {
+      call: async (method, path) => {
+        if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
+        if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: file, mode: path.includes(HEAD) ? mode : '100644' }] };
+        if (path.includes('/compare/')) return { merge_base_commit: { sha: 'd'.repeat(40) }, files: [] };
+        return { total_count: 1, check_runs: ok, statuses: [] };
+      },
+      paged: async (path) => (path.endsWith('/files') ? [{ filename: file, status: 'modified', patch: '@@ -1 +1 @@\n-// a\n+// b' }] : []),
+      unresolvedThreads: async () => 0,
+    };
+    return (await processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'report', pause: 1 })).labels;
+  };
+  assert.ok((await show('100644')).includes(STATES.ready));
+  assert.ok(!(await show('100755')).includes(STATES.ready));
 });
