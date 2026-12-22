@@ -34,13 +34,17 @@ Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are l
 
 1. Open a PR against `review-base` editing the item under `registry/automations/`. Set `status` to `paused` or `retired` when appropriate. Retain retired entries.
 2. Update JOSA-770: make sure the job has a row in one of the **Schedule directory** documents with a `Last` time, and add its source id or job name to `aliases`. Say what changed in a comment.
-3. Regenerate the checked-in projection with `python registry/build.py automation-register --output docs/automation-register.json`. After merge, deploy the same generated file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
+3. Regenerate the checked-in projection with `python registry/build.py automation-register --output docs/automation-register.json`. After merge the sweeper reads it from `review-base` within about 30 minutes. The copy at `/opt/paperclip/automation-register.json` is the fallback; refresh it with a backup and one-step undo when the Automation freshness page says it is older.
 
 ## How staleness is detected (cloud, no PC needed)
 
 The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** documents (read-only; default keys `agents`, `projects`, `windows-a-l`, `windows-m-z`, override with `PAPERCLIP_AUTOMATION_DOC_KEYS`), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
 
 - **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job.
+- **Last run failed:** a job whose newest directory row is recorded as an error is listed under "Last run failed" and alerted like a stale one, never counted as fresh.
+- **Alert cancelled by someone:** pauses that job's alert for three days, and the page lists it. If the job is still not healthy after that, a new alert is raised.
+- **JOSA-770 closed:** checking continues, and the hub goes back to the backlog at most once a day.
+- **No complete check for three hours:** the sweeper withholds its outside success ping (see "Sweeper outside watch" in `README.md`).
 - **Fresh again, paused, retired or removed:** the issue is closed with a comment.
 - Updates JOSA-770 **Automation freshness** (only when its content changed). The Hub publisher owns **Overview**.
 
