@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
+  applyItem8RoutePolicy,
   checkPaperclipPhi,
   checkSecrets,
   checkStoreSendEgress,
+  OWN_AGENT_ALLOWLIST,
   redactForStoreSend,
   STORE_SEND_REDACTION_STUB,
 } from './paperclip-phi.mjs';
@@ -377,4 +379,87 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
   }
   assert.deepEqual(checkStoreSendEgress('Routine status update: all green.'), { blocked: false, reasons: [] });
   assert.equal(redactForStoreSend('Routine status update: all green.'), 'Routine status update: all green.');
+});
+
+test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own agent gets masked text', () => {
+  const nowMs = Date.parse('2026-12-22T03:00:00Z');
+  const future = nowMs + 60 * 60 * 1000;
+  const past = nowMs - 60 * 60 * 1000;
+  const record = {
+    note: 'Patient: Test Person UMRN: Z9999999. Follow up plan unchanged.',
+  };
+  assert.ok(OWN_AGENT_ALLOWLIST.includes('hermes-cloud'));
+
+  // 1. Listed signed-in own agent -> masked text returned
+  const ok = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: 'bearer_token',
+    agentId: 'hermes-cloud',
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.hidden, false);
+  assert.equal(ok.masked, true);
+  assert.equal(ok.outcome, 'masked_own_agent');
+  assert.ok(ok.value.note.includes('Follow up plan unchanged.'));
+  assert.ok(!ok.value.note.includes('Z9999999'));
+  assert.ok(!ok.value.note.includes('Test Person'));
+
+  // 2. Unlisted signed-in agent -> hidden
+  const unlisted = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: 'bearer_token',
+    agentId: 'external-unlisted-bot',
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(unlisted.allowed, false);
+  assert.equal(unlisted.hidden, true);
+  assert.equal(unlisted.value, null);
+
+  // 3. No token -> hidden
+  const none = applyItem8RoutePolicy(record, null, { nowMs });
+  assert.equal(none.allowed, false);
+  assert.equal(none.hidden, true);
+  assert.equal(none.value, null);
+
+  // 4. Expired token -> hidden
+  const expired = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: 'bearer_token',
+    agentId: 'hermes-cloud',
+    expiresAt: past,
+  }, { nowMs });
+  assert.equal(expired.allowed, false);
+  assert.equal(expired.hidden, true);
+  assert.equal(expired.value, null);
+
+  // 5. Forged header -> hidden
+  const forged = applyItem8RoutePolicy(record, {
+    verified: false,
+    verificationMethod: 'header',
+    agentId: 'hermes-cloud',
+    headers: {
+      'x-edge-client-id': 'hermes-cloud',
+      'x-agent-name': 'hermes-cloud',
+      'user-agent': 'hermes-cloud',
+    },
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(forged.allowed, false);
+  assert.equal(forged.hidden, true);
+  assert.equal(forged.value, null);
+
+  // Secrets, bank/card, Medicare, and TFN stay blocked even for caller #1.
+  const listed = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future };
+  for (const blockedPayload of [
+    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
+    { note: 'Medicare: 2123 45678 1' },
+    { note: 'Transfer BSB 012-345' },
+    { note: 'TFN: 123 456 782' },
+  ]) {
+    const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
+    assert.equal(res.allowed, false, JSON.stringify(blockedPayload));
+    assert.equal(res.hidden, true, JSON.stringify(blockedPayload));
+    assert.equal(res.value, null, JSON.stringify(blockedPayload));
+  }
 });

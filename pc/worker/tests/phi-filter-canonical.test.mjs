@@ -2,7 +2,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { checkPaperclipPhiTier, redactForStoreSend, STORE_SEND_REDACTION_STUB } from "../phi-filter.mjs";
+import {
+  applyItem8RoutePolicy,
+  checkPaperclipPhiTier,
+  OWN_AGENT_ALLOWLIST,
+  redactForStoreSend,
+  STORE_SEND_REDACTION_STUB,
+} from "../phi-filter.mjs";
 
 const cases = JSON.parse(fs.readFileSync(new URL("../fixtures/safety-gate-cases.json", import.meta.url), "utf8"));
 const internal = cases.filter((c) => c.kind === "patient");
@@ -97,4 +103,81 @@ test("malformed canonical filter result fails closed with canonical_filter_malfo
   const ok = checkPaperclipPhiTier("harmless text", { canonicalCheck: () => ({ blocked: false, reasons: [] }) });
   assert.equal(ok.allowed, true);
   assert.equal(ok.reason, "ok");
+});
+
+test("Item 8: 1 synthetic record across 5 callers — only listed signed-in own agent gets masked text", () => {
+  const nowMs = Date.parse("2026-12-22T03:00:00Z");
+  const future = nowMs + 60 * 60 * 1000;
+  const past = nowMs - 60 * 60 * 1000;
+  const record = {
+    note: "Patient: Test Person UMRN: Z9999999. Follow up plan unchanged.",
+  };
+  assert.ok(OWN_AGENT_ALLOWLIST.includes("hermes-cloud"));
+
+  const ok = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: "bearer_token",
+    agentId: "hermes-cloud",
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(ok.allowed, true);
+  assert.equal(ok.hidden, false);
+  assert.equal(ok.masked, true);
+  assert.equal(ok.outcome, "masked_own_agent");
+  assert.ok(ok.value.note.includes("Follow up plan unchanged."));
+  assert.ok(!ok.value.note.includes("Z9999999"));
+  assert.ok(!ok.value.note.includes("Test Person"));
+
+  const unlisted = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: "bearer_token",
+    agentId: "external-unlisted-bot",
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(unlisted.allowed, false);
+  assert.equal(unlisted.hidden, true);
+  assert.equal(unlisted.value, null);
+
+  const none = applyItem8RoutePolicy(record, null, { nowMs });
+  assert.equal(none.allowed, false);
+  assert.equal(none.hidden, true);
+  assert.equal(none.value, null);
+
+  const expired = applyItem8RoutePolicy(record, {
+    verified: true,
+    verificationMethod: "bearer_token",
+    agentId: "hermes-cloud",
+    expiresAt: past,
+  }, { nowMs });
+  assert.equal(expired.allowed, false);
+  assert.equal(expired.hidden, true);
+  assert.equal(expired.value, null);
+
+  const forged = applyItem8RoutePolicy(record, {
+    verified: false,
+    verificationMethod: "header",
+    agentId: "hermes-cloud",
+    headers: {
+      "x-edge-client-id": "hermes-cloud",
+      "x-agent-name": "hermes-cloud",
+      "user-agent": "hermes-cloud",
+    },
+    expiresAt: future,
+  }, { nowMs });
+  assert.equal(forged.allowed, false);
+  assert.equal(forged.hidden, true);
+  assert.equal(forged.value, null);
+
+  const listed = { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: future };
+  for (const blockedPayload of [
+    { note: "api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345" },
+    { note: "Medicare: 2123 45678 1" },
+    { note: "Transfer BSB 012-345" },
+    { note: "TFN: 123 456 782" },
+  ]) {
+    const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
+    assert.equal(res.allowed, false, JSON.stringify(blockedPayload));
+    assert.equal(res.hidden, true, JSON.stringify(blockedPayload));
+    assert.equal(res.value, null, JSON.stringify(blockedPayload));
+  }
 });

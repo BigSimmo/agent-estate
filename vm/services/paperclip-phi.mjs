@@ -10,11 +10,19 @@ import { existsSync } from 'node:fs';
 // on import) if neither exists.
 const localVendorUrl = new URL('./vendor/patient-filter.mjs', import.meta.url);
 const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', import.meta.url);
-const { checkObjectCoreContent } = await import(
+const {
+  checkObjectCoreContent,
+  hasCoreNonPatientReason,
+  redactObjectPatientData,
+} = await import(
   (existsSync(localVendorUrl) ? localVendorUrl : repoVendorUrl).href,
 );
-if (typeof checkObjectCoreContent !== 'function') {
-  throw new Error('Vendored patient-filter.mjs does not export checkObjectCoreContent');
+if (
+  typeof checkObjectCoreContent !== 'function' ||
+  typeof hasCoreNonPatientReason !== 'function' ||
+  typeof redactObjectPatientData !== 'function'
+) {
+  throw new Error('Vendored patient-filter.mjs missing required exports');
 }
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
@@ -395,4 +403,145 @@ export function redactForStoreSend(text) {
   const res = checkStoreSendEgress(text);
   if (res.blocked) return STORE_SEND_REDACTION_STUB;
   return String(text);
+}
+
+// Item 8: Explicit server-side allowlist of Josh's own agents (never inferred from caller-supplied headers/UA/args).
+export const OWN_AGENT_ALLOWLIST = Object.freeze([
+  'antigravity',
+  'antigravity-local',
+  'claude',
+  'claude-code',
+  'claude-desktop',
+  'claude-duet',
+  'claude-local',
+  'codex',
+  'codex-cloud',
+  'codex-local',
+  'dot',
+  'gemini',
+  'grok',
+  'grok-cli',
+  'grokbot',
+  'hermes',
+  'hermes-cloud',
+  'hermes-local',
+  'openclaw',
+  'openclaw-cloud',
+  'openclaw-local',
+  'pc-operator',
+]);
+const OWN_AGENT_ALLOWLIST_SET = new Set(OWN_AGENT_ALLOWLIST);
+const TRUSTED_VERIFICATION_METHODS = new Set([
+  'bearer_token',
+  'oauth_session',
+  'cf_access_jwt',
+  'upstream_agents_me',
+]);
+const DENIED_TIERS = new Set(['public', 'free', 'anonymous', 'unlisted', 'search', 'search-only', 'guest', 'external']);
+
+/**
+ * Determine whether caller auth proves a verified Josh own-agent route.
+ * Never inspects x-edge-client-id, x-agent-name, User-Agent, or tool arguments.
+ */
+export function classifyItem8Caller(
+  callerAuth,
+  { allowlist = OWN_AGENT_ALLOWLIST_SET, allowedBoardUserIds = null, nowMs = Date.now() } = {},
+) {
+  if (!callerAuth || typeof callerAuth !== 'object' || Array.isArray(callerAuth)) {
+    return { ownAgent: false, callerId: null, reason: 'missing_auth' };
+  }
+  if (callerAuth.verified !== true) {
+    return { ownAgent: false, callerId: null, reason: 'unverified_caller' };
+  }
+  const method = typeof callerAuth.verificationMethod === 'string' ? callerAuth.verificationMethod.trim() : '';
+  if (!TRUSTED_VERIFICATION_METHODS.has(method)) {
+    return { ownAgent: false, callerId: null, reason: 'untrusted_verification_method' };
+  }
+  if (callerAuth.expired === true) {
+    return { ownAgent: false, callerId: null, reason: 'expired_token' };
+  }
+  if (callerAuth.expiresAt !== undefined && callerAuth.expiresAt !== null) {
+    const expMs = typeof callerAuth.expiresAt === 'number'
+      ? callerAuth.expiresAt
+      : Date.parse(String(callerAuth.expiresAt));
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      return { ownAgent: false, callerId: null, reason: 'expired_token' };
+    }
+  } else if (callerAuth.nonExpiring !== true) {
+    return { ownAgent: false, callerId: null, reason: 'missing_expiry' };
+  }
+  const tier = typeof callerAuth.tier === 'string' ? callerAuth.tier.trim().toLowerCase() : '';
+  if (tier && DENIED_TIERS.has(tier)) {
+    return { ownAgent: false, callerId: null, reason: 'denied_tier' };
+  }
+  const allowedSet = allowlist instanceof Set ? allowlist : new Set(allowlist);
+  const agentId = typeof callerAuth.agentId === 'string' ? callerAuth.agentId.trim().toLowerCase() : '';
+  if (agentId && allowedSet.has(agentId)) {
+    return { ownAgent: true, callerId: agentId, reason: 'allowlisted_own_agent' };
+  }
+  const role = typeof callerAuth.role === 'string' ? callerAuth.role.trim().toLowerCase() : '';
+  const userId = typeof callerAuth.userId === 'string' ? callerAuth.userId.trim() : '';
+  if (role === 'board' && userId && allowedBoardUserIds instanceof Set && allowedBoardUserIds.has(userId)) {
+    return { ownAgent: true, callerId: `board:${userId}`, reason: 'allowlisted_board_owner' };
+  }
+  return { ownAgent: false, callerId: agentId || userId || null, reason: 'unlisted_caller' };
+}
+
+/**
+ * Item 8 route outcome using existing shared filter patterns unchanged:
+ * - Secrets, bank/card, TFN, Medicare, and passport stay blocked for EVERY caller.
+ * - Verified allowlisted own-agent routes mask name+UMRN and return the rest (fail closed if unmaskable).
+ * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
+ */
+export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
+  const secretRes = checkSecrets(payload);
+  if (secretRes.blocked) {
+    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_secret', value: null, reasons: secretRes.reasons };
+  }
+  const phiRes = checkPaperclipPhi(payload);
+  const masked = redactObjectPatientData(payload, { maskCore: false });
+  const coreReasons = [...new Set([...phiRes.reasons, ...(masked.reasons || [])])];
+  if (hasCoreNonPatientReason(coreReasons)) {
+    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_core', value: null, reasons: coreReasons };
+  }
+  const hasPatientData = Boolean(phiRes.blocked || masked.blocked || masked.changed);
+  if (!hasPatientData) {
+    return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [] };
+  }
+  const caller = classifyItem8Caller(callerAuth, options);
+  if (!caller.ownAgent) {
+    return {
+      allowed: false,
+      hidden: true,
+      masked: false,
+      outcome: 'hidden_unverified_caller',
+      callerReason: caller.reason,
+      value: null,
+      reasons: coreReasons,
+    };
+  }
+  if (masked.blocked || !masked.changed) {
+    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_unmaskable', value: null, reasons: coreReasons };
+  }
+  const postSecret = checkSecrets(masked.value);
+  const postPhi = checkPaperclipPhi(masked.value);
+  if (postSecret.blocked || postPhi.blocked) {
+    return {
+      allowed: false,
+      hidden: true,
+      masked: false,
+      outcome: 'blocked_unmaskable',
+      value: null,
+      reasons: [...new Set([...postSecret.reasons, ...postPhi.reasons])],
+    };
+  }
+  return {
+    allowed: true,
+    hidden: false,
+    masked: true,
+    outcome: 'masked_own_agent',
+    callerId: caller.callerId,
+    value: masked.value,
+    reasons: masked.reasons,
+  };
 }
