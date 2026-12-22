@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, readEstop, storedAssigneeProofRefusal } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
-import { DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, loadRegister, parseDocKeys, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
+import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
@@ -3297,10 +3297,21 @@ export async function sweepOnce(options = {}) {
   const checkEvery = Number(options.automationCheckIntervalMs ?? process.env.PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS) || DEFAULT_CHECK_INTERVAL_MS;
   if (!automationOff && (dryRun || nowMs - (state.lastAutomationCheckAt || 0) >= checkEvery)) {
     try {
-      const register = options.automationRegister ??
-        loadRegister(options.automationRegisterPath ?? process.env.PAPERCLIP_AUTOMATION_REGISTER ?? DEFAULT_REGISTER_PATH);
-      const hubId = options.automationHubIssueId ?? process.env.PAPERCLIP_AUTOMATION_HUB_ISSUE_ID ??
-        issues.find((i) => i.identifier === (register.hubIssue || 'JOSA-770'))?.id;
+      let register = options.automationRegister;
+      let registerCheck = null;
+      if (!register) {
+        const installed = loadRegister(options.automationRegisterPath ?? process.env.PAPERCLIP_AUTOMATION_REGISTER ?? DEFAULT_REGISTER_PATH);
+        // PAPERCLIP_AUTOMATION_REGISTER_SOURCE=installed pins the installed copy (the one-step undo).
+        if (process.env.PAPERCLIP_AUTOMATION_REGISTER_SOURCE === 'installed') register = installed;
+        else ({ register, check: registerCheck } = await resolveRegister(installed, { request: options.registerRequest }));
+      }
+      const hubKey = options.automationHubIssueId ?? process.env.PAPERCLIP_AUTOMATION_HUB_ISSUE_ID ?? register.hubIssue ?? 'JOSA-770';
+      // At most one reopen a day, so this never fights someone who keeps closing it.
+      const hubState = await ensureHubOpen({ call, hubKey, dryRun, writerKey: Boolean(writerKey),
+        open: issues.find((i) => i.id === hubKey || i.identifier === hubKey),
+        mayReopen: nowMs - (state.lastAutomationHubReopenAt || 0) >= DAY_MS });
+      if (hubState.reopened) state.lastAutomationHubReopenAt = nowMs;
+      const hubId = hubState.hub?.id;
       const dayEvidence = (d, clock) => (d ? Date.parse(`${d}T${clock}+08:00`) : undefined);
       // The normal open-only snapshot loses the identity of completed stale alerts.
       const alerts = new Map(issues.map(i => [i.id, i]));
@@ -3310,10 +3321,10 @@ export async function sweepOnce(options = {}) {
         for (const row of page.json) if (row.title?.startsWith(STALE_TITLE_PREFIX)) alerts.set(row.id, row);
         if (page.json.length < 100) break;
       }
-      const alertProject = projectId || issues.find(i => i.id === hubId && i.identifier === register.hubIssue)?.projectId;
+      const alertProject = projectId || (hubState.hub?.identifier === register.hubIssue ? hubState.hub?.projectId : undefined);
       report.automationCheck = await runAutomationCheck({
         call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
-        writerKey: Boolean(writerKey),
+        writerKey: Boolean(writerKey), registerCheck, unreadableSince: (state.automationUnreadableSince ??= {}),
         docKeys: options.automationDocKeys ?? parseDocKeys(process.env.PAPERCLIP_AUTOMATION_DOC_KEYS),
         selfEvidence: {
           'paperclip-sweeper': nowMs,
@@ -3326,11 +3337,16 @@ export async function sweepOnce(options = {}) {
           'paperclip-weekly-done-spot-audit': dayEvidence(state.lastSpotAuditDate, '09:00:00'),
         },
       });
+      if (hubState.problem || hubState.reopened) report.automationCheck.hub = hubState.reopened ? 'reopened' : hubState.problem;
       if (!dryRun && !report.automationCheck.skipped) state.lastAutomationCheckAt = nowMs;
+      if (!dryRun && report.automationCheck.complete) state.lastAutomationCompleteAt = nowMs;
     } catch (error) {
       report.automationCheckError = `Automation check failed: ${error.message}`.slice(0, 200);
     }
   }
+  // Runs even when the check is switched off or broken: that is exactly what the outside watch must notice.
+  if (!dryRun) state.automationWatchSince ??= nowMs;
+  report.automationCheckOverdue = completeCheckOverdue(state, nowMs);
 
   // Report only. Use the original open snapshot so other sweep actions cannot hide a finding.
   if (options.taskHygieneCheck !== false && process.env.PAPERCLIP_TASK_HYGIENE_CHECK !== 'off') {
@@ -3482,6 +3498,7 @@ const ACTION_FLAG_HINT = 'Pass --daemon for normal sweep actions or --apply to r
 export async function pingSweeperHealthcheck({
   pingUrl = process.env.HEALTHCHECKS_SWEEPER_PING_URL,
   failed = false,
+  withheld = false,
   fetch = globalThis.fetch,
   warn = console.warn,
 } = {}) {
@@ -3492,7 +3509,10 @@ export async function pingSweeperHealthcheck({
     warn('[paperclip-sweeper] ignoring invalid HEALTHCHECKS_SWEEPER_PING_URL');
     return;
   }
-  if (failed) url.pathname = `${url.pathname.replace(/\/$/, '')}/fail`;
+  // `/log` records an event without counting as a success, so a missing complete automation check
+  // lets the outside timer run out and alert.
+  const suffix = failed ? '/fail' : withheld ? '/log' : '';
+  if (suffix) url.pathname = `${url.pathname.replace(/\/$/, '')}${suffix}`;
 
   try {
     const response = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(10_000), redirect: 'error' });
@@ -3553,14 +3573,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         .catch((err) => { console.error('[paperclip-sweeper] error:', err.message); process.exitCode = 1; });
     }
     let failed = false;
+    let withheld = false;
     return sweepOnce(sweepOptions)
-      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures } : undefined, automationCheckError: r.automationCheckError, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), boardCadence: r.boardCadence })}`))
+      .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
+      .then((r) => console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), boardCadence: r.boardCadence })}`))
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);
         if (!daemon) process.exitCode = 1;
       })
-      .finally(() => pingSweeperHealthcheck({ failed }));
+      .finally(() => pingSweeperHealthcheck({ failed, withheld }));
   };
   await run();
   if (daemon) {
