@@ -130,8 +130,9 @@ const ACTIVE_RUN = ["queued", "running", "scheduled_retry"];
  * update, and goes round again if Paperclip says it is still held or too busy. It never deletes anything. Once a stop
  * or the close has been sent, the answer always says so: what was confirmed, what was not, and the task's status now.
  *
- * A review that starts meanwhile is safe. A run is stopped only if it was listed before a read that shows the task is not
- * in review, so it cannot be a later review's run. Paperclip checks the review again, under its own lock, at the close.
+ * Known gap: Paperclip cannot stop a run only if its task is still not in review. If a listed run moves its task to review
+ * between the last read and the stop, that run is stopped. The review itself stays open, because Paperclip checks it again
+ * under its own lock at the close, and the answer names the stopped run and says the task is in review.
  */
 async function cancelTask(principal, args, api) {
     const get = (path) => api(principal, "GET", path);
@@ -140,8 +141,9 @@ async function cancelTask(principal, args, api) {
     let closeSent = false; // The same for the close.
     let first;
     let held = false; // Paperclip still sees a run that the short list did not show.
-    const answer = (closed, message) => ({
-        closed, message, stoppedRuns: stopped, unconfirmedRuns: [...unconfirmed],
+    const answer = (closed, message, taskStatus = "cancelled") => ({
+        closed, message, taskStatus, // taskStatus is what was read last; null when it could not be read.
+        stoppedRuns: stopped, unconfirmedRuns: [...unconfirmed],
         // What to put back to undo it.
         task: { ...pick(first, ["id", "identifier", "title"]), previousStatus: first.status,
             previousAssigneeAgentId: first.assigneeAgentId ?? null, previousAssigneeUserId: first.assigneeUserId ?? null },
@@ -226,10 +228,11 @@ async function cancelTask(principal, args, api) {
             const now = await get(`/issues/${pathId(first.id)}?view=core`).then((task) => object(task).status, () => undefined);
             const why = known && error.status < 500 ? ` ${error.message}` : "";
             if (now === "cancelled")
-                return answer(true, "The task is cancelled, but this request may not be what closed it.");
+                return answer(true, "The task is cancelled, but this request may not be what closed it.", now);
             if (closeSent || !now)
-                return answer(null, `Paperclip did not confirm the last step.${why} Read the task before doing anything else.`);
-            return answer(false, `The task was not cancelled. Its status is ${now}.${why}`);
+                return answer(null, `Paperclip did not confirm the last step.${why} ${now ? `The task's status was ${now} just afterwards, but the change may still land.`
+                    : "The task's status could not be read."} Read the task before doing anything else.`, now ?? null);
+            return answer(false, `The task was not cancelled. Its status is ${now}.${why}`, now);
         }
     }
 }

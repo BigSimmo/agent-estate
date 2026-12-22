@@ -359,11 +359,21 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
     assert.deepEqual([w.result.closed, w.result.stoppedRuns], [closed, ['r1']]);
     assert.match(w.result.message, new RegExp(status));
   }
+  // The known gap: the run moves its task to review as it is being stopped. The review stays, and the answer says so.
+  w = await cancel({ runs: { r1: { status: 'running' } }, after: (_id, x) => { x.task.status = 'in_review'; } });
+  assert.deepEqual([w.task.status, w.result.closed, w.result.taskStatus, w.result.stoppedRuns], ['in_review', false, 'in_review', ['r1']]);
+  assert.match(w.result.message, /waiting for a review/);
   // The close itself without a clear answer: cancelled if it can be seen, otherwise unknown.
   w = await cancel({ hook: (m, _u, x) => { if (m === 'PATCH') { x.task.status = 'cancelled'; boom(); } } });
   assert.equal(w.result.closed, true);
   w = await cancel({ hook: (m) => { if (m === 'PATCH') boom(); } });
-  assert.deepEqual([w.error, w.result.closed], [undefined, null]);
+  assert.deepEqual([w.error, w.result.closed, w.result.taskStatus], [undefined, null, w.task.status]);
+  assert.match(w.result.message, new RegExp(`status was ${w.task.status} just afterwards`));
+  // Both replies lost: the status is unknown, not guessed.
+  let lost = false;
+  w = await cancel({ hook: (m) => { if (m === 'PATCH') lost = true; if (lost) boom(); } });
+  assert.deepEqual([w.error, w.result.closed, w.result.taskStatus], [undefined, null, null]);
+  assert.match(w.result.message, /could not be read/);
 
   // Refused with nothing changed.
   for (const [why, setup] of [
