@@ -256,7 +256,8 @@ test('a must-fix closed after two review rounds shows ready, as the review check
     const api = {
       call: async (method, path) => {
         if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
-        if (path.includes('/compare/')) return { files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
+        if (path.includes('/git/trees/')) return { truncated: false, tree: [{ path: '.github/workflows/x.yml', mode: '100644' }] };
+        if (path.includes('/compare/')) return { merge_base_commit: { sha: 'd'.repeat(40) }, files: [{ filename: '.github/workflows/x.yml', status: 'modified', sha: path.slice(-40), patch: `+run: ${path.slice(-40)}` }] };
         return { total_count: 1, check_runs: ok, statuses: [] };
       },
       paged: async (path) => {
