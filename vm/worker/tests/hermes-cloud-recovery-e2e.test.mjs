@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { assignmentTextDigest } from "../../../pc/adapters/paperclip-run-helper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ADAPTER = join(here, "../../../pc/adapters/run-hermes-cloud.mjs");
@@ -19,6 +20,8 @@ const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
 const AGENT_ID = "c0ae8356-0fcb-4a9e-b0ee-261aac71383c";
 const PC_RUN_ID = "31ac41ce-f6d4-4533-aa82-169fb93a90df";
 const ISSUE_ID = "59101d22-0b7c-4ad1-9b0e-506fe62515d6";
+const TITLE = "Summarise the open pull requests";
+const DESCRIPTION = "Summarise the open pull requests for the estate repo.";
 const PLAN_ID = `PAPERCLIP-${ISSUE_ID}-7`;
 
 // The fake ssh answers by request mode: it saves each stdin payload, then runs the shell snippet for that mode.
@@ -71,8 +74,8 @@ async function withPaperclip(comments, onPatch, fn) {
   const requests = [];
   const issue = {
     id: ISSUE_ID, identifier: "JOSA-999", companyId: COMPANY_ID, assigneeAgentId: AGENT_ID, status: "in_progress",
-    statusVersion: 7, executionRunId: PC_RUN_ID, checkoutRunId: PC_RUN_ID, title: "Summarise the open pull requests",
-    description: "Summarise the open pull requests for the estate repo.",
+    statusVersion: 7, executionRunId: PC_RUN_ID, checkoutRunId: PC_RUN_ID, title: TITLE,
+    description: DESCRIPTION,
     startedAt: "2026-12-16T00:00:00.000Z", executionLockedAt: "2026-12-16T00:00:00.000Z",
     // This branch checks blockers and reads the issue back after a done, so the fixture carries both.
     assigneeUserId: null, blockedBy: [],
@@ -167,9 +170,10 @@ test("after a slow preflight the dispatch wait shrinks to leave room for a statu
 
 // The Cloud reply carries its own scoped proof line, which this branch's evidence gate requires before done.
 const PROOF = "[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment";
-const ownResult = (runId, plan) => ({
+const SENT = `[hermes-cloud-assignment] sha256=${assignmentTextDigest({ title: TITLE, description: DESCRIPTION })}\n`;
+const ownResult = (runId, plan, sent = SENT) => ({
   id: "c-1", authorAgentId: AGENT_ID, createdAt: "2026-12-16T00:05:00.000Z",
-  body: `[hermes-cloud] Cloud run ${runId} returned work evidence via ssh-api-8642 for plan ${plan}:\nE2E reply\n${PROOF}`,
+  body: `[hermes-cloud] Cloud run ${runId} returned work evidence via ssh-api-8642 for plan ${plan}:\n${sent}E2E reply\n${PROOF}`,
 });
 const conflict = `echo '{"ok":false,"http":409,"error":"idempotency key reused with a different request"}'; exit 1`;
 const provedJson = `'${JSON.stringify({ ok: true, status: "completed", run_id: RUN_ID, plan_id: PLAN_ID, reply: `E2E reply\n${PROOF}` }).replace(/\n/g, "\\n")}'`;
@@ -186,6 +190,20 @@ test("HTTP 409 for an admitted plan reads that plan's run and records it, withou
       assert.match(patches[0].body.comment, new RegExp(`Cloud run ${RUN_ID} returned work evidence via ssh-api-8642 for plan ${PLAN_ID}:`));
       assert.match(patches[0].body.comment, /\[PROOF\] command=node --test fixture\.mjs exit_code=0 scope=assignment/);
       assert.deepEqual(sends(dir).filter((m) => m !== "health"), ["run", "status"], "one refused send, then one read");
+    });
+  });
+});
+
+test("HTTP 409 for a run whose note does not record the assignment text is collected but never closes the task", linuxOnly, async () => {
+  await withFixture({ run: conflict, status: statusOf }, async ({ env, dir }) => {
+    await withPaperclip([ownResult(RUN_ID, PLAN_ID, "")], () => ({ body: { ok: true } }), async ({ env: pc, requests }) => {
+      const res = await run({ ...env, ...pc }, []);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      const patches = requests.filter((r) => r.method === "PATCH");
+      assert.deepEqual(patches.map((r) => r.body.status), ["blocked"]);
+      assert.match(patches[0].body.unblockDescriptor.action, /an unknown version of this assignment/);
+      assert.doesNotMatch(patches[0].body.comment, /\[PROOF\]/);
+      assert.deepEqual(sends(dir).filter((m) => m !== "health"), ["run", "status"]);
     });
   });
 });
