@@ -380,27 +380,54 @@ export function loadRunLedger(ledgerPath) {
 // Single use: this is a LOOKUP only and writes nothing, so a wake that never forwards the approval does not spend it. A
 // record already in the ledger is refused "already-used"; an unreadable ledger refuses everything. The caller must call
 // claimOwnerApproval(match) immediately before it actually sends the task, and must not send the approval if that fails.
-// TODO(hard_line): the caller (run-openclaw.mjs) passes no hard_line. Its vitalActionsIn() uses different names from
-// V2_HARD_LINES and only runs for agent-origin tasks, so no safe mapping exists yet; until one is agreed a hard-line
-// run is not distinguished here.
-export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, question, onRefusal, ledgerPath = defaultRunLedgerPath() } = {}) {
+// Exact 7 AUTO_HOLD rules from ai-rules/scripts/admin-broker/admin-core.mjs:387-395 (Option B, Josh 22 Dec 2026).
+// Zero new hold categories added; mirrors autoHoldReason() so held commands require Josh's typed words, not a card tap.
+export const HELD_COMMAND_RULES = Object.freeze([
+  Object.freeze([/(?:Set|Add|Remove)-MpPreference[\s\S]*-(?:Disable|Exclusion|MAPSReporting|SubmitSamplesConsent|EnableControlledFolderAccess|ControlledFolderAccess|EnableNetworkProtection|PUAProtection|CloudBlockLevel|AttackSurfaceReduction)|DisableAntiSpyware|DisableRealtimeMonitoring|Uninstall-WindowsFeature[\s\S]*Defender|MpCmdRun[\s\S]*-(?:RemoveDefinitions|DisableService)|\bWinDefend\b|\bSense\b|\bWdNisSvc\b|\bWdFilter\b|Windows Defender|Microsoft\\Windows Defender|Tamper\s*Protection/i, "switches off, reconfigures or carves out Microsoft Defender"]),
+  Object.freeze([/Set-NetFirewallProfile|Disable-NetFirewallRule|Remove-NetFirewallRule|New-NetFirewallRule(?![^;|&\n]*-Direction\s+['"]?Out)|Enable-NetFirewallRule|netsh(?:\.exe)?\s+interface\s+portproxy|Set-NetFirewallRule[\s\S]*-(?:Action\s+Allow|Enabled|Direction)|netsh(?:\.exe)?\s+(?:advfirewall|firewall)|\bMpsSvc\b|\bBFE\b|FirewallPolicy|EnableFirewall/i, "changes the firewall or opens an inbound port"]),
+  Object.freeze([/\bnet1?(?:\.exe)?\s+(?:user|localgroup|accounts)\b|-LocalGroup(?:Member)?\b|-LocalUser\b|\bwmic\b[\s\S]*useraccount|lusrmgr|DirectoryServices\.AccountManagement|\[ADSI\]|WinNT:\/\//i, "creates or changes a Windows account or group"]),
+  Object.freeze([/\b(?:Format-Volume|Clear-Disk|Initialize-Disk|(?:New|Set|Resize|Remove)-Partition|Set-Disk|diskpart|format(?:\.com)?\s+[a-z]:|bcdedit|bcdboot|reagentc|manage-bde|(?:Disable|Suspend)-BitLocker|cipher(?:\.exe)?\s+\/w|vssadmin|wbadmin|Remove-ComputerRestorePoint|Disable-ComputerRestore)\b/i, "touches disks, partitions, boot or recovery settings, BitLocker, restore points or shadow copies"]),
+  Object.freeze([/Enable-PSRemoting|\bwinrm\b|\bAnyDesk\b|\bTeamViewer\b|\bRustDesk\b|\bScreenConnect\b|WSMan:|sshd_config|\bsshd\b|OpenSSH\.Server|RDP-Tcp|fDenyTSConnections|TermService|Terminal Server/i, "changes remote access to the PC"]),
+  Object.freeze([/\b(?:icacls|takeown|Set-Acl)\b[^;|\n]*(?:ProgramData|[\\/]Windows\b|Program Files|(?:^|\s)['"]?[A-Za-z]:[\\/]?['"]?(?:\s|$))/i, "changes permissions on a system folder (it could let any process change what runs elevated)"]),
+  Object.freeze([/\btailscale(?:\.exe)?\s+(?:down|logout|up|set|serve|funnel|switch|login)\b|(?:Stop|Set|Restart|Remove)-Service[^;|\n]*Tailscale|sc(?:\.exe)?\s+(?:stop|config|delete)\s+Tailscale/i, "changes Tailscale, the cloud link to the PC"]),
+]);
+
+export function detectHeldCommandReason(text) {
+  const s = String(text ?? "");
+  const hit = HELD_COMMAND_RULES.find(([re]) => re.test(s));
+  return hit ? hit[1] : "";
+}
+
+// Refusals in verifyOwnerApprovalV2 that run AFTER the hard-line-needs-typed-words check.
+const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "already-used"]);
+
+// Held commands rule (Option B, Josh 22 Dec 2026): mirrors ai-rules/scripts/admin-broker/admin-core.mjs:271-276.
+// V2_HARD_LINES stays a closed 6-item allowlist matching approval_record.py; held commands (exact 7 AUTO_HOLD rules)
+// are checked separately so card taps are refused with hard-line-needs-typed-words while typed approvals still pass.
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath() } = {}) {
   const request = { target: issue?.identifier, step: RUN_STEP };
   if (hard_line) request.hard_line = hard_line;
   if (question) request.question = question;
+  const heldReason = heldCommandReason ? String(heldCommandReason) : null;
   const agent = `openclaw-${target === "cloud" ? "cloud" : "local"}`;
   let last = "no v2 approval record on this issue";
-  if (!request.target) return { ok: false, reason: "no issue identifier", record: null, request };
+  if (!request.target) return { ok: false, reason: "no issue identifier", record: null, request, heldReason };
   let acted;
-  try { acted = loadRunLedger(ledgerPath); } catch { return { ok: false, reason: "ledger-unreadable", record: null, request }; }
+  try { acted = loadRunLedger(ledgerPath); } catch { return { ok: false, reason: "ledger-unreadable", record: null, request, heldReason }; }
   for (const c of (Array.isArray(comments) ? comments : [])) {
     const rec = parseRecordComment(c?.body);
     if (!rec) continue;
     const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now, acted });
-    if (r.ok) return { ok: true, record: rec, reason: null, request, claimKey: `${rec.id}|${request.target}|${request.step}`, ledgerPath };
-    last = r.reason;
-    if (typeof onRefusal === "function") { try { onRefusal(r.reason, String(rec.id ?? "").slice(0, 64)); } catch { /* logging only */ } }
+    if (r.ok && (!heldReason || rec.kind === "typed")) {
+      return { ok: true, record: rec, reason: null, request, heldReason, claimKey: `${rec.id}|${request.target}|${request.step}`, ledgerPath };
+    }
+    const reason = (heldReason && rec.kind !== "typed" && (r.ok || POST_TYPED_REFUSALS.has(r.reason)))
+      ? "hard-line-needs-typed-words"
+      : r.reason;
+    last = reason;
+    if (typeof onRefusal === "function") { try { onRefusal(reason, String(rec.id ?? "").slice(0, 64)); } catch { /* logging only */ } }
   }
-  return { ok: false, reason: last, record: null, request };
+  return { ok: false, reason: last, record: null, request, heldReason };
 }
 
 // Consume a looked-up approval: re-read the ledger (narrows the race with a concurrent claim), refuse if the key is
@@ -483,8 +510,11 @@ export function freshNonce(boardText, gen = () => randomBytes(16).toString("hex"
 // opts.nonceGen is for tests only.
 export function withOwnerApprovalLine(prompt, comments, opts = {}) {
   const { nonceGen, ...rest } = opts;
+  const heldCommandReason = rest.heldCommandReason === undefined
+    ? (detectHeldCommandReason(prompt) || null)
+    : (rest.heldCommandReason || null);
   let r;
-  try { r = findOwnerApprovalForRun(comments, rest); } catch { r = { ok: false, reason: "verification error" }; }
+  try { r = findOwnerApprovalForRun(comments, { ...rest, heldCommandReason }); } catch { r = { ok: false, reason: "verification error", heldReason: heldCommandReason }; }
   const nonce = freshNonce(prompt, nonceGen);
   const rec = r.ok ? r.record : null;
   const line = rec
@@ -496,5 +526,5 @@ export function withOwnerApprovalLine(prompt, comments, opts = {}) {
     line ?? NO_APPROVAL_TEXT,
     sectionTail(nonce),
   ].join("\n");
-  return { prompt: `${prompt}\n\n${section}`, line, reason: rec ? null : r.reason, record: rec, nonce, match: rec ? r : null };
+  return { prompt: `${prompt}\n\n${section}`, line, reason: rec ? null : r.reason, record: rec, nonce, match: rec ? r : null, heldReason: heldCommandReason };
 }
