@@ -10,5 +10,6 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-25",
-  "replacementPath": "issuer"
+  "replacementPath": "issuer",
+  "testCall": "whoami"
 }

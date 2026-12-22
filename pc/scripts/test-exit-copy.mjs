@@ -78,7 +78,7 @@ test('--apply copies files, folders recursively and exports; hashes match', asyn
   assert.equal(json.items[1].files, 2);
 });
 
-test('existing destination is refused and left byte-identical', async () => {
+test('an existing different destination is left byte-identical and the new version is saved beside it', async () => {
   const f = await fixture();
   const dest = join(f.drive, 'Exit copies', '2026', 'My_Notes');
   await mkdir(dest, { recursive: true });
@@ -87,10 +87,10 @@ test('existing destination is refused and left byte-identical', async () => {
   const plan = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026']);
   assert.equal(plan.json.items[0].exists, true);
   const { code, json } = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026', '--apply']);
-  assert.equal(code, 1);
-  assert.equal(json.ok, false);
-  assert.equal(json.items[0].ok, false);
-  assert.equal(json.items[0].reason, 'exists');
+  assert.equal(code, 0);
+  const saved = join(dest, `note.changed-${sha(Buffer.from('fake note\n')).slice(0, 12)}.txt`);
+  assert.deepEqual(json.items[0].savedUnderNewName, [{ destination: join(dest, 'note.txt'), savedAs: saved }]);
+  assert.equal(await readFile(saved, 'utf8'), 'fake note\n');
   assert.equal(json.items[1].ok, true);
   assert.deepEqual(await readFile(join(dest, 'note.txt')), before);
 });
@@ -438,6 +438,59 @@ test('exclude globs skip matching files and dry-run reports excluded bytes per s
   assert.equal(await exists(join(base, 'other', 'ward-flow-old.zip')), false);
 });
 
+test('--skip-excluded-walk prunes excluded directories without descending and marks excludedBytesComplete false', async t => {
+  const f = await fixture();
+  const src = join(f.src, 'bulk-fast');
+  await mkdir(join(src, '_restic-historical', 'deep'), { recursive: true });
+  await mkdir(join(src, 'keep', 'node_modules', 'pkg'), { recursive: true });
+  await mkdir(join(src, 'keep', 'src'), { recursive: true });
+  await writeFile(join(src, '_restic-historical', 'deep', 'old.bin'), Buffer.alloc(11, 1));
+  await writeFile(join(src, 'ward-flow-notes.zip'), Buffer.alloc(13, 2));
+  await writeFile(join(src, 'keep', 'node_modules', 'pkg', 'index.js'), Buffer.alloc(17, 3));
+  await writeFile(join(src, 'keep', 'src', 'ok.txt'), 'hello');
+  const config = join(f.root, 'exclude-fast.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'bulk-fast', kind: 'folder', path: src, exclude: ['_restic-historical/**', 'ward-flow-*.zip', '**/node_modules/**'] },
+  ] }));
+
+  const origReaddir = fsPromises.readdir;
+  let readdirCalls = 0;
+  const readdirMock = t.mock.method(fsPromises, 'readdir', async (...args) => {
+    readdirCalls++;
+    return origReaddir(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const fast = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--skip-excluded-walk']);
+    const fastReaddirCalls = readdirCalls;
+    assert.equal(fast.code, 0);
+    assert.equal(fast.json.items[0].bytes, 5);
+    assert.equal(fast.json.items[0].excludedBytes, 13);
+    assert.equal(fast.json.items[0].excludedBytesComplete, false);
+    assert.deepEqual(fast.json.items[0].unsupported, []);
+    assert.equal(fastReaddirCalls, 3);
+
+    readdirCalls = 0;
+    const full = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+    assert.equal(full.code, 0);
+    assert.equal(full.json.items[0].bytes, 5);
+    assert.equal(full.json.items[0].excludedBytes, 11 + 13 + 17);
+    assert.equal(full.json.items[0].excludedBytesComplete, undefined);
+    assert.ok(readdirCalls > fastReaddirCalls);
+  } finally {
+    readdirMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const applied = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--skip-excluded-walk', '--apply']);
+  assert.equal(applied.code, 0);
+  const base = join(f.drive, 'Exit copies', '2026', 'bulk-fast');
+  assert.equal(await exists(join(base, 'keep', 'src', 'ok.txt')), true);
+  assert.equal(await exists(join(base, '_restic-historical')), false);
+  assert.equal(await exists(join(base, 'ward-flow-notes.zip')), false);
+  assert.equal(await exists(join(base, 'keep', 'node_modules')), false);
+});
+
 test('a wide folder does not keep one open handle per pending child', { timeout: 30000, skip: process.platform !== 'linux' }, async () => {
   const f = await fixture();
   const src = join(f.src, 'wide');
@@ -677,5 +730,182 @@ test('export whose descendant keeps stderr open still times out promptly and cle
       const gcPid = Number((await readFile(pidFile, 'utf8')).trim());
       if (Number.isInteger(gcPid) && gcPid > 0) process.kill(gcPid, 'SIGKILL');
     } catch { /* already exited */ }
+  }
+});
+
+test('an interrupted copy resumes: matching files are kept, missing ones copied, changed ones never replaced', async () => {
+  const f = await fixture();
+  const args = ['--config', f.config, '--drive-root', f.drive, '--year', '2026', '--apply'];
+  const base = join(f.drive, 'Exit copies', '2026');
+  await mkdir(join(base, 'docs_folder'), { recursive: true });
+  await writeFile(join(base, 'docs_folder', 'a.txt'), 'alpha');
+  const resumed = await run(args);
+  assert.equal(resumed.code, 0);
+  assert.equal(resumed.json.items[1].ok, true);
+  assert.equal(resumed.json.items[1].alreadyCopied, 1);
+  assert.equal(resumed.json.items[1].files, 1);
+  assert.deepEqual(await readFile(join(base, 'docs_folder', 'sub', 'b.bin')), Buffer.from([0, 1, 2, 3, 255]));
+
+  // A second run copies nothing and says the export was kept without comparing it.
+  const again = await run(args);
+  assert.equal(again.code, 0);
+  assert.deepEqual(again.json.items.map(i => [i.files, i.alreadyCopied, i.notCompared]), [[0, 1, 0], [0, 2, 0], [0, 0, 1]]);
+
+  // Same size, different content: the old copy is untouched, the new version is saved once under a new name.
+  await writeFile(join(f.src, 'folder', 'a.txt'), 'ALPHA');
+  await writeFile(join(f.src, 'folder', 'z.txt'), 'new');
+  const changed = await run(args);
+  assert.equal(changed.code, 0);
+  assert.equal(changed.json.uploadConfirmed, false);
+  assert.equal(changed.json.items[1].files, 2);
+  assert.equal(changed.json.items[1].expectedBytes, 5 + 5 + 3);
+  const [{ savedAs }] = changed.json.items[1].savedUnderNewName;
+  assert.equal(await readFile(savedAs, 'utf8'), 'ALPHA');
+  const repeat = await run(args);
+  assert.deepEqual([repeat.json.items[1].files, repeat.json.items[1].alreadyCopied], [0, 3]);
+  assert.deepEqual(repeat.json.items[1].savedUnderNewName, changed.json.items[1].savedUnderNewName);
+  assert.equal(await readFile(join(base, 'docs_folder', 'a.txt'), 'utf8'), 'alpha');
+  assert.equal(await readFile(join(base, 'docs_folder', 'z.txt'), 'utf8'), 'new');
+});
+
+test('an empty export, or a folder or link in a file\'s place, is not accepted as already copied', async () => {
+  const f = await fixture();
+  const base = join(f.drive, 'Exit copies', '2026');
+  await mkdir(join(base, 'export_one'), { recursive: true });
+  await writeFile(join(base, 'export_one', 'export_one.export'), '');
+  await mkdir(join(base, 'My_Notes', 'note.txt'), { recursive: true });
+  await mkdir(join(base, 'docs_folder'));
+  await makeDirLink(join(f.src, 'folder'), join(base, 'docs_folder', 'a.txt'));
+  const { code, json } = await run(['--config', f.config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 1);
+  assert.deepEqual(json.items.map(i => i.reason), [undefined, undefined, 'exists']);
+  assert.deepEqual(json.items.map(i => i.savedUnderNewName?.length), [1, 1, undefined]);
+  assert.equal(json.items[1].files, 2);
+});
+
+for (const [errorCode, copied] of [['EBUSY', 1], ['ENOSPC', 0]]) {
+  test(`${errorCode} on one file: ${copied ? 'the rest are still copied' : 'the copy stops'}, and it is reported`, async t => {
+    const f = await fixture();
+    const src = join(f.src, 'pair');
+    await mkdir(src);
+    await writeFile(join(src, '1'), 'one');
+    await writeFile(join(src, '2'), 'two');
+    const config = join(f.root, 'pair.json');
+    await writeFile(config, JSON.stringify({ sources: [{ name: 'pair', kind: 'folder', path: src }] }));
+    const args = ['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply'];
+    const link = fsPromises.link;
+    let calls = 0;
+    const mock = t.mock.method(fsPromises, 'link', async (...a) => {
+      if (++calls === 1) throw Object.assign(new Error('fixture failure'), { code: errorCode });
+      return link(...a);
+    });
+    syncBuiltinESMExports();
+    try {
+      const { code, json } = await run(args);
+      assert.equal(code, 1);
+      assert.equal(json.items[0].files, copied);
+      assert.equal(json.items[0].failed.length, 1);
+      assert.equal(json.items[0].reason, 'error: ' + errorCode);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal((await run(args)).code, 0);
+    assert.deepEqual((await readdir(join(f.drive, 'Exit copies', '2026', 'pair'))).sort(), ['1', '2']);
+  });
+}
+
+test('a hard link refused with EISDIR (FAT-type disk) uses the no-overwrite fallback', async t => {
+  const f = await fixture();
+  const temp = join(f.drive, '.ec-fat.tmp');
+  const target = join(f.drive, 'fat.txt');
+  await writeFile(temp, 'content');
+  const mock = t.mock.method(fsPromises, 'link', async () => {
+    throw Object.assign(new Error('illegal operation on a directory'), { code: 'EISDIR' });
+  });
+  syncBuiltinESMExports();
+  try {
+    if (process.platform === 'win32') {
+      assert.equal((await publishTempNoOverwrite(temp, target)).published, true);
+      assert.equal(await readFile(target, 'utf8'), 'content');
+    } else {
+      await assert.rejects(() => publishTempNoOverwrite(temp, target), { code: 'EISDIR', message: /unsupported/ });
+      assert.equal(await exists(target), false);
+    }
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('a dry run fails when a source cannot be read, and still lists the others', async () => {
+  const f = await fixture();
+  const config = join(f.root, 'gone.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'gone', kind: 'folder', path: join(f.src, 'no-such-folder') },
+    { name: 'note', kind: 'file', path: join(f.src, 'note.txt') },
+  ] }));
+  const { code, json } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026']);
+  assert.equal(code, 1);
+  assert.equal(json.ok, false);
+  assert.equal(json.items[0].error, 'source unreadable: ENOENT');
+  assert.equal(json.items[1].bytes, 10);
+});
+
+test('a missing drive root is refused and not created; so is an empty source list', async () => {
+  const f = await fixture();
+  const missing = join(f.root, 'typo-drive');
+  for (const mode of [[], ['--apply']]) {
+    const r = await run(['--config', f.config, '--drive-root', missing, '--year', '2026', ...mode]);
+    assert.equal(r.code, 2);
+    assert.match(r.json.error, /drive root/);
+    assert.equal(await exists(missing), false);
+  }
+  const empty = join(f.root, 'empty.json');
+  await writeFile(empty, '{"sources":[]}');
+  assert.equal((await run(['--config', empty, '--drive-root', f.drive, '--year', '2026', '--apply'])).code, 2);
+});
+
+test('exclusions ignore upper and lower case', async () => {
+  const f = await fixture();
+  const src = join(f.src, 'case');
+  await mkdir(join(src, 'Node_Modules'), { recursive: true });
+  await writeFile(join(src, '.ENV'), 'made-up');
+  await writeFile(join(src, 'Node_Modules', 'x.js'), 'x');
+  await writeFile(join(src, 'keep.txt'), 'keep');
+  const config = join(f.root, 'case.json');
+  await writeFile(config, JSON.stringify({ sources: [
+    { name: 'case', kind: 'folder', path: src, exclude: ['**/.env', '**/node_modules/**'] },
+  ] }));
+  const { code } = await run(['--config', config, '--drive-root', f.drive, '--year', '2026', '--apply']);
+  assert.equal(code, 0);
+  assert.deepEqual(await readdir(join(f.drive, 'Exit copies', '2026', 'case')), ['keep.txt']);
+});
+
+test('low disk space pauses the copy, resumes when space returns, and stops everything if it never does', async t => {
+  const f = await fixture();
+  const args = ['--config', f.config, '--drive-root', f.drive, '--year', '2026', '--apply', '--space-path', f.root, '--min-free-gb', '1'];
+  const gb = 1024 ** 3;
+  let free = [0.5 * gb, 2 * gb];
+  const mock = t.mock.method(fsPromises, 'statfs', async () => ({ bsize: 1, bavail: free.length > 1 ? free.shift() : free[0] }));
+  syncBuiltinESMExports();
+  try {
+    // 0.001 minutes: one short pause, then space is back.
+    const resumed = await run([...args, '--space-wait-min', '0.001']);
+    assert.equal(resumed.code, 0);
+    assert.ok(mock.mock.callCount() > 4);
+
+    const other = await fixture();
+    free = [gb + 5];
+    const stopped = await run(['--config', other.config, '--drive-root', other.drive, '--year', '2026', '--apply',
+      '--space-path', other.root, '--min-free-gb', '1', '--space-wait-min', '0']);
+    assert.equal(stopped.code, 1);
+    assert.equal(stopped.json.ok, false);
+    assert.equal(stopped.json.items.length, 1);
+    assert.equal(stopped.json.items[0].reason, 'error: LOW_SPACE');
+    assert.equal(await exists(join(other.drive, 'Exit copies')), false);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
   }
 });
