@@ -278,6 +278,13 @@ const INTRODUCED_ID_RE = new RegExp(
 const HOSPITAL_NUMBER_WORDS_RE =
   /\b(?:hospitals?|umrns?|mrns?|urns?|(?:medical|unit)[^A-Za-z0-9]+(?:record|number|no)s?|(?:patient|client|record|chart|admission|episode)(?:['’]?s)?[^A-Za-z0-9]+(?:record[^A-Za-z0-9]+)?(?:id|identifier|identification|number|num|no|file|record|chart|reference|ref)s?)\b/i;
 const FILENAME_ID_RE = /[A-Za-z0-9][_.-][a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[_.-][A-Za-z0-9]/;
+// The match can end inside an accented word ("Contact Zo|ë Citizen"), so the rest of that word comes first.
+const NAME_WORDS_AFTER_RE = /^[\p{L}\p{M}'’-]{0,24}(?:[ _-]{1,3}\p{Lu}[\p{L}\p{M}'’-]{0,24}){0,3}/u;
+// The match may begin with the separator in front of its first word, so that one character is allowed for at the end.
+const NAME_WORDS_BEFORE_RE = /((?:(?<![\p{L}\d])\p{Lu}[\p{L}\p{M}'’-]{0,24}[ _-]{0,3}){1,3})[\p{Lu} _-]?$/u;
+// Names the plain pair misses ("Jane O'Brien", "Jane McDonald", "Zoë Citizen"). Used only once a commit id has narrowed the check.
+const WIDE_NAME = "(?:\\p{Lu}['’]|Ma?c)?\\p{Lu}[\\p{Ll}\\p{M}'’-]{1,24}";
+const WIDE_PAIR_RE = new RegExp(`(?<![\\p{L}\\d])(${WIDE_NAME})[ _-]{1,3}(${WIDE_NAME})(?![\\p{L}\\d])`, 'gu');
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
   const bare = stripUuidIds(text);
@@ -290,8 +297,13 @@ function commitIdStarts(text) {
 // `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.
 function hasNameSignal(text, commitIds = null) {
   // Commit ids are sorted: find the first one that is not too far before the name, then check it is not too far after.
-  const counts = (index, length) => {
+  // Capitalised words touching the match belong to the same possible name ("Contact Jane O'Brien"), so measure from their ends.
+  const counts = (start, matched) => {
     if (commitIds === null || commitIds.length === 0) return true;
+    const before = NAME_WORDS_BEFORE_RE.exec(text.slice(Math.max(0, start - 80), start + 1))?.[1].length ?? 0;
+    const after = NAME_WORDS_AFTER_RE.exec(text.slice(start + matched, start + matched + 80))?.[0].length ?? 0;
+    const index = start - before;
+    const length = before + matched + after;
     let low = 0;
     let high = commitIds.length;
     while (low < high) {
@@ -301,30 +313,28 @@ function hasNameSignal(text, commitIds = null) {
     }
     return low < commitIds.length && commitIds[low] - (index + length) <= COMMIT_ID_NAME_CHARS;
   };
-  LABELLED_NAME_RE.lastIndex = 0;
-  for (const match of text.matchAll(LABELLED_NAME_RE)) {
-    if (!counts(match.index, match[0].length)) continue;
-    RE_TOOL_LIST_HEADING_RE.lastIndex = match.index;
-    if (!RE_TOOL_LIST_HEADING_RE.test(text)) return 'labelled_name';
-  }
-
-  TITLED_NAME_RE.lastIndex = 0;
-  for (const match of text.matchAll(TITLED_NAME_RE)) if (counts(match.index, match[0].length)) return 'titled_name';
-
-  SURNAME_FIRST_RE.lastIndex = 0;
-  for (const match of text.matchAll(SURNAME_FIRST_RE)) if (counts(match.index, match[0].length)) return 'surname_first_name';
-
-  if (hasFilenameNameSignal(text, counts)) return 'filename_name_pair';
-
-  UNLABELLED_PAIR_RE.lastIndex = 0;
-  let m;
-  while ((m = UNLABELLED_PAIR_RE.exec(text)) !== null) {
-    const first = m[1];
-    const second = m[2];
-    if (!NON_NAME_WORDS.has(first) && !NON_NAME_WORDS.has(second) && counts(m.index, m[0].length)) {
-      return 'unlabelled_name_pair';
+  // With commit ids, every rejected match is searched again from its second character, so a word before a name cannot
+  // hide it ("Contact Jane Citizen": "Contact Jane" may be too far away while "Jane Citizen" is not).
+  const narrowed = commitIds !== null && commitIds.length > 0;
+  if (narrowed && hasNameSignal(text) === null) return null; // never stricter than the whole-text check
+  const found = (re, accept) => {
+    re.lastIndex = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (counts(match.index, match[0].length) && accept(match)) return true;
+      if (narrowed) re.lastIndex = match.index + 1;
     }
-  }
+    return false;
+  };
+  if (found(LABELLED_NAME_RE, (match) => {
+    RE_TOOL_LIST_HEADING_RE.lastIndex = match.index;
+    return !RE_TOOL_LIST_HEADING_RE.test(text);
+  })) return 'labelled_name';
+  if (found(TITLED_NAME_RE, () => true)) return 'titled_name';
+  if (found(SURNAME_FIRST_RE, () => true)) return 'surname_first_name';
+  if (hasFilenameNameSignal(text, counts)) return 'filename_name_pair';
+  const isName = ([, first, second]) => !NON_NAME_WORDS.has(first) && !NON_NAME_WORDS.has(second);
+  if (found(UNLABELLED_PAIR_RE, isName) || (narrowed && found(WIDE_PAIR_RE, isName))) return 'unlabelled_name_pair';
   return null;
 }
 
