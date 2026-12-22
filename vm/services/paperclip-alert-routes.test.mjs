@@ -18,8 +18,8 @@ function rig(overrides = {}) {
   const w = { data: 9, main: 9, stop: false, telegramUp: true, pushoverUp: true, pingUp: true, messages: [], tests: [], pings: [], env: ENV, ...overrides };
   const route = (name) => ({
     probe: async () => w[`${name}Up`],
-    send: async (text, level) => { if (!w[`${name}Up`]) return false; w.messages.push({ name, text, level }); return true; },
-    silentTest: async () => { w.tests.push(name); return w[`${name}Up`] && !w[`${name}TestFails`]; },
+    send: async (text, level) => { if (!w[`${name}Up`] || w[`${name}SendFails`]) return false; w.messages.push({ name, text, level }); return true; },
+    silentTest: async () => { w.tests.push(name); return w[`${name}Up`] && !w[`${name}TestFails`] && !w[`${name}SendFails`]; },
   });
   w.pass = (nowMs, extra = {}) => runPass({
     env: w.env, nowMs, stateFile,
@@ -138,6 +138,40 @@ test('state that cannot be saved sends no messages and fails the outside check',
   for (let i = 0; i < 3; i++) await w.pass(NOON + i * 5 * MIN, { save });
   assert.deepEqual(w.messages, []);
   assert.deepEqual(w.pings, ['/fail', '/fail', '/fail']);
+});
+
+test('a route that passes its check but refuses messages: the other route carries them and it is reported', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  w.telegramSendFails = true;
+  w.data = 1.9;
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take().map((m) => [m.name, m.text]), [['pushover', renderMessage('data-disk:1')]]);
+  await w.pass(NOON + 10 * MIN);
+  assert.deepEqual(w.take().map((m) => [m.name, m.text]), [['pushover', renderMessage('telegram:1')]]);
+  w.pushoverSendFails = true;
+  w.stop = true;
+  for (let i = 3; i <= 5; i++) await w.pass(NOON + i * 5 * MIN);
+  assert.equal(w.pings.at(-1), '/fail', 'neither route delivers');
+  w.telegramSendFails = w.pushoverSendFails = false;
+  await w.pass(NOON + 30 * MIN);
+  assert.deepEqual(w.take().filter((m) => m.text === renderMessage('stop:1')).map((m) => m.name), ['telegram', 'pushover'], 'the missed alert still arrives');
+});
+
+test('a disk that fills part-way through a pass repeats a message at most once', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  w.stop = true;
+  for (let pass = 1; pass <= 4; pass++) {
+    // The state as it was before each send fits; anything saved after a delivery does not.
+    const save = (file, state) => {
+      if (Object.values(state.faults).some((f) => Object.keys(f.routes).length)) throw new Error('ENOSPC');
+      writeFileSync(file, JSON.stringify(state));
+    };
+    await w.pass(NOON + pass * 5 * MIN, { save });
+  }
+  assert.ok(w.messages.filter((m) => m.name === 'telegram').length <= 2, `${w.messages.length} messages`);
+  assert.ok(w.pings.slice(1).every((p) => p === '/fail'));
 });
 
 test('a missing or refused watcher address is raised, not ignored', async () => {

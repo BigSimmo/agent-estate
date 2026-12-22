@@ -21,6 +21,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAILY_TEST_MINUTE = 6 * 60 + 30; // 06:30 AWST
 const FAILS_BEFORE_ALERT = 2;
 const PASSES_BEFORE_CLEAR = 2;
+const MAX_UNCONFIRMED_SENDS = 2; // a message whose result was never saved is repeated at most once
 const HUB = 'https://edge.joshsimpson.me';
 
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-alert-routes/state.json';
@@ -151,7 +152,7 @@ function diskLevel(disk, freeGb, previousLevel) {
   return level === 0 && previousLevel > 0 && freeGb < disk.clearGb ? 1 : level;
 }
 
-const emptyState = () => ({ faults: {}, fails: {}, lastDailyTest: { telegram: null, pushover: null }, bothDown: 0 });
+const emptyState = () => ({ faults: {}, fails: {}, sendFailed: {}, lastDailyTest: { telegram: null, pushover: null }, bothDown: 0 });
 
 export function loadState(file) {
   try {
@@ -215,9 +216,13 @@ export async function runPass({
   const up = {};
   for (const [name, route] of Object.entries(routes)) {
     let good = await route.probe();
-    if (good && !dryRun && dailyTestDue(state.lastDailyTest[name], nowMs)) {
+    // A route that refused a real message has to pass a real (silent) test before it counts as working again.
+    if (good && !dryRun && (state.sendFailed[name] || dailyTestDue(state.lastDailyTest[name], nowMs))) {
       good = await route.silentTest();
-      if (good) state.lastDailyTest[name] = nowMs;
+      if (good) {
+        state.lastDailyTest[name] = nowMs;
+        state.sendFailed[name] = false;
+      }
     }
     up[name] = good;
     state.fails[name] = good ? 0 : (state.fails[name] ?? 0) + 1;
@@ -245,40 +250,56 @@ export async function runPass({
   for (const [id, level] of Object.entries(levels)) {
     const fault = state.faults[id];
     if (level > 0) {
-      if (!fault || fault.fixed) state.faults[id] = { level, sentLevel: 0, routes: {}, clear: 0, since: nowMs, told: fault?.told ?? false };
+      if (!fault || fault.fixed) state.faults[id] = { level, sentLevel: 0, routes: {}, tries: {}, clear: 0, since: nowMs, told: fault?.told ?? false };
       else {
         fault.clear = 0;
-        if (level > fault.level) fault.routes = {}; // worse: tell again
+        if (level > fault.level) Object.assign(fault, { routes: {}, tries: {} }); // worse: tell again
         fault.level = level;
       }
     } else if (fault && !fault.fixed && ++fault.clear >= PASSES_BEFORE_CLEAR) {
-      if (fault.told) Object.assign(fault, { fixed: true, routes: {} });
+      if (fault.told) Object.assign(fault, { fixed: true, routes: {}, tries: {} });
       else delete state.faults[id]; // never told, so nothing to correct
     }
   }
 
   // 4. Send what is owed. Each route is remembered separately and retried until it takes the message.
   const sent = [];
+  let stateSaved = !dryRun;
+  const trySend = async (fault, name, text, level) => {
+    if (!up[name]) return false;
+    if ((fault.tries[name] ?? 0) >= MAX_UNCONFIRMED_SENDS) return true;
+    // Save the attempt first. If the result can't be saved later, the next pass still knows about it.
+    fault.tries[name] = (fault.tries[name] ?? 0) + 1;
+    try { save(stateFile, state); } catch { stateSaved = false; return false; }
+    if (await routes[name].send(text, level)) return true;
+    fault.tries[name] = 0; // a known failure can be retried for as long as it takes
+    up[name] = false;
+    state.sendFailed[name] = true;
+    state.fails[name] = Math.max(1, state.fails[name]);
+    return false;
+  };
   for (const [id, fault] of Object.entries(state.faults)) {
     const key = `${id}:${fault.level}`;
     const level = fault.fixed ? 'fixed' : MESSAGES[key][0];
     if (!fault.fixed && (fault.level <= fault.sentLevel || fault.clear > 0)) continue; // improved or clearing: stay quiet
     if (level !== 'now' && hold('outage', nowMs)) continue;
     const text = fault.fixed ? FIXED[id] : renderMessage(key);
-    const wanted = level === 'amber' || level === 'fixed'
-      ? [up.telegram ? 'telegram' : 'pushover']
-      : ['telegram', 'pushover'];
-    for (const name of wanted) {
+    const oneIsEnough = level === 'amber' || level === 'fixed'; // Telegram first, Pushover if Telegram won't take it
+    for (const name of ['telegram', 'pushover']) {
       if (fault.routes[name]) continue;
-      if (dryRun) { sent.push({ id, level, route: name }); continue; }
-      if (up[name] && await routes[name].send(text, level)) {
+      if (dryRun) {
+        if (oneIsEnough && !up[name] && name === 'telegram') continue;
+      } else {
+        if (!stateSaved || !(await trySend(fault, name, text, level))) continue;
         fault.routes[name] = nowMs;
         if (!fault.fixed) fault.told = true;
-        sent.push({ id, level, route: name });
       }
+      sent.push({ id, level, route: name });
+      if (oneIsEnough) break;
     }
     if (dryRun) continue;
-    if (wanted.every((name) => fault.routes[name])) {
+    const delivered = ['telegram', 'pushover'].filter((name) => fault.routes[name]).length;
+    if (delivered >= (oneIsEnough ? 1 : 2)) {
       if (fault.fixed) delete state.faults[id];
       else fault.sentLevel = fault.level;
     }
@@ -288,15 +309,12 @@ export async function runPass({
   state.bothDown = up.telegram || up.pushover ? 0 : state.bothDown + 1;
   const ok = state.bothDown < FAILS_BEFORE_ALERT;
   let pinged = null;
-  if (address && !dryRun) {
-    pinged = await ping(address, ok ? '' : '/fail');
-    state.fails.watcher = pinged ? 0 : (state.fails.watcher ?? 0) + 1;
-  }
-  let stateSaved = !dryRun;
   if (!dryRun) {
-    try { save(stateFile, state); } catch {
-      stateSaved = false;
-      if (address) await ping(address, '/fail');
+    try { save(stateFile, state); } catch { stateSaved = false; }
+    if (address) {
+      pinged = await ping(address, ok && stateSaved ? '' : '/fail');
+      state.fails.watcher = pinged ? 0 : (state.fails.watcher ?? 0) + 1;
+      try { save(stateFile, state); } catch { stateSaved = false; } // only the ping count is new here
     }
   }
   const report = { ok: ok && (dryRun || stateSaved), stateSaved, up, levels, sent, pinged };

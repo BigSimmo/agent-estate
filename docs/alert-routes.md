@@ -15,9 +15,9 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 | Either disk under 2 GB, Pushover failing, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
-A route must fail twice in a row before it counts as broken. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
+A route must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
 
-If the job can't save its state, it sends nothing and fails its outside check, so one alarm goes out instead of one every 5 minutes.
+Each attempt is saved before it is sent, so a disk that fills part-way through can repeat a message only once. If the job can't save its state, it sends nothing and fails its outside check, so one alarm goes out instead of one every 5 minutes.
 
 ## Healthchecks.io
 
