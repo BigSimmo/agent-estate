@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadRegister, runAutomationCheck, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
-import { LISTING_JOB, listingFindings } from './paperclip-automation-listings.mjs';
+import { isSafeName, LISTING_JOB, listingEvidence, listingFindings, LISTINGS, nameKey } from './paperclip-automation-listings.mjs';
 import { render } from './paperclip-schedule-list.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -33,7 +33,8 @@ async function check(listingPath, register, extra = {}) {
   const report = await runAutomationCheck({
     call: async (method, route) => (route.includes('/documents/') ? { statusCode: 200, json: { body: `| anchor | ${iso(1)} |` } } : { statusCode: 404 }),
     companyPath: '/api/companies/test', issues: [], projectId: 'ops', agentsById: new Map(),
-    register: { ...register, jobs: [...register.jobs, anchor] }, hubIssueId: 'hub', nowMs: NOW, dryRun: true, listingPath, ...extra,
+    register: { ...register, jobs: [...register.jobs, anchor] }, hubIssueId: 'hub', nowMs: NOW, dryRun: true,
+    listingPaths: { server: listingPath, 'hermes-cloud': `${listingPath}.absent`, 'openclaw-cloud': `${listingPath}.absent` }, ...extra,
   });
   return { report, state: report.results?.find((r) => r.id === LISTING_JOB)?.state };
 }
@@ -126,4 +127,103 @@ test('the real register carries `known` and ships the listing inactive', () => {
   assert.equal(register.jobs.find((j) => j.id === LISTING_JOB).status, 'paused');
   const mine = register.known.server.find((r) => r.labels.includes('server-timer-paperclip-schedule-list.timer'));
   assert.equal(mine.expected, false);
+});
+
+const CLOUD = LISTINGS['hermes-cloud'];
+const cloudListing = (jobs, problem = null) => listing(jobs, { sources: [{ name: 'Hermes Cloud cron', jobs: jobs.length, problem }] });
+const cloudRow = (native, name, extra = {}) => ({ ...row(`hermes-cloud-${native}`, { name, ...extra }), ...nameKey(name) });
+const record = (label, name, extra = {}) => ({ ...known(label, extra), name: name.toLowerCase() });
+const aliased = (label, aliases, extra = {}) => ({ ...known(label, extra), labels: [label, ...aliases] });
+const PLACEHOLDER = record('hermes-cloud-cron-jobs', 'Hermes Cloud cron jobs', { checked: true });
+const found = (jobs, records, problem, spec = CLOUD) => text(listingFindings(cloudListing(jobs, problem), records, new Set(), spec));
+
+test('cloud rows match by bare alias, then full name, and the placeholder is never gone', () => {
+  const names = ['Nightly synthetic canary [R37]', 'Backup/restore drill', 'PC health \u2014 changed-issue alerts'];
+  const rows = [cloudRow('b85939a4d266', 'renamed since'), ...names.map((name, i) => cloudRow(`n${i}`, name))]
+    // The collector replaces a name it may not show; the key still matches.
+    .map((r) => (isSafeName(r.name) ? r : { ...r, name: `unnamed job ${r.id}` }));
+  const records = [aliased('cloud-weekly', ['b85939a4d266']), PLACEHOLDER,
+    ...names.map((name, i) => record(`hermes-cloud-0000000000000000${i}`, name))];
+  assert.equal(found(rows, records), '');
+});
+
+test('cloud: unlisted, gone for bare records, and nothing gone after a partial read', () => {
+  const records = [record('cloud-weekly', 'weekly'), record('hermes-cloud-00000000000000aa', 'gone'), PLACEHOLDER,
+    record('hermes-cloud-00000000000000bb', 'retired', { expected: false })];
+  const full = found([cloudRow('new1', 'brand new')], records);
+  assert.match(full, /not in the automation list\*\*\n- brand new \(hermes-cloud-new1\)/);
+  assert.match(full, /gone from its scheduler\*\*\n- cloud-weekly\n- hermes-cloud-00000000000000aa\n$/);
+  const partial = found([cloudRow('new1', 'brand new')], records, 'partly read');
+  assert.doesNotMatch(partial, /gone from/);
+  assert.match(partial, /Could not be read\*\*\n- Hermes Cloud cron: partly read/);
+});
+
+test('one-shot rows are never unlisted, not scheduled or gone', () => {
+  const once = { oneShot: true, enabled: false, problems: ['not scheduled'] };
+  const records = [record('hermes-cloud-00000000000000aa', 'ran once'), record('hermes-cloud-00000000000000bb', 'twin')];
+  assert.equal(found([cloudRow('a', 'ran once', once), cloudRow('b', 'other', once),
+    cloudRow('c', 'twin', once), cloudRow('d', 'twin')], records), '');
+});
+
+test('PC comparison settings work per source and nothing reads a PC file', () => {
+  assert.equal(LISTINGS.pc.path, undefined);
+  assert.equal(LISTINGS.pc.job, undefined);
+  const sources_ = LISTINGS.pc.groups.map((g) => ({ name: g.sources[0], jobs: 1, problem: g.prefix === 'codex-' ? 'not found' : null }));
+  const rows = [row('pc-agentadminbroker', { name: 'AgentAdminBroker' }), row('pc-josh-leak-alarm', { name: 'Josh leak alarm' })];
+  const records = [aliased('pc-agent-admin-broker', ['AgentAdminBroker']), aliased('pc-leak-alarm', ['Josh leak alarm']),
+    record('pc-gone', 'gone'), record('codex-gone', 'gone too'), record('hermes-local-gone', 'also gone')];
+  const out = text(listingFindings(listing(rows, { sources: sources_ }), records, new Set(), LISTINGS.pc));
+  assert.match(out, /gone from its scheduler\*\*\n- pc-gone\n- hermes-local-gone\n\n/);
+  assert.doesNotMatch(out, /codex-gone|not in the automation list/);
+});
+
+test('the shared name rule reads word underscores and still refuses the rest', () => {
+  for (const name of ['SearchEverywhere_SavedAlerts', 'Paperclip_R2_Backup_Pull', 'Josh leak alarm']) assert.ok(isSafeName(name), name);
+  for (const name of ['/srv/x', 'C:\\x', 'token=abc', 'a@example.invalid', 'https://example.invalid', 'run --force', 'x -y',
+    'abcdefghijklmnopqrstuvwxyz', 'key_a1b2c3d4e5f6g7h8i9j0', 'sk_live_4eC39HqLyjWZpTMdqd', 'Zk9qLmT2_vB7nXc4RpW1sYd8',
+    'please read all of the notes and then email them to everyone', 'x'.repeat(61)]) assert.ok(!isSafeName(name), name);
+});
+
+test('a bare native id gives evidence only on its own host', () => {
+  const l = cloudListing([cloudRow('abc', 'x', { lastRunAt: iso(5), lastResult: 'worked' })]);
+  const jobs = [{ id: 'here', host: 'hermes-cloud', aliases: ['abc'], evidenceFrom: 'listing' },
+    { id: 'there', host: 'pc', aliases: ['abc'], evidenceFrom: 'listing' }];
+  assert.deepEqual(Object.keys(listingEvidence(l, jobs, CLOUD)), ['here']);
+});
+
+const cloudJob = (extra = {}) => job({ id: CLOUD.job, owner: 'hermes', host: 'hermes-cloud', maxGapMinutes: 1560, ...extra });
+const cloudCheck = (name, register, extra = {}) => check(`${name}.absent`, register,
+  { listingPaths: { server: `${name}.absent`, 'hermes-cloud': name, 'openclaw-cloud': `${name}.absent` }, ...extra });
+
+test('a cloud listing is read only when its record opts in', async (t) => {
+  const name = file(t, render(cloudListing([cloudRow('new1', 'brand new')])));
+  const records = { known: { 'hermes-cloud': [] } };
+  for (const extra of [{ maxGapMinutes: 'unknown' }, {}, { listing: 'yes' }]) {
+    const register = { jobs: [cloudJob(extra)], ...records };
+    const withFile = await cloudCheck(name, register);
+    assert.deepEqual(withFile.report, (await cloudCheck(`${name}.none`, register)).report);
+    assert.doesNotMatch(JSON.stringify(withFile.report), /brand new|Hermes Cloud cron jobs/);
+  }
+  const { report } = await cloudCheck(name, { jobs: [cloudJob({ listing: true })], ...records });
+  assert.equal(report.results.find((r) => r.id === CLOUD.job).state, 'attention');
+  assert.match(report.overview, /## Hermes Cloud cron jobs[\s\S]*brand new/);
+});
+
+test('a failed cloud read is unreadable, never healthy', async (t) => {
+  const name = file(t, render(cloudListing([], 'unreachable')));
+  const register = { jobs: [cloudJob({ listing: true })] };
+  const { report } = await cloudCheck(name, register, { unreadableSince: { [CLOUD.job]: NOW - UNREADABLE_ALERT_MS } });
+  assert.equal(report.failures[0].reason, 'hermes-cloud schedule listing unreadable');
+  assert.deepEqual(report.created, [CLOUD.job]);
+  assert.equal(report.results.find((r) => r.id === CLOUD.job).state, 'unreadable');
+});
+
+test('the real register: every listing has `known`, and no cloud record opts in', () => {
+  const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  assert.deepEqual(Object.keys(register.known), Object.keys(LISTINGS));
+  for (const [key, spec] of Object.entries(LISTINGS)) {
+    assert.ok(register.known[key].length, key);
+    const mine = register.jobs.find((j) => j.id === spec.job);
+    assert.equal(mine?.listing, undefined, key);
+  }
 });

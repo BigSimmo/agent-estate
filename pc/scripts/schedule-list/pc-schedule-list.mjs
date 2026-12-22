@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isSafeLabel } from '../../../vm/services/paperclip-automation-listings.mjs';
+import { isSafeName as isSharedSafeName } from '../../../vm/services/paperclip-automation-listings.mjs';
 
 export const TASK_SOURCE = 'Windows Task Scheduler';
 export const HERMES_SOURCE = 'Hermes Local cron';
@@ -45,14 +45,10 @@ export function cleanName(name) {
     .replace(/^[\s_-]+|[\s_-]+$/g, '');
 }
 
-/**
- * Whether a name may be shown. The shared label filter treats `_` as part of one long token, which would hide
- * most Windows task names, so underscores are read as spaces here. Also refused: command switches, sentences
- * (likely a prompt) and this machine's account or host names.
- */
+/** Whether a name may be shown: the shared rule, and never this machine's account or host names. */
 export function isSafeName(name, accounts = []) {
   const view = String(name ?? '').replace(/_/g, ' ');
-  return isSafeLabel(view) && !/(^|\s)--?[A-Za-z]/.test(view) && view.trim().split(/\s+/).length <= 8
+  return isSharedSafeName(name)
     && !accounts.some((account) => words(account).trim() && words(view).includes(words(account)));
 }
 

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { REMOTE_COMMAND, sshArgs } from '../worker/adapters/dispatch-cloud.mjs';
-import { isSafeLabel } from './paperclip-automation-listings.mjs';
+import { isSafeLabel, isSafeName, nameKey } from './paperclip-automation-listings.mjs';
 
 const LATE_MS = 3 * 60 * 60 * 1000;
 const FOLDER = '/var/lib/paperclip-schedules';
@@ -33,7 +33,7 @@ function safeSchedule(value) {
 /** A short label only: long names read like prompts and options read like commands. */
 function safeName(value) {
   const text = typeof value === 'string' ? value.trim() : '';
-  return isSafeLabel(text) && text.split(/\s+/).length <= 8 && !/(^|\s)-{1,2}\p{L}/u.test(text) ? text : null;
+  return isSafeName(text) ? text : null;
 }
 
 const iso = (ms) => (Number.isFinite(ms) && ms > 0 && ms < 1e14 ? new Date(ms).toISOString() : null);
@@ -56,7 +56,7 @@ export function cloudRows(cloud, jobs, nowMs) {
     if (enabled && failed) problems.push('failed');
     if (enabled && next && !job.running && nowMs - next > LATE_MS) problems.push('late');
     if (enabled && !job.running && (job.broken || (!next && job.oneShot !== true))) problems.push('not scheduled');
-    return { id, name: safeName(job.name) ?? `unnamed job ${id}`, schedule: safeSchedule(job.schedule), enabled,
+    return { id, name: safeName(job.name) ?? `unnamed job ${id}`, ...nameKey(job.name), schedule: safeSchedule(job.schedule), enabled,
       oneShot: job.oneShot === true, lastRunAt: last,
       lastResult: failed ? 'failed' : last && job.lastStatus === 'ok' ? 'worked' : 'unknown', problems };
   }).sort((a, b) => a.id.localeCompare(b.id));

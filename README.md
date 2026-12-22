@@ -66,6 +66,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-automation-listings.mjs` | `/opt/paperclip/services/paperclip-automation-listings.mjs` (imported by the checker; install with it) |
 | `vm/services/paperclip-schedule-list.mjs` | `/opt/paperclip/services/paperclip-schedule-list.mjs` (needs the listings, census and `paperclip-phi.mjs` modules beside it) |
 | `vm/services/paperclip-schedule-list.service`, `vm/services/paperclip-schedule-list.timer` | `/etc/systemd/system/` |
+| `vm/services/paperclip-cloud-schedule-list.mjs`, `vm/services/paperclip_cloud_schedule_hermes.py`, `vm/services/paperclip_cloud_schedule_openclaw.py` | `/opt/paperclip/services/` (needs the listings, census and `paperclip-phi.mjs` modules beside them, and the cloud worker in `/opt/paperclip/worker/adapters/`) |
+| `vm/services/paperclip-cloud-schedule-list.service`, `vm/services/paperclip-cloud-schedule-list.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
@@ -114,6 +116,16 @@ The automation checker reads the reviewed job list from `docs/automation-registe
 - **Install:** back up `/opt/paperclip/services/`, copy the files to the paths above, then `systemctl daemon-reload` and `systemctl enable --now paperclip-schedule-list.timer`. Start the service once and check the file.
 - **Activate:** register the listed jobs first (add each `server-timer-` or `server-cron-` id as an alias on its record), then set `server-schedule-listing` to `active` with a `firstEvidenceDueAt`. Until then the checker ignores the file.
 - **Undo:** `systemctl disable --now paperclip-schedule-list.timer`, and set the record back to `paused`.
+
+## Cloud schedule listings (not installed by merging)
+
+`paperclip-cloud-schedule-list` writes the Hermes Cloud and OpenClaw Cloud cron jobs to `/var/lib/paperclip-schedules/hermes-cloud.md` and `openclaw-cloud.md` every 6 hours. It runs as `paperclip-worker` and is a new, read-only use of the cloud worker's dispatch access. It starts no jobs and calls no models.
+
+- **Install:** back up `/opt/paperclip/services/`, copy the files to the paths above, then `systemctl daemon-reload` and `systemctl enable --now paperclip-cloud-schedule-list.timer`. Start the service once and check both files.
+- **Activate:** register the listed jobs first, then add `"listing": true` and `"maxGapMinutes": 1560` to the `checker` of `hermes-cloud-cron-jobs` or `openclaw-cloud-cron-jobs`. Until then the checker does not read the file.
+- **Undo:** `systemctl disable --now paperclip-cloud-schedule-list.timer`, and remove `listing` and set `maxGapMinutes` back to `"unknown"` on those records.
+
+The PC list (`pc/scripts/schedule-list/`) is not uploaded or read by the checker yet.
 
 ## Completion evidence deployment
 

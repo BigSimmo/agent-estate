@@ -484,6 +484,15 @@ def perth_today():
     return datetime.now(timezone(timedelta(hours=8))).date()
 
 
+# Host spellings per schedule listing; the same as LISTINGS in vm/services/paperclip-automation-listings.mjs.
+LISTING_HOSTS = {
+    "server": ("paperclip-vm",),
+    "hermes-cloud": ("hermes-cloud", "Hermes Cloud"),
+    "openclaw-cloud": ("openclaw-cloud", "OpenClaw Cloud"),
+    "pc": ("pc", "Hermes Local", "Codex", "Codex dev", "codex-automation", "Claude Desktop"),
+}
+
+
 def known_jobs(records, hosts):
     """Every record on these hosts, watched or not, so the checker can tell a listed job from an unlisted one."""
     rows = []
@@ -522,7 +531,7 @@ def build(view, registry, rules_root=None, as_of=None, holdings_dir=None):
         if not jobs:
             raise ValueError("No automation checker jobs")
         return {"version": 1, "source": "registry/automations/", "hubIssue": "JOSA-770", "jobs": jobs,
-                "known": {"server": known_jobs(registry["automations"], ("paperclip-vm",))}}
+                "known": {key: known_jobs(registry["automations"], hosts) for key, hosts in LISTING_HOSTS.items()}}
     if view == "dashboard":
         return {
             kind: [

@@ -735,6 +735,1334 @@
         "expected": false,
         "checked": true
       }
+    ],
+    "hermes-cloud": [
+      {
+        "labels": [
+          "cloud-quarterly-rule-prune",
+          "b85939a4d266"
+        ],
+        "name": "90-day rule reference scan and single private ai-rules pr proposal; no automatic publication",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "cloud-sunday-review",
+          "ae024a63ebf6"
+        ],
+        "name": "10-minute review in the private agent ops daily brief for claude retrieval",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "hermes-cloud-02ec338ef96bbe5f"
+        ],
+        "name": "cloud error collector",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-105b33d4df43fcec"
+        ],
+        "name": "openclaw cloud phone relay keep-alive",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-1780b841f4821460"
+        ],
+        "name": "cloud health watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-282d096d653aef73"
+        ],
+        "name": "pc tunnel keep-alive",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-345db03a45a54fb3"
+        ],
+        "name": "gateway idle restart queue",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-3a182f1754f457a4"
+        ],
+        "name": "pc inbox ttl unwedge [r38b]",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-4785f1068406496c"
+        ],
+        "name": "pr autopilot sweep",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-4a9568206c8099c9"
+        ],
+        "name": "daily morning brief",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-57fbe804c03c4b52"
+        ],
+        "name": "weekly pc control test",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-6147103f42fad433"
+        ],
+        "name": "credit and save check",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-768a519272677868"
+        ],
+        "name": "crosswalk \u2014 hermes cloud \u2014 joshagentshq",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-841ab56d987e7085"
+        ],
+        "name": "monthly memory hygiene",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-85b7a49d8b10d74e"
+        ],
+        "name": "josh decisions inbox",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-85fd7d4cccfeae8e"
+        ],
+        "name": "rollback reconciler",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-9634b513bd8df000"
+        ],
+        "name": "nightly synthetic canary [r37]",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-9c0de9fa19fbef7e"
+        ],
+        "name": "disk-guard",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-a20971f0948cb98b"
+        ],
+        "name": "pc-snapshot",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-a7f0f7cfcc7c0606"
+        ],
+        "name": "ward flow backup/restore drill",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-a9b91dd252463dca"
+        ],
+        "name": "pc inbox (tasks from local agents)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-b4141424cadfca48"
+        ],
+        "name": "chat length tip (start new chat nudge)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-c5bafa7c79a0b118"
+        ],
+        "name": "daily pc cli checks (no models)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-c684caee6fd24398"
+        ],
+        "name": "weekly cost summary",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-c81ce0d5cc621222"
+        ],
+        "name": "weekly project digest",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-c9ddc9a77ce3c64c"
+        ],
+        "name": "sqlite-compaction",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-cc18d1467544659c"
+        ],
+        "name": "cloud encrypted backup (monthly)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-cee20e0b26b9857b"
+        ],
+        "name": "pc health \u2014 changed-issue alerts",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-cron-jobs"
+        ],
+        "name": "hermes cloud cron jobs: not enumerable from repos; inventory needed",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "hermes-cloud-d1e876163380e5c9"
+        ],
+        "name": "backup mirror (pc to cloud)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-d6e126f9e3453bb6"
+        ],
+        "name": "pc alert relay",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-d8a9e6f95c852a58"
+        ],
+        "name": "cloud plugin maintenance",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-e167d81b74e7e12e"
+        ],
+        "name": "subscriptions 648 \u2014 coverage age",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-e8d34424554e2972"
+        ],
+        "name": "cloud housekeeping (memory + kanban tidy)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-ebbf47fa104b8e17"
+        ],
+        "name": "cloud encrypted backup (daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-f35211f6f22c71e0"
+        ],
+        "name": "subscriptions 648 \u2014 register and calendar shadow",
+        "expected": true,
+        "checked": false
+      }
+    ],
+    "openclaw-cloud": [
+      {
+        "labels": [
+          "crosswalk-openclaw-connector"
+        ],
+        "name": "crosswalk openclaw connector (removed 18 dec 2026)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "openclaw-cloud-194f7f05d837e14f"
+        ],
+        "name": "codex-skills-guard",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-1d8c87ba81b16f9e"
+        ],
+        "name": "long-task-resume",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-24b49b184e96935f"
+        ],
+        "name": "openclaw-health-watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-315ad2571185f013"
+        ],
+        "name": "openclaw-log-archive",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-3e4434fec6f80163"
+        ],
+        "name": "heartbeat-main",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-3ef0b000dbed9272"
+        ],
+        "name": "model-drift-guard",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-693329dc05fe5c0c"
+        ],
+        "name": "main-stuck-watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-9379ab41a25d8426"
+        ],
+        "name": "openclaw gateway readiness sender",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-9a5b89b0c551bab8"
+        ],
+        "name": "memory-watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-b5be657d6601d33c"
+        ],
+        "name": "supermemory-privacy-ensure",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-ca56a7f9e81fbd94"
+        ],
+        "name": "openclaw-offsite-weekly",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-cron-jobs"
+        ],
+        "name": "openclaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "openclaw-cloud-e235d1aadf10f196"
+        ],
+        "name": "josh daily config and workspace backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-f7dda3c3ec0424b5"
+        ],
+        "name": "trigger-prechecks",
+        "expected": true,
+        "checked": false
+      }
+    ],
+    "pc": [
+      {
+        "labels": [
+          "claude-desktop-2faea1c7d07d7158"
+        ],
+        "name": "estate-settings-notion-refresh",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "claude-desktop-d9838253479b0488"
+        ],
+        "name": "deferred-ledger-review",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "codex-3f8d120710642857"
+        ],
+        "name": "review hermes pc link after 24 hours",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "codex-4f1b76c72ff353ff"
+        ],
+        "name": "track hostinger\u2019s openclaw desktop reply",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "codex-7e5e771c13fd2615"
+        ],
+        "name": "estate follow-up while josh is away",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "codex-agent-instructions-paperclip-reconciliation",
+          "ac8bf97f37f3a215",
+          "Agent instructions \u00b7 Paperclip reconciliation"
+        ],
+        "name": "reconcile agent instructions with paperclip",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-atlas-tuesday-recovery",
+          "dd3916574d959961",
+          "Atlas \u00b7 Tuesday recovery check"
+        ],
+        "name": "atlas tuesday recovery pass",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-cloudflare-paperclip-health-alerts",
+          "11b8b21e17b57a48",
+          "Cloudflare recovery and Paperclip health alerts"
+        ],
+        "name": "cloudflare recovery / paperclip health alerts (4h)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-dev-617b55811d66e79f"
+        ],
+        "name": "continue ward flow visual rebuild",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "codex-fleet-automation-register",
+          "c0806f4859bc2f20",
+          "Refresh the fleet automation register"
+        ],
+        "name": "fills josa-770 automation hub documents daily (pc-only)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-hermes-pc-link-verification",
+          "50c90081276ae6e9",
+          "Hermes PC link \u00b7 24-hour verification JOSA-706"
+        ],
+        "name": "hermes pc link verification (24h)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-openclaw-josa-197-idle-window",
+          "8932e19db6900b07",
+          "OpenClaw JOSA-197 next idle window"
+        ],
+        "name": "openclaw josa-197 idle window",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-refresh-local-chats",
+          "5effff4f68ebd663",
+          "Refresh Local Chats"
+        ],
+        "name": "refresh local chats every 4 hours",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-retry-remember-dispatch",
+          "7b20717a75cb2650",
+          "Retry the 1,000-chat Remember dispatch every 30 minutes"
+        ],
+        "name": "retry remember dispatch (30m)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "codex-weekly-atlas-review",
+          "f03cd94b7614f305",
+          "Weekly AI Productivity Atlas review"
+        ],
+        "name": "weekly atlas review (pc-only; needs local codex)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "hermes-local-10af79d0b3b3514f"
+        ],
+        "name": "notion-long",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-local-2977f2b9abcdc806"
+        ],
+        "name": "inbox-results-forwarder",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-local-3473b12922f2a564"
+        ],
+        "name": "chat-export-then-prune",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-local-755ca832ea37b1b4"
+        ],
+        "name": "patient-filter-canary-daily",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-local-86b32c0b0de3ae80"
+        ],
+        "name": "notion-inbox",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-local-b9251c5ef870d8f7"
+        ],
+        "name": "chat-limit-20",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-agent-admin-broker"
+        ],
+        "name": "runs approved admin requests every minute while logged on (task agentadminbroker)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-ai-setup-backups-drive-sync"
+        ],
+        "name": "ai_setup_backups_drive_sync",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-antigravity-cloud-handoff-pickup"
+        ],
+        "name": "antigravity_cloud_handoff_pickup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-antigravity-cloud-handoff-receiver"
+        ],
+        "name": "antigravity_cloud_handoff_receiver",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-antigravity-telegram-bridge"
+        ],
+        "name": "antigravity_telegram_bridge",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-antigravity-telegram-watchdog"
+        ],
+        "name": "antigravity_telegram_watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-claude-session-cap"
+        ],
+        "name": "claude_session_cap",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-clinical-rag-monthly-drive-check"
+        ],
+        "name": "clinical_rag_monthly_drive_check",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-codex-auto-archive-threads"
+        ],
+        "name": "codex_auto_archive_threads",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-codex-local-mcp-hub"
+        ],
+        "name": "codex_local_mcp_hub",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-colabhub-walaw-weekly"
+        ],
+        "name": "colabhub-walaw-weekly",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-dot-estop-mirror",
+          "Dot PC Door ESTOP Mirror"
+        ],
+        "name": "dot estop mirror task",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-dot-pc-door"
+        ],
+        "name": "dot pc door service task (restarts on failure)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-estate-auto-heal"
+        ],
+        "name": "estate_auto_heal",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-boundary-firewall-2h"
+        ],
+        "name": "estate_boundary_firewall_2h",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-cloud-canary"
+        ],
+        "name": "estate cloud canary",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-cloud-queue-runner"
+        ],
+        "name": "estate cloud queue runner",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-codex-store-compact"
+        ],
+        "name": "estate_codex_store_compact",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-daily-watch"
+        ],
+        "name": "estate daily watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-dot-selfheal"
+        ],
+        "name": "estate_dot_selfheal",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-edge-hub-backup"
+        ],
+        "name": "estate_edge_hub_backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-hermes-statedb-compact"
+        ],
+        "name": "estate_hermes_statedb_compact",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-keep-logins-warm"
+        ],
+        "name": "estate_keep_logins_warm",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-maintain-agent-stores"
+        ],
+        "name": "estate_maintain_agent_stores",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-mcp-auth-watch"
+        ],
+        "name": "estate_mcp_auth_watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-monthly-restore-drill"
+        ],
+        "name": "estate monthly restore drill",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-monthly-stress-drill"
+        ],
+        "name": "estate_monthly_stress_drill",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-nightly-route-canary"
+        ],
+        "name": "estate_nightly_route_canary",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-notion-settings-sync"
+        ],
+        "name": "estate_notion_settings_sync",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-ollama-loopback"
+        ],
+        "name": "estate_ollama_loopback",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-pc-wake-recover"
+        ],
+        "name": "estate_pc_wake_recover",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-phone-truth-17895"
+        ],
+        "name": "estate_phone_truth_17895",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-tripwire-liveness"
+        ],
+        "name": "estate tripwire liveness",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-version-radar"
+        ],
+        "name": "estate_version_radar",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-weekly-drive-copy"
+        ],
+        "name": "estate weekly drive copy",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-weekly-unpushed-work-backup"
+        ],
+        "name": "estate weekly unpushed-work backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-file-tidy-weekly-sync-check"
+        ],
+        "name": "file-tidy weekly sync check (pc and cloud copies compared)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-hermes-always-on-watchdog"
+        ],
+        "name": "hermes-always-on-watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-clinical-rag-local-shared"
+        ],
+        "name": "hermes_clinical_rag_local_shared",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-cloud-file-sync"
+        ],
+        "name": "hermes_cloud_file_sync",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-cloud-file-sync-backups"
+        ],
+        "name": "hermes_cloud_file_sync_backups",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-colab-mcp-http"
+        ],
+        "name": "hermes_colab_mcp_http",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-deadman-check"
+        ],
+        "name": "hermes_deadman_check",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-error-collector"
+        ],
+        "name": "hermes-error-collector",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-gateway"
+        ],
+        "name": "hermes_gateway",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-link-monitor-706"
+        ],
+        "name": "hermes_link_monitor_706",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-log-rotate"
+        ],
+        "name": "hermes-log-rotate",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-mcp-watchdog"
+        ],
+        "name": "hermes_mcp_watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-minute-ticker"
+        ],
+        "name": "hermes minute ticker",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-nightly-backup"
+        ],
+        "name": "hermes nightly backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-nightly-encrypted-backup"
+        ],
+        "name": "hermes_nightly_encrypted_backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-notion-v4-origin07"
+        ],
+        "name": "hermes-notion-v4-origin07",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-outlook-mcp-http"
+        ],
+        "name": "hermes_outlook_mcp_http",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-pc-bridge-receiver"
+        ],
+        "name": "hermes_pc_bridge_receiver",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-pocket-mail-web"
+        ],
+        "name": "hermes_pocket_mail_web",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-secrets-refresh"
+        ],
+        "name": "hermes secrets refresh",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-timed-resume-backstop"
+        ],
+        "name": "hermes timed-resume backstop",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-tray-supervisor"
+        ],
+        "name": "hermes_tray_supervisor",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-weekly-e2e"
+        ],
+        "name": "hermes weekly e2e",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-hermes-zotero-mcp-http"
+        ],
+        "name": "hermes_zotero_mcp_http",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-josh-ai-rules-daily-check",
+          "e48a50b6600e5a04",
+          "Josh AI rules daily check"
+        ],
+        "name": "rules freshness check and guard tripwire (task 'josh ai rules daily check')",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-josh-ai-rules-guard-tripwire"
+        ],
+        "name": "josh ai rules guard tripwire",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-josh-ai-weekly-instruction-refresh"
+        ],
+        "name": "josh ai weekly instruction refresh",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-leak-alarm",
+          "5469e6e920660e81",
+          "Josh leak alarm"
+        ],
+        "name": "leak alarm (task 'josh leak alarm')",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-library-cloud-sync"
+        ],
+        "name": "library cloud sync (task 'library cloud sync')",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-openclaw-alert-task",
+          "OpenClaw Integration Health Alerts"
+        ],
+        "name": "fixed local and hosted openclaw checks with deduplicated desktop alerts",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-openclaw-browsernode-daily-backup"
+        ],
+        "name": "openclaw browsernode daily backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-browsernode-hold-review-2026-12-19"
+        ],
+        "name": "openclaw browsernode hold review 2026-12-19",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-desktop-after-gateway"
+        ],
+        "name": "openclaw desktop after gateway",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-integration-health-alerts"
+        ],
+        "name": "openclaw integration health alerts",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-settings-export"
+        ],
+        "name": "openclaw settings export",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-windows-browser"
+        ],
+        "name": "openclaw windows browser",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-openclaw-winui-tray-watchdog"
+        ],
+        "name": "openclaw winui tray watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-backup-prune-and-r2-pull",
+          "48128d5c0f6c2b91",
+          "Paperclip_R2_Backup_Pull"
+        ],
+        "name": "paperclip backup prune and r2 backup pull scripts: whether they are scheduled is unknown",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-paperclip-board-review"
+        ],
+        "name": "paperclip_board_review",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-cloud-watch"
+        ],
+        "name": "paperclip_cloud_watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-cloudflared"
+        ],
+        "name": "paperclip_cloudflared",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-pc-load-alert"
+        ],
+        "name": "paperclip_pc_load_alert",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-pc-worker"
+        ],
+        "name": "paperclip_pc_worker",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-paperclip-r2-backup-pull"
+        ],
+        "name": "paperclip_r2_backup_pull",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-pc-link-watchdog"
+        ],
+        "name": "pc_link_watchdog",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-pc-local-owner"
+        ],
+        "name": "pc_local_owner",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-pc-local-owner-watchdog",
+          "542dba4391fdcb36",
+          "PC_Local_Owner_Watchdog"
+        ],
+        "name": "watchdog for pc_local_owner task",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-pc-monitor",
+          "1ec45bdc96952b55",
+          "PC_Monitor"
+        ],
+        "name": "pc-monitor mcp server on 127.0.0.1:8752 (task pc_monitor)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-phoneloginlinks"
+        ],
+        "name": "phoneloginlinks",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-phoneloginlinks-codextunnel"
+        ],
+        "name": "phoneloginlinks_codextunnel",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-psychiatry-sunday-brief"
+        ],
+        "name": "psychiatry_sunday_brief",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-search-everywhere-saved-alerts",
+          "7d189f586d809c6e",
+          "SearchEverywhere_SavedAlerts"
+        ],
+        "name": "saved alerts (task searcheverywhere_savedalerts)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "pc-ward-flow-offsite-backup"
+        ],
+        "name": "ward flow offsite backup",
+        "expected": true,
+        "checked": false
+      }
     ]
   }
 }
