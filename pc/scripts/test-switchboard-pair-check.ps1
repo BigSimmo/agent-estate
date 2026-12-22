@@ -30,6 +30,13 @@ Assert-Case (!(Test-TrialPairAnswer $receipt 1 $epoch))
 Assert-Case (!(Test-TrialPairAnswer $receipt 0 ($epoch + 1000)))
 
 function Assert-PermitScope($Ids) {}
+$script:RelayStopped=$false
+function Get-DesktopGuardProcess { $null }
+function Get-OwnedTrialTask($Plan,$Ids) { [pscustomobject]@{State='Running'} }
+function Stop-ScheduledTask($InputObject) { $script:RelayStopped=$true }
+try { Assert-PairGuard $plan $ids } catch { if ($_.Exception.Message -notlike 'Guard unavailable*') { throw } }
+Assert-Case $script:RelayStopped
+function Assert-PairGuard($Plan,$Ids) {}
 function Assert-ReaderSetup($Ids) {}
 function Assert-OwnerStopClear {}
 function Assert-TrialPairRelease($Ids) {}

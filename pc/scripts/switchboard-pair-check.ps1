@@ -98,10 +98,26 @@ function Wait-TrialPairHost($Plan,[string[]]$Ids) {
     } while ($true)
 }
 
+function Get-DesktopGuardProcess([string[]]$Ids) {
+    $image = "$TrialRoot\SwitchboardGuard.exe"
+    $suffix = ' desktop ' + ($Ids -join ',')
+    Get-CimInstance Win32_Process -Filter "Name='SwitchboardGuard.exe'" -ErrorAction Stop |
+        Where-Object { $_.ExecutablePath -ieq $image -and $_.CommandLine -and
+            $_.CommandLine.TrimEnd().EndsWith($suffix,[StringComparison]::Ordinal) }
+}
+
+function Assert-PairGuard($Plan,[string[]]$Ids) {
+    try { if (@(Get-DesktopGuardProcess $Ids | Where-Object { $_ }).Count -eq 1) { return } } catch {}
+    $relay = Get-OwnedTrialTask $Plan.Tasks[0] $Ids
+    if ($relay.State -in 'Running','Queued') { Stop-ScheduledTask -InputObject $relay -ErrorAction Stop }
+    throw 'Guard unavailable. Remote cancellation unconfirmed. Do not retry.'
+}
+
 function Wait-TrialPairSender($Plan,[string[]]$Ids,[int]$Slot,[DateTime]$Before) {
     $sender = 2 - $Slot
     $until = $Plan.Opens[$Slot].AddMinutes(5)
     do {
+        Assert-PairGuard $Plan $Ids
         Assert-OwnerStopClear
         $task = Get-OwnedTrialTask $Plan.Tasks[$sender] $Ids
         $hostTask = Get-OwnedTrialTask $Plan.Tasks[0] $Ids
@@ -215,6 +231,7 @@ function Invoke-TrialPairCheck([string[]]$Ids,[long]$StartMs=0) {
                 New-ReaderFile $replyMarker (New-TrialPairEvidenceAcl) ([Text.Encoding]::ASCII.GetBytes($reply.ToString($culture)))
                 Set-TrialPairAction $plan.Tasks[1] $Ids
             }
+            Assert-PairGuard $plan $Ids
             $before = Enable-TrialPairTask $plan.Tasks[2 - $slot] $Ids $plan.Opens[$slot]
             Wait-TrialPairSender $plan $Ids $slot $before
             $verified = Open-TrialPairAnswer $Ids $slot $plan.Epochs[$slot]

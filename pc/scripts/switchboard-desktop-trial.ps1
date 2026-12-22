@@ -61,7 +61,12 @@ function Wait-TrialDesktopPair($Desktop,$Guard,[Diagnostics.Stopwatch]$Clock) {
     try {
         while (($remaining = $bound - $Clock.ElapsedMilliseconds) -gt 0) {
             if ($Desktop.WaitForExit([int][Math]::Min(500, $remaining))) { return $Desktop.ExitCode }
-            if ($Guard.HasExited) { throw 'Trial guard exited before desktop shutdown' }
+            if ($Guard.HasExited) {
+                # The elevated preflight stops the relay. Give the desktop EOF path
+                # enough time to abort its exact gateway run before forced cleanup.
+                if (!$Desktop.WaitForExit(30000)) { throw 'Forced desktop stop. Remote cancellation unconfirmed. Do not retry.' }
+                throw 'Trial guard exited before desktop shutdown'
+            }
         }
         throw 'Trial desktop supervision timed out'
     } finally { Stop-OwnedTrialPair $Desktop $Guard }

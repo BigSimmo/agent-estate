@@ -46,7 +46,7 @@ Assert-SlotRefused { Invoke-TrialDesktop } 'Trial desktop launch already attempt
 
 function New-MockTrialProcess([switch]$Exited,[switch]$KillFails,[switch]$WaitFails) {
     $process = [pscustomobject]@{
-        HasExited=[bool]$Exited; ExitCode=78; Killed=$false; Disposed=$false
+        HasExited=[bool]$Exited; ExitCode=78; Killed=$false; Disposed=$false; Grace=$false; GraceExit=$false
         KillFails=[bool]$KillFails; WaitFails=[bool]$WaitFails; Verified=$false
     }
     $process | Add-Member -MemberType ScriptMethod -Name Kill -Value {
@@ -56,7 +56,8 @@ function New-MockTrialProcess([switch]$Exited,[switch]$KillFails,[switch]$WaitFa
     }
     $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
         param($Timeout)
-        if ($Timeout -eq 6000) { $this.Verified=$true }
+        if ($Timeout -eq 30000) { $this.Grace=$true; $this.HasExited=$this.GraceExit }
+        elseif ($Timeout -eq 6000) { $this.Verified=$true }
         elseif ($this.WaitFails) { throw 'Synthetic supervisory wait failed' }
         $this.HasExited
     }
@@ -73,10 +74,17 @@ if ($session.Killed -or !$session.Disposed -or !$guard.Killed -or !$guard.Verifi
 
 $session = New-MockTrialProcess
 $guard = New-MockTrialProcess -Exited
-Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial guard exited before desktop shutdown'
+Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Forced desktop stop. Remote cancellation unconfirmed. Do not retry.'
+if (!$session.Grace) { throw 'No bounded wait before force' }
 if (!$session.Killed -or !$session.Verified -or !$session.Disposed -or $guard.Killed -or !$guard.Disposed) {
     throw 'Expected desktop shutdown when the guard exits first'
 }
+
+$session = New-MockTrialProcess
+$session.GraceExit=$true
+$guard = New-MockTrialProcess -Exited
+Assert-SlotRefused { Wait-TrialDesktopPair $session $guard ([Diagnostics.Stopwatch]::StartNew()) } 'Trial guard exited before desktop shutdown'
+if (!$session.Grace -or $session.Killed -or !$session.Disposed) { throw 'Expected graceful disconnect' }
 
 $session = New-MockTrialProcess -KillFails -WaitFails
 $guard = New-MockTrialProcess
