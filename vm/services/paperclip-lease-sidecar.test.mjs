@@ -2174,3 +2174,21 @@ test('settle-orphan-run refuses a run with a lease or adoptable record, during E
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+for (const [name, token, runId, timeoutMs] of [
+  ['a blank runId', 'blank', '  ', undefined],
+  ['a sub-millisecond timeout', 'tiny', 'tiny-run', 1e-9],
+]) test(`${name} never leaves lease state that startup refuses`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-writer-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withSidecar({ stateFile, verifyRunToken: async () => ({ agentId: 'codex' }),
+      nowFn: () => 1_700_000_000_000 }, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      await call('POST', '/remote-runs', { token, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` }, timeoutMs } });
+      const claimed = (await poll(call, 'pc-key')).json;
+      if (runId.trim()) assert.equal(claimed.lease?.runId, runId);
+    });
+    assert.doesNotThrow(() => new LeaseStore(stateFile).runLedger?.db.close());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

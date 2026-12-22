@@ -1,0 +1,17 @@
+{
+  "schema": "portable-setup/v1",
+  "entry": "files/start.mjs",
+  "env": {
+    "EXAMPLE_PROFILE": "synthetic"
+  },
+  "files": [
+    {
+      "path": "files/start.mjs",
+      "sha256": "058a664839255a2ac5adef2c1ac39ff7a659557bf9b8660e124b39a4567dff72"
+    },
+    {
+      "path": "files/settings.json",
+      "sha256": "841acf5925b2c3f474292a1a03a218fd2d7d9726c95e79311172dc4ad3828eb7"
+    }
+  ]
+}

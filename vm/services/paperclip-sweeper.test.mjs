@@ -1267,11 +1267,11 @@ test('a test expiry that stopped a live run is reported, not counted as an expir
   });
   const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
   assert.deepEqual(report.expiredTests, []);
-  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_cancelled_at_expiry' }]);
+  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
   assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'run-live' }]);
 });
 
-test('a test expiry only attributes a cancellation its own write caused', async (t) => {
+test('a test expiry ignores older and manual stops, and is unverified when the feed is unreadable', async (t) => {
   const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
   const route = `/api/issues/${issue.id}`;
   for (const [label, event, readable] of [
@@ -1294,7 +1294,7 @@ test('a test expiry only attributes a cancellation its own write caused', async 
     });
     const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
     if (readable) {
-      // Neither event is this write's cancellation: the expiry stays clean.
+      // Neither event can be this write's cancellation: the expiry stays clean.
       assert.deepEqual(report.expiredTests, [issue.id]);
       assert.deepEqual(report.testExpiryFailures, []);
       assert.deepEqual(report.testExpiryStoppedRuns, []);
@@ -1362,6 +1362,23 @@ test('a dripping response body cannot outlast the request deadline', async (t) =
   assert.ok(sent < 15, 'the deadline must abort the response before it finishes');
   assert.deepEqual(writes(), []);
 });
+
+test('a slow issue list outlasts the ordinary request limit, but still has its own limit', async (t) => {
+  let listDelayMs = 250;
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': (_req, _body, res) => { setTimeout(() => res.end('[]'), listDelayMs); },
+    '/worker-leases/status': (_req, _body, res) => { setTimeout(() => res.end('{"activeLeases":[]}'), 250); },
+  });
+  const limits = { ...options, automationCheck: false, requestTimeoutMs: 100 };
+  const report = await sweepOnce({ ...limits, issueListTimeoutMs: 5000 });
+  assert.equal(report.leaseCheckUnavailable, true, 'other reads keep the short limit');
+  listDelayMs = 1000;
+  requests.length = 0;
+  await assert.rejects(sweepOnce({ ...limits, issueListTimeoutMs: 100 }), /aborted/);
+  assert.equal(requests.filter(([, route]) => /\/issues\?/.test(route)).length, 1, 'a timed-out list read is not repeated');
+  assert.deepEqual(writes(), []);
+});
+
 test('stored proof never overrides a lease, execution lock or recovery hold', async (t) => {
   const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier:id, statusVersion:3 }));
   issues[1].executionLockedAt = lockedAt;
@@ -4283,6 +4300,52 @@ test('review router: a future revisit date parks the review; today or past still
   const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
+});
+
+test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
+  for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
+    await t.test(label, async (t) => {
+      const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+      let row = issue;
+      const route = `/api/issues/${issue.id}`;
+      const { options } = await mockSweep(t, {
+        '/api/companies/company/issues': [issue],
+        [route]: ({ method }, body) => {
+          if (method === 'PATCH') row = { ...row, status: body.status };
+          return row;
+        },
+        [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: new Date(at('05:20:00') + offsetMs).toISOString(),
+          details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'near-run' } }],
+      });
+      const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+      assert.deepEqual(report.expiredTests, []);
+      assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
+      assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'near-run' }]);
+    });
+});
+
+test('test expiry never counts a stopped run with a blank runId as a clean expiry', async (t) => {
+  for (const [label, fields, expected] of [
+    ['empty runId', { entityId: 'run-live', runId: '' }, 'run-live'],
+    ['space runId', { entityId: 'run-live', runId: '  ' }, 'run-live'],
+    ['both blank', { entityId: '', runId: '' }, 'unknown'],
+  ]) await t.test(label, async (t) => {
+    const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+    let row = issue;
+    const route = `/api/issues/${issue.id}`;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': [issue],
+      [route]: ({ method }, body) => {
+        if (method === 'PATCH') row = { ...row, status: body.status };
+        return row;
+      },
+      [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: '2026-12-18T05:20:01Z', entityId: fields.entityId,
+        details: { source: 'issue_status_cancelled', issueId: issue.id, runId: fields.runId } }],
+    });
+    const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+    assert.deepEqual(report.expiredTests, []);
+    assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: expected }]);
+  });
 });
 
 test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {

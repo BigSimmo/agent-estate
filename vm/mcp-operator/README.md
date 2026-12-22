@@ -4,6 +4,8 @@ Josh, 22 Dec 2026, 18:22 AWST: "make it so you have full control to edit and con
 required for me to log in there".
 
 State: written and tested against `@paperclipai/server` 2026.1207.0 and 2026.1214.0. **Not installed.**
+`paperclip_cancel_task` was added on 23 Dec 2026 (Josh, 22 Dec, 23:58 AWST: "make it so paperclip to cancel or remove jobs
+even when busy") and is tested against a stand-in, not a live server. It is not installed yet.
 
 ## The gap
 
@@ -12,6 +14,7 @@ Claude's connection already creates, edits, reassigns, blocks and closes tasks. 
 | Missing | Added here |
 | --- | --- |
 | Find or cancel a stuck run (which also blocks closing and reassigning its task) | `paperclip_list_runs`, `paperclip_cancel_run` |
+| Cancel a task while an agent is working on it, in one step | `paperclip_cancel_task` |
 | Pause or resume an agent | `paperclip_pause_agent`, `paperclip_resume_agent` |
 | Clear an agent's error | `paperclip_clear_agent_error` |
 
@@ -24,7 +27,7 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
   by root only. Missing, unreadable or doubtful means off. One connection per line, `#` for notes:
 
   ```
-  <connection id>            # list and cancel runs, pause agents, clear an agent's error
+  <connection id>            # list and cancel runs, cancel a busy task, pause agents, clear an agent's error
   <connection id> resume     # the same, and resume agents
   ```
 
@@ -34,6 +37,12 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
   tell, it treats ESTOP as on. The tools cannot clear it.
 - Resume works only on an ordinary (`manual`) pause. A budget, setup, company or unknown hold is refused, and Paperclip keeps
   budget and company holds itself, inside its own locked update.
+- `paperclip_cancel_task` stops the task's own runs, then unassigns and cancels it. It never deletes, never closes a task
+  waiting for review, and never stops a run that names another task anywhere in its record. If it gets only part of the way,
+  the answer lists the runs it stopped, any stop Paperclip did not confirm, and the task's status now, or says that is
+  unknown. One gap is left: a run that sends its task to review at the very moment it is stopped is still stopped; the
+  review stays open and the answer says so. It returns the previous status and assignee; putting those back undoes the
+  close, but not the stopped work. Paperclip stops its own side only: a remote worker may still finish what it started.
 - Approval decisions, clinical sign-off, budgets, keys and permissions are not included.
 - Before each change, write who asked, what and why on a Paperclip task, and pass its id as `recordTaskId`. The tool checks
   that the task is in the same company, not what it says. Free text is never logged or returned.
@@ -60,6 +69,10 @@ cancel and pause only.
    `/var/lib/paperclip-control/ESTOP`'s folder: `sudo -u paperclip stat /var/lib/paperclip-control`. If it cannot, every change is refused.
 3. After the restart, call `paperclip_list_runs`. Then cancel a run on a throwaway task, and resume an agent Josh has named.
 4. Confirm that a connection that is not listed cannot see or call the tools.
+
+**Adding `paperclip_cancel_task` to an installed `cc1b360`:** the installer replaces only `operator-capabilities.js` and keeps no
+backup of it, so copy the old `/opt/paperclip/patches/mcp-operator/` folder first. Install it only once the six old runs from
+JOSA-1707 are settled. To undo just this tool, run the installer from the old folder. Both ways need a planned restart.
 
 Re-run step 1 after any Paperclip version change. If the code has changed, the patch refuses and leaves Paperclip as it was.
 

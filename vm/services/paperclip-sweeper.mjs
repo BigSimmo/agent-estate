@@ -39,6 +39,11 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const RUN_FEED_LIMIT = 200;
 const REQUEST_TIMEOUT_MS = 15_000;
+// The board computes blocker, review and recovery details for every open issue before it answers, so a
+// whole-list read takes longer than any other call (15.5 and 17.9 s live on 22 Dec 2026).
+const ISSUE_LIST_TIMEOUT_MS = 60_000;
+// How far the board's clock may be behind this one when judging whether a stop happened during this sweep.
+const EXPIRY_CLOCK_SKEW_MS = 60_000;
 
 export const ESCALATION_THRESHOLDS_HOURS = {
   urgent: [1, 4],
@@ -2254,8 +2259,12 @@ export async function sweepOnce(options = {}) {
   const workerToken = options.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? 'worker-token';
   const nowMs = options.nowMs ?? Date.now();
   const timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  const issueListTimeoutMs = options.issueListTimeoutMs ?? options.requestTimeoutMs ?? ISSUE_LIST_TIMEOUT_MS;
+  // Only whole-list reads get the longer limit; writes and single-issue reads keep the short one.
+  const isIssueList = (method, route) => method === 'GET' && /^\/api\/(?:companies\/[^/]+\/)?issues\?/.test(route);
   const paperclip = (method, route, headers, body = null) =>
-    httpJson(paperclipHost, paperclipPort, method, route, headers, body, timeoutMs);
+    httpJson(paperclipHost, paperclipPort, method, route, headers, body,
+      isIssueList(method, route) ? issueListTimeoutMs : timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
   const reassignMode = stuckReassignMode(options);
@@ -2347,21 +2356,21 @@ export async function sweepOnce(options = {}) {
   const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
   const call = (method, route, body) => paperclip(method, route,
     writerKey ? { authorization: `Bearer ${writerKey}` } : authHeaders, body);
-  // A cancel that stops a live run is recorded in the issue activity feed. Use it to tell a clean
-  // expiry from one that interrupted work. Returns 'unverified' when the feed cannot be read whole,
-  // because then we cannot prove this write stopped nothing.
+  // A cancel that stops a live run is recorded in the issue activity feed, but the record does not say
+  // which write caused it. A time is not a receipt, so any stop since the sweep began makes the expiry
+  // unverified, whoever caused it. Returns 'unverified' when the feed cannot be read whole.
   const expiryCancelledRun = async (issueId, since) => {
     const response = await call('GET', `/api/issues/${encodeURIComponent(issueId)}/activity`).catch(() => null);
     const events = completeProofList(response, 'activity');
     if (!events) return 'unverified';
-    // Only a cancellation this write caused counts: it must be newer than the read and come
-    // from the status change, not from an earlier manual stop.
+    // Only a stop that came from a status change counts, not an older one or a manual stop.
     const stopped = events.find((event) => event?.action === 'heartbeat.cancelled' &&
       event?.details?.source === 'issue_status_cancelled' &&
       event?.details?.issueId === issueId &&
       (!Number.isFinite(Date.parse(event?.createdAt)) || Date.parse(event.createdAt) >= since));
     if (!stopped) return null;
-    return stopped?.details?.runId ?? stopped?.entityId ?? 'unknown';
+    // A blank id must not read as "nothing was stopped".
+    return [stopped.details.runId, stopped.entityId].find((id) => typeof id === 'string' && id.trim()) ?? 'unknown';
   };
   // One read per status per sweep; a failed read is not cached, so a later caller retries as before.
   const issueReads = new Map();
@@ -2427,15 +2436,15 @@ export async function sweepOnce(options = {}) {
       if (result.statusCode < 200 || result.statusCode >= 300) throw new Error(`HTTP ${result.statusCode}`);
       const saved = await call('GET', route).catch(() => null);
       if (saved?.statusCode === 200 && saved.json?.id === issue.id && saved.json.status === 'cancelled') {
-        const cancelledRun = await expiryCancelledRun(issue.id, nowMs);
+        const cancelledRun = await expiryCancelledRun(issue.id, nowMs - EXPIRY_CLOCK_SKEW_MS);
         if (cancelledRun === 'unverified') {
           // The activity feed could not be read whole, so this write may have stopped a run.
           recordFailure('run_stop_unverified');
           continue;
         }
         if (cancelledRun) {
-          // Live work was stopped by this write: report it for reconciliation, never as an expiry.
-          recordFailure('run_cancelled_at_expiry');
+          // Live work was stopped about now, by this write or another: report it, never as a clean expiry.
+          recordFailure('run_stop_unverified');
           report.testExpiryStoppedRuns.push({ id: issue.id, runId: cancelledRun });
           continue;
         }
