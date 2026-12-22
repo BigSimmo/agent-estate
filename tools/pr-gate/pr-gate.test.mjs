@@ -78,17 +78,20 @@ test('a new hold after his yes holds again', () => {
 });
 
 test('first claim wins, and the same agent name in the other project cannot release it', () => {
-  const comments = [say(T(10), 'CLAIM: claude | project: AI System'), say(T(10, 1), 'CLAIM: codex | project: AI System'), say(T(10, 2), 'RELEASE: claude | project: PR takeover')];
+  const comments = [say(T(10), 'CLAIM: claude | project: AI System'), say(T(10, 1), 'CLAIM: codex | project: AI System'), say(T(10, 2), 'RELEASE: claude | project: Ward Flow')];
   assert.equal(run({ comments, now: Date.parse(T(11)) }).claim.agent, 'claude');
 });
 
-test('ownership: by project link, otherwise the other project, and only the owner can claim', () => {
+test('ownership: from the project link, otherwise the first claim decides, and only the owner can claim', () => {
   const claim = say(T(11), 'CLAIM: claude | project: ai system');
   assert.equal(run({ comments: [claim] }).claim.agent, 'claude');
-  assert.equal(run({ body: 'AUTHOR-AGENT: codex' }).owner, 'PR takeover');
-  assert.equal(run({ body: '', comments: [claim] }).claim, null);
-  const handed = run({ comments: [claim, say(T(12), 'OWNER: claude | project: pr takeover')] });
-  assert.deepEqual([handed.owner, handed.claim], ['PR takeover', null]);
+  assert.equal(run({ body: 'AUTHOR-AGENT: codex' }).owner, null);
+  assert.deepEqual(decide(facts({ pr: { body: 'AUTHOR-AGENT: codex' } })).labels, ['owner: not set']); // never shown as ready
+  assert.equal(run({ body: '', comments: [claim] }).owner, 'AI System');
+  assert.equal(run({ body: '', comments: [say(T(10), 'CLAIM: hermes | project: Ward Flow'), claim] }).claim.agent, 'hermes');
+  assert.equal(run({ comments: [say(T(10), 'CLAIM: hermes | project: Ward Flow')] }).claim, null);
+  const handed = run({ comments: [claim, say(T(12), 'OWNER: claude | project: Ward Flow')] });
+  assert.deepEqual([handed.owner, handed.claim], ['Ward Flow', null]);
 });
 
 test('claims lapse, renew and are capped', () => {

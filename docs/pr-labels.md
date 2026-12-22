@@ -26,13 +26,13 @@ Start the line at the left edge of a PR comment.
 | Before your first push | `CLAIM: codex \| project: AI System` |
 | You need longer than 4 hours | Post the same line again, or add ` \| hours: 8` (12 at most) |
 | You have stopped pushing | `RELEASE: codex \| project: AI System` |
-| Another project should take it over | `OWNER: codex \| project: PR takeover` |
+| Another project should take it over | `OWNER: codex \| project: Ward Flow` |
 | It must not merge yet | `HOLD: codex \| waiting for the server restart` |
 | Your own hold is over | `UNHOLD: codex \| server restarted` |
 | Only Josh can decide | `NEEDS-JOSH: codex \| is it all right to go live?` |
 | Josh has said yes to this PR | `JOSH-OK: codex`, then on the next line `JOSH-WORDS: "yes, merge 402" (22 Dec 17:05 AWST)` |
 
-- Each PR belongs to the project that built it (Josh, 22 Dec 2026). The robot works this out from the project link in the PR text; a PR with no such link belongs to the PR takeover project.
+- Each PR belongs to the project that built it (Josh, 22 Dec 2026). The robot works this out from the project link in the PR text; a PR with no such link shows `owner: not set`, and the first `OWNER` or `CLAIM` line decides. Nobody merges it until an owner is set.
 - Only the owning project can claim. The first claim wins. A claim lapses by itself, so an agent that stops cannot block a PR for long.
 - You can lift only your own hold. Every other hold needs Josh's words, and they must include the PR number. If they name a repository, it must be this one.
 - Taking a hold label off by hand, or deleting the hold comment, does nothing: the PR stays blocked and the label comes back.

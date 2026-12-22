@@ -63,7 +63,7 @@ export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 
   const c = JSON.parse(readFileSync(path, 'utf8'));
   if (Number.isNaN(Date.parse(c.since))) throw new Error('pr-gate config "since" must be a date');
   if (!(c.claimHours > 0 && c.maxClaimHours >= c.claimHours)) throw new Error('pr-gate config claim hours are not valid');
-  if (!c.otherProject || !Array.isArray(c.projects)) throw new Error('pr-gate config needs projects and otherProject');
+  if (!Array.isArray(c.projects)) throw new Error('pr-gate config needs a list of projects');
   return c;
 }
 
@@ -118,7 +118,8 @@ export function replay({ repo, number, body = '', comments, events, config, now,
   steps.sort((a, b) => a.at - b.at);
   const agentHolds = new Map(); // agent -> reason
   const joshHolds = new Map(); // label or agent -> reason; only Josh lifts these
-  let owner = config.projects.find((p) => body.includes(p.bodyContains))?.name || config.otherProject;
+  let owner = config.projects.find((p) => body.includes(p.bodyContains))?.name || null; // null: nobody has said yet
+  const spelling = (name) => config.projects.find((p) => same(p.name, name))?.name || name;
   let claim = null;
   let liftedByHand = false;
   let lastLift = 0;
@@ -139,13 +140,14 @@ export function replay({ repo, number, body = '', comments, events, config, now,
     else if (s.kind === 'joshOk') { agentHolds.clear(); joshHolds.clear(); liftedByHand = false; }
     else if (s.kind === 'owner') {
       // Use the listed spelling, so one project never ends up with two labels.
-      owner = [...config.projects.map((p) => p.name), config.otherProject].find((n) => same(n, s.rest)) || s.rest;
+      owner = spelling(s.rest);
       if (claim && !same(claim.project, owner)) claim = null;
     } else {
       const who = `${s.agent}@${s.rest.toLowerCase()}`; // two projects can each have a "claude"
       const free = !claim || claim.until <= s.at;
-      if (s.kind === 'claim' && same(s.rest, owner) && (free || claim.who === who)) {
+      if (s.kind === 'claim' && (!owner || same(s.rest, owner)) && (free || claim.who === who)) {
         const hours = Math.min(s.hours || config.claimHours, config.maxClaimHours);
+        owner ||= spelling(s.rest);
         claim = { who, agent: s.agent, project: s.rest, until: s.at + hours * 3600e3 };
       } else if (s.kind === 'release' && claim?.who === who) claim = null;
     }
@@ -176,7 +178,7 @@ const awst = (ms) => `${new Date(ms + 8 * 3600e3).toISOString().slice(11, 16)} A
 export function decide({ repo, pr, files, comments, events, reviews, checkRuns, statuses, unresolved, sameDiff = [], config, reviewConfig, now }) {
   const joshPath = (config.joshPaths?.[repo] || []).find((p) => files.some((f) => f.startsWith(p)));
   const { owner, agentHolds, joshHolds, claim, liftedByHand } = replay({ repo, number: pr.number, body: pr.body || '', comments, events, config, now, joshPath });
-  const labels = new Set([OWNER + owner]);
+  const labels = new Set([OWNER + (owner || 'not set')]);
   if (agentHolds.size || joshHolds.has('hold')) labels.add('hold');
   if (joshPath || [...joshHolds.keys()].some((k) => k !== 'hold')) labels.add('needs-josh');
   const held = agentHolds.size > 0 || joshHolds.size > 0;
@@ -191,7 +193,7 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   else state = reviewed ? STATES.ready : STATES.review;
 
   if (claim) labels.add(WORKING + claim.agent);
-  else if (state !== STATES.ready || !(held || joshPath)) labels.add(state);
+  else if (state !== STATES.ready || (owner && !held && !joshPath)) labels.add(state);
 
   let status = { state: 'success', description: joshPath ? `Josh merges changes to ${joshPath} himself` : 'no hold and nobody working on it' };
   if (held) {

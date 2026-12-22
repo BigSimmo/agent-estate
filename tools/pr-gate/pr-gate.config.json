@@ -5,8 +5,7 @@
   "claimHours": 4,
   "maxClaimHours": 12,
   "projects": [{ "name": "AI System", "bodyContains": "/project/chan_01BaTuiGUafwqMfScjhxbqJx" }],
-  "otherProject": "PR takeover",
-  "_projects": "Who owns a PR (Josh, 22 Dec 2026 21:43 AWST, card: Split by who built it). A PR whose body links to a listed project belongs to it; every other PR belongs to otherProject. An OWNER comment overrides this.",
+  "_projects": "A PR whose body links to a listed project belongs to it (Josh, 22 Dec 2026 21:43 AWST: each project finishes what it built). Without a link nothing is guessed: the first OWNER or CLAIM comment decides.",
   "joshPaths": { "BigSimmo/PsychSift": ["supabase/"] },
   "_joshPaths": "PRs touching these folders are labelled needs-josh and never shown as ready. The check stays green so that Josh can press Merge himself."
 }
