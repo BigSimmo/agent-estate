@@ -375,6 +375,16 @@ test('if the hub gives no answer, the last good choices still apply', async () =
   assert.deepEqual(w.take(), []);
 });
 
+test('turning the hub link off drops an old silence at once', async () => {
+  const w = rig({ choices: pick({ 'main-disk': { silencedUntil: NOON + 60 * MIN } }) });
+  await w.pass(NOON);
+  w.main = 0.9;
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 10 * MIN, { choices: undefined }); // the real reader, with no token file set
+  assert.equal(w.take().length, 2);
+});
+
 test('bad choices fall back to standard behaviour', () => {
   assert.equal(readChoices(null, NOON), null);
   assert.equal(readChoices({ version: 2, alerts: {} }, NOON), null);
@@ -384,7 +394,8 @@ test('bad choices fall back to standard behaviour', () => {
 
 test('the hub is asked only when a token file is set', async () => {
   let asked = 0;
-  assert.equal(await fetchChoices({}, NOON, async () => { asked++; }), null);
+  assert.deepEqual(await fetchChoices({}, NOON, async () => { asked++; }), {});
+  assert.equal(await fetchChoices({ EDGE_HUB_TOKEN_FILE: '/nonexistent/token' }, NOON, async () => { asked++; }), null);
   assert.equal(asked, 0);
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-token-')), 't');
   writeFileSync(file, 'synthetic\n');

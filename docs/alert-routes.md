@@ -21,7 +21,7 @@ Each attempt is saved before it is sent, so a disk that fills part-way through c
 
 ## Josh's choices from the hub
 
-If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop and a data disk under 0.5 GB ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
+If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop and a data disk under 0.5 GB ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
 
 ## Healthchecks.io
 

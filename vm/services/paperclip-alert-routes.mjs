@@ -166,8 +166,12 @@ export function readChoices(json, nowMs) {
   return choices;
 }
 
-/** Asks the hub for his choices. Any failure gives null, and the last good copy stays in use. */
+/**
+ * Asks the hub for his choices. A failure gives null, and the last good copy stays in use. With no token file
+ * set the link is turned off, so old choices are dropped and the standard behaviour applies.
+ */
 export async function fetchChoices(env, nowMs, call = httpsCall) {
+  if (!env.EDGE_HUB_TOKEN_FILE) return {};
   let token = '';
   try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { return null; }
   if (!/^[\x21-\x7e]+$/.test(token)) return null;
