@@ -131,7 +131,7 @@ def registered(root=ROOT):
     return keys
 
 
-def compare(jobs, repos, unreadable, keys):
+def compare(jobs, repos, unreadable, keys, complete=False):
     seen = {(job["repo"].split("/")[1].lower(), job["workflow"].lower()) for job in jobs}
     known = {repo.split("/")[1].lower() for repo in repos}
     read = known - {repo.split("/")[1].lower() for repo in unreadable}
@@ -143,8 +143,9 @@ def compare(jobs, repos, unreadable, keys):
             keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
     private = {private_id(*job) for job in seen}
     # A private record does not say which repository it is in, so it has vanished only when every one was read.
+    # `complete` says `repos` is the whole list: a caller that leaves any out must not pass it.
     gone = {name for (repo, label), name in keys.items()
-            if not repo and label.startswith("github-private-") and label not in private} if read == known else set()
+            if not repo and label.startswith("github-private-") and label not in private} if complete and read == known else set()
     return {
         "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
                             if ("", f"gha-{repo}-{workflow}") not in keys and ("", private_id(repo, workflow)) not in keys),
@@ -153,7 +154,7 @@ def compare(jobs, repos, unreadable, keys):
     }
 
 
-def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), complete=False):
     """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
     def attempt(repo):
         if repo in archived:
@@ -169,7 +170,7 @@ def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
     unreadable = {repo: error for repo, (_, error) in zip(repos, results) if error}
     now = now or datetime.datetime.now(datetime.timezone.utc)
     return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable,
-            **compare(jobs, repos, unreadable, registered() if keys is None else keys)}
+            **compare(jobs, repos, unreadable, registered() if keys is None else keys, complete)}
 
 
 if __name__ == "__main__":

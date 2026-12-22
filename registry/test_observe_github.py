@@ -74,10 +74,13 @@ class ObserveGithub(unittest.TestCase):
 
     def test_a_private_job_is_listed_without_naming_it(self):
         keys = {("", og.private_id("R", "A")): "private-a", ("", og.private_id("r", "old")): "private-old"}
-        out = og.observe(["o/r"], fake({"a.yml": WORKFLOW, "b.yml": WORKFLOW}), keys)
+        files = fake({"a.yml": WORKFLOW, "b.yml": WORKFLOW})
+        out = og.observe(["o/r"], files, keys, complete=True)
         self.assertEqual((out["unclaimed"], out["vanished"]), (["r/b"], ["private-old"]))
+        # A partial list of repositories can't show that a private job has gone.
+        self.assertEqual(og.observe(["o/r"], files, keys)["vanished"], [])
         # Its repository is unknown, so it never vanishes while any repository is unreadable.
-        out = og.observe(["o/r", "o/x"], fake({"a.yml": WORKFLOW}, fail="/o/x/"), keys)
+        out = og.observe(["o/r", "o/x"], fake({"a.yml": WORKFLOW}, fail="/o/x/"), keys, complete=True)
         self.assertEqual((out["unclaimed"], out["vanished"]), ([], []))
 
     def test_only_known_public_repositories_are_named(self):
