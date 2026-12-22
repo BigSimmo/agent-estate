@@ -86,6 +86,8 @@ test('a yes for the same number in another repository does not count', () => {
   assert.ok(namesPr('yes, merge PR 162', 162, 'BigSimmo/edge-platform'));
   assert.ok(namesPr('yes https://github.com/BigSimmo/edge-platform/pull/162', 162, 'BigSimmo/edge-platform'));
   assert.ok(!namesPr('yes https://github.com/BigSimmo/ai-rules/pull/162', 162, 'BigSimmo/edge-platform'));
+  assert.ok(!namesPr('merge otherrepo #162', 162, 'BigSimmo/edge-platform'));
+  for (const w of ['yes, merge #162', 'merge PR #162', 'merge PR#162', 'merge 161 and #162', 'edge-platform #162']) assert.ok(namesPr(w, 162, 'BigSimmo/edge-platform'), w);
 });
 
 test('a new hold after his yes holds again', () => {
@@ -198,4 +200,15 @@ test('on mode sets the status before the labels, and goes red if labelling fails
   const broken = fakeApi({ fail: /issues/ });
   await assert.rejects(go(broken, 'on'));
   assert.equal(broken.writes.at(-1)[2].state, 'failure');
+});
+
+test('when comments cannot be read the status turns red, not left green', async () => {
+  const sent = [];
+  const api = {
+    call: async (method, path, token, body) => { if (method === 'POST') sent.push(body); return { number: 789, head: { sha: HEAD }, labels: [], check_runs: [], statuses: [] }; },
+    paged: async () => { throw new Error('GitHub is down'); },
+    unresolvedThreads: async () => 0,
+  };
+  await assert.rejects(processPr({ repo: 'BigSimmo/agent-estate', number: 789, token: 't', api, config, reviewConfig, mode: 'on' }));
+  assert.deepEqual(sent.map((s) => s.state), ['failure']);
 });

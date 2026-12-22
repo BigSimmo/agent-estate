@@ -25,6 +25,8 @@ const REVIEW_CONTEXT = 'guard-review';
 const BOT = 'github-actions[bot]';
 // Agent comments posted through these apps have no OWNER/MEMBER association.
 const UNHYPHENATED_REPOS = new Set(['psychsift', 'communication', 'medications', 'yarn']);
+// Words he may put before "#123" that are not the name of a repository.
+const PLAIN_WORDS = new Set(['pr', 'prs', 'pull', 'request', 'number', 'no', 'merge', 'merging', 'approve', 'approved', 'yes', 'ok', 'and', 'also', 'on', 'for', 'to', 'the', 'this']);
 const TRUSTED_BOTS = new Set(['bigsimmo-agents[bot]']);
 const JOSH_LABELS = ['needs-josh', 'josh-merge']; // josh-merge is the older name and still counts
 const HELD_BY = 'hold: '; // one label per agent, so deleting one agent's comment cannot hide behind another's hold
@@ -81,7 +83,7 @@ export function namesPr(words, number, repo) {
   const re = new RegExp(`(?:([A-Za-z0-9._-]+)(/pull/|\\s*#\\s*|\\s+))?(?<![0-9.])${number}(?![0-9])`, 'g');
   return [...words.matchAll(re)].some(([, before = '', gap = '']) => {
     const word = before.toLowerCase();
-    const isRepo = gap === '#' || gap === '/pull/' || word.includes('-') || UNHYPHENATED_REPOS.has(word);
+    const isRepo = (gap.includes('#') && !PLAIN_WORDS.has(word)) || gap === '/pull/' || word.includes('-') || UNHYPHENATED_REPOS.has(word);
     return !word || !isRepo || word === name;
   });
 }
@@ -257,8 +259,7 @@ async function unresolvedThreads(repo, number, token) {
 
 export const github = { call, paged, unresolvedThreads };
 
-export async function gather({ repo, number, token, api }) {
-  const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
+export async function gather({ repo, number, token, api, pr }) {
   const head = pr.head.sha;
   const [rawFiles, comments, events, reviews, runs, combined, unresolved] = await Promise.all([
     api.paged(`/repos/${repo}/pulls/${number}/files`, token),
@@ -280,8 +281,9 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
   const post = (sha, s) => api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { ...s, context: CONTEXT });
   let head;
   try {
-    const facts = await gather({ repo, number, token, api });
-    head = facts.pr.head.sha;
+    const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
+    head = pr.head.sha; // known before anything else is read, so a failed read still turns the status red
+    const facts = await gather({ repo, number, token, api, pr });
     const result = decide({ ...facts, config, reviewConfig, now });
     const change = labelChanges(facts.pr.labels.map((l) => l.name), result.labels);
     const line = `#${number} ${result.status.state}: ${result.labels.join(', ') || 'no label'} (${result.status.description})`;
