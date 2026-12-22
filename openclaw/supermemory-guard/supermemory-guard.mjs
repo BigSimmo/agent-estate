@@ -32,7 +32,7 @@ const KNOWN_WRITES = new Set(['addMemory']);
 const INVISIBLE_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\xAD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF]/g;
 // A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
 const UMRN_RE = /(?<![\w-])[A-Z]\d{7}(?![\w-])/;
-const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_-]|no\b|num\b|number|value|is\b|\.)*[A-Za-z]?(?:[ -]?\d){6,9}(?![\dA-Za-z])/i;
+const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_[(-]|no\b|num\b|number|value|is\b|\.)*[A-Za-z]?(?:[ -]?\d){6,9}(?![\dA-Za-z])/i;
 
 const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
 // The text as it reads once JSON held inside JSON, to any depth, is opened.
@@ -42,18 +42,24 @@ const opened = (text) => visible(text
   .replace(/\\+(["'/])/g, '$1'));
 
 // A copy with `change` applied to every string and key. Adds each key and each "key: value" to the lists.
-function mapped(value, change, texts, keys, depth = 0) {
+function mapped(value, change, texts, keys, depth = 0, label = '') {
   if (depth > 60) throw new Error('too deep');
   if (typeof value === 'string') { const text = change(value); texts.push(text); return text; }
   if (value === null || typeof value !== 'object') { if (value !== undefined) texts.push(String(value)); return value; }
-  if (value instanceof Map || value instanceof Set) return mapped([...value], change, texts, keys, depth + 1);
-  if (Array.isArray(value)) return value.map((item) => mapped(item, change, texts, keys, depth + 1));
+  if (value instanceof Map || value instanceof Set) return mapped([...value], change, texts, keys, depth + 1, label);
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      const next = mapped(item, change, texts, keys, depth + 1, label);
+      if (label && (next === null || typeof next !== 'object')) texts.push(`${label}: ${next}`); // a list keeps its field's name
+      return next;
+    });
+  }
   const out = {};
   for (const [key, item] of Object.entries(value)) {
     let name = change(key);
     keys.add(name);
     texts.push(name);
-    const next = mapped(item, change, texts, keys, depth + 1);
+    const next = mapped(item, change, texts, keys, depth + 1, name);
     if (next === null || typeof next !== 'object') texts.push(`${name}: ${next}`);
     while (Object.hasOwn(out, name)) name += ' '; // two keys that read the same once cleaned are both kept
     // Not out[name] = next: a key called __proto__ would vanish from the copy.

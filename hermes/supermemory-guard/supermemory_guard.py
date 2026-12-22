@@ -51,7 +51,7 @@ _INVISIBLE_RE = re.compile(
 # A hospital number by itself: a UMRN (capital letter and seven digits), or any number labelled as one.
 _HOSPITAL_NUMBER_RE = re.compile(
     r"(?<![\w-])[A-Z][0-9]{7}(?![\w-])"
-    r"|(?<![A-Za-z])(?:[Uu]?[Mm][Rr][Nn]|[Uu][Rr][Nn])s?(?:[\s:=#\"',|*_-]|(?i:no\b|num\b|number|value|is\b)|\.)*"
+    r"|(?<![A-Za-z])(?:[Uu]?[Mm][Rr][Nn]|[Uu][Rr][Nn])s?(?:[\s:=#\"',|*_\[(-]|(?i:no\b|num\b|number|value|is\b)|\.)*"
     r"[A-Za-z]?(?:[ -]?[0-9]){6,9}(?![0-9A-Za-z])"
 )
 
@@ -67,7 +67,7 @@ def _opened(text: str) -> str:
     return _visible(re.sub(r"\\+([\"'/])", r"\1", text))
 
 
-def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: int = 0) -> Any:
+def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: int = 0, label: str = "") -> Any:
     """A copy with `change` applied to every string and key. Adds each "key: value" to `texts`."""
     if depth > 60:
         raise ValueError("too deep")
@@ -76,7 +76,7 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
         for key, item in value.items():
             name = change(str(key))
             texts.append(name)
-            item = _mapped(item, change, texts, depth + 1)
+            item = _mapped(item, change, texts, depth + 1, name)
             if not isinstance(item, (dict, list)):
                 texts.append(f"{name}: {item}")
             while name in out:  # two keys that read the same once cleaned are both kept
@@ -84,7 +84,10 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
             out[name] = item
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_mapped(item, change, texts, depth + 1) for item in value]
+        items = [_mapped(item, change, texts, depth + 1, label) for item in value]
+        if label:  # a list keeps its field's name
+            texts.extend(f"{label}: {item}" for item in items if not isinstance(item, (dict, list)))
+        return items
     if isinstance(value, float) and value.is_integer():
         value = int(value)  # 2123456701.0 is still a card number
     if value is None or isinstance(value, (bool, int, float)):

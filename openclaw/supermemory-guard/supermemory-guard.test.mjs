@@ -104,6 +104,8 @@ test('flagged text is never sent', async (t) => {
     'password in JSON four deep': nested(4, { password: SECRET.split(': ')[1] }),
     'labelled number on its own line, three deep': nested(3, `Seen today.\nMRN: ${NUMBER.slice(1)}`),
     'hospital number with no name, as in the turn after the name': `Number is ${NUMBER}`,
+    'labelled number in a list, as JSON text': JSON.stringify({ umrn: [Number(NUMBER.slice(1))] }),
+    'labelled number in brackets': `MRN (${NUMBER.slice(1)})`,
     'labelled hospital number with no name': `MRN ${NUMBER.slice(1)}`,
   })) {
     await t.test(label, async (t2) => {
@@ -115,6 +117,8 @@ test('flagged text is never sent', async (t) => {
       await assert.rejects(p.client.addMemory(CLEAN, JSON.parse(`{"__proto__":{"medicare":"${CARD}"}}`)));
       await assert.rejects(p.client.addMemory(CLEAN, { [`${NAME} UMRN ${NUMBER}`]: true }));
       await assert.rejects(p.client.addMemory(CLEAN, { umrn: Number(NUMBER.slice(1)) }));
+      await assert.rejects(p.client.addMemory(CLEAN, { umrn: [Number(NUMBER.slice(1))] }));
+      await assert.rejects(p.client.addMemory(CLEAN, { umrn: [['x', NUMBER.slice(1)]] }));
       await assert.rejects(p.client.addMemory(CLEAN, {}, 'id', undefined, `${NAME} UMRN ${NUMBER}`));
       assert.deepEqual(p.sent, [['profile']]);
     });

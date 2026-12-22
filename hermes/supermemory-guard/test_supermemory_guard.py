@@ -173,6 +173,8 @@ class WorkingFilter(Guarded):
             "password in JSON four deep": nested(4, {"password": SECRET.split(": ")[1]}),
             "labelled number on its own line, three deep": nested(3, f"Seen today.\nMRN: {NUMBER[1:]}"),
             "hospital number with no name": f"The number is {NUMBER}.",
+            "labelled number in a list, as JSON text": json.dumps({"umrn": [int(NUMBER[1:])]}),
+            "labelled number in brackets": f"MRN ({NUMBER[1:]})",
             "labelled hospital number with no name": f"MRN {NUMBER[1:]}",
             "name far from the number": f"Patient: {NAME} is here. " + CLEAN * 10 + f" UMRN {NUMBER}",
             "one bad turn in a long session": "\n\n".join([CLEAN] * 200 + [f"{NAME} MRN {NUMBER}"] + [CLEAN] * 200),
@@ -186,7 +188,7 @@ class WorkingFilter(Guarded):
         with self.assertRaises(RuntimeError):
             self.client.add_memory(CLEAN, entity_context=f"{NAME} UMRN {NUMBER}")
         for metadata in ({"patient_name": NAME, "umrn": NUMBER}, {f"{NAME} UMRN {NUMBER}": True}, {"a": [{f"TFN: {TFN}": 1}]},
-                         {"umrn": int(NUMBER[1:])}, {"medicare": float(CARD)}, {"pass\u200bword": SECRET.split(": ")[1]}):
+                         {"umrn": int(NUMBER[1:])}, {"umrn": [int(NUMBER[1:])]}, {"umrn": [["x", NUMBER[1:]]]}, {"medicare": float(CARD)}, {"pass\u200bword": SECRET.split(": ")[1]}):
             self.client.write_document("doc", CLEAN, metadata=metadata)
         self.client.write_document(f"{NAME} UMRN {NUMBER}", CLEAN, {})
         self.assertEqual(self.client.sent, [])
