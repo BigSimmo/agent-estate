@@ -259,8 +259,9 @@ function hasFilenameNameSignal(text, counts) {
 // Git commit ids. A short commit id that is a-f followed by 7 digits ("d6628497") has the shape of a lower-case hospital
 // number. When every number in the text has that shape, a possible name counts only within COMMIT_ID_NAME_CHARS of one of
 // them, so a long technical note is not refused for two capitalised words elsewhere in it (josh, 22 Dec 2026). The whole
-// text still counts, as before, when any number is labelled UMRN/MRN/URN, is introduced as a number, record or id, stands
-// alone on a line or in a field, sits in a file name, starts with a capital or with any other letter.
+// text still counts, as before, when it mentions a hospital or patient number, a birth date or clinical detail anywhere,
+// or when any number is labelled UMRN/MRN/URN, is introduced as a number, record or id, stands alone on a line or in a
+// field, sits in a file name, starts with a capital or with any other letter.
 const COMMIT_ID_NAME_CHARS = 60;
 const COMMIT_ID_RE = /(?<![A-Za-z0-9])[a-f]\d{7}(?![A-Za-z0-9])/g;
 const OTHER_BARE_ID_RE = /(?<![A-Za-z0-9])(?![a-f])[A-Za-z]\d{7}(?![A-Za-z0-9])/;
@@ -268,13 +269,17 @@ const LONE_ID_RE = /^[^A-Za-z0-9\n]*[a-f]\d{7}[^A-Za-z0-9\n]*$/m;
 // "Patient ID:      a1234567", "hospital number on file a1234567", "a1234567 (hospital number)". Any padding is allowed.
 const INTRODUCED_ID_RE =
   /\b(?:hospital|patient|client|record|chart|file|unit|umrn|mrn|urn|number|num|no|nos|id|ids|identifier)\b[^A-Za-z0-9]*(?:[A-Za-z]{1,20}[^A-Za-z0-9]+){0,2}[a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[^A-Za-z0-9]+(?:hospital|patient|client|record|chart|unit|umrn|mrn|urn|number|identifier)\b/i;
+// Words for a hospital number anywhere in the text, however far from the id ("Hospital number for the current admission: ...").
+const HOSPITAL_NUMBER_WORDS_RE =
+  /\b(?:hospitals?|umrns?|mrns?|urns?|(?:medical|unit)[^A-Za-z0-9]+(?:record|number|no)s?|(?:patient|client|record|chart|admission|episode)(?:['’]?s)?[^A-Za-z0-9]+(?:record[^A-Za-z0-9]+)?(?:id|identifier|identification|number|num|no|file|record|chart|reference|ref)s?)\b/i;
 const FILENAME_ID_RE = /[A-Za-z0-9][_.-][a-f]\d{7}(?![A-Za-z0-9])|(?<![A-Za-z0-9])[a-f]\d{7}[_.-][A-Za-z0-9]/;
 // Start positions of the commit ids, or null when a possible name anywhere in the text still counts.
 function commitIdStarts(text) {
   const bare = stripUuidIds(text);
   LABELLED_UMRN_RE.lastIndex = 0;
   if (LABELLED_UMRN_RE.test(text) || OTHER_BARE_ID_RE.test(bare) || LONE_ID_RE.test(text)
-    || INTRODUCED_ID_RE.test(text) || FILENAME_ID_RE.test(bare)) return null;
+    || INTRODUCED_ID_RE.test(text) || HOSPITAL_NUMBER_WORDS_RE.test(text) || FILENAME_ID_RE.test(bare)
+    || CLINICAL_DETAIL_RE.test(text) || DOB_RE.test(text)) return null;
   return [...text.matchAll(COMMIT_ID_RE)].map((m) => m.index);
 }
 // `commitIds` narrows the name-and-number check only. A name beside a birth date or clinical detail counts anywhere.
