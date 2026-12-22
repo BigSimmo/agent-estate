@@ -1,5 +1,5 @@
 // Package 12: Held commands rule (Option B, Josh 22 Dec 2026).
-// Exact 7 AUTO_HOLD rules from ai-rules/scripts/admin-broker/admin-core.mjs:387-395 (zero new hold categories):
+// The 7 AUTO_HOLD rules shared with ai-rules/scripts/admin-broker/admin-core.mjs (zero new hold categories):
 // held commands refuse card taps (hard-line-needs-typed-words) and accept valid signed typed approvals;
 // ordinary prompts accept both card taps (with matching question) and typed approvals.
 import test, { beforeEach } from "node:test";
@@ -7,17 +7,23 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { generateKeyPairSync, sign as edSign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign as edSign } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   HELD_COMMAND_RULES,
+  JOSH_USER_ID,
+  MARKER,
   MARKER_V2,
   RUN_STEP,
+  approvalTarget,
   canonicalV2,
+  claimOwnerApprovalOnTask,
   detectHardLine,
   detectHeldCommandReason,
+  findCoveringApproval,
   findOwnerApprovalForRun,
   loadOwnerPublicKeys,
+  usedDocumentKey,
   verifyOwnerApprovalV2,
   withOwnerApprovalLine,
 } from "../owner-approval.mjs";
@@ -91,19 +97,6 @@ const ORDINARY_CASES = [
 test("exactly 7 AUTO_HOLD rules are defined (zero new hold categories)", () => {
   assert.equal(HELD_COMMAND_RULES.length, 7);
   assert.equal(HELD_CASES.length, 7);
-  // Cross-check verbatim parity against ai-rules admin-core.mjs when present on the host.
-  const adminCorePath = "C:\\Users\\joshs\\ai-rules\\scripts\\admin-broker\\admin-core.mjs";
-  if (existsSync(adminCorePath)) {
-    const src = readFileSync(adminCorePath, "utf8");
-    const m = src.match(/const AUTO_HOLD = \[([\s\S]*?)\r?\n\];/);
-    assert.ok(m, "AUTO_HOLD block found in admin-core.mjs");
-    const lines = m[1].split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith("[/"));
-    assert.equal(lines.length, 7);
-    for (let i = 0; i < 7; i++) {
-      const [re, reason] = HELD_COMMAND_RULES[i];
-      assert.equal(lines[i], `[/${re.source}/${re.flags}, '${reason}'],`, `rule ${i} matches admin-core.mjs verbatim`);
-    }
-  }
 });
 
 test("all 7 held command categories refuse card taps and accept typed approvals", () => {
@@ -273,11 +266,54 @@ test("disk tasks need a typed record signed as a hard line; the other six held k
   for (const text of [...ORDINARY_CASES, "Get-Disk", "Get-Date -Format D", "dotnet format D:\\repo"]) assert.equal(detectHardLine(text), null, text);
 });
 
-test("the further disk spellings match the admin helper line for line when it is present", () => {
+test("the shared hold rules match the admin helper word for word when it is present", t => {
   const core = process.env.ADMIN_CORE_PATH || "C:\\Users\\joshs\\ai-rules\\scripts\\admin-broker\\admin-core.mjs";
-  if (!existsSync(core)) return;
-  const pick = file => readFileSync(file, "utf8").split(/\r?\n/).filter(l => /^const (?:DISK_MORE_RE|unquoted) = /.test(l));
-  const theirs = pick(core);
-  if (!theirs.length) return; // an older helper without these lines
-  assert.deepEqual(pick(path.join(dir, "..", "owner-approval.mjs")), theirs);
+  const block = file => readFileSync(file, "utf8").replace(/\r\n/g, "\n").match(/\/\/ >>> shared hold rules[\s\S]*?\/\/ <<< shared hold rules/)?.[0];
+  const mine = block(path.join(dir, "..", "owner-approval.mjs"));
+  assert.ok(mine);
+  const theirs = existsSync(core) ? block(core) : null;
+  if (!theirs) return t.skip("no admin helper with these rules on this computer; set ADMIN_CORE_PATH");
+  assert.equal(mine, theirs);
+});
+
+test("disk forms, whole-drive deletes, raw writes and read-only checks are classed as in the admin helper", () => {
+  for (const text of ["format d:/q/y", "Start-Process format.com -ArgumentList 'D: /q /y'", "dd if=/dev/zero of=/dev/sda", "mountvol D: /D", "Remove-BitLockerKeyProtector -MountPoint C: -KeyProtectorId x",
+    "Remove-Item D:\\ -Recurse -Force", "rm -rf /mnt/d", "vssadmin list shadows; vssadmin delete shadows /all"]) assert.equal(detectHardLine(text), "unrecoverable-delete", text);
+  for (const text of ["Remove-Item D:\\repo -Recurse", "vssadmin list shadows", "manage-bde -status", "ruff format D:\\", "dd if=a.img of=b.img"]) {
+    assert.equal(detectHardLine(text), null, text);
+    assert.equal(detectHeldCommandReason(text), "", text);
+  }
+});
+
+test("an unsigned relayed comment never answers a disk command; other prompts are unchanged", () => {
+  const issue = { issueId: "i1", issueIdentifier: "JOSA-1" };
+  const said = new Date(NOW - 60_000).toISOString();
+  const relay = allow => ({ id: "c1", issueId: "i1", authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: said,
+    body: `${MARKER}\nplan: JOSA-1\nallow: ${allow}\nscope: tidy up\nwords: "yes"\nsaid_in: Claude, project x\nsaid_at: ${said}` });
+  const target = command => `cmd:${createHash("sha256").update(command).digest("hex")}`;
+  const ask = command => findCoveringApproval([relay(target(command))], { ...issue, event: { command, choices: ["once", "deny"] }, now: NOW });
+  for (const command of ["Clear-Disk -Number 1 -RemoveData -Confirm:$false", "dd if=/dev/zero of=/dev/sda", "mkfs.ext4 /dev/sdb", "format D: /q", "Remove-Item D:\\ -Recurse"]) {
+    assert.equal(approvalTarget({ command }), null, command);
+    assert.equal(ask(command).ok, false, command);
+  }
+  for (const command of ["git push origin feature/x", "Restart-Service Spooler", "rm -rf ./dist", "tailscale down"]) assert.equal(ask(command).ok, true, command);
+  assert.equal(approvalTarget({ command: "MCP tool 'x' on server 'y' wants to run." }), "y/x");
+});
+
+test("a used hard-line approval is spent on the task once, and a full-length request hash is a normal claim key", async () => {
+  const text = "Clear-Disk -Number 1";
+  const out = withOwnerApprovalLine(text, [comment(signRec({ id: "hard-once", risk: "hard_line", words: "yes, wipe the disk" }))],
+    { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger });
+  assert.ok(out.match);
+  const docs = new Map();
+  const fetchApi = async url => { const key = url.split("/").at(-1); if (docs.has(key)) return { status: 409 }; docs.set(key, 1); return { status: 201, body: { key, latestRevisionNumber: 1 } }; };
+  const claim = match => claimOwnerApprovalOnTask(match, { issueId: ISSUE.id, fetchApi, ledgerPath: ledger });
+  assert.equal((await claim(out.match)).ok, true);
+  assert.equal((await claim(out.match)).reason, "already-used");
+  assert.equal(withOwnerApprovalLine(text, [comment(out.record)], { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger }).reason, "already-used");
+  const long = { claimKey: `rec-1|admin-request:aaaaaaaa:${"0123456789abcdef".repeat(4)}|admin-run` };
+  assert.match(usedDocumentKey(long.claimKey), /^zz-approval-used-[a-p]{40}$/);
+  assert.equal((await claim(long)).ok, true);
+  assert.equal((await claim(long)).ok, false);
+  assert.equal(docs.size, 2);
 });
