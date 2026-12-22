@@ -1445,14 +1445,22 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
     if (req.method === 'GET' && url.pathname === '/api/agents/me') {
       if (req.headers.authorization === 'Bearer own-agent-tok') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ id: 'hermes-cloud' }));
+        return res.end(JSON.stringify({ id: '11111111-1111-4111-8111-111111111111', slug: 'hermes-cloud' }));
+      }
+      if (req.headers.authorization === 'Bearer uuid-only-tok') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333' }));
       }
       if (req.headers.authorization === 'Bearer unlisted-tok') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ id: 'external-unlisted-bot' }));
+        return res.end(JSON.stringify({ id: '22222222-2222-4222-8222-222222222222', slug: 'external-unlisted-bot' }));
       }
       res.writeHead(401, { 'content-type': 'application/json' });
       return res.end('{}');
+    }
+    if (req.method === 'GET' && url.pathname === '/api/agents/33333333-3333-4333-8333-333333333333') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333', name: 'hermes-cloud' }));
     }
     if (req.method === 'GET' && (url.pathname === '/api/me' || url.pathname === '/api/auth/get-session')) {
       res.writeHead(401, { 'content-type': 'application/json' });
@@ -1498,6 +1506,14 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal(forwarded.length, 2);
   assert.ok(!forwarded[1].body.includes('Test Person'));
   assert.ok(!forwarded[1].body.includes('Z9999999'));
+
+  // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
+  const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });
+  assert.equal(okResolved.status, 200);
+  assert.equal(okResolved.headers.get('x-paperclip-patient-masked'), '1');
+  assert.equal(forwarded.length, 3);
+  assert.ok(!forwarded[2].body.includes('Test Person'));
+  assert.ok(!forwarded[2].body.includes('Z9999999'));
 
   // 3. Unlisted verified agent, no token, and forged header are all blocked (422) and never reach upstream.
   const before = forwarded.length;

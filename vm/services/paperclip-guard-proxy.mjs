@@ -548,11 +548,11 @@ export function createGuardProxyServer(userOptions = {}) {
   meCacheSweep.unref();
 
   function toItem8CallerAuth(caller) {
-    if (caller?.role === 'agent' && caller.agentId) {
+    if (caller?.role === 'agent' && (caller.agentSlug || caller.agentId)) {
       return {
         verified: true,
         verificationMethod: 'upstream_agents_me',
-        agentId: caller.agentId,
+        agentId: caller.agentSlug || caller.agentId,
         expiresAt: caller.expiresAt ?? (Date.now() + ME_CACHE_TTL_MS),
       };
     }
@@ -625,7 +625,9 @@ export function createGuardProxyServer(userOptions = {}) {
         if (meRes.statusCode !== 200) {
           const agRes = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', '/api/agents/me', fwd);
           if (agRes.statusCode === 200 && agRes.json?.id) {
-            meRes = { statusCode: 200, json: { actorType: 'agent', agentId: agRes.json.id } };
+            const rawSlug = agRes.json.slug || agRes.json.urlKey || agRes.json.agentSlug || agRes.json.name || null;
+            const agentSlug = typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug.trim().toLowerCase() : null;
+            meRes = { statusCode: 200, json: { actorType: 'agent', agentId: agRes.json.id, agentSlug } };
           }
         }
         if (meRes.statusCode === 200 && meRes.json && typeof meRes.json === 'object') {
@@ -638,7 +640,19 @@ export function createGuardProxyServer(userOptions = {}) {
             // Resolved from the session cookie alone, with a real user id: the only caller the password door accepts.
             if (!auth && cookie && userId) caller.webSession = true;
           } else if (me.actorType === 'agent' || me.agentId) {
-            caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
+            const rawSlug = me.agentSlug || me.slug || me.urlKey || me.name || null;
+            let agentSlug = typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug.trim().toLowerCase() : null;
+            const recordId = me.agentId || me.id || null;
+            if (!agentSlug && recordId) {
+              const recRes = await upstreamRequest(
+                opts.upstreamHost, opts.upstreamPort, 'GET', `/api/agents/${encodeURIComponent(recordId)}`, fwd,
+              ).catch(() => null);
+              if (recRes?.statusCode === 200 && recRes.json && typeof recRes.json === 'object') {
+                const resolved = recRes.json.slug || recRes.json.urlKey || recRes.json.name || null;
+                if (typeof resolved === 'string' && resolved.trim()) agentSlug = resolved.trim().toLowerCase();
+              }
+            }
+            caller = { role: 'agent', agentId: recordId, agentSlug, userId: null };
           } else {
             caller = { role: 'unknown', agentId: null, userId: null };
           }
