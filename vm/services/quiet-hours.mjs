@@ -29,6 +29,7 @@ export const NEVER_HOLD_CATEGORIES = new Set([
   'owner_reply',
   'owner-reply',
   'outage',
+  'dead_man',
   'guard_trip',
   'phi_stop',
   'secret_leak',
