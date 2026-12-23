@@ -20,6 +20,5 @@
     "undo": "Disable-ScheduledTask -TaskName 'Josh leak alarm'",
     "source": "Windows Task Scheduler (daily 13:00 Perth and 15 min after logon), ai-rules tools/leak-alarm/install.ps1 and JOSA-770 pc-leak-alarm-evidence"
   },
-  "checkerOrder": 23,
-  "checkedOn": "2026-12-23"
+  "checkerOrder": 23
 }

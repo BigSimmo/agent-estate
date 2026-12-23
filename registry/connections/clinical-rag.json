@@ -13,6 +13,5 @@
   ],
   "renewOn": "2026-12-24",
   "replacementPath": "issuer",
-  "testCall": "list_library_status",
-  "checkedOn": "2026-12-23"
+  "testCall": "list_library_status"
 }

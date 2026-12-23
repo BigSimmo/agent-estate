@@ -16,6 +16,5 @@
     "undo": "Disable the workflow or revert the schedule line",
     "source": "Dormant until the secrets B16_SEARCH_URL, B16_GATEWAY_TOKEN (gateway bearer key) and B16_LIBRARY_TITLE are added; until then each run reports NOT_CONFIGURED and fails (never a green run without a search)"
   },
-  "checkerOrder": 35,
-  "checkedOn": "2026-12-23"
+  "checkerOrder": 35
 }

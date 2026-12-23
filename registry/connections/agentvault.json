@@ -13,6 +13,5 @@
   ],
   "renewOn": "2026-12-21",
   "replacementPath": "identify",
-  "testCall": "list",
-  "checkedOn": "2026-12-23"
+  "testCall": "list"
 }

@@ -2,6 +2,5 @@
   "name": "live-drift",
   "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
   "host": "GitHub \u00b7 PsychSift",
-  "cadence": "30 18 * * 0 UTC",
-  "checkedOn": "2026-12-23"
+  "cadence": "30 18 * * 0 UTC"
 }

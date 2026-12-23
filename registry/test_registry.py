@@ -167,7 +167,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:
-            if kind in build.OPTIONAL_KINDS or kind in ("mailboxes", "servers", "connections", "projects"):
+            if kind in build.OPTIONAL_KINDS or kind in ("mailboxes", "servers"):
                 continue
             item = build.load_registry()[kind][0]
             self.assertNotIn("checkedOn", item)

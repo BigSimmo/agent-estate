@@ -6,7 +6,7 @@
     "expiring14": 3,
     "expired": 0,
     "retired": 1,
-    "stale": 542
+    "stale": 565
   },
   "items": [
     {
@@ -87,8 +87,8 @@
       "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-23",
-      "stale": false
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "connections:browser-use",
@@ -114,8 +114,8 @@
       "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-23",
-      "stale": false
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "connections:cloudflare",
@@ -177,8 +177,8 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-23",
-      "stale": false
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "connections:estate-heal",
@@ -348,8 +348,8 @@
       "owner": "josh",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-23",
-      "stale": false
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "connections:onepassword",
@@ -402,8 +402,8 @@
       "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-23",
-      "stale": false
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "connections:playwright",

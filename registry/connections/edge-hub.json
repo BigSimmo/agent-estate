@@ -11,6 +11,5 @@
   ],
   "renewOn": "2026-12-31",
   "replacementPath": "issuer",
-  "testCall": "edge_status",
-  "checkedOn": "2026-12-23"
+  "testCall": "edge_status"
 }

@@ -2,6 +2,5 @@
   "name": "Hermes_Cloud_File_Sync_Backups",
   "source": "Windows Task Scheduler, 2026-12-19 AWST",
   "host": "pc",
-  "cadence": "unknown",
-  "checkedOn": "2026-12-23"
+  "cadence": "unknown"
 }
