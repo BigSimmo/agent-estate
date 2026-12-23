@@ -160,8 +160,10 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
     return text
 
 
-def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
-    """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened."""
+def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True) -> bool:
+    """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened.
+
+    `extra` adds this guard's own hospital number and work mail checks (part of the patient filter)."""
     seen: list[Any] = []
     for change in (str, _visible, _opened):
         texts: list[str] = []
@@ -169,7 +171,7 @@ def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
         if (view, texts) in seen:
             continue
         seen.append((view, texts))
-        if blocked(view) or any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts):
+        if blocked(view) or (extra and any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts)):
             return True
         if any(blocked(key) for key in _keys(view)):
             return True
@@ -228,9 +230,20 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         result = check(value)
         return not (isinstance(result, dict) and result.get("blocked") is False and not result.get("degraded"))
 
-    def blocked(value: Any) -> bool:
+    def core_stopped(value: Any) -> bool:
+        # memory_patient_filter off: only the patient rule is lifted. Secrets (outbound_secret_filter, a hard line) and
+        # the rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text.
+        result = check(value)
+        if not isinstance(result, dict) or result.get("degraded"):
+            return True
+        if result.get("blocked") is False:
+            return False
+        reasons = result.get("reasons")
+        return not isinstance(reasons, list) or not reasons or bool(module.has_core_non_patient_reason(reasons))
+
+    def blocked(value: Any, patient: bool = True) -> bool:
         try:
-            return flagged(value, stopped)
+            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False)
         except Exception:
             return True
 
@@ -279,19 +292,19 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
         logger.error("Supermemory guard: %s; nothing will be sent and automatic saving is off", reason)
 
     def saving() -> bool:
-        pf_on = _patient_filter_enabled()
-        return (not pf_on or blocked is not None) and _auto_capture_enabled(Path(filter_path).parent)
+        # The filter must work whatever memory_patient_filter says: with it off the secret check still runs.
+        return blocked is not None and _auto_capture_enabled(Path(filter_path).parent)
 
     def refuse(self, args: tuple, kwargs: dict) -> str:
         if str(getattr(self, "_base_url", "")).rstrip("/") != REAL_URL:
             return reason or "the Supermemory address is not the expected one"
         if not _has_text([args, kwargs]):
             return ""
-        if not _patient_filter_enabled():
-            return ""
         if blocked is None:
             return reason
-        return "the patient filter stopped this text" if blocked([list(args), kwargs]) else ""
+        if _patient_filter_enabled():
+            return "the patient filter stopped this text" if blocked([list(args), kwargs]) else ""
+        return "the secret filter stopped this text" if blocked([list(args), kwargs], patient=False) else ""
 
     add_memory, write_document, search = client.add_memory, client.write_document, client.search_memories
 
@@ -326,7 +339,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     def guarded_config(*args, **kwargs):
         config = load_config(*args, **kwargs)
         dead = str(config.get("base_url") or "").rstrip("/") == DEAD_URL
-        if (blocked is not None or not _patient_filter_enabled()) and dead:
+        if blocked is not None and dead:
             config["base_url"], config["auto_capture"] = REAL_URL, saving()
             return config
         # With no home the loader gives bare defaults, which never hold the dead address: refuse quietly.

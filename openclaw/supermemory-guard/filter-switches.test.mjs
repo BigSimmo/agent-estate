@@ -56,6 +56,9 @@ test('openclaw supermemory-guard hot-reloads memory_auto_capture and memory_pati
     writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: false }));
     await sleep(300);
     assert.equal((await client.addMemory(patient)).saved, patient);
+    // Secrets (outbound_secret_filter, a hard line) and the shared core filter still stop the text.
+    await assert.rejects(() => client.addMemory(['password: ', 'Zebra', '-Quartz', '-8841'].join('')));
+    await assert.rejects(() => client.addMemory(`{"medicare": "${['2', '123', '45670', '1'].join('')}"}`));
 
     // Back ON live
     writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: true }));

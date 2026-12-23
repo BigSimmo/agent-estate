@@ -147,7 +147,8 @@ function mapped(value, change, texts, keys, depth = 0, label = '') {
 }
 
 /** True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened. */
-export function flagged(value, stopped) {
+// `extra` adds this guard's own hospital number and work mail checks (part of the patient filter).
+export function flagged(value, stopped, { extra = true } = {}) {
   const seen = new Set();
   for (const change of [(text) => text, visible, opened]) {
     const texts = [];
@@ -157,7 +158,7 @@ export function flagged(value, stopped) {
     if (seen.has(same)) continue;
     seen.add(same);
     if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
-    if (texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
+    if (extra && texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
   }
   return false;
 }
@@ -194,8 +195,17 @@ export function loadCheck(folder = HERE) {
       const result = check(value);
       return !(result?.blocked === false && !result.degraded);
     };
-    const blocked = (value) => {
-      try { return flagged(value, stopped); } catch { return true; }
+    // memory_patient_filter off: only the patient rule is lifted. Secrets (outbound_secret_filter, a hard line) and the
+    // rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text.
+    const coreStopped = (value) => {
+      const result = check(value);
+      if (!result || typeof result !== 'object' || result.degraded) return true;
+      if (result.blocked === false) return false;
+      const reasons = result.reasons;
+      return !Array.isArray(reasons) || reasons.length === 0 || Boolean(filter.hasCoreNonPatientReason(reasons));
+    };
+    const blocked = (value, { patient = true } = {}) => {
+      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false }); } catch { return true; }
     };
     return { blocked, reason: '' };
   } catch {
@@ -324,8 +334,14 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   const { blocked, reason } = loadCheck(folder);
   if (!blocked) warn(`supermemory guard: ${reason}; nothing will be sent and automatic saving is off`);
   const builtWith = new WeakMap(); // client -> the address it was built with
-  const closed = (client) => (builtWith.get(client) !== REAL_URL ? 'the client was not built with the Supermemory address' : (patientFilterEnabled() && !blocked ? reason : ''));
-  const refuse = (client, args) => closed(client) || (patientFilterEnabled() && blocked && blocked(args) ? 'the patient filter stopped this text' : '');
+  // The filter must work whatever memory_patient_filter says: with it off the secret check still runs.
+  const closed = (client) => (!blocked ? reason : builtWith.get(client) === REAL_URL ? '' : 'the client was not built with the Supermemory address');
+  const refuse = (client, args) => {
+    const why = closed(client);
+    if (why) return why;
+    if (patientFilterEnabled()) return blocked(args) ? 'the patient filter stopped this text' : '';
+    return blocked(args, { patient: false }) ? 'the secret filter stopped this text' : '';
+  };
   const { addMemory, search, getProfile } = proto;
   // Everything else the client can do. Its own debug log would hold the text, so this runs first.
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -404,7 +420,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
     parseConfig: (raw, ...rest) => {
       const armed = raw?.baseUrl === DEAD_URL;
       if (blocked && !armed) warn(`supermemory guard: set the plugin's baseUrl to ${DEAD_URL}; nothing will be sent until then`);
-      const open = (Boolean(blocked) || !patientFilterEnabled()) && armed;
+      const open = Boolean(blocked) && armed;
       // The real address goes in before parsing, so the plugin picks its API version from it and not from the dead one.
       const cfg = parseConfig(open ? { ...raw, baseUrl: REAL_URL } : raw, ...rest);
       return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autoCaptureEnabled(folder), debug: false };

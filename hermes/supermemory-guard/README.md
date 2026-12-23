@@ -14,7 +14,7 @@ Puts the shared patient filter in front of everything the Hermes Supermemory plu
 
 **Updates.** The plugin's own config holds a dead address, `"base_url": "http://127.0.0.1:9"`, which leads nowhere. Only the guard swaps in the real one, and only while the patient filter works. So if a plugin update drops the guard block, everything goes to the dead address and fails: automatic saves, saves an agent asks for, mirrored notes and searches. Memory stops working until the guard is put back with `apply`.
 
-Automatic saving and the mirroring of memory notes (`on_memory_write`) follow `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/opt/data/filter-switches.json`), which only the guard reads, each time. With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns them off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). `memory_patient_filter` (default on) does the same for the patient filter. Turning it off stops a running Hermes at once, retries and shutdown included; turning it on needs a restart. Saves an agent asks for and searches do not need it. Keep the plugin's `auto_capture` `false` in its config.
+Automatic saving and the mirroring of memory notes (`on_memory_write`) follow `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/opt/data/filter-switches.json`), which only the guard reads, each time. With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns them off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). Turning automatic saving off stops a running Hermes at once, retries and shutdown included; turning it on needs a restart. Saves an agent asks for and searches do not need it. `memory_patient_filter` (default on) is read from the same file for the patient filter. Turning it off lifts only the patient rule: secrets and the rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text, and nothing is sent while the filter is missing or broken. Keep the plugin's `auto_capture` `false` in its config.
 
 **What can still send unfiltered:**
 
@@ -28,7 +28,7 @@ Automatic saving and the mirroring of memory notes (`on_memory_write`) follow `m
 
 `<home>` is the Hermes home: the folder holding `supermemory.json` or `supermemory/config.json`. At least one must exist. Run as the user that owns those files.
 
-1. Make a guard folder outside the plugin, for example `/opt/data/patient-filter/`, with `supermemory_guard.py` from here and `patient_filter.py` and `sensitive-patterns.json` from the same ai-rules commit.
+1. Make a guard folder outside the plugin, for example `/opt/data/patient-filter/`, with `supermemory_guard.py` and `filter_switches.py` from here (without `filter_switches.py` the switch file is ignored) and `patient_filter.py` and `sensitive-patterns.json` from the same ai-rules commit.
 2. `python apply.py apply --plugin /opt/data/plugins/supermemory --guard /opt/data/patient-filter --home <home> --backup <new backup folder>`. It backs up the plugin file and each config file, sets the dead address, then adds the guard. It refuses if a config file already names another address.
 3. Restart Hermes when it is idle, then check the log has no `Supermemory guard:` error.
 4. Automatic saving is on by default. To keep it off, set `memory_auto_capture` to `false` in the switch file, or with no switch file write `{"autoCapture": false}` to `autosave.json` in the guard folder, and restart once more.
