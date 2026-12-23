@@ -4,6 +4,7 @@
  "owner": "claude-duet",
  "purpose": "The one skill source, how skills install on each agent and the skill ledger.",
  "maxAgeDays": 30,
+ "checkedOn": "2026-12-23",
  "docs": [
   {
    "repo": "ai-rules",
