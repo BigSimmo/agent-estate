@@ -1,0 +1,252 @@
+{
+  "schema_version": "2.0",
+  "model_status": "calibrated_monotonic_v2",
+  "task_id": 9,
+  "generated_at": "2026-12-23T12:24:06.436924+00:00",
+  "emb_model_used_for_clustering": "BAAI/bge-base-en-v1.5",
+  "feature_names": [
+    "file_count_log",
+    "churn_log",
+    "dir_spread_log",
+    "has_guard_word",
+    "has_rules_file",
+    "has_workflow_or_hook",
+    "has_live_write_hint",
+    "missing_author_agent",
+    "has_merge_after",
+    "is_docs_only"
+  ],
+  "inactive_constant_features": [],
+  "feature_mean": [
+    1.74542,
+    4.65282,
+    1.27952,
+    0.16062,
+    0.06736,
+    0.1658,
+    0.18135,
+    0.62176,
+    0.00518,
+    0.13472
+  ],
+  "feature_std": [
+    1.01614,
+    2.14251,
+    0.66588,
+    0.36718,
+    0.25064,
+    0.3719,
+    0.38531,
+    0.48495,
+    0.07179,
+    0.34142
+  ],
+  "weights": {
+    "file_count_log": 0.0,
+    "churn_log": 0.88891,
+    "dir_spread_log": 0.13415,
+    "has_guard_word": 0.67736,
+    "has_rules_file": 0.0,
+    "has_workflow_or_hook": 0.41208,
+    "has_live_write_hint": 0.28347,
+    "missing_author_agent": 0.0,
+    "has_merge_after": 0.0,
+    "is_docs_only": -0.0409
+  },
+  "bias": -0.37011,
+  "recommended_threshold": 0.55,
+  "monotonic_constraints_enforced": true,
+  "inverted_features": [],
+  "monotonic_sanity_passed": true,
+  "trap_families": {
+    "missing_estop_reread": {
+      "strict_regex_hits": 29,
+      "semantic_high_conf_hits_ge_068": 5,
+      "learned_tokens": [
+        "estop",
+        "merge",
+        "bypass",
+        "independent",
+        "patient",
+        "safety",
+        "rounds",
+        "approval",
+        "enforces",
+        "risk",
+        "path",
+        "paperclip"
+      ]
+    },
+    "report_mode_leaks_write": {
+      "strict_regex_hits": 7,
+      "semantic_high_conf_hits_ge_068": 1,
+      "learned_tokens": [
+        "report",
+        "mode",
+        "test",
+        "josh",
+        "agent",
+        "decision",
+        "while",
+        "keep",
+        "route",
+        "sweep",
+        "aged",
+        "paperclip-freshness"
+      ]
+    },
+    "missing_fresh_reread": {
+      "strict_regex_hits": 4,
+      "semantic_high_conf_hits_ge_068": 5,
+      "learned_tokens": [
+        "read",
+        "fixed",
+        "tests",
+        "write",
+        "fresh",
+        "router",
+        "path",
+        "again",
+        "label",
+        "stage",
+        "policy",
+        "sweep"
+      ]
+    },
+    "fail_open_unreadable": {
+      "strict_regex_hits": 13,
+      "semantic_high_conf_hits_ge_068": 1,
+      "learned_tokens": [
+        "closed",
+        "fail",
+        "fails",
+        "passes",
+        "fail-closed",
+        "rather",
+        "clean",
+        "fetch",
+        "failing",
+        "independent",
+        "test",
+        "required"
+      ]
+    },
+    "touches_deferred_or_unavailable": {
+      "strict_regex_hits": 2,
+      "semantic_high_conf_hits_ge_068": 0,
+      "learned_tokens": [
+        "request"
+      ]
+    },
+    "review_changes_prose_hold": {
+      "strict_regex_hits": 70,
+      "semantic_high_conf_hits_ge_068": 79,
+      "learned_tokens": [
+        "approval",
+        "merge",
+        "independent",
+        "tests",
+        "safety",
+        "pass",
+        "path",
+        "approve",
+        "exact",
+        "josh",
+        "fixed",
+        "paperclip"
+      ]
+    },
+    "manifest_drift": {
+      "strict_regex_hits": 1,
+      "semantic_high_conf_hits_ge_068": 8,
+      "learned_tokens": [
+        "json",
+        "pass",
+        "match",
+        "origin/main",
+        "diff-against",
+        "self-review",
+        "changed-files",
+        "errors",
+        "antigravity",
+        "verified",
+        "estate_ledger",
+        "entries"
+      ]
+    },
+    "shared_checkout_branch_hazard": {
+      "strict_regex_hits": 3,
+      "semantic_high_conf_hits_ge_068": 1,
+      "learned_tokens": [
+        "coverage",
+        "unconditionally",
+        "pushes",
+        "githooks/pre-push",
+        "fixed",
+        "scripts/git-hooks",
+        "delete",
+        "remote",
+        "branch",
+        "rewind",
+        "fast-forward",
+        "cases"
+      ]
+    },
+    "merge_after_ordering": {
+      "strict_regex_hits": 1,
+      "semantic_high_conf_hits_ge_068": 5,
+      "learned_tokens": [
+        "passed",
+        "longer",
+        "updatable",
+        "dependencies",
+        "needed",
+        "looks",
+        "another",
+        "failed",
+        "branch",
+        "list",
+        "node",
+        "clean"
+      ]
+    },
+    "missing_author_or_reviewer_meta": {
+      "strict_regex_hits": 124,
+      "semantic_high_conf_hits_ge_068": 20,
+      "learned_tokens": [
+        "approve",
+        "independent",
+        "tests",
+        "test",
+        "pass",
+        "merge",
+        "passed",
+        "josh",
+        "approval",
+        "agent",
+        "path",
+        "main"
+      ]
+    },
+    "bundled_multi_concern": {
+      "strict_regex_hits": 0,
+      "semantic_high_conf_hits_ge_068": 4,
+      "learned_tokens": [
+        "guard-review",
+        "owner",
+        "because",
+        "expected",
+        "independent",
+        "nothing",
+        "fault",
+        "outside",
+        "approval",
+        "override",
+        "merged",
+        "version"
+      ]
+    }
+  },
+  "kbp_row_count_seen": 31,
+  "cli_note": "Offline CLI pre_pr_check.py remains deferred to Claude/Codex per coordinator #12."
+}
