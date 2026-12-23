@@ -285,7 +285,15 @@ test("Item 8: every Paperclip agent in the registry is on both own-agent allowli
     .filter((agent) => agent.paperclipId)
     .map((agent) => agent.name.toLowerCase());
   assert.ok(roster.includes("claude-cli"));
+  // Summarizer runs on the PC (live change of 24 Dec 2026 01:02 Perth) but is paused pending Josh's review,
+  // so it is deliberately NOT an own agent: its Paperclip calls keep the stricter outside-caller filtering.
+  const notYetTrusted = new Set(["summarizer"]);
+  for (const slug of notYetTrusted) {
+    assert.ok(!OWN_AGENT_ALLOWLIST.includes(slug), `${slug} must stay off the PC list until Josh approves`);
+    assert.ok(!vm.OWN_AGENT_ALLOWLIST.includes(slug), `${slug} must stay off the VM list until Josh approves`);
+  }
   for (const slug of new Set([...roster, ...PC_AGENT_SLUGS])) {
+    if (notYetTrusted.has(slug)) continue;
     assert.ok(OWN_AGENT_ALLOWLIST.includes(slug), `${slug} missing from the PC list`);
     assert.ok(vm.OWN_AGENT_ALLOWLIST.includes(slug), `${slug} missing from the VM list`);
   }
