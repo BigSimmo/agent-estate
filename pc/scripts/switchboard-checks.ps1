@@ -116,7 +116,7 @@ if ($CheckAction -in 'Pair','RestorePair','TrialStart','TrialStop') {
     $pairPins=@{
         'switchboard-pair-check.ps1'='1ED16208A9B35A5AED65FB383F5CF00A3933BCAF3AB504308F0CDE155F372F8E'
         'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
-        'switchboard-trial-tasks.ps1'='FCDDD4FFFBBDFADBEA140B2814FC02C181D98610EA57B0582FD8E47E99B87491'
+        'switchboard-trial-tasks.ps1'='D1DAD0EDA9981A85F804459D4C12D3704260D44EDB268E28EBD22EC122AFE898'
     }
     $pins += $pairPins
 }

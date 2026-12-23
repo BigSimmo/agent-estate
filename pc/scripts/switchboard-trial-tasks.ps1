@@ -82,20 +82,9 @@ function Get-OwnedTrialTask($Plan,[string[]]$Ids) {
 function Disable-TrialNamedTasks {
     $failures=0
     $coreNames = @($TrialNames[2],$TrialNames[1],$TrialNames[0])
-    $optionalNames = if ($AllTrialNames -and $AllTrialNames.Count -gt 3) { @($AllTrialNames[3..($AllTrialNames.Count - 1)]) } else { @() }
-    $targets = @()
-    foreach ($name in $coreNames) { $targets += @{ Name=$name; Required=$true } }
-    foreach ($name in $optionalNames) { $targets += @{ Name=$name; Required=$false } }
-    $existing = $null
-    try { $existing = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop) } catch { $failures++; $existing = @() }
-    foreach ($entry in $targets) {
-        $name = $entry.Name
+    foreach ($name in $coreNames) {
         try {
-            $task = $existing | Where-Object { $_.TaskName -ceq $name } | Select-Object -First 1
-            if (!$task) {
-                if ($entry.Required) { throw 'Required trial task not found' }
-                continue
-            }
+            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
             $active=$task.State -in 'Running','Queued'
             Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
             $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
@@ -108,6 +97,25 @@ function Disable-TrialNamedTasks {
             }
             if ($state -ne 'Disabled') { throw 'Unverified task disable' }
         } catch { $failures++ }
+    }
+    $allVar = Get-Variable -Name AllTrialNames -ErrorAction SilentlyContinue
+    if ($allVar -and $allVar.Value -and $allVar.Value.Count -gt 3 -and $allVar.Value[0] -ceq $TrialNames[0]) {
+        foreach ($name in @($allVar.Value[3..($allVar.Value.Count - 1)])) {
+            try {
+                $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue
+                if (!$task) { continue }
+                $active=$task.State -in 'Running','Queued'
+                Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
+                $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+                if ($active -or $task.State -in 'Running','Queued') { Stop-ScheduledTask -InputObject $task -ErrorAction Stop }
+                foreach ($wait in 1..20) {
+                    $state=(Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop).State
+                    if ($state -eq 'Disabled') { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                if ($state -ne 'Disabled') { throw 'Unverified task disable' }
+            } catch { $failures++ }
+        }
     }
     if ($failures) { throw 'Trial rollback not verified' }
 }
