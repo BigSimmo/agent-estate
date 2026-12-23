@@ -118,7 +118,7 @@ def claude_jobs(rows):
             raise ValueError(f"Claude task {row.get('id')!r} is incomplete")
         if row.get("lastResult", "unknown") not in RESULTS:
             raise ValueError(f"Claude task {row['id']}: lastResult must be one of {sorted(RESULTS)}")
-        jobs.append({"id": f"claude-task-{row['id'].lower()}", "name": row["name"], "cron": [row["cron"]], "enabled": row["enabled"],
+        jobs.append({"id": f"claude-routine-{row['id'].lower()}", "name": row["name"], "cron": [row["cron"]], "enabled": row["enabled"],
                      "createdAt": row.get("createdAt"), "lastRunAt": row.get("lastRunAt"), "lastResult": row.get("lastResult", "unknown")})
     if not jobs or len({job["id"] for job in jobs}) != len(jobs):
         raise ValueError("Claude task list is empty or repeats an id")
@@ -126,11 +126,11 @@ def claude_jobs(rows):
 
 
 def claude_registered(root=ROOT):
-    """Listed Claude tasks, by record name or, for a monitored job, by its `claude-task-` alias."""
+    """Listed Claude tasks, by record name or, for a monitored job, by its `claude-routine-` alias."""
     labels = set()
     for file in (root / "automations").glob("*.json"):
         labels |= {file.stem, *json.loads(file.read_text(encoding="utf-8")).get("checker", {}).get("aliases", [])}
-    return {label.lower() for label in labels if label.startswith("claude-task-")}
+    return {label.lower() for label in labels if label.startswith("claude-routine-")}
 
 
 def payload(github, claude, not_read, now, claude_keys):
