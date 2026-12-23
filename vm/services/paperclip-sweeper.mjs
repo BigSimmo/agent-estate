@@ -1043,7 +1043,7 @@ export function closeRequestAgentIds(options = {}, env = process.env) {
 
 // The newest close request from an allowed author (board user, or a listed agent), or null.
 // Returns { status: 'done'|'cancelled', commentId, createdAt } unless the newest request is `keep`.
-export function latestCloseRequest(comments, allowedAgents = new Set()) {
+function latestCloseRequestEntry(comments, allowedAgents = new Set()) {
   const list = Array.isArray(comments) ? comments : Array.isArray(comments?.comments) ? comments.comments : [];
   let newest = null;
   let consumedMs = -Infinity;
@@ -1066,10 +1066,16 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
     if (!m) continue;
     const ms = Date.parse(c.createdAt);
     if (!Number.isFinite(ms)) continue;
-    if (!newest || ms > newest.ms) newest = { ms, word: m[1].toLowerCase(), commentId: c.id ?? null, createdAt: c.createdAt };
+    if (!newest || ms > newest.ms) newest = { ms, word: m[1].toLowerCase(), commentId: c.id ?? null, createdAt: c.createdAt, board };
   }
   if (!newest || newest.word === 'keep' || newest.ms <= consumedMs) return null;
-  return { status: newest.word === 'done' ? 'done' : 'cancelled', commentId: newest.commentId, createdAt: newest.createdAt };
+  return { status: newest.word === 'done' ? 'done' : 'cancelled', commentId: newest.commentId, createdAt: newest.createdAt, board: newest.board };
+}
+
+export function latestCloseRequest(comments, allowedAgents = new Set()) {
+  const entry = latestCloseRequestEntry(comments, allowedAgents);
+  if (!entry) return null;
+  return { status: entry.status, commentId: entry.commentId, createdAt: entry.createdAt };
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
@@ -1104,7 +1110,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
         if (latestCloseRequest(res.json, allowedAgents)) held(issue, 'comments_incomplete');
         continue;
       }
-      const request = latestCloseRequest(rows, allowedAgents);
+      const request = latestCloseRequestEntry(rows, allowedAgents);
       if (!request) continue;
       cr.requested.push({ issueId: issue.id, status: request.status });
       if (trackingOnly(issue)) { held(issue, 'tracking_only'); continue; }
@@ -1120,8 +1126,13 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
       if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
       attempted += 1;
-      const note = redactForStoreSend(`Closed as ${request.status} by the sweeper on a close request ` +
-        `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`);
+      const baseNote = `Closed as ${request.status} by the sweeper on a close request ` +
+        `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`;
+      const safeCommentId = String(request.commentId ?? 'unknown').replace(/\s+/g, '_') || 'unknown';
+      const proofLine = request.status === 'done' && request.board
+        ? `\n\n[PROOF] command=paperclip-sweeper-close-request comment=${safeCommentId} verified_at=${new Date(nowMs).toISOString()}`
+        : '';
+      const note = redactForStoreSend(baseNote + proofLine);
       const estopNow = () => readEstop(estopFile).active;
       const patch = () => call('PATCH', route, { status: request.status, comment: note }).catch(() => null);
       let result = await patch();
