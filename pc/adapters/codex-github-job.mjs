@@ -7,7 +7,9 @@
 // Everything in a job's checkout can be written by the job, so nothing in it is trusted here:
 //  - the Git folder comes from this module's own record, never from the checkout's .git file;
 //  - git and gh are run by absolute path, never found in the checkout;
-//  - repository hooks run inside the Codex sandbox, and a failing or removed hook stops the commit or push;
+//  - repository hooks run inside the Codex sandbox, and a failing, removed or locally changed hook stops the commit or push;
+//  - staged content passes the secret and patient filter, and high-risk paths (workflows, hooks, guard files) are refused;
+//  - comments and pull request text cannot carry review, approval or risk markers, and go only to the job's own pull request;
 //  - no operation here writes files into the checkout after it is created.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -23,9 +25,47 @@ const REPO_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
 const GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "submodule.recurse=false"];
 const READ_AREAS = "pulls|issues|commits|compare|contents|branches|git|actions/runs|actions/jobs|check-runs|check-suites|statuses|releases|tags|labels";
 const READ_RE = new RegExp(`^repos/${OWNER}/[A-Za-z0-9._-]+(?:/(?:${READ_AREAS})(?:/[A-Za-z0-9._~%@:+,/-]*)?)?(?:\\?[A-Za-z0-9._~%@:+,=&/-]*)?$`, "i");
+// Lines the review gates read as verdicts or approvals (see tools/guard-review). A job may not write any of them,
+// anywhere in a comment, title or description, because everything it posts goes out under the trusted login.
+const MARKERS = [
+  /REVIEW(?:ER)?\s*:/i, /OWNER[\s_-]*OVERRIDE/i, /JOSH[\s_-]*WORDS/i, /MUST[\s_-]*FIX[\s_-]*CLOSED/i, /SELF[\s_-]*REVIEW/i,
+  /AUTHOR[\s_-]*AGENT\s*:/i, /^[\s>*_`#+-]*RISK\s*:/im, /\bREQUEST[\s_-]*CHANGES\b/i,
+];
+// Always refused in a commit, whatever the repository's own list says. The repository's guard-review list is added to it.
+const BASE_RISK = { prefixes: [".github/workflows/", ".githooks/", ".husky/"], basenames: ["agents.md", "claude.md", "gemini.md", "codeowners"] };
+const RISK_CONFIGS = ["tools/guard-review/guard-review.config.json", "scripts/guard-review/guard-review.config.json"];
 const ACCEPT = { json: "application/vnd.github+json", diff: "application/vnd.github.diff", raw: "application/vnd.github.raw+json" };
 
 export class Refused extends Error {}
+
+/** The review or approval marker a text carries, after removing invisible characters and width tricks, or "". */
+export function reviewMarker(text) {
+  const plain = String(text ?? "").normalize("NFKC").replace(/[\p{Cf}\u00a0]/gu, (c) => (c === "\u00a0" ? " " : ""));
+  return MARKERS.find((re) => re.test(plain))?.source || "";
+}
+
+const tokensOf = (low) => low.replace(/_/g, "-").split(/[/.-]+/).filter(Boolean);
+const hasPhrase = (tokens, phrase) => {
+  const want = tokensOf(phrase.toLowerCase());
+  return want.length > 0 && tokens.some((_, i) => want.every((w, j) => tokens[i + j] === w));
+};
+/** Paths a job may not commit: the built-in list plus a guard-review config (same whole-token matching as guard-review). */
+export function riskyPaths(files, config = {}) {
+  const list = (key) => [...(BASE_RISK[key] || []), ...(Array.isArray(config[key]) ? config[key] : [])].map((v) => String(v).toLowerCase());
+  const prefixes = [...list("prefixes"), ...list("topPrefixes")];
+  const exact = new Set([...list("paths"), ...list("topPaths")]);
+  const basenames = new Set(list("basenames"));
+  const words = [...list("words"), ...list("topWords"), ...list("topCodeWords")];
+  const segments = new Set(list("topSegments"));
+  return files.filter((file) => {
+    const low = String(file).toLowerCase();
+    const base = low.split("/").pop();
+    const tokens = tokensOf(low);
+    return exact.has(low) || basenames.has(base) || prefixes.some((p) => low.startsWith(p))
+      || words.some((w) => hasPhrase(tokens, w)) || tokens.some((t) => segments.has(t))
+      || (config.phiBasenameWord === true && /(^|[^a-z])phi([^a-z]|$)/.test(base));
+  });
+}
 
 const inside = (child, parent) => {
   const rel = path.relative(parent, child);
@@ -131,7 +171,9 @@ export function openJobRepo({ root, key, repo, git, project = "", remoteBase = `
   const defaultBranch = fetchAll(git, cache);
   const branch = `${BRANCH_PREFIX}${key}`;
   const dir = path.join(root, "jobs", key, repo);
-  const base = [...GIT_SAFE, "--git-dir", cache];
+  // No hooks while the helper itself checks out files: a relative core.hooksPath in global settings would otherwise
+  // run the checkout's own post-checkout hook outside the sandbox.
+  const base = [...GIT_SAFE, "-c", `core.hooksPath=${path.join(cache, "no-hooks")}`, "--git-dir", cache];
   if (!existsSync(dir)) {
     mkdirSync(path.dirname(dir), { recursive: true });
     const has = (ref) => run(git, [...base, "show-ref", "--verify", "--quiet", ref], { ok: [0, 1] }).status === 0;
@@ -175,6 +217,44 @@ export function createGithubJob(job, { frozen, sensitive }) {
   const gh = (args, body) => run(job.gh, ["api", ...args, ...(body ? ["--input", "-"] : [])], {
     cwd: job.root, input: body ? JSON.stringify(body) : undefined,
   }).stdout;
+  const noMarkers = (...texts) => {
+    for (const text of texts) {
+      if (reviewMarker(text)) throw new Refused("Text refused: a job cannot post review, approval, override or risk lines. Reword it without them.");
+    }
+  };
+  // The repository's own guard-review list, from its default branch on GitHub, never from the checkout.
+  const riskConfig = (r) => {
+    for (const file of RISK_CONFIGS) {
+      const got = gitIn(r, ["cat-file", "blob", `refs/remotes/origin/${r.defaultBranch}:${file}`], { ok: [0, 128] });
+      if (got.status !== 0) continue;
+      try { return JSON.parse(got.stdout); } catch { throw new Refused(`The repository's ${file} could not be read, so nothing is committed.`); }
+    }
+    return {};
+  };
+  const checkStaged = (r) => {
+    const names = gitIn(r, ["diff", "--cached", "--name-only", "--no-renames", "-z"]).stdout.split("\0").filter(Boolean);
+    const risky = riskyPaths(names, riskConfig(r));
+    if (risky.length) throw new Refused(`A job cannot commit high-risk files (workflows, hooks, guard, patient-filter or secret files): ${risky.join(", ")}`);
+    const patch = gitIn(r, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--no-color", "-U0"]).stdout;
+    const added = [];
+    let inHunk = false;
+    for (const line of patch.split("\n")) {
+      if (line.startsWith("diff --git ")) inHunk = false;
+      else if (line.startsWith("@@")) inHunk = true;
+      else if (inHunk && line.startsWith("+")) added.push(line.slice(1));
+    }
+    for (const text of [names.join("\n"), added.join("\n")]) {
+      const check = sensitive(text);
+      if (check?.blocked !== false) throw new Refused(`A staged change is blocked by the secret and patient filter (${check?.reason || "unknown"}).`);
+    }
+  };
+  const ownPull = (r, n) => {
+    const pull = JSON.parse(gh(["--method", "GET", `${api(r)}/pulls/${number(n)}`]));
+    if (pull.head?.ref !== r.branch || pull.head?.repo?.full_name?.toLowerCase() !== `${OWNER}/${r.repo}`.toLowerCase()) {
+      throw new Refused("That pull request is not from this job's branch.");
+    }
+    return pull;
+  };
   const beforeWrite = (...texts) => {
     const stop = frozen();
     if (stop?.frozen !== false) throw new Refused(`Emergency stop is on or could not be checked (${stop?.reason || "unknown"}).`);
@@ -196,12 +276,30 @@ export function createGithubJob(job, { frozen, sensitive }) {
 
   function hook(r, name, args = [], stdin = "") {
     for (const { dir, needed } of r.hooks) {
-      const present = existsSync(path.resolve(r.dir, dir, name));
-      const shipped = !path.isAbsolute(dir)
-        && gitIn(r, ["cat-file", "-e", `refs/remotes/origin/${r.defaultBranch}:${dir}/${name}`], { ok: [0, 1, 128] }).status === 0;
+      const file = path.resolve(r.dir, dir, name);
+      const present = existsSync(file);
+      const spec = `refs/remotes/origin/${r.defaultBranch}:${dir}/${name}`;
+      const shipped = !path.isAbsolute(dir) && gitIn(r, ["cat-file", "-e", spec], { ok: [0, 1, 128] }).status === 0;
       if (!present && (shipped || needed.includes(name))) throw new Refused(`The repository's ${name} check is missing from the checkout.`);
-      if (present) runHook(r, dir, name, args, stdin); // Git reports a hook it would skip (not executable) as an error here.
+      if (!present) continue;
+      // A hook inside the checkout can be rewritten by the job, so it must be the default branch's copy, byte for byte.
+      if (!path.isAbsolute(dir) && !sameAsDefault(r, file, spec, shipped)) {
+        throw new Refused(`The repository's ${name} check differs from ${r.defaultBranch}. Restore it; a job cannot change its checks.`);
+      }
+      runHook(r, dir, name, args, stdin); // Git reports a hook it would skip (not executable) as an error here.
     }
+  }
+
+  function sameAsDefault(r, file, spec, shipped) {
+    if (!shipped) return false;
+    const stat = lstatSync(file);
+    if (!stat.isFile()) return false;
+    const lf = (b) => b.toString("latin1").replace(/\r\n/g, "\n");
+    const want = spawnSync(job.git, [...GIT_SAFE, "--git-dir", r.gitDir, "cat-file", "blob", spec], { env: cleanEnv(), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+    if (want.status !== 0 || lf(want.stdout) !== lf(readFileSync(file))) return false;
+    if (process.platform === "win32") return true;
+    const mode = /^(\d{6}) /.exec(gitIn(r, ["ls-tree", `refs/remotes/origin/${r.defaultBranch}`, "--", spec.slice(spec.indexOf(":") + 1)]).stdout)?.[1];
+    return mode === (stat.mode & 0o111 ? "100755" : "100644");
   }
 
   function runHook(r, hooks, name, args, stdin) {
@@ -230,7 +328,10 @@ export function createGithubJob(job, { frozen, sensitive }) {
     }
     const full = path.join(r.dir, rel);
     const stat = lstatSync(full, { throwIfNoEntry: false });
-    if (stat && !stat.isFile() && !stat.isSymbolicLink()) throw new Refused(`Name files, not folders: ${rel}`);
+    if (stat?.isSymbolicLink()) throw new Refused(`Path is a link: ${rel}`);
+    if (stat && !stat.isFile()) throw new Refused(`Name files, not folders: ${rel}`);
+    // A Windows junction or other reparse point can pass the checks above; the resolved path must be the named one.
+    if (stat && path.relative(realpathSync(full), full) !== "") throw new Refused(`Path goes through a link: ${rel}`);
     return rel;
   }
 
@@ -264,6 +365,7 @@ export function createGithubJob(job, { frozen, sensitive }) {
       try {
         gitIn(r, ["--literal-pathspecs", "add", "-A", "--", ...names]);
         if (gitIn(r, ["diff", "--cached", "--quiet", "--no-ext-diff"], { ok: [0, 1] }).status === 0) throw new Refused("Those files have no changes to commit.");
+        checkStaged(r);
         writeFileSync(messageFile, `${text}\n`);
         hook(r, "pre-commit");
         hook(r, "commit-msg", [messageFile]);
@@ -295,6 +397,7 @@ export function createGithubJob(job, { frozen, sensitive }) {
     open_pull_request({ repo, title, body, draft = false } = {}) {
       worker();
       const r = pick(repo);
+      noMarkers(title, body);
       beforeWrite(title, body);
       onOwnBranch(r);
       return brief(gh(["--method", "POST", `${api(r)}/pulls`], {
@@ -304,22 +407,21 @@ export function createGithubJob(job, { frozen, sensitive }) {
     update_pull_request({ repo, number: n, title, body } = {}) {
       worker();
       const r = pick(repo);
+      noMarkers(title, body);
       beforeWrite(title, body);
       const at = `${api(r)}/pulls/${number(n)}`;
-      const pull = JSON.parse(gh(["--method", "GET", at]));
-      if (pull.head?.ref !== r.branch || pull.head?.repo?.full_name?.toLowerCase() !== `${OWNER}/${r.repo}`.toLowerCase()) {
-        throw new Refused("That pull request is not from this job's branch.");
-      }
+      ownPull(r, n);
       return brief(gh(["--method", "PATCH", at], {
         ...(title === undefined ? {} : { title: String(title) }), ...(body === undefined ? {} : { body: String(body) }),
       }));
     },
     comment({ repo, number: n, body } = {}) {
-      const name = String(repo || "").toLowerCase().replace(/^bigsimmo\//, "");
-      if (!REPO_RE.test(name)) throw new Refused("Name the BigSimmo repository to comment in.");
+      const r = pick(repo);
       if (!String(body || "").trim()) throw new Refused("The comment is empty.");
+      noMarkers(body);
       beforeWrite(body);
-      const made = JSON.parse(gh(["--method", "POST", `repos/${OWNER}/${name}/issues/${number(n)}/comments`], { body: String(body) }));
+      ownPull(r, n); // Only this job's own pull request: never a review or note on someone else's work.
+      const made = JSON.parse(gh(["--method", "POST", `${api(r)}/issues/${number(n)}/comments`], { body: String(body) }));
       return `Commented: ${made.html_url}`;
     },
     github_read({ path: at, format = "json" } = {}) {
@@ -329,6 +431,8 @@ export function createGithubJob(job, { frozen, sensitive }) {
       if (!READ_RE.test(target) || plain.split(/[/?&=]/).includes("..") || !Object.hasOwn(ACCEPT, format)) {
         throw new Refused(`Only reads under repos/${OWNER}/<repository>/ are available.`);
       }
+      const named = /^repos\/[^/]+\/([^/?]+)/i.exec(target)[1].toLowerCase();
+      if (!repos.has(named)) throw new Refused(`This job can only read: ${[...repos.keys()].join(", ") || "no repository"}.`);
       const out = gh(["--method", "GET", "-H", `Accept: ${ACCEPT[format]}`, target]);
       return out.length > MAX_OUTPUT ? `${out.slice(0, MAX_OUTPUT)}\n[cut at ${MAX_OUTPUT} of ${out.length} characters; ask for a smaller page]` : out;
     },
