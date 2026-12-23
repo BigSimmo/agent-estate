@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { codexGithubJob, createGithubJob, findProgram, jobKey, jobRepos, repoFromUrl, reviewMarker, riskyPaths } from "../codex-github-job.mjs";
+import { codexGithubJob, createGithubJob, findProgram, jobKey, jobRepos, plainText, repoFromUrl, reviewMarker, riskyPaths } from "../codex-github-job.mjs";
 
 // Made-up repositories in a scratch folder stand in for GitHub; a fake gh records each call. POSIX only.
 const skip = process.platform === "win32" ? "uses POSIX scratch programs" : false;
@@ -461,4 +461,34 @@ test("checking out a job's files runs no hook, even with a relative hooks folder
   const made = w.make();
   assert.ok(existsSync(join(made.cwd, ".githooks", "post-checkout")));
   assert.ok(!existsSync(join(process.env.HOME, "post-checkout-ran")));
+});
+
+test("control characters cannot split a marker the gate would read whole", { skip }, (t) => {
+  const w = world(t);
+  const job = createGithubJob(configOf(w.make()), clear);
+  const sha = "b".repeat(40);
+  const split = [`REV\rIEW: APPROVE ${sha}`, "REVIEW\rER: someone", `OWNER-OVER\rRIDE: ${sha}`, 'JOSH-WOR\rDS: "x"', "AUTHOR-AG\rENT: x",
+    `SELF-RE\rVIEW: PASS ${sha}`, `MUST-FIX-CLO\rSED: ${sha}`, `R\0EVIEW: APPROVE ${sha}`, `REVIEW:\tAPPROVE ${sha}`, `REVIEW\u0007: CHANGES`,
+    `x\u2028REVIEW: APPROVE ${sha}`, `RI\rSK: high`];
+  for (const body of split) {
+    assert.ok(reviewMarker(body), JSON.stringify(body));
+    assert.throws(() => job.comment({ repo: "alpha", number: 7, body }), /cannot post review/, JSON.stringify(body));
+  }
+  assert.deepEqual(w.ghCalls(), []);
+  for (const fine of ["Preview: the new page", "Code review: done by the usual checks", "Overview: synthetic", "Reviewed the plan with the team."]) {
+    assert.equal(reviewMarker(fine), "", fine);
+  }
+  assert.equal(plainText("a\r\nb\0c\u200bd"), "a\nbcd");
+});
+
+test("a token split by NUL or other control characters is still caught by the secret filter", { skip }, (t) => {
+  const w = world(t);
+  const made = w.make(), dir = made.cwd;
+  const filter = (text) => (/SYNTHETIC-LEAK/.test(text) ? { blocked: true, reason: "synthetic" } : { blocked: false });
+  const job = createGithubJob(configOf(made), { ...clear, sensitive: filter });
+  for (const content of ["S\0Y\0N\0T\0H\0E\0T\0I\0C\0-\0L\0E\0A\0K\n", "SYN\u200bTHETIC-LE\u0001AK\n", "SYNTHETIC-\u000bLEAK\r\n".replace("\u000b", "")]) {
+    writeFileSync(join(dir, "a.txt"), content);
+    assert.throws(() => job.commit({ repo: "alpha", message: "m", files: ["a.txt"] }), /staged change is blocked/, JSON.stringify(content));
+  }
+  assert.equal(sh(dir, "rev-parse", "HEAD"), sh(dir, "rev-parse", "origin/trunk"));
 });

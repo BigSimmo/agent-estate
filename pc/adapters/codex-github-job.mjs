@@ -28,8 +28,9 @@ const READ_RE = new RegExp(`^repos/${OWNER}/[A-Za-z0-9._-]+(?:/(?:${READ_AREAS})
 // Lines the review gates read as verdicts or approvals (see tools/guard-review). A job may not write any of them,
 // anywhere in a comment, title or description, because everything it posts goes out under the trusted login.
 const MARKERS = [
-  /REVIEW(?:ER)?\s*:/i, /OWNER[\s_-]*OVERRIDE/i, /JOSH[\s_-]*WORDS/i, /MUST[\s_-]*FIX[\s_-]*CLOSED/i, /SELF[\s_-]*REVIEW/i,
-  /AUTHOR[\s_-]*AGENT\s*:/i, /^[\s>*_`#+-]*RISK\s*:/im, /\bREQUEST[\s_-]*CHANGES\b/i,
+  /^[\s>*_`#+-]*REVIEW(?:ER)?\s*:/im, /\bREVIEW(?:ER)?\s*:\s*(?:APPROVE|CHANGES|REQUEST|REJECT)/i,
+  /\bOWNER[\s_-]*OVERRIDE\b/i, /\bJOSH[\s_-]*WORDS\b/i, /\bMUST[\s_-]*FIX[\s_-]*CLOSED\b/i, /\bSELF[\s_-]*REVIEW\b/i,
+  /\bAUTHOR[\s_-]*AGENT\s*:/i, /^[\s>*_`#+-]*RISK\s*:/im, /\bREQUEST[\s_-]*CHANGES\b/i,
 ];
 // Always refused in a commit, whatever the repository's own list says. The repository's guard-review list is added to it.
 const BASE_RISK = { prefixes: [".github/workflows/", ".githooks/", ".husky/"], basenames: ["agents.md", "claude.md", "gemini.md", "codeowners"] };
@@ -38,9 +39,19 @@ const ACCEPT = { json: "application/vnd.github+json", diff: "application/vnd.git
 
 export class Refused extends Error {}
 
-/** The review or approval marker a text carries, after removing invisible characters and width tricks, or "". */
+/**
+ * Text as a reader (or the review gate, which drops \r) sees it: width tricks folded, tabs and other spaces made plain
+ * spaces, line and paragraph separators made newlines, and every other control or format character (\r, NUL,
+ * zero-width) removed, so "REV\rIEW:" or a NUL-interleaved token reads as one word.
+ */
+export function plainText(text) {
+  return String(text ?? "").normalize("NFKC")
+    .replace(/[\u2028\u2029\u0085]/g, "\n").replace(/[\t\v\f\p{Zs}]/gu, " ").replace(/(?!\n)[\p{Cc}\p{Cf}]/gu, "");
+}
+
+/** The review or approval marker a text carries, after plainText, or "". */
 export function reviewMarker(text) {
-  const plain = String(text ?? "").normalize("NFKC").replace(/[\p{Cf}\u00a0]/gu, (c) => (c === "\u00a0" ? " " : ""));
+  const plain = plainText(text);
   return MARKERS.find((re) => re.test(plain))?.source || "";
 }
 
@@ -243,7 +254,7 @@ export function createGithubJob(job, { frozen, sensitive }) {
       else if (line.startsWith("@@")) inHunk = true;
       else if (inHunk && line.startsWith("+")) added.push(line.slice(1));
     }
-    for (const text of [names.join("\n"), added.join("\n")]) {
+    for (const text of [names.join("\n"), added.join("\n"), plainText(names.join("\n")), plainText(added.join("\n"))]) {
       const check = sensitive(text);
       if (check?.blocked !== false) throw new Refused(`A staged change is blocked by the secret and patient filter (${check?.reason || "unknown"}).`);
     }
