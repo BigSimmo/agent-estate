@@ -11,8 +11,21 @@ const sources = [
     private: true,
     // Set retired: true after the JOSA-1048 cutover is verified.
   },
-  { name: 'hermes-r2', check: 'r2', bucket: 'paperclip-backups', prefix: 'hermes/', maxAgeHours: 36 },
+  { name: 'hermes-r2', check: 'r2', bucket: 'paperclip-backups', prefix: 'hermes/', maxAgeHours: 26 },
 ];
+
+// A proof run may tighten the R2 age limit to make its alert fire.
+export function proofSources(value, config = sources) {
+  if (!value) return config;
+  const hours = Number(value);
+  if (!(hours > 0 && Number.isFinite(hours))) throw new Error('max_age_hours must be a positive number');
+  // Never loosen it: the checker trusts the newest run, so a looser one would hide an old backup.
+  return config.map(source => source.check === 'r2' ? { ...source, maxAgeHours: Math.min(hours, source.maxAgeHours) } : source);
+}
+
+// Read by the automation checker. The verdict survives a later issue-write error.
+export const verdictNotes = results => results.map(result =>
+  `::notice title=backup-verdict::${result.source} ${result.verdict ?? result.status} newest=${result.newestAt ?? 'none'}`);
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const hmac = (key, value) => createHmac('sha256', key).update(value).digest();
@@ -203,6 +216,7 @@ export async function monitorBackups({
           result.ageHours = (now - date) / 3_600_000;
           result.status = result.ageHours > result.maxAgeHours ? 'stale' : 'fresh';
         }
+        result.verdict = result.status;
       }
       if (!issueRepo || !issueToken) throw new Error('Missing issue repository or token');
       const api = (path, method, body) => request(path, issueToken, method, body);
@@ -217,11 +231,13 @@ export async function monitorBackups({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const results = await monitorBackups({
+    sources: proofSources(process.env.MAX_AGE_HOURS),
     issueRepo: process.env.GITHUB_REPOSITORY,
     issueToken: process.env.GITHUB_TOKEN,
     backupReadToken: process.env.BACKUP_READ_TOKEN,
   });
   console.log(JSON.stringify(results, null, 2));
+  for (const note of verdictNotes(results)) console.log(note);
   const skipped = results.filter(result => result.status === 'skipped: no token');
   const checked = results.some(result => result.status === 'fresh' || result.status === 'stale');
   if (skipped.length && !checked) {

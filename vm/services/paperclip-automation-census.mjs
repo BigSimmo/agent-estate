@@ -7,9 +7,10 @@ export const CENSUS_JOB = 'cloud-schedule-census';
 const RAN = new Set(['worked', 'started', 'failed']);
 // Without either of these the census is mostly blind, so a missing one is a finding, not a coverage note.
 const CORE_SOURCES = ['GitHub', 'Claude'];
-const HEADINGS = [
+export const HEADINGS = [
   ['unlisted', 'Running but not in the automation list'],
   ['late', 'Missed its last scheduled run'],
+  ['not scheduled', 'No longer scheduled: switched off or no next run'],
   ['failed', 'Last run failed'],
   ['switched off by GitHub', 'Switched off by GitHub because its repository was inactive'],
   ['schedule not understood', 'Schedule not understood, so lateness is unknown'],
@@ -39,18 +40,21 @@ export function parseCensus(body, nowMs, maxSkewMs) {
   return { ...payload, readAt };
 }
 
-/** Last runs the census saw, as [label, ms, failed]. Runs with an unknown result are no evidence. */
+/** Last runs the census saw, as [label, ms, failed, only started]. Runs with an unknown result are no evidence. */
 export function censusEvidence(census) {
-  return census.jobs.map((job) => [job.id, RAN.has(job.lastResult) ? Date.parse(job.lastRunAt) : NaN, job.lastResult === 'failed'])
+  return census.jobs.map((job) => [job.id, RAN.has(job.lastResult) ? Date.parse(job.lastRunAt) : NaN,
+    job.lastResult === 'failed', job.lastResult === 'started'])
     .filter(([, ms]) => Number.isFinite(ms));
 }
 
 /** Findings as Markdown lines, or [] when nothing needs doing. Holds no times, so an unchanged finding never rewrites its alert. */
-export function censusFindings(census) {
+// `covered` holds the names of jobs with their own direct check, so their run problems are not alerted twice.
+export function censusFindings(census, covered = new Set()) {
   const lines = [];
   const section = (title, items) => { if (items.length) lines.push(`**${title}**`, ...items.map((item) => `- ${item}`), ''); };
   for (const [problem, title] of HEADINGS) {
-    section(title, census.jobs.filter((job) => job.problems?.includes(problem)).map((job) => `${plain(job.name)} (${plain(job.id)})`));
+    section(title, census.jobs.filter((job) => job.problems?.includes(problem)
+      && !(['late', 'failed', 'switched off by GitHub'].includes(problem) && covered.has(job.id.toLowerCase()))).map((job) => `${plain(job.name)} (${plain(job.id)})`));
   }
   section('In the automation list but gone from its scheduler', census.vanished.map(plain));
   section('Could not be read', [
