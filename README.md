@@ -12,6 +12,9 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
+| `pc/adapters/codex-sandbox.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-sandbox.mjs` (imported by `run-codex.mjs`; install it with it. Default is unchanged: full access. `PAPERCLIP_CODEX_SANDBOX=auto` turns the sandbox on, removing it turns it off) |
+| `pc/adapters/codex-github-job.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-github-job.mjs` (imported by `run-codex.mjs`; used only by sandboxed runs) |
+| `pc/adapters/codex-github-mcp.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-github-mcp.mjs` (started by Codex for sandboxed runs) |
 | `pc/adapters/run-usage.mjs` | `C:\Users\joshs\.paperclip\adapters\run-usage.mjs` (imported by `run-claude.mjs`, `run-codex.mjs` and `run-agy.mjs`; install it with them) |
 | `pc/adapters/run-grok.mjs` | `C:\Users\joshs\.paperclip\adapters\run-grok.mjs` |
 | `pc/adapters/run-hermes-cloud.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-cloud.mjs` |
