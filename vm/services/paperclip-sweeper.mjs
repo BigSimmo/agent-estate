@@ -1188,6 +1188,9 @@ export const RETRY_CAP_MAX_COMMENT_READS = 40;
 export const RETRY_CAP_DEFAULT_MAX_PER_RUN = 3;
 export const RETRY_CAP_DEFAULT_BUDGET_MS = 45_000;
 export const RETRY_CAP_UNDO_MAX_READS = 300;
+// Only active looping statuses enter the retry cap: never re-comment on already-blocked issues (a board-key comment
+// triggers wake_reason=issue_commented and reopens them) and skip backlog (often unassigned).
+export const RETRY_CAP_ELIGIBLE_STATUSES = ['todo', 'in_progress', 'in_review'];
 
 export function retryCapConfig(options = {}, env = process.env) {
   const raw = String(options.retryCap ?? env.PAPERCLIP_RETRY_CAP ?? 'report').trim().toLowerCase();
@@ -1238,7 +1241,7 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
   try {
     // Only issues touched in the last 24 h (the listing already has updatedAt), newest first. No extra listing calls.
     const updatedMs = (i) => Date.parse(i.updatedAt || i.createdAt) || 0;
-    const open = issues.filter((i) => OPEN_STATUSES.includes(i.status) && !trackingOnly(i) &&
+    const open = issues.filter((i) => RETRY_CAP_ELIGIBLE_STATUSES.includes(i.status) && !trackingOnly(i) &&
       updatedMs(i) >= nowMs - RETRY_CAP_WINDOW_MS).sort((a, b) => updatedMs(b) - updatedMs(a));
     rc.scanned = open.length;
     const startedAt = Date.now();
@@ -1280,7 +1283,7 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const fresh = await call('GET', route).catch(() => null);
       const current = fresh?.json?.issue ?? fresh?.json;
       if (fresh?.statusCode !== 200 || current?.id !== issue.id) { fail('issue_state_unavailable'); continue; }
-      if (!OPEN_STATUSES.includes(current.status) || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null)) {
+      if (!RETRY_CAP_ELIGIBLE_STATUSES.includes(current.status) || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null)) {
         rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue;
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
