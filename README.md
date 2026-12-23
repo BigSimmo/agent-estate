@@ -24,6 +24,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/bridges/board-review-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\board-review-launcher.vbs` |
 | `pc/bridges/bridge_state.py` | `C:\Users\joshs\.paperclip\bridges\bridge_state.py` |
 | `pc/bridges/enable-remote-access.ps1` | `C:\Users\joshs\.paperclip\bridges\enable-remote-access.ps1` |
+| `pc/bridges/held-alerts-digest.py` | `C:\Users\joshs\.paperclip\bridges\held-alerts-digest.py` |
 | `pc/bridges/notion-dispatch-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-dispatch-launcher.vbs` |
 | `pc/bridges/notion-sync-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-sync-launcher.vbs` |
 | `pc/bridges/openclaw-health-probe.py` | `C:\Users\joshs\.paperclip\bridges\openclaw-health-probe.py` |
