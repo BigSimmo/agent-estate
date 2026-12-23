@@ -1,6 +1,10 @@
 {
-  "name": "openclaw-crosswalk-relay",
+  "name": "openclaw-crosswalk-relay (retired: no longer on Cloudflare)",
   "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
   "host": "Cloudflare",
-  "cadence": "Every 30 min"
+  "cadence": "Every 30 min",
+  "checkedOn": "2026-12-22",
+  "owner": "claude",
+  "removeOn": "2026-12-22",
+  "deletion": "already-removed"
 }

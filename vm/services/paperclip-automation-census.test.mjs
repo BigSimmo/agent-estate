@@ -39,6 +39,26 @@ test('a failed run in the census counts as failed, and an unknown result as no e
   assert.equal((await check({ text: body(census([row('gha-r-a', { lastResult: 'unknown' })])) })).state['gha-r-a'], 'stale');
 });
 
+test('a start never clears the failure of that same run, and its alert stays open', async () => {
+  const table = (time, id = 'gha-r-a') => `| Job | State | Last |\n|---|---|---|\n| ${id} | observed · error | ${time} |\n| old | ok | 2026-12-22T11:59:00Z |`;
+  const issues = [{ id: 'i1', issueNumber: 1, status: 'todo', title: 'Automation stale: gha-r-a', description: 'x' }];
+  const jobs = [job(CENSUS_JOB), job('gha-r-a', { maxGapMinutes: 60, aliases: ['other-name'] }), job('old')];
+  const run = (lastResult, lastRunAt, directory) => check({ text: body(census([row('gha-r-a', { lastResult, lastRunAt })])), directory, issues, jobs });
+  const closes = ({ writes }) => writes.some((w) => w.route === '/api/issues/i1' && ['done', 'cancelled'].includes(w.payload.status));
+  // The directory drops seconds and may hold the failure under another of the job's names.
+  for (const [lastRunAt, id] of [['2026-12-22T11:30:00Z', 'gha-r-a'], ['2026-12-22T11:30:41Z', 'gha-r-a'], ['2026-12-22T11:30:41Z', 'other-name']]) {
+    const same = await run('started', lastRunAt, table('2026-12-22T11:30:00Z', id));
+    assert.equal(same.state['gha-r-a'], 'failed', `${lastRunAt} ${id}`);
+    assert.equal(closes(same), false);
+  }
+  // A re-run that worked, or a later run, does replace it.
+  for (const [lastResult, lastRunAt] of [['worked', '2026-12-22T11:30:00Z'], ['started', '2026-12-22T11:45:00Z']]) {
+    const next = await run(lastResult, lastRunAt, table('2026-12-22T11:30:00Z'));
+    assert.equal(next.state['gha-r-a'], 'fresh');
+    assert.equal(closes(next), true);
+  }
+});
+
 test('unlisted, late and vanished jobs raise one alert that stays unchanged between readings', async () => {
   const jobs = [row('gha-r-a'), row('gha-r-new', { problems: ['unlisted', 'late'] })];
   const first = await check({ text: body(census(jobs, { vanished: ['gone-job'] })) });

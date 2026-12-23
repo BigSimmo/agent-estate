@@ -1,0 +1,24 @@
+[Unit]
+Description=List this server's timers and cron jobs for the automation checker (read-only)
+
+[Service]
+Type=oneshot
+# Root only to read user crontabs; the one capability kept is read access.
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-schedule-list.mjs
+User=root
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+StateDirectory=paperclip-schedules
+StateDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+TimeoutStartSec=120

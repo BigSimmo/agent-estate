@@ -9,6 +9,9 @@
 import fs from 'node:fs';
 import { CENSUS_JOB, CENSUS_KEY, censusEvidence, censusFindings, censusSection, parseCensus } from './paperclip-automation-census.mjs';
 import { SIGNIN_JOB, SIGNIN_UNREADABLE, readSignins, signinFindings, signinSection } from './paperclip-connector-signins.mjs';
+import { DIRECT_UNREADABLE, directJobs, readDirectChecks } from './paperclip-automation-direct-checks.mjs';
+import { LISTINGS, listingEvidence, listingFindings, listingSection, readListing,
+  unreadableReason } from './paperclip-automation-listings.mjs';
 import { checkStoreSendEgress } from './paperclip-phi.mjs';
 
 export const STALE_TITLE_PREFIX = 'Automation stale: ';
@@ -38,7 +41,7 @@ const FAILED_RUN_RE = /^(?:error|failed|failure|timed out)\b/i;
 const NEEDS_ALERT = new Set(['stale', 'failed', 'unreadable', 'attention']);
 // A job whose own evidence source cannot be read for this long gets an alert of its own.
 export const UNREADABLE_ALERT_MS = 24 * 60 * 60 * 1000;
-const UNREADABLE_SOURCES = new Set(['GitHub scheduled runs unreadable', 'scheduled receipt source unreadable', 'schedule census unreadable', SIGNIN_UNREADABLE]);
+const UNREADABLE_SOURCES = new Set(['GitHub scheduled runs unreadable', 'scheduled receipt source unreadable', 'schedule census unreadable', ...Object.keys(LISTINGS).map(unreadableReason), SIGNIN_UNREADABLE, ...DIRECT_UNREADABLE]);
 // These leave the check itself complete. An unreadable single source is alerted per job instead (UNREADABLE_ALERT_MS).
 const REPORTED_ONLY = new Set(['duplicate open alerts require confirmation', 'create cap reached', ...UNREADABLE_SOURCES]);
 const OPEN = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked'];
@@ -241,9 +244,16 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     const evidence = selfEvidence[job.id];
     const seen = [fromDirectory, evidence?.lastRunAt ?? evidence].filter(Number.isFinite);
     if (evidence?.missingSettings?.length) base.missingSettings = evidence.missingSettings;
+    if (evidence?.findings?.length) base.findings = evidence.findings;
+    // Planned sleep: no new alert, and an open one is left alone.
+    if (evidence?.hold) {
+      results.push({ ...base, state: 'held', maxGapMinutes: gap,
+        lastEvidenceAt: seen.length ? new Date(Math.max(...seen)).toISOString() : null });
+      continue;
+    }
     if (!seen.length) {
       const due = Date.parse(job.firstEvidenceDueAt);
-      const state = nowMs < due ? 'awaiting-first-evidence' : 'stale';
+      const state = nowMs < due && !evidence?.stale ? 'awaiting-first-evidence' : 'stale';
       results.push({ ...base, state, maxGapMinutes: gap, lastEvidenceAt: null, ageMinutes: null,
         ...(state === 'awaiting-first-evidence' ? { firstEvidenceDueAt: new Date(due).toISOString() } : {}) });
       continue;
@@ -252,7 +262,7 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     const age = Math.max(0, Math.round((nowMs - last) / 60000));
     // A failed run is not a healthy one. Newer direct evidence of a success clears it.
     const runFailed = last === fromDirectory && jobLabels(job).some((k) => failedRuns.get(k) === last);
-    results.push({ ...base, state: age > gap ? 'stale' : runFailed ? 'failed' : 'fresh', maxGapMinutes: gap,
+    results.push({ ...base, state: evidence?.stale || age > gap ? 'stale' : runFailed || evidence?.failed ? 'failed' : 'fresh', maxGapMinutes: gap,
       lastEvidenceAt: new Date(last).toISOString(), ageMinutes: age });
   }
   return results;
@@ -299,7 +309,7 @@ function registerLine(check) {
   return [`Job list: reviewed copy in use${check.matches ? '; the installed copy matches' : '; the installed copy is older and is only a fallback'}.`, ''];
 }
 
-export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck = null, paused = [], unreadable = [], census = null, signins = null } = {}) {
+export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck = null, paused = [], unreadable = [], census = null, signins = null, server = [] } = {}) {
   const count = (s) => results.filter((r) => r.state === s).length;
   const lines = [
     `# Automation Overview`,
@@ -312,6 +322,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
   ];
   if (census) lines.push(...censusSection(census));
   if (signins) lines.push(...signinSection(signins));
+  lines.push(...server);
   const stale = results.filter((r) => r.state === 'stale');
   lines.push('## Stale', '');
   if (!stale.length) lines.push('None.');
@@ -322,6 +333,8 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
   if (unreadable.length) lines.push('', '## Could not check', '', ...unreadable.map((f) => `- \`${f.id}\`: ${f.reason}`));
   if (paused.length) lines.push('', '## Alert cancelled, still not healthy', '',
     ...paused.map((p) => `- \`${p.id}\`: a new alert is raised after ${p.until} if it is still not healthy`));
+  const held = results.filter((r) => r.state === 'held');
+  if (held.length) lines.push('', '## Held for planned sleep', '', ...held.map((r) => `- \`${r.id}\`: last ${r.lastEvidenceAt ?? 'never recorded'}`));
   const awaiting = results.filter((r) => r.state === 'awaiting-first-evidence');
   if (awaiting.length) lines.push('', '## Awaiting first evidence', '',
     ...awaiting.map((r) => `- \`${r.id}\`: first evidence due ${r.firstEvidenceDueAt}`));
@@ -341,7 +354,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS,
-  registerCheck = null, unreadableSince = {} }) {
+  registerCheck = null, unreadableSince = {}, directState = {}, workerStatus = null, listingPaths = {} }) {
   // `complete` is true only when every source was judged and every write landed. The outside watch depends on it.
   const report = { checked: 0, stale: [], failed: [], unreadable: [], attention: [], paused: [], created: [], updated: [], closed: [], overviewWritten: false,
     failures: [], skipped: null, complete: false, registerCheck };
@@ -367,7 +380,15 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
   }
   const edgeJob = register.jobs.find((job) => job.id === EDGE_INBOX_JOB && job.status === 'active');
   // Direct evidence must not be replaced by a Schedule directory timestamp.
-  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB, LOCAL_CHATS_JOB, AGENT_MERGE_JOB, CENSUS_JOB, SIGNIN_JOB]);
+  const ignoreDirectory = new Set([EDGE_INBOX_JOB, FLEET_REGISTER_JOB, LOCAL_CHATS_JOB, AGENT_MERGE_JOB, CENSUS_JOB, SIGNIN_JOB, LISTINGS.server.job]);
+  // A listing is read only for its own active job record, and outside the server only when that record opts in.
+  const listings = Object.entries(LISTINGS).flatMap(([key, spec]) => {
+    const job = register.jobs.find((j) => j.id === spec.job && j.status === 'active' && (!spec.optIn || j.listing === true));
+    return job ? [{ key, spec, job, listing: null }] : [];
+  });
+  for (const { job } of listings) ignoreDirectory.add(job.id);
+  const direct = directJobs(register);
+  for (const job of direct) ignoreDirectory.add(job.id);
   const matched = register.jobs.filter((job) => !ignoreDirectory.has(job.id) &&
     Number.isFinite(directoryEvidence(job, directory, nowMs))).map((job) => job.id);
   report.evidenceMatched = matched;
@@ -386,27 +407,44 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       report.failures.push({ id: CENSUS_JOB, reason: 'schedule census unreadable' });
     }
   }
-  for (const [id, ms, runFailed] of census ? censusEvidence(census) : []) {
+  const minute = (ms) => Math.floor(ms / 60_000);
+  for (const [id, ms, failed, started] of census ? censusEvidence(census) : []) {
     const label = normaliseKey(id);
     if (ms < directory.get(label)) continue;
+    // "Started" is not "worked": it never clears a failure recorded for that same run under any of the job's labels.
+    // Compared by the minute, because directory rows drop the seconds.
+    const labels = [label, ...register.jobs.map(jobLabels).filter((found) => found.includes(label)).flat()];
+    const runFailed = failed || (started && labels.some((k) => minute(failedRuns.get(k)) === minute(ms)));
     directory.set(label, ms);
     if (runFailed) failedRuns.set(label, ms); else failedRuns.delete(label);
   }
   const signinJob = register.jobs.find((job) => job.id === SIGNIN_JOB && job.status === 'active');
   const signins = signinJob ? await readSignins(call, hubIssueId, nowMs, MAX_FUTURE_SKEW_MS) : {};
   if (signins.unreadable) report.failures.push({ id: SIGNIN_JOB, reason: SIGNIN_UNREADABLE });
+  for (const entry of listings) {
+    try { entry.listing = readListing(listingPaths[entry.key] ?? entry.spec.path, nowMs, MAX_FUTURE_SKEW_MS); } catch {
+      report.failures.push({ id: entry.job.id, reason: unreadableReason(entry.key) });
+    }
+  }
   const localChatsJob = register.jobs.find((job) => job.id === LOCAL_CHATS_JOB && job.status === 'active');
   const agentMergeJob = register.jobs.find((job) => job.id === AGENT_MERGE_JOB && job.status === 'active');
-  const independentJobs = [edgeJob, localChatsJob, agentMergeJob, censusJob, signinJob].filter(Boolean);
+  const independentJobs = [edgeJob, localChatsJob, agentMergeJob, censusJob, signinJob, ...listings.map((l) => l.job), ...direct].filter(Boolean);
   if (directoryProblem && !independentJobs.length) { report.skipped = directoryProblem; return report; }
   if (directoryProblem) report.directoryProblem = directoryProblem;
   const observed = { ...register, jobs: directoryProblem ? independentJobs : register.jobs };
-  const [edgeEvidence, agentMergeEvidence] = await Promise.all([
+  const [edgeEvidence, agentMergeEvidence, directRead] = await Promise.all([
     edgeJob && readEdgeInboxEvidence(nowMs, request),
     agentMergeJob && readAgentMergeEvidence(nowMs, request),
+    readDirectChecks({ jobs: direct, nowMs, request, call, workerStatus,
+      saved: dryRun ? structuredClone(directState) : directState }),
   ]);
+  report.failures.push(...directRead.unreadable);
+  observed.jobs = observed.jobs.filter((job) => !directRead.unreadable.some((f) => f.id === job.id));
   if (report.failures.some((f) => f.id === CENSUS_JOB)) observed.jobs = observed.jobs.filter((job) => job.id !== CENSUS_JOB);
   if (signins.unreadable) observed.jobs = observed.jobs.filter((job) => job.id !== SIGNIN_JOB);
+  for (const { key, job: listed } of listings) {
+    if (report.failures.some((f) => f.reason === unreadableReason(key))) observed.jobs = observed.jobs.filter((job) => job.id !== listed.id);
+  }
   if (agentMergeJob && agentMergeEvidence === undefined) {
     report.failures.push({ id: AGENT_MERGE_JOB, reason: 'GitHub scheduled runs unreadable' });
     observed.jobs = observed.jobs.filter((job) => job.id !== AGENT_MERGE_JOB);
@@ -444,13 +482,21 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     }
   }
   const results = evaluateJobs(observed, directory, nowMs, {
-    ...selfEvidence, [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
+    ...selfEvidence, ...directRead.evidence, ...Object.assign({}, ...listings.map((l) => (l.listing ? listingEvidence(l.listing, register.jobs, l.spec) : {}))), [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
     [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
-    [CENSUS_JOB]: census?.readAt, [SIGNIN_JOB]: signins.tests?.readAt,
+    [CENSUS_JOB]: census?.readAt, [SIGNIN_JOB]: signins.tests?.readAt, ...Object.fromEntries(listings.map((l) => [l.job.id, l.listing?.readAt])),
   }, { ignoreDirectory, failedRuns });
-  for (const [id, findings] of [[CENSUS_JOB, census ? censusFindings(census) : []], [SIGNIN_JOB, signins.tests ? signinFindings(signins.tests) : []]]) {
+  for (const [id, findings] of [[CENSUS_JOB, census ? censusFindings(census, new Set(direct.flatMap(jobLabels))) : []], [SIGNIN_JOB, signins.tests ? signinFindings(signins.tests) : []]]) {
     const entry = results.find((r) => r.id === id && r.state === 'fresh');
     if (entry && findings.length) Object.assign(entry, { state: 'attention', findings });
+  }
+  // Jobs with their own check or listing evidence report their own failures.
+  const covered = new Set([...direct, ...register.jobs.filter((job) => job.evidenceFrom === 'listing')].flatMap(jobLabels));
+  const read = listings.filter((l) => l.listing);
+  for (const { key, spec, job, listing } of read) {
+    const listed = listingFindings(listing, register.known?.[key], covered, spec);
+    const entry = results.find((r) => r.id === job.id && r.state === 'fresh');
+    if (entry && listed.length) Object.assign(entry, { state: 'attention', findings: listed });
   }
   // `unreadableSince` is saved between passes: the first time each job's own source could not be read.
   const unreadable = report.failures.filter((f) => UNREADABLE_SOURCES.has(f.reason));
@@ -521,6 +567,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
         // Cap new issues per pass so a bad evidence feed can't flood the board.
         if (report.created.length >= MAX_CREATES_PER_PASS) { report.failures.push({ id: entry.id, reason: 'create cap reached' }); continue; }
         const owner = agents.find((a) => String(a.name || '').toLowerCase() === String(job.owner || '').toLowerCase());
+        // An owner that matches no agent name leaves the alert unassigned: say so.
+        if (!owner && direct.includes(job)) (report.unassigned ??= []).push(entry.id);
         await write('created', entry.id, async () => ok(await call('POST', `${companyPath}/issues`, {
           title: staleIssueTitle(entry.id), description: body, status: 'todo', priority: 'medium',
           projectId, ...(owner ? { assigneeAgentId: owner.id } : {}),
@@ -529,7 +577,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     } else if (open && entry.state !== 'fresh' && registerCheck?.problem) {
       // Using the fallback list, which may be out of date: keep the alert until the reviewed list can be read.
       continue;
-    } else if (open && entry.state !== 'awaiting-first-evidence') {
+    } else if (open && !['awaiting-first-evidence', 'held'].includes(entry.state)) {
       // Only fresh evidence is a verified completion; paused, retired or unmonitored jobs are cancelled.
       const fresh = entry.state === 'fresh';
       const checked = new Date(nowMs).toISOString();
@@ -552,7 +600,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
   }
 
-  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused, unreadable, census, signins: signins.tests });
+  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused, unreadable, census, signins: signins.tests,
+    server: read.flatMap((l) => listingSection(l.listing, register.known?.[l.key], covered, l.spec)) });
   const finish = () => { report.complete = report.failures.every((f) => REPORTED_ONLY.has(f.reason)); return report; };
   if (checkStoreSendEgress(overview).blocked) { report.failures.push({ id: OVERVIEW_KEY, reason: 'phi_filter' }); return report; }
   if (dryRun) { report.overview = overview; return report; }

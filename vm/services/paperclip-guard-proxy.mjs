@@ -121,6 +121,116 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
+const SAFE_LOG_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SECRET_LIKE_LOG_RE =
+  /\b(?:Bearer|Basic|Token)\s+\S+|\b(?:sk|pk|rk|gh[pousr]|github_pat|xox[baprs]|xapp|pcp|sm|glpat|hf|npm|pypi|ops|sb_secret)[_-][A-Za-z0-9_-]{6,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}|\bAIza[0-9A-Za-z_-]{20,}/gi;
+
+function safeLogText(value, maxLen = 200) {
+  return String(value ?? '').replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').slice(0, maxLen);
+}
+
+function safeLogPath(rawUrl) {
+  let pathname;
+  try {
+    pathname = new URL(rawUrl || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    pathname = String(rawUrl || '/').split('?')[0];
+  }
+  return safeLogFreeText(pathname.replace(SECRET_LIKE_LOG_RE, '[redacted]'), 200);
+}
+
+// Caller-controlled text (URL path, MCP sub-path, tool name, user-agent) goes through the same secret and patient
+// filters the proxy enforces on bodies before it can reach the log: raw and percent-decoded (up to three layers, so
+// double-encoding does not hide it), and checked whole before it is cut to length, so a name and number split by the
+// cut are still caught. Any hit, or a filter error, drops the whole field.
+const LOG_CHECK_MAX = 16384;
+function logTextIsSensitive(value) {
+  const raw = String(value ?? '').slice(0, LOG_CHECK_MAX);
+  if (!raw) return false;
+  const variants = [raw];
+  let current = raw;
+  for (let i = 0; i < 3; i += 1) {
+    let next;
+    try { next = decodeURIComponent(current); } catch { break; }
+    if (next === current) break;
+    variants.push(next);
+    current = next;
+  }
+  const text = variants.join('\n');
+  try {
+    if (checkSecrets(text).blocked || checkPaperclipPhi(text).blocked) return true;
+    const masked = redactObjectPatientData({ text }, { maskCore: false });
+    return Boolean(masked.blocked || masked.changed);
+  } catch {
+    return true;
+  }
+}
+
+function safeLogFreeText(value, maxLen = 200) {
+  const raw = String(value ?? '');
+  if (!raw) return raw;
+  if (logTextIsSensitive(raw)) return '[redacted]';
+  return safeLogText(raw, maxLen);
+}
+
+function safeLogCode(value) {
+  if (typeof value !== 'string' || !SAFE_LOG_TOKEN_RE.test(value)) return null;
+  SECRET_LIKE_LOG_RE.lastIndex = 0;
+  return SECRET_LIKE_LOG_RE.test(value) ? null : value;
+}
+
+function safeLogClient(req) {
+  const ua = req?.headers?.['user-agent'];
+  if (!ua) return null;
+  return safeLogFreeText(String(ua).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64).trim() || null;
+}
+
+function warnRefusal({ status, method, pathname, error, reason, outcome, reasons, caller, req, tool, subMethod, subPath }) {
+  const meta = { status, method: safeLogCode(String(method || 'GET')) || '[redacted]', path: safeLogPath(pathname) };
+  const errCode = safeLogCode(error);
+  if (errCode) meta.error = errCode;
+  const rCode = safeLogCode(reason);
+  if (rCode) meta.reason = rCode;
+  const outCode = safeLogCode(outcome);
+  if (outCode) meta.outcome = outCode;
+  if (Array.isArray(reasons) && reasons.length > 0) {
+    const clean = reasons.map(safeLogCode).filter(Boolean).slice(0, 12);
+    if (clean.length > 0) meta.reasons = clean;
+  }
+  if (caller && typeof caller === 'object') {
+    meta.actorRole = safeLogCode(caller.role) || 'unknown';
+    const actorId = safeLogCode(caller.agentSlug || caller.agentId || caller.userId);
+    if (actorId) meta.actorId = actorId;
+  }
+  const client = safeLogClient(req);
+  if (client) meta.client = client;
+  // Tool names and sub-methods come from the request body: real ones are plain tokens, so anything else is dropped.
+  if (tool) meta.tool = safeLogFreeText(safeLogCode(String(tool)) || '[redacted]');
+  if (subMethod) meta.subMethod = safeLogFreeText(safeLogCode(String(subMethod)) || '[redacted]');
+  if (subPath) meta.subPath = safeLogPath(subPath);
+  // A name in one field and a number in another can pair up in the one log line, so check the caller-controlled
+  // fields together too and drop them all on a hit.
+  const freeFields = ['path', 'subPath', 'tool', 'subMethod', 'client'].filter((k) => typeof meta[k] === 'string');
+  if (freeFields.length > 1 && logTextIsSensitive(freeFields.map((k) => meta[k]).join('\n'))) {
+    for (const k of freeFields) meta[k] = '[redacted]';
+  }
+  console.warn(`[paperclip-guard-proxy] refused ${JSON.stringify(meta)}`);
+}
+
+function sendRefusal(res, statusCode, payload, ctx = {}) {
+  if (statusCode === 403 || statusCode === 422) {
+    warnRefusal({
+      status: statusCode,
+      error: payload?.error,
+      reason: payload?.reason,
+      outcome: payload?.outcome,
+      reasons: payload?.reasons,
+      ...ctx,
+    });
+  }
+  return sendJson(res, statusCode, payload);
+}
+
 function readBodyBuffer(req, maxBytes = 10 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -481,15 +591,20 @@ export function createEstopRelayServer({
   file = estopFile(), upstreamPort = DEFAULT_UPSTREAM_PORT,
 } = {}) {
   return http.createServer(async (req, res) => {
-    const refuse = status => sendJson(res, status, { ok: false });
+    const refuse = (status, error) => {
+      if (status === 403 || status === 422) {
+        warnRefusal({ status, method: req.method, pathname: req.url, error, caller: { role: 'hub-estop-relay' }, req });
+      }
+      return sendJson(res, status, { ok: false });
+    };
     req.resume();
     if (req.socket.remoteAddress || req.headers['transfer-encoding'] || Number(req.headers['content-length'] || 0) !== 0 ||
-        req.headers.authorization || req.headers.cookie) return refuse(403);
+        req.headers.authorization || req.headers.cookie) return refuse(403, 'invalid_relay_request');
     if (!company || !/^[A-Za-z0-9_-]{1,128}$/.test(company) || isWeakSecret(key)) return refuse(503);
     const rosterPath = `/api/companies/${company}/agents`;
     const read = req.method === 'GET' && req.url === rosterPath;
     const route = matchOperatorRoute(req.method, req.url);
-    if (!read && route?.action !== 'pause_agent') return refuse(403);
+    if (!read && route?.action !== 'pause_agent') return refuse(403, 'forbidden_relay_route');
     if (!read && readEstop(file).active) return refuse(423);
     const signal = AbortSignal.timeout(4_500);
     const headers = { authorization: `Bearer ${key}` };
@@ -500,7 +615,7 @@ export function createEstopRelayServer({
         typeof row?.id === 'string' && typeof row.name === 'string' && typeof row.status === 'string')) return refuse(502);
       if (read) return sendJson(res, 200, rows.map(({ id, name, status }) => ({ id, name, status })));
       const matches = rows.filter(row => row?.id === route.targetId);
-      if (matches.length !== 1) return refuse(403);
+      if (matches.length !== 1) return refuse(403, 'unknown_relay_target');
       if (matches[0].status === 'paused') return sendJson(res, 200, { ok: true });
       if (readEstop(file).active) return refuse(423);
       const audit = `[paperclip-guard-proxy] operator pause_agent ${route.targetId} by hub-estop-relay`;
@@ -542,7 +657,7 @@ export function createGuardProxyServer(userOptions = {}) {
     console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is unset or empty. Retaining existing authenticated board role detection.');
   }
 
-  // Short-lived cache for :3100 /api/me lookups keyed by Cookie/Authorization
+  // Short-lived cache for :3100 session/agent identity lookups keyed by Cookie/Authorization
   const meCache = createMeCache({ ttlMs: ME_CACHE_TTL_MS });
   const meCacheSweep = setInterval(() => meCache.sweep(), ME_CACHE_SWEEP_MS);
   meCacheSweep.unref();
@@ -596,7 +711,8 @@ export function createGuardProxyServer(userOptions = {}) {
       return { role: 'board', agentId: null, userId: 'board', verificationMethod: 'bearer_token' };
     }
 
-    // (c) Better Auth cookie / token lookup via :3100 /api/me (never trust X-Paperclip-Actor-Role!)
+    // (c) Better Auth cookie / token lookup via :3100 /api/auth/get-session then /api/agents/me
+    // (never trust X-Paperclip-Actor-Role!; upstream has no /api/me route)
     const cookie = String(req.headers.cookie || '');
     const cacheKey = JSON.stringify([auth, cookie]);
     if (auth || cookie) {
@@ -608,20 +724,18 @@ export function createGuardProxyServer(userOptions = {}) {
         const fwd = {};
         if (auth) fwd.authorization = auth;
         if (cookie) fwd.cookie = cookie;
-        let meRes = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', '/api/me', fwd);
-        if (meRes.statusCode !== 200) {
-          const sessRes = await upstreamRequest(
-            opts.upstreamHost,
-            opts.upstreamPort,
-            'GET',
-            '/api/auth/get-session',
-            fwd,
-          );
-          if (sessRes.statusCode === 200 && sessRes.json && typeof sessRes.json === 'object') {
-            const uid = sessRes.json.user?.id || sessRes.json.session?.userId || null;
-            if (uid) {
-              meRes = { statusCode: 200, json: { role: 'board', actorType: 'user', userId: uid } };
-            }
+        let meRes = { statusCode: 404, json: null };
+        const sessRes = await upstreamRequest(
+          opts.upstreamHost,
+          opts.upstreamPort,
+          'GET',
+          '/api/auth/get-session',
+          fwd,
+        );
+        if (sessRes.statusCode === 200 && sessRes.json && typeof sessRes.json === 'object') {
+          const uid = sessRes.json.user?.id || sessRes.json.session?.userId || null;
+          if (uid) {
+            meRes = { statusCode: 200, json: { role: 'board', actorType: 'user', userId: uid } };
           }
         }
         if (meRes.statusCode !== 200) {
@@ -969,10 +1083,10 @@ export function createGuardProxyServer(userOptions = {}) {
         ) {
           if (!opts.uploads) {
             req.resume();
-            return sendJson(res, 422, {
+            return sendRefusal(res, 422, {
               error: 'attachment_upload_blocked',
               message: 'Unvetted binary/PDF attachment uploads are blocked at :3101',
-            });
+            }, { method, pathname, req });
           }
           isUpload = true;
         }
@@ -990,10 +1104,10 @@ export function createGuardProxyServer(userOptions = {}) {
         req.headers['x-github-webhook-verified'] !== undefined ||
         req.headers['x-paperclip-github-webhook'] !== undefined;
       if (claimsWebhook && caller.role !== 'github-webhook') {
-        return sendJson(res, 403, {
+        return sendRefusal(res, 403, {
           error: 'forged_webhook_identity',
           message: 'github-webhook identity requires a valid x-paperclip-signature-256 HMAC',
-        });
+        }, { method, pathname, caller, req });
       }
 
       // Cloud ESTOP freezes board writes too. Josh clears the marker via the root-only VM command.
@@ -1055,20 +1169,20 @@ export function createGuardProxyServer(userOptions = {}) {
       // 1. Non-board caller restrictions (403)
       if (caller.role !== 'board') {
         if (isRestrictedNonBoardRoute(method, pathname)) {
-          return sendJson(res, 403, {
+          return sendRefusal(res, 403, {
             error: 'forbidden_non_board_route',
             message: `Caller role '${caller.role}' cannot access ${method} ${pathname}`,
-          });
+          }, { method, pathname, caller, req });
         }
       }
 
       // 2. Scoped paperclip-automation allow-list (403)
       if (caller.role === 'paperclip-automation') {
         if (!isAutomationAllowedRoute(method, pathname, parsedBody)) {
-          return sendJson(res, 403, {
+          return sendRefusal(res, 403, {
             error: 'forbidden_automation_scope',
             message: 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
-          });
+          }, { method, pathname, caller, req });
         }
       }
 
@@ -1082,8 +1196,12 @@ export function createGuardProxyServer(userOptions = {}) {
           checkers: { checkSecrets, redactObjectPatientData, checkPaperclipPhi },
         });
         if (!verdict.ok) {
-          console.warn(`[paperclip-guard-proxy] refused attachment upload on ${pathname}: ${verdict.error}`);
-          return sendJson(res, 422, { error: verdict.error, message: verdict.message, reasons: verdict.reasons || [] });
+          return sendRefusal(
+            res,
+            422,
+            { error: verdict.error, message: verdict.message, reasons: verdict.reasons || [] },
+            { method, pathname, caller, req },
+          );
         }
         res.setHeader('x-paperclip-upload-scanned', verdict.scanned);
         return forwardToUpstream(req, rawBody, res, opts);
@@ -1104,19 +1222,26 @@ export function createGuardProxyServer(userOptions = {}) {
             }
             const subBody = args.body ?? null;
             if (caller.role !== 'board' && isRestrictedNonBoardRoute(subMethod, subPath)) {
-              return sendJson(res, 403, {
+              return sendRefusal(res, 403, {
                 error: 'forbidden_non_board_route',
                 message: `MCP ${toolName} cannot access ${subMethod} ${subPath}`,
-              });
+              }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
             if (caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody)) {
-              return sendJson(res, 403, {
+              return sendRefusal(res, 403, {
                 error: 'forbidden_automation_scope',
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,
-              });
+              }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
             const mcpMutationErr = await inspectIssueMutation(subMethod, subPath, subBody, caller, req.headers);
-            if (mcpMutationErr) return sendJson(res, mcpMutationErr.status, mcpMutationErr.payload);
+            if (mcpMutationErr) {
+              return sendRefusal(
+                res,
+                mcpMutationErr.status,
+                mcpMutationErr.payload,
+                { method, pathname, caller, req, tool: toolName, subMethod, subPath },
+              );
+            }
           }
 
           // Inspect paperclipCreateIssue / create_issue MCP tools
@@ -1125,20 +1250,35 @@ export function createGuardProxyServer(userOptions = {}) {
               ? `/api/companies/${encodeURIComponent(args.companyId)}/issues`
               : '/api/issues';
             const mcpCreateErr = await inspectIssueMutation('POST', createPath, args, caller, req.headers);
-            if (mcpCreateErr) return sendJson(res, mcpCreateErr.status, mcpCreateErr.payload);
+            if (mcpCreateErr) {
+              return sendRefusal(
+                res,
+                mcpCreateErr.status,
+                mcpCreateErr.payload,
+                { method, pathname, caller, req, tool: toolName, subMethod: 'POST', subPath: createPath },
+              );
+            }
           }
 
           // Inspect paperclip_update_issue / updateIssue MCP tools
           if (/update_?issue/i.test(toolName) && (args.issueId || args.id)) {
             const targetId = args.issueId || args.id;
+            const targetPath = `/api/issues/${encodeURIComponent(targetId)}`;
             const mcpMutationErr = await inspectIssueMutation(
               'PATCH',
-              `/api/issues/${encodeURIComponent(targetId)}`,
+              targetPath,
               args,
               caller,
               req.headers,
             );
-            if (mcpMutationErr) return sendJson(res, mcpMutationErr.status, mcpMutationErr.payload);
+            if (mcpMutationErr) {
+              return sendRefusal(
+                res,
+                mcpMutationErr.status,
+                mcpMutationErr.payload,
+                { method, pathname, caller, req, tool: toolName, subMethod: 'PATCH', subPath: targetPath },
+              );
+            }
           }
 
           // Public MCP paperclip_update_task nests fields under changes and PATCHes /issues/:id.
@@ -1155,9 +1295,14 @@ export function createGuardProxyServer(userOptions = {}) {
           const policy = applyItem8RoutePolicy(parsedBody.params, toItem8CallerAuth(caller), item8OptionsFor(caller));
           if (!policy.allowed) {
             if (policy.outcome === 'blocked_secret') {
-              return sendJson(res, 422, { error: 'secret_blocked', reasons: policy.reasons });
+              return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, { method, pathname, caller, req, tool: toolName });
             }
-            return sendJson(res, 422, { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] });
+            return sendRefusal(
+              res,
+              422,
+              { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] },
+              { method, pathname, caller, req, tool: toolName },
+            );
           }
           if (policy.masked) {
             parsedBody.params = policy.value;
@@ -1172,9 +1317,14 @@ export function createGuardProxyServer(userOptions = {}) {
         const policy = applyItem8RoutePolicy(parsedBody, toItem8CallerAuth(caller), item8OptionsFor(caller));
         if (!policy.allowed) {
           if (policy.outcome === 'blocked_secret') {
-            return sendJson(res, 422, { error: 'secret_blocked', reasons: policy.reasons });
+            return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, { method, pathname, caller, req });
           }
-          return sendJson(res, 422, { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] });
+          return sendRefusal(
+            res,
+            422,
+            { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] },
+            { method, pathname, caller, req },
+          );
         }
         if (policy.masked) {
           parsedBody = policy.value;
@@ -1186,7 +1336,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // 5. State-aware checks on Issue mutations
       const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers);
       if (mutationErr) {
-        return sendJson(res, mutationErr.status, mutationErr.payload);
+        return sendRefusal(res, mutationErr.status, mutationErr.payload, { method, pathname, caller, req });
       }
 
       const restPatchMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
@@ -1225,9 +1375,11 @@ export function createGuardProxyServer(userOptions = {}) {
   server.on('upgrade', async (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     try {
+      const method = String(req?.method || '').toUpperCase();
       const pathname = new URL(req?.url || '/', 'http://127.0.0.1').pathname;
-      if (String(req?.method || '').toUpperCase() !== 'GET' || !WS_EVENTS_PATH_RE.test(pathname) ||
+      if (method !== 'GET' || !WS_EVENTS_PATH_RE.test(pathname) ||
           String(req.headers?.upgrade || '').toLowerCase() !== 'websocket') {
+        warnRefusal({ status: 403, method: method || 'GET', pathname, error: 'forbidden_upgrade_route', req });
         return refuseUpgrade(socket);
       }
       const caller = await resolveCaller(req, Buffer.alloc(0));
@@ -1236,6 +1388,14 @@ export function createGuardProxyServer(userOptions = {}) {
         req.headers['x-github-webhook-verified'] !== undefined ||
         req.headers['x-paperclip-github-webhook'] !== undefined;
       if (claimsWebhook || (caller.role !== 'board' && isRestrictedNonBoardRoute('GET', pathname))) {
+        warnRefusal({
+          status: 403,
+          method,
+          pathname,
+          error: claimsWebhook ? 'forged_webhook_identity' : 'forbidden_non_board_route',
+          caller,
+          req,
+        });
         return refuseUpgrade(socket);
       }
       const headers = { ...req.headers };

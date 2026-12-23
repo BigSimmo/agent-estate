@@ -1,0 +1,7 @@
+{
+  "name": "josh-edge-hub worker timers",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-22",
+  "host": "Cloudflare",
+  "cadence": "0 1 * * * + */5 * * * * UTC"
+}
