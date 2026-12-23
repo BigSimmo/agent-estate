@@ -101,7 +101,8 @@ export const REMOTE_RUN_PC_AGENTS = new Set([
   'hermes-cloud',
   'openclaw-cloud',
   // Live-only addition made 24 Dec 2026 01:02 Perth on the VM, recorded here so an install does not drop it.
-  // Remote runs only: never self-claimed from todo. The PC worker runs it with the Codex adapter.
+  // Not in DEFAULT_PC_AGENTS, but a todo assigned to it and labelled needs-pc or any-agent can still be
+  // self-claimed (see the label check below). The PC worker runs it with the Codex adapter.
   'summarizer',
 ]);
 

@@ -12,6 +12,6 @@ test("summarizer is a remote-run PC seat that uses the Codex adapter", () => {
   assert.ok(REMOTE_RUN_PC_AGENTS.has("summarizer"));
 });
 
-test("summarizer is never self-claimed from todo", () => {
+test("summarizer is not a default PC seat (only labelled todos or remote runs reach it)", () => {
   assert.ok(!DEFAULT_PC_AGENTS.has("summarizer"));
 });
