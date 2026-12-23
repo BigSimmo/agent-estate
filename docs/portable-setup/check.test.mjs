@@ -112,6 +112,10 @@ test('a setup that needs the network fails, so a files-only pass is real', async
     `import { connect } from 'node:net';\nconst s = connect(${port}, '127.0.0.1', () => { console.log('READY'); s.end(); });\n`,
     `import { Socket } from 'node:net';\nconst s = new Socket();\ns.connect(${port}, '127.0.0.1', () => { console.log('READY'); s.end(); });\n`,
     `import { promises } from 'node:dns';\nawait promises.lookup('localhost');\nconsole.log('READY');\n`,
+    // Named ES imports of built-ins keep the original function unless the preload syncs them.
+    `import { lookup } from 'node:dns';\nlookup('localhost', () => console.log('READY'));\n`,
+    `import { createSocket } from 'node:dgram';\ncreateSocket('udp4').close();\nconsole.log('READY');\n`,
+    `import { Resolver } from 'node:dns/promises';\nawait new Resolver().resolve4('localhost').catch(() => {});\nconsole.log('READY');\n`,
   ]) {
     const dir = copy(t);
     rewrite(dir, 'files/start.mjs', body);

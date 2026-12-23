@@ -6,6 +6,7 @@ import dns from 'node:dns';
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import tls from 'node:tls';
 
@@ -29,12 +30,17 @@ block(http, ['request', 'get'], 'http');
 block(https, ['request', 'get'], 'https');
 block(http2, ['connect'], 'http2');
 block(dgram, ['createSocket'], 'dgram');
-block(dns, ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCname', 'resolveMx',
-  'resolveNs', 'resolveSrv', 'resolveTxt', 'reverse'], 'dns');
-block(dns.promises, ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCname',
-  'resolveMx', 'resolveNs', 'resolveSrv', 'resolveTxt', 'reverse'], 'dns.promises');
+const DNS = ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCname', 'resolveMx',
+  'resolveNs', 'resolveSrv', 'resolveTxt', 'reverse'];
+block(dns, DNS, 'dns');
+block(dns.promises, DNS, 'dns.promises');
+// A Resolver asks a DNS server directly, so its own methods are blocked too.
+block(dns.Resolver?.prototype, DNS, 'dns.Resolver');
+block(dns.promises.Resolver?.prototype, DNS, 'dns.promises.Resolver');
 for (const name of ['fetch', 'WebSocket', 'EventSource']) {
   if (!(name in globalThis)) continue;
   const value = name === 'fetch' ? async () => { throw denied('fetch'); } : refuse(name);
   Object.defineProperty(globalThis, name, { value, writable: false, configurable: false });
 }
+// Named ES imports (import { lookup } from 'node:dns') keep the original functions until this runs.
+syncBuiltinESMExports();
