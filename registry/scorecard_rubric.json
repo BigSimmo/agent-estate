@@ -315,7 +315,7 @@
       "maxPoints": 3,
       "speed": "Deep",
       "cadenceClass": "M",
-      "title": "VM deploy-v2.sh drain chain & PC-off continuity"
+      "title": "VM deploy/cutover chain (vm/worker/cutover.sh, install-worker.sh, start-gate.sh; older deploy-v2.sh absent) & PC-off continuity"
     },
     {
       "id": "C1-D5-3",
@@ -495,7 +495,7 @@
       "maxPoints": 3,
       "speed": "Deep",
       "cadenceClass": "W",
-      "title": "Rollback scripts intact (undo-watchdog.ps1, Undo-HermesSyncSplit.ps1)"
+      "title": "Rollback scripts intact (PC rollback-*.ps1 / Rollback-MailTrayOpt.ps1; older undo-watchdog.ps1, Undo-HermesSyncSplit.ps1 absent)"
     },
     {
       "id": "C2-D5-3",

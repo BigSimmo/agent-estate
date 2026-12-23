@@ -14,5 +14,6 @@
   ],
   "renewOn": "2027-01-16",
   "replacementPath": "identify",
-  "testCall": "notion-get-self"
+  "testCall": "notion-get-self",
+  "checkedOn": "2026-12-23"
 }

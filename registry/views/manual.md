@@ -111,7 +111,7 @@ Credentials and renewals are shown as counts only.
 | Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec) | hermes-cloud | not checked |
 | Drain the Edge Hub inbox and report entries stalled without delivery attempts | - | not checked |
 | Bounded retry for the agent-approved merge workflow (ai-rules) | - | not checked |
-| Clinical library daily test search (GitHub Actions, counts only) | - | not checked |
+| Clinical library daily test search (GitHub Actions, counts only) | - | 2026-12-23 |
 | Weekly backup integrity checks for OpenClaw/Hermes config backups | claude | not checked |
 | backup-freshness | - | 2026-12-22 |
 | docs-freshness | - | 2026-12-22 |
@@ -149,9 +149,9 @@ Credentials and renewals are shown as counts only.
 | ingestion-autopilot | - | not checked |
 | organisation-weekly | - | not checked |
 | ops-digest | - | not checked |
-| eval-canary | - | not checked |
+| eval-canary | - | 2026-12-23 |
 | source-watch | - | not checked |
-| live-drift | - | not checked |
+| live-drift | - | 2026-12-23 |
 | reindex-reaper | - | not checked |
 | docker-image | - | not checked |
 | ward-flow-ci-tidy | - | not checked |
@@ -242,9 +242,9 @@ Credentials and renewals are shown as counts only.
 | Estate cloud canary | - | not checked |
 | Estate cloud queue runner | - | not checked |
 | Estate_Codex_Store_Compact | - | not checked |
-| Estate daily watch | - | not checked |
+| Estate daily watch | - | 2026-12-23 |
 | Estate_Dot_Selfheal | - | not checked |
-| Estate_Edge_Hub_Backup | - | not checked |
+| Estate_Edge_Hub_Backup | - | 2026-12-23 |
 | Estate_Hermes_StateDB_Compact | - | not checked |
 | Estate_Keep_Logins_Warm | - | not checked |
 | Estate_Maintain_Agent_Stores | - | not checked |
@@ -252,9 +252,9 @@ Credentials and renewals are shown as counts only.
 | Estate monthly restore drill | - | not checked |
 | Estate_Monthly_Stress_Drill | - | not checked |
 | Estate_Nightly_Route_Canary | - | not checked |
-| Estate_Notion_Settings_Sync | - | not checked |
-| Estate_Ollama_Loopback | - | not checked |
-| Estate_PC_Wake_Recover | - | not checked |
+| Estate_Notion_Settings_Sync | - | 2026-12-23 |
+| Estate_Ollama_Loopback | - | 2026-12-23 |
+| Estate_PC_Wake_Recover | - | 2026-12-23 |
 | Estate_Phone_Truth_17895 | - | not checked |
 | Estate tripwire liveness | - | not checked |
 | Estate_Version_Radar | - | not checked |
@@ -263,8 +263,8 @@ Credentials and renewals are shown as counts only.
 | File-tidy weekly sync check (PC and cloud copies compared) | - | not checked |
 | Hermes-Always-On-Watchdog | - | not checked |
 | Hermes_Clinical_RAG_Local_Shared | - | not checked |
-| Hermes_Cloud_File_Sync | - | not checked |
-| Hermes_Cloud_File_Sync_Backups | - | not checked |
+| Hermes_Cloud_File_Sync | - | 2026-12-23 |
+| Hermes_Cloud_File_Sync_Backups | - | 2026-12-23 |
 | Hermes_Colab_MCP_HTTP | - | not checked |
 | Hermes_Deadman_Check | - | not checked |
 | Hermes-Error-Collector | - | not checked |
@@ -273,7 +273,7 @@ Credentials and renewals are shown as counts only.
 | Hermes-Log-Rotate | - | not checked |
 | Hermes_MCP_Watchdog | - | not checked |
 | Hermes Minute Ticker | - | not checked |
-| Hermes Nightly Backup | - | not checked |
+| Hermes Nightly Backup | - | 2026-12-23 |
 | Hermes_Nightly_Encrypted_Backup | - | not checked |
 | Hermes-Notion-V4-Origin07 | - | not checked |
 | Hermes_Outlook_MCP_HTTP | - | not checked |
@@ -282,12 +282,12 @@ Credentials and renewals are shown as counts only.
 | Hermes secrets refresh | - | not checked |
 | Hermes timed-resume backstop | - | not checked |
 | Hermes_Tray_Supervisor | - | not checked |
-| Hermes Weekly E2E | - | not checked |
+| Hermes Weekly E2E | - | 2026-12-23 |
 | Hermes_Zotero_MCP_HTTP | - | not checked |
 | Rules freshness check and guard tripwire (task 'Josh AI rules daily check') | - | not checked |
 | Josh AI rules guard tripwire | - | not checked |
 | Josh AI weekly instruction refresh | - | not checked |
-| Leak alarm (task 'Josh leak alarm') | - | not checked |
+| Leak alarm (task 'Josh leak alarm') | - | 2026-12-23 |
 | Library cloud sync (task 'Library cloud sync') | - | not checked |
 | Fixed local and hosted OpenClaw checks with deduplicated desktop alerts | - | not checked |
 | OpenClaw BrowserNode Daily Backup | - | not checked |
@@ -338,17 +338,17 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| agentvault | hermes-local | not checked |
+| agentvault | hermes-local | 2026-12-23 |
 | browser-use | hermes-local | not checked |
 | chrome-devtools-mcp | hermes-local | not checked |
-| clinical-rag | hermes-local | not checked |
+| clinical-rag | hermes-local | 2026-12-23 |
 | cloudflare | josh | not checked |
 | colab-headless | hermes-local | not checked |
 | colab-mcp | hermes-cloud | not checked |
 | composio | josh | not checked |
 | context7 | josh | not checked |
 | deepwiki | josh | not checked |
-| edge-hub | hermes-cloud | not checked |
+| edge-hub | hermes-cloud | 2026-12-23 |
 | estate-heal | hermes-local | not checked |
 | external-agents | hermes-cloud | not checked |
 | figma | josh | not checked |
@@ -367,13 +367,13 @@ Credentials and renewals are shown as counts only.
 | local-chats | hermes-local | not checked |
 | microsoft-365 | josh | 2026-12-22 |
 | node_repl | hermes-local | not checked |
-| notion | josh | not checked |
+| notion | josh | 2026-12-23 |
 | onepassword | josh | not checked |
 | openclaw-tray | hermes-local | not checked |
 | outlook-local | hermes-local | not checked |
 | paperclip | hermes-cloud | not checked |
 | parallel-search | josh | not checked |
-| pc-monitor | hermes-local | not checked |
+| pc-monitor | hermes-local | 2026-12-23 |
 | playwright | hermes-local | not checked |
 | railway | josh | not checked |
 | search-everywhere | hermes-local | not checked |
@@ -418,17 +418,17 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Agent Estate | - | not checked |
+| Agent Estate | - | 2026-12-23 |
 | Agent Ops | - | not checked |
 | Shared AI rules | - | not checked |
-| Caring Contacts | - | not checked |
-| Cloudflare Edge Hub | - | not checked |
+| Caring Contacts | - | 2026-12-23 |
+| Cloudflare Edge Hub | - | 2026-12-23 |
 | Communication | - | not checked |
 | Deferred | - | not checked |
 | Lessons | - | not checked |
 | Medications | - | not checked |
-| PsychSift | - | not checked |
-| Ward Flow | - | not checked |
+| PsychSift | - | 2026-12-23 |
+| Ward Flow | - | 2026-12-23 |
 
 ## browser-routes
 

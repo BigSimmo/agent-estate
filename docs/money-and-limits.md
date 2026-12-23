@@ -28,11 +28,11 @@ Runaway token stop (F128, built 21 Dec 2026): `vm/services/paperclip-runaway-sto
 
 | Limit | Default | Override | Enforced in |
 | --- | --- | --- | --- |
-| PC jobs at once, all PC agents (`maxPcGlobalWip`) | 2 | `PAPERCLIP_PC_GLOBAL_WIP` | `vm/services/paperclip-lease-sidecar.mjs` |
+| PC jobs at once, all PC agents (`maxPcGlobalWip`) | 2 | `PAPERCLIP_PC_GLOBAL_WIP` (live VM override: 4 as of 20 Dec 2026) | `vm/services/paperclip-lease-sidecar.mjs` |
 | PC worker poll slots | 4 (range 1 to 8) | `PAPERCLIP_PC_WORKER_SLOTS` (1 restores the old serial worker) | `pc/worker/paperclip-pc-worker.mjs` |
 | Cloud lane slots on the PC worker | 1 (range 0 to 4) | `PAPERCLIP_PC_WORKER_CLOUD_SLOTS` (0 turns it off) | `pc/worker/paperclip-pc-worker.mjs` |
 | Cloud lane jobs (`maxCloudLaneWip`) | 2 | `PAPERCLIP_CLOUD_LANE_WIP` | sidecar |
-| Jobs per project (`maxProjectWip`) | 2 | `PAPERCLIP_PROJECT_WIP` (1 means one per project) | sidecar |
+| Jobs per project (`maxProjectWip`) | 2 | `PAPERCLIP_PROJECT_WIP` (1 means one per project; live VM override: 4 as of 20 Dec 2026) | sidecar |
 | Jobs per repo (`maxRepoWip`) | 1, across projects | not recorded | sidecar |
 | OpenClaw local jobs (`maxOpenclawLocalWip`) | 1 | `PAPERCLIP_OPENCLAW_LOCAL_WIP` | sidecar |
 | One registration waits for a PC slot | 5 minutes | `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs` (5 minutes) | sidecar |
