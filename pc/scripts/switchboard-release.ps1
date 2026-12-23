@@ -5,6 +5,7 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
         'release1\vm\switchboard\pc-session.mjs','release1\vm\switchboard\pc-line.mjs',
         'release1\vm\switchboard\pc-pipe.mjs','release1\vm\switchboard\host.mjs',
         'release1\vm\switchboard\openclaw-answer.mjs','release1\vm\switchboard\hermes-answer.py',
+        'release1\vm\switchboard\api-answer.mjs',
         'release1\vm\switchboard\pc-send.mjs','release1\vm\switchboard\trial-sender.mjs',
         'release1\vm\switchboard\trial.mjs','release1\guards\hardstops.mjs',
         'release1\guards\protect-ward-flow.mjs','release1\guards\save-before-delete.mjs',
