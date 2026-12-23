@@ -15,7 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PERTH = timezone(timedelta(hours=8))
-MODE_FILE = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\joshs\AppData\Local")) / "hermes" / "pc-control" / "context-mode.json"
+HERMES = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\joshs\AppData\Local")) / "hermes"
+MODE_FILE, CALM_FILE = HERMES / "pc-control" / "context-mode.json", HERMES / "run" / "calm-mute.json"
 MAX_LINES, MAX_CHARS = 12, 160
 RANK = {"RED": 0, "ESTOP": 0, "AMBER": 1}
 
@@ -68,6 +69,25 @@ def _mode(path: Path) -> str:
         return "build"
 
 
+def _calm_until(path: Path) -> datetime | None:
+    """When the current calm time ends, read as notify-josh.ps1 reads it: anything missing or odd means no calm time."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return _held_until(state) if isinstance(state, dict) else None
+
+
+def _on_hold(entries: list[dict], now: datetime, mode_file: Path, calm_file: Path) -> bool:
+    # Alerts held for ward, off or clinic time carry no end time, so the current mode decides. Calm time may have been
+    # started or extended since an alert was held, so the current state counts as well as each alert's own end time.
+    mode = _mode(mode_file)
+    if mode in ("ward", "off") or (mode == "clinic" and any("mode-clinic" in str(e.get("reason")) for e in entries)):
+        return True
+    ends = [_calm_until(calm_file)] + [_held_until(entry) for entry in entries]
+    return any(end and end > now for end in ends)
+
+
 def _put_back(sent: Path, queue: Path) -> None:
     if not queue.exists():
         os.rename(sent, queue)
@@ -77,7 +97,8 @@ def _put_back(sent: Path, queue: Path) -> None:
     os.rename(sent, sent.with_suffix(".returned"))
 
 
-def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mode_file: Path = MODE_FILE) -> str:
+def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mode_file: Path = MODE_FILE,
+            calm_file: Path = CALM_FILE) -> str:
     now = (now or datetime.now(PERTH)).astimezone(PERTH)
     queue = alerts / "morning-queue.jsonl"
     if not queue.exists() or not 7 <= now.hour < 21:
@@ -85,11 +106,7 @@ def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mo
     entries, damaged = _read(queue)
     if not entries and not damaged:
         return "no held alerts due"
-    # Alerts held for ward, off or clinic time carry no end time, so the current mode decides.
-    mode = _mode(mode_file)
-    if mode in ("ward", "off") or (mode == "clinic" and any("mode-clinic" in str(e.get("reason")) for e in entries)):
-        return "held alerts still on hold"
-    if any((until := _held_until(entry)) and until > now for entry in entries):
+    if _on_hold(entries, now, mode_file, calm_file):
         return "held alerts still on hold"
     if dry_run:
         return f"dry-run: {len(entries)} held alert(s) due"
@@ -100,6 +117,9 @@ def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mo
     os.rename(queue, sent)
     try:
         entries, damaged = _read(sent)
+        if _on_hold(entries, now, mode_file, calm_file):  # the late alert may itself be held
+            _put_back(sent, queue)
+            return "held alerts still on hold"
         (alerts / "new").mkdir(parents=True, exist_ok=True)
         tmp = alerts / "new" / f"{stamp}-AMBER-held.tmp"
         tmp.write_text(_summary(entries, damaged), encoding="utf-8")

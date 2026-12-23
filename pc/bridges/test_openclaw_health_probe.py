@@ -70,7 +70,7 @@ class HeldAlertTests(unittest.TestCase):
 
     def at(self, hour):
         return held.deliver(self.alerts, now=datetime(2026, 12, 23, hour, 5, tzinfo=held.PERTH),
-                            mode_file=self.alerts / "context-mode.json")
+                            mode_file=self.alerts / "context-mode.json", calm_file=self.alerts / "calm-mute.json")
 
     def sent(self):
         return [p.read_text(encoding="utf-8") for p in sorted((self.alerts / "new").glob("*.txt"))]
@@ -112,6 +112,32 @@ class HeldAlertTests(unittest.TestCase):
         with mock.patch.object(held.os, "rename", late):
             self.assertEqual(self.at(9), "delivered 2 held alert(s)")
         self.assertIn("late one", self.sent()[0])
+
+    def test_a_held_alert_written_during_delivery_keeps_everything_waiting(self):
+        self.hold({"text": "first"})
+        rename = held.os.rename
+
+        def late(src, dst):
+            if src == self.queue:
+                with self.queue.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"until": "2026-12-23T12:00:00+08:00", "text": "late one"}) + "\n")
+            rename(src, dst)
+        with mock.patch.object(held.os, "rename", late):
+            self.assertEqual(self.at(9), "held alerts still on hold")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.at(13), "delivered 2 held alert(s)")
+
+    def test_waits_for_calm_time_started_after_the_alert_was_held(self):
+        calm = self.alerts / "calm-mute.json"
+        self.hold({"until": "2026-12-23T07:00:00+08:00", "text": "a"})
+        calm.write_text(json.dumps({"until": "2026-12-23T12:00:00.0000000+08:00"}), encoding="utf-8-sig")
+        self.assertEqual(self.at(9), "held alerts still on hold")
+        self.assertEqual(self.sent(), [])
+        for odd in ("[]", "{broken", "{}"):
+            calm.write_text(odd)
+            self.assertIsNone(held._calm_until(calm))
+        calm.write_text(json.dumps({"until": "2026-12-23T12:00:00+08:00"}))
+        self.assertIn("delivered", self.at(13))
 
     def test_any_failure_keeps_old_and_new_alerts(self):
         self.hold({"text": "first"})
