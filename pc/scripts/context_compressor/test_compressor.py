@@ -102,6 +102,18 @@ class TestContextCompressor(unittest.TestCase):
         self.assertFalse(check_partial_pre["all_retained"])
         self.assertGreaterEqual(check_partial_pre["missing_count"], 1)
 
+    def test_plural_and_contracted_prohibitions_are_tagged(self) -> None:
+        phrasings = [
+            "Never share passwords.",
+            "Never send credentials by email.",
+            "Do not share secrets with anyone.",
+            "Don't share the password.",
+            "Never upload patients' names to cloud.",
+        ]
+        for text in phrasings:
+            with self.subTest(text=text):
+                self.assertTrue(compressor.classify_safety_tags(text), text)
+
     def test_zero_ml_top_level_imports(self) -> None:
         import ast
 
