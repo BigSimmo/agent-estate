@@ -34,6 +34,7 @@ const envMs = (name, fallback) => {
 };
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const OWNERSHIP_PROOF_KEEP_MS = 10_000;
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
 // 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
 // the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
@@ -583,7 +584,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     log: userOptions.log ?? ((line) => console.log(line)),
     skipLogIntervalMs: userOptions.skipLogIntervalMs ?? 60_000,
     queueWaitsFlushMs: userOptions.queueWaitsFlushMs ?? 5000,
+    // Proving who owns a finished run's task. Paperclip took 8 to 24 s for one task read on 22 Dec 2026. The wait stays
+    // under the workers' 15 s completion limit.
+    ownershipReadMs: userOptions.ownershipReadMs ?? 45_000,
+    ownershipWaitMs: userOptions.ownershipWaitMs ?? 10_000,
   };
+  const ownershipProofs = new Map(); // leaseId -> { done } while a completion is being proven
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
   const preferRecovery = new Set();
   const remoteRuns = new Map();
@@ -837,7 +843,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // one completion only when it is the same lease, the same worker seat, exit 0, inside the grace window, and the
   // board shows this run's own write made the task terminal (the same ownsResult proof a normal completion uses).
   // Nothing is reopened: the run stays cancelled in the ledger, the lease stays revoked, and the entry is consumed.
-  async function acceptLateCompletion(leaseId, worker, body) {
+  // Returns null to refuse, or 'unknown' when Paperclip has not answered yet and the worker may ask again.
+  function acceptLateCompletion(leaseId, worker, body, owned) {
     const entry = cancelledLeases.get(leaseId);
     if (!entry) return null;
     const { lease, cancelledAt } = entry;
@@ -847,12 +854,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
     if (!workerMayUseLease(worker, lease)) return null;
     if (body?.exitCode !== 0 || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
-    cancelledLeases.delete(leaseId); // One answer per lease, whatever the proof says.
-    let owned = false;
-    try { owned = await ownsResult(lease, { terminalOnly: true }); } catch { owned = false; }
-    // The board reads can take seconds; an ESTOP or shutdown in that time keeps the fence (same as stopped()).
-    if (!owned || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
-    cancelledLeases.set(leaseId, entry);
+    if (owned === null) return 'unknown';
+    if (owned !== 'closed') {
+      cancelledLeases.delete(leaseId); // One answer per lease, whatever the proof says.
+      return null;
+    }
     return settleLateCompletion(leaseId);
   }
 
@@ -1312,25 +1318,60 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return issue;
   }
 
+  // One read of the ownership proof. null = Paperclip gave no usable answer (slow, down or refusing), which proves nothing.
+  async function ownershipRead(path) {
+    const res = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null,
+      shutdown.signal, opts.ownershipReadMs).catch(() => null);
+    if (res?.statusCode === 404) return { json: null };
+    return res?.statusCode === 200 && res.json ? res : null;
+  }
+
   // The adapter may already have released ownership in a terminal update. In that case
   // require the actual transition by this run. A transport success is not task proof.
-  // terminalOnly: the run must already have released the task with its own terminal write (late completions).
-  async function ownsResult(lease, { terminalOnly = false } = {}) {
+  // 'held' = the run still holds the task, 'closed' = its own terminal write released it, false = neither,
+  // null = Paperclip did not answer, so it is not known.
+  async function ownsResult(lease) {
     const endpoint = `/api/issues/${encodeURIComponent(lease.issueId)}`;
-    const res = await boardRead(endpoint);
-    const issue = res?.issue ?? res;
+    const read = await ownershipRead(endpoint);
+    if (!read) return null;
+    const issue = read.json?.issue ?? read.json;
     if (issue?.id !== lease.issueId || issue.assigneeAgentId !== lease.agentId) return false;
     const owners = [issue.executionRunId, issue.checkoutRunId].filter(Boolean);
-    if (owners.length) return !terminalOnly && owners.every(id => id === lease.runId);
+    if (owners.length) return owners.every(id => id === lease.runId) && 'held';
     if (!['done', 'blocked', 'in_review'].includes(issue.status)) return false;
-    const result = await boardRead(`${endpoint}/activity`);
-    const events = Array.isArray(result) ? result : result?.items;
+    const feed = await ownershipRead(`${endpoint}/activity`);
+    if (!feed) return null;
+    const events = Array.isArray(feed.json) ? feed.json : feed.json?.items;
     if (!Array.isArray(events)) return false;
     const changes = events.filter(e => e?.action === 'issue.updated' && e.details?.status);
     changes.sort((a,b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     const last = changes[0];
     return last?.runId === lease.runId && last.details.status === issue.status &&
-      Date.parse(last.createdAt) >= lease.claimedAt;
+      Date.parse(last.createdAt) >= lease.claimedAt && 'closed';
+  }
+
+  // Waits a short while for the proof and answers null if it is still running, so the worker can ask again. The read
+  // carries on meanwhile and the next request joins it: a slow Paperclip needs one long read, not many cut-off ones.
+  // Runs outside the lease lock, so it never holds up heartbeats or other completions.
+  async function proveOwnership(leaseId, lease) {
+    let proof = ownershipProofs.get(leaseId);
+    if (!proof) {
+      proof = {};
+      ownershipProofs.set(leaseId, proof);
+      proof.done = ownsResult(lease).catch(() => null).then((value) => {
+        // Kept only long enough for the worker's next request; an older answer, or none, is read again.
+        const forget = () => { if (ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId); };
+        if (value === null) forget();
+        else setTimeout(forget, OWNERSHIP_PROOF_KEEP_MS).unref();
+        return { value };
+      });
+    }
+    let timer;
+    const answer = await Promise.race([proof.done, new Promise((resolve) => { timer = setTimeout(resolve, opts.ownershipWaitMs, null); })]);
+    clearTimeout(timer);
+    if (!answer) return null;
+    if (ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId);
+    return answer.value;
   }
 
   async function tryClaimWork(agentFilter, scope, signal, checkPoll) {
@@ -1943,10 +1984,30 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const leaseId = decodeURIComponent(relOrCompleteMatch[1]);
         const action = relOrCompleteMatch[2];
         const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
+        const unconfirmed = () => {
+          opts.log(`[sidecar] lease ${leaseId} completion not confirmed yet: Paperclip has not said who owns the task`);
+          return sendJson(res, 503, { error: 'ownership_unconfirmed', leaseId });
+        };
+        // Prove ownership before taking the lock. Everything else is checked again inside it. If Paperclip cancels the
+        // run meanwhile (the cancel route does not take the lock), 'held' is out of date, so read once more.
+        let owned = null;
+        let wasRevoked = false;
+        if (action === 'complete') {
+          for (let read = 0; read < 2; read += 1) {
+            wasRevoked = store.isRevoked(leaseId);
+            const target = wasRevoked ? cancelledLeases.get(leaseId)?.lease : store.getLease(leaseId);
+            if (target?.kind !== 'remote_run' || !workerMayUseLease(worker, target) || readEstop(opts.estopFile).active ||
+                !Number.isInteger(body?.exitCode) || (wasRevoked && body.exitCode !== 0) ||
+                (!wasRevoked && target.expiresAt <= opts.nowFn())) break;
+            owned = await proveOwnership(leaseId, target);
+            if (owned !== 'held' || wasRevoked || !store.isRevoked(leaseId)) break;
+          }
+        }
         return await withLock(async () => {
           if (store.isRevoked(leaseId)) {
             if (action === 'complete') {
-              const late = await acceptLateCompletion(leaseId, worker, body);
+              const late = acceptLateCompletion(leaseId, worker, body, owned === 'held' && !wasRevoked ? null : owned);
+              if (late === 'unknown') return unconfirmed();
               if (late) return sendJson(res, 200, late);
             }
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
@@ -1968,14 +2029,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
             if (action === 'complete') {
-              const owned = await ownsResult(lease);
-              // Paperclip cancelled the run while this completion was proving ownership (the cancel route does not
-              // take this lock). Same rule as a completion that arrives after the cancel.
-              if (owned && code === 0 && rec.status === 'cancelled' && cancelledLeases.has(leaseId)) {
-                const late = await acceptLateCompletion(leaseId, worker, body);
-                if (late) return sendJson(res, 200, late);
-              }
-              if (!owned || stopped() || rec.status !== 'leased' || !store.getLease(leaseId)) return rejectStale();
+              // No answer is not a "no": keep the lease and let the worker ask again while it lasts.
+              if (owned === null) return unconfirmed();
+              if (!owned) return rejectStale();
             }
             const done = action === 'complete' && code === 0;
             if (!archiveRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,

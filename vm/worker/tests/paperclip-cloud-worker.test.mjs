@@ -407,6 +407,28 @@ test("a valid renewal extends the watchdog; a later hang stops the child at the 
   } finally { sb.done(); }
 });
 
+test("the same completion is sent again only while the sidecar says nothing is settled, and never after a stop", async () => {
+  const run = async (codes, during) => {
+    const sb = sandbox();
+    try {
+      let code;
+      let worker;
+      const side = fakeSidecar({
+        complete: () => { code = codes.shift(); during?.(worker); if (code === null) throw new Error("lost"); return code; },
+        receipt: (action, id) => code === 503 ? { error: "ownership_unconfirmed", leaseId: id } : defaultReceipt(action, id),
+      });
+      worker = makeWorker(sb, { fetchFn: side.fetchFn, completionRetryMs: 1 });
+      const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+      const sent = side.of("complete");
+      assert.equal(new Set(sent.map(({ body }) => JSON.stringify(body))).size, 1);
+      return [sent.length, r.closed, r.statusCode ?? null, worker.unresolvedCompletions];
+    } finally { sb.done(); }
+  };
+  assert.deepEqual((await run([503, 503, 200])).slice(0, 2), [3, true]);
+  assert.deepEqual(await run([503, null, 200]), [2, false, null, 1]);
+  assert.deepEqual(await run([503, 200], (worker) => { worker.stopping = true; }), [1, false, 503, 1]);
+});
+
 test("a 410 on complete is treated as fenced", async () => {
   const sb = sandbox();
   try {

@@ -30,6 +30,8 @@ export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
 const COMPLETION_TIMEOUT_MS = 15_000;
+const COMPLETION_RETRY_MS = 2_000;
+const COMPLETION_RETRY_FOR_MS = 150_000; // Well inside the lease, which outlives the last heartbeat by its TTL.
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const RELAY_TIMEOUT_MS = 15_000;
 const HEARTBEAT_RETRY_BASE_MS = 1_000;
@@ -900,6 +902,8 @@ export class PaperclipPcWorker {
     this.pollWaitSec = options.pollWaitSec ?? DEFAULT_POLL_WAIT_SEC;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.postExitMs = options.postExitMs ?? DEFAULT_POST_EXIT_MS;
+    this.completionRetryMs = options.completionRetryMs ?? COMPLETION_RETRY_MS;
+    this.completionRetryForMs = options.completionRetryForMs ?? COMPLETION_RETRY_FOR_MS;
     this.fetchFn = options.fetchFn || globalThis.fetch;
     this.spawnFn = options.spawnFn || spawn;
     this.cloudIntakePath = options.cloudIntakePath || DEFAULT_CLOUD_INTAKE;
@@ -1381,7 +1385,10 @@ export class PaperclipPcWorker {
 
     let statusCode = null;
     let receipt;
-    if (!bodyTooLarge) {
+    const retryUntil = Date.now() + this.completionRetryForMs;
+    for (let retry = !bodyTooLarge; retry;) {
+      retry = false;
+      statusCode = null;
       const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
       if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
       try {
@@ -1394,9 +1401,15 @@ export class PaperclipPcWorker {
         });
         statusCode = res.status;
         if (statusCode === 200) receipt = await res.json();
+        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
+        else if (statusCode === 503) retry = (await res.json())?.error === "ownership_unconfirmed";
         else await res.body?.cancel();
       } catch {
         // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+      if (retry) {
+        await realSleep(this.completionRetryMs);
+        retry = Date.now() < retryUntil;
       }
     }
     if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
