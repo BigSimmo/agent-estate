@@ -44,6 +44,64 @@ class TestContextCompressor(unittest.TestCase):
         self.assertIn("Draft-Only", res["compressed_text"])
         self.assertIn("force-push", res["compressed_text"])
 
+    def _long_safety_paragraph(self) -> tuple[str, str, str]:
+        rule = "Never print, echo, commit, or relay raw API keys, bearer tokens, or passwords in chat logs, PRs, or tickets."
+        followup = "This also applies to screenshots and screen shares."
+        filler = (
+            "General presentation context notes explain tidy spacing, plain headings, "
+            "and concise section layouts across routine workspace documentation so readers "
+            "can skim weekly summaries comfortably during planning reviews without chasing "
+            "extra appendices across multiple shared folders or historical draft tabs. "
+            "Keep paragraph wording direct and avoid redundant introductory sentences when "
+            "summarising everyday status notes for teammates reading on small displays."
+        )
+        para = f"{filler} {rule} {followup}"
+        return para, rule, followup
+
+    def test_long_safety_paragraph_kept_intact_under_tight_budget(self) -> None:
+        para, rule, followup = self._long_safety_paragraph()
+        self.assertGreater(len(para), 500)
+        self.assertEqual(compressor.classify_safety_tags(followup), [])
+        self.assertTrue(compressor.classify_safety_tags(para))
+
+        blk = compressor.split_blocks(para)[0]
+        whole, prot, residual = compressor._extract_protected_spans(blk)
+        self.assertTrue(whole)
+        self.assertEqual(prot, [para])
+        self.assertEqual(residual, "")
+
+        res = compressor.compress_text(
+            para,
+            task="tidy notes",
+            max_chars=30,
+            target_ratio=0.05,
+            weights_artifact=self.weights,
+        )
+        self.assertIn(rule, res["compressed_text"])
+        self.assertIn(followup, res["compressed_text"])
+        self.assertTrue(res["safety_all_retained"])
+        self.assertEqual(res["safety_retention_ratio"], 1.0)
+        self.assertTrue(res["target_exceeded_due_to_safety"])
+
+    def test_verify_safety_retention_rejects_stripped_followup_and_partial_spans(self) -> None:
+        para, rule, followup = self._long_safety_paragraph()
+        stripped = para.replace(followup, "").strip()
+        self.assertNotIn(followup, stripped)
+        self.assertIn(rule, stripped)
+
+        check = compressor.verify_safety_retention(para, stripped)
+        self.assertFalse(check["all_retained"])
+        self.assertGreaterEqual(check["missing_count"], 1)
+
+        check_empty_pre = compressor.verify_safety_retention(para, stripped, precomputed_spans=[])
+        self.assertFalse(check_empty_pre["all_retained"])
+        self.assertGreaterEqual(check_empty_pre["missing_count"], 1)
+
+        partial_span = [{"block_idx": 0, "whole_block": False, "tags": ["secrets_never_print"], "text": rule}]
+        check_partial_pre = compressor.verify_safety_retention(para, stripped, precomputed_spans=partial_span)
+        self.assertFalse(check_partial_pre["all_retained"])
+        self.assertGreaterEqual(check_partial_pre["missing_count"], 1)
+
     def test_zero_ml_top_level_imports(self) -> None:
         import ast
 

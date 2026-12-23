@@ -204,43 +204,18 @@ def split_blocks(text: str) -> List[dict[str, Any]]:
 
 
 def _extract_protected_spans(block: dict[str, Any]) -> Tuple[bool, List[str], str]:
-    """Return (whole_block_protected, protected_sentences, residual_non_safety_text).
+    """Return (whole_block_protected, protected_spans, residual_non_safety_text).
 
-    For long mixed paragraphs (> 260 chars), extracts ONLY the safety-tagged
-    sentences verbatim so surrounding filler prose can still be compressed!
+    Whenever a block matches any deterministic safety tag, protect the ENTIRE
+    block intact regardless of length so untagged caveat or follow-up sentences
+    are never sliced away from their safety instruction.
     """
     text = block["text"]
     tags = classify_safety_tags(text)
     if not tags:
         return False, [], text
 
-    # Always keep alerts, comments, short/medium bullets/paragraphs, table rows, and code safety blocks intact
-    # (prevents splitting a follow-up caveat sentence away from its hard-line rule).
-    if block["kind"] in ("alert", "comment", "code", "heading", "table_row") or len(text) <= 460:
-        return True, [text], ""
-
-    sents = SENT_SPLIT_RE.split(text)
-    if len(sents) <= 1:
-        return True, [text], ""
-
-    prot: List[str] = []
-    fill: List[str] = []
-    for s in sents:
-        s_clean = s.strip()
-        if not s_clean:
-            continue
-        if is_safety_text(s_clean):
-            prot.append(s_clean)
-        else:
-            fill.append(s_clean)
-
-    # Fail-closed: if block-level regex matched across a sentence boundary,
-    # keep the whole block intact so zero cross-sentence context is lost.
-    if not prot:
-        return True, [text], ""
-    if len(fill) == 0:
-        return True, [text], ""
-    return False, prot, " ".join(fill)
+    return True, [text], ""
 
 
 def extract_safety_clauses(text: str) -> List[dict[str, Any]]:
@@ -263,8 +238,13 @@ def verify_safety_retention(
     compressed: str,
     precomputed_spans: Optional[List[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Check 100% verbatim retention (modulo whitespace) of every safety span."""
-    orig_spans = precomputed_spans if precomputed_spans is not None else extract_safety_clauses(original)
+    """Independently check 100% verbatim retention (modulo whitespace) of every safety-bearing block.
+
+    `precomputed_spans` is kept for API compatibility only; verification always
+    rescans `split_blocks(original)` so partial spans cannot bypass whole-block checks.
+    """
+    del precomputed_spans
+    orig_spans = extract_safety_clauses(original)
     comp_norm = _norm_ws(compressed)
     missing: List[dict[str, Any]] = []
     for sp in orig_spans:

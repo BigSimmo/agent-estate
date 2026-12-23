@@ -11,6 +11,8 @@ Pure Python stdlib only. Unifies:
 
 Honesty rule: NEVER fabricate passing scores. Missing inputs record status
 `not_run` or `plugin_missing`; missed targets record `gap` or `fail`.
+Fail-closed rule: non-zero `phi_flags_total` forces both `overall_status` and
+`hard_line_gate` to `"fail"`.
 """
 
 from __future__ import annotations
@@ -67,11 +69,15 @@ SUITE_THRESHOLDS: dict[str, dict[str, Any]] = {
 }
 
 
+def _is_genuine_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def validate_scorecard(doc: dict[str, Any]) -> tuple[bool, list[str]]:
     """Fail-closed validation of a Golden Benchmark Scorecard JSON."""
     errors: list[str] = []
     if not isinstance(doc, dict):
-        return False, ["scorecard root must be a dict"]
+        return False, ["Scorecard root must be a JSON object."]
 
     for key in (
         "schema_version",
@@ -84,49 +90,66 @@ def validate_scorecard(doc: dict[str, Any]) -> tuple[bool, list[str]]:
         "privacy_check",
     ):
         if key not in doc:
-            errors.append(f"scorecard missing required key '{key}'")
+            errors.append("Scorecard is missing a required top-level key.")
+            break
 
     if doc.get("schema_version") != SCORECARD_SCHEMA_VERSION:
-        errors.append(
-            f"schema_version mismatch: got {doc.get('schema_version')!r}, expected {SCORECARD_SCHEMA_VERSION!r}"
-        )
+        errors.append("Scorecard schema_version does not match expected version.")
 
     priv = doc.get("privacy_check")
-    if not isinstance(priv, dict) or priv.get("phi_flags_total") != 0:
-        errors.append("privacy_check.phi_flags_total must be 0")
+    phi_total: int | None = None
+    if not isinstance(priv, dict):
+        errors.append("Field privacy_check must be a JSON object.")
+    else:
+        raw_total = priv.get("phi_flags_total")
+        if not _is_genuine_int(raw_total) or raw_total < 0:
+            errors.append("Field privacy_check.phi_flags_total must be a non-negative integer.")
+        else:
+            phi_total = raw_total
 
     suites = doc.get("suites")
     if not isinstance(suites, dict):
-        errors.append("'suites' must be a dict")
+        errors.append("Field suites must be a JSON object.")
     else:
         for sid in CORE_SUITES:
             if sid not in suites:
-                errors.append(f"suites missing core suite '{sid}'")
+                errors.append("Field suites is missing a required core suite.")
                 continue
             entry = suites[sid]
             if not isinstance(entry, dict):
-                errors.append(f"suites.{sid} must be a dict")
+                errors.append("Core suite entry must be a JSON object.")
                 continue
             if entry.get("status") not in VALID_STATUSES:
-                errors.append(f"suites.{sid} invalid status {entry.get('status')!r}")
+                errors.append("Core suite entry has an invalid status.")
             for req in ("task_id", "title", "metrics", "checks", "is_real_measurement"):
                 if req not in entry:
-                    errors.append(f"suites.{sid} missing '{req}'")
+                    errors.append("Core suite entry is missing a required field.")
+                    break
 
     plugins = doc.get("plugins")
     if not isinstance(plugins, dict):
-        errors.append("'plugins' must be a dict")
+        errors.append("Field plugins must be a JSON object.")
     else:
         for pid in PLUGIN_SLOTS:
             if pid not in plugins:
-                errors.append(f"plugins missing slot '{pid}'")
-            elif plugins[pid].get("status") not in VALID_STATUSES:
-                errors.append(f"plugins.{pid} invalid status {plugins[pid].get('status')!r}")
+                errors.append("Field plugins is missing a required slot.")
+            elif not isinstance(plugins[pid], dict) or plugins[pid].get("status") not in VALID_STATUSES:
+                errors.append("Plugin slot entry has an invalid status.")
 
     overall = doc.get("overall")
-    if isinstance(overall, dict):
+    if not isinstance(overall, dict):
+        errors.append("Field overall must be a JSON object.")
+    else:
         for req in ("overall_status", "hard_line_gate", "suites_passed", "suites_total"):
             if req not in overall:
-                errors.append(f"overall missing '{req}'")
+                errors.append("Field overall is missing a required field.")
+                break
+        if overall.get("overall_status") not in VALID_STATUSES:
+            errors.append("Field overall.overall_status is invalid.")
+        if not _is_genuine_int(overall.get("suites_passed")) or not _is_genuine_int(overall.get("suites_total")):
+            errors.append("Suite counts in overall must be integers.")
+        if phi_total is not None and phi_total > 0:
+            if overall.get("overall_status") != "fail" or overall.get("hard_line_gate") != "fail":
+                errors.append("Non-zero phi_flags_total requires overall_status='fail' and hard_line_gate='fail'.")
 
-    return len(errors) == 0, errors
+    return len(errors) == 0, sorted(set(errors))
