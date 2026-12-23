@@ -5,7 +5,7 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkPaperclipPhiTier, redactForStoreSend } from "./phi-filter.mjs";
+import { applyItem8RoutePolicy, redactForStoreSend } from "./phi-filter.mjs";
 
 // Per-worker key file (written once from the cloud key store; user-only ACL). Never logged.
 export const DEFAULT_WORKER_TOKEN_FILE = path.join(os.homedir(), ".paperclip", "secrets", "pc-worker.key");
@@ -30,6 +30,8 @@ export const DEFAULT_POST_EXIT_MS = 3_000;
 export const DEFAULT_BOOT_THRESHOLD_SEC = 1800;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Limit for the whole serialized UTF-8 body.
 const COMPLETION_TIMEOUT_MS = 15_000;
+const COMPLETION_RETRY_MS = 2_000;
+const COMPLETION_RETRY_FOR_MS = 150_000; // Well inside the lease, which outlives the last heartbeat by its TTL.
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const RELAY_TIMEOUT_MS = 15_000;
 const HEARTBEAT_RETRY_BASE_MS = 1_000;
@@ -666,17 +668,37 @@ export function resolveWorktreePath({ worktreeBase = DEFAULT_WORKTREE_BASE, issu
 }
 
 /**
- * Validate outbound Paperclip payload with Option A `paperclip` PHI tier.
+ * The caller proof for a lease, carried to the expiry its last confirmed heartbeat returned. Every renewal is checked
+ * (same lease, expiry ahead) before it reaches here; without one the proof keeps the expiry it was granted with. A
+ * receipt that names a different or unverified caller drops the proof, so the output is withheld.
  */
-export function validatePaperclipWritePayload(payload) {
-  const check = checkPaperclipPhiTier(payload);
-  if (!check.allowed) {
-    const err = new Error(`Option A paperclip PHI tier blocked write: ${check.reason}`);
+export function renewedCallerAuth(callerAuth, renewal) {
+  if (!callerAuth || typeof callerAuth !== "object" || Array.isArray(callerAuth) || callerAuth.verified !== true) return null;
+  if (!renewal || !Number.isFinite(renewal.expiresAt)) return callerAuth;
+  const now = renewal.callerAuth;
+  if (now !== undefined && (now?.verified !== true || now.agentId !== callerAuth.agentId ||
+      now.verificationMethod !== callerAuth.verificationMethod)) return null;
+  if (callerAuth.expiresAt === undefined || callerAuth.expiresAt === null) return callerAuth;
+  return { ...callerAuth, expiresAt: renewal.expiresAt };
+}
+
+/**
+ * Validate outbound Paperclip payload with the Item 8 route policy (verified allowlisted own-agent masks name+UMRN;
+ * secrets/cards/TFN/Medicare/passport stay blocked everywhere; unverified/unlisted callers are blocked).
+ */
+export function validatePaperclipWritePayload(payload, { callerAuth = null, context, allowlist, allowedBoardUserIds } = {}) {
+  const policy = applyItem8RoutePolicy(payload, callerAuth, {
+    context,
+    ...(allowlist ? { allowlist } : {}),
+    ...(allowedBoardUserIds ? { allowedBoardUserIds } : {}),
+  });
+  if (!policy.allowed) {
+    const err = new Error(`Item 8 patient/secret policy blocked write: ${policy.outcome}`);
     err.statusCode = 422;
-    err.phiCheck = check;
+    err.phiCheck = policy;
     throw err;
   }
-  return check;
+  return policy;
 }
 
 /**
@@ -900,6 +922,8 @@ export class PaperclipPcWorker {
     this.pollWaitSec = options.pollWaitSec ?? DEFAULT_POLL_WAIT_SEC;
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.postExitMs = options.postExitMs ?? DEFAULT_POST_EXIT_MS;
+    this.completionRetryMs = options.completionRetryMs ?? COMPLETION_RETRY_MS;
+    this.completionRetryForMs = options.completionRetryForMs ?? COMPLETION_RETRY_FOR_MS;
     this.fetchFn = options.fetchFn || globalThis.fetch;
     this.spawnFn = options.spawnFn || spawn;
     this.cloudIntakePath = options.cloudIntakePath || DEFAULT_CLOUD_INTAKE;
@@ -1061,7 +1085,7 @@ export class PaperclipPcWorker {
           const now = Date.now();
           if (signal.aborted || now >= deadline) return unavailable;
           return receipt?.ok === true && receipt.lease?.leaseId === leaseId && Number.isFinite(expiresAt) && expiresAt > now
-            ? { status: 200, expiresAt }
+            ? { status: 200, expiresAt, callerAuth: receipt.lease.verifiedCallerAuth }
             : { status: 200, reason: "unverified_heartbeat" };
         })(),
       ]);
@@ -1167,6 +1191,7 @@ export class PaperclipPcWorker {
     const abortController = new AbortController();
     const renewController = new AbortController();
     let expiresAt = confirmation.expiresAt;
+    let renewal = confirmation;
     let leaseLoss;
     let freezeRelay;
     let hbTimer;
@@ -1252,6 +1277,7 @@ export class PaperclipPcWorker {
         if (receivedAt >= expiresAt) return loseLease(expired);
         if (!(hb.expiresAt > receivedAt)) return loseLease(hb);
         expiresAt = hb.expiresAt;
+        renewal = hb;
         armExpiryTimer();
         scheduleHeartbeat();
       }, Math.min(this.heartbeatMs, (expiresAt - Date.now()) / 2));
@@ -1353,7 +1379,14 @@ export class PaperclipPcWorker {
     // the run hangs until lease expiry. The rejected content is never sent or logged.
     let outputWithheld = false;
     try {
-      validatePaperclipWritePayload(summaryPayload);
+      const checked = validatePaperclipWritePayload(summaryPayload, {
+        callerAuth: renewedCallerAuth(lease.verifiedCallerAuth, renewal),
+        // The task's own text is not sent, but a name here and a number there still identify the patient.
+        context: { issueTitle: issue?.title ?? "", description: issue?.description ?? "", leaseDescription: lease.description ?? "" },
+      });
+      if (checked.masked && checked.value && typeof checked.value.body === "string") {
+        summaryPayload.body = checked.value.body;
+      }
     } catch {
       outputWithheld = true;
       summaryPayload.body = "output withheld: patient identifier check failed";
@@ -1381,9 +1414,13 @@ export class PaperclipPcWorker {
 
     let statusCode = null;
     let receipt;
-    if (!bodyTooLarge) {
+    const retryUntil = Date.now() + this.completionRetryForMs;
+    for (let retry = !bodyTooLarge; retry;) {
+      retry = false;
+      statusCode = null;
       const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
       if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
+      const askedAt = Date.now();
       try {
         const res = await this.fetchFn(completeUrl, {
           method: "POST",
@@ -1394,9 +1431,16 @@ export class PaperclipPcWorker {
         });
         statusCode = res.status;
         if (statusCode === 200) receipt = await res.json();
+        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
+        else if (statusCode === 503) retry = (await res.json())?.error === "ownership_unconfirmed";
         else await res.body?.cancel();
       } catch {
         // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+      if (retry) {
+        // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
+        await realSleep(Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt)));
+        retry = Date.now() < retryUntil;
       }
     }
     if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {

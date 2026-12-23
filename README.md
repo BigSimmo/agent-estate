@@ -24,6 +24,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/bridges/board-review-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\board-review-launcher.vbs` |
 | `pc/bridges/bridge_state.py` | `C:\Users\joshs\.paperclip\bridges\bridge_state.py` |
 | `pc/bridges/enable-remote-access.ps1` | `C:\Users\joshs\.paperclip\bridges\enable-remote-access.ps1` |
+| `pc/bridges/held-alerts-digest.py` | `C:\Users\joshs\.paperclip\bridges\held-alerts-digest.py` |
 | `pc/bridges/notion-dispatch-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-dispatch-launcher.vbs` |
 | `pc/bridges/notion-sync-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-sync-launcher.vbs` |
 | `pc/bridges/openclaw-health-probe.py` | `C:\Users\joshs\.paperclip\bridges\openclaw-health-probe.py` |
@@ -61,9 +62,12 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-automation-checker.mjs` | `/opt/paperclip/services/paperclip-automation-checker.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-automation-census.mjs` | `/opt/paperclip/services/paperclip-automation-census.mjs` (imported by the checker; install both together) |
+| `vm/services/paperclip-connector-signins.mjs` | `/opt/paperclip/services/paperclip-connector-signins.mjs` (imported by the checker; install it first) |
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-review-handover.mjs` | `/opt/paperclip/services/paperclip-review-handover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
 | `vm/worker/paperclip-cloud-worker.mjs` | `/opt/paperclip/worker/paperclip-cloud-worker.mjs` |
@@ -92,7 +96,15 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
 
-Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+
+A sweep also needs a recent complete automation check (the schedule directory read, every write landed). When none has finished for three hours, including when the check is switched off, the sweeper sends `/log` instead of a success ping. Healthchecks.io records it without counting it, so the check runs out and alerts. To test it, set `PAPERCLIP_AUTOMATION_CHECK=off` for just over three hours, confirm the alert arrives, then remove the setting.
+
+If only one job's own evidence source is unreadable, that job is listed under "Could not check" and gets its own alert after a day; the outside watch stays quiet.
+
+## Automation checks: job list and undo
+
+The automation checker reads the reviewed job list from `docs/automation-register.json` on `review-base`, so a merged change takes effect without a separate install. If that copy is unreadable, invalid, or would stop watching more than a quarter of the active jobs, it uses the installed `/opt/paperclip/automation-register.json` and says so on the Automation freshness page. This needs the repository to be public; if it becomes private, the checker falls back to the installed copy. Set `PAPERCLIP_AUTOMATION_REGISTER_SOURCE=installed` to pin the installed copy.
 
 ## Completion evidence deployment
 
@@ -154,9 +166,12 @@ the issue to `in_progress` for that run, and the run report set it back to `bloc
   unchanged, and a human cancelled/done decision that lands during the write is restored with the board key. Leave it
   off until the upstream transition can be made conditional. Closing still needs the `[PROOF]` checks.
   Attachment uploads (G32): plain text files (strict UTF-8) and multipart text parts are scanned (text and file names)
-  with the shared secret and patient filters and forwarded untouched. Every PDF is refused for now
-  (`pdf_coverage_unverified`: the scanner cannot prove it read every page), as are patient details, secrets and other
-  content that cannot be read (images, archives), all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
+  with the shared secret and patient filters and forwarded untouched. A PDF passes only if all its text
+  could be read (`paperclip-pdf-parser.mjs`: standard fonts and encodings, Flate and ASCII85 streams, no images, forms or
+  attachments) and the filters find nothing. Text that may be hidden (white, clipped, covered, off the page) is still
+  screened, and the page is screened again without it; the scanner does not prove what a reader sees. Names or numbers
+  written one character at a time are refused; answer boxes, option lists and weekday headers are not. Everything else
+  that cannot be read is refused, as are patient details and secrets, all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
   refusal; there is no name-only exception for unreadable files. Status-change refusals are HTTP 409
   `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
   change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
@@ -199,7 +214,7 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 
 ## Retired components
 
-Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The old Telegram `remote_ask` / `/admin yes` approval route is retired; since 19 Dec 2026 (JOSA-993), verified Telegram owner approvals go through `ai-rules` `channel_approval.py` (numeric ID allowlist), on hosts where its adapter is installed, while ESTOP release and agent resume remain owner-only. `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
 
 ## Model switchboard (F201)
 

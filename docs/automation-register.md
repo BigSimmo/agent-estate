@@ -34,13 +34,17 @@ Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are l
 
 1. Open a PR against `review-base` editing the item under `registry/automations/`. Set `status` to `paused` or `retired` when appropriate. Retain retired entries.
 2. Update JOSA-770: make sure the job has a row in one of the **Schedule directory** documents with a `Last` time, and add its source id or job name to `aliases`. Say what changed in a comment.
-3. Regenerate the checked-in projection with `python registry/build.py automation-register --output docs/automation-register.json`. After merge, deploy the same generated file to the VM (`/opt/paperclip/automation-register.json`) with a backup and one-step undo; the sweeper reads it from there.
+3. Regenerate the checked-in projection with `python registry/build.py automation-register --output docs/automation-register.json`. After merge the sweeper reads it from `review-base` within about 30 minutes. The copy at `/opt/paperclip/automation-register.json` is the fallback; refresh it with a backup and one-step undo when the Automation freshness page says it is older.
 
 ## How staleness is detected (cloud, no PC needed)
 
 The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** documents (read-only; default keys `agents`, `projects`, `windows-a-l`, `windows-m-z`, override with `PAPERCLIP_AUTOMATION_DOC_KEYS`), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
 
 - **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job.
+- **Last run failed:** a job whose newest directory row is recorded as an error is listed under "Last run failed" and alerted like a stale one, never counted as fresh.
+- **Alert cancelled by someone:** pauses that job's alert for three days, and the page lists it. If the job is still not healthy after that, a new alert is raised.
+- **JOSA-770 closed:** checking continues, and the hub goes back to the backlog at most once a day.
+- **No complete check for three hours:** the sweeper withholds its outside success ping (see "Sweeper outside watch" in `README.md`).
 - **Fresh again, paused, retired or removed:** the issue is closed with a comment.
 - Updates JOSA-770 **Automation freshness** (only when its content changed). The Hub publisher owns **Overview**.
 
@@ -49,6 +53,34 @@ Evidence comes from two places: rows in the Schedule directory documents, and sw
 A job with no recorded evidence counts as stale unless its fixed `firstEvidenceDueAt` is still in the future. While awaiting first evidence, the checker leaves any existing alert open and lists the deadline in **Automation freshness**.
 
 Refresh Local Chats runs every four hours. The checker uses the server timestamp of the scheduled receipt posted by the responsible account on JOSA-722. This measures run reporting. JOSA-722 tracks Work, ChatGPT and Dot outcomes. If Paperclip cannot read the receipts, the checker holds this job's alert state and continues checking the other jobs.
+
+## Cloud census of real schedules
+
+A Claude scheduled task runs `registry/census.py` daily at 09:10 AWST, with no PC involved. It reads every scheduled GitHub workflow and Claude task, compares them with `registry/automations/`, and writes the private JOSA-770 document `schedule-census`. The checker then:
+
+- uses each job's real last run as evidence, matched by the census id (`gha-<repo>-<workflow>` or `claude-routine-<id>`), which can be a record's id or alias;
+- keeps one alert, for `cloud-schedule-census`, listing jobs that run but are not listed here, missed their schedule, failed, or are listed but gone from their scheduler. It closes when the list is clear;
+- treats a census over 30 hours old as stale, and refuses one whose digest, format or time is wrong.
+
+On Sundays the task adds two invented jobs (`--drill`); the alert must name both that day and drop them the next.
+
+"Started" on a Claude task proves only that the run began. Systems the census cannot read (now Cloudflare, Supabase, Railway and three GitHub repositories) are named on the Automation freshness page. PC, Codex, ChatGPT, Hermes and OpenClaw schedules still come from the Schedule directory documents.
+
+This repository is public, so a job in a private repository is listed as `github-private-<hash>` with a neutral name. `observe_github.private_id(repo, workflow)` gives the file name.
+
+Undo: set `registry/automations/cloud-schedule-census.json` to `paused`.
+
+## Weekly connector sign-in tests
+
+A Claude scheduled task makes one harmless read through every connector whose `registry/connections/` record names a `testCall`, on Sundays at 10:40 AWST, and writes the private JOSA-770 document `connector-signin-tests` with `registry/signin_tests.py`. It stores only the result: `worked`, `failed` (the service refused the sign-in) or `could not test` (timeout, sleeping PC, or a connector the task does not hold). The checker then:
+
+- keeps one alert, for `connector-signin-tests`, naming each connector that refused the sign-in or that used to work and could not be tested two weekly runs in a row. A refused connector stays on the list until it is seen working, even if a later run could not test it. The alert closes when the list is clear;
+- lists every untested connector as not covered on the Automation freshness page, never as working;
+- treats a document over nine days old as stale, and refuses one whose digest, format or time is wrong.
+
+After repairing a connector, run the task by hand so its alert closes without waiting a week. Connectors that exist only on the PC stay "could not test".
+
+**Switching it on:** the record starts `paused`. Install `paperclip-connector-signins.mjs`, then the checker, run the task once (`build --first-run`; every later run passes the last document with `--previous`), check the document, and only then set `registry/automations/connector-signin-tests.json` to `active`. Undo: set it back to `paused`.
 
 ## Fleet publisher check-in (JOSA-1282)
 

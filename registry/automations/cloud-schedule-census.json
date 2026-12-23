@@ -1,0 +1,24 @@
+{
+  "name": "Daily cloud census of scheduled jobs",
+  "source": "Claude scheduled task trig_01KvmnX8g1Zdz2twYEZioxYE",
+  "checker": {
+    "id": "cloud-schedule-census",
+    "aliases": [
+      "claude-routine-trig_01kvmnx8g1zdz2twyezioxye"
+    ],
+    "owner": "claude",
+    "host": "claude-routine",
+    "schedule": {
+      "cron": "10 9 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Reads the schedules GitHub and Claude really hold and compares them with this registry",
+    "maxGapMinutes": 1800,
+    "firstEvidenceDueAt": "2026-12-24T12:00:00+08:00",
+    "evidence": "Read time inside the JOSA-770 schedule-census document, accepted only when its digest matches",
+    "status": "active",
+    "undo": "Set this record to paused and switch off the Claude scheduled task",
+    "source": "registry/census.py"
+  },
+  "checkerOrder": 37
+}

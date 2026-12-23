@@ -10,7 +10,7 @@ import {
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
-import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 import { createMeCache } from './paperclip-me-cache.mjs';
 import { scanUploadBody } from './paperclip-upload-scan.mjs';
 
@@ -547,7 +547,38 @@ export function createGuardProxyServer(userOptions = {}) {
   const meCacheSweep = setInterval(() => meCache.sweep(), ME_CACHE_SWEEP_MS);
   meCacheSweep.unref();
 
-  // fresh: skip the identity cache, so a password change is checked against Paperclip's session right now.
+  function toItem8CallerAuth(caller) {
+    if (caller?.role === 'agent' && (caller.agentSlug || caller.agentId)) {
+      return {
+        verified: true,
+        verificationMethod: 'upstream_agents_me',
+        agentId: caller.agentSlug || caller.agentId,
+        expiresAt: caller.expiresAt ?? (Date.now() + ME_CACHE_TTL_MS),
+      };
+    }
+    if (caller?.role === 'board' && caller.userId) {
+      return {
+        verified: true,
+        verificationMethod: caller.verificationMethod || 'oauth_session',
+        role: 'board',
+        userId: caller.userId,
+        expiresAt: caller.expiresAt ?? (Date.now() + ME_CACHE_TTL_MS),
+      };
+    }
+    return { verified: false };
+  }
+
+  function item8OptionsFor(caller) {
+    // Only a matched static board key sets verificationMethod 'bearer_token'; its userId is the literal 'board', never
+    // the owner id. Session callers must still be the configured owner.
+    const allowedBoardUserIds = caller?.verificationMethod === 'bearer_token'
+      ? new Set(['board'])
+      : (opts.boardUserId ? new Set([opts.boardUserId]) : undefined);
+    return {
+      ...(allowedBoardUserIds ? { allowedBoardUserIds } : {}),
+      ...(opts.ownAgentAllowlist ? { allowlist: opts.ownAgentAllowlist } : {}),
+    };
+  }
   async function resolveCaller(req, rawBody, { fresh = false } = {}) {
     // (a) HMAC-verified github-webhook (fail closed if secret unset)
     if (verifyGithubWebhook(req, rawBody, opts.githubWebhookSecret)) {
@@ -562,7 +593,7 @@ export function createGuardProxyServer(userOptions = {}) {
       return { role: 'paperclip-automation', agentId: null, userId: 'paperclip-automation' };
     }
     if (matchesKey(token, opts.boardKey)) {
-      return { role: 'board', agentId: null, userId: 'board' };
+      return { role: 'board', agentId: null, userId: 'board', verificationMethod: 'bearer_token' };
     }
 
     // (c) Better Auth cookie / token lookup via :3100 /api/me (never trust X-Paperclip-Actor-Role!)
@@ -596,7 +627,9 @@ export function createGuardProxyServer(userOptions = {}) {
         if (meRes.statusCode !== 200) {
           const agRes = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', '/api/agents/me', fwd);
           if (agRes.statusCode === 200 && agRes.json?.id) {
-            meRes = { statusCode: 200, json: { actorType: 'agent', agentId: agRes.json.id } };
+            const rawSlug = agRes.json.slug || agRes.json.urlKey || agRes.json.agentSlug || agRes.json.name || null;
+            const agentSlug = typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug.trim().toLowerCase() : null;
+            meRes = { statusCode: 200, json: { actorType: 'agent', agentId: agRes.json.id, agentSlug } };
           }
         }
         if (meRes.statusCode === 200 && meRes.json && typeof meRes.json === 'object') {
@@ -609,7 +642,19 @@ export function createGuardProxyServer(userOptions = {}) {
             // Resolved from the session cookie alone, with a real user id: the only caller the password door accepts.
             if (!auth && cookie && userId) caller.webSession = true;
           } else if (me.actorType === 'agent' || me.agentId) {
-            caller = { role: 'agent', agentId: me.agentId || me.id || null, userId: null };
+            const rawSlug = me.agentSlug || me.slug || me.urlKey || me.name || null;
+            let agentSlug = typeof rawSlug === 'string' && rawSlug.trim() ? rawSlug.trim().toLowerCase() : null;
+            const recordId = me.agentId || me.id || null;
+            if (!agentSlug && recordId) {
+              const recRes = await upstreamRequest(
+                opts.upstreamHost, opts.upstreamPort, 'GET', `/api/agents/${encodeURIComponent(recordId)}`, fwd,
+              ).catch(() => null);
+              if (recRes?.statusCode === 200 && recRes.json && typeof recRes.json === 'object') {
+                const resolved = recRes.json.slug || recRes.json.urlKey || recRes.json.name || null;
+                if (typeof resolved === 'string' && resolved.trim()) agentSlug = resolved.trim().toLowerCase();
+              }
+            }
+            caller = { role: 'agent', agentId: recordId, agentSlug, userId: null };
           } else {
             caller = { role: 'unknown', agentId: null, userId: null };
           }
@@ -1107,45 +1152,34 @@ export function createGuardProxyServer(userOptions = {}) {
             }
           }
 
-          const secretRes = checkSecrets(parsedBody.params);
-          if (secretRes.blocked) {
-            return sendJson(res, 422, { error: 'secret_blocked', reasons: secretRes.reasons });
+          const policy = applyItem8RoutePolicy(parsedBody.params, toItem8CallerAuth(caller), item8OptionsFor(caller));
+          if (!policy.allowed) {
+            if (policy.outcome === 'blocked_secret') {
+              return sendJson(res, 422, { error: 'secret_blocked', reasons: policy.reasons });
+            }
+            return sendJson(res, 422, { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] });
           }
-          // Shared patient rule (ai-rules patient-filter): mask name+UMRN, refuse if masking can't clear it.
-          const maskRes = redactObjectPatientData(parsedBody.params);
-          if (maskRes.blocked) {
-            return sendJson(res, 422, { error: 'phi_blocked', tier: 'paperclip_write', reasons: maskRes.reasons || [] });
-          }
-          if (maskRes.changed) {
-            parsedBody.params = maskRes.value;
+          if (policy.masked) {
+            parsedBody.params = policy.value;
             forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
             res.setHeader('x-paperclip-patient-masked', '1');
-          }
-          const phiRes = checkPaperclipPhi(parsedBody.params);
-          if (phiRes.blocked) {
-            return sendJson(res, 422, { error: 'phi_blocked', tier: 'paperclip', reasons: phiRes.reasons });
           }
         }
       }
 
       // 4. REST POST/PATCH/PUT PHI & Secret check (Option A dedicated `paperclip` tier)
       if (['POST', 'PATCH', 'PUT'].includes(method) && parsedBody !== null) {
-        const secretRes = checkSecrets(parsedBody);
-        if (secretRes.blocked) {
-          return sendJson(res, 422, { error: 'secret_blocked', reasons: secretRes.reasons });
+        const policy = applyItem8RoutePolicy(parsedBody, toItem8CallerAuth(caller), item8OptionsFor(caller));
+        if (!policy.allowed) {
+          if (policy.outcome === 'blocked_secret') {
+            return sendJson(res, 422, { error: 'secret_blocked', reasons: policy.reasons });
+          }
+          return sendJson(res, 422, { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] });
         }
-        const maskRes = redactObjectPatientData(parsedBody);
-        if (maskRes.blocked) {
-          return sendJson(res, 422, { error: 'phi_blocked', tier: 'paperclip_write', reasons: maskRes.reasons || [] });
-        }
-        if (maskRes.changed) {
-          parsedBody = maskRes.value;
+        if (policy.masked) {
+          parsedBody = policy.value;
           forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
           res.setHeader('x-paperclip-patient-masked', '1');
-        }
-        const phiRes = checkPaperclipPhi(parsedBody);
-        if (phiRes.blocked) {
-          return sendJson(res, 422, { error: 'phi_blocked', tier: 'paperclip', reasons: phiRes.reasons });
         }
       }
 

@@ -1,0 +1,46 @@
+{
+  "schema": "new-pc-kit/v1",
+  "targetMinutes": 30,
+  "signIns": [
+    "Windows user account",
+    "1Password Desktop (owner signs in personally; never scripted)",
+    "Google Drive desktop client (read/sync backups)",
+    "Tailscale",
+    "GitHub CLI (gh auth login)"
+  ],
+  "wingetPackages": [
+    { "id": "Git.Git", "purpose": "Git for Windows" },
+    { "id": "OpenJS.NodeJS.24", "purpose": "Node.js 24 runtime (the LTS id now installs Node 26)" },
+    { "id": "GitHub.cli", "purpose": "GitHub CLI (gh) for the GitHub sign-in" },
+    { "id": "AgileBits.1Password", "purpose": "1Password desktop app" },
+    { "id": "Google.GoogleDrive", "purpose": "Google Drive desktop client" },
+    { "id": "Python.Python.3.12", "purpose": "Python 3.12 runtime" },
+    { "id": "astral-sh.uv", "purpose": "Python package runner" },
+    { "id": "AgileBits.1Password.CLI", "purpose": "1Password CLI (op)" },
+    { "id": "Tailscale.Tailscale", "purpose": "Private mesh networking" },
+    { "id": "Cloudflare.cloudflared", "purpose": "Cloudflare tunnel client" },
+    { "id": "FiloSottile.age", "purpose": "Encrypted backup tool (age)" }
+  ],
+  "repositories": [
+    { "name": "ai-rules", "remote": "https://github.com/BigSimmo/ai-rules.git", "branch": "main", "target": "%USERPROFILE%\\ai-rules" },
+    { "name": "agent-estate", "remote": "https://github.com/BigSimmo/agent-estate.git", "branch": "review-base", "target": "D:\\Repos\\agent-estate" },
+    { "name": "edge-platform", "remote": "https://github.com/BigSimmo/edge-platform.git", "branch": "phaseA-estop", "target": "D:\\Repos\\edge-platform" },
+    { "name": "josh-mcp-gateway", "remote": "https://github.com/BigSimmo/josh-mcp-gateway.git", "branch": "main", "target": "D:\\Repos\\josh-mcp-gateway" },
+    { "name": "clinical-rag-mcp", "remote": "https://github.com/BigSimmo/clinical-rag-mcp.git", "branch": "main", "target": "D:\\Repos\\clinical-rag-mcp" },
+    { "name": "mcp-servers", "remote": "https://github.com/BigSimmo/mcp-servers.git", "branch": "main", "target": "D:\\Repos\\mcp-servers" }
+  ],
+  "scheduledTaskGroups": [
+    { "group": "paperclip-cloud-pc", "tasks": ["Paperclip_PC_Worker", "Paperclip_Cloud_Watch", "Paperclip_Cloudflared", "Paperclip_Board_Review", "Paperclip_PC_Load_Alert"], "source": "Exported XML in clean recovery bundle (scheduled-tasks/)" },
+    { "group": "backups-and-drills", "tasks": ["Estate_Cloudflare_Export_Weekly", "Estate_Exit_Copy_Yearly_DryRun", "Estate monthly restore drill", "Estate monthly real restore drill"], "source": "Repo installer scripts under pc/scripts/" },
+    { "group": "rules-and-health", "tasks": ["Estate_Drift_Check_Daily", "Estate_MCP_Auth_Watch", "Estate_Maintain_Agent_Stores"], "source": "Clean recovery bundle (scheduled-tasks/)" }
+  ],
+  "configDirectories": [
+    { "name": "tools", "target": "%USERPROFILE%\\Tools", "source": "Clean recovery bundle configs/tools/" },
+    { "name": "paperclip", "target": "%USERPROFILE%\\.paperclip", "source": "Clean recovery bundle configs/paperclip/" },
+    { "name": "hermes", "target": "%LOCALAPPDATA%\\hermes", "source": "Clean recovery bundle configs/hermes/ + encrypted nightly backup" },
+    { "name": "codex", "target": "%USERPROFILE%\\.codex", "source": "Clean recovery bundle configs/codex/" },
+    { "name": "gemini-config", "target": "%USERPROFILE%\\.gemini\\config", "source": "Clean recovery bundle configs/gemini-config/" }
+  ],
+  "cloudAgentProbe": "After sign-ins and tunnel enrollment, each cloud agent runs one harmless read-only command (e.g. hostname / uptime) on the new PC.",
+  "retireOldPcNote": "Retiring the old PC in the hub happens ONLY after Josh has finished migrating and verified the new PC."
+}

@@ -339,7 +339,8 @@
       "id": "gha-openclaw-hermes-backup-checks",
       "aliases": [
         "077a9f6bb5ff1a55",
-        "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55"
+        "GitHub \u00b7 openclaw-hermes-config-backups 077a9f6bb5ff1a55",
+        "gha-openclaw-hermes-config-backups-backup-checks"
       ],
       "owner": "github-actions",
       "host": "github-actions",
@@ -350,9 +351,9 @@
       "purpose": "Weekly backup integrity checks for OpenClaw/Hermes config backups",
       "maxGapMinutes": 11520,
       "evidence": "GitHub Actions run list for backup-checks.yml",
-      "status": "active",
+      "status": "retired",
       "undo": "Disable the workflow or revert the schedule line",
-      "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml"
+      "source": "openclaw-hermes-config-backups .github/workflows/backup-checks.yml; repository archived, replaced by hermes-config-checks in agent-backups (confirmed 2026-12-22)"
     },
     {
       "id": "pc-josh-ai-rules-daily-check",
@@ -636,6 +637,42 @@
       "status": "paused",
       "undo": "install-weekly-sync-check.ps1 -Uninstall (or Unregister-ScheduledTask 'File-tidy weekly sync check')",
       "source": "Not installed: the scheduled task is registered in a later PC step, after sync-check.json exists"
+    },
+    {
+      "id": "cloud-schedule-census",
+      "aliases": [
+        "claude-routine-trig_01kvmnx8g1zdz2twyezioxye"
+      ],
+      "owner": "claude",
+      "host": "claude-routine",
+      "schedule": {
+        "cron": "10 9 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Reads the schedules GitHub and Claude really hold and compares them with this registry",
+      "maxGapMinutes": 1800,
+      "firstEvidenceDueAt": "2026-12-24T12:00:00+08:00",
+      "evidence": "Read time inside the JOSA-770 schedule-census document, accepted only when its digest matches",
+      "status": "active",
+      "undo": "Set this record to paused and switch off the Claude scheduled task",
+      "source": "registry/census.py"
+    },
+    {
+      "id": "connector-signin-tests",
+      "aliases": [],
+      "owner": "claude",
+      "host": "claude-routine",
+      "schedule": {
+        "cron": "40 10 * * 0",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Makes one harmless read through each connector and records whether its sign-in still works",
+      "maxGapMinutes": 12960,
+      "firstEvidenceDueAt": "2027-01-03T14:00:00+08:00",
+      "evidence": "Read time inside the JOSA-770 connector-signin-tests document, accepted only when its digest matches",
+      "status": "paused",
+      "undo": "Set this record to paused and switch off the Claude scheduled task",
+      "source": "registry/signin_tests.py"
     }
   ]
 }

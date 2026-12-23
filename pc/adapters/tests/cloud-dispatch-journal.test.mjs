@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -73,13 +73,15 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     }
     if (req.method === "GET") {
       if (req.url === "/api/agents/me") return reply(res, { status: "running" });
+      if (req.url === `${issuePath}/activity`) return reply(res, state.activity ?? []);
       return reply(res, req.url === issuePath ? issue : req.url.startsWith(`${issuePath}/comments?`) ? comments : []);
     }
     let data = "";
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
     writes.push({ method: req.method, body });
-    if (state.rejectWrites) return res.writeHead(503).end();
+    state.onWrite?.(req.method);
+    if (state.rejectWrites === true || state.rejectWrites === req.method) return res.writeHead(503).end();
     if (req.url === '/api/companies/synthetic-company/issues' && body.idempotencyKey) {
       state.escalations ??= new Map();
       if (!state.escalations.has(body.idempotencyKey)) state.escalations.set(body.idempotencyKey, { id: 'follow-up-1' });
@@ -103,7 +105,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
       // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
       PAPERCLIP_DISPATCH_CLOUD_SCRIPT: join(cwd, runner), PAPERCLIP_BRIDGE_TELEMETRY_LOG: join(cwd, telemetry),
       PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_AGENT_ID: issue.assigneeAgentId,
-      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", ...state.env,
     } });
     children.add(child);
     let stderr = "";
@@ -246,13 +248,95 @@ test("a refused board write retains the reservation and parks the next wake", { 
   const f = await fixture(t);
   f.rejectWrites = true;
   assert.equal((await f.start().result).code, 1);
-  assert.equal(f.writes.length, 1);
+  // The refused status change, then the attempt to keep the result as a comment.
+  assert.deepEqual(f.writes.map(({ method }) => method), ["PATCH", "POST"]);
   f.issue.statusVersion += 1;
   f.issue.executionRunId = "wake-2";
   const restart = await f.start().result;
   assert.match(restart.stderr, /parked/);
   assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
 });
+
+test("a refused status change still leaves the finished run on the task, and nothing is sent again", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = "PATCH";
+  assert.equal((await f.start().result).code, 1);
+  assert.equal(f.comments.length, 1);
+  assert.match(f.comments[0].body, new RegExp(`Cloud run ${cloudRun} returned a diagnostic receipt[^\\n]* for plan `));
+  assert.match(f.comments[0].body, /Synthetic diagnostic/);
+  assert.equal(readdirSync(f.journal).length, 1);
+  for (const [version, wake] of [[9, "wake-2"], [10, "wake-3"]]) {
+    f.issue.statusVersion = version;
+    f.issue.executionRunId = wake;
+    assert.match((await f.start().result).stderr, /parked/);
+  }
+  assert.equal(f.comments.length, 1);
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+});
+
+const ageReservation = (f, minutes) => {
+  const [name] = readdirSync(f.journal);
+  const then = new Date(Date.now() - minutes * 60_000);
+  utimesSync(join(f.journal, name), then, then);
+};
+
+test("an old unsettled reservation blocks the task once instead of failing every retry", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = true;
+  assert.equal((await f.start().result).code, 1);
+  f.rejectWrites = false;
+  f.writes.length = 0;
+  f.issue.executionRunId = "wake-2";
+  // A recent reservation may still have a live sender: park, write nothing.
+  assert.equal((await f.start().result).code, 1);
+  assert.deepEqual(f.writes, []);
+  ageReservation(f, 21);
+  f.issue.executionRunId = "wake-3";
+  const result = await f.start().result;
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
+  assert.match(f.writes[0].body.comment, /Not sent again/);
+  assert.equal(readdirSync(f.journal).length, 1, "the reservation stays");
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+});
+
+for (const [name, reason, reject] of [
+  ["a refused block", "issue_assigned", true],
+  ["a mention", "issue_comment_mentioned", false],
+]) {
+  test(`${name} on an old reservation still parks and sends nothing`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.rejectWrites = true;
+    assert.equal((await f.start().result).code, 1);
+    ageReservation(f, 21);
+    f.rejectWrites = reject;
+    f.writes.length = 0;
+    f.issue.executionRunId = "wake-2";
+    const result = await f.start(reason).result;
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /parked/);
+    assert.deepEqual(f.writes.map(({ method }) => method), reject ? ["PATCH"] : []);
+    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+  });
+}
+
+for (const [edit, change] of [
+  ["made tracking-only", { description: "Tracking only, no automatic dispatch, retry or closure" }],
+  ["labelled tracking-only", { kvLabels: { "tracking-only": "true" } }],
+  ["given another description", { description: "A different synthetic task" }],
+  ["retitled", { title: "A different synthetic assignment" }],
+]) {
+  test(`a task ${edit} during the refused status change does not get the old result`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.rejectWrites = "PATCH";
+    f.onWrite = method => { if (method === "PATCH") Object.assign(f.issue, change); };
+    assert.equal((await f.start().result).code, 1);
+    assert.deepEqual(f.writes.map(({ method }) => method), ["PATCH"]);
+    assert.deepEqual(f.comments, []);
+    assert.equal(readdirSync(f.journal).length, 1);
+    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
+  });
+}
 
 test("a pending marker that appears during health check prevents a fresh send", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
@@ -355,3 +439,66 @@ test("a prior seat's marker arriving during preflight prevents submission", { sk
   assert.deepEqual(f.writes, []);
   assert.deepEqual(readdirSync(f.journal), []);
 });
+
+// Paperclip's assigned-work check lifts a block set during the task's own live run (JOSA-1883).
+const patches = f => f.writes.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+for (const [name, after, blocks] of [
+  ["lifted once is set once more, without a second comment", { status: "in_progress", versions: 2 }, 2],
+  ["that held is left alone", { status: "blocked", versions: 1 }, 1],
+  ["followed by any other change is left alone", { status: "in_progress", versions: 3 }, 1],
+  ["the task moved to someone else is left alone", { status: "in_progress", versions: 2, assigneeAgentId: "other" }, 1],
+  ["reopened by a person is left alone", { status: "in_progress", versions: 2, human: true }, 1],
+]) {
+  test(`a block ${name}`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.send = () => ({ exitCode: 7 });
+    f.onWrite = method => {
+      if (method !== "PATCH" || patches(f).length > 1) return;
+      const { versions, human, ...fields } = after;
+      Object.assign(f.issue, fields, { statusVersion: f.issue.statusVersion + versions, executionRunId: null });
+      if (human) f.activity = [{ action: "issue.updated", actorType: "user", createdAt: new Date(Date.now() + 1000).toISOString(),
+        details: { status: "in_progress", _previous: { status: "blocked" } } }];
+    };
+    await f.start().result;
+    assert.equal(patches(f).length, blocks);
+    assert.ok(patches(f).every(({ status, unblockDescriptor }) => status === "blocked" && unblockDescriptor.action));
+    assert.equal(patches(f).filter(({ comment }) => comment).length, 1);
+  });
+}
+
+for (const [name, reason, setUp, code, status] of [
+  ["text the safety guard refuses", "issue_assigned", f => { f.issue.description = ["-----BEGIN", "PRIVATE KEY-----"].join(" "); }, 0, "blocked"],
+  ["a task passed on too often", "issue_assigned", f => { f.env = { HERMES_ROUTE_HOPS: "9", HERMES_ROUTE_VISITED: "codex" }; }, 0, "blocked"],
+  ["a mention the safety guard refuses", "issue_comment_mentioned", f => { f.issue.description = ["-----BEGIN", "PRIVATE KEY-----"].join(" "); }, 2, undefined],
+  ["an emergency stop", "issue_assigned", f => { writeFileSync(join(f.cwd, "ESTOP"), "stop"); f.env = { HERMES_FREEZE_DIR: f.cwd }; }, 2, undefined],
+]) {
+  test(`${name} ${status ? "blocks the task instead of failing every retry" : "leaves the status alone"}`,
+    { skip: process.platform === "win32" }, async t => {
+      const f = await fixture(t);
+      setUp(f);
+      const result = await f.start(reason).result;
+      assert.equal(result.code, code, result.stderr);
+      assert.deepEqual(f.cloud, [], "nothing is sent");
+      assert.equal(f.writes.length, 1);
+      assert.equal(f.writes[0].body.status, status);
+      assert.match(f.writes[0].body.comment ?? f.writes[0].body.body, /Dispatch blocked by/);
+    });
+}
+
+const gaveUp = { id: "gave-up", authorType: "system", body: "Paperclip exhausted the repair", createdAt: "2026-12-21T17:15:22Z",
+  metadata: { recovery: { kind: "disposition_repair_escalated" } } };
+const ownReceipt = { id: "own", authorAgentId: "synthetic-agent", body: "Still waiting for a decision.", createdAt: "2026-12-21T17:16:00Z" };
+for (const [name, comments, expected] of [
+  ["the second time Paperclip gives up blocks the task", [ownReceipt, gaveUp], ["blocked"]],
+  ["the first repair writes nothing", [ownReceipt], []],
+  ["a person's later comment gives it a fresh try", [{ id: "p", authorUserId: "person", body: "Go on", createdAt: "2026-12-21T17:20:00Z" }, ownReceipt, gaveUp], []],
+]) {
+  test(`repair wake: ${name}, and never sends work`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.comments.push(...comments);
+    const result = await f.start("issue_disposition_repair").result;
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(f.writes.map(({ body }) => body.status), expected);
+    assert.deepEqual(f.cloud, []);
+  });
+}

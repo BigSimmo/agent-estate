@@ -1,14 +1,24 @@
 name: Estate checks
-on: [pull_request, push]
+# Linux half of the estate checks: every pull request, and every push to the default branch. A push to a PR branch is
+# covered by the pull_request run, so it does not start a second one.
+# The Windows half is estate-checks-windows.yml, which calls this file with os: windows-latest (same steps, one copy).
+# Keep pull_request free of path filters: guard-review starts from this workflow's pull_request runs.
+on:
+  pull_request:
+  push:
+    branches: [review-base]
+  workflow_call:
+    inputs:
+      os:
+        description: Runner to use instead of ubuntu-latest
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
   guardrails:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: guardrails (${{ inputs.os || 'ubuntu-latest' }})
+    runs-on: ${{ inputs.os || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -22,6 +32,8 @@ jobs:
           python-version: '3.12'
       - name: Check vendor patch fingerprints on synthetic files
         run: node --test pc/scripts/check-vendor-patch.test.mjs
+      - name: Check OpenClaw PC branch naming (synthetic fixture)
+        run: python -B -m unittest discover -s pc/adapters/tests/openclaw-pc-fixture -v
       - name: File-tidy tools (B13/B16, made-up files)
         run: node --test pc/scripts/file-tidy/test-file-tidy.mjs pc/scripts/file-tidy/test-sync-check.mjs
       - name: Save-this and auto-file (B16 L3, made-up files)
@@ -34,19 +46,38 @@ jobs:
         run: node --test vm/verification/b16-library-gate.test.mjs
       - name: Intent drafting and guarded intake (synthetic requests, no network)
         run: node --test tools/intent/*.test.mjs
+      - name: PR labels and merge gate (made-up PRs)
+        run: node --test tools/pr-gate/pr-gate.test.mjs
+      - name: Cloud worker start gate (made-up keys, stand-in Telegram)
+        run: python -B -m unittest vm/worker/tests/test_start_gate.py
       - name: Run guard proxy, ESTOP and PHI tests
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/cdb5dd92d46a7a012e19262c14712fa5c03bc5b1
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/f33002d382a1fd3abdd6cb6c3673e0452ee2a896
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
           curl --fail --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
+      - name: Supermemory guards for Hermes and OpenClaw (made-up data, stand-in plugins)
+        shell: bash
+        run: |
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/645c498e7688fa66c276915b9db1ad0fa745a19e
+          export PATIENT_FILTER_DIR="$RUNNER_TEMP/patient-filter"
+          mkdir -p "$PATIENT_FILTER_DIR"
+          for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
+            curl --fail --silent --show-error --location "$source_url/$name" --output "$PATIENT_FILTER_DIR/$name"
+          done
+          python -B hermes/supermemory-guard/test_supermemory_guard.py
+          node --test openclaw/supermemory-guard/supermemory-guard.test.mjs
       - name: Run Paperclip lease sidecar and remote-run tests
         run: node --test vm/services/paperclip-lease-sidecar.test.mjs vm/services/paperclip-remote-run.test.mjs
       - name: Run the runaway token stop tests (synthetic, no network)
         run: node --test vm/services/paperclip-runaway-stop.test.mjs
+      - name: Run the review handover tests (synthetic, no network)
+        run: node --test vm/services/paperclip-review-handover.test.mjs
+      - name: Run the alert routes tests (synthetic, no network)
+        run: node --test vm/services/paperclip-alert-routes.test.mjs
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py

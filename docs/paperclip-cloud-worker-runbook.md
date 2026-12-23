@@ -2,7 +2,7 @@
 
 Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only.
 
-**Cutover status (19 Dec 2026): NOT DONE.** The sidecar default is unchanged (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset = the PC worker still claims `hermes-cloud` and `openclaw-cloud`), so those seats still depend on the PC being awake. Do not treat the cloud worker as live until the cutover checklist below is complete and recorded in the ledger. Under the 19 Dec rule an agent may carry out the install and cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
+**Cutover status: DONE** (recorded in JOSA-1679, 22 Dec 2026: the 4-hour PC-off test passed and the cutover is closed). The two cloud seats no longer depend on the PC being awake. The code default is unchanged, so the switch in the live env file must stay set; the steps below are kept as the record and for any reinstall. Before changing anything, read the live state with `cutover.sh ... status`. Under the 19 Dec rule an agent may carry out an install or cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
 
 ## What changed
 
@@ -34,6 +34,8 @@ Drain **every seat** before replacing any file, restarting the sidecar, cutting 
 3. Independently reconcile board and worker runs, held claims, terminal receipts and released ownership. A served response is not a durable receipt. Recheck after a minute and immediately before file replacement or restart. Resume intake only after the approved change and health verification.
 
 If a run cannot finish, keep the operation on hold and follow incident reconciliation. Do not restart over it or automatically re-wake it.
+
+**Orphan runs that keep `unknownRuns` above zero (JOSA-1707).** A run the ledger admitted, but whose live record, lease and adoptable record are all gone (usually a queued run lost to a restart), can never report an outcome, so it blocks drain for good. Never edit the ledger by hand. With worker authentication, send VM-loopback `POST /admin/settle-orphan-run` with `{"runId":"<id>"}`, one run at a time. That only checks. It refuses unless nothing still owns the run and Paperclip's own record shows it `failed`, `cancelled` or `timed_out` at least 10 minutes ago. Keep the returned `receipt`, then repeat with `"apply":true`. The row is settled as `failed`/`lease_lost` and kept, so the run id can never run again. A `succeeded` run is always refused and needs a person to look. There is no undo through the API: back up the state file and `.runs.sqlite` first (see the ledger note in `paperclip-lease-sidecar.mjs`). After the last one, read drain readiness again.
 
 **Adopt on boot (20 Dec 2026).** A sidecar with adopt-on-boot persists a slim record for every leased remote run (lease id, run-token hash, deadline; never the token or the run's env) in the run ledger's `adoptable_runs` table. On restart it re-adopts each run whose lease is unexpired, inside its deadline and not terminal in the ledger, so a running PC job keeps heartbeating and completes; `adoptedRuns` in drain-readiness and `/worker-leases/status` shows how many it took back. Queued runs are not persisted and are still fenced by a restart. The record is saved on the worker's first heartbeat for the lease, not when the sidecar grants it, so the hand-off is confirmed: if the sidecar dies between grant and first heartbeat, there is no record, nothing is adopted, and the run is fenced exactly as before adoption existed. Until that first heartbeat the run counts in `unadoptableRuns`, so a relaxed restart waits about one heartbeat interval after a new claim. So:
 
@@ -70,6 +72,23 @@ The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (H
 6. Recheck all drain conditions before restarting `paperclip-lease-sidecar`. Resume intake only after health verification. `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` is still unset.
 7. Pair the VM's OpenClaw device (a person at the console, `OPENCLAW_ALLOW_KEY_CREATE=1`); store the key in the vault. Run the pair command with the token and key in a temporary root-only folder (the worker user cannot create the key in `/run/paperclip-secrets`), save the key to the vault, then remove the folder.
 
+## When the worker keeps failing to start
+
+Every start reads all the worker's keys from 1Password, whose daily limit is shared by every agent. `vm/worker/start-gate.sh` runs first (`ExecCondition`) and limits the retries: quick failures in a row wait 15 s, 30 s, 1, 2, 4, 8 and then 15 minutes, and the ninth start is not made. The unit then stays `inactive` and one Telegram message goes out through `/etc/paperclip/notify.env`. A run of 10 minutes or more clears the count, so a single crash restarts in 15 seconds as before.
+
+- **While it is stopped, nothing takes Hermes Cloud or OpenClaw Cloud jobs.** Read `journalctl -u paperclip-cloud-worker -n 50`, fix the cause, then `systemctl start paperclip-cloud-worker`. That start has a clean count.
+- To skip a wait in progress: `systemctl stop paperclip-cloud-worker; rm -f /run/paperclip-cloud-worker.starts; systemctl start paperclip-cloud-worker`.
+- `systemctl start` returns only when the wait is over; add `--no-block` if a count is already running.
+
+**Add it to a running worker** (one restart; do not use `install-worker.sh`, which also replaces the sidecar):
+
+1. Check that 1Password answers and that no cloud job is running. Back up `/opt/paperclip/worker/fetch-cloud-secrets.sh` and `/etc/systemd/system/paperclip-cloud-worker.service`.
+2. Install `start-gate.sh` and `fetch-cloud-secrets.sh` (root, 0755) into `/opt/paperclip/worker/`, then the unit file (root, 0644), then `systemctl daemon-reload`. The gate must be there before the unit that calls it.
+3. `systemd-analyze verify paperclip-cloud-worker.service`, then `systemctl restart paperclip-cloud-worker`.
+4. Check: `active`, the log says how many secret files were written, `/run/paperclip-cloud-worker.starts` starts with `0`, and the sidecar shows a fresh cloud poll.
+
+Undo: put both backups back, `systemctl daemon-reload`, `systemctl restart paperclip-cloud-worker`, then remove `start-gate.sh`.
+
 ## Verify (before cutover)
 
 - `systemctl enable --now paperclip-cloud-worker` (enable, so it starts again after a VM reboot; `install-worker.sh` only installs the unit), confirm `systemctl is-enabled paperclip-cloud-worker` says `enabled`, then `journalctl -u paperclip-cloud-worker -n 50`: polling, no secret text.
@@ -89,7 +108,7 @@ PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<to
 
 ## Cut over
 
-Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
+Status: **done** (see the top of this page). Exact steps, kept for a reinstall, once Install and Verify are complete:
 
 Use the sidecar env file confirmed for the running unit (`/etc/paperclip/paperclip.env` on the current VM). Set `sidecar_env` to its absolute path on the VM and run these commands from a checkout pinned to the reviewed commit: `git -C <checkout> rev-parse HEAD` must equal the merge commit recorded on the cutover task before you start.
 

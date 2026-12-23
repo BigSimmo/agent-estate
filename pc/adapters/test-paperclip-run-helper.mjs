@@ -293,14 +293,14 @@ test("an OK Cloud receipt is diagnostic only without correlated explicit work ev
   const planId = "SYNTHETIC-PLAN";
   const good = { ok: true, status: "completed", run_id: runId, plan_id: planId, reply: `Work verified.\n${PROOF}` };
   for (const [receipt, res, useApi, acceptedRunId, expected] of [
-    [{ ...good, reply: "ACK: task received. No work performed." }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, reply: "PAPERCLIP-DONE" }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, plan_id: "WRONG-PLAN" }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, []],
-    [good, { exitCode: 0, stdout: good.reply }, false, null, []],
+    [{ ...good, reply: "ACK: task received. No work performed." }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, reply: "PAPERCLIP-DONE" }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, plan_id: "WRONG-PLAN" }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, run_id: `run_${"b".repeat(32)}` }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [good, { exitCode: 0, stdout: good.reply }, false, null, ["blocked"]],
     [good, { exitCode: 1, timedOut: true }, true, runId, ["blocked"]],
-    [{ ...good, reply: `${partial}\n${STEP}` }, { exitCode: 0 }, true, runId, []],
-    [{ ...good, reply: `JOSA-543 remains in progress. The rollout is not ready for acceptance.\n${PROOF}` }, { exitCode: 0 }, true, runId, []],
+    [{ ...good, reply: `${partial}\n${STEP}` }, { exitCode: 0 }, true, runId, ["blocked"]],
+    [{ ...good, reply: `JOSA-543 remains in progress. The rollout is not ready for acceptance.\n${PROOF}` }, { exitCode: 0 }, true, runId, ["blocked"]],
     [{ ...good, reply: "Work verified.\n[PROOF] command=node --test fixture.mjs verified_at=2026-12-12T01:00:00Z scope=assignment" }, { exitCode: 0 }, true, runId, ["done"]],
     [good, { exitCode: 0 }, true, runId, ["done"]],
   ]) {
@@ -1372,6 +1372,32 @@ test("a status write slower than the read limit still succeeds", { timeout: 30_0
     try {
       assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
     } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test("a finished result is still recorded when the first task read is slower than the usual limit (JOSA-1759)", { timeout: 45_000 }, async () => {
+  const issue = makeBaseIssue();
+  const patches = [];
+  let firstRead;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.method === "PATCH") patches.push(req.url);
+    const taskRead = req.method === "GET" && req.url.endsWith(ISSUE_ID);
+    firstRead ??= Date.now();
+    // Every read begun in the first 13 s is slow, so a second try after the usual 12 s limit fails too.
+    const slow = taskRead && Date.now() - firstRead < 13_000;
+    setTimeout(() => res.end(JSON.stringify(req.method === "GET" && !taskRead ? [] : issue)), slow ? 13_000 : 0);
+  });
+  await withMockPaperclip(() => ({ body: [] }), async () => {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+    try {
+      assert.equal(await reportRunResult(issue, "[hermes-cloud] Needs a person", "blocked"), true);
+      assert.equal(patches.length, 1);
+    } finally {
+      server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
   });

@@ -11,6 +11,8 @@ const RUNBOOK_PATH = path.join(REPO_ROOT, 'docs', 'recovery-runbook.md');
 
 const VALID_KINDS = new Set(['agent', 'route', 'backup', 'service']);
 const ENTRY_KEYS = ['id', 'kind', 'primary', 'secondary', 'secondary_proven', 'proof_ref'];
+// Optional until the hub defines the failure domains; the recovery-copy check fails closed without them.
+const DOMAIN_KEYS = ['primary_domain', 'secondary_domain'];
 const ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SOFT_GAP_PATTERN = /^(?:gap|none|n\/a|na|nil|null|tbd|todo|unknown|missing|-+)$/i;
 
@@ -31,6 +33,8 @@ const REQUIRED_IDS = [
   'backup-browsernode',
   'backup-wardflow',
   'backup-edgehub',
+  'backup-recovery-kit',
+  'pc-to-paperclip-vm-ssh',
 ];
 
 const SECRET_OR_PHI_PATTERNS = [
@@ -79,7 +83,7 @@ export function validateRegister(data) {
       if (!(req in entry)) errors.push(`${label}: missing required field "${req}"`);
     }
     for (const k of keys) {
-      if (!ENTRY_KEYS.includes(k)) errors.push(`${label}: unexpected field "${k}"`);
+      if (!ENTRY_KEYS.includes(k) && !DOMAIN_KEYS.includes(k)) errors.push(`${label}: unexpected field "${k}"`);
     }
 
     if (!nonEmptyString(entry.id) || !ID_PATTERN.test(entry.id)) {
@@ -91,6 +95,12 @@ export function validateRegister(data) {
     }
 
     const tag = nonEmptyString(entry.id) ? `${label} (${entry.id})` : label;
+
+    for (const k of DOMAIN_KEYS) {
+      if (k in entry && !(typeof entry[k] === 'string' && ID_PATTERN.test(entry[k]))) {
+        errors.push(`${tag}: ${k} must be non-empty kebab-case`);
+      }
+    }
 
     if (!VALID_KINDS.has(entry.kind)) {
       errors.push(`${tag}: kind must be one of ${[...VALID_KINDS].join('|')}`);
@@ -132,6 +142,23 @@ export function validateRegister(data) {
 
 export function listGaps(data) {
   return data.entries.filter((e) => e.secondary === 'GAP' || e.secondary_proven === 'GAP');
+}
+
+// JOSA-1122 (F135): every critical component needs two independently recoverable copies.
+// Read-only: returns the failures and changes nothing.
+export function checkRecoveryCopies(data, requiredIds = REQUIRED_IDS) {
+  const invalid = validateRegister(data);
+  if (invalid.length) return invalid;
+
+  const present = new Set(data.entries.map((e) => e.id));
+  const failures = requiredIds.filter((id) => !present.has(id)).map((id) => `${id}: missing component`);
+  for (const e of data.entries) {
+    if (e.secondary === 'GAP') failures.push(`${e.id}: missing copy`);
+    else if (!e.primary_domain || !e.secondary_domain) failures.push(`${e.id}: failure domain not declared`);
+    else if (e.primary_domain === e.secondary_domain) failures.push(`${e.id}: same failure domain (${e.primary_domain})`);
+    else if (e.secondary_proven !== true) failures.push(`${e.id}: second copy not proven recoverable`);
+  }
+  return failures;
 }
 
 const rawRegister = fs.readFileSync(REGISTER_PATH, 'utf8');
@@ -237,4 +264,50 @@ test('validateRegister rejects duplicate ids, bad schema, and ambiguous GAP valu
     validateRegister({ ...base, entries: [{ ...base.entries[0], extra: 1 }] })
       .some((e) => e.includes('unexpected field "extra"'))
   );
+});
+
+function syntheticInventory() {
+  return {
+    version: 1,
+    updatedOn: '2026-12-22',
+    sources: ['synthetic'],
+    entries: REQUIRED_IDS.map((id) => ({
+      id,
+      kind: 'service',
+      primary: `Primary ${id}`,
+      secondary: `Second ${id}`,
+      secondary_proven: true,
+      proof_ref: 'synthetic',
+      primary_domain: 'site-a',
+      secondary_domain: 'site-b',
+    })),
+  };
+}
+
+function withFirst(change) {
+  const data = syntheticInventory();
+  change(data.entries[0], data);
+  return checkRecoveryCopies(data);
+}
+
+test('recovery copies: a complete synthetic inventory passes', () => {
+  assert.deepEqual(checkRecoveryCopies(syntheticInventory()), []);
+});
+
+test('recovery copies: missing copy, same domain, missing component and unknowns all fail', () => {
+  const id = REQUIRED_IDS[0];
+  assert.deepEqual(
+    withFirst((e) => Object.assign(e, { secondary: 'GAP', secondary_proven: 'GAP' })),
+    [`${id}: missing copy`]
+  );
+  assert.deepEqual(withFirst((e) => (e.secondary_domain = 'site-a')), [`${id}: same failure domain (site-a)`]);
+  assert.deepEqual(withFirst((_e, d) => d.entries.shift()), [`${id}: missing component`]);
+  assert.deepEqual(withFirst((e) => delete e.secondary_domain), [`${id}: failure domain not declared`]);
+  assert.deepEqual(withFirst((e) => (e.secondary_proven = false)), [`${id}: second copy not proven recoverable`]);
+  assert.match(withFirst((e) => (e.secondary_domain = 'Site-A')).join(), /secondary_domain must be non-empty kebab-case/);
+});
+
+test('recovery copies: report for the real register (does not fail the run)', () => {
+  const failures = checkRecoveryCopies(register);
+  console.log([`Recovery-copy check: ${failures.length ? 'FAIL' : 'PASS'} (${failures.length})`, ...failures.map((f) => `  - ${f}`)].join('\n'));
 });

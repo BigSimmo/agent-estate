@@ -797,6 +797,7 @@ export async function runProof(config, env = process.env, { log = console.log } 
         `init=${report.checks.initializeAllPassed.succeeded}/${config.plannedRounds} ` +
         `tools_list=${report.checks.toolsListAllPassed.succeeded}/${config.plannedRounds} ` +
         `p95_ms=${report.summary.p95LatencyMs ?? "ERR"} max_p95_ms=${config.maxP95Ms} ` +
+        `request_p95_ms=${report.checks.p95LatencyUnderThreshold.callP95Ms ?? "ERR"} ` +
         `missing_server_rounds=${report.checks.expectedServersPresentEveryRound.missingByRound.length} ` +
         `auth_refused=${report.summary.authRefused}` +
         (config.out ? ` out=${config.out}` : "") +
@@ -804,12 +805,37 @@ export async function runProof(config, env = process.env, { log = console.log } 
     )
   );
 
+  for (const s of report.summary.steps) {
+    log(redact(`[PROOF] timing step=${JSON.stringify(s.step)} count=${s.count} median_ms=${s.medianMs} max_ms=${s.maxMs}`));
+  }
+
   return {
     exitCode: report.passed ? 0 : 1,
     refused: false,
     refusalReason: null,
     report
   };
+}
+
+// p95LatencyMs is the time of a whole round: every request below, one after another.
+// This breaks it down per request so a slow run shows which part was slow. It does not affect pass or fail.
+export function summarizeSteps(rounds) {
+  const samples = new Map();
+  const add = (step, latencyMs) => {
+    if (!samples.has(step)) samples.set(step, []);
+    samples.get(step).push(latencyMs);
+  };
+  for (const r of rounds) {
+    add("initialize", r.initialize.latencyMs);
+    if (r.initialize.ok) add("tools/list", r.toolsList.latencyMs);
+    for (const c of r.probeCalls) add(`tools/call ${c.tool}`, c.latencyMs);
+  }
+  return [...samples].map(([step, values]) => ({
+    step,
+    count: values.length,
+    medianMs: computePercentile(values, 50),
+    maxMs: Math.max(...values)
+  }));
 }
 
 export function evaluateRun({
@@ -967,7 +993,8 @@ export function evaluateRun({
       maxLatencyMs: maxMs,
       minToolCount: toolCounts.length > 0 ? Math.min(...toolCounts) : null,
       maxToolCount: toolCounts.length > 0 ? Math.max(...toolCounts) : null,
-      serversSeen
+      serversSeen,
+      steps: summarizeSteps(rounds)
     },
     rounds
   };

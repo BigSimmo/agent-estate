@@ -1,0 +1,61 @@
+# Alert routes watch
+
+A small job on the Paperclip VM that makes sure an alert can reach Josh, and tells him if it can't. Josh approved it on 22 Dec 2026.
+
+Every 5 minutes it checks the data disk, the main disk, the emergency stop and when the worker keys run out, tests Telegram and Pushover without sending a message, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.
+
+It is separate from the sweeper on purpose. The sweeper, and its outside ping, stop while the emergency stop is on, and the server turns that stop on by itself after 10 minutes without the hub. This job keeps running.
+
+## What Josh hears
+
+| Event | Route | When |
+| --- | --- | --- |
+| Emergency stop on, or data disk under 0.5 GB | Both. Pushover repeats until tapped | Any hour |
+| Either disk under 1 GB, disks unreadable, or Telegram failing | Both that work | 07:00 to 21:00 |
+| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+| Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+
+A route must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
+
+Each attempt is saved before it is sent, so a disk that fills part-way through can repeat a message only once. If the job can't save its state, it sends nothing and fails its outside check, so one alarm goes out instead of one every 5 minutes.
+
+## Worker key dates
+
+The job reads only the expiry dates in the worker key file, and the shared worker token's date if that token is in use. It warns once for each date, 14 days ahead. A key that has been replaced is still raised until it runs out or is marked revoked, because a worker may still be using it. A missing or empty key file, or a key without a good date, is raised after two passes. It can't tell which key a worker is really using.
+
+## Josh's choices from the hub
+
+If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop, a data disk under 0.5 GB and the worker key warnings ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
+
+## Healthchecks.io
+
+Three checks, each with a 5-minute period and 15 minutes of grace. Keep the names neutral.
+
+| Check | Alerts |
+| --- | --- |
+| Hub (exists in the hub's own notes) | Telegram and Pushover at emergency priority |
+| Alert routes (new) | Telegram and Pushover at emergency priority |
+| Sweeper (new, see `README.md`) | Telegram, and Pushover without a sound |
+
+A check that has never been pinged may never alert, so the install isn't finished until all three show a recent ping. Losing the hub for more than 10 minutes also stops the server's agents, so one fault can raise more than one alarm.
+
+## Install
+
+`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash, refuses to run between 20:30 and 03:30 or while the emergency stop is on, and never replaces a file that is already there and different.
+
+1. Check there is no change hold on the server.
+2. Create `/etc/paperclip/alert-routes.env`, owned by root, mode 0600, with `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY` and `HEALTHCHECKS_ALERT_ROUTES_PING_URL`. Take the values from 1Password. Never print them, and never put them on a command line. The Telegram settings are already in `/etc/paperclip/notify.env`, which the sweeper uses too.
+3. As root, run the script with `check`, then with `install`. It adds the job, `quiet-hours.mjs` and `quiet-hours.json`, previews the job without sending anything, then turns on the timer. `quiet-hours.mjs` was not on the server on 22 Dec 2026. The server's older `paperclip-ops-common.mjs` works with this job, so it is left alone.
+4. It ends with `INSTALLED` only after a real run saved its state, reached both routes and pinged the outside watcher. If not, it undoes itself. Run it with `verify` at any time to check the last 10 minutes.
+
+The first run sends each route its silent daily test.
+
+Undo: run the script with `undo`. Then pause its Healthchecks.io check, or it will alert.
+
+## Proof
+
+Do these at a time Josh has chosen, because each one makes a sound.
+
+1. Loud test: run the script with `loud-test`. Josh taps the Pushover alert.
+2. Telegram blocked: run the script with `block-telegram`, between 07:00 and 21:00. Pushover should arrive within 15 minutes. Run it with `unblock-telegram` and one "fixed" message should follow. This affects only this job, not other Telegram alerts.
+3. Watcher: stop the timer for 25 minutes. Healthchecks.io should alert on both routes. Start it again.

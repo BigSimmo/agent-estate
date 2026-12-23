@@ -1340,11 +1340,10 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
     const b = 'XBOUNDARYX';
     return [Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`), body, Buffer.from(`\r\n--${b}--\r\n`)]), `multipart/form-data; boundary=${b}`];
   };
-  // PDFs stay closed (Codex review of PR 293): even a clean PDF is refused, because the scanner cannot prove it
-  // read every page.
+  // Incomplete PDF snippets without a valid Catalog/Pages/xref structure stay closed (fail closed as pdf_malformed).
   const clean = pdf('BT (Weekly ward roster summary) Tj ET', true);
   { const r = await send(clean, 'application/pdf'); assert.equal(r.status, 422);
-    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_coverage_unverified')); }
+    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_malformed')); }
   const cleanText = Buffer.from('Weekly ward roster summary');
   assert.equal((await send(cleanText, 'text/plain')).status, 200);
   assert.deepEqual(received.at(-1), cleanText, 'bytes forwarded untouched');
@@ -1436,3 +1435,171 @@ test('G32: PDF text extractor decodes UTF-16BE strings and #xx filter names (kep
   assert.ok(got.texts.some((t) => t.includes('Synthetic body text')));
   assert.equal(extractPdfText(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nx\nendstream')).reason, 'pdf_unsupported_stream_filter');
 });
+
+test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted own-agent and block unverified callers', { skip: !vendorStaged }, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const forwarded = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      if (req.headers.authorization === 'Bearer own-agent-tok') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: '11111111-1111-4111-8111-111111111111', slug: 'hermes-cloud' }));
+      }
+      if (req.headers.authorization === 'Bearer uuid-only-tok') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333' }));
+      }
+      if (req.headers.authorization === 'Bearer unlisted-tok') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: '22222222-2222-4222-8222-222222222222', slug: 'external-unlisted-bot' }));
+      }
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end('{}');
+    }
+    if (req.method === 'GET' && url.pathname === '/api/agents/33333333-3333-4333-8333-333333333333') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333', name: 'hermes-cloud' }));
+    }
+    if (req.method === 'GET' && (url.pathname === '/api/me' || url.pathname === '/api/auth/get-session')) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end('{}');
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    forwarded.push({ method: req.method, path: url.pathname, body: Buffer.concat(chunks).toString('utf8') });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    host: '127.0.0.1',
+    port: 0,
+    upstreamHost: '127.0.0.1',
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const send = (path, payload, headers = {}) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(payload),
+  });
+  const patientBody = { title: 'Synthetic note', description: 'Patient: Test Person, UMRN: Z9999999. Follow up plan unchanged.' };
+
+  // 1. Verified allowlisted own-agent on REST POST masks name+UMRN and forwards the rest.
+  const okRest = await send('/api/issues', patientBody, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(okRest.status, 200);
+  assert.equal(okRest.headers.get('x-paperclip-patient-masked'), '1');
+  assert.equal(forwarded.length, 1);
+  assert.ok(forwarded[0].body.includes('Follow up plan unchanged.'));
+  assert.ok(!forwarded[0].body.includes('Test Person'));
+  assert.ok(!forwarded[0].body.includes('Z9999999'));
+
+  // 2. Verified allowlisted own-agent on /mcp tools/call masks name+UMRN and forwards the rest.
+  const okMcp = await send('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'noop_note', arguments: patientBody } }, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(okMcp.status, 200);
+  assert.equal(okMcp.headers.get('x-paperclip-patient-masked'), '1');
+  assert.equal(forwarded.length, 2);
+  assert.ok(!forwarded[1].body.includes('Test Person'));
+  assert.ok(!forwarded[1].body.includes('Z9999999'));
+
+  // 2a. A name and number in separate fields are both masked, and the tool being called keeps its name.
+  const okSplit = await send('/mcp', {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'paperclip_add_comment', arguments: { title: 'Jane Citizen', body: 'UMRN Z1234567' } },
+  }, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(okSplit.status, 200);
+  const split = JSON.parse(forwarded.pop().body);
+  assert.equal(split.params.name, 'paperclip_add_comment');
+  assert.doesNotMatch(JSON.stringify(split.params.arguments), /jane|citizen|1234567/i);
+
+  // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
+  const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });
+  assert.equal(okResolved.status, 200);
+  assert.equal(okResolved.headers.get('x-paperclip-patient-masked'), '1');
+  assert.equal(forwarded.length, 3);
+  assert.ok(!forwarded[2].body.includes('Test Person'));
+  assert.ok(!forwarded[2].body.includes('Z9999999'));
+
+  // 3. Unlisted verified agent, no token, and forged header are all blocked (422) and never reach upstream.
+  const before = forwarded.length;
+  for (const hdrs of [
+    { authorization: 'Bearer unlisted-tok' },
+    {},
+    { 'x-paperclip-agent-id': 'hermes-cloud', 'x-paperclip-actor-role': 'agent' },
+  ]) {
+    const rRest = await send('/api/issues', patientBody, hdrs);
+    assert.equal(rRest.status, 422, JSON.stringify(hdrs));
+    const jRest = await rRest.json();
+    assert.equal(jRest.error, 'phi_blocked');
+    assert.equal(jRest.outcome, 'hidden_unverified_caller');
+
+    const rMcp = await send('/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'noop_note', arguments: patientBody } }, hdrs);
+    assert.equal(rMcp.status, 422, JSON.stringify(hdrs));
+    assert.equal((await rMcp.json()).outcome, 'hidden_unverified_caller');
+  }
+
+  // 4. Secret and Medicare stay blocked even for verified allowlisted own-agent.
+  const secretRes = await send('/api/issues', { description: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' }, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(secretRes.status, 422);
+  assert.equal((await secretRes.json()).error, 'secret_blocked');
+  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(medRes.status, 422);
+  assert.equal((await medRes.json()).error, 'phi_blocked');
+  assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
+});
+
+test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {
+  const patient = { description: 'Patient: Test Person, UMRN: Z9999999. Follow up plan unchanged.' };
+  for (const boardUserId of ['owner-1', '']) {
+    const { base, forwarded } = await item8BoardHarness(t, boardUserId);
+    const send = (path, payload, headers) => fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(payload),
+    });
+    const key = { authorization: `Bearer ${'b'.repeat(32)}` };
+    const mcp = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'noop_note', arguments: patient } };
+    for (const [path, payload] of [['/api/issues', patient], ['/mcp', mcp]]) {
+      const res = await send(path, payload, key);
+      assert.equal(res.status, 200, `${path} boardUserId=${boardUserId || 'unset'}`);
+      assert.equal(res.headers.get('x-paperclip-patient-masked'), '1');
+      const sent = forwarded.pop();
+      assert.ok(sent.includes('Follow up plan unchanged.'));
+      assert.ok(!sent.includes('Test Person') && !sent.includes('Z9999999'));
+    }
+    // Identity numbers stay refused for the board key; a wrong key or another user's session (even one named
+    // "board") gets nothing through.
+    assert.equal((await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, key)).status, 422);
+    for (const headers of [{ authorization: `Bearer ${'c'.repeat(32)}` }, { cookie: 'someone-else' }, { cookie: 'board' }]) {
+      assert.equal((await send('/api/issues', patient, headers)).status, 422, JSON.stringify(headers));
+    }
+    assert.equal(forwarded.length, 0);
+  }
+});
+
+async function item8BoardHarness(t, boardUserId) {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const forwarded = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      if (req.url === '/api/me' && req.headers.cookie) {
+        return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+      }
+      return res.writeHead(401).end('{}');
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    forwarded.push(Buffer.concat(chunks).toString('utf8'));
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    host: '127.0.0.1', port: 0, upstreamHost: '127.0.0.1', upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32), boardKey: 'b'.repeat(32), boardUserId,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  return { base: `http://127.0.0.1:${proxy.address().port}`, forwarded };
+}

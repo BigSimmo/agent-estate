@@ -98,6 +98,8 @@ const agentStatus = new Map();
 const boardHits = { agents: 0, runs: 0 };
 // Optional per-run issue activity for the fake board (ownsResult reads it once the run lock is released).
 const issueActivity = new Map();
+// Optional per-run overrides for the fake heartbeat-run reads (orphan settlement reads the board's outcome).
+const boardRuns = new Map();
 
 async function withFakePaperclip(fn, beforeIssueReply) {
   const server = createServer(async (req, res) => {
@@ -124,7 +126,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
         const issueId = `issue-${runId}`;
         if (url.pathname === `/api/heartbeat-runs/${encodeURIComponent(runId)}`) {
           boardHits.runs++;
-          body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId } };
+          body = { id: runId, agentId: slug, status: 'running', contextSnapshot: { issueId }, ...boardRuns.get(runId) };
         } else if (url.pathname === `/api/issues/${issueId}/activity` && issueActivity.has(runId)) {
           body = issueActivity.get(runId);
         } else if (url.pathname.startsWith('/api/issues/') && id === issueId) {
@@ -153,6 +155,7 @@ async function withSidecar(options, fn) {
   registeredRuns.clear();
   runProjects.clear();
   issueActivity.clear();
+  boardRuns.clear();
   return withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, ...options }, fn));
 }
 
@@ -2085,5 +2088,241 @@ test('an ESTOP raised while a late completion proves ownership keeps the fence',
       assert.equal((await completeLease(call, lease.leaseId)).status, 409);
       assert.equal((await drain(call)).json.terminalUncollected, 1);
     }, { estopFile });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 22 Dec 2026: Paperclip took 8 to 24 s to say who owned a finished run's task. The sidecar read that as "not the owner",
+// revoked the lease and marked finished work failed.
+async function withFinishedRun(fn, options = {}) {
+  registeredRuns.clear(); runProjects.clear(); issueActivity.clear();
+  let onRead = null;
+  let reads = 0;
+  await withFakePaperclip((paperclipPort) => runSidecar({ paperclipPort, log: () => {}, ownershipWaitMs: 60, ...options }, async (call) => {
+    await register(call, 'openclaw-cloud', 'oc-slow');
+    const lease = (await poll(call, 'cloud-key')).json.lease;
+    const beat = () => call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' });
+    assert.equal((await beat()).status, 200);
+    reads = 0;
+    await fn({ call, lease, beat, reads: () => reads, setOnRead: (f) => { onRead = f; } });
+  }), async (body) => { reads += 1; return onRead ? onRead(body) : body; });
+}
+const unconfirmed = (res) => assert.deepEqual([res.status, res.json.error], [503, 'ownership_unconfirmed']);
+
+test('a slow ownership read keeps the lease, holds up nothing, and settles when the worker asks again', async () => {
+  await withFinishedRun(async ({ call, lease, beat, reads, setOnRead }) => {
+    const { promise: gate, resolve: answer } = Promise.withResolvers();
+    setOnRead(async (body) => { await gate; return body; });
+    const first = completeLease(call, lease.leaseId);
+    assert.equal((await beat()).status, 200, 'a heartbeat is not blocked by the read');
+    unconfirmed(await first);
+    unconfirmed(await completeLease(call, lease.leaseId));
+    assert.equal(reads(), 1, 'the second request joined the read already running');
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
+    setTimeout(answer, 20);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 200);
+    assert.equal(reads(), 1);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'done');
+    assert.equal((await completeLease(call, lease.leaseId)).status, 410, 'settled once');
+  });
+});
+
+test('a failed ownership read is not a "no", but a definite other owner is fenced at once', async () => {
+  await withFinishedRun(async ({ call, lease, setOnRead }) => {
+    setOnRead(() => new Promise(() => {}));
+    unconfirmed(await completeLease(call, lease.leaseId));
+    setOnRead(null);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal((await completeLease(call, lease.leaseId)).status, 200, 'a fresh read settles it');
+  }, { ownershipReadMs: 100 });
+  await withFinishedRun(async ({ call, lease, setOnRead }) => {
+    setOnRead((body) => ({ ...body, executionRunId: 'someone-else' }));
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'failed');
+  });
+});
+
+test('ESTOP and lease expiry during a slow ownership read still fence the completion', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const estopFile = join(dir, 'ESTOP');
+  let now = Date.now();
+  try {
+    await withFinishedRun(async ({ call, lease, setOnRead }) => {
+      setOnRead((body) => { writeFileSync(estopFile, 'synthetic test stop'); return body; });
+      assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+    }, { estopFile });
+    await withFinishedRun(async ({ call, lease, setOnRead }) => {
+      setOnRead((body) => { now += 60 * 60_000; return body; });
+      assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+    }, { nowFn: () => now });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a late completion waits for a slow proof instead of using up its one answer', async () => {
+  await withFinishedRun(async ({ call, lease, setOnRead }) => {
+    const { promise: gate, resolve: answer } = Promise.withResolvers();
+    issueActivity.set('oc-slow', [{ action: 'issue.updated', runId: 'oc-slow', details: { status: 'done' },
+      createdAt: new Date(Date.now() + 1000).toISOString() }]);
+    setOnRead(async (body) => { await gate; return { ...body, status: 'done', executionRunId: null }; });
+    assert.equal((await call('POST', '/remote-runs/oc-slow/cancel', { token: 'openclaw-cloud' })).json.status, 'cancelled');
+    unconfirmed(await completeLease(call, lease.leaseId));
+    answer();
+    const late = await completeLease(call, lease.leaseId);
+    assert.deepEqual([late.status, late.json.lateAfterCancel], [200, true]);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+  });
+});
+
+test('answers that always arrive just after a 503 still settle the run', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    let last;
+    setOnRead(async (body) => { await new Promise((resolve) => setTimeout(resolve, 110)); return body; });
+    for (let ask = 0; ask < 3 && last?.status !== 200; ask += 1) {
+      last = await completeLease(call, lease.leaseId);
+      if (last.status !== 200) await new Promise((resolve) => setTimeout(resolve, 100)); // The workers' gap.
+    }
+    assert.equal(last.status, 200);
+    assert.equal(reads(), 1);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'done');
+  });
+});
+
+test('an ownership answer past its age limit is not used: a task reassigned meanwhile is fenced', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    const { promise: gate, resolve: answer } = Promise.withResolvers();
+    setOnRead(async (body) => { await gate; return body; });
+    unconfirmed(await completeLease(call, lease.leaseId));
+    answer(); // Still this run's task, but the worker is not asking just now.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    setOnRead((body) => ({ ...body, executionRunId: 'someone-else' }));
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+    assert.equal(reads(), 2);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'failed');
+  });
+});
+
+test('an ownership answer that has aged by the time the lease lock is held settles nothing', async () => {
+  await withFinishedRun(async ({ call, lease }) => {
+    unconfirmed(await completeLease(call, lease.leaseId));
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
+  }, { ownershipFreshMs: -1 });
+});
+
+test('a cancel during the ownership read does not start a second full wait', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    issueActivity.set('oc-slow', [{ action: 'issue.updated', runId: 'oc-slow', details: { status: 'done' },
+      createdAt: new Date(Date.now() + 1000).toISOString() }]);
+    setOnRead(async (body) => {
+      if (reads() > 1) return new Promise(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await call('POST', '/remote-runs/oc-slow/cancel', { token: 'openclaw-cloud' });
+      return body;
+    });
+    const start = performance.now();
+    unconfirmed(await completeLease(call, lease.leaseId));
+    const took = performance.now() - start;
+    assert.equal(reads(), 2);
+    assert.ok(took < 1500, `one wait of 1000 ms for the whole request, took ${Math.round(took)} ms`);
+  }, { ownershipWaitMs: 1000 });
+});
+
+test('settle-orphan-run settles only an ownerless run that Paperclip ended without success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const opts = { stateFile: join(dir, 'leases.json') };
+  const old = new Date(Date.now() - 60 * 60_000).toISOString();
+  const settle = (call, runId, body = {}) => call('POST', '/admin/settle-orphan-run', { token: 'pc-key', body: { runId, ...body } });
+  const unknown = async (call) => (await drain(call)).json.unknownRuns;
+  const refused = async (call, runId, status, reason) => {
+    const res = await settle(call, runId, { apply: true });
+    assert.deepEqual([res.status, res.json.reason], [status, reason]);
+  };
+  try {
+    await withSidecar(opts, async (call) => {
+      for (const id of ['orphan', 'other']) assert.equal((await register(call, 'codex', id)).status, 202);
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old });
+      await refused(call, 'orphan', 409, 'live_record');
+    });
+    await withSidecar(opts, async (call) => {
+      registeredRuns.set('orphan', 'codex').set('other', 'codex');
+      assert.equal(await unknown(call), 2); // Queued runs are not kept across a restart.
+      assert.equal((await call('POST', '/admin/settle-orphan-run', { body: { runId: 'orphan', apply: true } })).status, 401);
+      assert.equal((await settle(call, '')).status, 400);
+      await refused(call, 'never-seen', 404, 'run_not_in_ledger');
+      await refused(call, 'orphan', 409, 'board_run_not_failed'); // Still running on the board.
+      boardRuns.set('orphan', { status: 'succeeded', finishedAt: old });
+      await refused(call, 'orphan', 409, 'board_run_not_failed');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: new Date().toISOString() });
+      await refused(call, 'orphan', 409, 'board_run_too_recent');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: null });
+      await refused(call, 'orphan', 409, 'board_run_too_recent');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old, companyId: 'someone-else' });
+      await refused(call, 'orphan', 502, 'board_receipt_unreadable');
+      registeredRuns.delete('orphan');
+      await refused(call, 'orphan', 502, 'board_receipt_unreadable');
+      registeredRuns.set('orphan', 'codex');
+      boardRuns.set('orphan', { status: 'failed', finishedAt: old });
+      const check = await settle(call, 'orphan');
+      assert.deepEqual([check.status, check.json.eligible, check.json.settled], [200, true, false]);
+      assert.equal(await unknown(call), 2);
+      const done = await settle(call, 'orphan', { apply: true });
+      assert.deepEqual([done.status, done.json.settled, done.json.receipt.status], [200, true, 'failed']);
+      assert.equal(await unknown(call), 1); // The other run is untouched.
+      await refused(call, 'orphan', 409, 'already_settled');
+    });
+    await withSidecar(opts, async (call) => {
+      assert.equal(await unknown(call), 1);
+      assert.equal((await register(call, 'codex', 'orphan')).status, 409); // The replay fence survives.
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settle-orphan-run refuses a run with a lease or adoptable record, during ESTOP, and on a locked ledger', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  const stateFile = join(dir, 'leases.json');
+  const estopFile = join(dir, 'ESTOP');
+  const ended = { status: 'failed', finishedAt: new Date(Date.now() - 60 * 60_000).toISOString() };
+  const settle = (call, runId) => call('POST', '/admin/settle-orphan-run', { token: 'pc-key', body: { runId, apply: true } });
+  const edit = (sql) => { const db = new DatabaseSync(`${stateFile}.runs.sqlite`); try { db.exec(sql); } finally { db.close(); } };
+  try {
+    await withSidecar({ stateFile }, async (call) => {
+      await register(call, 'codex', 'leased');
+      assert.ok((await poll(call, 'pc-key')).json.lease);
+      await register(call, 'codex', 'queued');
+    });
+    forgetAdoptable(stateFile);
+    await withSidecar({ stateFile, estopFile }, async (call) => {
+      registeredRuns.set('leased', 'codex').set('queued', 'codex');
+      boardRuns.set('leased', ended).set('queued', ended);
+      assert.equal((await settle(call, 'leased')).json.reason, 'lease_present');
+      edit(`INSERT INTO adoptable_runs VALUES ('${createHash('sha256').update('queued').digest('hex')}', 'l', 't', 'b', 1, 1)`);
+      assert.equal((await settle(call, 'queued')).json.reason, 'adoptable_record');
+      edit('DELETE FROM adoptable_runs');
+      writeFileSync(estopFile, JSON.stringify({ reason: 'synthetic' }));
+      assert.equal((await settle(call, 'queued')).status, 503);
+      rmSync(estopFile);
+      const blocker = new DatabaseSync(`${stateFile}.runs.sqlite`);
+      try {
+        blocker.exec('BEGIN IMMEDIATE');
+        assert.equal((await settle(call, 'queued')).status, 503);
+      } finally { blocker.close(); }
+      assert.equal((await settle(call, 'queued')).json.settled, true);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const [name, token, runId, timeoutMs] of [
+  ['a blank runId', 'blank', '  ', undefined],
+  ['a sub-millisecond timeout', 'tiny', 'tiny-run', 1e-9],
+]) test(`${name} never leaves lease state that startup refuses`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-writer-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await withSidecar({ stateFile, verifyRunToken: async () => ({ agentId: 'codex' }),
+      nowFn: () => 1_700_000_000_000 }, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      await call('POST', '/remote-runs', { token, body: { runId, env: { PAPERCLIP_TASK_ID: `issue-${runId}` }, timeoutMs } });
+      const claimed = (await poll(call, 'pc-key')).json;
+      if (runId.trim()) assert.equal(claimed.lease?.runId, runId);
+    });
+    assert.doesNotThrow(() => new LeaseStore(stateFile).runLedger?.db.close());
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
