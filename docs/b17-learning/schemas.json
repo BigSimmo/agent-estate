@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "B17 Learning System Schemas (JOSA-1529)",
+  "definitions": {
+    "cluster_taxonomy": {
+      "type": "object",
+      "required": ["generated_at", "embedding_model", "llm_model", "total_records", "clusters"],
+      "properties": {
+        "generated_at": { "type": "string" },
+        "embedding_model": { "type": "string" },
+        "llm_model": { "type": "string" },
+        "total_records": { "type": "integer", "minimum": 0 },
+        "silhouette_score": { "type": ["number", "null"] },
+        "clusters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "cluster_id",
+              "rank",
+              "title",
+              "category",
+              "record_count",
+              "severity_score",
+              "root_cause",
+              "example_refs",
+              "llm_fallback"
+            ],
+            "properties": {
+              "cluster_id": { "type": "integer" },
+              "rank": { "type": "integer", "minimum": 1 },
+              "title": { "type": "string" },
+              "category": { "type": "string" },
+              "record_count": { "type": "integer", "minimum": 1 },
+              "severity_score": { "type": "number" },
+              "root_cause": { "type": "string" },
+              "example_refs": { "type": "array", "items": { "type": "string" } },
+              "llm_fallback": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "f65_failure_to_lesson_check": {
+      "type": "object",
+      "required": [
+        "id",
+        "cluster_id",
+        "failure_pattern",
+        "lesson_summary",
+        "check_spec",
+        "owner_lane",
+        "severity",
+        "evidence_refs",
+        "llm_fallback"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "cluster_id": { "type": "integer" },
+        "failure_pattern": { "type": "string" },
+        "lesson_summary": { "type": "string" },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+        "owner_lane": { "type": "string" },
+        "evidence_refs": { "type": "array", "items": { "type": "string" } },
+        "llm_fallback": { "type": "boolean" },
+        "check_spec": {
+          "type": "object",
+          "required": ["check_type", "trigger_condition", "automation_hook", "pass_criteria", "verification_test"],
+          "properties": {
+            "check_type": { "type": "string", "enum": ["pre_pr", "runtime_guard", "ci_gate", "checklist", "telemetry_alert"] },
+            "trigger_condition": { "type": "string" },
+            "automation_hook": { "type": "string" },
+            "pass_criteria": { "type": "string" },
+            "verification_test": { "type": "string" },
+            "ship_mode": { "type": "string", "enum": ["report", "enforce_after_24h_clean"] }
+          }
+        }
+      }
+    },
+    "f97_playbook": {
+      "type": "object",
+      "required": [
+        "playbook_id",
+        "title",
+        "when_to_use",
+        "preconditions",
+        "steps",
+        "stop_conditions",
+        "rollback",
+        "evidence_refs"
+      ],
+      "properties": {
+        "playbook_id": { "type": "string" },
+        "title": { "type": "string" },
+        "when_to_use": { "type": "string" },
+        "preconditions": { "type": "array", "items": { "type": "string" } },
+        "steps": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "stop_conditions": { "type": "array", "items": { "type": "string" } },
+        "rollback": { "type": "string" },
+        "evidence_refs": { "type": "array", "items": { "type": "string" } },
+        "llm_fallback": { "type": "boolean" }
+      }
+    },
+    "f122_best_way_entry": {
+      "type": "object",
+      "required": [
+        "entry_id",
+        "domain",
+        "preferred_way",
+        "deprecated_ways",
+        "why",
+        "source_refs",
+        "review_cadence"
+      ],
+      "properties": {
+        "entry_id": { "type": "string" },
+        "domain": { "type": "string" },
+        "preferred_way": { "type": "string" },
+        "deprecated_ways": { "type": "array", "items": { "type": "string" } },
+        "why": { "type": "string" },
+        "source_refs": { "type": "array", "items": { "type": "string" } },
+        "review_cadence": { "type": "string" },
+        "status": { "type": "string", "enum": ["proposed", "verified", "needs_owner_check"] }
+      }
+    },
+    "f157_health_tile_spec": {
+      "type": "object",
+      "required": ["spec_version", "mode", "mutates_state", "refresh_interval_sec", "staleness_limit_sec", "metrics", "traffic_light_rules"],
+      "properties": {
+        "spec_version": { "type": "string" },
+        "mode": { "type": "string", "const": "read_only" },
+        "mutates_state": { "type": "boolean", "const": false },
+        "refresh_interval_sec": { "type": "integer", "minimum": 60 },
+        "staleness_limit_sec": { "type": "integer", "minimum": 300 },
+        "metrics": { "type": "array", "items": { "type": "object" }, "minItems": 4 },
+        "traffic_light_rules": { "type": "object" }
+      }
+    }
+  }
+}

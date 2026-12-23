@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Task #38 Weekly Agent Performance & Value Scorecard",
+  "type": "object",
+  "required": [
+    "generated_at",
+    "mode",
+    "bootstrap_resamples",
+    "seed",
+    "data_coverage",
+    "fleet_summary",
+    "agents",
+    "models",
+    "weekly_trend",
+    "composite_weights"
+  ],
+  "properties": {
+    "generated_at": { "type": "string" },
+    "mode": { "type": "string", "enum": ["stdlib_bootstrap", "cuda_gpu_bootstrap"] },
+    "bootstrap_resamples": { "type": "integer", "minimum": 100 },
+    "seed": { "type": "integer" },
+    "data_coverage": { "type": "object" },
+    "fleet_summary": { "type": "object" },
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "agent_id",
+          "name",
+          "model",
+          "total_issues",
+          "active_or_closed_n",
+          "completion_rate",
+          "blocked_ratio",
+          "insufficient_n"
+        ]
+      }
+    },
+    "models": { "type": "array" },
+    "weekly_trend": { "type": "array" },
+    "composite_weights": { "type": "object" },
+    "weight_sensitivity": { "type": ["object", "null"] }
+  }
+}
