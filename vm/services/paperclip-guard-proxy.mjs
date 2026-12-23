@@ -136,7 +136,26 @@ function safeLogPath(rawUrl) {
   } catch {
     pathname = String(rawUrl || '/').split('?')[0];
   }
-  return safeLogText(pathname.replace(SECRET_LIKE_LOG_RE, '[redacted]'), 200);
+  return safeLogFreeText(safeLogText(pathname.replace(SECRET_LIKE_LOG_RE, '[redacted]'), 200));
+}
+
+// Caller-controlled text (URL path, MCP sub-path, tool name, user-agent) goes through the same secret and patient
+// filters the proxy enforces on bodies, decoded and raw, before it can reach the log. Any hit, or a filter error,
+// drops the whole field.
+function safeLogFreeText(value) {
+  const raw = String(value ?? '');
+  if (!raw) return raw;
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { /* keep raw */ }
+  const text = decoded === raw ? raw : `${raw}\n${decoded}`;
+  try {
+    if (checkSecrets(text).blocked || checkPaperclipPhi(text).blocked) return '[redacted]';
+    const masked = redactObjectPatientData({ text }, { maskCore: false });
+    if (masked.blocked || masked.changed) return '[redacted]';
+  } catch {
+    return '[redacted]';
+  }
+  return raw;
 }
 
 function safeLogCode(value) {
@@ -148,11 +167,11 @@ function safeLogCode(value) {
 function safeLogClient(req) {
   const ua = req?.headers?.['user-agent'];
   if (!ua) return null;
-  return safeLogText(String(ua).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64).trim() || null;
+  return safeLogFreeText(safeLogText(String(ua).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64).trim()) || null;
 }
 
 function warnRefusal({ status, method, pathname, error, reason, outcome, reasons, caller, req, tool, subMethod, subPath }) {
-  const meta = { status, method: safeLogText(method || 'GET', 16), path: safeLogPath(pathname) };
+  const meta = { status, method: safeLogCode(String(method || 'GET')) || '[redacted]', path: safeLogPath(pathname) };
   const errCode = safeLogCode(error);
   if (errCode) meta.error = errCode;
   const rCode = safeLogCode(reason);
@@ -170,11 +189,9 @@ function warnRefusal({ status, method, pathname, error, reason, outcome, reasons
   }
   const client = safeLogClient(req);
   if (client) meta.client = client;
-  if (tool) {
-    const cleanTool = safeLogText(String(tool).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64);
-    if (cleanTool) meta.tool = cleanTool;
-  }
-  if (subMethod) meta.subMethod = safeLogText(subMethod, 16);
+  // Tool names and sub-methods come from the request body: real ones are plain tokens, so anything else is dropped.
+  if (tool) meta.tool = safeLogFreeText(safeLogCode(String(tool)) || '[redacted]');
+  if (subMethod) meta.subMethod = safeLogCode(String(subMethod)) || '[redacted]';
   if (subPath) meta.subPath = safeLogPath(subPath);
   console.warn(`[paperclip-guard-proxy] refused ${JSON.stringify(meta)}`);
 }

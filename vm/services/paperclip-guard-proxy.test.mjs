@@ -1784,6 +1784,90 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   }
 });
 
+test('refusal logs drop caller-controlled path, sub-path, tool, method and user-agent text that holds patient details', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
+      return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+    }
+    if (url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    automationKey: 'auto-key-secret-value-1234567890',
+    boardKey: 'board-key-secret-value-1234567890',
+    boardUserId: 'owner-1',
+    uploads: false,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const lastWarnJson = () => {
+    const line = String(warn.mock.calls.at(-1)?.arguments?.[0] || '');
+    assert.match(line, /^\[paperclip-guard-proxy\] refused \{/);
+    return JSON.parse(line.slice('[paperclip-guard-proxy] refused '.length));
+  };
+  const send = (path, method, body, headers = {}) => fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const agent = { authorization: 'Bearer agent-tok-secret-value' };
+  const phiBody = 'Patient: Jane Citizen, UMRN: A9876543';
+
+  // REST path carrying a name and UMRN.
+  assert.equal((await send('/api/issues/Jane-Citizen-UMRN-A9876543', 'POST', { description: phiBody })).status, 422);
+  let meta = lastWarnJson();
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.path, '[redacted]');
+
+  // MCP sub-path (percent-encoded) and a free-text sub-method from the request body.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'Jane Citizen', path: '/api/board-api-keys/Jane Citizen UMRN A9876543' } },
+  }, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.error, 'forbidden_non_board_route');
+  assert.equal(meta.tool, 'paperclipApiRequest');
+  assert.equal(meta.subMethod, '[redacted]');
+  assert.equal(meta.subPath, '[redacted]');
+
+  // Free-text tool name from the request body.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'Jane Citizen A9876543', arguments: { body: phiBody } },
+  })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.tool, '[redacted]');
+
+  // User-agent carrying a name and UMRN.
+  assert.equal((await send('/api/board-api-keys', 'GET', undefined, { ...agent, 'user-agent': 'Jane Citizen A9876543' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/api/board-api-keys');
+  assert.equal(meta.client, '[redacted]');
+
+  // Ordinary ids and tool names still show, so the log stays useful.
+  assert.equal((await send('/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc', 'GET', undefined, {
+    ...agent, 'user-agent': 'node',
+  })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc');
+  assert.equal(meta.client, 'node');
+
+  const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
+  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'agent-tok-secret-value']) {
+    assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
+  }
+});
+
 test('identity resolution never probes /api/me and preserves cookie, OAuth bearer, agent key, and cache semantics', {
   skip: !vendorStaged,
 }, async (t) => {
