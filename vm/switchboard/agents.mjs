@@ -1,0 +1,108 @@
+// Canonical Switchboard principal & 9-agent roster for the PC host.
+// AGENT_IDS matches BigSimmo/mcp-servers servers/switchboard/trust.mjs and
+// BigSimmo/edge-platform src/switchboardStops.ts (alphabetical, exact IDs).
+export const HOST_ID = 'pc'
+
+export const AGENT_IDS = Object.freeze([
+  'antigravity',
+  'claude-cli',
+  'codex',
+  'dot',
+  'grok-bot',
+  'hermes-cloud',
+  'hermes-local',
+  'openclaw-cloud',
+  'openclaw-local',
+])
+
+// Reader indices 0..9 preserve existing 0=pc, 1=hermes-local, 2=openclaw-cloud
+// so already-provisioned reader-0.bin..reader-2.bin identities stay aligned.
+export const READER_ROLES = Object.freeze([
+  HOST_ID,
+  'hermes-local',
+  'openclaw-cloud',
+  'antigravity',
+  'claude-cli',
+  'codex',
+  'dot',
+  'grok-bot',
+  'hermes-cloud',
+  'openclaw-local',
+])
+
+export const AGENT_DISPLAY_NAMES = Object.freeze({
+  [HOST_ID]: 'PC Host',
+  'hermes-local': 'Hermes Local',
+  'openclaw-cloud': 'OpenClaw Cloud',
+  antigravity: 'Antigravity',
+  'claude-cli': 'Claude CLI',
+  codex: 'Codex',
+  dot: 'Dot',
+  'grok-bot': 'Grok Bot',
+  'hermes-cloud': 'Hermes Cloud',
+  'openclaw-local': 'OpenClaw Local',
+})
+
+// Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed
+// to launch from createRecipes(). All others fail closed with an explicit reason.
+export const SAFE_WAKE_AGENTS = Object.freeze([
+  'openclaw-cloud',
+  'hermes-local',
+])
+
+export const UNSAFE_WAKE_REASONS = Object.freeze({
+  antigravity: 'blocked: agy.exe lacks tool-disable, strict-mcp, and no-persistence flags',
+  'claude-cli': 'blocked: candidate recipe (claude-answer.mjs) unverified live; managed settings/built-in MCP still apply and --bare disables OAuth',
+  codex: 'blocked: codex exec lacks a guaranteed tool-free mode (built-in shell/exec tools remain available)',
+  dot: 'blocked: no local Dot CLI or isolated wake transport on this account',
+  'grok-bot': 'blocked: local grok.exe is not cloud grok-bot and lacks strict-mcp/no-persistence/empty-tool receipt',
+  'hermes-cloud': 'blocked: remote cloud VM agent has no isolated tool-free non-SSH wake transport on the PC host',
+  'openclaw-local': 'blocked: local openclaw.cmd wraps the hosted OpenClaw Cloud gateway, not a separate local runtime',
+})
+
+const AGENT_SET = new Set(AGENT_IDS)
+const SAFE_WAKE_SET = new Set(SAFE_WAKE_AGENTS)
+
+// Mirrors short-name/alias stop matching in edge-platform src/switchboardStops.ts.
+const EXTRA_STOP_ALIASES = Object.freeze({
+  antigravity: ['antigravity-local'],
+  'claude-cli': ['claude'],
+  'grok-bot': ['grok', 'grokbot'],
+  'hermes-cloud': ['hermes'],
+  'hermes-local': ['hermes'],
+  'openclaw-cloud': ['openclaw'],
+  'openclaw-local': ['openclaw'],
+})
+
+export function isAgentId(id) {
+  return typeof id === 'string' && AGENT_SET.has(id)
+}
+
+export function isSafeWakeAgent(id) {
+  return typeof id === 'string' && SAFE_WAKE_SET.has(id)
+}
+
+export function wakeRefusalReason(id) {
+  if (!isAgentId(id)) return 'unknown agent'
+  if (isSafeWakeAgent(id)) return null
+  return UNSAFE_WAKE_REASONS[id] ?? 'wake unavailable (fail closed)'
+}
+
+export function agentForReader(reader) {
+  const index = typeof reader === 'number' && Number.isInteger(reader)
+    ? reader
+    : typeof reader === 'string' && /^[1-9]$/.test(reader) ? Number(reader) : 0
+  return index >= 1 && index < READER_ROLES.length ? READER_ROLES[index] : null
+}
+
+export function isValidDirection(direction) {
+  if (typeof direction !== 'string') return false
+  const parts = direction.split('->')
+  return parts.length === 2 && parts[0] !== parts[1] && isAgentId(parts[0]) && isAgentId(parts[1])
+}
+
+export function agentStopAliases(agent) {
+  if (!isAgentId(agent)) return []
+  const extras = EXTRA_STOP_ALIASES[agent] ?? []
+  return [...new Set([agent, agent.split('-')[0], ...extras])]
+}

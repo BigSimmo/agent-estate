@@ -1,0 +1,210 @@
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
+import { createBackoff } from './pc-pipe.mjs'
+
+const recipe = fileURLToPath(new URL('./stub.mjs', import.meta.url))
+const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission'
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+export function startStub() {
+  return spawn(process.execPath, [permission, '--disallow-code-generation-from-strings', recipe], {
+    shell: false, windowsHide: true, detached: true, env: {}, stdio: ['pipe', 'pipe', 'ignore'],
+  })
+}
+
+function confirmed(check, value, arg) {
+  try { return check(arg) === value } catch { return false }
+}
+
+function stopStub(child) {
+  // The permission-limited stub cannot create descendants.
+  if (process.platform === 'win32') return child.kill('SIGKILL')
+  try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+}
+
+// One host per authenticated line. Every predicate is synchronous and host-owned.
+export function createHost({
+  agents, send, stopped, loaded, safe, limited = () => false, signedIn = () => true,
+  start = startStub, terminate = stopStub,
+  now = Date.now, maxRuns = 2, timeoutMs = 90000, onDrop = () => {}, connected = () => true,
+  load = () => null, onRecord = () => {},
+}) {
+  if (!Array.isArray(agents) || !agents.length || agents.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(a)) ||
+      !Number.isSafeInteger(maxRuns) || maxRuns < 1 || !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1 || timeoutMs > 90000 || typeof send !== 'function') throw Error('invalid host configuration')
+  const allowed = new Set(agents)
+  const active = new Map()
+  const seen = new Set()
+  let closed = false
+  function clock() {
+    try { return now() } catch { return NaN }
+  }
+  let last = clock()
+  const timer = setInterval(poll, 100)
+  timer.unref()
+
+  function report(frame) {
+    if (closed) return
+    try { send(frame) } catch { close(); onDrop() }
+  }
+
+  // Ids, sizes, times and states only. Never message text.
+  function record(entry) {
+    try { onRecord({ ...entry, ...load() }) } catch {}
+  }
+
+  function close() {
+    closed = true
+    clearInterval(timer)
+    for (const run of active.values()) run.finish('unresolved', 'line down')
+  }
+
+  function poll() {
+    if (closed) return false
+    // The peer's close frame can precede the TCP close event by several seconds.
+    if (!confirmed(connected, true)) {
+      close()
+      onDrop()
+      return false
+    }
+    const time = clock()
+    if (!Number.isSafeInteger(time) || !Number.isSafeInteger(last) || time < last || time - last > 5000) {
+      for (const run of active.values()) run.finish('unresolved', 'sleep')
+      close()
+      onDrop()
+      return false
+    }
+    last = time
+    for (const run of active.values()) {
+      if (!confirmed(stopped, false, run.agent)) run.finish('cancelled', 'stopped')
+      else if (time >= run.deadline) run.finish('unresolved', 'timeout')
+    }
+    return !closed
+  }
+
+  function clean(text) {
+    return typeof text === 'string' && text.length <= 4096 && text.trim().length > 0 &&
+      confirmed(safe, true, text) && confirmed(value => {
+        const verdict = checkObjectCoreContent(value)
+        return verdict.blocked === false && verdict.degraded === false
+      }, true, text)
+  }
+
+  function receive(frame) {
+    if (!poll() || !frame || Object.getPrototypeOf(frame) !== Object.prototype ||
+        Object.keys(frame).length !== 3 || !['agent', 'id', 'text'].every(k => Object.hasOwn(frame, k))) return false
+    const { agent, id, text } = frame
+    if (typeof agent !== 'string' || !allowed.has(agent) || typeof id !== 'string' || !uuid.test(id) || seen.has(id)) return false
+    // Bound the replay cache without forgetting any claim on a live line.
+    if (seen.size >= 4096) { close(); onDrop(); return false }
+    seen.add(id)
+    const base = { id, agent, question_chars: typeof text === 'string' ? text.length : 0 }
+    function refuse(reason) {
+      record({ ...base, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
+      report({ id, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
+      return false
+    }
+    if (!clean(text)) return refuse('refused by filter')
+    if (!confirmed(signedIn, true, agent)) return refuse('signed out')
+    if (!confirmed(limited, false, agent)) return refuse('limited')
+    if (active.size >= maxRuns || !confirmed(loaded, false)) return refuse('host full')
+    if (!confirmed(stopped, false, agent)) return refuse('stopped')
+    let child
+    try { child = start(agent) } catch { return refuse('did not start') }
+    // The exchange stores 'host unavailable' for a run that started and then failed.
+    const failed = () => finish('unresolved', spawnedAt === undefined ? 'did not start' : 'host unavailable')
+    const began = last
+    let output = '', inputFailed = false, spawnedAt
+    function finish(status, reason, answer) {
+      if (!active.delete(id)) return
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        terminate(child, agent)
+      }
+      report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
+      const elapsed = Math.max(0, clock() - began)
+      record({
+        ...base, status, reason: reason ?? undefined, elapsed_ms: Number.isFinite(elapsed) ? elapsed : undefined,
+        spawned_ms: spawnedAt, ...(status === 'answered' ? { answered_ms: elapsed, answer_chars: answer.length } : {}),
+      })
+    }
+    active.set(id, { agent, deadline: last + timeoutMs, finish })
+    child.once('error', failed)
+    // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.
+    child.stdin.on('error', () => { inputFailed = true })
+    child.stdout.on('error', failed)
+    child.once('spawn', () => {
+      spawnedAt = Math.max(0, clock() - began)
+      if (!poll() || !active.has(id)) return
+      // On the wire 'started' means only that the process exists, not that the model replied.
+      report({ id, status: 'started' })
+      if (poll() && active.has(id)) child.stdin.end(text)
+    })
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (!active.has(id)) return
+      output += chunk
+      if (output.length > 8192) failed()
+    })
+    child.once('close', code => {
+      if (!poll() || !active.has(id)) return
+      if (code === 75 || code === 77) return finish('unresolved', code === 75 ? 'limited' : 'signed out')
+      if (code !== 0 || inputFailed) return failed()
+      let result
+      try { result = JSON.parse(output) } catch { return failed() }
+      if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||
+          Object.keys(result).length !== 2) return failed()
+      if (!clean(result.text)) return finish('unresolved', 'refused by filter')
+      if (poll()) finish('answered', null, result.text)
+    })
+    return true
+  }
+  return { receive, close }
+}
+
+// dial resolves only once the exchange has accepted the version and the socket is open.
+export function runLine({ dial, dialTimeoutMs = 5000, onRefused = () => {}, ...options }) {
+  if (typeof dial !== 'function' || !Number.isSafeInteger(dialTimeoutMs) ||
+      dialTimeoutMs < 1 || dialTimeoutMs > 60000) throw Error('invalid dial configuration')
+  let retry, socket, host, controller, ended = false
+  const backoff = createBackoff()
+  function drop() {
+    const old = socket
+    socket = null
+    controller?.abort()
+    host?.close()
+    // A piped line can be replaced without ending the pipe that carries it.
+    try { if (ended || !old?.drop) old?.close(); else old.drop() } catch {}
+    if (!ended && !retry) retry = setTimeout(connect, backoff.delay())
+  }
+  async function connect() {
+    retry = null
+    controller = new AbortController()
+    const { signal } = controller
+    const timeout = setTimeout(drop, dialTimeoutMs)
+    signal.addEventListener('abort', () => clearTimeout(timeout), { once: true })
+    try {
+      const ws = await dial({ version: 1, signal })
+      clearTimeout(timeout)
+      if (signal.aborted) return ws.close()
+      socket = ws
+      host = createHost({
+        ...options, onDrop: drop, connected: () => ws === socket && ws.readyState === 1,
+        send: frame => ws.send(JSON.stringify(frame)),
+      })
+      for (const type of ['error', 'close']) ws.addEventListener(type, () => { if (ws === socket) drop() })
+      ws.addEventListener('message', ({ data }) => {
+        if (ws !== socket) return
+        if (typeof data !== 'string' || data.length > 32768) return drop()
+        try { host.receive(JSON.parse(data)) } catch { drop() }
+      })
+      backoff.up()
+    } catch (error) {
+      if (signal.aborted) return
+      if (error?.refused) ended = true
+      drop()
+      if (error?.refused) onRefused(error.refused)
+    }
+  }
+  connect()
+  return { close() { ended = true; clearTimeout(retry); drop() } }
+}
