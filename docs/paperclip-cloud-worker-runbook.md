@@ -2,7 +2,7 @@
 
 Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only.
 
-**Cutover status (19 Dec 2026): NOT DONE.** The sidecar default is unchanged (`PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` unset = the PC worker still claims `hermes-cloud` and `openclaw-cloud`), so those seats still depend on the PC being awake. Do not treat the cloud worker as live until the cutover checklist below is complete and recorded in the ledger. Under the 19 Dec rule an agent may carry out the install and cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
+**Cutover status: DONE** (recorded in JOSA-1679, 22 Dec 2026: the 4-hour PC-off test passed and the cutover is closed). The two cloud seats no longer depend on the PC being awake. The code default is unchanged, so the switch in the live env file must stay set; the steps below are kept as the record and for any reinstall. Before changing anything, read the live state with `cutover.sh ... status`. Under the 19 Dec rule an agent may carry out an install or cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
 
 ## What changed
 
@@ -108,7 +108,7 @@ PAPERCLIP_API_URL=<board url> PAPERCLIP_API_KEY=<key> PAPERCLIP_WORKER_TOKEN=<to
 
 ## Cut over
 
-Status: **not done** (19 Dec 2026). Exact steps, once Install and Verify are complete:
+Status: **done** (see the top of this page). Exact steps, kept for a reinstall, once Install and Verify are complete:
 
 Use the sidecar env file confirmed for the running unit (`/etc/paperclip/paperclip.env` on the current VM). Set `sidecar_env` to its absolute path on the VM and run these commands from a checkout pinned to the reviewed commit: `git -C <checkout> rev-parse HEAD` must equal the merge commit recorded on the cutover task before you start.
 
