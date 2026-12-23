@@ -2172,13 +2172,27 @@ test('a late completion waits for a slow proof instead of using up its one answe
   });
 });
 
-test('an ownership answer that nobody waited for is not used later: a task reassigned meanwhile is fenced', async () => {
+test('answers that always arrive just after a 503 still settle the run', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    let last;
+    setOnRead(async (body) => { await new Promise((resolve) => setTimeout(resolve, 110)); return body; });
+    for (let ask = 0; ask < 3 && last?.status !== 200; ask += 1) {
+      last = await completeLease(call, lease.leaseId);
+      if (last.status !== 200) await new Promise((resolve) => setTimeout(resolve, 100)); // The workers' gap.
+    }
+    assert.equal(last.status, 200);
+    assert.equal(reads(), 1);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'done');
+  });
+});
+
+test('an ownership answer past its age limit is not used: a task reassigned meanwhile is fenced', async () => {
   await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
     const { promise: gate, resolve: answer } = Promise.withResolvers();
     setOnRead(async (body) => { await gate; return body; });
     unconfirmed(await completeLease(call, lease.leaseId));
     answer(); // Still this run's task, but the worker is not asking just now.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
     setOnRead((body) => ({ ...body, executionRunId: 'someone-else' }));
     assert.equal((await completeLease(call, lease.leaseId)).status, 409);
     assert.equal(reads(), 2);

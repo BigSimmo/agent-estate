@@ -1409,7 +1409,7 @@ export class PaperclipPcWorker {
         // The sidecar may have committed before the response was lost. Do not replay or release.
       }
       if (retry) {
-        // Ask again almost at once after a long wait: the sidecar keeps no answer that arrives while nobody is waiting.
+        // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
         await realSleep(Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt)));
         retry = Date.now() < retryUntil;
       }

@@ -587,7 +587,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // under the workers' 15 s completion limit.
     ownershipReadMs: userOptions.ownershipReadMs ?? 45_000,
     ownershipWaitMs: userOptions.ownershipWaitMs ?? 10_000,
-    ownershipFreshMs: userOptions.ownershipFreshMs ?? 2_000, // How old an answer may be once the lease lock is held.
+    ownershipFreshMs: userOptions.ownershipFreshMs ?? 1_000, // The oldest answer that may settle a run, checked inside the lease lock.
   };
   const ownershipProofs = new Map(); // leaseId -> { done } while a completion is being proven
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
@@ -1355,19 +1355,23 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Runs outside the lease lock, so it never holds up heartbeats or other completions.
   async function proveOwnership(leaseId, lease, waitMs = opts.ownershipWaitMs) {
     let proof = ownershipProofs.get(leaseId);
-    if (!proof) {
+    if (!proof || performance.now() - proof.answeredAt > opts.ownershipFreshMs) {
       proof = {};
       ownershipProofs.set(leaseId, proof);
       proof.done = ownsResult(lease).catch(() => null).then((value) => {
-        // Never kept: only a request already waiting may use it, because the task can be reassigned a moment later.
-        ownershipProofs.delete(leaseId);
+        // The task can be reassigned a moment later, so an answer is kept only to bridge the workers' 0.1 s gap between
+        // requests. The same limit is checked again inside the lease lock.
         proof.answeredAt = performance.now();
+        const forget = () => { if (ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId); };
+        if (value === null) forget();
+        else setTimeout(forget, opts.ownershipFreshMs).unref();
         return { value };
       });
     }
     let timer;
     const answer = await Promise.race([proof.done, new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); })]);
     clearTimeout(timer);
+    if (answer && ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId); // Used once.
     return { value: answer?.value ?? null, answeredAt: proof.answeredAt };
   }
 
