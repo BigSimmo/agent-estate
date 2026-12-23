@@ -5,7 +5,7 @@ import { cpus, freemem } from 'node:os'
 import { win32 as path } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { AGENT_IDS, agentStopAliases, wakeRefusalReason } from './agents.mjs'
+import { AGENT_IDS, agentStopAliases, wakeRecipe, wakeRefusalReason } from './agents.mjs'
 
 const agents = [...AGENT_IDS]
 const reviewedOrigin = 'https://switchboard-test.joshsimpson.workers.dev'
@@ -93,9 +93,9 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
   env.PATH = [cwd, env.SystemRoot, path.join(env.ProgramFiles, 'nodejs'), path.join(env.ProgramFiles, 'Git', 'cmd')].join(';')
   const options = { env, cwd, shell: false, windowsHide: true }
   const recipes = new Map([
-    ['openclaw-cloud', [path.join(env.USERPROFILE, 'Tools/OpenClaw/BrowserNode/runtime/node.exe'),
+    ['openclaw', [path.join(env.USERPROFILE, 'Tools/OpenClaw/BrowserNode/runtime/node.exe'),
       [fileURLToPath(new URL('./openclaw-answer.mjs', import.meta.url))]]],
-    ['hermes-local', [path.join(env.LOCALAPPDATA, 'hermes/hermes-agent/venv/Scripts/python.exe'),
+    ['hermes', [path.join(env.LOCALAPPDATA, 'hermes/hermes-agent/venv/Scripts/python.exe'),
       ['-I', '-B', '-X', 'utf8', fileURLToPath(new URL('./hermes-answer.py', import.meta.url))]]],
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
@@ -139,7 +139,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
   // Ask the gateway about the exact run. Only its ids travel, on stdin.
   function queryRemote(remote) {
     return new Promise(resolve => {
-      const [file, args] = recipes.get('openclaw-cloud')
+      const [file, args] = recipes.get('openclaw')
       const probe = launch(file, [...args, 'confirm'], { ...options, stdio: ['pipe', 'ignore', 'ignore'] })
       const timer = setTimeout(() => { probe.kill(); resolve(false) }, queryMs)
       timer.unref()
@@ -179,15 +179,16 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       }
       const refusal = wakeRefusalReason(agent)
       if (refusal) throw Error(refusal)
-      const recipe = recipes.get(agent)
+      const kind = wakeRecipe(agent)
+      const recipe = kind && recipes.get(kind)
       if (!recipe) throw Error('unknown agent')
       const stdio = ['pipe', 'pipe', 'ignore']
-      if (agent === 'openclaw-cloud') stdio.push('ipc')
+      if (kind === 'openclaw') stdio.push('ipc')
       const child = launch(...recipe, { ...options, detached: true, stdio })
       const run = track(child)
       // 'close' also waits for every process that inherited stdout.
       child.once('close', () => { run.gone = true })
-      if (agent === 'openclaw-cloud') {
+      if (kind === 'openclaw') {
         child.on('message', message => {
           if (message === 'cancelled') { run.cancelled = true; run.remote = null }
           else if (message && Object.hasOwn(message, 'run')) run.remote = message.run
@@ -203,7 +204,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       return child
     },
     terminate(child, agent) {
-      if (agent !== 'openclaw-cloud') return killTree(child)
+      if (wakeRecipe(agent) !== 'openclaw') return killTree(child)
       cancelling = true
       let confirmed = false
       function ack(message) { if (message === 'cancelled') confirmed = true }

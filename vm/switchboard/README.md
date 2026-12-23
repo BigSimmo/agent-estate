@@ -12,11 +12,13 @@ Only agents with a verified, isolated, tool-free, stateless wake recipe are allo
 - `hermes-local` — **SAFE (verified):** `hermes-answer.py` (stateless Codex Responses API transport, `tools=[]`, `store=False`, Python audit hook).
 - `antigravity` — **BLOCKED (fail closed):** `agy.exe` lacks tool-disable, strict-mcp, and no-persistence flags.
 - `claude-cli` — **BLOCKED (fail closed):** candidate `claude-answer.mjs` uses `--print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format json`, but managed settings / built-in MCP still apply and `--bare` disables OAuth. Not enabled in `createRecipes()` until live-verified.
-- `codex` — **BLOCKED (fail closed):** `codex exec` lacks a guaranteed tool-free mode (built-in shell/exec tools remain available).
+- `codex` — **SAFE (text only):** answers through the same stateless Codex transport as `hermes-local` (`hermes-answer.py`, `tools=[]`, `store=False`). It never runs the `codex` CLI, so it has no shell or exec tools. Needs one live check on the PC before the trial.
 - `dot` — **BLOCKED (fail closed):** no local Dot CLI or isolated wake transport on this account.
 - `grok-bot` — **BLOCKED (fail closed):** local `grok.exe` is not cloud `grok-bot` and lacks strict-mcp, no-persistence, and an empty-tool receipt.
-- `hermes-cloud` — **BLOCKED (fail closed):** remote cloud VM agent has no isolated tool-free non-SSH wake transport on the PC host.
-- `openclaw-local` — **BLOCKED (fail closed):** local `openclaw.cmd` wraps the hosted OpenClaw Cloud gateway (`ws://127.0.0.1:18889`), not a separate local runtime.
+- `hermes-cloud` — **BLOCKED (fail closed):** lives on the cloud VM. Another model must never answer under its name. A real route needs: (1) a text-only endpoint on the VM (the Hermes API server's OpenAI-style route) that forces `tools=[]`, no memory write and no session save on that request; (2) that endpoint behind Cloudflare Access with a dedicated service token stored only on the PC host's 1Password item; (3) the VM honouring the hub stop for `hermes-cloud` before answering; (4) a recipe here that calls it with a 90-second limit and checks the reply says no tools ran. Steps 1 to 3 need Josh (VM change, Access policy, new token).
+- `openclaw-local` — **BLOCKED (fail closed):** local `openclaw.cmd` wraps the hosted OpenClaw Cloud gateway (`ws://127.0.0.1:18889`), not a separate local runtime. It stays blocked until it is a separate agent, so the openclaw-cloud model never answers under its name.
+
+PC tests that can unblock `claude-cli` and `grok-bot`: [PC-WAKE-TESTS.md](PC-WAKE-TESTS.md).
 
 ## PC trial
 

@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import {
   AGENT_IDS, READER_ROLES, SAFE_WAKE_AGENTS, UNSAFE_WAKE_REASONS,
-  agentForReader, agentStopAliases, isAgentId, isSafeWakeAgent, isValidDirection, wakeRefusalReason,
+  agentForReader, agentStopAliases, isAgentId, isSafeWakeAgent, isValidDirection, wakeRecipe, wakeRefusalReason,
 } from './agents.mjs'
 import { createRecipes, localStop } from './pc-line.mjs'
 import { checkedStop } from './pc-send-checked.mjs'
@@ -57,14 +57,14 @@ test('direction validation covers all 72 ordered pairs and rejects self/unknown 
   }
 })
 
-test('createRecipes fails closed with explicit reason for all 7 unverified/unsafe agents', () => {
+test('createRecipes fails closed with explicit reason for all 6 unverified/unsafe agents', () => {
   const launched = []
   const { start } = createRecipes(pc, (...args) => {
     launched.push(args[0])
     return Object.assign(new PassThrough(), { exitCode: null, signalCode: null })
   }, () => ({ status: 0 }))
 
-  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'hermes-local'])
+  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'hermes-local', 'codex'])
   assert.equal(Object.keys(UNSAFE_WAKE_REASONS).sort().join(','),
     AGENT_IDS.filter(id => !isSafeWakeAgent(id)).sort().join(','))
 
@@ -78,7 +78,10 @@ test('createRecipes fails closed with explicit reason for all 7 unverified/unsaf
       assert.throws(() => start(id), new RegExp('^Error: blocked:'))
     }
   }
-  assert.equal(launched.length, 2)
+  assert.equal(launched.length, 3)
+  // codex runs the Hermes stateless Codex transport, never the codex CLI.
+  assert.equal(launched[0], launched[1])
+  assert.match(launched[0], /python\.exe$/)
   assert.throws(() => start('pc'), /unknown agent/)
   assert.throws(() => start('not-an-agent'), /unknown agent/)
 })
@@ -207,4 +210,11 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
   assert.equal(captured.opts.shell, false)
   assert.equal(captured.opts.windowsHide, true)
   assert.ok(captured.exe.endsWith('\\.local\\bin\\claude.exe'))
+})
+
+test('codex uses the hermes recipe and is killed as a local process, never as a gateway run', () => {
+  assert.equal(wakeRecipe('codex'), 'hermes')
+  assert.equal(wakeRecipe('hermes-cloud'), null)
+  assert.equal(wakeRecipe('openclaw-local'), null)
+  assert.equal(wakeRecipe('not-an-agent'), null)
 })
