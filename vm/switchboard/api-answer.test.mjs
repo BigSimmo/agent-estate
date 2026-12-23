@@ -92,3 +92,11 @@ test('the monthly cap is a hard stop, counted per provider and month, and a dama
   await writeFile(file + '.lock', '')
   assert.throws(() => reserve(ledgerDir, 'gemini', now), e => e.code === 75)
 })
+
+test('xai: any non-empty tool_calls value is refused', async t => {
+  const b = await bench(t)
+  for (const tool_calls of [{ id: 'x' }, 'x', [{}]]) {
+    const { fetchImpl } = reply(200, { choices: [{ message: { content: 'hi', tool_calls } }] })
+    await assert.rejects(answer({ provider: 'xai', ...b, text: 'Synthetic question', fetchImpl }), e => e.code === 1)
+  }
+})

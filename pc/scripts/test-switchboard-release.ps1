@@ -17,9 +17,9 @@ $manifest = @{ 'SwitchboardSession.exe'=$entry; 'SwitchboardSend.exe'=$entry;
 foreach ($file in 'agents.mjs','pc-session.mjs','pc-line.mjs','pc-pipe.mjs','host.mjs','openclaw-answer.mjs','hermes-answer.py','api-answer.mjs',
     'pc-send.mjs','trial-sender.mjs','trial.mjs') { $manifest["release1\vm\switchboard\$file"]=$entry }
 foreach ($file in 'hardstops.mjs','protect-ward-flow.mjs','save-before-delete.mjs') { $manifest["release1\guards\$file"]=$entry }
-Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 16)
-$manifest['release1\guards\sender-paths.txt']=$entry
 Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 17)
+$manifest['release1\guards\sender-paths.txt']=$entry
+Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 18)
 $manifest['release1\guards\..\random.mjs']=$entry
 Assert-ReleaseRefused { Get-SessionReleasePaths $manifest }
 $manifest.Remove('release1\guards\..\random.mjs')

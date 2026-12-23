@@ -64,7 +64,7 @@ function extract(provider, data) {
     return parts.filter(p => !p.thought).map(p => p.text).join('')
   }
   const message = data?.choices?.[0]?.message
-  if (!message || typeof message.content !== 'string' || (message.tool_calls && message.tool_calls.length) || message.function_call) {
+  if (!message || typeof message.content !== 'string' || !(message.tool_calls == null || (Array.isArray(message.tool_calls) && message.tool_calls.length === 0)) || message.function_call != null) {
     throw new Exit(1, 'unexpected reply')
   }
   return message.content
@@ -108,7 +108,7 @@ export async function answer({ provider, keyFile, ledgerDir, text, fetchImpl = f
   const { url, headers, body } = request(provider, key, text)
   let response
   try {
-    response = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) })
+    response = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(60_000) })
   } catch { throw new Exit(1, 'network') }
   if (response.status === 429) throw new Exit(75, 'provider limit')
   if (response.status === 401 || response.status === 403) throw new Exit(77, 'key refused')

@@ -45,7 +45,7 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 
 // Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed
 // to launch from createRecipes(). All others fail closed with an explicit reason.
-// Each safe agent answers through one of the two verified recipes. codex uses the same stateless
+// Each safe agent answers through one of the fixed recipes. codex uses the same stateless
 // Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
 // not full agent runs. Another agent's model never answers under a different agent's name.
 // openclaw-local has no runtime of its own (openclaw.cmd wraps the cloud gateway), so it is

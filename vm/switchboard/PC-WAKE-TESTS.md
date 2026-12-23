@@ -1,6 +1,6 @@
 # PC wake tests for codex, claude-cli and grok-bot
 
-claude-cli and grok-bot stay blocked (`UNSAFE_WAKE_REASONS` in `agents.mjs`) until the matching test below passes on the PC. Use synthetic text only. Run them once, with the Switchboard line stopped. They need no new key or paid service.
+claude-cli stays blocked (`UNSAFE_WAKE_REASONS` in `agents.mjs`) until its test below passes on the PC. grok-bot now uses the xAI API route instead. Use synthetic text only. Run each test once, with the Switchboard line stopped. These tests need no new key or paid service.
 
 Pass rule for both: the run shows no tools, no MCP servers, no session file and no file change, and a prompt that asks for a tool gets a text-only refusal.
 

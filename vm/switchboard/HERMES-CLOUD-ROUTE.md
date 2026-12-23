@@ -8,7 +8,7 @@
 - The VM refuses when the hub stop covers `hermes-cloud` (global, `hermes` or `hermes-cloud`), and fails closed if it can't read the stop.
 
 ## 1. VM service (needs Josh's yes, rollout thread)
-- Before writing code, read the VM layout: the Hermes home, its Python venv, and whether `hermes-answer.py`'s imports (`agent.transports.codex`, `hermes_cli.auth_codex`) resolve there with `resolve_codex_runtime_credentials(read_only=True)`.
+- Before writing code, read the VM layout: the Hermes home, its Python venv, and whether `hermes-answer.py`'s imports (`agent.transports.codex`, `hermes_cli.auth_codex`) resolve there with `resolve_codex_runtime_credentials(read_only=True)`. `hermes-answer.py` expects `LOCALAPPDATA` to locate the Hermes home, so the VM service must set it, or the script needs a small VM-path change that is reviewed separately.
 - Add `vm/services/hermes-text-endpoint.py`, a standard-library HTTP server bound to `127.0.0.1` only. It:
   - accepts `POST /answer` with up to 4 KB of text;
   - checks the hub stop through the existing relay marker (`/var/lib/paperclip-control`), and refuses with 503 if the stop is set or unreadable;
