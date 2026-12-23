@@ -30,12 +30,17 @@ function scan(path, text, manifest, listed) {
   return problems;
 }
 
+// Loaded before the entry, so a setup that reaches the network fails instead of passing as files-only.
+const NO_NETWORK = join(dirname(fileURLToPath(import.meta.url)), 'no-network.mjs');
+
 function start(target, manifest) {
   const flag = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
   const env = { ...manifest.env };
   if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
   // Node's permission model limits reads to the rebuilt folder, so a path built at run time is caught too.
-  const run = spawnSync(process.execPath, [flag, `--allow-fs-read=${target}${sep}*`, join(target, manifest.entry)],
+  // It does not limit networking, so no-network.mjs blocks that before the entry runs.
+  const run = spawnSync(process.execPath, [flag, `--allow-fs-read=${target}${sep}*`, `--allow-fs-read=${NO_NETWORK}`,
+    '--import', pathToFileURL(NO_NETWORK).href, join(target, manifest.entry)],
     { cwd: target, env, encoding: 'utf8', timeout: 30_000 });
   if (run.status === 0 && /^READY\b/m.test(run.stdout)) return [];
   return [`rebuilt setup did not start: ${manifest.entry}\n${run.stderr || run.stdout || run.error?.message || ''}`];

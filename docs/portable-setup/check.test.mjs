@@ -1,7 +1,7 @@
 // JOSA-1123: the synthetic setup must rebuild from the manifest's files alone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -89,6 +89,34 @@ test('a read outside the rebuilt directory fails even when the path is built at 
   rewrite(dir, 'files/start.mjs',
     `import { readFileSync } from 'node:fs';\nreadFileSync(Buffer.from('${encoded}', 'base64').toString());\nconsole.log('READY');\n`);
   fails(dir, /did not start[\s\S]*ERR_ACCESS_DENIED/);
+});
+
+// A local server in its own process, because check() blocks this one while the probe runs.
+const serve = async t => {
+  const server = spawn(process.execPath, ['-e', `
+    const s = require('node:http').createServer((q, r) => r.end('ok'));
+    s.listen(0, '127.0.0.1', () => console.log(s.address().port));`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => server.kill());
+  const port = await new Promise((done, fail) => {
+    server.stdout.once('data', chunk => done(Number(String(chunk).trim())));
+    server.once('error', fail);
+  });
+  return port;
+};
+
+test('a setup that needs the network fails, so a files-only pass is real', async t => {
+  const port = await serve(t);
+  for (const body of [
+    `const text = await (await fetch('http://127.0.0.1:${port}/')).text();\nif (text === 'ok') console.log('READY');\n`,
+    `import { get } from 'node:http';\nget('http://127.0.0.1:${port}/', r => { r.on('data', () => {}); r.on('end', () => console.log('READY')); });\n`,
+    `import { connect } from 'node:net';\nconst s = connect(${port}, '127.0.0.1', () => { console.log('READY'); s.end(); });\n`,
+    `import { Socket } from 'node:net';\nconst s = new Socket();\ns.connect(${port}, '127.0.0.1', () => { console.log('READY'); s.end(); });\n`,
+    `import { promises } from 'node:dns';\nawait promises.lookup('localhost');\nconsole.log('READY');\n`,
+  ]) {
+    const dir = copy(t);
+    rewrite(dir, 'files/start.mjs', body);
+    fails(dir, /did not start[\s\S]*network access is not allowed/);
+  }
 });
 
 test('manifest paths may not leave the setup folder', t => {
