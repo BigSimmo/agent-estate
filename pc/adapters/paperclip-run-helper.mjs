@@ -1143,6 +1143,14 @@ const REVIEW_WAKE = "execution_review_requested";
 const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
 const REPAIR_COMMENT_PAGE = 100;
 
+// Paperclip already gave up on this task once, and nobody but this agent has written on it since.
+function repairAlreadyExhausted(comments, agentId) {
+  const gaveUp = (c) => c?.authorType === "system" && c.metadata?.recovery?.kind === "disposition_repair_escalated";
+  const newest = comments.find((c) => !c?.deletedAt &&
+    (gaveUp(c) || c?.authorUserId || (c?.authorAgentId && c.authorAgentId !== agentId)));
+  return Boolean(newest) && gaveUp(newest);
+}
+
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
     /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
@@ -1302,6 +1310,14 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     // 13 Dec 2026: exit 0 here. A non-zero exit made Paperclip mark the run failed and lock the
     // issue (legacy_execution_requires_reconciliation), so /retry never started a new run
     // (JOSA-432, JOSA-317). Nothing was recorded or re-run; the next ordinary wake dispatches.
+    // Second time round: when Paperclip gives up it sets the block itself, so its own backstop wakes the task again once
+    // every blocker is finished (JOSA-1214, 80 runs). It leaves alone a block the assignee set, so set that here.
+    if (repairAlreadyExhausted(cmts, agentId) && await reportRunResult(full,
+      "[paperclip-wrapper] Stopped here: automatic repair already ran out once, and nothing new has been added since.",
+      "blocked", { wakeReason, unblockAction: "Read the last result, then close this task, ask for a review, or say what to do next." })) {
+      recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_exhausted_blocked", exitCode: 0 });
+      return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
+    }
     process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
     recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_no_receipt", exitCode: 0 });
     return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
@@ -1901,23 +1917,39 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return landed ? { ok: true, status: 200, body: latest.body } : result;
   };
 
+  // Paperclip lifts a block set during the task's own live run unless its activity log names the assignee as the one
+  // who set it. It checks before that entry is saved, so the first block is often lifted at once (JOSA-1883). The entry
+  // is there by the time the write answers, and counts for 10 seconds, so the same block set again holds. Once only,
+  // and only over that exact lift: block and lift are two versions, and any other change is someone else's decision.
+  const holdBlock = async (unblockDescriptor) => {
+    const lifted = (await reportRead(route)).body;
+    if (lifted?.id !== issue.id || !["in_progress", "todo"].includes(lifted.status) ||
+        lifted.assigneeAgentId !== current.body.assigneeAgentId || lifted.assigneeUserId ||
+        !Number.isSafeInteger(current.body.statusVersion) || lifted.statusVersion !== current.body.statusVersion + 2 ||
+        await readHumanStatusHold(route, options.runStartedAt)) return;
+    const again = await paperclipFetch(route, { method: "PATCH", includeRunId: true,
+      body: { status: "blocked", unblockDescriptor } });
+    process.stderr.write(again.ok ? "[paperclip-wrapper] Paperclip lifted the block during this run; set it once more.\n"
+      : `[paperclip-wrapper] Paperclip lifted the block and it could not be set again (HTTP ${again.status}).\n`);
+  };
+
   const recordBlocked = async (owner, unblockAction) => {
     const latest = await stillOwns();
     if (!latest) return false;
     if (options.finishedDiagnostic && isAckOnlyIssue(latest)) return post();
+    const unblockDescriptor = { owner, action: unblockAction };
     const result = await patchStatus({
       status: "blocked",
       comment,
-      unblockDescriptor: {
-        owner,
-        action: unblockAction,
-      },
+      unblockDescriptor,
     });
     if (!result.ok) {
       process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}).\n`);
       await postAfterRejection(result);
+      return false;
     }
-    return result.ok === true;
+    await holdBlock(unblockDescriptor);
+    return true;
   };
 
   // Paperclip refuses (403) an agent naming anyone but itself as unblock owner, so the
