@@ -119,6 +119,67 @@ test('board cadence re-reads ESTOP before a stage or status document write', asy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('board cadence caches linked PR risk lookups, sends optional GitHub token, and does not cache 403 failures', async () => {
+  const min = 60 * 1000;
+  const hour = 60 * min;
+  const start = Date.parse('2026-12-23T00:00:00Z');
+  const updatedAt = new Date(start - 2 * hour).toISOString();
+  const closedIssue = { id: 'closed', status: 'in_review', assigneeAgentId: 'author', updatedAt,
+    kvLabels: {}, description: 'https://github.com/example/project/pull/10' };
+  const openIssue = { id: 'open', status: 'in_review', assigneeAgentId: 'author', updatedAt,
+    kvLabels: {}, description: 'https://github.com/example/project/pull/20' };
+  const agentsById = new Map([
+    ['author', { id: 'author', name: 'author', status: 'idle' }],
+    ['reviewer', { id: 'reviewer', name: 'reviewer', status: 'idle' }],
+  ]);
+  const call = async (method, route) => ({ statusCode: 200, json: route.endsWith('/comments') ? [] :
+    route.endsWith('/closed') ? closedIssue : openIssue });
+  const seen = [];
+  let failOpen = false;
+  const githubRequest = async (url, init) => {
+    seen.push({ url, auth: init?.headers?.Authorization });
+    if (url.endsWith('/pulls/10')) return { ok: true, json: async () => ({ state: 'closed' }) };
+    if (failOpen) return { ok: false, status: 403, json: async () => ({}) };
+    return { ok: true, json: async () => ({ state: 'open', body: 'RISK: high\nAUTHOR-AGENT: author' }) };
+  };
+  const state = {};
+  const runAt = async (nowMs, token = '') => {
+    const report = {};
+    await runBoardCadence({ report, issues: [closedIssue, openIssue], call, writerKey: 'fixture', nowMs, state, agentsById,
+      companyRuns: [], options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['reviewer'], githubRequest, githubToken: token } });
+    return report.boardCadence;
+  };
+  // Sweep 1: both fetched; optional token omitted when blank.
+  let res = await runAt(start, '');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].auth, undefined);
+  assert.equal(res.failures.length, 0);
+  assert.deepEqual(res.reviewStages.map(({ id }) => id), ['open']);
+  // Sweep 2 (+10 min): both served from cache.
+  res = await runAt(start + 10 * min, 'tok-placeholder');
+  assert.equal(seen.length, 2);
+  assert.deepEqual(res.reviewStages.map(({ id }) => id), ['open']);
+  // Sweep 3 (+20 min): open PR refreshes (15 min TTL) with Bearer token; closed PR stays cached (6 h TTL).
+  res = await runAt(start + 20 * min, 'tok-placeholder');
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].url, 'https://api.github.com/repos/example/project/pulls/20');
+  assert.equal(seen[2].auth, 'Bearer tok-placeholder');
+  // Sweep 4 (+40 min): 403 error is not cached and breaks cleanSince honestly.
+  failOpen = true;
+  res = await runAt(start + 40 * min, 'tok-placeholder');
+  assert.equal(seen.length, 4);
+  assert.equal(res.failures[0].reason, 'github_http_403');
+  assert.equal(state.boardCadence.cleanSince, null);
+  // Sweep 5 (+41 min): retries failed open PR immediately; closed PR still cached.
+  failOpen = false;
+  res = await runAt(start + 41 * min, 'tok-placeholder');
+  assert.equal(seen.length, 5);
+  assert.equal(res.failures.length, 0);
+  // Sweep 6 (+7 h): closed PR TTL expired and refreshes too.
+  res = await runAt(start + 7 * hour, 'tok-placeholder');
+  assert.equal(seen.length, 7);
+});
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';

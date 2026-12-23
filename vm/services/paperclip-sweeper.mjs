@@ -1454,15 +1454,22 @@ const PR_LINK = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
 const reviewPrLink = (issue) => PR_LINK.exec(String(issue?.description ?? ''))?.[0] ?? null;
 
 // Only read GitHub API metadata for a linked PR. Never fetch a URL supplied by the task.
-async function linkedReviewRisk(link, request = fetch) {
+const PR_RISK_CACHE_OPEN_TTL_MS = 15 * 60 * 1000;
+const PR_RISK_CACHE_CLOSED_TTL_MS = 6 * 60 * 60 * 1000;
+const PR_RISK_CACHE_MAX_ENTRIES = 200;
+
+async function linkedReviewRisk(link, request = fetch, { githubToken = '' } = {}) {
   const [, , , owner, repo, , number] = link.split('/');
   if (!/^[\w.-]+$/.test(owner) || !/^[\w.-]+$/.test(repo) ||
       [owner, repo].some((part) => part === '.' || part === '..') || !/^\d+$/.test(number)) return {};
   const base = `https://api.github.com/repos/${owner}/${repo}`;
+  const token = String(githubToken || '').trim();
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'paperclip-sweeper' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   const read = async (route) => {
     const res = await request(`${base}${route}`, {
       redirect: 'error', signal: AbortSignal.timeout(4000),
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'paperclip-sweeper' },
+      headers,
     });
     if (res.status === 404) return null; // Unavailable to the public reader. An explicit task label still works.
     if (!res.ok) throw new Error(`github_http_${res.status}`);
@@ -1470,7 +1477,7 @@ async function linkedReviewRisk(link, request = fetch) {
   };
   const pr = await read(`/pulls/${number}`);
   if (!pr) return { unavailable: true };
-  if (pr.state !== 'open') return {};
+  if (pr.state !== 'open') return { closed: true };
   const author = /^AUTHOR-AGENT:[ \t]*([\w.-]+)[ \t]*$/im.exec(pr.body || '')?.[1]?.toLowerCase();
   if (/^RISK:[ \t]*(?:high|top)[ \t]*$/im.test(pr.body || '') ||
       pr.labels?.some(({ name }) => /^(?:(?:high|top)-risk|risk[:=-][ \t]*(?:high|top))$/i.test(name))) {
@@ -1482,6 +1489,20 @@ async function linkedReviewRisk(link, request = fetch) {
   const high = statuses.some((status) => status.context === 'guard-review' &&
     /^(?:\d+ guard files? changed|RISK: high declared|top level(?:[ (;]|$))/i.test(status.description || ''));
   return { high, author };
+}
+
+function prunePrRiskCache(raw, nowMs) {
+  const entries = [];
+  if (raw && typeof raw === 'object') {
+    for (const [link, rec] of Object.entries(raw)) {
+      if (!rec || typeof rec !== 'object' || !Number.isFinite(rec.at) || !Number.isFinite(rec.ttlMs)) continue;
+      if (nowMs >= rec.at && nowMs - rec.at < rec.ttlMs && rec.value && typeof rec.value === 'object') {
+        entries.push([link, rec]);
+      }
+    }
+  }
+  entries.sort((a, b) => b[1].at - a[1].at);
+  return Object.fromEntries(entries.slice(0, PR_RISK_CACHE_MAX_ENTRIES));
 }
 
 const BOARD_CADENCE_STATUSES = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
@@ -1548,6 +1569,8 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
   const first = candidates.findIndex((i) => i.id.localeCompare(saved.cursor || '') > 0);
   const ordered = first < 0 ? candidates : [...candidates.slice(first), ...candidates.slice(0, first)];
   const prRisks = new Map();
+  const githubToken = String(options.githubToken ?? process.env.SWEEPER_GITHUB_TOKEN ?? process.env.GITHUB_TOKEN ?? '').trim();
+  const prRiskCache = prunePrRiskCache(state.prRiskCache, nowMs);
   let cursor = saved.cursor;
   if (!healthy) result.failures.push({ reason: 'paperclip_agent_or_run_feed_unavailable' });
   for (const issue of healthy ? ordered.slice(0, BOARD_CADENCE_BATCH) : []) {
@@ -1572,7 +1595,19 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
         const kv = fresh.kvLabels || {};
         const labelled = /^(?:high|top)$/i.test(String(kv.risk ?? '').trim());
         const link = reviewPrLink(fresh);
-        if (!labelled && !prRisks.has(link)) prRisks.set(link, linkedReviewRisk(link, options.githubRequest));
+        if (!labelled && !prRisks.has(link)) {
+          const cached = prRiskCache[link];
+          if (cached) {
+            prRisks.set(link, Promise.resolve(cached.value));
+          } else {
+            const pending = linkedReviewRisk(link, options.githubRequest, { githubToken }).then((value) => {
+              const ttlMs = value?.closed ? PR_RISK_CACHE_CLOSED_TTL_MS : PR_RISK_CACHE_OPEN_TTL_MS;
+              prRiskCache[link] = { at: nowMs, ttlMs, value };
+              return value;
+            });
+            prRisks.set(link, pending);
+          }
+        }
         const risk = labelled ? { high: true } : await prRisks.get(link);
         if (risk.unavailable) (result.unavailablePrs ||= []).push(issue.id);
         const authors = reviewAuthorIds(fresh, agentsById, state.reviewRouter?.[issue.id], null);
@@ -1626,6 +1661,7 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
     const clean = setting === 'auto' && writerKey && !result.failures.length;
     state.boardCadence = { cursor, lastAt: nowMs, active: Boolean(active || (clean && nowMs - cleanSince >= DAY_MS)),
       cleanSince: clean ? cleanSince : null };
+    state.prRiskCache = prunePrRiskCache(prRiskCache, nowMs);
   }
 }
 
