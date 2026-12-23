@@ -173,7 +173,7 @@ async function cancelTask(principal, args, api) {
                 stopped.push(id);
             return false;
         }
-        const snapshot = object(run.contextSnapshot);
+        const snapshot = object(run.contextSnapshot ?? run.context_snapshot);
         const named = [run.issueId, run.nativeIssueId, snapshot.issueId, snapshot.taskId].filter(Boolean);
         if (!named.length || named.some((name) => name !== taskId))
             refuse("That task is held by a run that names another task, or none, so nothing more was stopped.");

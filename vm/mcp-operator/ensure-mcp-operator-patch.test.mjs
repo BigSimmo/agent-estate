@@ -390,6 +390,7 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
     [/names another task/, { runs: { r1: { status: 'running', issueId: null } } }],
     [/names another task/, { runs: { r1: { status: 'running', contextSnapshot: { taskId: 'another' } } } }],
     [/names another task/, { runs: { r1: { status: 'running', issueId: null, contextSnapshot: { issueId: 'task', taskId: 'another' } } } }],
+    [/names another task/, { runs: { r1: { status: 'running', context_snapshot: { taskId: 'another' } } } }],
   ]) {
     w = await cancel({ runs: { r1: { status: 'running' } }, ...setup });
     assert.match(w.error?.message ?? '', why);
