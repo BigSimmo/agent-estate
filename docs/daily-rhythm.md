@@ -42,9 +42,8 @@ The Sunday review in the handbook also lists deferred items due, money against c
 
 ## Quiet hours
 
-- Contract: 21:00 to 07:00. Keep working and prepare drafts. Hold outgoing messages to Josh until quiet hours end (`ai-rules/AGENT-CONTRACT.md`).
-- Sweeper: 22:30 to 07:00. Escalation timing pauses, and new escalation notices wait until after 07:00 (`vm/services/paperclip-sweeper.mjs`).
-- The two windows differ. Which one applies to a given sender is not recorded.
+- Contract: 21:00 to 07:00 AWST. Keep working and prepare drafts. Hold outgoing messages to Josh until quiet hours end (`ai-rules/AGENT-CONTRACT.md`).
+- Sweeper: 21:00 to 07:00 AWST (aligned with contract). Escalation timing pauses, and new escalation notices wait until after 07:00 (`vm/services/paperclip-sweeper.mjs`).
 - Routine owner updates stay outside clinical shifts. Shift times are not recorded.
 
 ## What runs when
