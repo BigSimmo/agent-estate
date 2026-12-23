@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import test from 'node:test';
 import {
   FIXED, LOUD_TEST_TEXT, MESSAGES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
+import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 
 const MIN = 60_000;
 const NOON = Date.parse('2026-12-23T04:00:00Z'); // 12:00 AWST
@@ -27,9 +29,11 @@ function rig(overrides = {}) {
     estop: () => ({ active: w.stop, reason: 'synthetic private reason' }),
     telegram: route('telegram'), pushover: route('pushover'),
     choices: async () => w.choices ?? null,
+    workerKeys: new WorkerKeyStore(w.keyFile ?? keyFile([{ id: 'far', agent: '*', expiresAt: '2030-01-01T00:00:00Z' }])),
     ping: async (_address, suffix) => { w.pings.push(suffix); return w.pingUp; },
     log: () => {}, ...extra,
   });
+  w.stateFile = stateFile;
   w.take = () => w.messages.splice(0);
   return w;
 }
@@ -405,4 +409,182 @@ test('the hub is asked only when a token file is set', async () => {
   assert.equal(calls[0].host, 'edge.joshsimpson.me');
   assert.equal(calls[0].headers.authorization, 'Bearer synthetic');
   assert.equal(await fetchChoices({ EDGE_HUB_TOKEN_FILE: file }, NOON, async () => ({ ok: false, json: null })), null);
+});
+
+const DAY = 24 * 60 * MIN;
+const SYNTHETIC_KEY = 'synthetic-worker-key-value';
+const iso = (ms) => new Date(ms).toISOString();
+function keyFile(keys) {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-keys-')), 'worker-keys.json');
+  const sha256 = createHash('sha256').update(SYNTHETIC_KEY).digest('hex');
+  writeFileSync(file, typeof keys === 'string' ? keys : JSON.stringify({ keys: keys.map((k) => ({ sha256, ...k })) }));
+  return file;
+}
+
+test('a worker key is warned about once, 14 days ahead, without showing the key or its id', async () => {
+  const expiresAt = NOON + 14 * DAY + 5 * MIN;
+  const w = rig({ keyFile: keyFile([{ id: 'pc-synthetic', agent: '*', expiresAt: iso(expiresAt) }]) });
+  await w.pass(NOON);
+  assert.deepEqual(w.take(), [], 'more than 14 days ahead');
+  const logs = [];
+  await w.pass(NOON + 10 * MIN, { log: (line) => logs.push(line) });
+  const messages = w.take();
+  assert.deepEqual(messages, [{ name: 'telegram', text: renderMessage('worker-key:1'), level: 'amber' }]);
+  await w.pass(NOON + 15 * MIN);
+  assert.deepEqual(w.take(), []);
+  for (const text of [...logs, messages[0].text]) {
+    assert.ok(!/synthetic|[0-9a-f]{64}/.test(text), text);
+  }
+});
+
+test('the shared worker token expiry is watched too, unless the token is switched off', async () => {
+  const env = { ...ENV, PAPERCLIP_WORKER_TOKEN: SYNTHETIC_KEY, PAPERCLIP_WORKER_TOKEN_EXPIRES_AT: iso(NOON + 3 * DAY) };
+  const w = rig({ env });
+  await w.pass(NOON);
+  assert.deepEqual(w.take().map((m) => m.text), [renderMessage('worker-key:1')]);
+  const off = rig({ env: { ...env, PAPERCLIP_WORKER_TOKEN_DISABLED: '1' } });
+  await off.pass(NOON);
+  assert.deepEqual(off.take(), []);
+});
+
+test('a replaced or revoked key is not warned about; an expired one with no replacement is', async () => {
+  const old = { id: 'old', agent: '*', expiresAt: iso(NOON - DAY) };
+  for (const keys of [[old, { id: 'new', agent: '*', expiresAt: iso(NOON + 90 * DAY) }], [{ ...old, revoked: true }]]) {
+    const w = rig({ keyFile: keyFile(keys) });
+    await w.pass(NOON);
+    assert.deepEqual(w.take(), []);
+  }
+  // A newer cloud-worker key does not replace the PC worker's.
+  const w = rig({ keyFile: keyFile([old, { id: 'cloud', agent: '*', profile: 'cloud', expiresAt: iso(NOON + 90 * DAY) }]) });
+  await w.pass(NOON);
+  assert.equal(w.take().length, 1);
+});
+
+test('an unreadable key file is raised on the second pass, never treated as all clear', async () => {
+  const w = rig({ keyFile: keyFile('{ not json') });
+  await w.pass(NOON);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(w.take().map((m) => m.text), [renderMessage('worker-key-check:1')]);
+});
+
+const KEY_DUE = renderMessage('worker-key:1');
+const KEY_UNREAD = renderMessage('worker-key-check:1');
+const texts = (w) => w.take().map((m) => m.text);
+
+test('an old key that is still listed does not hide the next one to run out', async () => {
+  const w = rig({ keyFile: keyFile([
+    { id: 'stale', agent: 'gate', expiresAt: iso(NOON - DAY) },
+    { id: 'next', agent: 'codex', expiresAt: iso(NOON + 20 * DAY) },
+  ]) });
+  await w.pass(NOON);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  await w.pass(NOON + 2 * DAY);
+  assert.deepEqual(texts(w), []);
+  await w.pass(NOON + 7 * DAY);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  await w.pass(NOON + 7 * DAY + 5 * MIN);
+  assert.deepEqual(texts(w), []);
+});
+
+test('a key about to run out is still raised when a longer-lived one exists, as it may be in use', async () => {
+  const w = rig({ keyFile: keyFile([{ id: 'a', agent: '*', expiresAt: iso(NOON + 5 * DAY) }, { id: 'b', agent: '*', expiresAt: iso(NOON + 90 * DAY) }]) });
+  await w.pass(NOON);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+});
+
+test('a missing or empty key file, or a key without a good date, is raised, not taken as fine', async () => {
+  for (const file of [
+    '/nonexistent/worker-keys.json', keyFile([]), keyFile('{}'), keyFile('null'),
+    keyFile([{ id: 'x', agent: '*' }]), keyFile([{ id: 'x', agent: '*', expiresAt: 'soon' }]),
+    keyFile([{ id: 'x', agent: { toString: 1 }, expiresAt: iso(NOON + 90 * DAY) }]),
+  ]) {
+    const w = rig({ keyFile: file });
+    await w.pass(NOON);
+    await w.pass(NOON + 5 * MIN);
+    assert.deepEqual(texts(w), [KEY_UNREAD]);
+  }
+  const junk = rig({ env: { ...ENV, PAPERCLIP_WORKER_TOKEN: SYNTHETIC_KEY, PAPERCLIP_WORKER_TOKEN_EXPIRES_AT: 'soon' } });
+  await junk.pass(NOON);
+  await junk.pass(NOON + 5 * MIN);
+  assert.deepEqual(texts(junk), [KEY_UNREAD]);
+  // Only the shared token is in use, so an absent key file is expected.
+  const shared = rig({ keyFile: '/nonexistent/worker-keys.json', env: { ...ENV, PAPERCLIP_WORKER_TOKEN: SYNTHETIC_KEY, PAPERCLIP_WORKER_TOKEN_EXPIRES_AT: iso(NOON + 90 * DAY) } });
+  await shared.pass(NOON);
+  await shared.pass(NOON + 5 * MIN);
+  assert.deepEqual(texts(shared), []);
+});
+
+test('a bad date beside a key that is due hides neither', async () => {
+  const w = rig({ keyFile: keyFile([{ id: 'a', agent: 'a' }, { id: 'b', agent: 'b', expiresAt: iso(NOON + DAY) }]) });
+  await w.pass(NOON);
+  await w.pass(NOON + 5 * MIN);
+  assert.deepEqual(texts(w), [KEY_DUE, KEY_UNREAD]);
+});
+
+test('key trouble never holds up the emergency stop alert', async () => {
+  const w = rig({ stop: true });
+  const broken = { get keys() { throw new Error('synthetic'); }, hasKeys() { throw new Error('synthetic'); } };
+  await w.pass(NIGHT, { workerKeys: broken });
+  assert.deepEqual(texts(w), [renderMessage('stop:1'), renderMessage('stop:1')]);
+});
+
+test('renewing the key sends one fixed message, and a waiting key warning is saved apart from the other faults', async () => {
+  const w = rig({ keyFile: keyFile([{ id: 'a', agent: '*', expiresAt: iso(NIGHT + DAY) }]) });
+  await w.pass(NIGHT);
+  assert.deepEqual(texts(w), [], 'held overnight');
+  const saved = JSON.parse(readFileSync(w.stateFile, 'utf8'));
+  assert.deepEqual(Object.keys(saved.faults), [], 'an older version of this job sees nothing it has no wording for');
+  assert.deepEqual(Object.keys(saved.keyFaults), ['worker-key']);
+  await w.pass(NIGHT + 9 * 60 * MIN);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  w.keyFile = keyFile([{ id: 'b', agent: '*', expiresAt: iso(NIGHT + 90 * DAY) }]);
+  for (let i = 0; i < 3; i++) await w.pass(NIGHT + (9 * 60 + 5 * (i + 1)) * MIN);
+  assert.deepEqual(texts(w), [FIXED['worker-key']]);
+});
+
+test('a date that drops out for a pass and comes back is not sent again', async () => {
+  const a = { id: 'a', agent: 'a', expiresAt: iso(NOON + DAY) };
+  const b = { id: 'b', agent: 'b', expiresAt: iso(NOON + 2 * DAY) };
+  const both = keyFile([a, b]);
+  const w = rig({ keyFile: both });
+  await w.pass(NOON);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  const partly = keyFile([a, { ...b, expiresAt: 'soon' }]);
+  const none = keyFile([{ ...a, revoked: true }, { id: 'c', agent: 'c', expiresAt: iso(NOON + 90 * DAY) }]);
+  let i = 0;
+  for (const file of [partly, both, partly, both, none, both]) {
+    w.keyFile = file;
+    await w.pass(NOON + 5 * MIN * ++i);
+    assert.deepEqual(texts(w), []);
+  }
+});
+
+test('an expired key is not hidden by one without a date, and a shared token with no date set never runs out', async () => {
+  const w = rig({ keyFile: keyFile([{ id: 'a', agent: '*', expiresAt: iso(NOON - DAY) }, { id: 'b', agent: '*' }]) });
+  await w.pass(NOON);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  const shared = rig({ env: { ...ENV, PAPERCLIP_WORKER_TOKEN: SYNTHETIC_KEY } });
+  await shared.pass(NOON);
+  await shared.pass(NOON + 5 * MIN);
+  assert.deepEqual(texts(shared), []);
+});
+
+test('a date held overnight is still told after the warning clears and one pass is unreadable', async () => {
+  const at = Date.parse('2026-12-23T12:55:00Z'); // 20:55 AWST
+  const a = { id: 'a', agent: 'a', expiresAt: iso(at + DAY) };
+  const b = { id: 'b', agent: 'b', expiresAt: iso(at + 14 * DAY + 7 * MIN) };
+  const w = rig({ keyFile: keyFile([a, b]) });
+  await w.pass(at);
+  assert.deepEqual(texts(w), [KEY_DUE]);
+  await w.pass(at + 10 * MIN); // b comes due at 21:05 and waits for the morning
+  const due = w.keyFile;
+  const clean = keyFile([{ id: 'c', agent: 'c', expiresAt: iso(at + 90 * DAY) }]);
+  for (const [minute, file] of [[15, clean], [20, clean], [25, '/nonexistent/worker-keys.json'], [30, due]]) {
+    w.keyFile = file;
+    await w.pass(at + minute * MIN);
+  }
+  assert.deepEqual(texts(w), []);
+  await w.pass(at + 12 * 60 * MIN);
+  assert.deepEqual(texts(w), [KEY_DUE]);
 });
