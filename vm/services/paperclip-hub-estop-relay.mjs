@@ -2,16 +2,17 @@
 // Pull relay: mirrors the global emergency stop and, with EDGE_HUB_TOKEN_FILE, pauses named Paperclip agents.
 // Run by paperclip-hub-estop-relay.timer every 60 s. The hub endpoint (GET /api/estop/state) is public and read-only; no credentials are sent. Body: {stopped, corrupt, effective_expiry, server_time}; the stop reason is never read.
 //  - Hub stopped (or its state is corrupt): write the local marker with by="hub-relay" (writeEstop never weakens a stop).
-//  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept).
+//  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept), and only after
+//    every individually stopped agent reads back as paused and the hub still says clear (see release()).
 //  - An unavailable read never authorises a clear. A corrupt authenticated listing stops everyone.
 //  - A hub stop that could not be written (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
 //  - After N consecutive failed polls (default 5) log one WARNING HUB_UNREACHABLE line; later failed polls stay quiet until a good answer.
 //  - After 10 minutes of consecutive hub unreachability, write ESTOP (fail closed).
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { estopFile, readEstop, writeEstop } from './paperclip-ops-common.mjs';
+import { estopFile, parseStrictIsoTimestampMs, readEstop, releasingFile, writeEstop } from './paperclip-ops-common.mjs';
 
 export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop/state';
 const AGENT_STOP_URL = 'https://edge.joshsimpson.me/api/estop';
@@ -24,6 +25,9 @@ export const DEFAULT_FAIL_ALERT_AFTER = 5;
 export const DEFAULT_FAIL_CLOSED_AFTER_MIN = 10;
 const ALLOWED_HOSTS = new Set(['edge.joshsimpson.me', 'hub.joshsimpson.me']);
 const FETCH_TIMEOUT_MS = 10_000;
+// systemd kills the run at 30 s. The answers a release relies on are never older than this.
+const RELEASE_DEADLINE_MS = 15_000;
+const CLEAR_AFTER_STOP_MS = 90_000;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_AGENT_BODY_BYTES = 256 * 1024; // The authenticated list can contain 100 multi-byte reasons.
 
@@ -70,7 +74,7 @@ export function relayStateFile(file = estopFile(), env = process.env) {
  */
 export function checkServerTime(serverTime, nowMs = Date.now(), maxSkewMs = DEFAULT_MAX_SKEW_MS) {
   if (serverTime === undefined || serverTime === null || serverTime === '') return { ok: false, reason: 'server_time_missing' };
-  const parsed = Date.parse(String(serverTime));
+  const parsed = String(serverTime).endsWith('Z') ? parseStrictIsoTimestampMs(serverTime) : NaN; // as the PC and cloud readers
   if (!Number.isFinite(parsed)) return { ok: false, reason: 'server_time_invalid' };
   if (Math.abs(nowMs - parsed) > maxSkewMs) return { ok: false, reason: 'server_time_stale' };
   return { ok: true, reason: null, serverTimeMs: parsed };
@@ -87,7 +91,7 @@ export function readMarker(file = estopFile()) {
   try {
     const j = JSON.parse(readFileSync(file, 'utf8').trim());
     if (j && typeof j === 'object' && typeof j.by === 'string') by = j.by;
-    const e = j?.expires_at ? Date.parse(String(j.expires_at)) : NaN;
+    const e = parseStrictIsoTimestampMs(j?.expires_at); // as readEstop: a malformed date means no end
     if (Number.isFinite(e)) expiresMs = e;
   } catch { /* unreadable or unparsable: by stays null, so it is never cleared */ }
   return { exists: true, by, active: readEstop(file).active, expiresMs };
@@ -158,7 +162,7 @@ export function decideRelay({ hub, marker, nowMs = Date.now(), maxSkewMs = DEFAU
 }
 
 function stopUntil(hub, nowMs) {
-  const expires = typeof hub.effective_expiry === 'string' ? Date.parse(hub.effective_expiry) : NaN;
+  const expires = parseStrictIsoTimestampMs(hub.effective_expiry); // a malformed date means no end
   return expires > nowMs ? expires : Infinity;
 }
 
@@ -198,14 +202,14 @@ export async function fetchHub(url, fetchImpl = globalThis.fetch, token = '') {
 
 // Never send the hub bearer to a configurable URL or to Paperclip. A corrupt listing
 // stops everyone, as on the hub. An unavailable listing cannot authorise a clear.
-async function pollAgents(env, fetchImpl, nowMs, maxSkewMs) {
+async function pollAgents(env, fetchImpl, clock, maxSkewMs) {
   if (env.EDGE_HUB_TOKEN_FILE === undefined) return {};
   let token;
   try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { /* unavailable */ }
   if (!token) return { error: 'agent_token_unavailable' };
   const { hub, error } = await fetchHub(AGENT_STOP_URL, fetchImpl, token);
   if (!hub) return { error: `agent_${error || 'bad_json'}` };
-  const time = checkServerTime(hub.server_time, nowMs, maxSkewMs);
+  const time = checkServerTime(hub.server_time, clock(), maxSkewMs);
   if (!time.ok) return { error: `agent_${time.reason}` };
   const list = hub.agent_stops;
   if (hub.ok !== true || hub.corrupt !== false || typeof hub.stopped !== 'boolean' ||
@@ -214,7 +218,7 @@ async function pollAgents(env, fetchImpl, nowMs, maxSkewMs) {
     return { stop: { stopped: true, corrupt: true, server_time: hub.server_time } };
   }
   if (hub.stopped) return { stop: hub };
-  return { agents: new Set(list.agents.map(a => a.agent)) };
+  return { agents: new Set(list.agents.map(a => a.agent)), serverTimeMs: time.serverTimeMs };
 }
 
 // Hub slugs include "codex-cloud" for "Codex Cloud" and "claude-ai" for "Claude.ai".
@@ -266,24 +270,164 @@ async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fet
       error = 'agent_unresolved';
     } else if (row.status !== 'paused') targets.add(row.id);
   }
-  if (dryRun) return { planned: targets.size, error: targets.size && readEstop(file).active ? 'agent_pause_held_by_estop' : error };
+  if (dryRun) return { planned: targets.size, error };
   let paused = 0;
   await Promise.all([...targets].map(async id => {
-    if (readEstop(file).active) { error = 'agent_pause_held_by_estop'; return; }
+    // The private guard socket accepts a pause during a stop. The HTTP guard does not (423).
+    let status;
     try {
       const res = await call('POST', `agents/${id}/pause`);
-      if (res.status >= 200 && res.status < 300) { paused++; return; }
+      status = res.status;
+      if (status >= 200 && status < 300) { paused++; return; }
     } catch { /* reconcile against the next roster */ }
-    error = 'agent_pause_failed';
+    error = status === 423 ? 'agent_pause_held_by_estop' : 'agent_pause_failed';
   }));
   return { paused, error };
 }
 
+async function readHub(url, env, fetchImpl, clock, maxSkewMs) {
+  const [global, agent] = await Promise.all([fetchHub(url, fetchImpl), pollAgents(env, fetchImpl, clock, maxSkewMs)]);
+  const nowMs = clock();
+  let { hub, error } = global;
+  // Either endpoint can impose a stop. Require both configured reads for a clear.
+  const publicStop = checkServerTime(hub?.server_time, nowMs, maxSkewMs).ok &&
+    (hub?.stopped === true || hub?.corrupt === true);
+  if (agent.stop && (!publicStop || stopUntil(agent.stop, nowMs) > stopUntil(hub, nowMs))) hub = agent.stop;
+  if (agent.error && !publicStop) { hub = null; error = agent.error; }
+  return { hub, error, agent, publicStop };
+}
+
+function markerText(file) {
+  try { return readFileSync(file, 'utf8'); } catch { return null; }
+}
+
+// Which marker this is: its text plus the file itself, so a new marker with the same words is still a different one.
+function markerId(file) {
+  try {
+    const { ino, mtimeNs } = statSync(file, { bigint: true });
+    return `${ino} ${mtimeNs} ${readFileSync(file, 'utf8')}`;
+  } catch { return null; }
+}
+
+// The marker's file time is the last moment the hub said "stopped". Renewed on every such answer, so it outlives a restart.
+function noteStopSeen(file, hub, nowMs) {
+  if (readMarker(file).by !== RELAY_BY) return;
+  const seen = Math.max(nowMs, parseStrictIsoTimestampMs(hub.server_time)) / 1000;
+  utimesSync(file, seen, seen);
+}
+
+// The hub's agent list when every configured read is fresh, clear and made at or after `notBefore`; otherwise null.
+function clearList({ hub, agent }, nowMs, maxSkewMs, notBefore) {
+  if (agent.stop || agent.error) return null;
+  if (decideRelay({ hub, marker: { exists: true, by: RELAY_BY }, nowMs, maxSkewMs }).action !== 'clear') return null;
+  if (Math.min(parseStrictIsoTimestampMs(hub.server_time), agent.serverTimeMs ?? Infinity) < notBefore) return null;
+  return [...(agent.agents ?? [])].sort().join('\n');
+}
+
+// One release or put-back at a time, also when someone runs the relay by hand next to the timer. The work inside is a few
+// file calls, so a lock older than 30 s, when systemd kills a run, was left by a run that died.
+function withReleaseLock(file, work) {
+  const lock = `${file}.release-lock`;
+  try {
+    if (Math.abs(Date.now() - statSync(lock).mtimeMs) > 30_000) unlinkSync(lock); // also one dated in the future
+  } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  try { writeFileSync(lock, String(process.pid), { flag: 'wx' }); } catch (error) {
+    if (error?.code === 'EEXIST') return { action: 'none', reason: 'release_busy', applied: false };
+    throw error;
+  }
+  try { return work(); } finally { unlinkSync(lock); }
+}
+
+// Puts a moved marker back without ever overwriting a newer one. The moved copy is dropped only once a marker is in place.
+function putBack(moved, file) {
+  try {
+    linkSync(moved, file);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') {
+      try { writeFileSync(file, readFileSync(moved), { flag: 'wx', mode: 0o664 }); } catch (again) { if (again?.code !== 'EEXIST') throw again; }
+    }
+  }
+  if (markerText(moved) === markerText(file)) unlinkSync(moved);
+  else renameSync(moved, `${moved}-superseded-${Date.now()}`); // a newer marker stays; keep the older one as evidence
+}
+
+// Lift the relay's own stop. Every check comes before the marker moves, so nothing is admitted while a check is pending.
+async function release({ first, read, confirm, file, startMarker, elapsed, clock, maxSkewMs, rename, clearAfterStopMs, env }) {
+  const keep = reason => ({ action: 'none', reason, applied: false });
+  // A host set up to pause agents must also be reading the agent list; otherwise "no list" would look like "no agents".
+  if (env.PAPERCLIP_HUB_ESTOP_SOCKET && !first.agent.agents) return keep('agent_poll_not_configured');
+  // The hub's own store can give an old answer for about a minute after a change, so a clear counts only when it was made
+  // well after the last stop answer. A file time in the future means the clock was corrected: count from now instead.
+  const lastStopMs = statSync(file).mtimeMs;
+  if (lastStopMs > Date.now() + maxSkewMs) utimesSync(file, new Date(), new Date());
+  if (Date.now() - lastStopMs < clearAfterStopMs) return keep('stop_too_recent');
+  const notBefore = lastStopMs + clearAfterStopMs;
+  if (clearList(first, clock(), maxSkewMs, notBefore) === null) return keep('clear_too_early');
+  // 1. Every listed agent reads back as paused.
+  if (!await confirm(first.agent.agents)) return keep('agent_pause_unconfirmed');
+  // 2. The hub is still clear with the same list, and those agents are still paused.
+  const second = await read();
+  const list = clearList(first, clock(), maxSkewMs, notBefore);
+  if (list === null || clearList(second, clock(), maxSkewMs, notBefore) !== list) return keep('hub_changed');
+  if (!await confirm(second.agent.agents)) return keep('agent_pause_unconfirmed');
+  // 3. Still in time, still fresh, and still exactly the marker read at the start.
+  if (elapsed() > RELEASE_DEADLINE_MS) return keep('release_too_slow');
+  if (clearList(second, clock(), maxSkewMs, notBefore) !== list) return keep('hub_changed');
+  return withReleaseLock(file, () => finishRelease({ file, startMarker, clock, rename, keep }));
+}
+
+function finishRelease({ file, startMarker, clock, rename, keep }) {
+  if (startMarker === null || readMarker(file).by !== RELAY_BY || markerId(file) !== startMarker) return keep('marker_changed');
+  // 4. Move it, and check what moved. readEstop() treats the .releasing file as a stop, so nothing is admitted yet. A marker
+  //    written in that instant is put back at once. If the run dies here, the next run puts it back before anything else.
+  const moved = releasingFile(file);
+  rename(file, moved);
+  if (markerId(moved) !== startMarker) {
+    try { putBack(moved, file); } catch { return { action: 'stop', reason: 'write_failed', applied: false, failed: true }; }
+    return keep('marker_changed');
+  }
+  // 5. This rename is the moment the stop ends.
+  renameSync(moved, `${file}.cleared-${new Date(clock()).toISOString().replace(/[:.]/g, '-')}`);
+  return { action: 'clear', reason: 'hub_clear', applied: true };
+}
+
+// Never renames over ESTOP: a stop someone else writes at this very moment must keep its own name, or a later resume
+// would lift it. An older marker is moved to the .releasing name first, which every reader treats as a stop.
 function applyStop(file, reason, expiresAt) {
-  const again = readMarker(file);
-  if (again.exists && again.active && again.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present', applied: false };
-  writeEstop(reason, RELAY_BY, file, expiresAt);
-  return { action: 'stop', reason, expiresAt, applied: true };
+  // Nothing to replace, so no lock: a new stop never waits. A half-finished release counts as a stop and is put back first.
+  if (!readMarker(file).exists && !existsSync(releasingFile(file))) {
+    const draft = `${file}.new-${process.pid}`;
+    writeEstop(reason, RELAY_BY, draft, expiresAt);
+    putBack(draft, file); // creates only
+    const now = readMarker(file);
+    if (now.active) return now.by === RELAY_BY ? { action: 'stop', reason, expiresAt, applied: true } : { action: 'none', reason: 'local_stop_present', applied: false };
+  }
+  return withReleaseLock(file, () => {
+    const before = markerId(file);
+    const again = readMarker(file);
+    if (again.exists && again.active && again.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present', applied: false };
+    // Never weaken: a permanent stop stays permanent and the later end wins.
+    const active = again.exists && again.active;
+    const until = active && (again.expiresMs === null || (expiresAt && again.expiresMs > Date.parse(expiresAt)))
+      ? (again.expiresMs === null ? null : new Date(again.expiresMs).toISOString())
+      : expiresAt;
+    const draft = `${file}.new-${process.pid}`;
+    writeEstop(reason, RELAY_BY, draft, until);
+    const moved = releasingFile(file);
+    if (again.exists) {
+      try { renameSync(file, moved); } catch (error) { if (error?.code !== 'ENOENT') { unlinkSync(draft); throw error; } }
+      if (existsSync(moved) && markerId(moved) !== before) {
+        putBack(moved, file);
+        unlinkSync(draft);
+        return { action: 'none', reason: 'local_stop_present', applied: false };
+      }
+    }
+    putBack(draft, file); // creates only
+    if (existsSync(moved)) unlinkSync(moved);
+    const now = readMarker(file);
+    if (now.active && now.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present', applied: false };
+    return { action: 'stop', reason, expiresAt: until, applied: now.active };
+  });
 }
 
 function failClosedDecision(marker) {
@@ -304,27 +448,39 @@ function persistFailure(stateFile, prev, nowMs, failAlertAfter) {
 }
 
 /** One relay run. Never throws for network or marker problems. */
-export async function relayOnce({ env = process.env, file = estopFile(), dryRun = false, nowMs = Date.now(), fetchImpl, stateFile } = {}) {
+export async function relayOnce({ env = process.env, file = estopFile(), dryRun = false, nowMs = Date.now(), fetchImpl, stateFile, rename = renameSync, clearAfterStopMs = CLEAR_AFTER_STOP_MS, monotonic = () => performance.now() } = {}) {
   const settings = relaySettings(env);
   const statePath = stateFile || relayStateFile(file, env);
   const url = checkHubUrl(env.PAPERCLIP_HUB_ESTOP_URL || DEFAULT_HUB_ESTOP_URL, env);
   if (!url) return { action: 'none', reason: 'hub_url_not_allowed', applied: false };
 
-  const [global, agent] = await Promise.all([fetchHub(url, fetchImpl), pollAgents(env, fetchImpl, nowMs, settings.maxSkewMs)]);
-  let { hub, error } = global;
-  // Either endpoint can impose a stop. Require both configured reads for a clear.
-  const publicStop = checkServerTime(hub?.server_time, nowMs, settings.maxSkewMs).ok &&
-    (hub?.stopped === true || hub?.corrupt === true);
-  if (agent.stop && (!publicStop || stopUntil(agent.stop, nowMs) > stopUntil(hub, nowMs))) hub = agent.stop;
-  if (agent.error && !publicStop) { hub = null; error = agent.error; }
+  const startedMs = monotonic();
+  const elapsed = () => monotonic() - startedMs; // a change of the wall clock can't stretch it
+  const clock = () => nowMs + elapsed(); // each answer is checked against the time it arrived
+  if (!dryRun && existsSync(releasingFile(file))) {
+    try {
+      const busy = withReleaseLock(file, () => { if (existsSync(releasingFile(file))) putBack(releasingFile(file), file); });
+      if (busy) return busy;
+    } catch { return { action: 'stop', reason: 'write_failed', applied: false, failed: true }; }
+  }
+  const startMarker = markerId(file); // before the first hub read: anything written later counts as newer
+  const read = () => readHub(url, env, fetchImpl, clock, settings.maxSkewMs);
+  const first = await read();
+  const { hub, error, agent, publicStop } = first;
   const pauses = agent.agents?.size && !publicStop ? await pauseAgents(agent.agents, env, file, dryRun, fetchImpl) : {};
-  const result = applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold: pauses.error });
+  const confirm = async names => {
+    if (!names?.size) return true;
+    const check = await pauseAgents(names, env, file, true, fetchImpl); // read only
+    return !check.error && check.planned === 0;
+  };
+  const clear = () => release({ first, read, confirm, file, startMarker, elapsed, clock, maxSkewMs: settings.maxSkewMs, rename, clearAfterStopMs, env });
+  const result = await applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold: pauses.error, clear });
   if (agent.agents || agent.error) result.agents = { ...pauses, error: pauses.error || agent.error };
   if (pauses.error || agent.error) result.failed = true;
   return result;
 }
 
-function applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold }) {
+async function applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold, clear }) {
   const decision = hub
     ? decideRelay({ hub, marker: readMarker(file), nowMs, maxSkewMs: settings.maxSkewMs })
     : { action: 'none', reason: error };
@@ -336,18 +492,21 @@ function applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hol
     if (!dryRun) clearRelayState(statePath);
     // The guard deliberately blocks pause writes under ESTOP. Never clear a
     // relay-owned stop while an individual pause is still outstanding.
+    if (!dryRun && decision.reason === 'already_mirrored') {
+      // If this fails, report it: the last-stop time is then too old to judge the next clear by.
+      try { noteStopSeen(file, hub, nowMs); } catch { return { action: 'stop', reason: 'write_failed', applied: false, failed: true }; }
+    }
     if (hold && decision.action === 'clear') return { action: 'none', reason: hold, applied: false };
     if (dryRun || decision.action === 'none') return { ...decision, applied: false };
     try {
       if (decision.action === 'stop') {
         const written = applyStop(file, decision.reason, decision.expiresAt);
         if (written.action === 'none') return written;
+        if (!written.applied) throw new Error('not written');
+        noteStopSeen(file, hub, nowMs);
         return { ...decision, applied: true };
       }
-      // Re-check just before the rename: only ever move aside a marker that is still ours.
-      if (readMarker(file).by !== RELAY_BY) return { action: 'none', reason: 'marker_changed', applied: false };
-      renameSync(file, `${file}.cleared-${new Date(nowMs).toISOString().replace(/[:.]/g, '-')}`);
-      return { ...decision, applied: true };
+      return await clear();
     } catch {
       // A failed stop write means the VM is NOT stopped although the hub says it should be: flag it so the run exits non-zero.
       return decision.action === 'stop'
