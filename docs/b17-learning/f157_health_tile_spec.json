@@ -1,0 +1,106 @@
+{
+  "spec_version": "1.1.0",
+  "josa_ref": "JOSA-1529-F157",
+  "mode": "read_only",
+  "mutates_state": false,
+  "generated_at": "2026-12-23T12:50:11Z",
+  "refresh_interval_sec": 300,
+  "staleness_limit_sec": 900,
+  "privacy_boundary": "Non-patient aggregate counts only; zero raw mail, zero UMRN/name, zero secrets.",
+  "data_sources": [
+    {
+      "name": "paperclip_issues",
+      "access": "GET read-only",
+      "fields": [
+        "projectId",
+        "status",
+        "executionBlocker",
+        "updatedAt"
+      ]
+    },
+    {
+      "name": "github_prs",
+      "access": "GET read-only",
+      "fields": [
+        "repo",
+        "state",
+        "review_rounds",
+        "mergeable_state"
+      ]
+    },
+    {
+      "name": "loop_guard_alerts",
+      "access": "GET read-only",
+      "fields": [
+        "agent_id",
+        "severity",
+        "fault_class",
+        "ts_sec"
+      ]
+    },
+    {
+      "name": "spend_guard_state",
+      "access": "GET read-only",
+      "fields": [
+        "updated_at",
+        "utilization_pct"
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "id": "blocked_ratio_7d",
+      "label": "Blocked / active tasks (7d)",
+      "green_max": 0.1,
+      "amber_max": 0.25
+    },
+    {
+      "id": "exit75_count_24h",
+      "label": "Queue unclaimed exits (24h)",
+      "green_max": 1,
+      "amber_max": 5
+    },
+    {
+      "id": "pr_review_rounds_p90",
+      "label": "PR review rounds (p90, 14d)",
+      "green_max": 2,
+      "amber_max": 4
+    },
+    {
+      "id": "loop_guard_alerts_24h",
+      "label": "Runaway-loop alerts (24h)",
+      "green_max": 0,
+      "amber_max": 2
+    },
+    {
+      "id": "spend_guard_age_min",
+      "label": "Spend-guard file age (min)",
+      "green_max": 120,
+      "amber_max": 180
+    },
+    {
+      "id": "top_cluster_recurrence_7d",
+      "label": "Recurrence of top cluster (BigSimmo PR Churn: High Churn PRs)",
+      "green_max": 0,
+      "amber_max": 2
+    }
+  ],
+  "traffic_light_rules": {
+    "green": "All metrics <= green_max AND data age <= staleness_limit_sec.",
+    "amber": "Any metric > green_max and <= amber_max, OR data age > staleness_limit_sec (fail visible).",
+    "red": "Any metric > amber_max OR ESTOP active OR spend_guard unreadable.",
+    "unknown_state_policy": "Render amber 'Unconfirmed / stale' — never green on missing data."
+  },
+  "api_contract": {
+    "endpoint": "GET /api/v1/health-tile/{project_id}",
+    "write_methods_allowed": [],
+    "response_example": {
+      "project_id": "1b13d837-f873-485f-8cf1-6908672beaea",
+      "light": "green",
+      "as_of": "2026-12-23T12:50:11Z",
+      "stale": false,
+      "headline": "Agent Ops looks healthy",
+      "metrics": {}
+    }
+  }
+}

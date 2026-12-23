@@ -1,0 +1,254 @@
+{
+  "version": "2.0.0-w5-incident-focused",
+  "generated_at": "2026-12-23T12:50:11Z",
+  "josa_ref": "JOSA-1529",
+  "embedding_model": "BAAI/bge-large-en-v1.5",
+  "llm_model": "Qwen/Qwen2.5-14B-Instruct",
+  "tier_note": "bnb-4bit-24gb",
+  "total_records": 1052,
+  "sources": {
+    "paperclip_lessons": 48,
+    "josa1529_anchor": 1,
+    "paperclip_issues_incidents": 921,
+    "github_prs_high_churn": 51,
+    "known_problems": 31
+  },
+  "filtered_out_non_incident_issues": 475,
+  "filtered_out_noise_records": 2,
+  "filtered_out_routine_prs": 142,
+  "silhouette_score": 0.0989,
+  "v1_silhouette_baseline": 0.1003,
+  "llm_fallback_count": 0,
+  "generic_title_count": 0,
+  "title_repaired_count": 0,
+  "clusters": [
+    {
+      "cluster_id": 1,
+      "rank": 1,
+      "title": "BigSimmo PR Churn: High Churn PRs",
+      "category": "owner_approval_or_routing",
+      "record_count": 209,
+      "severity_score": 420.241,
+      "root_cause": "Multiple high-churn PRs in the BigSimmo/agent-estate and BigSimmo/ai-rules repositories indicate issues with PR management and routing.",
+      "example_refs": [
+        "PR:BigSimmo/agent-estate#404",
+        "PR:BigSimmo/agent-estate#393",
+        "PR:BigSimmo/agent-estate#376",
+        "PR:BigSimmo/agent-estate#344",
+        "PR:BigSimmo/ai-rules#783",
+        "PR:BigSimmo/ai-rules#780"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 0,
+      "rank": 2,
+      "title": "Paperclip PR Review Instant Ladder",
+      "category": "merge_and_review",
+      "record_count": 131,
+      "severity_score": 258.125,
+      "root_cause": "Instant reviewer ladder not implemented for PRs in Paperclip",
+      "example_refs": [
+        "PR:BigSimmo/agent-estate#377",
+        "JOSA-1010",
+        "JOSA-982",
+        "JOSA-1630",
+        "JOSA-1569",
+        "JOSA-892"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 10,
+      "rank": 3,
+      "title": "Shared Patient Filter Deployment",
+      "category": "merge_and_review",
+      "record_count": 135,
+      "severity_score": 257.77,
+      "root_cause": "Multiple PRs and issues related to deploying the shared patient filter across different systems without proper coordination and review.",
+      "example_refs": [
+        "PR:BigSimmo/agent-estate#397",
+        "JOSA-885",
+        "JOSA-897",
+        "JOSA-1755",
+        "JOSA-872",
+        "JOSA-960"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 4,
+      "rank": 4,
+      "title": "Supermemory Privacy Bug Testing",
+      "category": "guard_or_privacy_boundary",
+      "record_count": 104,
+      "severity_score": 197.808,
+      "root_cause": "Delayed Supermemory opt-outs after compaction and worker exit",
+      "example_refs": [
+        "JOSA-1529",
+        "JOSA-1009",
+        "JOSA-542",
+        "JOSA-408",
+        "JOSA-1209",
+        "JOSA-1530"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 3,
+      "rank": 5,
+      "title": "PC CPU Overload with 4 Jobs",
+      "category": "pc_sidecar_and_vm",
+      "record_count": 93,
+      "severity_score": 187.187,
+      "root_cause": "Long Codex jobs combined with helper processes for each session causing PC CPU usage to reach 95-100%",
+      "example_refs": [
+        "JOSA-1167",
+        "JOSA-1293",
+        "JOSA-999",
+        "JOSA-1322",
+        "JOSA-1018",
+        "JOSA-1174"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 6,
+      "rank": 6,
+      "title": "Unified Notion Custom Agent Loop",
+      "category": "runaway_loop_or_token_spike",
+      "record_count": 84,
+      "severity_score": 142.141,
+      "root_cause": "The Unified Notion Custom Agent ('Josh Command') entered a loop due to triggering the token filter and re-running the same task text.",
+      "example_refs": [
+        "JOSA-708",
+        "JOSA-623",
+        "JOSA-619",
+        "JOSA-618",
+        "JOSA-617",
+        "JOSA-613"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 2,
+      "rank": 7,
+      "title": "MCP Connector Read-Only Checks",
+      "category": "general_operations",
+      "record_count": 75,
+      "severity_score": 134.566,
+      "root_cause": "Read-only checks of MCP connectors across various environments were required to ensure stability and reliability.",
+      "example_refs": [
+        "JOSA-722",
+        "JOSA-843",
+        "JOSA-439",
+        "JOSA-778",
+        "JOSA-498",
+        "JOSA-207"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 8,
+      "rank": 8,
+      "title": "Edge Hub PR Review and Deployment",
+      "category": "merge_and_review",
+      "record_count": 68,
+      "severity_score": 134.249,
+      "root_cause": "Multiple rounds of re-reviews required due to initial review issues and subsequent fixes.",
+      "example_refs": [
+        "JOSA-935",
+        "JOSA-1150",
+        "JOSA-666",
+        "JOSA-667",
+        "JOSA-674",
+        "JOSA-928"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 7,
+      "rank": 9,
+      "title": "OpenClaw Cron Job Overload",
+      "category": "general_operations",
+      "record_count": 56,
+      "severity_score": 95.928,
+      "root_cause": "The `readiness-sender` cron job in OpenClaw runs too frequently, causing excessive load and near exhaustion of the container's memory limit.",
+      "example_refs": [
+        "JOSA-641",
+        "JOSA-644",
+        "JOSA-624",
+        "PR:BigSimmo/agent-estate#430",
+        "JOSA-1237",
+        "JOSA-1140"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 9,
+      "rank": 10,
+      "title": "Ward-Flow PR Churn",
+      "category": "merge_and_review",
+      "record_count": 40,
+      "severity_score": 82.075,
+      "root_cause": "High churn in Ward-Flow PRs due to frequent updates and multiple contributors.",
+      "example_refs": [
+        "PR:BigSimmo/Ward-Flow#1849",
+        "PR:BigSimmo/Ward-Flow#1848",
+        "PR:BigSimmo/Ward-Flow#1830",
+        "PR:BigSimmo/Ward-Flow#1828",
+        "PR:BigSimmo/Ward-Flow#1827",
+        "PR:BigSimmo/Ward-Flow#1846"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 5,
+      "rank": 11,
+      "title": "Dot Connectivity Tests",
+      "category": "general_operations",
+      "record_count": 48,
+      "severity_score": 78.38,
+      "root_cause": "Harmless connectivity tests for Dot were failing intermittently due to misconfiguration or transient network issues.",
+      "example_refs": [
+        "JOSA-1011",
+        "JOSA-662",
+        "JOSA-119",
+        "JOSA-1177",
+        "JOSA-271",
+        "JOSA-660"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    },
+    {
+      "cluster_id": 11,
+      "rank": 12,
+      "title": "Personal Mail and Calendar Renewals Expiry",
+      "category": "general_operations",
+      "record_count": 9,
+      "severity_score": 13.144,
+      "root_cause": "Saved-search alerts triggered by personal mail and calendar renewals and expiry notifications.",
+      "example_refs": [
+        "JOSA-1503",
+        "JOSA-1250",
+        "JOSA-857",
+        "JOSA-773",
+        "JOSA-728",
+        "JOSA-687"
+      ],
+      "llm_fallback": false,
+      "title_repaired": false
+    }
+  ]
+}
