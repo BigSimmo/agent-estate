@@ -1391,6 +1391,7 @@ export class PaperclipPcWorker {
       statusCode = null;
       const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
       if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
+      const askedAt = Date.now();
       try {
         const res = await this.fetchFn(completeUrl, {
           method: "POST",
@@ -1408,7 +1409,8 @@ export class PaperclipPcWorker {
         // The sidecar may have committed before the response was lost. Do not replay or release.
       }
       if (retry) {
-        await realSleep(this.completionRetryMs);
+        // Ask again almost at once after a long wait: the sidecar keeps no answer that arrives while nobody is waiting.
+        await realSleep(Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt)));
         retry = Date.now() < retryUntil;
       }
     }

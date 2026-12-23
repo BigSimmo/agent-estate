@@ -2118,7 +2118,7 @@ test('a slow ownership read keeps the lease, holds up nothing, and settles when 
     unconfirmed(await completeLease(call, lease.leaseId));
     assert.equal(reads(), 1, 'the second request joined the read already running');
     assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
-    answer();
+    setTimeout(answer, 20);
     assert.equal((await completeLease(call, lease.leaseId)).status, 200);
     assert.equal(reads(), 1);
     assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'done');
@@ -2170,6 +2170,45 @@ test('a late completion waits for a slow proof instead of using up its one answe
     assert.deepEqual([late.status, late.json.lateAfterCancel], [200, true]);
     assert.equal((await completeLease(call, lease.leaseId)).status, 409);
   });
+});
+
+test('an ownership answer that nobody waited for is not used later: a task reassigned meanwhile is fenced', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    const { promise: gate, resolve: answer } = Promise.withResolvers();
+    setOnRead(async (body) => { await gate; return body; });
+    unconfirmed(await completeLease(call, lease.leaseId));
+    answer(); // Still this run's task, but the worker is not asking just now.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    setOnRead((body) => ({ ...body, executionRunId: 'someone-else' }));
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409);
+    assert.equal(reads(), 2);
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'failed');
+  });
+});
+
+test('an ownership answer that has aged by the time the lease lock is held settles nothing', async () => {
+  await withFinishedRun(async ({ call, lease }) => {
+    unconfirmed(await completeLease(call, lease.leaseId));
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
+  }, { ownershipFreshMs: -1 });
+});
+
+test('a cancel during the ownership read does not start a second full wait', async () => {
+  await withFinishedRun(async ({ call, lease, reads, setOnRead }) => {
+    issueActivity.set('oc-slow', [{ action: 'issue.updated', runId: 'oc-slow', details: { status: 'done' },
+      createdAt: new Date(Date.now() + 1000).toISOString() }]);
+    setOnRead(async (body) => {
+      if (reads() > 1) return new Promise(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await call('POST', '/remote-runs/oc-slow/cancel', { token: 'openclaw-cloud' });
+      return body;
+    });
+    const start = performance.now();
+    unconfirmed(await completeLease(call, lease.leaseId));
+    const took = performance.now() - start;
+    assert.equal(reads(), 2);
+    assert.ok(took < 1500, `one wait of 1000 ms for the whole request, took ${Math.round(took)} ms`);
+  }, { ownershipWaitMs: 1000 });
 });
 
 test('settle-orphan-run settles only an ownerless run that Paperclip ended without success', async () => {

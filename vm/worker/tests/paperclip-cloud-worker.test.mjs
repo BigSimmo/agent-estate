@@ -47,7 +47,7 @@ function fakeSidecar({ heartbeat = () => 200, heartbeatBody = heartbeatReceipt, 
     calls.push({ method: init.method || "GET", path: u.pathname, search: u.search, body,
       bytes: Buffer.byteLength(init.body ?? ""), auth: init.headers?.authorization, redirect: init.redirect });
     const [, id, action] = /\/worker-leases\/([^/]+)\/(heartbeat|complete|release)$/.exec(u.pathname) ?? [];
-    const status = action === "heartbeat" ? await heartbeat(init) : action === "complete" ? complete() : action === "release" ? release() : 200;
+    const status = action === "heartbeat" ? await heartbeat(init) : action === "complete" ? await complete() : action === "release" ? release() : 200;
     const leaseId = decodeURIComponent(id ?? "");
     return { status, ok: status >= 200 && status < 300, json: async () => action === "heartbeat" ? heartbeatBody(leaseId) : receipt(action, leaseId) };
   };
@@ -427,6 +427,31 @@ test("the same completion is sent again only while the sidecar says nothing is s
   assert.deepEqual((await run([503, 503, 200])).slice(0, 2), [3, true]);
   assert.deepEqual(await run([503, null, 200]), [2, false, null, 1]);
   assert.deepEqual(await run([503, 200], (worker) => { worker.stopping = true; }), [1, false, 503, 1]);
+  assert.deepEqual(await run([503, 200], (worker) => { writeFileSync(worker.estopPath, "synthetic test stop"); }), [1, false, 503, 1]);
+});
+
+test("a completion is asked again at once after a long wait, but not in a tight loop after a quick answer", async () => {
+  for (const [replyMs, atLeast, under] of [[450, 80, 300], [0, 380, 1000]]) {
+    const sb = sandbox();
+    try {
+      let answeredAt;
+      let gap;
+      let asked = 0;
+      const side = fakeSidecar({
+        complete: async () => {
+          if (asked++) { gap = Date.now() - answeredAt; return 200; }
+          await new Promise((resolve) => setTimeout(resolve, replyMs));
+          answeredAt = Date.now();
+          return 503;
+        },
+        receipt: (action, id) => asked === 1 ? { error: "ownership_unconfirmed", leaseId: id } : defaultReceipt(action, id),
+      });
+      const worker = makeWorker(sb, { fetchFn: side.fetchFn, completionRetryMs: 400 });
+      const r = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+      assert.equal(r.closed, true);
+      assert.ok(gap >= atLeast && gap < under, `reply after ${replyMs} ms, asked again ${gap} ms later`);
+    } finally { sb.done(); }
+  }
 });
 
 test("a 410 on complete is treated as fenced", async () => {

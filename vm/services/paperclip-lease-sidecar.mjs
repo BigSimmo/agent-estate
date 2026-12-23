@@ -34,7 +34,6 @@ const envMs = (name, fallback) => {
 };
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
-const OWNERSHIP_PROOF_KEEP_MS = 10_000;
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
 // 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
 // the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
@@ -588,6 +587,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // under the workers' 15 s completion limit.
     ownershipReadMs: userOptions.ownershipReadMs ?? 45_000,
     ownershipWaitMs: userOptions.ownershipWaitMs ?? 10_000,
+    ownershipFreshMs: userOptions.ownershipFreshMs ?? 2_000, // How old an answer may be once the lease lock is held.
   };
   const ownershipProofs = new Map(); // leaseId -> { done } while a completion is being proven
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
@@ -1353,25 +1353,22 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Waits a short while for the proof and answers null if it is still running, so the worker can ask again. The read
   // carries on meanwhile and the next request joins it: a slow Paperclip needs one long read, not many cut-off ones.
   // Runs outside the lease lock, so it never holds up heartbeats or other completions.
-  async function proveOwnership(leaseId, lease) {
+  async function proveOwnership(leaseId, lease, waitMs = opts.ownershipWaitMs) {
     let proof = ownershipProofs.get(leaseId);
     if (!proof) {
       proof = {};
       ownershipProofs.set(leaseId, proof);
       proof.done = ownsResult(lease).catch(() => null).then((value) => {
-        // Kept only long enough for the worker's next request; an older answer, or none, is read again.
-        const forget = () => { if (ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId); };
-        if (value === null) forget();
-        else setTimeout(forget, OWNERSHIP_PROOF_KEEP_MS).unref();
+        // Never kept: only a request already waiting may use it, because the task can be reassigned a moment later.
+        ownershipProofs.delete(leaseId);
+        proof.answeredAt = performance.now();
         return { value };
       });
     }
     let timer;
-    const answer = await Promise.race([proof.done, new Promise((resolve) => { timer = setTimeout(resolve, opts.ownershipWaitMs, null); })]);
+    const answer = await Promise.race([proof.done, new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); })]);
     clearTimeout(timer);
-    if (!answer) return null;
-    if (ownershipProofs.get(leaseId) === proof) ownershipProofs.delete(leaseId);
-    return answer.value;
+    return { value: answer?.value ?? null, answeredAt: proof.answeredAt };
   }
 
   async function tryClaimWork(agentFilter, scope, signal, checkPoll) {
@@ -1991,19 +1988,24 @@ export function createLeaseSidecarServer(userOptions = {}) {
         // Prove ownership before taking the lock. Everything else is checked again inside it. If Paperclip cancels the
         // run meanwhile (the cancel route does not take the lock), 'held' is out of date, so read once more.
         let owned = null;
+        let ownedAt;
         let wasRevoked = false;
         if (action === 'complete') {
+          // One wait for the whole request: both workers give up on a reply after 15 s and never resend after that.
+          const waitUntil = performance.now() + opts.ownershipWaitMs;
           for (let read = 0; read < 2; read += 1) {
             wasRevoked = store.isRevoked(leaseId);
             const target = wasRevoked ? cancelledLeases.get(leaseId)?.lease : store.getLease(leaseId);
             if (target?.kind !== 'remote_run' || !workerMayUseLease(worker, target) || readEstop(opts.estopFile).active ||
                 !Number.isInteger(body?.exitCode) || (wasRevoked && body.exitCode !== 0) ||
                 (!wasRevoked && target.expiresAt <= opts.nowFn())) break;
-            owned = await proveOwnership(leaseId, target);
+            ({ value: owned, answeredAt: ownedAt } = await proveOwnership(leaseId, target, Math.max(0, waitUntil - performance.now())));
             if (owned !== 'held' || wasRevoked || !store.isRevoked(leaseId)) break;
           }
         }
         return await withLock(async () => {
+          // Another request may have held the lock for a while; an answer that aged meanwhile has to be read again.
+          if (owned !== null && performance.now() - ownedAt > opts.ownershipFreshMs) owned = null;
           if (store.isRevoked(leaseId)) {
             if (action === 'complete') {
               const late = acceptLateCompletion(leaseId, worker, body, owned === 'held' && !wasRevoked ? null : owned);

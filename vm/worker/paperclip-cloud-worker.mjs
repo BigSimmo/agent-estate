@@ -564,6 +564,7 @@ export class PaperclipCloudWorker {
     for (let retry = !bodyTooLarge; retry;) {
       retry = false;
       statusCode = null;
+      const askedAt = Date.now();
       try {
         const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`, {
           method: "POST",
@@ -581,8 +582,11 @@ export class PaperclipCloudWorker {
         // The sidecar may have committed before the response was lost. Do not replay or release.
       }
       if (retry) {
-        await new Promise((resolve) => setTimeout(resolve, this.completionRetryMs));
-        retry = !this.stopping && Date.now() < retryUntil;
+        // Ask again almost at once after a long wait: the sidecar keeps no answer that arrives while nobody is waiting.
+        const pause = Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt));
+        await new Promise((resolve) => setTimeout(resolve, pause));
+        // The heartbeat's stop check has ended by now, so look at the stop again before every resend.
+        retry = !this.stopping && !this.estopActive().active && Date.now() < retryUntil;
       }
     }
     if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId ||
