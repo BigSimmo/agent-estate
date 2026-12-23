@@ -2,6 +2,9 @@
 // and secret token detection (Node 24 ESM, zero external deps).
 
 import { existsSync } from 'node:fs';
+import { isFilterEnabled } from './filter-switches.mjs';
+
+const DEFAULT_PAPERCLIP_SWITCHES_PATH = '/etc/paperclip/filter-switches.json';
 
 // Load the canonical filter from the same ./vendor/patient-filter.mjs layout
 // as paperclip-guard-proxy.mjs (/opt/paperclip/services/vendor/ on the VM, or
@@ -305,6 +308,9 @@ function hasNameSignal(text) {
  * filter errors or malformed verdicts.
  */
 export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
+  if (!isFilterEnabled('paperclip_privacy_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
+    return { blocked: false, tier: 'paperclip', reasons: [], skipped: 'switch_off' };
+  }
   let canonical;
   try {
     canonical = canonicalCheck(payload ?? '');
@@ -352,6 +358,9 @@ export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreCon
  * Detect provider secrets, Paperclip API keys, PEM keys, CLI secret flags, or labelled secret assignments.
  */
 export function checkSecrets(payload) {
+  if (!isFilterEnabled('paperclip_secret_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
+    return { blocked: false, reasons: [], skipped: 'switch_off' };
+  }
   const joined = normalizeForScan(
     typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
   );
@@ -749,6 +758,9 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const secretRes = checkSecrets(payload);
   if (secretRes.blocked) {
     return { allowed: false, hidden: true, masked: false, outcome: 'blocked_secret', value: null, reasons: secretRes.reasons };
+  }
+  if (!isFilterEnabled('paperclip_privacy_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
+    return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [], skipped: 'switch_off' };
   }
   const phiRes = checkPaperclipPhi(payload);
   const masked = redactObjectPatientData(payload, { maskCore: false });

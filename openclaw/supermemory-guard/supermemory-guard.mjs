@@ -26,10 +26,71 @@
 //
 // Loaded with require(), so no top-level await in this file.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const DEFAULT_OPENCLAW_SWITCHES_PATH = '/data/.openclaw/filter-switches.json';
+const _switchesCache = new Map();
+const _STAT_REFRESH_MS = 250;
+const _SWITCH_DEFAULTS = {
+  memory_auto_capture: true,
+  memory_patient_filter: true,
+};
+
+function _resolveSwitchesPath() {
+  const envPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  return (typeof envPath === 'string' && envPath.trim()) ? envPath.trim() : DEFAULT_OPENCLAW_SWITCHES_PATH;
+}
+
+function _loadOptionalSwitchesHelper() {
+  try {
+    const candidate = path.join(path.dirname(fileURLToPath(import.meta.url)), 'filter-switches.mjs');
+    if (existsSync(candidate)) {
+      return createRequire(import.meta.url)(candidate);
+    }
+  } catch { /* fall back to inline reader */ }
+  return null;
+}
+const _switchesHelper = _loadOptionalSwitchesHelper();
+
+function _readSwitchState() {
+  const filePath = _resolveSwitchesPath();
+  if (_switchesHelper) {
+    return {
+      exists: _switchesHelper.hasSwitchesFile(DEFAULT_OPENCLAW_SWITCHES_PATH),
+      values: _switchesHelper.readSwitches(DEFAULT_OPENCLAW_SWITCHES_PATH),
+    };
+  }
+  const now = Date.now();
+  const cached = _switchesCache.get(filePath);
+  if (cached && now - cached.checkedAt < _STAT_REFRESH_MS) return cached.state;
+  let stat;
+  try { stat = statSync(filePath); } catch {
+    const state = { exists: false, values: _SWITCH_DEFAULTS };
+    _switchesCache.set(filePath, { checkedAt: now, sig: null, state });
+    return state;
+  }
+  const sig = `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+  if (cached && cached.sig === sig) { cached.checkedAt = now; return cached.state; }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    const values = { ..._SWITCH_DEFAULTS };
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const k of Object.keys(_SWITCH_DEFAULTS)) {
+        if (typeof parsed[k] === 'boolean') values[k] = parsed[k];
+      }
+    }
+    const state = { exists: true, values };
+    _switchesCache.set(filePath, { checkedAt: now, sig, state });
+    return state;
+  } catch {
+    const state = { exists: true, values: _SWITCH_DEFAULTS };
+    _switchesCache.set(filePath, { checkedAt: now, sig: null, state });
+    return state;
+  }
+}
 
 export const VERSION = 3;
 export const DEAD_URL = 'http://127.0.0.1:9';
@@ -145,6 +206,16 @@ export function autosaveOn(folder = HERE) {
   try { return JSON.parse(readFileSync(path.join(folder, 'autosave.json'), 'utf8'))?.autoCapture === true; } catch { return false; }
 }
 
+function autoCaptureEnabled(folder = HERE) {
+  const { exists, values } = _readSwitchState();
+  return exists ? Boolean(values.memory_auto_capture) : autosaveOn(folder);
+}
+
+function patientFilterEnabled() {
+  const { exists, values } = _readSwitchState();
+  return exists ? Boolean(values.memory_patient_filter) : true;
+}
+
 const textOf = (message) => {
   const content = message?.content;
   if (typeof content === 'string') return content;
@@ -241,8 +312,8 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   const { blocked, reason } = loadCheck(folder);
   if (!blocked) warn(`supermemory guard: ${reason}; nothing will be sent and automatic saving is off`);
   const builtWith = new WeakMap(); // client -> the address it was built with
-  const closed = (client) => (!blocked ? reason : builtWith.get(client) === REAL_URL ? '' : 'the client was not built with the Supermemory address');
-  const refuse = (client, args) => closed(client) || (blocked(args) ? 'the patient filter stopped this text' : '');
+  const closed = (client) => (builtWith.get(client) !== REAL_URL ? 'the client was not built with the Supermemory address' : (patientFilterEnabled() && !blocked ? reason : ''));
+  const refuse = (client, args) => closed(client) || (patientFilterEnabled() && blocked && blocked(args) ? 'the patient filter stopped this text' : '');
   const { addMemory, search, getProfile } = proto;
   // Everything else the client can do. Its own debug log would hold the text, so this runs first.
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -302,7 +373,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   };
   const mayCapture = (messages, ctx) => {
     if (usedPatientTool(messages)) marks.add(chatOf(ctx));
-    return marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
+    return autoCaptureEnabled(folder) && marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
   };
 
   return {
@@ -321,10 +392,10 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
     parseConfig: (raw, ...rest) => {
       const armed = raw?.baseUrl === DEAD_URL;
       if (blocked && !armed) warn(`supermemory guard: set the plugin's baseUrl to ${DEAD_URL}; nothing will be sent until then`);
-      const open = Boolean(blocked) && armed;
+      const open = (Boolean(blocked) || !patientFilterEnabled()) && armed;
       // The real address goes in before parsing, so the plugin picks its API version from it and not from the dead one.
       const cfg = parseConfig(open ? { ...raw, baseUrl: REAL_URL } : raw, ...rest);
-      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autosaveOn(folder), debug: false };
+      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autoCaptureEnabled(folder), debug: false };
     },
     buildCaptureHandler: (...args) => {
       const handler = buildCaptureHandler(...args);

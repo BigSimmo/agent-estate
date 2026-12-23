@@ -23,6 +23,7 @@ import {
   redactObjectPatientData,
   redactPatientData,
 } from "./vendor/patient-filter.mjs";
+import { isFilterEnabled } from "./filter-switches.mjs";
 
 // JOSA-1095: the name+identifier verdict is ALSO taken from the canonical ai-rules filter
 // (vendored at pc/worker/vendor, source sha in its header). The local heuristics below stay
@@ -169,7 +170,18 @@ export function detectNameSignals(rawText) {
  * Refuses ONLY when BOTH a UMRN/MRN signal and a name-like signal appear
  * anywhere in the payload (including across different fields like { title, body }).
  */
-export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
+export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData, honorSwitch = true } = {}) {
+  if (honorSwitch && !isFilterEnabled("paperclip_privacy_filter")) {
+    return {
+      allowed: true,
+      tier: "paperclip",
+      reason: "switch_off",
+      umrnHits: [],
+      nameHits: [],
+      canonicalBlocked: false,
+      canonicalReasons: [],
+    };
+  }
   const entries = collectStrings(payload);
   const umrnHits = [];
   const nameHits = [];
@@ -216,7 +228,10 @@ export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPat
 /**
  * Scan text for secrets.
  */
-export function detectSecrets(rawText) {
+export function detectSecrets(rawText, { honorSwitch = true } = {}) {
+  if (honorSwitch && !isFilterEnabled("paperclip_secret_filter")) {
+    return [];
+  }
   const text = normalizeTextForScan(rawText);
   const hits = [];
   for (const { name, re } of SECRET_PATTERNS) {
@@ -236,12 +251,14 @@ export function redactForStoreSend(rawText) {
   let text = normalizeTextForScan(rawText);
   if (!text) return "";
 
-  for (const { re } of SECRET_PATTERNS) {
-    re.lastIndex = 0;
-    text = text.replace(re, "[SECRET_REDACTED]");
+  if (isFilterEnabled("outbound_secret_filter")) {
+    for (const { re } of SECRET_PATTERNS) {
+      re.lastIndex = 0;
+      text = text.replace(re, "[SECRET_REDACTED]");
+    }
   }
 
-  const phi = checkPaperclipPhiTier(text);
+  const phi = checkPaperclipPhiTier(text, { honorSwitch: false });
   if (!phi.allowed || WA_HEALTH_CLINICAL_RE.test(text)) {
     return STORE_SEND_REDACTION_STUB;
   }
@@ -590,6 +607,9 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const secretHits = detectSecrets(joined);
   if (secretHits.length > 0) {
     return { allowed: false, hidden: true, masked: false, outcome: "blocked_secret", value: null, reasons: secretHits };
+  }
+  if (!isFilterEnabled("paperclip_privacy_filter")) {
+    return { allowed: true, hidden: false, masked: false, outcome: "pass_clean", value: payload, reasons: [], skipped: "switch_off" };
   }
   const phiRes = checkPaperclipPhiTier(payload);
   const masked = redactObjectPatientData(payload, { maskCore: false });

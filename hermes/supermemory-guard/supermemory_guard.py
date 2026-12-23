@@ -38,9 +38,40 @@ import unicodedata
 
 VERSION = 3
 SWITCH_FILE = "autosave.json"
+DEFAULT_HERMES_SWITCHES_PATH = Path("/opt/data/filter-switches.json")
 DEAD_URL = "http://127.0.0.1:9"  # kept as base_url in the plugin's config; apply.py holds the same value
 REAL_URL = "https://api.supermemory.ai"  # the only address the guard lets anything go to
 logger = logging.getLogger(__name__)
+
+
+def _load_switches_module():
+    candidate = Path(__file__).with_name("filter_switches.py")
+    if not candidate.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("supermemory_guard_filter_switches", candidate)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+_SWITCHES = _load_switches_module()
+
+
+def _auto_capture_enabled(folder: Path) -> bool:
+    if _SWITCHES is not None and _SWITCHES.has_switches_file(DEFAULT_HERMES_SWITCHES_PATH):
+        return _SWITCHES.is_filter_enabled("memory_auto_capture", DEFAULT_HERMES_SWITCHES_PATH)
+    return autosave_on(folder)
+
+
+def _patient_filter_enabled() -> bool:
+    if _SWITCHES is not None and _SWITCHES.has_switches_file(DEFAULT_HERMES_SWITCHES_PATH):
+        return _SWITCHES.is_filter_enabled("memory_patient_filter", DEFAULT_HERMES_SWITCHES_PATH)
+    return True
 
 _WRITES = ("add_memory", "write_document")
 # Everything the provider sends without being asked: session saves, mirrored notes and their retries.
@@ -235,12 +266,15 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
         logger.error("Supermemory guard: %s; nothing will be sent and automatic saving is off", reason)
 
     def saving() -> bool:
-        return blocked is not None and autosave_on(Path(filter_path).parent)
+        pf_on = _patient_filter_enabled()
+        return (not pf_on or blocked is not None) and _auto_capture_enabled(Path(filter_path).parent)
 
     def refuse(self, args: tuple, kwargs: dict) -> str:
         if str(getattr(self, "_base_url", "")).rstrip("/") != REAL_URL:
             return reason or "the Supermemory address is not the expected one"
         if not _has_text([args, kwargs]):
+            return ""
+        if not _patient_filter_enabled():
             return ""
         if blocked is None:
             return reason
@@ -279,7 +313,7 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     def guarded_config(*args, **kwargs):
         config = load_config(*args, **kwargs)
         dead = str(config.get("base_url") or "").rstrip("/") == DEAD_URL
-        if blocked is not None and dead:
+        if (blocked is not None or not _patient_filter_enabled()) and dead:
             config["base_url"], config["auto_capture"] = REAL_URL, saving()
             return config
         # With no home the loader gives bare defaults, which never hold the dead address: refuse quietly.

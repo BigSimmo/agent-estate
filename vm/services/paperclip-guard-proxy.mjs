@@ -11,8 +11,11 @@ import {
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { isFilterEnabled } from './filter-switches.mjs';
 import { createMeCache } from './paperclip-me-cache.mjs';
 import { scanUploadBody } from './paperclip-upload-scan.mjs';
+
+const DEFAULT_PAPERCLIP_SWITCHES_PATH = '/etc/paperclip/filter-switches.json';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -1075,6 +1078,10 @@ export function createGuardProxyServer(userOptions = {}) {
       // 2b. Attachment upload: scan the extractable text with the shared secret and patient filters, refuse if it
       // cannot be scanned or holds patient details (a binary cannot be masked), otherwise forward the bytes untouched.
       if (isUpload) {
+        if (!isFilterEnabled('paperclip_upload_scan', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
+          res.setHeader('x-paperclip-upload-scanned', 'disabled');
+          return forwardToUpstream(req, rawBody, res, opts);
+        }
         const verdict = scanUploadBody({
           rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'], pathname,
           urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '',
