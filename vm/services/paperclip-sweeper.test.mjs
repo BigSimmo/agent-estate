@@ -2146,7 +2146,8 @@ test('stuck reassignment defaults to dry-run (reports candidate, writes nothing)
 });
 
 test('stuck reassignment enforces at most 3 reassignments per task in sweeper state, then escalates', async (t) => {
-  const t0 = at('06:00:00');
+  // Start at 12:00 AWST (04:00Z) so all 4 hops (+7.5h = 19:30 AWST) stay outside 21:00-07:00 AWST quiet hours.
+  const t0 = at('04:00:00');
   const agents = [
     { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
     { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
@@ -3081,6 +3082,82 @@ test('retry cap: done and cancelled issues are never touched', async (t) => {
   const report = await sweepOnce(m.options);
   assert.deepEqual(report.retryCapped, []);
   assert.deepEqual(m.capWrites(), []);
+});
+
+test('retry cap: blocked and backlog issues are skipped; todo, in_progress and in_review are capped', async (t) => {
+  const issues = [
+    { ...rcIssue, id: 'BLK', identifier: 'JOSA-BLK', status: 'blocked' },
+    { ...rcIssue, id: 'BKL', identifier: 'JOSA-BKL', status: 'backlog', assigneeAgentId: null },
+    { ...rcIssue, id: 'TDO', identifier: 'JOSA-TDO', status: 'todo' },
+    { ...rcIssue, id: 'INP', identifier: 'JOSA-INP', status: 'in_progress' },
+    { ...rcIssue, id: 'REV', identifier: 'JOSA-REV', status: 'in_review' },
+  ];
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({
+    ...mock.options,
+    retryCap: 'apply',
+    retryCapMaxPerRun: 5,
+    closeRequest: 'off',
+    writerKey: 'synthetic',
+    estopFile: join(dir, 'estop'),
+    notify: async () => ({ sent: true }),
+  });
+  assert.equal(report.retryCap.scanned, 3);
+  assert.deepEqual(report.retryCapped.sort(), ['JOSA-INP', 'JOSA-REV', 'JOSA-TDO']);
+  assert.deepEqual(report.retryCap.candidates.map((c) => c.issueId).sort(), ['INP', 'REV', 'TDO']);
+  const patches = mock.writes().filter(([m, , b]) => m === 'PATCH' && String(b?.comment || '').includes('[retry-cap I87]'));
+  assert.deepEqual(patches.map(([, u]) => u).sort(), ['/api/issues/INP', '/api/issues/REV', '/api/issues/TDO']);
+
+  // Also verify runRetryCapPass itself never reads comments for blocked/backlog issues.
+  const { runRetryCapPass } = await import('./paperclip-sweeper.mjs');
+  const seenReads = [];
+  const directReport = {};
+  await runRetryCapPass({
+    report: directReport,
+    issues,
+    call: async (method, route) => {
+      seenReads.push([method, route]);
+      return { statusCode: 200, json: rcRecent };
+    },
+    dryRun: true,
+    nowMs: at('05:20:00'),
+    options: { retryCap: 'report' },
+  });
+  assert.equal(directReport.retryCap.scanned, 3);
+  assert.equal(directReport.retryCap.commentReads, 3);
+  assert.equal(seenReads.filter(([, r]) => r === '/api/issues/BLK/comments' || r === '/api/issues/BKL/comments').length, 0);
+});
+
+test('retry cap: issue that transitions to blocked or backlog before PATCH is held as issue_changed', async (t) => {
+  for (const status of ['blocked', 'backlog']) {
+    const mock = await mockSweep(t, {
+      '/api/companies/company/issues': [rcIssue],
+      '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+      '/api/companies/company/heartbeat-runs': [],
+      '/api/issues/R1': { ...rcIssue, status },
+      '/api/issues/R1/runs': [],
+      '/api/issues/R1/comments': rcRecent,
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const report = await sweepOnce({
+      ...mock.options,
+      retryCap: 'apply',
+      writerKey: 'synthetic',
+      estopFile: join(dir, 'estop'),
+      notify: async () => ({ sent: true }),
+    });
+    assert.deepEqual(report.retryCapped, []);
+    assert.ok(report.retryCap.held.some((h) => h.issueId === 'R1' && h.reason === 'issue_changed'), status);
+    assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
+  }
 });
 
 test('retry cap: ESTOP active and a missing writer key make no writes', async (t) => {
@@ -4361,6 +4438,27 @@ test('review router: a future revisit date parks the review; today or past still
   const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
+});
+
+test('the sweeper passes worker status to the PC check and saves signs of life between checks', async (t) => {
+  const nowMs = at('05:20:00');
+  let polledAt = nowMs - 60_000;
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: `| other | ${new Date(nowMs).toISOString()} |` },
+    '/worker-leases/status': () => ({ activeLeases: [], lastPoll: { pc: { at: polledAt, workerId: 'desk' } } }),
+  });
+  const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub',
+    automationDocKeys: ['schedule'], automationRegister: { hubIssue: 'JOSA-770', jobs: [
+      { id: 'other', status: 'active', maxGapMinutes: 60 },
+      { id: 'pc-paperclip-pc-worker', status: 'active', maxGapMinutes: 30 }] } };
+  const first = await sweepOnce(input);
+  assert.equal(first.automationCheck.results[1].state, 'fresh');
+  polledAt = nowMs + 60_000;
+  const second = await sweepOnce({ ...input, nowMs: nowMs + 120_000 });
+  assert.equal(second.automationCheck, undefined);
+  assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {

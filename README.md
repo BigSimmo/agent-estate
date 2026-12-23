@@ -67,6 +67,12 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-automation-checker.mjs` | `/opt/paperclip/services/paperclip-automation-checker.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-automation-census.mjs` | `/opt/paperclip/services/paperclip-automation-census.mjs` (imported by the checker; install both together) |
 | `vm/services/paperclip-connector-signins.mjs` | `/opt/paperclip/services/paperclip-connector-signins.mjs` (imported by the checker; install it first) |
+| `vm/services/paperclip-automation-direct-checks.mjs` | `/opt/paperclip/services/paperclip-automation-direct-checks.mjs` (imported by the checker and sweeper; install all three together) |
+| `vm/services/paperclip-automation-listings.mjs` | `/opt/paperclip/services/paperclip-automation-listings.mjs` (imported by the checker; install with it) |
+| `vm/services/paperclip-schedule-list.mjs` | `/opt/paperclip/services/paperclip-schedule-list.mjs` (needs the listings, census and `paperclip-phi.mjs` modules beside it) |
+| `vm/services/paperclip-schedule-list.service`, `vm/services/paperclip-schedule-list.timer` | `/etc/systemd/system/` |
+| `vm/services/paperclip-cloud-schedule-list.mjs`, `vm/services/paperclip_cloud_schedule_hermes.py`, `vm/services/paperclip_cloud_schedule_openclaw.py` | `/opt/paperclip/services/` (needs the listings, census and `paperclip-phi.mjs` modules beside them, and the cloud worker in `/opt/paperclip/worker/adapters/`) |
+| `vm/services/paperclip-cloud-schedule-list.service`, `vm/services/paperclip-cloud-schedule-list.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
@@ -109,6 +115,24 @@ If only one job's own evidence source is unreadable, that job is listed under "C
 
 The automation checker reads the reviewed job list from `docs/automation-register.json` on `review-base`, so a merged change takes effect without a separate install. If that copy is unreadable, invalid, or would stop watching more than a quarter of the active jobs, it uses the installed `/opt/paperclip/automation-register.json` and says so on the Automation freshness page. This needs the repository to be public; if it becomes private, the checker falls back to the installed copy. Set `PAPERCLIP_AUTOMATION_REGISTER_SOURCE=installed` to pin the installed copy.
 
+## Server schedule listing (not installed by merging)
+
+`paperclip-schedule-list` writes this server's systemd timers and cron jobs to `/var/lib/paperclip-schedules/server.md` every hour. The automation checker compares it with the register and reports jobs that are unlisted, gone or no longer scheduled. It runs as root with read access only, to read user crontabs. It writes no Paperclip data.
+
+- **Install:** back up `/opt/paperclip/services/`, copy the files to the paths above, then `systemctl daemon-reload` and `systemctl enable --now paperclip-schedule-list.timer`. Start the service once and check the file.
+- **Activate:** register the listed jobs first (add each `server-timer-` or `server-cron-` id as an alias on its record), then set `server-schedule-listing` to `active` with a `firstEvidenceDueAt`. Until then the checker ignores the file.
+- **Undo:** `systemctl disable --now paperclip-schedule-list.timer`, and set the record back to `paused`.
+
+## Cloud schedule listings (not installed by merging)
+
+`paperclip-cloud-schedule-list` writes the Hermes Cloud and OpenClaw Cloud cron jobs to `/var/lib/paperclip-schedules/hermes-cloud.md` and `openclaw-cloud.md` every 6 hours. It runs as `paperclip-worker` and is a new, read-only use of the cloud worker's dispatch access. It starts no jobs and calls no models.
+
+- **Install:** back up `/opt/paperclip/services/`, copy the files to the paths above, then `systemctl daemon-reload` and `systemctl enable --now paperclip-cloud-schedule-list.timer`. Start the service once and check both files.
+- **Activate:** register the listed jobs first, then add `"listing": true` and `"maxGapMinutes": 1560` to the `checker` of `hermes-cloud-cron-jobs` or `openclaw-cloud-cron-jobs`. Until then the checker does not read the file.
+- **Undo:** `systemctl disable --now paperclip-cloud-schedule-list.timer`, and remove `listing` and set `maxGapMinutes` back to `"unknown"` on those records.
+
+The PC list (`pc/scripts/schedule-list/`) is not uploaded or read by the checker yet.
+
 ## Completion evidence deployment
 
 Stage the same parser revision beside every consumer before updating any of them: the PC adapters folder, `/opt/paperclip/services/` for the sweeper, and `/opt/paperclip/worker/adapters/` for the VM cloud worker's copy of the run helper, which imports it from its own folder. The repository fallback is not an installation path. Check both hashes against the release file, run `node --test deployment-layout.test.mjs` from the repository root, and check staged imports on each target. Preserve prior versions as a matched rollback set. Do not activate a partial install or treat the layout test as proof of live checkout provenance.
@@ -150,7 +174,7 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 | `pc/patches/openclaw-browsernode-supervisor-estop.patch` | applied to `C:\Users\joshs\Tools\OpenClaw\BrowserNode\supervisor.py` (local repo `C:\Users\joshs\Tools\OpenClaw`, `git apply`) |
 
 - **What it does:** the supervisor starts the node with `--require estop-guard.cjs` (forwarded by the OpenClaw launcher to the worker). The guard wraps the `ws` WebSocket the gateway client uses. Each `node.invoke.request` frame (every exec, file, dir, browser, screen and canvas action the gateway routes to this node) first runs `node C:\Users\joshs\ai-rules\scripts\estop.mjs check --json` (the shared parser; `HERMES_ESTOP_CHECK_SCRIPT` overrides the path, `HERMES_ESTOP_PATH` the ESTOP file). Exit 0 passes the frame unchanged (no stop, released or lapsed). Exit 10 (active) or 3 (corrupt), or any other result (missing script, crash, 15 s timeout), refuses it: the gateway gets `node.invoke.result` `ok:false`, code `ESTOP_ACTIVE`, and the node host sees a renamed, ignored frame with the same `seq`. If the guard cannot attach it exits (code 78). If `estop-guard.cjs` is missing, the patched supervisor does not start the worker (`node_estop_guard_missing`). Both paths fail closed.
-- **Install (an agent may do this without asking Josh, 19 Dec 2026 rule: back up the supervisor and any existing guard first, note the one-step undo, verify, and record it in the ledger; pick a quiet moment, outside 21:00-07:00 AWST):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. Undo: restore the backed-up `supervisor.py`, remove `estop-guard.cjs`, and restart the task. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
+- **Install (an agent may do this without asking Josh, 19 Dec 2026 rule: back up the supervisor and any existing guard first, note the one-step undo, verify, and record it in the ledger; pick a quiet moment, outside 21:00-07:00 AWST per [daily-rhythm.md](docs/daily-rhythm.md)):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. Undo: restore the backed-up `supervisor.py`, remove `estop-guard.cjs`, and restart the task. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
 - **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
 - **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.
 

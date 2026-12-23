@@ -20,6 +20,7 @@ Credentials and renewals are shown as counts only.
 | Command Code CLI | - | not checked |
 | Cursor | - | not checked |
 | Dot | - | not checked |
+| Gemini CLI | - | 2026-12-23 |
 | Grok CLI | - | not checked |
 | grokbot | - | not checked |
 | hermes-cloud | - | not checked |
@@ -89,9 +90,9 @@ Credentials and renewals are shown as counts only.
 | 90-day rule reference scan and single private ai-rules PR proposal; no automatic publication | - | not checked |
 | Daily cloud census of scheduled jobs | - | not checked |
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
-| josh-edge-hub daily | - | not checked |
-| josh-edge-hub interval | - | not checked |
-| openclaw-crosswalk-relay | - | not checked |
+| openclaw-crosswalk-relay (retired: no longer on Cloudflare) | claude | 2026-12-22 |
+| josh-edge-hub worker timers | - | 2026-12-22 |
+| switchboard-test worker timers | - | 2026-12-22 |
 | Review Hermes PC link after 24 hours | - | not checked |
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |
 | Estate follow-up while Josh is away | - | not checked |
@@ -314,6 +315,7 @@ Credentials and renewals are shown as counts only.
 | Ward Flow offsite backup | - | not checked |
 | Postgres daily | - | not checked |
 | Postgres weekly | - | not checked |
+| Hourly list of server timers and cron jobs (not installed yet) | - | not checked |
 | work-bookings-retention-purge | - | not checked |
 | purge-stale-teaching-epa-magic-links | - | not checked |
 | purge-expired-rag-queries | - | not checked |
@@ -390,26 +392,27 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Clinical RAG local MCP | - | not checked |
-| Cloudflare Edge Hub (server) | - | not checked |
-| Codex local MCP hub | - | not checked |
-| Colab Headless MCP | - | not checked |
-| Hermes Cloud host | - | not checked |
-| OpenClaw Cloud host | - | not checked |
-| Outlook local MCP | - | not checked |
-| Paperclip Cloud VM | - | not checked |
-| Windows PC | - | not checked |
+| Clinical RAG local MCP | - | 2026-12-23 |
+| Cloudflare Edge Hub (server) | - | 2026-12-23 |
+| Codex local MCP hub | - | 2026-12-23 |
+| Colab Headless MCP | - | 2026-12-23 |
+| Google Cloud Run Jobs (cloud-coder) | - | 2026-12-23 |
+| Hermes Cloud host | - | 2026-12-23 |
+| OpenClaw Cloud host | - | 2026-12-23 |
+| Outlook local MCP | - | 2026-12-23 |
+| Paperclip Cloud VM | - | 2026-12-23 |
+| Windows PC | - | 2026-12-23 |
 
 ## mailboxes
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Examined Learning Outlook | hermes-cloud | 2026-12-19 |
-| Personal Gmail | hermes-cloud | 2026-12-19 |
-| Personal Outlook | hermes-cloud | 2026-12-19 |
-| Psych Explained Outlook | hermes-cloud | 2026-12-19 |
-| Stoicable mailbox | hermes-cloud | 2026-12-19 |
-| WA Health work mailbox | hermes-cloud | 2026-12-19 |
+| Examined Learning Outlook | hermes-cloud | 2026-12-23 |
+| Personal Gmail | hermes-cloud | 2026-12-23 |
+| Personal Outlook | hermes-cloud | 2026-12-23 |
+| Psych Explained Outlook | hermes-cloud | 2026-12-23 |
+| Stoicable mailbox | hermes-cloud | 2026-12-23 |
+| WA Health work mailbox | hermes-cloud | 2026-12-23 |
 
 ## projects
 

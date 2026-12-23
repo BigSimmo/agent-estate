@@ -45,7 +45,7 @@ The structured redundancy register lives in [`registry/redundancy.json`](../regi
 
 The same test file also runs a stricter recovery-copy check (JOSA-1122). A component passes only with a second copy that is proven and sits in a different failure domain (`primary_domain` and `secondary_domain`). The real register's result is printed, not enforced. No domains are declared yet, so no component passes; the domain names still need to be agreed.
 
-Current explicit `GAP`s (no second exists — 10 of 17 entries):
+Current explicit `GAP`s (no second exists — 10 of 18 entries):
 
 - `paperclip` (`service`) — no live standby Paperclip service; outage requires an offline incident note and cold rebuild from R2.
 - `edge-hub` (`service`) — no second hub off Cloudflare; outage falls back to direct provider checks and source rebuild.
@@ -58,4 +58,4 @@ Current explicit `GAP`s (no second exists — 10 of 17 entries):
 - `backup-edgehub` (`backup`) — Cloudflare-only (R2 with KV fallback in the same account); no off-Cloudflare copy or standalone restore.
 - `backup-recovery-kit` (`backup`) — W5 recovery scripts on the PC only and offline emergency card publication/access unverified.
 
-The remaining 7 entries (`hermes-cloud`, `openclaw-cloud`, `model-route-anthropic`, `model-route-openai`, `backup-hermes`, `backup-paperclip`, `backup-wardflow`) have a documented secondary, but all 7 are currently `secondary_proven: false` until failover or clean-machine restore is verified.
+Seven of the remaining 8 entries (`hermes-cloud`, `openclaw-cloud`, `model-route-anthropic`, `model-route-openai`, `backup-hermes`, `backup-paperclip`, `backup-wardflow`) have a documented secondary, but all 7 are currently `secondary_proven: false` until failover or clean-machine restore is verified. The 18th entry (`pc-to-paperclip-vm-ssh`) is `secondary_proven: true`.

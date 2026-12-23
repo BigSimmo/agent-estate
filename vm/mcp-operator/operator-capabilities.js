@@ -161,7 +161,8 @@ async function cancelTask(principal, args, api) {
             refuse("That task is waiting for a review, so it was not cancelled. Use a CLOSE-REQUEST: cancelled comment.", 403);
         return task;
     };
-    // True only for a live run that belongs to this task and no other. A run can name its task in three places.
+    // True only for a live run that belongs to this task and no other. A run can name its task in four places,
+    // the same ones the lease sidecar and the run helper read (contextSnapshot.taskId included).
     const ownsLiveRun = async (id, taskId) => {
         const run = object(await get(`/heartbeat-runs/${pathId(id)}`));
         if (run.companyId !== args.companyId)
@@ -172,7 +173,8 @@ async function cancelTask(principal, args, api) {
                 stopped.push(id);
             return false;
         }
-        const named = [run.issueId, run.nativeIssueId, object(run.contextSnapshot).issueId].filter(Boolean);
+        const snapshot = object(run.contextSnapshot ?? run.context_snapshot);
+        const named = [run.issueId, run.nativeIssueId, snapshot.issueId, snapshot.taskId].filter(Boolean);
         if (!named.length || named.some((name) => name !== taskId))
             refuse("That task is held by a run that names another task, or none, so nothing more was stopped.");
         return true;

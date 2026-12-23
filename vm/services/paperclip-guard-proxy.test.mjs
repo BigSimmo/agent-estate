@@ -561,13 +561,13 @@ async function boardFixture(t, options = {}) {
   const payloads = [];
   const upstream = createServer(async (req, res) => {
     const cookie = req.headers.cookie;
-    if (req.url === '/api/me' && ['josh', 'other'].includes(cookie)) {
-      return res.end(JSON.stringify({ actorType: 'user', userId: cookie }));
+    if (req.url === '/api/auth/get-session' && ['josh', 'other'].includes(cookie)) {
+      return res.end(JSON.stringify({ user: { id: cookie } }));
     }
     if (req.url === '/api/auth/get-session' && ['josh-fallback', 'other-fallback'].includes(cookie)) {
       return res.end(JSON.stringify({ user: { id: cookie.split('-')[0] } }));
     }
-    if (['/api/me', '/api/auth/get-session', '/api/agents/me'].includes(req.url)) return res.writeHead(401).end('{}');
+    if (['/api/auth/get-session', '/api/agents/me'].includes(req.url)) return res.writeHead(401).end('{}');
     if (req.method !== 'GET') {
       writes.push(req.url);
       const chunks = [];
@@ -626,8 +626,8 @@ async function authHarness(t, serverOptions = {}) {
       seen.push({ method: req.method, url: req.url, headers: req.headers });
       return res.end('{}');
     }
-    if (req.url === '/api/me' && req.headers.cookie) {
-      return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+    if (req.url === '/api/auth/get-session' && req.headers.cookie) {
+      return res.end(JSON.stringify({ user: { id: req.headers.cookie } }));
     }
     res.writeHead(404).end('{}');
   });
@@ -707,7 +707,7 @@ test('ESTOP freezes every write including board, reads stay open, and there is n
   // JOSA-1037 hardening: board writes are frozen too; only the root-only VM command clears the marker.
   assert.equal((await call({ cookie: 'owner-1' })).status, 423);
   assert.equal((await call({ authorization: `Bearer ${'b'.repeat(32)}` })).status, 423);
-  assert.equal((await call({ cookie: 'owner-1' }, 'GET', '/api/me')).status, 200);
+  assert.equal((await call({ cookie: 'owner-1' }, 'GET', '/api/auth/get-session')).status, 200);
 });
 
 test('vendored patient filter is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', {
@@ -825,8 +825,8 @@ test('board MCP paperclip_update_task to in_progress assigns the signed-in user 
   };
   const writes = [];
   const upstream = createServer(async (req, res) => {
-    if (req.url === '/api/me' && req.headers.cookie === 'josh') {
-      return res.end(JSON.stringify({ actorType: 'user', userId: 'josh-user' }));
+    if (req.url === '/api/auth/get-session' && req.headers.cookie === 'josh') {
+      return res.end(JSON.stringify({ user: { id: 'josh-user' } }));
     }
     if (req.method === 'GET' && req.url === `/api/issues/${issue.id}`) {
       return res.end(JSON.stringify(issue));
@@ -968,8 +968,8 @@ test('device sign-in and password change reach Paperclip with only their own fie
         return res.writeHead(200, { 'content-type': 'application/json' }).end('{"id":"agent-made-up"}');
       }
       // A bearer token that Paperclip resolves to the board user (for example a board API key).
-      if (req.url === '/api/me' && req.headers.authorization === 'Bearer board-token-made-up') {
-        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"role":"board","userId":"user-made-up"}');
+      if (req.url === '/api/auth/get-session' && req.headers.authorization === 'Bearer board-token-made-up') {
+        return res.writeHead(200, { 'content-type': 'application/json' }).end('{"user":{"id":"user-made-up"}}');
       }
       return res.writeHead(401).end('{}');
     }
@@ -1115,8 +1115,8 @@ test('only the configured owner web session can close without proof, and open ch
       for await (const chunk of req) chunks.push(chunk);
       writes.push({ method: req.method, path: url.pathname });
       body = issue;
-    } else if (url.pathname === '/api/me' && req.headers.cookie === 'session=other-user') {
-      body = { actorType: 'user', userId: 'other-user' };
+    } else if (url.pathname === '/api/auth/get-session' && req.headers.cookie === 'session=other-user') {
+      body = { user: { id: 'other-user' } };
     } else if (url.pathname === '/api/auth/get-session' && req.headers.cookie === 'session=owner') {
       body = { user: { id: 'owner' } };
     } else if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-key') {
@@ -1511,7 +1511,7 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333333', name: 'hermes-cloud' }));
     }
-    if (req.method === 'GET' && (url.pathname === '/api/me' || url.pathname === '/api/auth/get-session')) {
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') {
       res.writeHead(401, { 'content-type': 'application/json' });
       return res.end('{}');
     }
@@ -1637,8 +1637,8 @@ async function item8BoardHarness(t, boardUserId) {
   const forwarded = [];
   const upstream = createServer(async (req, res) => {
     if (req.method === 'GET') {
-      if (req.url === '/api/me' && req.headers.cookie) {
-        return res.end(JSON.stringify({ actorType: 'user', userId: req.headers.cookie }));
+      if (req.url === '/api/auth/get-session' && req.headers.cookie) {
+        return res.end(JSON.stringify({ user: { id: req.headers.cookie } }));
       }
       return res.writeHead(401).end('{}');
     }
@@ -1656,3 +1656,440 @@ async function item8BoardHarness(t, boardUserId) {
   t.after(() => { proxy.close(); upstream.close(); });
   return { base: `http://127.0.0.1:${proxy.address().port}`, forwarded };
 }
+
+test('all 403/422 refusal paths emit safe structured console.warn without leaking secrets, cookies, headers or PHI', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const issue = { id: 'issue-1', companyId: 'company-1', status: 'in_progress', assigneeAgentId: 'agent-1' };
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
+      return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-1') return res.end(JSON.stringify(issue));
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-1/comments') return res.end('[]');
+    if (req.method === 'GET' && url.pathname === '/api/companies/company-1/issues') return res.end('[]');
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    automationKey: 'auto-key-secret-value-1234567890',
+    boardKey: 'board-key-secret-value-1234567890',
+    boardUserId: 'owner-1',
+    uploads: false,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const lastWarnJson = () => {
+    const line = String(warn.mock.calls.at(-1)?.arguments?.[0] || '');
+    assert.match(line, /^\[paperclip-guard-proxy\] refused \{/);
+    return JSON.parse(line.slice('[paperclip-guard-proxy] refused '.length));
+  };
+  const send = (path, method, body, headers = {}) => fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const secretTok = 'sk-proj-NeverLogSecretToken0123456789';
+  const authTok = 'agent-tok-secret-value';
+  const cookieVal = 'session=NeverLogCookieVal';
+  const querySecret = 'NeverLogQuerySecret';
+  const patientName = 'Jane Citizen';
+  const patientUmrn = 'A9876543';
+
+  // 1. Forged webhook identity (403)
+  assert.equal((await send(`/api/issues?token=${querySecret}`, 'POST', { note: 'hi' }, {
+    'x-paperclip-actor-role': 'github-webhook',
+    authorization: `Bearer ${authTok}`,
+    cookie: cookieVal,
+    'user-agent': 'probe-agent/1.0 Bearer NeverLogUaSecret',
+  })).status, 403);
+  let meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.path, '/api/issues');
+  assert.equal(meta.error, 'forged_webhook_identity');
+  assert.equal(meta.actorRole, 'agent');
+  assert.equal(meta.actorId, 'hermes-cloud');
+  assert.equal(meta.client, 'probe-agent/1.0 [redacted]');
+
+  // 2. Non-board restricted REST route (403)
+  assert.equal((await send(`/api/board-api-keys?api_key=${querySecret}`, 'GET', undefined, {
+    authorization: `Bearer ${authTok}`,
+    cookie: cookieVal,
+  })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.method, 'GET');
+  assert.equal(meta.path, '/api/board-api-keys');
+  assert.equal(meta.error, 'forbidden_non_board_route');
+
+  // 3. Automation scope refusal (403)
+  assert.equal((await send('/api/issues/issue-1/comments', 'POST', { body: 'hi' }, {
+    authorization: 'Bearer auto-key-secret-value-1234567890',
+  })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.error, 'forbidden_automation_scope');
+  assert.equal(meta.actorRole, 'paperclip-automation');
+
+  // 4. MCP paperclipApiRequest restricted non-board route (403)
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'GET', path: `/api/board-api-keys?x=${querySecret}` } },
+  }, { authorization: `Bearer ${authTok}` })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.error, 'forbidden_non_board_route');
+  assert.equal(meta.tool, 'paperclipApiRequest');
+  assert.equal(meta.subPath, '/api/board-api-keys');
+
+  // 5. MCP paperclipApiRequest automation scope (403)
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'DELETE', path: '/api/companies/c/agents/a' } },
+  }, { authorization: 'Bearer auto-key-secret-value-1234567890' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.error, 'forbidden_automation_scope');
+
+  // 6. MCP secret_blocked (422)
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclip_add_comment', arguments: { body: `api_key=${secretTok}` } },
+  }, { authorization: `Bearer ${authTok}` })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'secret_blocked');
+  assert.equal(meta.tool, 'paperclip_add_comment');
+
+  // 7. MCP phi_blocked (422)
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclip_add_comment', arguments: { body: `Patient: ${patientName}, UMRN: ${patientUmrn}` } },
+  })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.outcome, 'hidden_unverified_caller');
+
+  // 8. REST secret_blocked (422) and path-embedded secret redaction
+  assert.equal((await send(`/api/issues/${secretTok}`, 'POST', { description: `key=${secretTok}` })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'secret_blocked');
+  assert.equal(meta.path, '/api/issues/[redacted]');
+
+  // 9. REST phi_blocked (422)
+  assert.equal((await send('/api/issues', 'POST', { description: `Patient: ${patientName}, UMRN: ${patientUmrn}` })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.outcome, 'hidden_unverified_caller');
+
+  // 10. REST inspectIssueMutation refusal (422 missing_issue_wide_proof)
+  assert.equal((await send('/api/issues/issue-1', 'PATCH', { status: 'done' }, {
+    authorization: `Bearer ${authTok}`,
+  })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'missing_issue_wide_proof');
+  assert.equal(meta.path, '/api/issues/issue-1');
+
+  // 11. Blocked upload (422 attachment_upload_blocked)
+  assert.equal((await fetch(`${base}/api/issues/issue-1/attachments?x=${querySecret}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/pdf', authorization: `Bearer ${authTok}` },
+    body: Buffer.from('%PDF-1.4'),
+  })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.status, 422);
+  assert.equal(meta.error, 'attachment_upload_blocked');
+
+  // 12. Upgrade refusal (403)
+  await new Promise((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1', port: proxy.address().port, path: `/other?q=${querySecret}`, method: 'GET',
+      headers: { connection: 'Upgrade', upgrade: 'websocket', authorization: `Bearer ${authTok}` },
+    }, (res) => { res.resume(); assert.equal(res.statusCode, 403); resolve(); });
+    req.on('error', reject);
+    req.end();
+  });
+  meta = lastWarnJson();
+  assert.equal(meta.status, 403);
+  assert.equal(meta.error, 'forbidden_upgrade_route');
+
+  // Ensure NONE of the emitted warnings leaked any secret, token, cookie, query secret, or PHI.
+  assert.ok(warn.mock.calls.length >= 12);
+  const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
+  for (const forbidden of [
+    secretTok, authTok, cookieVal, querySecret, 'NeverLogUaSecret',
+    'auto-key-secret-value-1234567890', 'board-key-secret-value-1234567890',
+    patientName, patientUmrn,
+  ]) {
+    assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
+  }
+});
+
+test('refusal logs drop caller-controlled path, sub-path, tool, method and user-agent text that holds patient details', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
+      return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+    }
+    if (url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    automationKey: 'auto-key-secret-value-1234567890',
+    boardKey: 'board-key-secret-value-1234567890',
+    boardUserId: 'owner-1',
+    uploads: false,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const lastWarnJson = () => {
+    const line = String(warn.mock.calls.at(-1)?.arguments?.[0] || '');
+    assert.match(line, /^\[paperclip-guard-proxy\] refused \{/);
+    return JSON.parse(line.slice('[paperclip-guard-proxy] refused '.length));
+  };
+  const send = (path, method, body, headers = {}) => fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const agent = { authorization: 'Bearer agent-tok-secret-value' };
+  const phiBody = 'Patient: Jane Citizen, UMRN: A9876543';
+
+  // REST path carrying a name and UMRN.
+  assert.equal((await send('/api/issues/Jane-Citizen-UMRN-A9876543', 'POST', { description: phiBody })).status, 422);
+  let meta = lastWarnJson();
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.path, '[redacted]');
+
+  // MCP sub-path (percent-encoded) and a free-text sub-method from the request body.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'Jane Citizen', path: '/api/board-api-keys/Jane Citizen UMRN A9876543' } },
+  }, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.error, 'forbidden_non_board_route');
+  assert.equal(meta.tool, 'paperclipApiRequest');
+  assert.equal(meta.subMethod, '[redacted]');
+  assert.equal(meta.subPath, '[redacted]');
+
+  // Free-text tool name from the request body.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'Jane Citizen A9876543', arguments: { body: phiBody } },
+  })).status, 422);
+  meta = lastWarnJson();
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.tool, '[redacted]');
+
+  // User-agent carrying a name and UMRN.
+  assert.equal((await send('/api/board-api-keys', 'GET', undefined, { ...agent, 'user-agent': 'Jane Citizen A9876543' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/api/board-api-keys');
+  assert.equal(meta.client, '[redacted]');
+
+  // Ordinary ids and tool names still show, so the log stays useful.
+  assert.equal((await send('/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc', 'GET', undefined, {
+    ...agent, 'user-agent': 'node',
+  })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc');
+  assert.equal(meta.client, 'node');
+
+  const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
+  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'agent-tok-secret-value']) {
+    assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
+  }
+});
+
+test('refusal logs catch a name and UMRN split across fields, double-encoded, or cut by the length limit', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
+      return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+    }
+    if (url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    automationKey: 'auto-key-secret-value-1234567890',
+    boardKey: 'board-key-secret-value-1234567890',
+    boardUserId: 'owner-1',
+    uploads: false,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const lastWarnJson = () => {
+    const line = String(warn.mock.calls.at(-1)?.arguments?.[0] || '');
+    assert.match(line, /^\[paperclip-guard-proxy\] refused \{/);
+    return JSON.parse(line.slice('[paperclip-guard-proxy] refused '.length));
+  };
+  const send = (path, method, body, headers = {}) => fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const agent = { authorization: 'Bearer agent-tok-secret-value' };
+
+  // Name in the path, UMRN in the user-agent: each passes alone, together they pair up in the one log line.
+  assert.equal((await send('/api/board-api-keys/Jane-Citizen', 'GET', undefined, {
+    ...agent, 'user-agent': 'UMRN A9876543',
+  })).status, 403);
+  let meta = lastWarnJson();
+  assert.equal(meta.error, 'forbidden_non_board_route');
+  assert.equal(meta.path, '[redacted]');
+  assert.equal(meta.client, '[redacted]');
+
+  // Name in the MCP sub-path, UMRN in the sub-method.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'UMRN-A9876543', path: '/api/board-api-keys/Jane-Citizen' } },
+  }, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.tool, '[redacted]');
+  assert.equal(meta.subMethod, '[redacted]');
+  assert.equal(meta.subPath, '[redacted]');
+
+  // Double percent-encoding.
+  assert.equal((await send('/api/board-api-keys/Jane%2520Citizen%2520UMRN%2520A9876543', 'GET', undefined, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '[redacted]');
+
+  // The pair straddles the 200-character cut, so the kept part would hold the name and half the number.
+  assert.equal((await send(`/api/board-api-keys/${'a'.repeat(162)}/Jane-Citizen-UMRN-A9876543`, 'GET', undefined, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '[redacted]');
+
+  // Ordinary text in several fields together still shows.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'get', path: '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc' } },
+  }, { ...agent, 'user-agent': 'claude-code/2.1.3 (external, cli)' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/mcp');
+  assert.equal(meta.tool, 'paperclipApiRequest');
+  assert.equal(meta.subMethod, 'GET');
+  assert.equal(meta.subPath, '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc');
+  assert.equal(meta.client, 'claude-code/2.1.3 (external, cli)');
+
+  const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
+  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'A987', 'agent-tok-secret-value']) {
+    assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
+  }
+});
+
+test('identity resolution never probes /api/me and preserves cookie, OAuth bearer, agent key, and cache semantics', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstreamCalls = [];
+  const forwardedBodies = [];
+  const upstream = createServer(async (req, res) => {
+    upstreamCalls.push({ method: req.method, path: req.url });
+    if (req.url === '/api/me') return res.writeHead(404).end('{"error":"should_not_be_called"}');
+    if (req.method === 'GET' && req.url === '/api/auth/get-session') {
+      if (req.headers.cookie === 'session=owner-cookie') {
+        return res.end(JSON.stringify({ user: { id: 'owner-1' } }));
+      }
+      if (req.headers.authorization === 'Bearer oauth-board-tok') {
+        return res.end(JSON.stringify({ session: { userId: 'owner-1' } }));
+      }
+      return res.writeHead(401).end('{}');
+    }
+    if (req.method === 'GET' && req.url === '/api/agents/me') {
+      if (req.headers.authorization === 'Bearer agent-tok-1') {
+        return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+      }
+      return res.writeHead(401).end('{}');
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    forwardedBodies.push({ url: req.url, body: Buffer.concat(chunks).toString('utf8') });
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    boardUserId: 'owner-1',
+    boardKey: 'b'.repeat(32),
+    automationKey: 'a'.repeat(32),
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+
+  // 1. Board cookie resolves with webSession=true (password-change door lets password pass unmasked).
+  const changeBody = { ['currentPass' + 'word']: 'patient: Jane Citizen. UMRN: A1234567', ['newPass' + 'word']: 'Made-Up-Pass-12345' };
+  assert.equal((await fetch(`${base}/api/board-api-keys`, { headers: { cookie: 'session=owner-cookie' } })).status, 200);
+  const cookieCountAfterFirst = upstreamCalls.filter((c) => c.path === '/api/auth/get-session').length;
+  assert.equal(cookieCountAfterFirst, 1);
+  // Second request hits meCache instead of re-probing /api/auth/get-session.
+  assert.equal((await fetch(`${base}/api/board-api-keys`, { headers: { cookie: 'session=owner-cookie' } })).status, 200);
+  assert.equal(upstreamCalls.filter((c) => c.path === '/api/auth/get-session').length, 1);
+  // Password-change bypasses cache (fresh=true) and passes because webSession=true.
+  forwardedBodies.length = 0;
+  assert.equal((await fetch(`${base}/api/auth/change-password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: 'session=owner-cookie' },
+    body: JSON.stringify(changeBody),
+  })).status, 200);
+  assert.deepEqual(JSON.parse(forwardedBodies[0].body), changeBody);
+
+  // 2. OAuth bearer resolving via session.userId gets board access, NOT webSession=true.
+  assert.equal((await fetch(`${base}/api/board-api-keys`, { headers: { authorization: 'Bearer oauth-board-tok' } })).status, 200);
+  forwardedBodies.length = 0;
+  assert.equal((await fetch(`${base}/api/auth/change-password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer oauth-board-tok' },
+    body: JSON.stringify(changeBody),
+  })).status, 200);
+  assert.ok(!forwardedBodies[0].body.includes('A1234567'), 'OAuth bearer must NOT get webSession bypass');
+
+  // 3. Agent bearer resolves via /api/agents/me and caches.
+  const callsBeforeAgent = upstreamCalls.filter((c) => c.path === '/api/agents/me').length;
+  const r1 = await fetch(`${base}/api/issues`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok-1' },
+    body: JSON.stringify({ description: 'Patient: Jane Citizen. UMRN: A1234567' }),
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get('x-paperclip-patient-masked'), '1');
+  const r2 = await fetch(`${base}/api/issues`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok-1' },
+    body: JSON.stringify({ description: 'clean note' }),
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(upstreamCalls.filter((c) => c.path === '/api/agents/me').length, callsBeforeAgent + 1);
+
+  // 4. Zero /api/me probes happened anywhere.
+  assert.equal(upstreamCalls.filter((c) => c.path === '/api/me').length, 0);
+});

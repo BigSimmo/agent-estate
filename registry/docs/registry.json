@@ -4,6 +4,7 @@
  "owner": "claude-duet",
  "purpose": "The inventory of agents, connections, keys, renewals and docs, and its views.",
  "maxAgeDays": 30,
+ "checkedOn": "2026-12-23",
  "docs": [
   {
    "repo": "agent-estate",

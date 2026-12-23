@@ -1,14 +1,23 @@
 {
   "generatedAt": "2026-12-23",
   "counts": {
-    "total": 623,
+    "total": 626,
     "expiring30": 9,
     "expiring14": 3,
     "expired": 0,
-    "retired": 2,
-    "stale": 576
+    "retired": 1,
+    "stale": 565
   },
   "items": [
+    {
+      "id": "automations:cloudflare-c02b6c85bc7057ef",
+      "kind": "automations",
+      "owner": "claude",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-22",
+      "stale": false
+    },
     {
       "id": "automations:codex-agent-instructions-paperclip-reconciliation",
       "kind": "automations",
@@ -519,7 +528,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -528,7 +537,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -537,7 +546,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -546,7 +555,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -555,7 +564,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -564,7 +573,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
