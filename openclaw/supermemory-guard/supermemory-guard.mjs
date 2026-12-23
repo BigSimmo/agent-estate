@@ -16,7 +16,8 @@
 //     with nested JSON opened up;
 //   - if the filter is missing, broken, on its built-in fallback patterns, or too old to pass the self-test, no text is
 //     sent;
-//   - automatic saving is on only when the filter passed its self-test AND autosave.json here says {"autoCapture": true};
+//   - automatic saving is on only when the filter passed its self-test AND memory_auto_capture is on (the shared switch
+//     file; with none, autosave.json here when it says true or false, else the shared default, on);
 //     `apply.mjs remove` turns autosave.json off as well;
 //   - the plugin's own `baseUrl` setting in the OpenClaw config is DEAD_URL, an address where nothing listens. Only this
 //     guard swaps in the real one, and only with a working filter. An update that drops the block therefore sends
@@ -26,10 +27,71 @@
 //
 // Loaded with require(), so no top-level await in this file.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const DEFAULT_OPENCLAW_SWITCHES_PATH = '/data/.openclaw/filter-switches.json';
+const _switchesCache = new Map();
+const _STAT_REFRESH_MS = 250;
+const _SWITCH_DEFAULTS = {
+  memory_auto_capture: true,
+  memory_patient_filter: true,
+};
+
+function _resolveSwitchesPath() {
+  const envPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  return (typeof envPath === 'string' && envPath.trim()) ? envPath.trim() : DEFAULT_OPENCLAW_SWITCHES_PATH;
+}
+
+function _loadOptionalSwitchesHelper() {
+  try {
+    const candidate = path.join(path.dirname(fileURLToPath(import.meta.url)), 'filter-switches.mjs');
+    if (existsSync(candidate)) {
+      return createRequire(import.meta.url)(candidate);
+    }
+  } catch { /* fall back to inline reader */ }
+  return null;
+}
+const _switchesHelper = _loadOptionalSwitchesHelper();
+
+function _readSwitchState() {
+  const filePath = _resolveSwitchesPath();
+  if (_switchesHelper) {
+    return {
+      exists: _switchesHelper.hasSwitchesFile(DEFAULT_OPENCLAW_SWITCHES_PATH),
+      values: _switchesHelper.readSwitches(DEFAULT_OPENCLAW_SWITCHES_PATH),
+    };
+  }
+  const now = Date.now();
+  const cached = _switchesCache.get(filePath);
+  if (cached && now - cached.checkedAt < _STAT_REFRESH_MS) return cached.state;
+  let stat;
+  try { stat = statSync(filePath); } catch {
+    const state = { exists: false, values: _SWITCH_DEFAULTS };
+    _switchesCache.set(filePath, { checkedAt: now, sig: null, state });
+    return state;
+  }
+  const sig = `${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+  if (cached && cached.sig === sig) { cached.checkedAt = now; return cached.state; }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    const values = { ..._SWITCH_DEFAULTS };
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const k of Object.keys(_SWITCH_DEFAULTS)) {
+        if (typeof parsed[k] === 'boolean') values[k] = parsed[k];
+      }
+    }
+    const state = { exists: true, values };
+    _switchesCache.set(filePath, { checkedAt: now, sig, state });
+    return state;
+  } catch {
+    const state = { exists: true, values: _SWITCH_DEFAULTS };
+    _switchesCache.set(filePath, { checkedAt: now, sig: null, state });
+    return state;
+  }
+}
 
 export const VERSION = 3;
 export const DEAD_URL = 'http://127.0.0.1:9';
@@ -85,7 +147,8 @@ function mapped(value, change, texts, keys, depth = 0, label = '') {
 }
 
 /** True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened. */
-export function flagged(value, stopped) {
+// `extra` adds this guard's own hospital number and work mail checks (part of the patient filter).
+export function flagged(value, stopped, { extra = true } = {}) {
   const seen = new Set();
   for (const change of [(text) => text, visible, opened]) {
     const texts = [];
@@ -95,7 +158,7 @@ export function flagged(value, stopped) {
     if (seen.has(same)) continue;
     seen.add(same);
     if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
-    if (texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
+    if (extra && texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
   }
   return false;
 }
@@ -132,8 +195,17 @@ export function loadCheck(folder = HERE) {
       const result = check(value);
       return !(result?.blocked === false && !result.degraded);
     };
-    const blocked = (value) => {
-      try { return flagged(value, stopped); } catch { return true; }
+    // memory_patient_filter off: only the patient rule is lifted. Secrets (outbound_secret_filter, a hard line) and the
+    // rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text.
+    const coreStopped = (value) => {
+      const result = check(value);
+      if (!result || typeof result !== 'object' || result.degraded) return true;
+      if (result.blocked === false) return false;
+      const reasons = result.reasons;
+      return !Array.isArray(reasons) || reasons.length === 0 || Boolean(filter.hasCoreNonPatientReason(reasons));
+    };
+    const blocked = (value, { patient = true } = {}) => {
+      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false }); } catch { return true; }
     };
     return { blocked, reason: '' };
   } catch {
@@ -143,6 +215,27 @@ export function loadCheck(folder = HERE) {
 
 export function autosaveOn(folder = HERE) {
   try { return JSON.parse(readFileSync(path.join(folder, 'autosave.json'), 'utf8'))?.autoCapture === true; } catch { return false; }
+}
+
+// autosave.json's own answer: true or false when it says so, null when it is missing or unreadable.
+function autosaveSetting(folder = HERE) {
+  try {
+    const value = JSON.parse(readFileSync(path.join(folder, 'autosave.json'), 'utf8'))?.autoCapture;
+    return typeof value === 'boolean' ? value : null;
+  } catch { return null; }
+}
+
+// The switch file decides. Without one, an explicit autosave.json still counts; with neither, the shared default
+// (memory_auto_capture on, Josh #31, 23 Dec 2026) applies, as the spec says for a missing switch file.
+function autoCaptureEnabled(folder = HERE) {
+  const { exists, values } = _readSwitchState();
+  if (exists) return Boolean(values.memory_auto_capture);
+  return autosaveSetting(folder) ?? _SWITCH_DEFAULTS.memory_auto_capture;
+}
+
+function patientFilterEnabled() {
+  const { exists, values } = _readSwitchState();
+  return exists ? Boolean(values.memory_patient_filter) : true;
 }
 
 const textOf = (message) => {
@@ -241,8 +334,14 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   const { blocked, reason } = loadCheck(folder);
   if (!blocked) warn(`supermemory guard: ${reason}; nothing will be sent and automatic saving is off`);
   const builtWith = new WeakMap(); // client -> the address it was built with
+  // The filter must work whatever memory_patient_filter says: with it off the secret check still runs.
   const closed = (client) => (!blocked ? reason : builtWith.get(client) === REAL_URL ? '' : 'the client was not built with the Supermemory address');
-  const refuse = (client, args) => closed(client) || (blocked(args) ? 'the patient filter stopped this text' : '');
+  const refuse = (client, args) => {
+    const why = closed(client);
+    if (why) return why;
+    if (patientFilterEnabled()) return blocked(args) ? 'the patient filter stopped this text' : '';
+    return blocked(args, { patient: false }) ? 'the secret filter stopped this text' : '';
+  };
   const { addMemory, search, getProfile } = proto;
   // Everything else the client can do. Its own debug log would hold the text, so this runs first.
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -302,7 +401,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   };
   const mayCapture = (messages, ctx) => {
     if (usedPatientTool(messages)) marks.add(chatOf(ctx));
-    return marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
+    return autoCaptureEnabled(folder) && marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
   };
 
   return {
@@ -324,7 +423,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
       const open = Boolean(blocked) && armed;
       // The real address goes in before parsing, so the plugin picks its API version from it and not from the dead one.
       const cfg = parseConfig(open ? { ...raw, baseUrl: REAL_URL } : raw, ...rest);
-      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autosaveOn(folder), debug: false };
+      return { ...cfg, baseUrl: open ? REAL_URL : DEAD_URL, autoCapture: open && marks.works() && autoCaptureEnabled(folder), debug: false };
     },
     buildCaptureHandler: (...args) => {
       const handler = buildCaptureHandler(...args);

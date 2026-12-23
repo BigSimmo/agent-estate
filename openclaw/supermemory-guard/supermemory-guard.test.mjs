@@ -173,12 +173,30 @@ test('a missing, broken or useless filter sends nothing and keeps saving off', a
   }
 });
 
-test('saving stays off without the guard switch', async (t) => {
-  for (const autosave of [undefined, {}, { autoCapture: false }, { autoCapture: 'true' }]) {
+test('saving follows the shared default unless the guard switch says off', async (t) => {
+  // No filter-switches.json: a missing or unreadable autosave.json means the shared default, memory_auto_capture on
+  // (Josh #31, 23 Dec 2026). An explicit off still counts.
+  for (const [autosave, want] of [[undefined, true], [{}, true], [{ autoCapture: 'true' }, true], [{ autoCapture: false }, false]]) {
     const paths = setUp({ autosave: autosave ?? {} });
     if (autosave === undefined) unlinkSync(path.join(paths.guard, 'autosave.json'));
-    assert.equal((await load(paths, t)).cfg.autoCapture, false);
+    assert.equal((await load(paths, t)).cfg.autoCapture, want, JSON.stringify(autosave));
   }
+});
+
+test('the inline switch reader (no filter-switches.mjs beside the guard) uses the shared defaults', async (t) => {
+  const prev = process.env.JOSH_FILTER_SWITCHES_PATH;
+  t.after(() => {
+    if (prev === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = prev;
+  });
+  const paths = setUp({ autosave: { autoCapture: false } });
+  const file = path.join(paths.base, 'filter-switches.json');
+  process.env.JOSH_FILTER_SWITCHES_PATH = file;
+  writeFileSync(file, '{not json');
+  assert.equal((await load(paths, t, undefined, '?malformed')).cfg.autoCapture, true, 'a malformed switch file means the defaults');
+  writeFileSync(file, JSON.stringify({ memory_auto_capture: false }));
+  const p = await load(setUp(), t, undefined, '?off');
+  assert.equal(p.cfg.autoCapture, false, 'the switch file wins over autosave.json');
 });
 
 test('a missing guard file or an unknown plugin shape stops the plugin from loading', async (t) => {

@@ -1422,6 +1422,56 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await meta(img, imgType)).status, 422);
 });
 
+test('G32 switch: paperclip_upload_scan off (Josh #12, the default) skips the scan only for a verified own agent', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const received = [];
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.method === 'POST') received.push(Buffer.concat(chunks));
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/agents/me') {
+      if (req.headers.authorization === 'Bearer own-key') return res.end('{"id":"11111111-1111-4111-8111-111111111111","slug":"hermes-cloud"}');
+      if (req.headers.authorization === 'Bearer other-key') return res.end('{"id":"22222222-2222-4222-8222-222222222222","slug":"external-unlisted-bot"}');
+      res.statusCode = 401;
+      return res.end('{}');
+    }
+    if (req.method === 'GET') res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  t.mock.method(console, 'warn', () => {});
+  const dir = mkdtempSync(join(tmpdir(), 'pc-upload-switch-'));
+  const prev = process.env.JOSH_FILTER_SWITCHES_PATH;
+  process.env.JOSH_FILTER_SWITCHES_PATH = join(dir, 'filter-switches.json');
+  t.after(() => {
+    if (prev === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = prev;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const send = (key) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/issue/attachments`, {
+    method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'text/plain; charset=utf-8' },
+    body: Buffer.from('Patient: Test Person, UMRN: Z9999999. Follow up plan unchanged.'),
+  });
+  // No switch file: the shared defaults, so the own agent's upload goes through unscanned.
+  const own = await send('own-key');
+  assert.equal(own.status, 200);
+  assert.equal(own.headers.get('x-paperclip-upload-scanned'), 'disabled');
+  // Any other caller is still scanned and refused.
+  assert.equal((await send('other-key')).status, 422);
+  // Switched on live: the own agent is scanned again.
+  writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_upload_scan: true }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await send('own-key')).status, 422);
+  assert.equal(received.length, 1, 'only the own agent upload with the switch off reached upstream');
+});
+
 test('G32: PDF text extractor decodes UTF-16BE strings and #xx filter names (kept for a later coverage check)', async () => {
   const { extractPdfText } = await import('./paperclip-upload-scan.mjs');
   const { deflateSync } = await import('node:zlib');
@@ -1542,10 +1592,13 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
     assert.equal((await rMcp.json()).outcome, 'hidden_unverified_caller');
   }
 
-  // 4. Secret and Medicare stay blocked even for verified allowlisted own-agent.
+  // 4. Secret and Medicare stay blocked even for verified allowlisted own-agent. With paperclip_secret_filter off (Josh
+  // #12, the default) the Paperclip secret scanner skips own agents, and the shared core filter refuses the key instead.
   const secretRes = await send('/api/issues', { description: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' }, { authorization: 'Bearer own-agent-tok' });
   assert.equal(secretRes.status, 422);
-  assert.equal((await secretRes.json()).error, 'secret_blocked');
+  const secretJson = await secretRes.json();
+  assert.equal(secretJson.error, 'phi_blocked');
+  assert.equal(secretJson.outcome, 'blocked_core');
   const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
   assert.equal(medRes.status, 422);
   assert.equal((await medRes.json()).error, 'phi_blocked');
@@ -1706,14 +1759,16 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   assert.equal(meta.status, 403);
   assert.equal(meta.error, 'forbidden_automation_scope');
 
-  // 6. MCP secret_blocked (422)
+  // 6. MCP secret refused (422). The caller is a verified own agent, so with paperclip_secret_filter off (Josh #12, the
+  // default) the shared core filter refuses the key instead of the Paperclip secret scanner.
   assert.equal((await send('/mcp', 'POST', {
     method: 'tools/call',
     params: { name: 'paperclip_add_comment', arguments: { body: `api_key=${secretTok}` } },
   }, { authorization: `Bearer ${authTok}` })).status, 422);
   meta = lastWarnJson();
   assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'secret_blocked');
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.outcome, 'blocked_core');
   assert.equal(meta.tool, 'paperclip_add_comment');
 
   // 7. MCP phi_blocked (422)

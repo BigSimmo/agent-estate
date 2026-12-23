@@ -19,7 +19,8 @@
   nothing anywhere. Only this guard swaps in the real address, and only when the filter works and the dead one is there.
   A client pointed at any other address is refused;
 - automatic saving and the mirroring of memory notes are on only when the filter passed its self-test AND
-  autosave.json in this folder says {"autoCapture": true}. `apply.py remove` turns autosave.json off as well.
+  memory_auto_capture is on (the shared switch file; with none, autosave.json here when it says true or false, else the
+  shared default, on). `apply.py remove` turns autosave.json off as well.
 
 Nothing here logs or raises with any of the text it checked.
 """
@@ -38,9 +39,52 @@ import unicodedata
 
 VERSION = 3
 SWITCH_FILE = "autosave.json"
+DEFAULT_HERMES_SWITCHES_PATH = Path("/opt/data/filter-switches.json")
 DEAD_URL = "http://127.0.0.1:9"  # kept as base_url in the plugin's config; apply.py holds the same value
 REAL_URL = "https://api.supermemory.ai"  # the only address the guard lets anything go to
 logger = logging.getLogger(__name__)
+
+
+def _load_switches_module():
+    candidate = Path(__file__).with_name("filter_switches.py")
+    if not candidate.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("supermemory_guard_filter_switches", candidate)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+_SWITCHES = _load_switches_module()
+
+
+def _autosave_setting(folder: Path) -> bool | None:
+    """autosave.json's own answer: True or False when it says so, None when it is missing or unreadable."""
+    try:
+        value = json.loads((folder / SWITCH_FILE).read_text(encoding="utf-8")).get("autoCapture")
+    except Exception:
+        return None
+    return value if isinstance(value, bool) else None
+
+
+def _auto_capture_enabled(folder: Path) -> bool:
+    # The switch file decides. Without one, an explicit autosave.json still counts; with neither, the shared default
+    # (memory_auto_capture on, Josh #31, 23 Dec 2026) applies, as the spec says for a missing switch file.
+    if _SWITCHES is not None and _SWITCHES.has_switches_file(DEFAULT_HERMES_SWITCHES_PATH):
+        return _SWITCHES.is_filter_enabled("memory_auto_capture", DEFAULT_HERMES_SWITCHES_PATH)
+    setting = _autosave_setting(folder)
+    return True if setting is None else setting
+
+
+def _patient_filter_enabled() -> bool:
+    if _SWITCHES is not None and _SWITCHES.has_switches_file(DEFAULT_HERMES_SWITCHES_PATH):
+        return _SWITCHES.is_filter_enabled("memory_patient_filter", DEFAULT_HERMES_SWITCHES_PATH)
+    return True
 
 _WRITES = ("add_memory", "write_document")
 # Everything the provider sends without being asked: session saves, mirrored notes and their retries.
@@ -116,8 +160,10 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
     return text
 
 
-def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
-    """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened."""
+def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True) -> bool:
+    """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened.
+
+    `extra` adds this guard's own hospital number and work mail checks (part of the patient filter)."""
     seen: list[Any] = []
     for change in (str, _visible, _opened):
         texts: list[str] = []
@@ -125,7 +171,7 @@ def flagged(value: Any, blocked: Callable[[Any], bool]) -> bool:
         if (view, texts) in seen:
             continue
         seen.append((view, texts))
-        if blocked(view) or any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts):
+        if blocked(view) or (extra and any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts)):
             return True
         if any(blocked(key) for key in _keys(view)):
             return True
@@ -184,9 +230,20 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         result = check(value)
         return not (isinstance(result, dict) and result.get("blocked") is False and not result.get("degraded"))
 
-    def blocked(value: Any) -> bool:
+    def core_stopped(value: Any) -> bool:
+        # memory_patient_filter off: only the patient rule is lifted. Secrets (outbound_secret_filter, a hard line) and
+        # the rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text.
+        result = check(value)
+        if not isinstance(result, dict) or result.get("degraded"):
+            return True
+        if result.get("blocked") is False:
+            return False
+        reasons = result.get("reasons")
+        return not isinstance(reasons, list) or not reasons or bool(module.has_core_non_patient_reason(reasons))
+
+    def blocked(value: Any, patient: bool = True) -> bool:
         try:
-            return flagged(value, stopped)
+            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False)
         except Exception:
             return True
 
@@ -235,7 +292,8 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
         logger.error("Supermemory guard: %s; nothing will be sent and automatic saving is off", reason)
 
     def saving() -> bool:
-        return blocked is not None and autosave_on(Path(filter_path).parent)
+        # The filter must work whatever memory_patient_filter says: with it off the secret check still runs.
+        return blocked is not None and _auto_capture_enabled(Path(filter_path).parent)
 
     def refuse(self, args: tuple, kwargs: dict) -> str:
         if str(getattr(self, "_base_url", "")).rstrip("/") != REAL_URL:
@@ -244,7 +302,9 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
             return ""
         if blocked is None:
             return reason
-        return "the patient filter stopped this text" if blocked([list(args), kwargs]) else ""
+        if _patient_filter_enabled():
+            return "the patient filter stopped this text" if blocked([list(args), kwargs]) else ""
+        return "the secret filter stopped this text" if blocked([list(args), kwargs], patient=False) else ""
 
     add_memory, write_document, search = client.add_memory, client.write_document, client.search_memories
 
