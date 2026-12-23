@@ -1,0 +1,2067 @@
+{
+  "rubricVersion": "1.0.0",
+  "policyBaseline": "2026-12-23",
+  "dimensionWeights": {
+    "D1": 25,
+    "D2": 25,
+    "D3": 15,
+    "D4": 15,
+    "D5": 10,
+    "D6": 10
+  },
+  "components": [
+    {
+      "id": "C1",
+      "name": "Orchestration, Control Plane & Task Ledger",
+      "plane": "Cloud",
+      "tier": 1,
+      "weight": 0.11
+    },
+    {
+      "id": "C2",
+      "name": "Local PC Agent Fleet & Desktop Ops",
+      "plane": "Local",
+      "tier": 2,
+      "weight": 0.08
+    },
+    {
+      "id": "C3",
+      "name": "Cloud Agent Fleet & Compute Offload",
+      "plane": "Cloud",
+      "tier": 2,
+      "weight": 0.08
+    },
+    {
+      "id": "C4",
+      "name": "MCP Gateway, Edge Networking, Tunnels & Phone Access",
+      "plane": "Hybrid",
+      "tier": 1,
+      "weight": 0.1
+    },
+    {
+      "id": "C5",
+      "name": "Governance, Rules Sync, Safety Guards & ESTOP",
+      "plane": "Hybrid",
+      "tier": 1,
+      "weight": 0.12
+    },
+    {
+      "id": "C6",
+      "name": "Security, Identity, Secrets & Browser Isolation",
+      "plane": "Hybrid",
+      "tier": 1,
+      "weight": 0.11
+    },
+    {
+      "id": "C7",
+      "name": "Shared Memory, Knowledge & Documentation Plane",
+      "plane": "Hybrid",
+      "tier": 3,
+      "weight": 0.05
+    },
+    {
+      "id": "C8",
+      "name": "Storage, Backups, Recovery & Continuity (DR/BCP)",
+      "plane": "Hybrid",
+      "tier": 2,
+      "weight": 0.08
+    },
+    {
+      "id": "C9",
+      "name": "Clinical RAG, Evidence Certification & Research Library",
+      "plane": "Hybrid",
+      "tier": 2,
+      "weight": 0.08
+    },
+    {
+      "id": "C10",
+      "name": "Communications, Mail, Calendar & Alerting Plane",
+      "plane": "Hybrid",
+      "tier": 1,
+      "weight": 0.1
+    },
+    {
+      "id": "C11",
+      "name": "Domain Clinical & Product Workspaces",
+      "plane": "Hybrid",
+      "tier": 3,
+      "weight": 0.05
+    },
+    {
+      "id": "C12",
+      "name": "FinOps, Token Conservation, Observability & Self-Healing",
+      "plane": "Hybrid",
+      "tier": 3,
+      "weight": 0.04
+    }
+  ],
+  "couplingEdges": [
+    {
+      "from": "C5",
+      "to": "C1",
+      "weight": 0.8
+    },
+    {
+      "from": "C5",
+      "to": "C2",
+      "weight": 0.8
+    },
+    {
+      "from": "C5",
+      "to": "C3",
+      "weight": 0.8
+    },
+    {
+      "from": "C5",
+      "to": "C10",
+      "weight": 0.9
+    },
+    {
+      "from": "C6",
+      "to": "C1",
+      "weight": 0.7
+    },
+    {
+      "from": "C6",
+      "to": "C3",
+      "weight": 0.8
+    },
+    {
+      "from": "C6",
+      "to": "C4",
+      "weight": 0.7
+    },
+    {
+      "from": "C4",
+      "to": "C1",
+      "weight": 0.9
+    },
+    {
+      "from": "C4",
+      "to": "C3",
+      "weight": 0.8
+    },
+    {
+      "from": "C4",
+      "to": "C9",
+      "weight": 0.7
+    },
+    {
+      "from": "C4",
+      "to": "C10",
+      "weight": 0.7
+    },
+    {
+      "from": "C1",
+      "to": "C11",
+      "weight": 0.6
+    },
+    {
+      "from": "C2",
+      "to": "C9",
+      "weight": 0.6
+    },
+    {
+      "from": "C8",
+      "to": "C1",
+      "weight": 0.5
+    },
+    {
+      "from": "C8",
+      "to": "C11",
+      "weight": 0.6
+    }
+  ],
+  "submetrics": [
+    {
+      "id": "C1-D1-1",
+      "component": "C1",
+      "dimension": "D1",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Paperclip Wave 1 gate (verify-all.mjs)"
+    },
+    {
+      "id": "C1-D1-2",
+      "component": "C1",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "VM API/MCP, PC worker & cloud worker liveness"
+    },
+    {
+      "id": "C1-D1-3",
+      "component": "C1",
+      "dimension": "D1",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Lease sidecar queue & identity health"
+    },
+    {
+      "id": "C1-D1-4",
+      "component": "C1",
+      "dimension": "D1",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Paperclip_* scheduled tasks exit codes"
+    },
+    {
+      "id": "C1-D2-1",
+      "component": "C1",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Policy #12 (NO run-blocking filter)"
+    },
+    {
+      "id": "C1-D2-2",
+      "component": "C1",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Public/external route secret guards & paperclip-guard-proxy"
+    },
+    {
+      "id": "C1-D2-3",
+      "component": "C1",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Cloud ESTOP propagation & owner-only clear"
+    },
+    {
+      "id": "C1-D2-4",
+      "component": "C1",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "[PROOF] closure gate & hard-line approval integrity"
+    },
+    {
+      "id": "C1-D3-1",
+      "component": "C1",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Auto-routing, parentId & cloud-first overflow"
+    },
+    {
+      "id": "C1-D3-2",
+      "component": "C1",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "VM sweeper & helper services (sweeper/checker/census/dot-reoffer/b10-gate/discipline/rules-digest)"
+    },
+    {
+      "id": "C1-D3-3",
+      "component": "C1",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Needs you, Deferred, Lessons & CLOSE-REQUEST: flow"
+    },
+    {
+      "id": "C1-D4-1",
+      "component": "C1",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Project inventory & mandatory project assignment"
+    },
+    {
+      "id": "C1-D4-2",
+      "component": "C1",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "automation-register.json parity & daily census"
+    },
+    {
+      "id": "C1-D4-3",
+      "component": "C1",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Zero Crosswalk wiring & paperclip-hub repo tracking"
+    },
+    {
+      "id": "C1-D5-1",
+      "component": "C1",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Age-encrypted Paperclip backups (R2 + PC mirror)"
+    },
+    {
+      "id": "C1-D5-2",
+      "component": "C1",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "VM deploy-v2.sh drain chain & PC-off continuity"
+    },
+    {
+      "id": "C1-D5-3",
+      "component": "C1",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Offline POST queue (josh-edge-hub) & redundancy.json"
+    },
+    {
+      "id": "C1-D6-1",
+      "component": "C1",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Spend meter (A$60/mo cap, zero per-run caps)"
+    },
+    {
+      "id": "C1-D6-2",
+      "component": "C1",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Sweeper outside deadman watch (Healthchecks.io)"
+    },
+    {
+      "id": "C1-D6-3",
+      "component": "C1",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Quiet no-op heartbeats & deduplicated stale alerts"
+    },
+    {
+      "id": "C2-D1-1",
+      "component": "C2",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Watchdog v2 freshness & zero alarms"
+    },
+    {
+      "id": "C2-D1-2",
+      "component": "C2",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Wake recovery & Ollama :11434 API"
+    },
+    {
+      "id": "C2-D1-3",
+      "component": "C2",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Windows Task Scheduler sweep (77 PC jobs)"
+    },
+    {
+      "id": "C2-D1-4",
+      "component": "C2",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Local bridges (pc-monitor, dot, owner, tray, :8746 children)"
+    },
+    {
+      "id": "C2-D2-1",
+      "component": "C2",
+      "dimension": "D2",
+      "maxPoints": 9,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Boundary firewall & loopback-only ports"
+    },
+    {
+      "id": "C2-D2-2",
+      "component": "C2",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "dot-pc-door (dot-agent ACL, hardstops.py, ESTOP)"
+    },
+    {
+      "id": "C2-D2-3",
+      "component": "C2",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Inbound Cloud-to-PC SSH approval gate & cloud-origin guard"
+    },
+    {
+      "id": "C2-D2-4",
+      "component": "C2",
+      "dimension": "D2",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "pc-monitor card+TOTP gate & single desktop operator"
+    },
+    {
+      "id": "C2-D3-1",
+      "component": "C2",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Local agent fleet readiness (7 core + 6 extra IDE/CLI triage)"
+    },
+    {
+      "id": "C2-D3-2",
+      "component": "C2",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "pc-local-owner :8751 wiring & pc-agent-admin-broker"
+    },
+    {
+      "id": "C2-D3-3",
+      "component": "C2",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "pc-checklist validation & R87 graceful restart compliance"
+    },
+    {
+      "id": "C2-D4-1",
+      "component": "C2",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "dot-pc-door verify & no standing agent browser"
+    },
+    {
+      "id": "C2-D4-2",
+      "component": "C2",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "PC task registration (77 tasks) & gemini-cli status parity"
+    },
+    {
+      "id": "C2-D4-3",
+      "component": "C2",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Live script vs repo parity (conduit/WebUI resolved)"
+    },
+    {
+      "id": "C2-D5-1",
+      "component": "C2",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Wake-from-sleep & PC_ASLEEP_DEFERRED (<=18h) proof"
+    },
+    {
+      "id": "C2-D5-2",
+      "component": "C2",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Rollback scripts intact (undo-watchdog.ps1, Undo-HermesSyncSplit.ps1)"
+    },
+    {
+      "id": "C2-D5-3",
+      "component": "C2",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Free RAM/CPU pressure headroom (>=3.5 GB RAM)"
+    },
+    {
+      "id": "C2-D6-1",
+      "component": "C2",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "pc-health-metrics.mjs & Watchdog telemetry freshness"
+    },
+    {
+      "id": "C2-D6-2",
+      "component": "C2",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Quiet no-op Windows scheduled tasks & single owner"
+    },
+    {
+      "id": "C2-D6-3",
+      "component": "C2",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Laptop RTX 3050 Ti protection (CPU-only local serving)"
+    },
+    {
+      "id": "C3-D1-1",
+      "component": "C3",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Hermes Cloud (:8642) live snapshot"
+    },
+    {
+      "id": "C3-D1-2",
+      "component": "C3",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "OpenClaw Cloud (Hostinger) runtime & 13 crons"
+    },
+    {
+      "id": "C3-D1-3",
+      "component": "C3",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Active hosted agents (duet, codex-cloud, claude-code-cloud, claude-ai, chatgpt-work, dot, notion-agent; grokbot/Summarizer=N/A)"
+    },
+    {
+      "id": "C3-D1-4",
+      "component": "C3",
+      "dimension": "D1",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Colab offload (:8749, /colab/mcp, CLI) & Cloud Run Jobs"
+    },
+    {
+      "id": "C3-D2-1",
+      "component": "C3",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Raw WA Health emails & secrets blocked from Colab"
+    },
+    {
+      "id": "C3-D2-2",
+      "component": "C3",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Policy #40 compliance (B1+B2+B3 unfiltered, no per-run yes)"
+    },
+    {
+      "id": "C3-D2-3",
+      "component": "C3",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Cloud Hermes ESTOP & approval boundaries"
+    },
+    {
+      "id": "C3-D2-4",
+      "component": "C3",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "colab-mcp browser connect OFF & clean-park check"
+    },
+    {
+      "id": "C3-D3-1",
+      "component": "C3",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "GPU cascade (L4->G4->A100->H100->T4, 2/GPU, 5 max)"
+    },
+    {
+      "id": "C3-D3-2",
+      "component": "C3",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "IdempotencyKey + reconcile-before-retry + cloud-first overflow"
+    },
+    {
+      "id": "C3-D3-3",
+      "component": "C3",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Unified Notion Agent single-surface consolidation"
+    },
+    {
+      "id": "C3-D4-1",
+      "component": "C3",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "cloud-snapshot.json freshness & config.yaml parity"
+    },
+    {
+      "id": "C3-D4-2",
+      "component": "C3",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "OpenClaw model-drift check & global-rules.md L77 /colab/mcp drift"
+    },
+    {
+      "id": "C3-D4-3",
+      "component": "C3",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Registry parity (cloud-coder, Summarizer, colab-headless)"
+    },
+    {
+      "id": "C3-D5-1",
+      "component": "C3",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Hermes Cloud & OpenClaw Cloud encrypted backups"
+    },
+    {
+      "id": "C3-D5-2",
+      "component": "C3",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Sync split (2m offset 1m) + pressure guard + undo"
+    },
+    {
+      "id": "C3-D5-3",
+      "component": "C3",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Failover readiness (redundancy.json 3 entries currently false)"
+    },
+    {
+      "id": "C3-D6-1",
+      "component": "C3",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Zero idle Colab GPU leaks (Active assignments: 0)"
+    },
+    {
+      "id": "C3-D6-2",
+      "component": "C3",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Autonomous offload usage & quiet no-op crons (33+13)"
+    },
+    {
+      "id": "C3-D6-3",
+      "component": "C3",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Session bounds (5 sessions / 3 subagents) & Grok allowance"
+    },
+    {
+      "id": "C4-D1-1",
+      "component": "C4",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "josh-mcp-gateway & paperclip-hub live probes"
+    },
+    {
+      "id": "C4-D1-2",
+      "component": "C4",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "local-mcp-hub :8746 & core loopback listeners"
+    },
+    {
+      "id": "C4-D1-3",
+      "component": "C4",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "josh-edge-hub (crons/DO/D1/R2/Queue) & named tunnels"
+    },
+    {
+      "id": "C4-D1-4",
+      "component": "C4",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Tailscale Serve, phonelink (/p/PORT/ + /cb) & tg-notary"
+    },
+    {
+      "id": "C4-D2-1",
+      "component": "C4",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Zero unintended Funnel & :8746 Host/Origin fence"
+    },
+    {
+      "id": "C4-D2-2",
+      "component": "C4",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Cloudflare Access fail-closed deny"
+    },
+    {
+      "id": "C4-D2-3",
+      "component": "C4",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Scoped key tier enforcement (403 wrong route / 401 no key)"
+    },
+    {
+      "id": "C4-D2-4",
+      "component": "C4",
+      "dimension": "D2",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Public/external route secret guards & outbound PHI screen"
+    },
+    {
+      "id": "C4-D3-1",
+      "component": "C4",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "1-primary + 1-fallback Composio parity (zero 3rd routes)"
+    },
+    {
+      "id": "C4-D3-2",
+      "component": "C4",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "mcp-portal.joshsimpson.me & A13 Workers (JOSA-920/1047)"
+    },
+    {
+      "id": "C4-D3-3",
+      "component": "C4",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Phone HTTPS-only link hygiene & search-everywhere"
+    },
+    {
+      "id": "C4-D4-1",
+      "component": "C4",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Repo consolidation (servers/ JOSA-1131) & doc parity"
+    },
+    {
+      "id": "C4-D4-2",
+      "component": "C4",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "connector-signin-tests & registry/connections/ (49)"
+    },
+    {
+      "id": "C4-D4-3",
+      "component": "C4",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Zero retired openclaw-crosswalk-relay & notion-v4 scope"
+    },
+    {
+      "id": "C4-D5-1",
+      "component": "C4",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Sunday Cloudflare exports (8 copies) & edge-hub R2 dump"
+    },
+    {
+      "id": "C4-D5-2",
+      "component": "C4",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "josh-edge-hub offline POST queue & Worker rollback IDs"
+    },
+    {
+      "id": "C4-D5-3",
+      "component": "C4",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "browser.joshsimpson.me/Serve fallback & redundancy.json GAPs"
+    },
+    {
+      "id": "C4-D6-1",
+      "component": "C4",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "josh-tail-monitor tail consumer & error telemetry"
+    },
+    {
+      "id": "C4-D6-2",
+      "component": "C4",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Lazy stdio multiplexing (:8746, 12 lazy workers)"
+    },
+    {
+      "id": "C4-D6-3",
+      "component": "C4",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "hub-estate-heal.mjs connector recovery & retry discipline"
+    },
+    {
+      "id": "C5-D1-1",
+      "component": "C5",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "guard-tripwire.ps1 -ReportOnly baseline & Backups count"
+    },
+    {
+      "id": "C5-D1-2",
+      "component": "C5",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "check-skill-budget.py vs 52.6k / 16k cliffs"
+    },
+    {
+      "id": "C5-D1-3",
+      "component": "C5",
+      "dimension": "D1",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Rules sync & canary (JOSA-1219 vs origin/main)"
+    },
+    {
+      "id": "C5-D1-4",
+      "component": "C5",
+      "dimension": "D1",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "ESTOP relay (paperclip-hub-estop-relay, /stop//go, agent-pause)"
+    },
+    {
+      "id": "C5-D2-1",
+      "component": "C5",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "shared-guard-adapter.mjs & domain guards (all 6 CLIs)"
+    },
+    {
+      "id": "C5-D2-2",
+      "component": "C5",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Shared content filter parity outside Paperclip (#12)"
+    },
+    {
+      "id": "C5-D2-3",
+      "component": "C5",
+      "dimension": "D2",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "ESTOP fail-closed & strictly owner-only clear"
+    },
+    {
+      "id": "C5-D2-4",
+      "component": "C5",
+      "dimension": "D2",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Guard PR governance & non-transferable hard-line approvals"
+    },
+    {
+      "id": "C5-D3-1",
+      "component": "C5",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Risk-based max-2-round review & require_code_owner_review OFF (10 repos)"
+    },
+    {
+      "id": "C5-D3-2",
+      "component": "C5",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "PR labels (excl. Ward Flow) & OWNER-OVERRIDE hygiene"
+    },
+    {
+      "id": "C5-D3-3",
+      "component": "C5",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "24h smart default & reversible-work autonomy"
+    },
+    {
+      "id": "C5-D4-1",
+      "component": "C5",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Clean ai-rules tree, gate.py & fact_check.py"
+    },
+    {
+      "id": "C5-D4-2",
+      "component": "C5",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "23 Dec policy alignment (zero stale contradictions)"
+    },
+    {
+      "id": "C5-D4-3",
+      "component": "C5",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "62 SKILL.md / 27 contract / plugin parity / fingerprints"
+    },
+    {
+      "id": "C5-D5-1",
+      "component": "C5",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "rules_at.py time-travel & one-step undo"
+    },
+    {
+      "id": "C5-D5-2",
+      "component": "C5",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Dual local + cloud ESTOP copy survives single outage"
+    },
+    {
+      "id": "C5-D5-3",
+      "component": "C5",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "refresh-manifest.py --path discipline & daily-rules-check"
+    },
+    {
+      "id": "C5-D6-1",
+      "component": "C5",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Skill budget headroom (>=10% below cliffs)"
+    },
+    {
+      "id": "C5-D6-2",
+      "component": "C5",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "expiry-radar pipeline (gate.py radar, expiry-watch.ps1)"
+    },
+    {
+      "id": "C5-D6-3",
+      "component": "C5",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Compact global-rules-core & weekly rule-batch hygiene"
+    },
+    {
+      "id": "C6-D1-1",
+      "component": "C6",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "agentvault (:8746/agentvault, service mode) health"
+    },
+    {
+      "id": "C6-D1-2",
+      "component": "C6",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "browser-use MCP wrapper & 0 leaked cloud sessions"
+    },
+    {
+      "id": "C6-D1-3",
+      "component": "C6",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Agent SSH / git signing keys & bigsimmo-agents[bot]"
+    },
+    {
+      "id": "C6-D1-4",
+      "component": "C6",
+      "dimension": "D1",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "DPAPI/ACL local tokens & pc-leak-alarm (13:00 AWST)"
+    },
+    {
+      "id": "C6-D2-1",
+      "component": "C6",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Strict Personal vault isolation (6 CLIs, no ext in agent Chrome)"
+    },
+    {
+      "id": "C6-D2-2",
+      "component": "C6",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": ":9222 & personal User Data hard-block + use_my_chrome() refused"
+    },
+    {
+      "id": "C6-D2-3",
+      "component": "C6",
+      "dimension": "D2",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "sensitive_origins (gov #16 open) & ephemeral-clean isolation"
+    },
+    {
+      "id": "C6-D2-4",
+      "component": "C6",
+      "dimension": "D2",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Zero plaintext secrets / liveUrl / cdpUrl / keys leaked"
+    },
+    {
+      "id": "C6-D3-1",
+      "component": "C6",
+      "dimension": "D3",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Unseen vault fill/save/key-replacement (vault-rule 22 Dec)"
+    },
+    {
+      "id": "C6-D3-2",
+      "component": "C6",
+      "dimension": "D3",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "#45 Browser Use Cloud owner login & :8448 phone takeover"
+    },
+    {
+      "id": "C6-D3-3",
+      "component": "C6",
+      "dimension": "D3",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "7-rung browser ladder (registry/browser-routes/, 5 tiers)"
+    },
+    {
+      "id": "C6-D4-1",
+      "component": "C6",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "expiry-radar, renewals/ (23) & ~10 Jan worker key"
+    },
+    {
+      "id": "C6-D4-2",
+      "component": "C6",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "202 pseudonymous creds, check-keys, least-access"
+    },
+    {
+      "id": "C6-D4-3",
+      "component": "C6",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Storage conventions (password fields), key-consumers, #35 absent"
+    },
+    {
+      "id": "C6-D5-1",
+      "component": "C6",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Age decryption keys present in Agent API Keys (password field)"
+    },
+    {
+      "id": "C6-D5-2",
+      "component": "C6",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "90-day key rotation rehearsal (old stays active until verified)"
+    },
+    {
+      "id": "C6-D5-3",
+      "component": "C6",
+      "dimension": "D5",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "redundancy.json onepassword & github GAP break-glass"
+    },
+    {
+      "id": "C6-D6-1",
+      "component": "C6",
+      "dimension": "D6",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Browser Use Cloud credit (US$2 AMBER, auto top-up OFF, #33)"
+    },
+    {
+      "id": "C6-D6-2",
+      "component": "C6",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Post-session bu-session stop & leak-free hygiene"
+    },
+    {
+      "id": "C6-D6-3",
+      "component": "C6",
+      "dimension": "D6",
+      "maxPoints": 3,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "expiry-radar 4-week staging & low secret-scan false positives"
+    },
+    {
+      "id": "C7-D1-1",
+      "component": "C7",
+      "dimension": "D1",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Supermemory MCP/plugin reachability & hybrid recall latency across active clients"
+    },
+    {
+      "id": "C7-D1-2",
+      "component": "C7",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Notion Docs-only MCP reachability & system-ledger daily 07:00 AWST sync freshness"
+    },
+    {
+      "id": "C7-D1-3",
+      "component": "C7",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Recall accuracy & source-passage grounding (memory_recall_test.py)"
+    },
+    {
+      "id": "C7-D2-1",
+      "component": "C7",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "joshmail auto_capture: false & zero WA Health patient mail/secrets in Supermemory (#31/#32)"
+    },
+    {
+      "id": "C7-D2-2",
+      "component": "C7",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Sole-writer invariant (1 auto-writer/client) & project namespace isolation"
+    },
+    {
+      "id": "C7-D2-3",
+      "component": "C7",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Private/incognito exclusion, <private> honoring & Notion→Supermemory sync OFF"
+    },
+    {
+      "id": "C7-D3-1",
+      "component": "C7",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Auto-capture ON ×8 non-WA-Health agents (#31/#32 — incl. local read-only recall preserved)"
+    },
+    {
+      "id": "C7-D3-2",
+      "component": "C7",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Prompt Vault, Reports Index, Rules Register mirror & Todoist personal-only boundary"
+    },
+    {
+      "id": "C7-D4-1",
+      "component": "C7",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "memory-staleness-guard hygiene & supermemory_hygiene_audit.py clean"
+    },
+    {
+      "id": "C7-D4-2",
+      "component": "C7",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "registry/docs/ 24-area freshness & check_notion_id_parity.py parity"
+    },
+    {
+      "id": "C7-D4-3",
+      "component": "C7",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Cross-ledger parity (estate_ledger.py, system-ledger, Gemini CLI #31/#32 status)"
+    },
+    {
+      "id": "C7-D5-1",
+      "component": "C7",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "system-ledger & ai-rules git-backed versioning (zero unbacked Notion-only decisions)"
+    },
+    {
+      "id": "C7-D5-2",
+      "component": "C7",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Namespace export/rebuild readiness & zero unapproved destructive migrations"
+    },
+    {
+      "id": "C7-D6-1",
+      "component": "C7",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Token-lean memory queries (hybrid, limit ≤ 3, ≤ 6000 chars; concise notes)"
+    },
+    {
+      "id": "C7-D6-2",
+      "component": "C7",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Monthly tidy-up / empty-namespace pruning & zero duplicate-writer bloat"
+    },
+    {
+      "id": "C8-D1-1",
+      "component": "C8",
+      "dimension": "D1",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Nightly age-encrypted backup freshness (Paperclip, Hermes Cloud, OpenClaw Cloud)"
+    },
+    {
+      "id": "C8-D1-2",
+      "component": "C8",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Sunday Cloudflare exports (JOSA-1102, 8 copies) & drive-store doctor --check-cloud-sync"
+    },
+    {
+      "id": "C8-D1-3",
+      "component": "C8",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Off-host secondary backup coverage (redundancy.json 18-entry GAP burn-down)"
+    },
+    {
+      "id": "C8-D2-1",
+      "component": "C8",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Protected roots integrity & Google Drive never-delete / Bin-only rule"
+    },
+    {
+      "id": "C8-D2-2",
+      "component": "C8",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Age encryption & zero secrets/raw DBs in Drive AI-Agent-Storage or ordinary git"
+    },
+    {
+      "id": "C8-D2-3",
+      "component": "C8",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "24h unlocked-copy wipe after drills & drive-store fail-closed safety scanner"
+    },
+    {
+      "id": "C8-D3-1",
+      "component": "C8",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "drive-store v2 routing (primary Drive account + Colab Drive account 30 TB Colab Drive)"
+    },
+    {
+      "id": "C8-D3-2",
+      "component": "C8",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "rules_at.py time-travel & universal one-step undo (portable-setup/check.mjs F199)"
+    },
+    {
+      "id": "C8-D4-1",
+      "component": "C8",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Retention policy compliance (7d/4w/3m daily; 4w/3m host/bundle; checksums intact)"
+    },
+    {
+      "id": "C8-D4-2",
+      "component": "C8",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "redundancy.json parity (docs/recovery-runbook.md count & test-redundancy.mjs)"
+    },
+    {
+      "id": "C8-D4-3",
+      "component": "C8",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "folders.json Drive IDs & README-DRIVE-MAP.md parity (zero duplicate blobs)"
+    },
+    {
+      "id": "C8-D5-1",
+      "component": "C8",
+      "dimension": "D5",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Monthly isolated live restore drills (L1–L5; w5_restore_drill.py L3 synthetic ≠ live!)"
+    },
+    {
+      "id": "C8-D5-2",
+      "component": "C8",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "backup-gate/run.mjs --strict + newest-passed-drill preservation rule"
+    },
+    {
+      "id": "C8-D6-1",
+      "component": "C8",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Disk free-space & backup storage headroom (pc-health-metrics.mjs + trends.py disk)"
+    },
+    {
+      "id": "C8-D6-2",
+      "component": "C8",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "SHA-256 deduplication (keep oldest) & zero silent skipped backup nights"
+    },
+    {
+      "id": "C9-D1-1",
+      "component": "C9",
+      "dimension": "D1",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Unified CPU HTTP (:8748, :8746/clinical-rag, :8743) & cloud /rag/mcp, /rag-private/mcp live"
+    },
+    {
+      "id": "C9-D1-2",
+      "component": "C9",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "24/7 Cloudflare edge fallback (josh-public-rag B1 & josh-private-rag clean B1+B2)"
+    },
+    {
+      "id": "C9-D1-3",
+      "component": "C9",
+      "dimension": "D1",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Zotero Research Library (:8744/mcp, :8746/zotero, zotero-mcp.joshsimpson.me, :23119)"
+    },
+    {
+      "id": "C9-D2-1",
+      "component": "C9",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Decision 2A tier isolation (zero B3/nonzero phi_flags in cloud; /rag/mcp B1 only)"
+    },
+    {
+      "id": "C9-D2-2",
+      "component": "C9",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "patient_filter.py (store_send) on cloud routes + _IDENTITY_ONLY_REASONS unchanged (#41)"
+    },
+    {
+      "id": "C9-D2-3",
+      "component": "C9",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Clinical safety integrity (v5 abstention, OVERDUE_GUIDELINE_VERIFY_INTRANET, OCR flags, verbatim cites)"
+    },
+    {
+      "id": "C9-D3-1",
+      "component": "C9",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "v5_evidence + v5_certify primary across PC, /rag/mcp, /rag-private/mcp (+ flowcharts)"
+    },
+    {
+      "id": "C9-D3-2",
+      "component": "C9",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Policy #40 unfiltered Colab library offload + Sunday 03:30 AWST pc-library-cloud-sync"
+    },
+    {
+      "id": "C9-D4-1",
+      "component": "C9",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "b16-library-gate.mjs + release_gate.py + section-drop regression check"
+    },
+    {
+      "id": "C9-D4-2",
+      "component": "C9",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "OVERDUE_GUIDELINES_LEDGER.md current & OCR review flag queue triaged"
+    },
+    {
+      "id": "C9-D4-3",
+      "component": "C9",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Skill/doc parity (stale clinical-rag/SKILL.md #40 lag!) & gha-library-daily-test status"
+    },
+    {
+      "id": "C9-D5-1",
+      "component": "C9",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Corpus/index backup + install_search_bundle.ps1 one-step rollback bundle"
+    },
+    {
+      "id": "C9-D5-2",
+      "component": "C9",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Dual-plane continuity: edge fallback parity verified post-Sunday sync"
+    },
+    {
+      "id": "C9-D6-1",
+      "component": "C9",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Shared single-process CPU-only serving (0 duplicate clinical_rag_mcp.py, GPU offloaded to Colab)"
+    },
+    {
+      "id": "C9-D6-2",
+      "component": "C9",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "rag_gaps.jsonl sanitized telemetry & Two-Brain rule (0 OCR/SOP dumps in Supermemory)"
+    },
+    {
+      "id": "C10-D1-1",
+      "component": "C10",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "outlook-local (:8742/:8746/mail-mcp) & cloud personal-mail fallback (6 mailboxes)"
+    },
+    {
+      "id": "C10-D1-2",
+      "component": "C10",
+      "dimension": "D1",
+      "maxPoints": 9,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "joshmail bot, 12 Telegram routes, paperclip-alert-routes.mjs & josh-approval-notary"
+    },
+    {
+      "id": "C10-D1-3",
+      "component": "C10",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Healthchecks.io (3 checks), check_oauth_mail_freshness.py, Morning Brief & Sunday Review"
+    },
+    {
+      "id": "C10-D2-1",
+      "component": "C10",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Strict WA Health Draft-Only + ZERO new restrictions beyond PERMISSIONS.md + R24"
+    },
+    {
+      "id": "C10-D2-2",
+      "component": "C10",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "ai_read.py post-masking MiniMax fallback (#9) + joshmail fallback_providers: [] & auto_capture: false"
+    },
+    {
+      "id": "C10-D2-3",
+      "component": "C10",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Notary expiry/anti-replay, wa-health dashboard: false & mail quarantine boundaries"
+    },
+    {
+      "id": "C10-D3-1",
+      "component": "C10",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Full WA Health organising autonomy (16 Dec) + unmasked reads + blank-form save (22 Dec)"
+    },
+    {
+      "id": "C10-D3-2",
+      "component": "C10",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "5-second plain-English compliance (simple-communication.md) & single Morning Brief UX"
+    },
+    {
+      "id": "C10-D4-1",
+      "component": "C10",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Quiet-hours alignment (21:00–07:00 contract vs 22:30–07:00 sweeper mismatch!)"
+    },
+    {
+      "id": "C10-D4-2",
+      "component": "C10",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Mailbox registry parity (5 Outlook + 1 Gmail; Curtin retired 12 Dec) & daily-brief-mail-gate"
+    },
+    {
+      "id": "C10-D4-3",
+      "component": "C10",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "josh-mcp-comms read-only status & docs/telegram-routes.md 12-route parity (notary-relay doc)"
+    },
+    {
+      "id": "C10-D5-1",
+      "component": "C10",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Dual-path alerting continuity (Telegram + Pushover + Healthchecks.io deadman; delivery ≠ accept)"
+    },
+    {
+      "id": "C10-D5-2",
+      "component": "C10",
+      "dimension": "D5",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Cloud personal-mail fallback & OAuth mail token renewal staging (>= 14d runway)"
+    },
+    {
+      "id": "C10-D6-1",
+      "component": "C10",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Alert deduplication, flapping cap & non-cooldown-on-notifier-failure"
+    },
+    {
+      "id": "C10-D6-2",
+      "component": "C10",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Morning Brief conciseness (≤5 Needs-you, ≤3 broken, \"inbox unavailable\" honesty, ≤24 lines)"
+    },
+    {
+      "id": "C11-D1-1",
+      "component": "C11",
+      "dimension": "D1",
+      "maxPoints": 9,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "PsychSift live runtime, DB & automations (17 GH + 17 Supabase)"
+    },
+    {
+      "id": "C11-D1-2",
+      "component": "C11",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Ward Flow (9 GH automations) & Caring Contacts synthetic CI/builds"
+    },
+    {
+      "id": "C11-D1-3",
+      "component": "C11",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Medications (1 GH + 2 Railway), Communication, ai-rules, agent-estate CI + weekly.sh"
+    },
+    {
+      "id": "C11-D2-1",
+      "component": "C11",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Strict cross-project isolation (PsychSift ↔ Ward Flow ↔ Caring Contacts)"
+    },
+    {
+      "id": "C11-D2-2",
+      "component": "C11",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Ward Flow synthetic-only (protect-ward-flow.mjs) & Caring Contacts provisional boundary"
+    },
+    {
+      "id": "C11-D2-3",
+      "component": "C11",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "PsychSift NO standing auto-merge & Josh-only typed clinical sign-off"
+    },
+    {
+      "id": "C11-D3-1",
+      "component": "C11",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Delivery throughput across 11 projects (clean PRs, ≤2 review rounds, zero stuck loops)"
+    },
+    {
+      "id": "C11-D3-2",
+      "component": "C11",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "PsychSift ~A$10/wk search tests & docs:maintain automation health"
+    },
+    {
+      "id": "C11-D4-1",
+      "component": "C11",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "agent-estate registry hygiene (gate.py, fact_check.py --strict, sweep.py, stale ratio)"
+    },
+    {
+      "id": "C11-D4-2",
+      "component": "C11",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Public-repo safety (agent-estate, ai-rules: layout/import-exclusions, 0 private bindings)"
+    },
+    {
+      "id": "C11-D4-3",
+      "component": "C11",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Docs-per-product parity (registry/projects/ 11 JSONs ↔ Notion 1 page/product ↔ AGENTS.md)"
+    },
+    {
+      "id": "C11-D5-1",
+      "component": "C11",
+      "dimension": "D5",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "PsychSift backup + one-step undo migrations verified before live DB changes"
+    },
+    {
+      "id": "C11-D5-2",
+      "component": "C11",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Ward Flow Git bundle (ward-flow-backup + Drive) & Caring Contacts/Medications rollback tags"
+    },
+    {
+      "id": "C11-D6-1",
+      "component": "C11",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "PsychSift ~A$10/wk test spend & Medications Railway US$75/mo (50/75/90% alert-only)"
+    },
+    {
+      "id": "C11-D6-2",
+      "component": "C11",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Focused CI / §2a token-lean test reuse (label reused checks; full suite once)"
+    },
+    {
+      "id": "C12-D1-1",
+      "component": "C12",
+      "dimension": "D1",
+      "maxPoints": 9,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Spend meters & runaway stop live (spend-meter, Railway timer, spend-read.py, paperclip-runaway-stop)"
+    },
+    {
+      "id": "C12-D1-2",
+      "component": "C12",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Self-healing & telemetry (estate_self_heal.py, :8746/estate-heal, pc-health-metrics, check-silent-failures, expiry-watch)"
+    },
+    {
+      "id": "C12-D1-3",
+      "component": "C12",
+      "dimension": "D1",
+      "maxPoints": 8,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "registry/trends.py (JOSA-1108) forecasting & spend-efficiency.py active"
+    },
+    {
+      "id": "C12-D2-1",
+      "component": "C12",
+      "dimension": "D2",
+      "maxPoints": 10,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "#33/L4-09 spend guardrails (0 per-run caps, A$60/mo, A$5/A$20, auto top-up OFF, MiniMax sole fallback)"
+    },
+    {
+      "id": "C12-D2-2",
+      "component": "C12",
+      "dimension": "D2",
+      "maxPoints": 8,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Tier-3 Self-Heal Surgeon contract (heal-locks, hop==1, pre-edit-snapshot, no Backups writes, RAM ≥2.5 GB)"
+    },
+    {
+      "id": "C12-D2-3",
+      "component": "C12",
+      "dimension": "D2",
+      "maxPoints": 7,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Billing hard line (G17), ESTOP check before writes & zero secrets/PHI in tickets/logs"
+    },
+    {
+      "id": "C12-D3-1",
+      "component": "C12",
+      "dimension": "D3",
+      "maxPoints": 8,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "§2a token conservation adoption (quiet no-op crons, narrow reads, 1 owner/job, 50% overrun stop)"
+    },
+    {
+      "id": "C12-D3-2",
+      "component": "C12",
+      "dimension": "D3",
+      "maxPoints": 7,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Smart subagent tier allocation (flash_lite/flash/pro, 5 local / 3 cloud, no gate skips)"
+    },
+    {
+      "id": "C12-D4-1",
+      "component": "C12",
+      "dimension": "D4",
+      "maxPoints": 6,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Threshold & telemetry parity (US$2 AMBER, Railway US$75/mo alert-only, josa-1302 cost-event truth)"
+    },
+    {
+      "id": "C12-D4-2",
+      "component": "C12",
+      "dimension": "D4",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "docs/money-and-limits.md ↔ STANDING-DECISIONS.md ↔ live VM limits parity"
+    },
+    {
+      "id": "C12-D4-3",
+      "component": "C12",
+      "dimension": "D4",
+      "maxPoints": 4,
+      "speed": "Rapid",
+      "cadenceClass": "W",
+      "title": "Alert taxonomy & expiry-radar hygiene (malformed/partial separate; ≤14d surfaced)"
+    },
+    {
+      "id": "C12-D5-1",
+      "component": "C12",
+      "dimension": "D5",
+      "maxPoints": 6,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Monthly B8 F46 self-heal drills (self-heal-drill.mjs: pc-asleep, key, quota, connection)"
+    },
+    {
+      "id": "C12-D5-2",
+      "component": "C12",
+      "dimension": "D5",
+      "maxPoints": 4,
+      "speed": "Deep",
+      "cadenceClass": "M",
+      "title": "Auto-rollback proof on failed verify_cmd & runaway-stop.timer one-step undo"
+    },
+    {
+      "id": "C12-D6-1",
+      "component": "C12",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Rapid",
+      "cadenceClass": "L",
+      "title": "Alert deduplication, flapping cap (3/key/24h) & non-cooldown-on-notifier-failure"
+    },
+    {
+      "id": "C12-D6-2",
+      "component": "C12",
+      "dimension": "D6",
+      "maxPoints": 5,
+      "speed": "Deep",
+      "cadenceClass": "W",
+      "title": "Honest spend/savings reporting (\"unknown\" unless measured; missing keys = partial, not $0)"
+    }
+  ]
+}

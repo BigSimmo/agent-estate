@@ -97,6 +97,20 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("kind", done.stderr)
 
+    def test_score_kind_forecasts_falling_maturity_threshold(self):
+        falling = [{"t": f"2026-12-{10 + i * 3:02d}", "v": 90 - 3 * i} for i in range(4)]  # 90,87,84,81 on Dec 10,13,16,19
+        warnings = trends.build_warnings(
+            [{"id": "score:composite-green", "kind": "score", "threshold": 80, "series": falling}],
+            horizon_days=14,
+            as_of=date(2026, 12, 19),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["kind"], "score")
+        self.assertEqual(warnings[0]["daysAway"], 1)
+        cli = self.run_cli({"metrics": [{"id": "score:c1", "kind": "score", "threshold": 70, "series": falling}]})
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(json.loads(cli.stdout)["warnings"][0]["kind"], "score")
+
 
 if __name__ == "__main__":
     unittest.main()

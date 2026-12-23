@@ -14,7 +14,7 @@ def call(op, **kw):
     return json.loads(x) if isinstance(x, str) else x
 
 
-import datetime as dt, subprocess, sys, tempfile, re, textwrap
+import datetime as dt, os, subprocess, sys, tempfile, re, textwrap
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from paperclip_reports771 import ORG, JOSH, IDENTIFIER
@@ -81,6 +81,23 @@ def beat(job, state):
     lines = [l for l in lines if not l.startswith("| Hermes Cloud | " + job + " |")]
     lines.insert(lines.index(next(l for l in lines if l.startswith("|---"))) + 1, row)
     update(hub, "agents", d, "\n".join(lines) + "\n", d["title"])
+
+
+def scorecard_line(path=None):
+    target = Path(path) if path is not None else Path(
+        os.environ.get("ESTATE_SCORECARD_PATH", "/opt/data/scorecard-latest.json")
+    )
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    line = data.get("sundayReviewLine") if isinstance(data, dict) else None
+    if not isinstance(line, str):
+        return None
+    cleaned = line.strip()
+    if not cleaned or len(cleaned) > 78 or "\n" in cleaned or "\r" in cleaned:
+        return None
+    return cleaned
 
 
 def page():
@@ -160,6 +177,11 @@ def page():
         f"Decisions waiting (assigned to Josh or board unblock): {len(asks)}. "
         + ", ".join(sorted(asks)[:5]),
     ]
+    score_line = scorecard_line()
+    if score_line:
+        candidate = [lines[0], score_line, *lines[1:]]
+        if sum(len(textwrap.wrap(l, 55)) + 1 for l in candidate) <= 24:
+            lines = candidate
     text = "\n\n".join(lines)
     if sum(len(textwrap.wrap(l, 55)) + 1 for l in lines) > 24:
         raise ValueError("page overflow")

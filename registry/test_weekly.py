@@ -84,6 +84,28 @@ class WeeklyNudgeStateTests(unittest.TestCase):
         self.run_weekly(NUDGE_STATE_FROM=str(state))
         self.assertEqual(state.read_text(encoding="utf-8"), '{"raised": {}}')
 
+    def test_scorecard_runs_and_carries_history(self):
+        prev_hist = self.tmp / "prev-scorecard-history.jsonl"
+        line = '{"compositeScore": 65.0, "t": "2026-12-16"}\n'
+        prev_hist.write_text(line, encoding="utf-8")
+        self.run_weekly(SCORECARD_HISTORY_FROM=str(prev_hist))
+        calls = [c for c in self.calls.read_text(encoding="utf-8").splitlines() if "scorecard.py" in c]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("registry-snapshot", calls[0])
+        self.assertIn("--history", calls[0])
+        self.assertIn("scorecard: exit 0", (self.out / "summary.txt").read_text(encoding="utf-8"))
+        self.assertEqual((self.out / "scorecard-history.jsonl").read_text(encoding="utf-8"), line)
+
+    def test_scorecard_missing_or_empty_history_starts_fresh(self):
+        empty = self.tmp / "empty-hist.jsonl"
+        empty.write_text("", encoding="utf-8")
+        for source in (str(self.tmp / "no-hist.jsonl"), str(empty)):
+            with self.subTest(source=source):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.calls.unlink(missing_ok=True)
+                self.run_weekly(SCORECARD_HISTORY_FROM=source)
+                self.assertFalse((self.out / "scorecard-history.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
