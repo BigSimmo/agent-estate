@@ -388,11 +388,18 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
     [/names another task/, { runs: { r1: { status: 'running', nativeIssueId: 'another' } } }],
     [/names another task/, { runs: { r1: { status: 'running', issueId: 'another', contextSnapshot: { issueId: 'task' } } } }],
     [/names another task/, { runs: { r1: { status: 'running', issueId: null } } }],
+    [/names another task/, { runs: { r1: { status: 'running', contextSnapshot: { taskId: 'another' } } } }],
+    [/names another task/, { runs: { r1: { status: 'running', issueId: null, contextSnapshot: { issueId: 'task', taskId: 'another' } } } }],
+    [/names another task/, { runs: { r1: { status: 'running', context_snapshot: { taskId: 'another' } } } }],
   ]) {
     w = await cancel({ runs: { r1: { status: 'running' } }, ...setup });
     assert.match(w.error?.message ?? '', why);
     assert.deepEqual(w.writes, [], String(why));
   }
+
+  // A run that names its task only through contextSnapshot.taskId is this task's run, so it is stopped.
+  w = await cancel({ runs: { r1: { status: 'running', issueId: null, contextSnapshot: { taskId: 'task' } } } });
+  assert.deepEqual([w.writes, w.result.closed, w.result.stoppedRuns], [['POST /heartbeat-runs/r1/cancel', 'PATCH /issues/task'], true, ['r1']]);
 
   // A task that goes to review after the first read is left alone: before a run is stopped, and before the close.
   const toReview = (x) => { x.task.status = 'in_review'; };
