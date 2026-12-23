@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -157,6 +158,160 @@ class TestLoopGuardShadow(unittest.TestCase):
                         self.assertNotIn(alias.name.split(".")[0], forbidden, f"{name} imports {alias.name}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     self.assertNotIn(node.module.split(".")[0], forbidden, f"{name} imports {node.module}")
+
+    def test_b1_final_partial_interval_flags_token_spike(self) -> None:
+        trace = {
+            "trace_id": "partial-tail-spike",
+            "events": [
+                {"ts_sec": 0.0, "event_type": "heartbeat", "tokens_in": 100, "tokens_out": 0, "state_hash": "s0", "ok": True},
+                {"ts_sec": 31.0, "event_type": "tool_call", "tokens_in": 1_600_000, "tokens_out": 0, "state_hash": "s0", "ok": True},
+            ],
+        }
+        res = lg.score_trace(trace, weights=self.weights, tick_step_sec=30.0)
+        self.assertTrue(res["flagged"], res)
+        self.assertEqual(res["fault_class"], "token_spike_22_5m")
+        self.assertGreaterEqual(res["flag_ts_sec"], 31.0)
+
+        # CLI score check on exact same trace
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "tail.json"
+            tp.write_text(json.dumps(trace), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(tp), "--weights", str(WEIGHTS_PATH), "--tick-step-sec", "30"],
+                capture_output=True, text=True, check=True,
+            )
+            cli_res = json.loads(proc.stdout)
+            self.assertTrue(cli_res["flagged"], cli_res)
+            self.assertEqual(cli_res["fault_class"], "token_spike_22_5m")
+            self.assertGreaterEqual(cli_res["flag_ts_sec"], 31.0)
+
+    def test_b2_invalid_inputs_rejected_distinctly_from_ok(self) -> None:
+        valid_ev = {"events": [{"ts_sec": 0, "event_type": "heartbeat", "tokens_in": 100, "ok": True}]}
+        # Invalid tick_step_sec / overrides
+        for bad_step in (0, -5, float("nan"), float("inf"), True, "30"):
+            with self.assertRaises(ValueError):
+                lg.score_trace(valid_ev, weights=self.weights, tick_step_sec=bad_step)  # type: ignore[arg-type]
+        for bad_th in (-0.1, 1.1, float("nan"), True):
+            with self.assertRaises(ValueError):
+                lg.score_trace(valid_ev, weights=self.weights, threshold_override=bad_th)  # type: ignore[arg-type]
+        for bad_k in (0, -1, 2.5, True):
+            with self.assertRaises(ValueError):
+                lg.score_trace(valid_ev, weights=self.weights, consecutive_k_override=bad_k)  # type: ignore[arg-type]
+
+        # Non-finite / bool / negative timestamps & tokens
+        for bad_ts in (float("nan"), float("inf"), True, "abc"):
+            with self.assertRaises(ValueError):
+                lg.score_trace({"events": [{"ts_sec": bad_ts, "event_type": "heartbeat"}]}, weights=self.weights)
+        for bad_tok in (-10, float("nan"), float("inf"), True, "100"):
+            with self.assertRaises(ValueError):
+                lg.score_trace({"events": [{"ts_sec": 0, "event_type": "tool_call", "tokens_in": bad_tok}]}, weights=self.weights)
+        with self.assertRaises(ValueError):
+            lg.score_trace({"bucket_sec": 0, "windows": []}, weights=self.weights)
+        # Missing events/windows
+        with self.assertRaises(ValueError):
+            lg.score_trace({"trace_id": "missing-body"}, weights=self.weights)
+        with self.assertRaises(ValueError):
+            lg.score_trace({"events": "not-a-list"}, weights=self.weights)
+        with self.assertRaises(ValueError):
+            lg.score_trace({"windows": [123]}, weights=self.weights)
+
+        # CLI checks: single windows JSON valid, invalid inputs exit 2 with INVALID_INPUT on stderr
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            single_win = d / "single_win.json"
+            single_win.write_text(json.dumps({
+                "trace_id": "single-win-ok",
+                "bucket_sec": 60,
+                "windows": [{"t_sec": 60, "tokens_in": 1000, "tokens_out": 100, "tool_calls": 1, "source_state_changed": True}],
+            }), encoding="utf-8")
+            ok_proc = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(single_win), "--weights", str(WEIGHTS_PATH)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(json.loads(ok_proc.stdout)["trace_id"], "single-win-ok")
+
+            bad_cases = [
+                ("missing_body.json", {"trace_id": "bad"}),
+                ("nan_ts.json", {"events": [{"ts_sec": "bad", "event_type": "heartbeat"}]}),
+                ("bad_suite.json", {"traces": [{"label": 0, "trace_id": "bad-suite-item"}]}),
+            ]
+            for fname, payload in bad_cases:
+                fp = d / fname
+                fp.write_text(json.dumps(payload), encoding="utf-8")
+                cmd = (
+                    [sys.executable, "-B", str(HERE / "loop_guard.py"), "eval", "--suite", str(fp), "--weights", str(WEIGHTS_PATH)]
+                    if "suite" in fname
+                    else [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(fp), "--weights", str(WEIGHTS_PATH)]
+                )
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2, (fname, proc.stdout, proc.stderr))
+                self.assertEqual(proc.stdout.strip(), "")
+                err_obj = json.loads(proc.stderr)
+                self.assertEqual(err_obj["status"], "INVALID_INPUT")
+
+            # Missing weights file & malformed weights JSON
+            missing_w = d / "nope.json"
+            proc_mw = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(single_win), "--weights", str(missing_w)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_mw.returncode, 2)
+            self.assertEqual(json.loads(proc_mw.stderr)["status"], "INVALID_INPUT")
+
+            bad_w = d / "bad_weights.json"
+            bad_w.write_text(json.dumps({"scaler_mean": [0.0], "scaler_std": [1.0], "layers": []}), encoding="utf-8")
+            proc_bw = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(single_win), "--weights", str(bad_w)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_bw.returncode, 2)
+            self.assertEqual(json.loads(proc_bw.stderr)["status"], "INVALID_INPUT")
+
+            # Bad tick-step-sec on CLI
+            proc_ts = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(single_win), "--tick-step-sec", "0"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_ts.returncode, 2)
+            self.assertEqual(json.loads(proc_ts.stderr)["status"], "INVALID_INPUT")
+
+    def test_b3_trace_id_surrogates_never_echo_arbitrary_prose(self) -> None:
+        sentinel = "SENTINEL SECRET PROSE WITH SPACES 12345"
+        res = lg.score_trace({"trace_id": sentinel, "events": []}, weights=self.weights)
+        self.assertEqual(res["trace_id"], "surrogate-0000")
+        self.assertNotIn(sentinel, json.dumps(res))
+
+        # CLI eval batch check
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            suite = d / "suite.json"
+            out_p = d / "out.json"
+            suite.write_text(json.dumps({
+                "traces": [
+                    {"trace_id": sentinel, "label": 0, "events": []},
+                    {"trace_id": "valid-id_01.ok", "label": 0, "events": []},
+                ],
+            }), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "eval", "--suite", str(suite), "--weights", str(WEIGHTS_PATH), "--out", str(out_p)],
+                capture_output=True, text=True, check=True,
+            )
+            raw_out = out_p.read_text(encoding="utf-8")
+            self.assertNotIn(sentinel, raw_out)
+            self.assertNotIn(sentinel, proc.stdout)
+            self.assertNotIn(sentinel, proc.stderr)
+            parsed = json.loads(raw_out)
+            self.assertEqual([r["trace_id"] for r in parsed["results"]], ["surrogate-0000", "valid-id_01.ok"])
+
+            # Invalid input error message also never echoes sentinel
+            bad_fp = d / "bad.json"
+            bad_fp.write_text(json.dumps({"trace_id": sentinel}), encoding="utf-8")
+            proc_bad = subprocess.run(
+                [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(bad_fp)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+            self.assertNotIn(sentinel, proc_bad.stderr)
 
 
 if __name__ == "__main__":

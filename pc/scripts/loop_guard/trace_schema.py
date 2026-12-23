@@ -58,44 +58,92 @@ CALL_EVENT_TYPES = {
 }
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _require_finite_number(
+    val: Any,
+    label: str,
+    *,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+    strictly_positive: bool = False,
+) -> float:
+    if not _is_real_number(val):
+        raise ValueError(f"Invalid numeric field: {label}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite numeric field: {label}")
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"Field must be > 0: {label}")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"Field below minimum: {label}")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"Field above maximum: {label}")
+    return fval
+
+
+def _require_nonneg_int(val: Any, label: str, *, default: int = 0) -> int:
+    if val is None:
+        return default
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise ValueError(f"Invalid integer field: {label}")
+    return val
+
+
 def normalize_event(raw: Dict[str, Any], default_ts: float = 0.0) -> Dict[str, Any]:
-    """Normalise a trace event into canonical fields (pure stdlib)."""
-    ts = raw.get("ts_sec")
-    if ts is None:
-        ts = raw.get("t_sec", raw.get("t", raw.get("timestamp_sec", default_ts)))
-    try:
-        ts_f = float(ts)
-    except (TypeError, ValueError):
-        ts_f = float(default_ts)
+    """Normalise and strictly validate a trace event into canonical fields (pure stdlib)."""
+    if not isinstance(raw, dict):
+        raise ValueError("Trace event must be an object")
+
+    ts_selected: Any = None
+    for key in ("ts_sec", "t_sec", "t", "timestamp_sec"):
+        if key in raw and raw[key] is not None:
+            ts_selected = raw[key]
+            break
+    if ts_selected is None:
+        ts_f = _require_finite_number(default_ts, "default_ts")
+    else:
+        ts_f = _require_finite_number(ts_selected, "timestamp")
 
     etype = str(raw.get("event_type") or raw.get("type") or "heartbeat").lower().strip()
-    tin = float(raw.get("tokens_in") or 0.0)
-    tout = float(raw.get("tokens_out") or 0.0)
+    tin = _require_finite_number(raw["tokens_in"], "tokens_in", min_value=0.0) if ("tokens_in" in raw and raw["tokens_in"] is not None) else 0.0
+    tout = _require_finite_number(raw["tokens_out"], "tokens_out", min_value=0.0) if ("tokens_out" in raw and raw["tokens_out"] is not None) else 0.0
+    tok_alias = _require_finite_number(raw["tokens"], "tokens", min_value=0.0) if ("tokens" in raw and raw["tokens"] is not None) else 0.0
     if tin == 0.0 and tout == 0.0 and raw.get("tokens") is not None:
-        tin = float(raw.get("tokens") or 0.0)
+        tin = tok_alias
+    dur_f = _require_finite_number(raw["duration_sec"], "duration_sec", min_value=0.0) if ("duration_sec" in raw and raw["duration_sec"] is not None) else 0.0
+
     exit_code = raw.get("exit_code")
-    try:
-        exit_int = int(exit_code) if exit_code is not None else 0
-    except (TypeError, ValueError):
+    if exit_code is None:
         exit_int = 0
+    elif isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        exit_int = exit_code
+    else:
+        raise ValueError("Invalid integer field: exit_code")
+
     err_cls = str(raw.get("error_class") or raw.get("error") or "").strip().lower()
     ok_raw = raw.get("ok")
     if ok_raw is None:
         ok = (etype != "tool_error") and (exit_int == 0) and (not err_cls)
+    elif isinstance(ok_raw, bool):
+        ok = ok_raw
     else:
-        ok = bool(ok_raw)
+        raise ValueError("Invalid boolean field: ok")
+
     if "queue_unclaimed" in err_cls:
         exit_int = 75
     return {
         "ts_sec": ts_f,
         "event_type": etype,
-        "tokens_in": max(0.0, tin),
-        "tokens_out": max(0.0, tout),
+        "tokens_in": tin,
+        "tokens_out": tout,
         "exit_code": exit_int,
         "error_class": err_cls,
         "state_hash": str(raw.get("state_hash") or ""),
         "tool_name": str(raw.get("tool_name") or raw.get("tool") or "").strip().lower(),
-        "duration_sec": max(0.0, float(raw.get("duration_sec") or 0.0)),
+        "duration_sec": dur_f,
         "ok": ok,
         "wait_declared": bool(raw.get("wait_declared") or raw.get("expected_wait") or False),
     }
@@ -236,25 +284,38 @@ def extract_tick_features(events_sorted: Sequence[Dict[str, Any]], tick_sec: flo
 
 def _windows_to_events(windows: Sequence[Dict[str, Any]], bucket_sec: float = 60.0) -> List[Dict[str, Any]]:
     """Generic causal adapter turning aggregated per-window telemetry into canonical events."""
+    bucket_f = _require_finite_number(bucket_sec, "bucket_sec", strictly_positive=True)
     events: List[Dict[str, Any]] = []
     prev_hash = "s0"
     state_counter = 0
     for idx, w in enumerate(windows):
-        t_end = float(w.get("t_sec", (idx + 1) * bucket_sec))
-        raw_calls = int(w.get("tool_calls") or 0)
+        if not isinstance(w, dict):
+            raise ValueError("Trace window must be an object")
+        if "t_sec" in w and w["t_sec"] is not None:
+            t_end = _require_finite_number(w["t_sec"], "window.t_sec")
+        else:
+            t_end = float((idx + 1) * bucket_f)
+        raw_calls = _require_nonneg_int(w.get("tool_calls"), "window.tool_calls")
         n_calls = max(1, raw_calls)
-        tin_total = float(w.get("tokens_in") or 0.0)
-        tout_total = float(w.get("tokens_out") or 0.0)
+        tin_total = _require_finite_number(w["tokens_in"], "window.tokens_in", min_value=0.0) if ("tokens_in" in w and w["tokens_in"] is not None) else 0.0
+        tout_total = _require_finite_number(w["tokens_out"], "window.tokens_out", min_value=0.0) if ("tokens_out" in w and w["tokens_out"] is not None) else 0.0
+        total_tok_alias = _require_finite_number(w["total_tokens"], "window.total_tokens", min_value=0.0) if ("total_tokens" in w and w["total_tokens"] is not None) else 0.0
         if tin_total == 0.0 and tout_total == 0.0 and w.get("total_tokens") is not None:
-            tin_total = float(w.get("total_tokens") or 0.0)
-        exit_code = int(w.get("exit_code") or 0)
+            tin_total = total_tok_alias
+        exit_raw = w.get("exit_code")
+        if exit_raw is None:
+            exit_code = 0
+        elif isinstance(exit_raw, int) and not isinstance(exit_raw, bool):
+            exit_code = exit_raw
+        else:
+            raise ValueError("Invalid integer field: window.exit_code")
         qstate = str(w.get("queue_state") or "").lower()
-        same_err = max(0, int(w.get("same_error_repeats") or 0))
-        consec_same = max(0, int(w.get("consecutive_identical_calls") or 0))
-        unique_tools = max(1, int(w.get("unique_tools") or 1))
-        unique_files = max(0, int(w.get("unique_files_touched") or 0))
-        files_mod = max(0, int(w.get("files_modified") or 0))
-        tests_passed = max(0, int(w.get("tests_passed") or 0))
+        same_err = _require_nonneg_int(w.get("same_error_repeats"), "window.same_error_repeats")
+        consec_same = _require_nonneg_int(w.get("consecutive_identical_calls"), "window.consecutive_identical_calls")
+        unique_tools = max(1, _require_nonneg_int(w.get("unique_tools"), "window.unique_tools", default=1))
+        unique_files = _require_nonneg_int(w.get("unique_files_touched"), "window.unique_files_touched")
+        files_mod = _require_nonneg_int(w.get("files_modified"), "window.files_modified")
+        tests_passed = _require_nonneg_int(w.get("tests_passed"), "window.tests_passed")
         state_changed = bool(w.get("source_state_changed"))
         is_queue_unclaimed = (exit_code == 75) or ("unclaimed" in qstate)
         is_wait = qstate in ("waiting_ci", "waiting", "polling_ci", "batch_wait") and exit_code == 0 and same_err == 0
@@ -276,9 +337,9 @@ def _windows_to_events(windows: Sequence[Dict[str, Any]], bucket_sec: float = 60
         else:
             cur_hash = prev_hash
 
-        dt = bucket_sec / max(1, n_calls)
+        dt = bucket_f / max(1, n_calls)
         for ci in range(n_calls):
-            ts_ev = round(max(0.0, t_end - bucket_sec + (ci + 1) * dt), 2)
+            ts_ev = round(max(0.0, t_end - bucket_f + (ci + 1) * dt), 2)
             # Assign distinct advancing state hashes if multiple unique files touched cleanly
             if unique_files > 1 and same_err == 0 and consec_same <= 2:
                 ev_hash = f"s{state_counter}_f{ci % unique_files}"
@@ -341,24 +402,43 @@ def _windows_to_events(windows: Sequence[Dict[str, Any]], bucket_sec: float = 60
 
 
 def featurize_trace(trace: Dict[str, Any], tick_step_sec: float = 30.0) -> Tuple[List[float], List[List[float]]]:
-    """Return (tick_times, feature_rows) across a normalised trace (events or windows)."""
-    raw_events = trace.get("events")
-    if raw_events is None and isinstance(trace.get("windows"), list):
-        raw_events = _windows_to_events(trace["windows"], float(trace.get("bucket_sec") or 60.0))
-    raw_events = raw_events or []
-    events = [normalize_event(e, float(i * 10)) for i, e in enumerate(raw_events)]
+    """Return (tick_times, feature_rows) across a strictly validated trace (events or windows)."""
+    step_f = _require_finite_number(tick_step_sec, "tick_step_sec", strictly_positive=True)
+    if not isinstance(trace, dict):
+        raise ValueError("Trace must be an object")
+
+    has_events = "events" in trace and trace["events"] is not None
+    has_windows = "windows" in trace and trace["windows"] is not None
+    if not has_events and not has_windows:
+        raise ValueError("Trace must contain 'events' or 'windows' list")
+
+    if has_events:
+        raw_events = trace["events"]
+        if not isinstance(raw_events, list):
+            raise ValueError("Trace 'events' field must be a list")
+        events = [normalize_event(e, float(i * 10)) for i, e in enumerate(raw_events)]
+    else:
+        raw_windows = trace["windows"]
+        if not isinstance(raw_windows, list):
+            raise ValueError("Trace 'windows' field must be a list")
+        bucket_raw = trace.get("bucket_sec")
+        bucket_f = 60.0 if bucket_raw is None else _require_finite_number(bucket_raw, "bucket_sec", strictly_positive=True)
+        converted = _windows_to_events(raw_windows, bucket_f)
+        events = [normalize_event(e, float(i * 10)) for i, e in enumerate(converted)]
+
     events.sort(key=lambda e: e["ts_sec"])
     if not events:
         return ([0.0], [[0.0] * len(FEATURE_NAMES)])
     start = events[0]["ts_sec"]
     end = events[-1]["ts_sec"]
     ticks: List[float] = []
-    t = start + tick_step_sec
+    t = start + step_f
     while t <= end + 1e-6:
         ticks.append(round(t, 2))
-        t += tick_step_sec
-    if not ticks:
-        ticks = [round(end, 2)]
+        t += step_f
+    # Always include the final observed event timestamp (exact `end`, never rounded below `end`)
+    if not ticks or (end - ticks[-1]) > 1e-6:
+        ticks.append(end)
     rows = [extract_tick_features(events, tk, start) for tk in ticks]
     return ticks, rows
 
@@ -387,7 +467,12 @@ def deterministic_safety_fuse(feats: Sequence[float]) -> Tuple[bool, str, str]:
     """
     d = dict(zip(FEATURE_NAMES, feats))
     # 1. Catastrophic token spike: >= ~1.5M tokens in 5m (~18M/h) with near-zero progress density
-    if d["log_tok_5m"] >= math.log1p(1500.0) and d["progress_density_5m"] < 0.15 and d["unique_state_ratio_5m"] < 0.35:
+    #    and either stagnant state ratio (<0.35) or >= 1.5M tokens burned on a single unique state.
+    if (
+        d["log_tok_5m"] >= math.log1p(1500.0)
+        and d["progress_density_5m"] < 0.15
+        and (d["unique_state_ratio_5m"] < 0.35 or d["log_tok_per_unique_state_5m"] >= math.log1p(1500.0))
+    ):
         return True, "token_spike_22_5m", "fuse_extreme_token_burn_no_progress"
     # 2. Exit 75 queue_unclaimed storm: >= 4 exit 75s in 5m (or 4 consecutive) with zero progress
     if (d["exit75_count_5m"] >= 0.8 or d["exit75_streak"] >= 0.8) and d["empty_progress_min"] >= 0.25:

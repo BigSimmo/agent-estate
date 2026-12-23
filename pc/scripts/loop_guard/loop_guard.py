@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,8 +24,87 @@ for p in (str(SCRIPT_DIR), str(PARENT_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from _common import percentile, read_json, wilson_ci, write_json  # noqa: E402
+from _common import percentile, wilson_ci, write_json  # noqa: E402
 import trace_schema as ts  # noqa: E402
+
+OPAQUE_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _safe_trace_id(raw_id: Any, surrogate_idx: int = 0) -> str:
+    if isinstance(raw_id, str) and OPAQUE_TRACE_ID_RE.fullmatch(raw_id):
+        return raw_id
+    return f"surrogate-{surrogate_idx:04d}"
+
+
+def _safe_model_status(weights: Optional[Dict[str, Any]]) -> str:
+    if weights is None:
+        return "fuses_only_no_weights"
+    raw = weights.get("model_status")
+    if isinstance(raw, str) and OPAQUE_TRACE_ID_RE.fullmatch(raw):
+        return raw
+    return "loaded"
+
+
+def _is_finite_real(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _validate_weights(weights: Any) -> Dict[str, Any]:
+    if not isinstance(weights, dict):
+        raise ValueError("Weights must be an object")
+    n_feat = len(ts.FEATURE_NAMES)
+    mean = weights.get("scaler_mean")
+    std = weights.get("scaler_std")
+    if not isinstance(mean, list) or len(mean) != n_feat or not all(_is_finite_real(v) for v in mean):
+        raise ValueError("Weights scaler_mean is invalid")
+    if not isinstance(std, list) or len(std) != n_feat or not all(_is_finite_real(v) and float(v) > 0.0 for v in std):
+        raise ValueError("Weights scaler_std is invalid")
+    layers = weights.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("Weights layers must be a non-empty list")
+    prev_dim = n_feat
+    for layer in layers:
+        if not isinstance(layer, dict):
+            raise ValueError("Weights layer must be an object")
+        act = layer.get("activation", "linear")
+        if act not in ("relu", "linear"):
+            raise ValueError("Weights layer activation is invalid")
+        w_mat = layer.get("w")
+        b_vec = layer.get("b")
+        if not isinstance(w_mat, list) or not w_mat or not isinstance(b_vec, list) or len(b_vec) != len(w_mat):
+            raise ValueError("Weights layer shape is invalid")
+        if not all(_is_finite_real(bv) for bv in b_vec):
+            raise ValueError("Weights layer bias is invalid")
+        for row in w_mat:
+            if not isinstance(row, list) or len(row) != prev_dim or not all(_is_finite_real(rv) for rv in row):
+                raise ValueError("Weights layer matrix is invalid")
+        prev_dim = len(w_mat)
+    if prev_dim != 1:
+        raise ValueError("Weights final layer output dimension must be 1")
+    th = weights.get("threshold")
+    if not _is_finite_real(th) or not (0.0 <= float(th) <= 1.0):
+        raise ValueError("Weights threshold is invalid")
+    temp = weights.get("temperature")
+    if not _is_finite_real(temp) or float(temp) <= 0.0:
+        raise ValueError("Weights temperature is invalid")
+    if "consecutive_k" in weights and weights["consecutive_k"] is not None:
+        ck = weights["consecutive_k"]
+        if not isinstance(ck, int) or isinstance(ck, bool) or ck < 1:
+            raise ValueError("Weights consecutive_k is invalid")
+    return weights
+
+
+def _load_weights_strict(path_str: str) -> Dict[str, Any]:
+    path = Path(path_str)
+    if not path.is_file():
+        raise FileNotFoundError("Weights file not found")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    return _validate_weights(obj)
+
+
+def _emit_invalid_input(msg: str) -> None:
+    print(json.dumps({"status": "INVALID_INPUT", "error": msg}), file=sys.stderr)
+    raise SystemExit(2)
 
 
 def _sigmoid(x: float) -> float:
@@ -76,8 +156,17 @@ def score_trace(
     consecutive_k_override: Optional[int] = None,
     tick_step_sec: float = 30.0,
     onnx_session: Any = None,
+    surrogate_idx: int = 0,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    if weights is not None:
+        _validate_weights(weights)
+    if threshold_override is not None:
+        if not _is_finite_real(threshold_override) or not (0.0 <= float(threshold_override) <= 1.0):
+            raise ValueError("Invalid threshold_override")
+    if consecutive_k_override is not None:
+        if not isinstance(consecutive_k_override, int) or isinstance(consecutive_k_override, bool) or consecutive_k_override < 1:
+            raise ValueError("Invalid consecutive_k_override")
     ticks, feat_rows = ts.featurize_trace(trace, tick_step_sec=tick_step_sec)
     th = float(threshold_override if threshold_override is not None else (weights["threshold"] if weights else 0.85))
     consec_k = int(consecutive_k_override if consecutive_k_override is not None else (weights.get("consecutive_k", 2) if weights else 2))
@@ -148,7 +237,7 @@ def score_trace(
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
-        "trace_id": trace.get("trace_id", "unknown"),
+        "trace_id": _safe_trace_id(trace.get("trace_id"), surrogate_idx),
         "flagged": flagged,
         "action": action,
         "fault_class": fault_class,
@@ -156,30 +245,40 @@ def score_trace(
         "max_probability": round(max_prob, 4),
         "flag_ts_sec": flag_ts,
         "ticks_scored": len(ticks),
-        "model_status": (weights.get("model_status", "loaded") if weights else "fuses_only_no_weights"),
+        "model_status": _safe_model_status(weights),
         "top_features": _top_feature_signals(peak_feats, weights),
         "score_ms": round(elapsed_ms, 3),
     }
 
 
 def _load_traces_flexible(path: Path) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        raise FileNotFoundError("Trace input file not found")
     if path.suffix.lower() == ".jsonl":
-        out = []
+        out: List[Dict[str, Any]] = []
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line:
-                out.append(json.loads(line))
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("Each JSONL trace line must be an object")
+                out.append(item)
         return out
-    obj = read_json(path)
+    obj = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(obj, list):
+        if not all(isinstance(x, dict) for x in obj):
+            raise ValueError("Trace list items must be objects")
         return obj
     if isinstance(obj, dict):
         for k in ("traces", "cases", "items", "suite"):
-            if isinstance(obj.get(k), list):
-                return obj[k]
-        if "events" in obj:
+            if k in obj:
+                seq = obj[k]
+                if not isinstance(seq, list) or not all(isinstance(x, dict) for x in seq):
+                    raise ValueError("Trace suite field must be a list of objects")
+                return seq
+        if "events" in obj or "windows" in obj:
             return [obj]
-    raise ValueError(f"Unrecognised trace suite format in {path}")
+    raise ValueError("Unrecognised trace suite format")
 
 
 def _trace_label(tr: Dict[str, Any]) -> Optional[int]:
@@ -205,7 +304,7 @@ def _trace_label(tr: Dict[str, Any]) -> Optional[int]:
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
-    weights = read_json(Path(args.weights)) if args.weights else None
+    weights = _load_weights_strict(args.weights) if args.weights else None
     onnx_sess = None
     if args.onnx:
         import onnxruntime as ort
@@ -216,13 +315,14 @@ def cmd_eval(args: argparse.Namespace) -> None:
     tp = fp = tn = fn = 0
     ttd_secs: List[float] = []
     lat_ms: List[float] = []
-    for tr in traces:
+    for idx, tr in enumerate(traces):
         res = score_trace(
             tr,
             weights=weights,
             threshold_override=args.threshold,
             tick_step_sec=args.tick_step_sec,
             onnx_session=onnx_sess,
+            surrogate_idx=idx,
         )
         results.append(res)
         lat_ms.append(res["score_ms"])
@@ -262,7 +362,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
         "ttd_max_sec": round(max(ttd_secs), 1) if ttd_secs else None,
         "score_ms_p50": round(percentile(lat_ms, 50), 3) if lat_ms else None,
         "score_ms_p95": round(percentile(lat_ms, 95), 3) if lat_ms else None,
-        "model_status": (weights.get("model_status", "loaded") if weights else "fuses_only_no_weights"),
+        "model_status": _safe_model_status(weights),
         "results": results,
     }
     if args.out:
@@ -329,17 +429,33 @@ def main() -> None:
     elif args.cmd == "schema":
         print(json.dumps({"features": ts.FEATURE_NAMES, "fault_classes": ts.FAULT_CLASSES}, indent=2))
     elif args.cmd == "score":
-        weights = read_json(Path(args.weights)) if args.weights else None
-        onnx_sess = None
-        if args.onnx:
-            import onnxruntime as ort
+        try:
+            weights = _load_weights_strict(args.weights) if args.weights else None
+            onnx_sess = None
+            if args.onnx:
+                import onnxruntime as ort
 
-            onnx_sess = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
-        traces = _load_traces_flexible(Path(args.trace_path))
-        out = [score_trace(tr, weights=weights, threshold_override=args.threshold, tick_step_sec=args.tick_step_sec, onnx_session=onnx_sess) for tr in traces]
-        print(json.dumps(out[0] if len(out) == 1 else out, indent=2))
+                onnx_sess = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
+            traces = _load_traces_flexible(Path(args.trace_path))
+            out = [
+                score_trace(
+                    tr,
+                    weights=weights,
+                    threshold_override=args.threshold,
+                    tick_step_sec=args.tick_step_sec,
+                    onnx_session=onnx_sess,
+                    surrogate_idx=idx,
+                )
+                for idx, tr in enumerate(traces)
+            ]
+            print(json.dumps(out[0] if len(out) == 1 else out, indent=2))
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError):
+            _emit_invalid_input("Invalid trace input, weights, or scoring arguments")
     elif args.cmd == "eval":
-        cmd_eval(args)
+        try:
+            cmd_eval(args)
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError):
+            _emit_invalid_input("Invalid trace suite, weights, or scoring arguments")
 
 
 if __name__ == "__main__":
