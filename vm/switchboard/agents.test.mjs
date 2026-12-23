@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import {
   AGENT_IDS, READER_ROLES, SAFE_WAKE_AGENTS, UNSAFE_WAKE_REASONS,
-  agentForReader, agentStopAliases, isAgentId, isSafeWakeAgent, isValidDirection, wakeRecipe, wakeRefusalReason,
+  agentForReader, agentStopAliases, answerLabel, isAgentId, isSafeWakeAgent, isValidDirection, wakeRecipe, wakeRefusalReason,
 } from './agents.mjs'
 import { createRecipes, localStop } from './pc-line.mjs'
 import { checkedStop } from './pc-send-checked.mjs'
@@ -57,31 +57,38 @@ test('direction validation covers all 72 ordered pairs and rejects self/unknown 
   }
 })
 
-test('createRecipes fails closed with explicit reason for all 6 unverified/unsafe agents', () => {
+test('createRecipes fails closed with explicit reason for all unverified/unsafe agents', () => {
   const launched = []
   const { start } = createRecipes(pc, (...args) => {
     launched.push(args[0])
     return Object.assign(new PassThrough(), { exitCode: null, signalCode: null })
   }, () => ({ status: 0 }))
 
-  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'hermes-local', 'codex'])
+  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'openclaw-local', 'hermes-local', 'codex', 'antigravity', 'grok-bot'])
   assert.equal(Object.keys(UNSAFE_WAKE_REASONS).sort().join(','),
     AGENT_IDS.filter(id => !isSafeWakeAgent(id)).sort().join(','))
 
+  const byAgent = {}
   for (const id of AGENT_IDS) {
     if (isSafeWakeAgent(id)) {
       assert.equal(wakeRefusalReason(id), null)
       assert.doesNotThrow(() => start(id))
+      byAgent[id] = launched.at(-1)
     } else {
       const reason = wakeRefusalReason(id)
       assert.match(reason, /^blocked: /)
       assert.throws(() => start(id), new RegExp('^Error: blocked:'))
     }
   }
-  assert.equal(launched.length, 3)
+  assert.equal(launched.length, 6)
   // codex runs the Hermes stateless Codex transport, never the codex CLI.
-  assert.equal(launched[0], launched[1])
-  assert.match(launched[0], /python\.exe$/)
+  assert.equal(byAgent.codex, byAgent['hermes-local'])
+  assert.match(byAgent.codex, /python\.exe$/)
+  // openclaw-local is the OpenClaw Cloud gateway route, labelled as such.
+  assert.equal(byAgent['openclaw-local'], byAgent['openclaw-cloud'])
+  // antigravity and grok-bot run the stateless API script under plain Node, never agy.exe or grok.exe.
+  assert.match(byAgent.antigravity, /nodejs[\\/]node\.exe$/)
+  assert.match(byAgent['grok-bot'], /nodejs[\\/]node\.exe$/)
   assert.throws(() => start('pc'), /unknown agent/)
   assert.throws(() => start('not-an-agent'), /unknown agent/)
 })
@@ -215,11 +222,24 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
 test('codex uses the hermes recipe and is killed as a local process, never as a gateway run', () => {
   assert.equal(wakeRecipe('codex'), 'hermes')
   assert.equal(wakeRecipe('hermes-cloud'), null)
-  assert.equal(wakeRecipe('openclaw-local'), null)
+  assert.equal(wakeRecipe('openclaw-local'), 'openclaw')
+  assert.equal(wakeRecipe('antigravity'), 'gemini')
+  assert.equal(wakeRecipe('grok-bot'), 'xai')
+  assert.equal(wakeRecipe('claude-cli'), null)
+  assert.equal(wakeRecipe('dot'), null)
   assert.equal(wakeRecipe('not-an-agent'), null)
 })
 
 test('a Hermes stop also stops codex, which shares its runtime', () => {
   const aliases = agentStopAliases('codex')
   assert.ok(aliases.includes('codex') && aliases.includes('hermes') && aliases.includes('hermes-local'))
+})
+
+test('borrowed-model agents carry an honest label, and a stop on OpenClaw Cloud stops OpenClaw Local', () => {
+  assert.match(answerLabel('openclaw-local'), /answered by OpenClaw Cloud, text only/)
+  assert.match(answerLabel('antigravity'), /answered by the Gemini API, text only/)
+  assert.match(answerLabel('grok-bot'), /answered by the xAI Grok API, text only/)
+  assert.equal(answerLabel('openclaw-cloud'), '')
+  assert.equal(answerLabel('__proto__'), '')
+  assert.ok(agentStopAliases('openclaw-local').includes('openclaw-cloud'))
 })

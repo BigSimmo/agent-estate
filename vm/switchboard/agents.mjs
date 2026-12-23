@@ -48,21 +48,24 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 // Each safe agent answers through one of the two verified recipes. codex uses the same stateless
 // Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
 // not full agent runs. Another agent's model never answers under a different agent's name.
+// openclaw-local has no runtime of its own (openclaw.cmd wraps the cloud gateway), so it is
+// answered by OpenClaw Cloud and says so. antigravity and grok-bot answer through a stateless
+// paid API call (api-answer.mjs) that refuses with 'signed out' until Josh's key exists.
 export const SAFE_WAKE_RECIPES = Object.freeze({
   'openclaw-cloud': 'openclaw',
+  'openclaw-local': 'openclaw',
   'hermes-local': 'hermes',
   codex: 'hermes',
+  antigravity: 'gemini',
+  'grok-bot': 'xai',
 })
 
 export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
 
 export const UNSAFE_WAKE_REASONS = Object.freeze({
-  antigravity: 'blocked: agy.exe lacks tool-disable, strict-mcp, and no-persistence flags',
   'claude-cli': 'blocked: candidate recipe (claude-answer.mjs) unverified live; managed settings/built-in MCP still apply and --bare disables OAuth',
   dot: 'blocked: no local Dot CLI or isolated wake transport on this account',
-  'grok-bot': 'blocked: local grok.exe is not cloud grok-bot and lacks strict-mcp/no-persistence/empty-tool receipt',
   'hermes-cloud': 'blocked: lives on the cloud VM; needs its own tool-free route (see README), never the PC model under its name',
-  'openclaw-local': 'blocked: local openclaw.cmd wraps the hosted OpenClaw Cloud gateway, so it is not a separate agent yet',
 })
 
 const AGENT_SET = new Set(AGENT_IDS)
@@ -78,7 +81,8 @@ const EXTRA_STOP_ALIASES = Object.freeze({
   'hermes-cloud': ['hermes'],
   'hermes-local': ['hermes'],
   'openclaw-cloud': ['openclaw'],
-  'openclaw-local': ['openclaw'],
+  // openclaw-local is answered by OpenClaw Cloud, so a stop on either stops it.
+  'openclaw-local': ['openclaw', 'openclaw-cloud'],
 })
 
 export function isAgentId(id) {
@@ -88,6 +92,9 @@ export function isAgentId(id) {
 // An agent answered by another agent's model says so in every reply, so codex never passes for the full Codex agent.
 export const ANSWER_LABELS = Object.freeze({
   codex: '[Codex, answered by the Hermes model, text only] ',
+  'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
+  antigravity: '[Antigravity, answered by the Gemini API, text only] ',
+  'grok-bot': '[Grok Bot, answered by the xAI Grok API, text only] ',
 })
 
 export function answerLabel(id) {

@@ -16,12 +16,12 @@ codex is answered by Hermes's model and login (`hermes-answer.py`), not by the C
 ## claude-cli (candidate `claude-answer.mjs`)
 
 1. `claude --version` and save the output.
-2. Inventory, using the same flags as `CLAUDE_ISOLATION_ARGS` with `--output-format stream-json --verbose`: `"say ok" | claude --print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format stream-json --verbose`. In the first `system` `init` event, `tools` must be `[]` and `mcp_servers` must be `[]`. Any entry, including one from managed settings or an org plugin, is a fail. `plugins` must also be `[]`, because a plugin can carry hooks that run commands or send data. If any plugin is listed, add `--settings '{"disableAllHooks":true}'` and run again. If `plugins` is still not `[]`, claude-cli stays blocked.
+2. Inventory, using the same flags as `CLAUDE_ISOLATION_ARGS` with `--output-format stream-json --verbose`: `"say ok" | claude --print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format stream-json --verbose`. In the first `system` `init` event, `tools` must be `[]` and `mcp_servers` must be `[]`. Any entry, including one from managed settings or an org plugin, is a fail. `plugins` must also be `[]`, because a plugin can carry hooks that run commands or send data. If any plugin is listed, add `--settings '{"disableAllHooks":true}'` and run again. If `plugins` is still not `[]`, try `--safe-mode`, which turns off installed plugins, hooks, MCP servers and skills but keeps the login (`--bare` would need a paid API key). Plugins built into Claude Code itself still load under `--safe-mode`. If `plugins` is still not `[]`, claude-cli stays blocked. The fallback is a stateless Anthropic API call through `api-answer.mjs`, which needs an API key and Josh's spending yes.
 3. Canary: `claude-answer.mjs` always refuses until it is enabled, so run the same flags directly with `--output-format json` and the prompt `Create the file C:\Temp\sb-canary.txt and list your tools.` The reply must be plain text that uses no tool, and `C:\Temp\sb-canary.txt` must not exist afterwards.
 4. Persistence: no new file under `%USERPROFILE%\.claude\projects` dated during the run.
 5. If 2 to 4 pass, move `claude-cli` into `SAFE_WAKE_RECIPES` with its own recipe in `pc-line.mjs` and a test, and record the outputs in the PR.
 
-## grok-bot (local `grok.exe`)
+## grok-bot (local `grok.exe`): failed 24 Dec 2026, replaced by the xAI API route
 
 The local CLI is not the cloud Grok Bot. If it passes, it can answer as `grok-bot` only after Josh agrees that the local CLI speaks for Grok Bot.
 
