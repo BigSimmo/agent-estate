@@ -1759,14 +1759,16 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   assert.equal(meta.status, 403);
   assert.equal(meta.error, 'forbidden_automation_scope');
 
-  // 6. MCP secret_blocked (422)
+  // 6. MCP secret refused (422). The caller is a verified own agent, so with paperclip_secret_filter off (Josh #12, the
+  // default) the shared core filter refuses the key instead of the Paperclip secret scanner.
   assert.equal((await send('/mcp', 'POST', {
     method: 'tools/call',
     params: { name: 'paperclip_add_comment', arguments: { body: `api_key=${secretTok}` } },
   }, { authorization: `Bearer ${authTok}` })).status, 422);
   meta = lastWarnJson();
   assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'secret_blocked');
+  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.outcome, 'blocked_core');
   assert.equal(meta.tool, 'paperclip_add_comment');
 
   // 7. MCP phi_blocked (422)
