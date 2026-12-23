@@ -43,6 +43,17 @@ const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export function buildLeaseVerifiedCallerAuth(agentSlug, expiresAt) {
+  const slug = typeof agentSlug === 'string' ? agentSlug.trim().toLowerCase() : '';
+  if (!slug || !Number.isFinite(expiresAt)) return null;
+  return {
+    verified: true,
+    verificationMethod: 'upstream_agents_me',
+    agentId: slug,
+    expiresAt,
+  };
+}
+
 const adoptBinding = (lease) => sha(JSON.stringify(['adopt-v1', lease.runId, lease.agentId, lease.agentSlug, lease.issueId]));
 const QUEUE_UNCLAIMED = {
   status: 'failed', exitCode: 75, reason: 'queue_unclaimed',
@@ -487,6 +498,13 @@ export class LeaseStore {
     if (now < lease.lastHeartbeatAt) return lease;
     lease.lastHeartbeatAt = now;
     lease.expiresAt = Math.min(now + ttlMs, lease.deadlineAt ?? Infinity);
+    if (lease.verifiedCallerAuth && typeof lease.verifiedCallerAuth === 'object' &&
+        !Array.isArray(lease.verifiedCallerAuth) && lease.verifiedCallerAuth.verified === true &&
+        lease.verifiedCallerAuth.expiresAt !== undefined && lease.verifiedCallerAuth.expiresAt !== null) {
+      lease.verifiedCallerAuth.expiresAt = typeof lease.verifiedCallerAuth.expiresAt === 'string'
+        ? new Date(lease.expiresAt).toISOString()
+        : lease.expiresAt;
+    }
     this.persist();
     return lease;
   }
@@ -1136,6 +1154,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           lastHeartbeatAt: now,
           expiresAt: now + opts.ttlMs,
           heartbeatIntervalMs: opts.heartbeatIntervalMs,
+          verifiedCallerAuth: buildLeaseVerifiedCallerAuth(slug, now + opts.ttlMs),
         });
       }
       if (next.size !== Object.keys(previous).length) {
@@ -1457,13 +1476,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
           agentFilterSlug, claimedAt, profile);
         if (!fullWip.ok) { noteSkip(fullWip.reason); continue; }
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
+        const leaseExpiresAt = claimedAt + Math.min(opts.ttlMs, timeoutMs);
         const lease = {
           leaseId: randomUUID(), issueId:issue.id, identifier:issue.identifier || issue.id,
           agentId:rec.agentId, agentSlug:rec.agentSlug, runId:rec.runId, projectId, repo:resources[0] ?? null,
           resources, folderUnknown,
           status:issue.status, kind:'remote_run', wakeupId:null, claimedAt, lastHeartbeatAt:claimedAt,
-          deadlineAt:claimedAt + timeoutMs, expiresAt:claimedAt + Math.min(opts.ttlMs, timeoutMs),
+          deadlineAt:claimedAt + timeoutMs, expiresAt:leaseExpiresAt,
           heartbeatIntervalMs:opts.heartbeatIntervalMs, timeoutMs, workerProfile:profile,
+          verifiedCallerAuth: buildLeaseVerifiedCallerAuth(rec.agentSlug, leaseExpiresAt),
         };
         store.addLease(lease);
         queueWaits.delete(queueKey(rec));
@@ -1585,6 +1606,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
           lastHeartbeatAt: claimedAt,
           expiresAt: claimedAt + opts.ttlMs,
           heartbeatIntervalMs: opts.heartbeatIntervalMs,
+          verifiedCallerAuth: buildLeaseVerifiedCallerAuth(cand.targetAgentSlug, claimedAt + opts.ttlMs),
         };
         store.addLease(lease);
         return { ok: true, lease, issue: updatedIssue };
