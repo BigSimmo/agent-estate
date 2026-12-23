@@ -188,6 +188,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  CLOSE_REQUEST_DONE_NOTE,
   latestCloseRequest,
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
@@ -195,6 +196,7 @@ import {
   askReviewer, REVIEW_ROTA_DEFAULT, reviewRota, reviewRouterMode,
   mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
+import { textHasValidProof } from './paperclip-ops-common.mjs';
 
 const pingUrl = 'https://hc-ping.com/test-check';
 
@@ -3635,6 +3637,45 @@ test('close request: sets the requested status with a note and verifies it saved
   assert.equal(w[0][2].status, 'cancelled');
   assert.match(w[0][2].comment, /close request/);
   assert.doesNotMatch(w[0][2].comment, /^\s*CLOSE-REQUEST:/i);
+  assert.equal(w[0][2].comment.includes('[PROOF]'), false);
+});
+
+test('close request: board-authored done appends valid single-line [PROOF] while cancelled and agent-authored stay unchanged', async (t) => {
+  const boardDone = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done - PR merged')] });
+  const rDone = await sweepOnce(boardDone.options);
+  assert.deepEqual(rDone.closeRequests.closed, [{ issueId: 'C1', status: 'done', cancelledRuns: [] }]);
+  const donePatch = boardDone.crWrites();
+  assert.deepEqual(donePatch.map(([method, url]) => `${method} ${url}`), ['PATCH /api/issues/C1']);
+  const doneComment = donePatch[0][2].comment;
+  assert.equal(donePatch[0][2].status, 'done');
+  assert.match(doneComment, CLOSE_REQUEST_DONE_NOTE);
+  assert.doesNotMatch(doneComment, /^\s*CLOSE-REQUEST:/i);
+  assert.deepEqual(textHasValidProof(doneComment), { valid: true, forgedWebhookProof: false });
+  const proofLines = doneComment.split(/\r?\n/).filter((line) => line.startsWith('[PROOF]'));
+  assert.deepEqual(proofLines, [
+    `[PROOF] command=paperclip-sweeper-close-request comment=cr1 verified_at=${new Date(boardDone.options.nowMs).toISOString()}`,
+  ]);
+
+  const weirdId = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { id: 'cr 1\nnext' })] });
+  await sweepOnce(weirdId.options);
+  const weirdComment = weirdId.crWrites()[0][2].comment;
+  assert.deepEqual(textHasValidProof(weirdComment), { valid: true, forgedWebhookProof: false });
+  assert.deepEqual(weirdComment.split(/\r?\n/).filter((line) => line.startsWith('[PROOF]')), [
+    `[PROOF] command=paperclip-sweeper-close-request comment=cr_1_next verified_at=${new Date(weirdId.options.nowMs).toISOString()}`,
+  ]);
+
+  const nullId = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { id: null })] });
+  await sweepOnce(nullId.options);
+  const nullComment = nullId.crWrites()[0][2].comment;
+  assert.deepEqual(textHasValidProof(nullComment), { valid: true, forgedWebhookProof: false });
+  assert.deepEqual(nullComment.split(/\r?\n/).filter((line) => line.startsWith('[PROOF]')), [
+    `[PROOF] command=paperclip-sweeper-close-request comment=unknown verified_at=${new Date(nullId.options.nowMs).toISOString()}`,
+  ]);
+
+  const agentDone = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
+  const rAgent = await sweepOnce({ ...agentDone.options, closeRequestAgentIds: 'a2' });
+  assert.deepEqual(rAgent.closeRequests.closed, [{ issueId: 'C1', status: 'done', cancelledRuns: [] }]);
+  assert.equal(agentDone.crWrites()[0][2].comment.includes('[PROOF]'), false);
 });
 
 test('close request: on 409 cancels live runs once and retries the status once', async (t) => {
