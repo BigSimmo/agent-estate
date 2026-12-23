@@ -136,26 +136,41 @@ function safeLogPath(rawUrl) {
   } catch {
     pathname = String(rawUrl || '/').split('?')[0];
   }
-  return safeLogFreeText(safeLogText(pathname.replace(SECRET_LIKE_LOG_RE, '[redacted]'), 200));
+  return safeLogFreeText(pathname.replace(SECRET_LIKE_LOG_RE, '[redacted]'), 200);
 }
 
 // Caller-controlled text (URL path, MCP sub-path, tool name, user-agent) goes through the same secret and patient
-// filters the proxy enforces on bodies, decoded and raw, before it can reach the log. Any hit, or a filter error,
-// drops the whole field.
-function safeLogFreeText(value) {
+// filters the proxy enforces on bodies before it can reach the log: raw and percent-decoded (up to three layers, so
+// double-encoding does not hide it), and checked whole before it is cut to length, so a name and number split by the
+// cut are still caught. Any hit, or a filter error, drops the whole field.
+const LOG_CHECK_MAX = 16384;
+function logTextIsSensitive(value) {
+  const raw = String(value ?? '').slice(0, LOG_CHECK_MAX);
+  if (!raw) return false;
+  const variants = [raw];
+  let current = raw;
+  for (let i = 0; i < 3; i += 1) {
+    let next;
+    try { next = decodeURIComponent(current); } catch { break; }
+    if (next === current) break;
+    variants.push(next);
+    current = next;
+  }
+  const text = variants.join('\n');
+  try {
+    if (checkSecrets(text).blocked || checkPaperclipPhi(text).blocked) return true;
+    const masked = redactObjectPatientData({ text }, { maskCore: false });
+    return Boolean(masked.blocked || masked.changed);
+  } catch {
+    return true;
+  }
+}
+
+function safeLogFreeText(value, maxLen = 200) {
   const raw = String(value ?? '');
   if (!raw) return raw;
-  let decoded = raw;
-  try { decoded = decodeURIComponent(raw); } catch { /* keep raw */ }
-  const text = decoded === raw ? raw : `${raw}\n${decoded}`;
-  try {
-    if (checkSecrets(text).blocked || checkPaperclipPhi(text).blocked) return '[redacted]';
-    const masked = redactObjectPatientData({ text }, { maskCore: false });
-    if (masked.blocked || masked.changed) return '[redacted]';
-  } catch {
-    return '[redacted]';
-  }
-  return raw;
+  if (logTextIsSensitive(raw)) return '[redacted]';
+  return safeLogText(raw, maxLen);
 }
 
 function safeLogCode(value) {
@@ -167,7 +182,7 @@ function safeLogCode(value) {
 function safeLogClient(req) {
   const ua = req?.headers?.['user-agent'];
   if (!ua) return null;
-  return safeLogFreeText(safeLogText(String(ua).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64).trim()) || null;
+  return safeLogFreeText(String(ua).replace(SECRET_LIKE_LOG_RE, '[redacted]'), 64).trim() || null;
 }
 
 function warnRefusal({ status, method, pathname, error, reason, outcome, reasons, caller, req, tool, subMethod, subPath }) {
@@ -191,8 +206,14 @@ function warnRefusal({ status, method, pathname, error, reason, outcome, reasons
   if (client) meta.client = client;
   // Tool names and sub-methods come from the request body: real ones are plain tokens, so anything else is dropped.
   if (tool) meta.tool = safeLogFreeText(safeLogCode(String(tool)) || '[redacted]');
-  if (subMethod) meta.subMethod = safeLogCode(String(subMethod)) || '[redacted]';
+  if (subMethod) meta.subMethod = safeLogFreeText(safeLogCode(String(subMethod)) || '[redacted]');
   if (subPath) meta.subPath = safeLogPath(subPath);
+  // A name in one field and a number in another can pair up in the one log line, so check the caller-controlled
+  // fields together too and drop them all on a hit.
+  const freeFields = ['path', 'subPath', 'tool', 'subMethod', 'client'].filter((k) => typeof meta[k] === 'string');
+  if (freeFields.length > 1 && logTextIsSensitive(freeFields.map((k) => meta[k]).join('\n'))) {
+    for (const k of freeFields) meta[k] = '[redacted]';
+  }
   console.warn(`[paperclip-guard-proxy] refused ${JSON.stringify(meta)}`);
 }
 

@@ -1868,6 +1868,90 @@ test('refusal logs drop caller-controlled path, sub-path, tool, method and user-
   }
 });
 
+test('refusal logs catch a name and UMRN split across fields, double-encoded, or cut by the length limit', {
+  skip: !vendorStaged,
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
+      return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
+    }
+    if (url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: null,
+    automationKey: 'auto-key-secret-value-1234567890',
+    boardKey: 'board-key-secret-value-1234567890',
+    boardUserId: 'owner-1',
+    uploads: false,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const lastWarnJson = () => {
+    const line = String(warn.mock.calls.at(-1)?.arguments?.[0] || '');
+    assert.match(line, /^\[paperclip-guard-proxy\] refused \{/);
+    return JSON.parse(line.slice('[paperclip-guard-proxy] refused '.length));
+  };
+  const send = (path, method, body, headers = {}) => fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const agent = { authorization: 'Bearer agent-tok-secret-value' };
+
+  // Name in the path, UMRN in the user-agent: each passes alone, together they pair up in the one log line.
+  assert.equal((await send('/api/board-api-keys/Jane-Citizen', 'GET', undefined, {
+    ...agent, 'user-agent': 'UMRN A9876543',
+  })).status, 403);
+  let meta = lastWarnJson();
+  assert.equal(meta.error, 'forbidden_non_board_route');
+  assert.equal(meta.path, '[redacted]');
+  assert.equal(meta.client, '[redacted]');
+
+  // Name in the MCP sub-path, UMRN in the sub-method.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'UMRN-A9876543', path: '/api/board-api-keys/Jane-Citizen' } },
+  }, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.tool, '[redacted]');
+  assert.equal(meta.subMethod, '[redacted]');
+  assert.equal(meta.subPath, '[redacted]');
+
+  // Double percent-encoding.
+  assert.equal((await send('/api/board-api-keys/Jane%2520Citizen%2520UMRN%2520A9876543', 'GET', undefined, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '[redacted]');
+
+  // The pair straddles the 200-character cut, so the kept part would hold the name and half the number.
+  assert.equal((await send(`/api/board-api-keys/${'a'.repeat(162)}/Jane-Citizen-UMRN-A9876543`, 'GET', undefined, agent)).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '[redacted]');
+
+  // Ordinary text in several fields together still shows.
+  assert.equal((await send('/mcp', 'POST', {
+    method: 'tools/call',
+    params: { name: 'paperclipApiRequest', arguments: { method: 'get', path: '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc' } },
+  }, { ...agent, 'user-agent': 'claude-code/2.1.3 (external, cli)' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/mcp');
+  assert.equal(meta.tool, 'paperclipApiRequest');
+  assert.equal(meta.subMethod, 'GET');
+  assert.equal(meta.subPath, '/api/board-api-keys/3f2c1a9e-1111-4222-8333-123456789abc');
+  assert.equal(meta.client, 'claude-code/2.1.3 (external, cli)');
+
+  const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
+  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'A987', 'agent-tok-secret-value']) {
+    assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
+  }
+});
+
 test('identity resolution never probes /api/me and preserves cookie, OAuth bearer, agent key, and cache semantics', {
   skip: !vendorStaged,
 }, async (t) => {
