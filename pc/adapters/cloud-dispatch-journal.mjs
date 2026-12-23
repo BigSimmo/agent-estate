@@ -25,6 +25,11 @@ export function cloudDispatchJournal(issue, reviewWake) {
       try { lstatSync(file); return true; }
       catch (error) { if (error.code === "ENOENT") return false; throw error; }
     },
+    // How long the reservation has stood, from the file itself, so a partial record still has an age. Null when there is none.
+    ageMs(now = Date.now()) {
+      try { return now - lstatSync(file).mtimeMs; }
+      catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    },
     reserve(transport, planId) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       let fd;

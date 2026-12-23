@@ -12,6 +12,10 @@
 8. **Edge Hub.** Look for `backups/<id>.json` in the hub’s Cloudflare backup storage. The source uses R2 with KV as a fallback. The matching **Agent API Keys** item name is unverified. The existing `edge-backup.ps1` uses Windows Credential Manager. Once access and the key are available on a clean machine, run `pwsh -File edge-backup.ps1 -Action verify-restore -Id <id>`. Look for `ok`, `sha256Match` and a positive file count. This checks a small configuration ZIP through the hub API. A current usable snapshot, a copy and restore command that work without Cloudflare, and a complete live-state rebuild are unverified.
 9. Run `node pc/scripts/backup-gate/run.mjs --strict` from the repo and check every intended kind in its output. [PR 119](https://github.com/BigSimmo/agent-estate/pull/119) provides the [fixture runner](../pc/scripts/backup-gate/README.md). Its `ocenc` test uses a different envelope from the two W5 cloud archives. Fixture passes show what the fixture opened. A clean-machine app open and health check for all six services remain unverified.
 
+## F199 Portable setup from files
+
+Run `node docs/portable-setup/check.mjs` with Node.js 24. It copies the files listed in the [portable setup manifest](portable-setup/manifest.json) into a new temporary folder, checks each SHA-256 and starts the result there. A missing or altered file, a machine path, or an undeclared variable or import fails it. After changing a listed file on purpose, update its hash in the manifest. The setup is synthetic. It shows the method works and does not show that any real service can be rebuilt.
+
 ## F200 Bus factor
 
 1. **Agent or Paperclip.** Have Hermes Cloud coordinate an agent handover in the existing task. Hermes Local is the coordination backup. If Paperclip itself is down, keep one offline incident note, pause new intake, rebuild Paperclip from R2, and reconcile the note and open work before resuming. A named human alternate with their own access is unverified.
@@ -38,6 +42,8 @@
 ## F135 Two of everything
 
 The structured redundancy register lives in [`registry/redundancy.json`](../registry/redundancy.json) and is validated by `node --test registry/test-redundancy.mjs`. Every critical agent, service, route and backup records its primary, its secondary (or an explicit `GAP`), whether the secondary is proven (`true`, `false`, or `GAP`), and a `proof_ref` pointing back to this runbook or `pc/scripts/backup-gate/`.
+
+The same test file also runs a stricter recovery-copy check (JOSA-1122). A component passes only with a second copy that is proven and sits in a different failure domain (`primary_domain` and `secondary_domain`). The real register's result is printed, not enforced. No domains are declared yet, so no component passes; the domain names still need to be agreed.
 
 Current explicit `GAP`s (no second exists — 10 of 17 entries):
 

@@ -147,7 +147,9 @@ test('each state', () => {
   assert.deepEqual(only({ files: ['vm/services/paperclip-phi.mjs'] }), [STATES.review]);
   assert.deepEqual(only({ statuses: [{ context: 'guard-review', state: 'failure' }] }), [STATES.review]);
   assert.deepEqual(only({ comments: [say(T(9), `REVIEW: CHANGES ${HEAD}\nREVIEWER: hermes`)] }), [STATES.work]);
-  assert.deepEqual(only({ files: ['vm/services/paperclip-phi.mjs'], comments: [say(T(9), `REVIEW: APPROVE ${HEAD}\nREVIEWER: hermes`)] }), [STATES.ready]);
+  assert.deepEqual(only({ files: ['vm/services/paperclip-guard-proxy.mjs'], comments: [say(T(9), `REVIEW: APPROVE ${HEAD}\nREVIEWER: hermes`)] }), [STATES.ready]);
+  // Item 14: an owner-words path (PHI here) also needs Josh's JOSH-WORDS, so an agent approval alone is not ready.
+  assert.deepEqual(only({ files: ['vm/services/paperclip-phi.mjs'], comments: [say(T(9), `REVIEW: APPROVE ${HEAD}\nREVIEWER: hermes`)] }), [STATES.review]);
 });
 
 test('a PsychSift database change waits for Josh but he can still press Merge', () => {
@@ -275,8 +277,7 @@ test('a must-fix closed after two review rounds shows ready, as the review check
 });
 
 test('a comment edit that also changes a protected file\'s mode never shows ready', async () => {
-  const file = 'pc/adapters/estop-guard.mjs';
-  const show = async (mode) => {
+  const show = async (mode, file = 'vm/services/paperclip-guard-proxy.mjs') => {
     const api = {
       call: async (method, path) => {
         if (path.endsWith('/pulls/789')) return { ...facts().pr, base: { sha: 'd'.repeat(40) } };
@@ -291,4 +292,6 @@ test('a comment edit that also changes a protected file\'s mode never shows read
   };
   assert.ok((await show('100644')).includes(STATES.ready));
   assert.ok(!(await show('100755')).includes(STATES.ready));
+  // Item 14: a comment-only edit to an owner-words file (ESTOP here) still needs JOSH-WORDS, so it never shows ready.
+  assert.ok(!(await show('100644', 'pc/adapters/estop-guard.mjs')).includes(STATES.ready));
 });

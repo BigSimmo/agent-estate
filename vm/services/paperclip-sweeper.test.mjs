@@ -119,6 +119,67 @@ test('board cadence re-reads ESTOP before a stage or status document write', asy
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('board cadence caches linked PR risk lookups, sends optional GitHub token, and does not cache 403 failures', async () => {
+  const min = 60 * 1000;
+  const hour = 60 * min;
+  const start = Date.parse('2026-12-23T00:00:00Z');
+  const updatedAt = new Date(start - 2 * hour).toISOString();
+  const closedIssue = { id: 'closed', status: 'in_review', assigneeAgentId: 'author', updatedAt,
+    kvLabels: {}, description: 'https://github.com/example/project/pull/10' };
+  const openIssue = { id: 'open', status: 'in_review', assigneeAgentId: 'author', updatedAt,
+    kvLabels: {}, description: 'https://github.com/example/project/pull/20' };
+  const agentsById = new Map([
+    ['author', { id: 'author', name: 'author', status: 'idle' }],
+    ['reviewer', { id: 'reviewer', name: 'reviewer', status: 'idle' }],
+  ]);
+  const call = async (method, route) => ({ statusCode: 200, json: route.endsWith('/comments') ? [] :
+    route.endsWith('/closed') ? closedIssue : openIssue });
+  const seen = [];
+  let failOpen = false;
+  const githubRequest = async (url, init) => {
+    seen.push({ url, auth: init?.headers?.Authorization });
+    if (url.endsWith('/pulls/10')) return { ok: true, json: async () => ({ state: 'closed' }) };
+    if (failOpen) return { ok: false, status: 403, json: async () => ({}) };
+    return { ok: true, json: async () => ({ state: 'open', body: 'RISK: high\nAUTHOR-AGENT: author' }) };
+  };
+  const state = {};
+  const runAt = async (nowMs, token = '') => {
+    const report = {};
+    await runBoardCadence({ report, issues: [closedIssue, openIssue], call, writerKey: 'fixture', nowMs, state, agentsById,
+      companyRuns: [], options: { boardCadence: 'auto', reviewRouter: 'on', reviewRota: ['reviewer'], githubRequest, githubToken: token } });
+    return report.boardCadence;
+  };
+  // Sweep 1: both fetched; optional token omitted when blank.
+  let res = await runAt(start, '');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].auth, undefined);
+  assert.equal(res.failures.length, 0);
+  assert.deepEqual(res.reviewStages.map(({ id }) => id), ['open']);
+  // Sweep 2 (+10 min): both served from cache.
+  res = await runAt(start + 10 * min, 'tok-placeholder');
+  assert.equal(seen.length, 2);
+  assert.deepEqual(res.reviewStages.map(({ id }) => id), ['open']);
+  // Sweep 3 (+20 min): open PR refreshes (15 min TTL) with Bearer token; closed PR stays cached (6 h TTL).
+  res = await runAt(start + 20 * min, 'tok-placeholder');
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].url, 'https://api.github.com/repos/example/project/pulls/20');
+  assert.equal(seen[2].auth, 'Bearer tok-placeholder');
+  // Sweep 4 (+40 min): 403 error is not cached and breaks cleanSince honestly.
+  failOpen = true;
+  res = await runAt(start + 40 * min, 'tok-placeholder');
+  assert.equal(seen.length, 4);
+  assert.equal(res.failures[0].reason, 'github_http_403');
+  assert.equal(state.boardCadence.cleanSince, null);
+  // Sweep 5 (+41 min): retries failed open PR immediately; closed PR still cached.
+  failOpen = false;
+  res = await runAt(start + 41 * min, 'tok-placeholder');
+  assert.equal(seen.length, 5);
+  assert.equal(res.failures.length, 0);
+  // Sweep 6 (+7 h): closed PR TTL expired and refreshes too.
+  res = await runAt(start + 7 * hour, 'tok-placeholder');
+  assert.equal(seen.length, 7);
+});
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -1061,9 +1122,10 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.equal(first.morningBrief, preview.morningBrief);
   assert.ok(first.notified.every((entry) => entry.kind === 'escalations'));
   const body = first.morningBrief;
-  assert.match(body, /Needs you\n1\. JOSA-2.*Choose a destination/);
+  assert.match(body, /Needs you \(9\)\n1\. JOSA-2.*Choose a destination/);
   assert.match(body, /Recommended answer: Approve this draft/);
-  assert.match(body, /\d+ more/);
+  assert.match(body, /## Needs you \(9\)\n(?:\d\. .*\n){9}\n## Left out of Needs you\n- None\n/);
+  assert.doesNotMatch(body, /\d+ more/);
   assert.doesNotMatch(body, /Leaky free text/);
   assert.doesNotMatch(body, /x{141}/);
   assert.match(body, /Recommended answer: x{140}\n/);
@@ -1078,6 +1140,75 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
   assert.doesNotMatch(body, /JOSA-(?:8|10|11)\b|Jane Citizen|A1234567|Raw evidence|Private raw/);
   await sweepOnce(input);
   assert.deepEqual(writes().map(([method, url]) => [method, url]), [...reopen, ['PUT', route]]);
+});
+
+const askForJosh = (id, fields = {}, kv = {}) => ({ id, identifier: `JOSA-${id}`, title: `Task ${id}`, status: 'todo',
+  ...fields, kvLabels: { needs: 'josh', ...kv } });
+const briefOf = (issues) => formatMorningBrief({ issues, completed: [], failures: [], agents: [],
+  nowMs: Date.parse('2026-12-21T23:00:00Z') });
+
+test('Needs you leaves out later, put-off and closed asks, says which, and counts what it lists', () => {
+  const body = briefOf([
+    askForJosh('1'),
+    askForJosh('2', {}, { revisit: '2026-12-23' }),
+    askForJosh('3', {}, { revisit: '2026-12-22' }),
+    askForJosh('4', { labels: [{ name: 'deferred' }] }),
+    askForJosh('5', {}, { deferred: 'until asked' }),
+    askForJosh('6', {}, { deferred: 'was parked', revisit: '2026-12-14' }),
+    askForJosh('7', { status: 'done' }),
+    askForJosh('8', { labels: ['deferred-until:2027-01-05'] }),
+    askForJosh('9', {}, { revisit: '2026-02-30' }),
+    askForJosh('10', { visibility: 'private' }, { put_off: 'false' }),
+  ]);
+  const needs = body.split('## Needs you (5)\n')[1].split('\n\n')[0].split('\n');
+  assert.deepEqual(needs.map((line) => /JOSA-\d+/.exec(line)[0]).sort(), ['JOSA-1', 'JOSA-10', 'JOSA-3', 'JOSA-6', 'JOSA-9']);
+  assert.match(body, /## Left out of Needs you\n- 2 revisit date after today: JOSA-2 \(2026-12-23\), JOSA-8 \(2027-01-05\)\n- 2 put off, no revisit date: JOSA-4, JOSA-5\n- 1 closed: JOSA-7\n/);
+});
+
+test('Needs you puts urgent asks first, then dated ones by date, then the rest', () => {
+  const body = briefOf([
+    askForJosh('1'),
+    askForJosh('2', {}, { revisit: '2026-12-20' }),
+    askForJosh('3', {}, { revisit: '2026-12-14' }),
+    askForJosh('4', { priority: 'high' }),
+    askForJosh('5', { priority: 'critical' }),
+  ]);
+  assert.deepEqual([...body.split('## Left out')[0].matchAll(/^\d+\. (JOSA-\d+)/gm)].map((m) => m[1]),
+    ['JOSA-5', 'JOSA-4', 'JOSA-3', 'JOSA-2', 'JOSA-1']);
+  assert.match(body, /1\. JOSA-5 — Task 5 \[critical\]\n/);
+});
+
+test('a failed task-list read saves an unknown brief, and a later sweep replaces it', async (t) => {
+  const route = '/api/issues/daily/documents/morning-brief-2026-12-13';
+  let listWorks = false;
+  let doc = null;
+  const daily = { id: 'daily', identifier: 'JOSA-1', title: 'Daily brief', projectId: 'ops', status: 'backlog' };
+  const list = () => (listWorks ? [daily] : { statusCode: 503 });
+  const { options, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': list,
+    '/api/issues': list,
+    '/api/issues/daily': daily,
+    '/api/companies/company/projects': [{ id: 'ops', name: 'Agent Ops' }],
+    [route]: ({ method }, body) => {
+      if (method === 'PUT') { doc = { ...body, latestRevisionId: 'r1' }; return {}; }
+      return doc ?? { statusCode: 404 };
+    },
+  });
+  const input = { ...options, automationCheck: false, writerKey: 'synthetic', agentOpsProjectId: 'ops',
+    briefIssueId: 'daily', joshUserId: 'josh', nowMs: Date.parse('2026-12-12T23:00:00Z'), notify: () => ({ sent: true }) };
+
+  await assert.rejects(sweepOnce(input), /Could not read open Paperclip issues/);
+  assert.match(doc.body, /## Needs you \(unknown\)\nUnknown/);
+  await assert.rejects(sweepOnce(input), /Could not read open Paperclip issues/);
+  assert.equal(writes().filter(([, url]) => url === route).length, 1);
+
+  doc = { ...doc, body: `${doc.body}\n## Sunday review\nSynthetic appended line\n` };
+  listWorks = true;
+  await sweepOnce(input);
+  assert.doesNotMatch(doc.body, /unknown/i);
+  assert.match(doc.body, /## Needs you \(0\)\n- None\n/);
+  assert.match(doc.body, /Synthetic appended line/);
+  assert.equal(doc.baseRevisionId, 'r1');
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
@@ -1197,11 +1328,11 @@ test('a test expiry that stopped a live run is reported, not counted as an expir
   });
   const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
   assert.deepEqual(report.expiredTests, []);
-  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_cancelled_at_expiry' }]);
+  assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
   assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'run-live' }]);
 });
 
-test('a test expiry only attributes a cancellation its own write caused', async (t) => {
+test('a test expiry ignores older and manual stops, and is unverified when the feed is unreadable', async (t) => {
   const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
   const route = `/api/issues/${issue.id}`;
   for (const [label, event, readable] of [
@@ -1224,7 +1355,7 @@ test('a test expiry only attributes a cancellation its own write caused', async 
     });
     const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
     if (readable) {
-      // Neither event is this write's cancellation: the expiry stays clean.
+      // Neither event can be this write's cancellation: the expiry stays clean.
       assert.deepEqual(report.expiredTests, [issue.id]);
       assert.deepEqual(report.testExpiryFailures, []);
       assert.deepEqual(report.testExpiryStoppedRuns, []);
@@ -1292,6 +1423,23 @@ test('a dripping response body cannot outlast the request deadline', async (t) =
   assert.ok(sent < 15, 'the deadline must abort the response before it finishes');
   assert.deepEqual(writes(), []);
 });
+
+test('a slow issue list outlasts the ordinary request limit, but still has its own limit', async (t) => {
+  let listDelayMs = 250;
+  const { options, requests, writes } = await mockSweep(t, {
+    '/api/companies/company/issues': (_req, _body, res) => { setTimeout(() => res.end('[]'), listDelayMs); },
+    '/worker-leases/status': (_req, _body, res) => { setTimeout(() => res.end('{"activeLeases":[]}'), 250); },
+  });
+  const limits = { ...options, automationCheck: false, requestTimeoutMs: 100 };
+  const report = await sweepOnce({ ...limits, issueListTimeoutMs: 5000 });
+  assert.equal(report.leaseCheckUnavailable, true, 'other reads keep the short limit');
+  listDelayMs = 1000;
+  requests.length = 0;
+  await assert.rejects(sweepOnce({ ...limits, issueListTimeoutMs: 100 }), /aborted/);
+  assert.equal(requests.filter(([, route]) => /\/issues\?/.test(route)).length, 1, 'a timed-out list read is not repeated');
+  assert.deepEqual(writes(), []);
+});
+
 test('stored proof never overrides a lease, execution lock or recovery hold', async (t) => {
   const issues = ['leased', 'locked', 'recovering'].map(id => ({ ...blockedIssue, id, identifier:id, statusVersion:3 }));
   issues[1].executionLockedAt = lockedAt;
@@ -2935,6 +3083,82 @@ test('retry cap: done and cancelled issues are never touched', async (t) => {
   assert.deepEqual(m.capWrites(), []);
 });
 
+test('retry cap: blocked and backlog issues are skipped; todo, in_progress and in_review are capped', async (t) => {
+  const issues = [
+    { ...rcIssue, id: 'BLK', identifier: 'JOSA-BLK', status: 'blocked' },
+    { ...rcIssue, id: 'BKL', identifier: 'JOSA-BKL', status: 'backlog', assigneeAgentId: null },
+    { ...rcIssue, id: 'TDO', identifier: 'JOSA-TDO', status: 'todo' },
+    { ...rcIssue, id: 'INP', identifier: 'JOSA-INP', status: 'in_progress' },
+    { ...rcIssue, id: 'REV', identifier: 'JOSA-REV', status: 'in_review' },
+  ];
+  const mock = await mockSweep(t, {
+    '/api/companies/company/issues': issues,
+    '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+    '/api/companies/company/heartbeat-runs': [],
+    ...Object.fromEntries(issues.flatMap((i) => [[`/api/issues/${i.id}`, i], [`/api/issues/${i.id}/runs`, []], [`/api/issues/${i.id}/comments`, rcRecent]])),
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await sweepOnce({
+    ...mock.options,
+    retryCap: 'apply',
+    retryCapMaxPerRun: 5,
+    closeRequest: 'off',
+    writerKey: 'synthetic',
+    estopFile: join(dir, 'estop'),
+    notify: async () => ({ sent: true }),
+  });
+  assert.equal(report.retryCap.scanned, 3);
+  assert.deepEqual(report.retryCapped.sort(), ['JOSA-INP', 'JOSA-REV', 'JOSA-TDO']);
+  assert.deepEqual(report.retryCap.candidates.map((c) => c.issueId).sort(), ['INP', 'REV', 'TDO']);
+  const patches = mock.writes().filter(([m, , b]) => m === 'PATCH' && String(b?.comment || '').includes('[retry-cap I87]'));
+  assert.deepEqual(patches.map(([, u]) => u).sort(), ['/api/issues/INP', '/api/issues/REV', '/api/issues/TDO']);
+
+  // Also verify runRetryCapPass itself never reads comments for blocked/backlog issues.
+  const { runRetryCapPass } = await import('./paperclip-sweeper.mjs');
+  const seenReads = [];
+  const directReport = {};
+  await runRetryCapPass({
+    report: directReport,
+    issues,
+    call: async (method, route) => {
+      seenReads.push([method, route]);
+      return { statusCode: 200, json: rcRecent };
+    },
+    dryRun: true,
+    nowMs: at('05:20:00'),
+    options: { retryCap: 'report' },
+  });
+  assert.equal(directReport.retryCap.scanned, 3);
+  assert.equal(directReport.retryCap.commentReads, 3);
+  assert.equal(seenReads.filter(([, r]) => r === '/api/issues/BLK/comments' || r === '/api/issues/BKL/comments').length, 0);
+});
+
+test('retry cap: issue that transitions to blocked or backlog before PATCH is held as issue_changed', async (t) => {
+  for (const status of ['blocked', 'backlog']) {
+    const mock = await mockSweep(t, {
+      '/api/companies/company/issues': [rcIssue],
+      '/api/companies/company/agents': [{ id: 'a1', name: 'antigravity', status: 'running' }],
+      '/api/companies/company/heartbeat-runs': [],
+      '/api/issues/R1': { ...rcIssue, status },
+      '/api/issues/R1/runs': [],
+      '/api/issues/R1/comments': rcRecent,
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'paperclip-estop-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const report = await sweepOnce({
+      ...mock.options,
+      retryCap: 'apply',
+      writerKey: 'synthetic',
+      estopFile: join(dir, 'estop'),
+      notify: async () => ({ sent: true }),
+    });
+    assert.deepEqual(report.retryCapped, []);
+    assert.ok(report.retryCap.held.some((h) => h.issueId === 'R1' && h.reason === 'issue_changed'), status);
+    assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
+  }
+});
+
 test('retry cap: ESTOP active and a missing writer key make no writes', async (t) => {
   const m = await retryCapSweep(t, { estop: true });
   const report = await sweepOnce(m.options);
@@ -4234,6 +4458,52 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   const second = await sweepOnce({ ...input, nowMs: nowMs + 120_000 });
   assert.equal(second.automationCheck, undefined);
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
+});
+
+test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
+  for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
+    await t.test(label, async (t) => {
+      const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+      let row = issue;
+      const route = `/api/issues/${issue.id}`;
+      const { options } = await mockSweep(t, {
+        '/api/companies/company/issues': [issue],
+        [route]: ({ method }, body) => {
+          if (method === 'PATCH') row = { ...row, status: body.status };
+          return row;
+        },
+        [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: new Date(at('05:20:00') + offsetMs).toISOString(),
+          details: { source: 'issue_status_cancelled', issueId: issue.id, runId: 'near-run' } }],
+      });
+      const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+      assert.deepEqual(report.expiredTests, []);
+      assert.deepEqual(report.testExpiryFailures, [{ id: issue.id, reason: 'run_stop_unverified' }]);
+      assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: 'near-run' }]);
+    });
+});
+
+test('test expiry never counts a stopped run with a blank runId as a clean expiry', async (t) => {
+  for (const [label, fields, expected] of [
+    ['empty runId', { entityId: 'run-live', runId: '' }, 'run-live'],
+    ['space runId', { entityId: 'run-live', runId: '  ' }, 'run-live'],
+    ['both blank', { entityId: '', runId: '' }, 'unknown'],
+  ]) await t.test(label, async (t) => {
+    const issue = { id: 'old-test', title: '[test] fixture', status: 'todo', createdAt: '2026-12-11T05:20:00Z' };
+    let row = issue;
+    const route = `/api/issues/${issue.id}`;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': [issue],
+      [route]: ({ method }, body) => {
+        if (method === 'PATCH') row = { ...row, status: body.status };
+        return row;
+      },
+      [`${route}/activity`]: [{ action: 'heartbeat.cancelled', createdAt: '2026-12-18T05:20:01Z', entityId: fields.entityId,
+        details: { source: 'issue_status_cancelled', issueId: issue.id, runId: fields.runId } }],
+    });
+    const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
+    assert.deepEqual(report.expiredTests, []);
+    assert.deepEqual(report.testExpiryStoppedRuns, [{ id: issue.id, runId: expected }]);
+  });
 });
 
 test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {

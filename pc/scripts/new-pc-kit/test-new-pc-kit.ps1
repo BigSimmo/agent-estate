@@ -50,7 +50,7 @@ try {
   }
 
   # Real example manifest parses & dry-runs cleanly (counts only; SkipSystemProbe avoids slow winget under load)
-  $realOut = powershell -NoProfile -ExecutionPolicy Bypass -File $script -ManifestPath $manifest -SkipSystemProbe -Json | Out-String | ConvertFrom-Json
+  $realOut = powershell -NoProfile -ExecutionPolicy Bypass -File $script -ManifestPath $manifest -RepoRoot (Join-Path $tmp 'repos') -SkipSystemProbe -Json | Out-String | ConvertFrom-Json
   if ($realOut.mode -ne 'dry-run' -or $realOut.failed -ne 0) {
     throw "Example manifest dry-run failed: mode=$($realOut.mode) failed=$($realOut.failed)"
   }
@@ -81,6 +81,44 @@ try {
   if ($applyJson.mode -ne 'apply' -or $applyJson.ok -ne 2 -or $applyJson.failed -ne 0) {
     throw "Noisy -Apply -Json test failed: $applyRaw"
   }
+
+  # A drive this machine lacks is reported as blocked, not a crash.
+  $freeDrive = 'ZYXWVUTSRQ'.ToCharArray() | Where-Object { -not (Test-Path -LiteralPath "$($_):\") } | Select-Object -First 1
+  $driveManifest = Join-Path $tmp 'drive-manifest.json'
+  @{
+    schema = 'new-pc-kit/v1'
+    signIns = @()
+    wingetPackages = @()
+    repositories = @(@{ name = 'syn-drive'; remote = 'https://example.invalid/syn.git'; branch = 'main'; target = "$($freeDrive):\Repos\syn" })
+    configDirectories = @()
+    scheduledTaskGroups = @()
+  } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $driveManifest -Encoding UTF8
+  $driveOut = powershell -NoProfile -ExecutionPolicy Bypass -File $script -ManifestPath $driveManifest -SkipSystemProbe -Json | Out-String | ConvertFrom-Json
+  if ($driveOut.failed -ne 1 -or $driveOut.steps[0].status -ne 'blocked') { throw 'Missing drive was not reported as blocked!' }
+
+  # -Apply refuses a PC that already has the PC worker task, even with no marker file.
+  "@echo off`r`necho `"TaskName`",`"Next Run Time`",`"Status`"`r`necho `"\Paperclip_PC_Worker`",`"N/A`",`"Ready`"" | Set-Content -LiteralPath (Join-Path $shimDir 'schtasks.cmd') -Encoding ASCII
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $null = powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:PATH = '$shimDir'; `$env:USERPROFILE = '$tmp'; & '$script' -ManifestPath '$driveManifest' -Apply -Json" 2>&1
+  $guardRc = $LASTEXITCODE
+  $ErrorActionPreference = $prevEap
+  if ($guardRc -eq 0) { throw 'Apply ran on a PC with the PC worker task!' }
+  Remove-Item -LiteralPath (Join-Path $shimDir 'schtasks.cmd')
+
+  # winget "nothing newer" exit code counts as installed, not as a failure (winget stubbed as a function).
+  $stubManifest = Join-Path $tmp 'stub-manifest.json'
+  @{
+    schema = 'new-pc-kit/v1'
+    signIns = @()
+    wingetPackages = @(@{ id = 'Synthetic.Tool'; purpose = 'test' })
+    repositories = @()
+    configDirectories = @()
+    scheduledTaskGroups = @()
+  } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $stubManifest -Encoding UTF8
+  $stubRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { if (`$args[0] -eq 'list') { `$global:LASTEXITCODE = 0; 'Name Id' } else { `$global:LASTEXITCODE = 0x8A15002B } }; & '$script' -ManifestPath '$stubManifest' -Apply -AllowExistingPc -Json" | Out-String
+  $stubStep = @(($stubRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+  if ($stubStep.status -ne 'ok' -or $stubStep.action -ne 'already-installed') { throw "Already-installed exit code test failed: $stubRaw" }
 
   # Verify Resolve-GitExecutable fallback when git is missing from PATH (ProgramFiles\Git\cmd\git.exe).
   $pfCheck = Join-Path $fakePf 'Git\cmd\git.exe'

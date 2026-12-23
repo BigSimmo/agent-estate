@@ -12,6 +12,9 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
+| `pc/adapters/codex-sandbox.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-sandbox.mjs` (imported by `run-codex.mjs`; install it with it. Default is unchanged: full access. `PAPERCLIP_CODEX_SANDBOX=auto` turns the sandbox on, removing it turns it off) |
+| `pc/adapters/codex-github-job.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-github-job.mjs` (imported by `run-codex.mjs`; used only by sandboxed runs) |
+| `pc/adapters/codex-github-mcp.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-github-mcp.mjs` (started by Codex for sandboxed runs) |
 | `pc/adapters/run-usage.mjs` | `C:\Users\joshs\.paperclip\adapters\run-usage.mjs` (imported by `run-claude.mjs`, `run-codex.mjs` and `run-agy.mjs`; install it with them) |
 | `pc/adapters/run-grok.mjs` | `C:\Users\joshs\.paperclip\adapters\run-grok.mjs` |
 | `pc/adapters/run-hermes-cloud.mjs` | `C:\Users\joshs\.paperclip\adapters\run-hermes-cloud.mjs` |
@@ -24,6 +27,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/bridges/board-review-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\board-review-launcher.vbs` |
 | `pc/bridges/bridge_state.py` | `C:\Users\joshs\.paperclip\bridges\bridge_state.py` |
 | `pc/bridges/enable-remote-access.ps1` | `C:\Users\joshs\.paperclip\bridges\enable-remote-access.ps1` |
+| `pc/bridges/held-alerts-digest.py` | `C:\Users\joshs\.paperclip\bridges\held-alerts-digest.py` |
 | `pc/bridges/notion-dispatch-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-dispatch-launcher.vbs` |
 | `pc/bridges/notion-sync-launcher.vbs` | `C:\Users\joshs\.paperclip\bridges\notion-sync-launcher.vbs` |
 | `pc/bridges/openclaw-health-probe.py` | `C:\Users\joshs\.paperclip\bridges\openclaw-health-probe.py` |
@@ -189,9 +193,12 @@ the issue to `in_progress` for that run, and the run report set it back to `bloc
   unchanged, and a human cancelled/done decision that lands during the write is restored with the board key. Leave it
   off until the upstream transition can be made conditional. Closing still needs the `[PROOF]` checks.
   Attachment uploads (G32): plain text files (strict UTF-8) and multipart text parts are scanned (text and file names)
-  with the shared secret and patient filters and forwarded untouched. Every PDF is refused for now
-  (`pdf_coverage_unverified`: the scanner cannot prove it read every page), as are patient details, secrets and other
-  content that cannot be read (images, archives), all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
+  with the shared secret and patient filters and forwarded untouched. A PDF passes only if all its text
+  could be read (`paperclip-pdf-parser.mjs`: standard fonts and encodings, Flate and ASCII85 streams, no images, forms or
+  attachments) and the filters find nothing. Text that may be hidden (white, clipped, covered, off the page) is still
+  screened, and the page is screened again without it; the scanner does not prove what a reader sees. Names or numbers
+  written one character at a time are refused; answer boxes, option lists and weekday headers are not. Everything else
+  that cannot be read is refused, as are patient details and secrets, all with 422. `PAPERCLIP_GUARD_UPLOADS=0` restores the blanket
   refusal; there is no name-only exception for unreadable files. Status-change refusals are HTTP 409
   `status_change_refused` with a `reason` and are logged. If the issue or its activity cannot be read, the status
   change is refused (fail closed for `status` only); comment-only PATCHes still go through. Board keys are unaffected.
@@ -234,7 +241,7 @@ The deployment table includes the tracked Hermes Cloud adapter. The following so
 
 ## Retired components
 
-Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The Telegram approval route is also removed (19 Dec 2026); Telegram is a one-way pager, and `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
+Crosswalk is retired (15 Dec 2026; relay and OpenClaw connector removed 18 Dec 2026). `pc/bridges/crosswalk-to-paperclip.py` was removed from this repository. Paperclip holds tasks, discussion, Deferred and Lessons. The `crosswalk_task_id` column in `bridge_state.py` is unused and left in place to avoid a schema migration. The old Telegram `remote_ask` / `/admin yes` approval route is retired; since 19 Dec 2026 (JOSA-993), verified Telegram owner approvals go through `ai-rules` `channel_approval.py` (numeric ID allowlist), on hosts where its adapter is installed, while ESTOP release and agent resume remain owner-only. `telegram_task` in the orphan reconciler only captures Josh's `Task:` messages.
 
 ## Model switchboard (F201)
 

@@ -4,6 +4,7 @@
 [CmdletBinding()]
 param(
   [string]$ManifestPath = (Join-Path $PSScriptRoot 'manifest.example.json'),
+  [string]$RepoRoot = '',
   [switch]$Apply,
   [switch]$AllowExistingPc,
   [switch]$SkipSystemProbe,
@@ -26,9 +27,23 @@ if ($manifest.schema -ne 'new-pc-kit/v1') {
   throw "Unsupported manifest schema: $($manifest.schema)"
 }
 
+# A working PC is recognised by the marker file or by its registered PC worker task.
+$existingTasks = @()
+if (-not $SkipSystemProbe) {
+  try {
+    $existingTasks = @(schtasks /query /fo CSV 2>$null | ConvertFrom-Csv | ForEach-Object { ([string]$_.TaskName).TrimStart('\') })
+  } catch { }
+}
 $primaryMarker = Join-Path $env:USERPROFILE '.paperclip\primary-pc.lock'
-if ($Apply -and (Test-Path -LiteralPath $primaryMarker) -and -not $AllowExistingPc) {
-  throw "Refusing -Apply on an existing primary PC ($primaryMarker present). Test on a clean Windows VM."
+$workingPc = (Test-Path -LiteralPath $primaryMarker) -or ($existingTasks -contains 'Paperclip_PC_Worker')
+if ($Apply -and $workingPc -and -not $AllowExistingPc) {
+  throw "Refusing -Apply on an existing primary PC (primary-pc.lock or the Paperclip_PC_Worker task is present). Test on a clean Windows VM."
+}
+
+# Returns the drive (such as 'D:') a path needs but this machine does not have, else $null.
+function Get-MissingDrive([string]$path) {
+  if ($path -match '^([A-Za-z]:)' -and -not (Test-Path -LiteralPath ($Matches[1] + '\'))) { return $Matches[1] }
+  return $null
 }
 
 $steps = New-Object System.Collections.Generic.List[object]
@@ -105,7 +120,13 @@ foreach ($pkg in @($manifest.wingetPackages)) {
       $ErrorActionPreference = $prevEap
     }
     if ($rc -eq 0) { $wingetInstalledAny = $true }
-    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'installed'; status = $(if ($rc -eq 0) { 'ok' } else { 'failed' }) })
+    # winget exit codes that still mean the package is there: already installed, no newer version, restart to finish.
+    $action = 'installed'
+    $good = $rc -eq 0
+    if ($rc -in @(0x8A150061, 0x8A15002B)) { $good = $true; $action = 'already-installed' }
+    if ($rc -in @(3010, 0x8A150109)) { $good = $true; $wingetInstalledAny = $true; $action = 'installed (restart Windows to finish)' }
+    if (-not $good) { $action = "winget install failed (exit $rc)" }
+    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = $action; status = $(if ($good) { 'ok' } else { 'failed' }) })
   }
 }
 
@@ -117,6 +138,12 @@ $gitExe = Resolve-GitExecutable
 $hasGit = -not [string]::IsNullOrEmpty($gitExe)
 foreach ($repo in @($manifest.repositories)) {
   $target = Expand-WinPath ([string]$repo.target)
+  if ($RepoRoot -and $target -match '^D:\\Repos\\(.+)$') { $target = Join-Path $RepoRoot $Matches[1] }
+  $missing = Get-MissingDrive $target
+  if ($missing) {
+    $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "drive $missing not found: rerun with -RepoRoot <folder>"; status = 'blocked' })
+    continue
+  }
   $exists = Test-Path -LiteralPath (Join-Path $target '.git')
   if ($exists) {
     $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "skip-present ($target)"; status = 'ok' })
@@ -125,8 +152,13 @@ foreach ($repo in @($manifest.repositories)) {
   } elseif (-not $hasGit) {
     $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = 'git-missing'; status = 'blocked' })
   } else {
-    $parent = Split-Path -Parent $target
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    try {
+      $parent = Split-Path -Parent $target
+      if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    } catch {
+      $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "cannot create folder for $target"; status = 'failed' })
+      continue
+    }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $gitOut = $null
@@ -137,7 +169,12 @@ foreach ($repo in @($manifest.repositories)) {
     } finally {
       $ErrorActionPreference = $prevEap
     }
-    $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = "cloned ($target)"; status = $(if ($rc -eq 0) { 'ok' } else { 'failed' }) })
+    $action = "cloned ($target)"
+    if ($rc -ne 0) {
+      $why = @($gitOut | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() }) | Select-Object -Last 1
+      $action = "clone failed (exit $rc): $why. Private repo? Run 'gh auth login' then 'gh auth setup-git', and run again."
+    }
+    $steps.Add([ordered]@{ stage = 'repo'; item = [string]$repo.name; action = $action; status = $(if ($rc -eq 0) { 'ok' } else { 'failed' }) })
   }
 }
 
@@ -154,12 +191,6 @@ foreach ($cfg in @($manifest.configDirectories)) {
 }
 
 # 5. Scheduled task groups (read-only check; import XML only during clean VM restore)
-$existingTasks = @()
-if (-not $SkipSystemProbe) {
-  try {
-    $existingTasks = @(schtasks /query /fo CSV 2>$null | ConvertFrom-Csv | ForEach-Object { ([string]$_.TaskName).TrimStart('\') })
-  } catch { }
-}
 foreach ($grp in @($manifest.scheduledTaskGroups)) {
   foreach ($tn in @($grp.tasks)) {
     $present = $existingTasks -contains [string]$tn

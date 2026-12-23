@@ -10,7 +10,10 @@
   ],
   "wingetPackages": [
     { "id": "Git.Git", "purpose": "Git for Windows" },
-    { "id": "OpenJS.NodeJS.LTS", "purpose": "Node.js 24 LTS runtime" },
+    { "id": "OpenJS.NodeJS.24", "purpose": "Node.js 24 runtime (the LTS id now installs Node 26)" },
+    { "id": "GitHub.cli", "purpose": "GitHub CLI (gh) for the GitHub sign-in" },
+    { "id": "AgileBits.1Password", "purpose": "1Password desktop app" },
+    { "id": "Google.GoogleDrive", "purpose": "Google Drive desktop client" },
     { "id": "Python.Python.3.12", "purpose": "Python 3.12 runtime" },
     { "id": "astral-sh.uv", "purpose": "Python package runner" },
     { "id": "AgileBits.1Password.CLI", "purpose": "1Password CLI (op)" },

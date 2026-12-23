@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { OPEN_STATUSES, toAwstParts } from "../services/paperclip-sweeper.mjs";
+import { needsJoshExclusion, OPEN_STATUSES, toAwstParts } from "../services/paperclip-sweeper.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
@@ -185,7 +185,7 @@ function issueLabels(issue) {
  * Mirrors formatMorningBrief() in paperclip-sweeper.mjs: board-owned blocked issues are NOT
  * counted unless they are also assigned to Josh or labelled needs=josh.
  */
-export function isNeedsYouIssue(issue, { joshUserId = "", briefIssueId = "" } = {}) {
+export function isNeedsYouIssue(issue, { joshUserId = "", briefIssueId = "", nowMs = Date.now() } = {}) {
   if (!issue || typeof issue !== "object") return false;
   if (briefIssueId && issue.id === briefIssueId) return false;
   const status = String(issue.status || "").toLowerCase();
@@ -198,10 +198,10 @@ export function isNeedsYouIssue(issue, { joshUserId = "", briefIssueId = "" } = 
     String(issue.kvLabels?.needs ?? "").toLowerCase() === "josh" ||
     issueLabels(issue).some((label) => NEEDS_JOSH_LABELS.has(label.toLowerCase()));
 
-  return assignedToJosh || labelledNeedsJosh;
+  return (assignedToJosh || labelledNeedsJosh) && !needsJoshExclusion(issue, nowMs);
 }
 
-export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "" } = {}) {
+export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "", nowMs = Date.now() } = {}) {
   const seen = new Set();
   const matched = [];
   let assignedToJosh = 0;
@@ -214,7 +214,7 @@ export function selectNeedsYouIssues(issues, { joshUserId = "", briefIssueId = "
       if (seen.has(key)) continue;
       seen.add(key);
     }
-    if (!isNeedsYouIssue(issue, { joshUserId, briefIssueId })) continue;
+    if (!isNeedsYouIssue(issue, { joshUserId, briefIssueId, nowMs })) continue;
     matched.push(issue);
     const status = String(issue.status || "").toLowerCase();
     if (joshUserId ? issue.assigneeUserId === joshUserId : String(issue.assigneeUserId || "").toLowerCase() === "josh") {
@@ -243,6 +243,9 @@ export function parseBriefNeedsYouCount(body) {
     return { ok: false, reason: "brief body is empty" };
   }
   const lines = body.split(/\r?\n/);
+  if (lines.some((line) => /^##\s+Needs\s+you\s*\(unknown\)\s*$/i.test(line.trim()))) {
+    return { ok: false, reason: "Needs you is unknown: Paperclip could not be read" };
+  }
   const headingIdx = lines.findIndex((line) => /^##\s+Needs\s+you(?:\s*\((\d+)\))?\s*$/i.test(line.trim()));
   if (headingIdx === -1) {
     return { ok: false, reason: 'missing "## Needs you" section' };
@@ -716,6 +719,7 @@ export async function runGate(cfg, { fetchFn = fetch, nowMs = Date.now() } = {})
         const selected = selectNeedsYouIssues(live.issues, {
           joshUserId: cfg.joshUserId,
           briefIssueId: cfg.briefIssueId,
+          nowMs: Date.parse(`${cfg.date}T07:00:00+08:00`),
         });
         const match = parsed.count === selected.count;
         briefCountsRight = {

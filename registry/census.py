@@ -122,7 +122,7 @@ def claude_jobs(rows):
             raise ValueError(f"Claude task {row.get('id')!r} is incomplete")
         if row.get("lastResult", "unknown") not in RESULTS:
             raise ValueError(f"Claude task {row['id']}: lastResult must be one of {sorted(RESULTS)}")
-        jobs.append({"id": f"claude-task-{row['id'].lower()}", "name": row["name"], "cron": [row["cron"]], "enabled": row["enabled"],
+        jobs.append({"id": f"claude-routine-{row['id'].lower()}", "name": row["name"], "cron": [row["cron"]], "enabled": row["enabled"],
                      "createdAt": row.get("createdAt"), "lastRunAt": row.get("lastRunAt"), "lastResult": row.get("lastResult", "unknown")})
     if not jobs or len({job["id"] for job in jobs}) != len(jobs):
         raise ValueError("Claude task list is empty or repeats an id")
@@ -239,7 +239,7 @@ def main(argv=None):
     repos, archived = find_repos({name.split(" ", 1)[1].lower() for name in not_read if name.startswith("GitHub ")})
     lists = {name: read_rows(json.loads(Path(file).read_text(encoding="utf-8"))) if file else None
              for name, file, read_rows in (("Claude", options.claude, claude_jobs), ("Cloudflare", options.cloudflare, cloudflare_jobs))}
-    keys = {"Claude": registered("claude-task-"), "Cloudflare": registered("cloudflare-worker-")}
+    keys = {"Claude": registered("claude-routine-"), "Cloudflare": registered("cloudflare-worker-")}
     github = observe_github.observe(repos, archived=archived)
     text = render(payload(with_drill(github, now) if options.drill else github, lists, not_read, now, keys))
     if options.output:

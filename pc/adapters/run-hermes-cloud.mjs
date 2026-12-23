@@ -78,6 +78,9 @@ export function inboxFallbackBudget(remainingMs) {
   const available = remainingMs - REPORT_RESERVE_MS;
   return available >= 90_000 ? Math.min(445_000, available) : 0;
 }
+// The process that made a reservation is gone well before this: its whole budget is CLOUD_WRAPPER_TIMEOUT_MS. An older
+// reservation is a send whose result was never settled (JOSA-1759, where Paperclip refused the finished result).
+export const STALE_RESERVATION_MS = 20 * 60_000;
 const CLOUD_INBOX_DIR = "C:\\Users\\joshs\\hermes-cloud-inbox";
 const INBOX_STALE_MS = 15 * 60_000;
 
@@ -723,6 +726,18 @@ export async function runHermesCloud() {
   }
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
 
+  // The same text or limit refuses every retry, and Paperclip retries a failed run. Block the task and say why, so it
+  // stops until someone looks. An emergency stop is different: it ends by itself, so its refusals never come here.
+  const refuse = async (message, unblockAction) => {
+    const ownsStatus = brief.issue?.id && !reviewWake && !isMentionWakeReason(brief.wakeReason);
+    if (brief.issue?.id) {
+      const recorded = await reportRunResult(brief.issue, message, ownsStatus ? "blocked" : undefined,
+        { wakeReason: brief.wakeReason, unblockAction });
+      if (ownsStatus && recorded) process.exit(0);
+    }
+    process.exit(2);
+  };
+
   const guard = hasSensitiveContent(prompt);
   if (guard.blocked) {
     process.stderr.write(`[run-hermes-cloud] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
@@ -736,15 +751,9 @@ export async function runHermesCloud() {
       issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
       worker: "hermes-cloud",
     });
-    if (brief.issue?.id) {
-      await reportRunResult(
-        brief.issue,
-        `[hermes-cloud] Dispatch blocked by safety guard (${guard.reason}).`,
-        undefined,
-        { wakeReason: brief.wakeReason },
-      );
-    }
-    process.exit(2);
+    await refuse(`[hermes-cloud] Dispatch blocked by safety guard (${guard.reason}).`,
+      "The task's text or comments look like they hold patient details or a secret, so nothing was sent. Someone must " +
+      "check them before this task runs again.");
   }
 
   const route = checkAndAdvanceRoute({
@@ -766,31 +775,21 @@ export async function runHermesCloud() {
       worker: "hermes-cloud",
       ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
     });
-    if (brief.issue?.id) {
-      const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
-      await reportRunResult(
-        brief.issue,
-        `${prefix}[hermes-cloud] Dispatch blocked by route guard (${route.reason}).`,
-        undefined,
-        { wakeReason: brief.wakeReason },
-      );
+    const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
+    const message = `${prefix}[hermes-cloud] Dispatch blocked by route guard (${route.reason}).`;
+    if (/^(?:estop|stop_all_agents)_/.test(route.reason)) {
+      if (brief.issue?.id) await reportRunResult(brief.issue, message, undefined, { wakeReason: brief.wakeReason });
+      process.exit(2);
     }
-    process.exit(2);
+    await refuse(message, "This task was passed between agents too many times or in a loop. Choose one agent for it.");
   }
 
   // Hermes Cloud API lane spend guard (josh 20 Dec 2026, US$200 cap). Fails closed; unset PAPERCLIP_HERMES_API_LANE to undo.
   const apiGuard = checkHermesApiSpendGuard({ env: process.env });
   if (!apiGuard.allowed) {
     process.stderr.write(`[run-hermes-cloud] Blocked by OpenAI API spend guard: ${apiGuard.reason}\n`);
-    if (brief.issue?.id) {
-      await reportRunResult(
-        brief.issue,
-        `[hermes-cloud] Dispatch paused by the OpenAI API spend guard (${apiGuard.reason}).`,
-        undefined,
-        { wakeReason: brief.wakeReason },
-      );
-    }
-    process.exit(2);
+    await refuse(`[hermes-cloud] Dispatch paused by the OpenAI API spend guard (${apiGuard.reason}).`,
+      "Hermes Cloud's paid API limit stopped this task. Resume it when the limit allows, or give it to another agent.");
   }
 
   // A missing receipt is not evidence of no submission. Check before routing.
@@ -807,10 +806,30 @@ export async function runHermesCloud() {
     process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
     process.exit(1);
   };
+  // Failing here makes Paperclip's recovery start the task again, and every start ends the same way. Once no sender can
+  // still be alive, block the task and say why, so it stops until someone looks. The reservation stays, so nothing is
+  // sent twice. A reviewer's or a mention's wake does not own the status, so those still only park.
+  const parkOccupied = async () => {
+    if (!reviewWake && !isMentionWakeReason(brief.wakeReason) && journal.ageMs() >= STALE_RESERVATION_MS) {
+      const blocked = await reportRunResult(brief.issue,
+        "[hermes-cloud] Not sent again: an earlier send of this task to Hermes Cloud has no recorded result. It may have " +
+        "finished, so check Hermes Cloud and this server's refused results for its answer.",
+        "blocked", {
+          wakeReason: brief.wakeReason, suppressFallbackComment: true,
+          unblockAction: "Find the earlier Hermes Cloud run and record its result. Clear this task's dispatch reservation " +
+            "only if the work must be sent again.",
+        });
+      if (blocked) {
+        process.stderr.write("[run-hermes-cloud] Unsettled earlier dispatch; task blocked instead of retried.\n");
+        process.exit(0);
+      }
+    }
+    park();
+  };
   try {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
-      if (journal.occupied()) park();
+      if (journal.occupied()) await parkOccupied();
       guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
       await stopAtGuardCap();
     }

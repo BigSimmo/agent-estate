@@ -33,6 +33,8 @@ export const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
 export const MAX_OUTPUT_CHARS = 1_000_000;
 const MAX_COMPLETION_BYTES = 256 * 1024; // Sidecar cap for the whole UTF-8 JSON request body.
 const COMPLETION_TIMEOUT_MS = 15_000; // Leave time to record an unresolved completion before shutdown exits.
+const COMPLETION_RETRY_MS = 2_000;
+const COMPLETION_RETRY_FOR_MS = 150_000; // Well inside the lease, which outlives the last heartbeat by its TTL.
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 10_000;
 const UNRESOLVED_COMPLETION_MARKER = ".completion-unresolved";
@@ -273,6 +275,8 @@ export class PaperclipCloudWorker {
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${redactForStoreSend(msg)}\n`));
     this.checkin = options.checkin || new HubCheckin({ env, fetchFn: this.fetchFn, logFn: (m) => this.logFn(m), version: env.PAPERCLIP_CLOUD_WORKER_VERSION });
     this.stopping = false;
+    this.completionRetryMs = options.completionRetryMs ?? COMPLETION_RETRY_MS;
+    this.completionRetryForMs = options.completionRetryForMs ?? COMPLETION_RETRY_FOR_MS;
     this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
     this.running = 0; // includes an in-flight poll and any settlement following it
     this.unresolvedReleases = 0;
@@ -556,7 +560,11 @@ export class PaperclipCloudWorker {
     let statusCode = null;
     let receipt;
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
-    if (!bodyTooLarge) {
+    const retryUntil = Date.now() + this.completionRetryForMs;
+    for (let retry = !bodyTooLarge; retry;) {
+      retry = false;
+      statusCode = null;
+      const askedAt = Date.now();
       try {
         const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`, {
           method: "POST",
@@ -567,9 +575,18 @@ export class PaperclipCloudWorker {
         });
         statusCode = res.status;
         if (statusCode === 200) receipt = await res.json();
+        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
+        else if (statusCode === 503) retry = (await res.json())?.error === "ownership_unconfirmed";
         else await res.body?.cancel();
       } catch {
         // The sidecar may have committed before the response was lost. Do not replay or release.
+      }
+      if (retry) {
+        // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
+        const pause = Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt));
+        await new Promise((resolve) => setTimeout(resolve, pause));
+        // The heartbeat's stop check has ended by now, so look at the stop again before every resend.
+        retry = !this.stopping && !this.estopActive().active && Date.now() < retryUntil;
       }
     }
     if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId ||

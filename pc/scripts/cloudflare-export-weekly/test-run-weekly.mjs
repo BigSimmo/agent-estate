@@ -26,16 +26,41 @@ test("prune never follows a link out of the folder", () => {
   assert.ok(fs.existsSync(path.join(outside, "keep.txt")));
 });
 
-test("checkExport needs all 7 JSON files and rejects a leaked credential", () => {
+function goodExport() {
   const dir = tmp();
-  for (const f of CORE) fs.writeFileSync(path.join(dir, f), "[]");
+  for (const f of CORE) fs.writeFileSync(path.join(dir, f), f === "pages.json" ? "[]" : '[{"name":"made-up"}]');
+  for (const sub of ["workers/acct/made-up", "d1/acct"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  fs.writeFileSync(path.join(dir, "workers", "acct", "made-up", "index.js"), "export default {}");
+  fs.writeFileSync(path.join(dir, "d1", "acct", "db.sql"), "CREATE TABLE t (id);");
+  return dir;
+}
+
+test("checkExport needs all 7 JSON files and rejects a leaked credential", () => {
+  const dir = goodExport();
   assert.equal(CORE.length, 7);
-  assert.equal(checkExport(dir, ["sekrit"]), 7);
-  fs.mkdirSync(path.join(dir, "workers"));
-  fs.writeFileSync(path.join(dir, "workers", "a.js"), "x sekrit y");
+  assert.equal(checkExport(dir, ["sekrit"]), 9);
+  fs.writeFileSync(path.join(dir, "workers", "acct", "a.js"), "x sekrit y");
   assert.throws(() => checkExport(dir, ["sekrit"]), /credential/);
   fs.unlinkSync(path.join(dir, "dns.json"));
   assert.throws(() => checkExport(dir, []));
+});
+
+test("checkExport rejects an empty list, a Worker without code and a missing D1 structure", () => {
+  for (const f of CORE.filter((x) => x !== "pages.json")) {
+    const dir = goodExport();
+    fs.writeFileSync(path.join(dir, f), "[]");
+    assert.throws(() => checkExport(dir, []), /is empty/, f);
+  }
+  let dir = goodExport();
+  fs.writeFileSync(path.join(dir, "workers", "acct", "made-up", "index.js"), "");
+  assert.throws(() => checkExport(dir, []), /no program code/);
+  dir = goodExport();
+  fs.writeFileSync(path.join(dir, "workers.json"), '[{"name":"made-up"},{"name":"other"}]');
+  assert.throws(() => checkExport(dir, []), /Worker other/);
+  fs.writeFileSync(path.join(dir, "workers", "acct", "other.js"), "export default {}");
+  assert.equal(checkExport(dir, []), 10);
+  fs.writeFileSync(path.join(dir, "d1", "acct", "db.sql"), "-- D1 schema only (no data): db\n\n");
+  assert.throws(() => checkExport(dir, []), /D1 table structure/);
 });
 
 test("redact and stamp", () => {

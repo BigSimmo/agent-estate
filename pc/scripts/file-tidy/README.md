@@ -23,6 +23,22 @@ Typical PC run (B13 K4, in the wave's single PC run):
 
 Tests: `node --test pc/scripts/file-tidy/test-file-tidy.mjs` (made-up files only).
 
+## Encrypted copies: `attachment-encrypt.mjs`
+
+Writes an [age](https://github.com/FiloSottile/age) encrypted copy of every file under a folder, checks each copy by decrypting it and
+comparing SHA-256, and resumes after an interruption. It never deletes, moves or changes a source file and has no delete mode. It
+creates no keys: pass existing public keys with `--recipient`, and the matching private key on stdin (never as an argument).
+Copies have opaque names; original names sit only inside encrypted records. `count` reads metadata only; `encrypt` is a dry run
+without `--apply`.
+
+    node attachment-encrypt.mjs count <root> --beside
+    <private key source> | node attachment-encrypt.mjs encrypt <root> --beside --recipient age1... --identity-stdin [--apply]
+    <private key source> | node attachment-encrypt.mjs verify  <root> --beside --identity-stdin
+    <private key source> | node attachment-encrypt.mjs restore --out <encrypted folder> --to <empty folder> --identity-stdin
+
+Exit codes: 0 ok, 1 files need attention, 2 refused, 3 error, 4 not enough disk space.
+Tests (needs `age` and `age-keygen`): `node --test pc/scripts/file-tidy/test-attachment-encrypt.mjs`.
+
 Exit codes: 0 ok / no gaps, 1 gaps, 2 usage or empty input, 3 error (only an error code is printed, never a path). Duplicate paths (Drive allows them, and case-only differences) are reported as `ambiguous-path` gaps.
 The retention list is a snapshot: re-run `copy-verify.mjs` (md5) on the listed files immediately before anyone acts on it.
 

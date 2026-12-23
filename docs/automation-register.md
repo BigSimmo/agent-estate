@@ -58,7 +58,7 @@ Refresh Local Chats runs every four hours. The checker uses the server timestamp
 
 A Claude scheduled task runs `registry/census.py` daily at 09:10 AWST, with no PC involved. It reads every scheduled GitHub workflow and Claude task, compares them with `registry/automations/`, and writes the private JOSA-770 document `schedule-census`. The checker then:
 
-- uses each job's real last run as evidence, matched by the census id (`gha-<repo>-<workflow>` or `claude-task-<id>`), which can be a record's id or alias;
+- uses each job's real last run as evidence, matched by the census id (`gha-<repo>-<workflow>` or `claude-routine-<id>`), which can be a record's id or alias;
 - keeps one alert, for `cloud-schedule-census`, listing jobs that run but are not listed here, missed their schedule, failed, or are listed but gone from their scheduler. It closes when the list is clear;
 - treats a census over 30 hours old as stale, and refuses one whose digest, format or time is wrong.
 
