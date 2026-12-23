@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const sources = [
-  { name: 'ward-flow-backup', repo: 'BigSimmo/ward-flow-backup', check: 'release', private: true, retired: true },
+  { name: 'ward-flow-backup', repo: 'BigSimmo/ward-flow-backup', check: 'release', private: true },
   {
     name: 'agent-backups',
     repo: 'BigSimmo/agent-backups',
