@@ -14,7 +14,7 @@ internal static class StopPipe
 
     internal static void ServeOnce(string taskSid, int sender, Func<bool> check)
     {
-        if (sender != 1 && sender != 2) throw new ArgumentOutOfRangeException("sender");
+        if (sender < 1 || sender > 9) throw new ArgumentOutOfRangeException("sender");
         using (var pipe = TrialPipe.Serve(taskSid, sender)) ServeRequest(pipe, check);
     }
 
@@ -29,7 +29,7 @@ internal static class StopPipe
 
     internal static bool Clear(string taskSid, string desktopSid, int sender)
     {
-        return (sender == 1 || sender == 2) &&
+        return sender >= 1 && sender <= 9 &&
             Request(delegate { return TrialPipe.Connect(taskSid, desktopSid, sender); }, DeadlineMs);
     }
 

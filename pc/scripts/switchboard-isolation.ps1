@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Preview','Apply','Verify','Resume','Probe','Undo')][string]$Mode = 'Preview',
-    [ValidateRange(0,2)][int]$Index = 0,
+    [ValidateRange(0,9)][int]$Index = 0,
     [string]$Sids,
     [string]$ProbeSource
 )
@@ -13,11 +13,35 @@ $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $ProbeNode = 'C:\Program Files\nodejs\node.exe'
 $ProbePath = "$TrialRoot\switchboard-probe-v4.exe"
 $ProbeDigest = '6B56E47F762E658E744DB1585C3685086B094DFB1B4D5555C431DE1FBC8D74DE'
-$TrialNames = @('Estate_Switchboard_Reader_Host','Estate_Switchboard_Reader_Hermes','Estate_Switchboard_Reader_OpenClaw')
+# Canonical 9-agent IDs (alphabetical, matching trust.mjs and edge-platform src/switchboardStops.ts).
+$AllAgentIds = @('antigravity','claude-cli','codex','dot','grok-bot','hermes-cloud','hermes-local','openclaw-cloud','openclaw-local')
+# Role indices 0..9 preserve existing 0=pc, 1=hermes-local, 2=openclaw-cloud.
+$AllTrialRoles = @('pc','hermes-local','openclaw-cloud','antigravity','claude-cli','codex','dot','grok-bot','hermes-cloud','openclaw-local')
+$AllTrialDisplayNames = @('PC Host','Hermes Local','OpenClaw Cloud','Antigravity','Claude CLI','Codex','Dot','Grok Bot','Hermes Cloud','OpenClaw Local')
+$AllTrialNames = @(
+    'Estate_Switchboard_Reader_Host',
+    'Estate_Switchboard_Reader_Hermes',
+    'Estate_Switchboard_Reader_OpenClaw',
+    'Estate_Switchboard_Reader_Antigravity',
+    'Estate_Switchboard_Reader_ClaudeCli',
+    'Estate_Switchboard_Reader_Codex',
+    'Estate_Switchboard_Reader_Dot',
+    'Estate_Switchboard_Reader_GrokBot',
+    'Estate_Switchboard_Reader_HermesCloud',
+    'Estate_Switchboard_Reader_OpenClawLocal'
+)
+# Default legacy 3-task scope stays intact for already-provisioned installations.
+$TrialNames = @($AllTrialNames[0..2])
 $TrialTag = 'Switchboard restricted reader v1, synthetic isolation only'
 
-function Get-TrialSids {
-    foreach ($name in $TrialNames) {
+function Get-TrialNames([int]$Count = 3) {
+    if ($Count -notin 3, 10) { throw 'Expected 3 or 10 trial roles' }
+    return @($AllTrialNames[0..($Count - 1)])
+}
+
+function Get-TrialSids([switch]$All) {
+    $names = if ($All) { $AllTrialNames } else { $TrialNames }
+    foreach ($name in $names) {
         $s = & 'C:\Windows\System32\schtasks.exe' /showsid /tn $name | Out-String
         if ($LASTEXITCODE -or $s -notmatch 'S-1-5-87(?:-\d+){5}\b') { throw 'Cannot determine task SID' }
         $Matches[0]
@@ -88,10 +112,10 @@ function Install-TrialProbe {
 function Test-TrialProbe {
     $ids = @($Sids.Split(','))
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if ($ids.Count -ne 3 -or $me.User.Value -ne 'S-1-5-19' -or
+    if ($ids.Count -notin 3, 10 -or $Index -ge $ids.Count -or $me.User.Value -ne 'S-1-5-19' -or
         !(Test-TrialIdentity $ids[$Index] @($me.Groups | ForEach-Object { $_.Value }))) { exit 41 }
     # Open only. No write, deletion or permission change is performed, even on a bad ACL.
-    foreach ($j in 0..2) {
+    foreach ($j in 0..($ids.Count - 1)) {
         $file = "$TrialRoot\reader-$j.marker"
         foreach ($access in 'Read','Write') {
             $allowed = $false
@@ -111,7 +135,8 @@ function Test-CurrentAction($Task,[int]$Number,[string[]]$Ids) {
 }
 
 function Get-TrialTask([int]$Number, [string[]]$Ids) {
-    $t = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -CEQ $TrialNames[$Number]
+    $expectedName = if ($Number -lt $TrialNames.Count) { $TrialNames[$Number] } else { $AllTrialNames[$Number] }
+    $t = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -CEQ $expectedName
     if (!$t) { return }
     $cmd = '"{0}" {1}' -f $t.Actions[0].Execute,$t.Actions[0].Arguments
     if ($t.Description -cne $TrialTag -or $t.Actions.Count -ne 1 -or $t.Triggers -or
@@ -150,7 +175,7 @@ function Assert-TrialFiles([string[]]$Ids) {
     if (!(Test-TrialAcl (Get-Acl -LiteralPath $TrialScript) 'S-1-5-19')) { throw 'Unexpected probe ACL' }
     $known = @((Get-FileHash -LiteralPath $PSCommandPath).Hash,'C78CABA95B9DCB8D142A975C2A1DFEA0FE6AE62C32EECF2DE9C6D746512B6DCE')
     if ((Get-FileHash -LiteralPath $TrialScript).Hash -notin $known) { throw 'Installed code differs' }
-    foreach ($i in 0..2) {
+    foreach ($i in 0..($Ids.Count - 1)) {
         $file = "$TrialRoot\reader-$i.marker"
         Assert-TrialPath $file
         $acl = Get-Acl -LiteralPath $file

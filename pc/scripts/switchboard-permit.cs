@@ -28,7 +28,7 @@ internal static class Permit
         var acl = descriptor.DiscretionaryAcl;
         if (descriptor.Owner == null || descriptor.Owner.Value != Admin ||
             (descriptor.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
-            acl == null || acl.Count != 5) return false;
+            acl == null || (acl.Count != 5 && acl.Count != 12)) return false;
 
         var managers = new HashSet<string> { Admin, SystemSid };
         const int readExecute = (int)(FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize);
@@ -54,21 +54,21 @@ internal static class Permit
                 if (!tasks.Add(sid)) return false;
             }
         }
-        return managers.Count == 0 && desktop != null && tasks.Count == 2;
+        return managers.Count == 0 && desktop != null && (tasks.Count == 2 || tasks.Count == 9);
     }
 
     internal static string[] TrialIds(string csv)
     {
         string[] ids = csv.Split(',');
-        if (ids.Length != 3 || ids.Distinct(StringComparer.Ordinal).Count() != 3)
-            throw new ArgumentException("Expected three distinct task SIDs");
+        if ((ids.Length != 3 && ids.Length != 10) || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
+            throw new ArgumentException("Expected three or ten distinct task SIDs");
         foreach (string id in ids) TrialPipe.ValidateTask(id);
         return ids;
     }
 
     internal static bool HasSenderSids(HashSet<string> tasks, string[] ids)
     {
-        return tasks.SetEquals(new[] { ids[1], ids[2] });
+        return tasks.SetEquals(ids.Skip(1));
     }
 
     internal static string QueryTask(HashSet<string> tasks, string user, string[] groups)
@@ -98,7 +98,7 @@ internal static class Permit
     {
         var start = ScheduledSend.ChildStart(sender, 1, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
             ScheduledSend.ReadPaths(), Environment.GetEnvironmentVariable);
-        start.Arguments = "--no-addons --input-type=module -e \"" + SenderReadiness.Check + "\"";
+        start.Arguments = "--no-addons --input-type=module -e \"" + SenderReadiness.CheckFor(sender) + "\"";
         if (Remaining(clock, CheckMs) == 0) return Failed;
         using (var child = Process.Start(start))
         {
@@ -170,15 +170,20 @@ internal static class Permit
                     if (me.User.Value != desktop || new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator) ||
                         !HasSenderSids(tasks, ids) || !ReaderProof.ContainChildren()) return Blocked;
                     var lifetime = Stopwatch.StartNew();
-                    var first = Task.Run(() => ServeSender(ids[1], 1, lifetime));
-                    var second = Task.Run(() => ServeSender(ids[2], 2, lifetime));
-                    Task.WaitAny(new[] { first, second }, Remaining(lifetime, LifetimeMs));
+                    var servers = new Task[ids.Length - 1];
+                    for (int i = 0; i < servers.Length; i++)
+                    {
+                        int senderIndex = i + 1;
+                        string sid = ids[senderIndex];
+                        servers[i] = Task.Run(() => ServeSender(sid, senderIndex, lifetime));
+                    }
+                    Task.WaitAny(servers, Remaining(lifetime, LifetimeMs));
                     return Blocked;
                 }
 
                 bool query = args[0] == "query";
                 string role = query ? args[1] : args[0];
-                if (role != "1" && role != "2") return Blocked;
+                if (role.Length != 1 || role[0] < '1' || role[0] > '9') return Blocked;
                 int sender = role[0] - '0';
                 string[] groups = me.Groups.Select(group => group.Value).ToArray();
                 string task = QueryTask(tasks, me.User.Value, groups);
@@ -186,7 +191,7 @@ internal static class Permit
                 if (!query)
                 {
                     string[] ids = TrialIds(args[1]);
-                    if (!HasSenderSids(tasks, ids) || task != ids[sender]) return Blocked;
+                    if (sender >= ids.Length || !HasSenderSids(tasks, ids) || task != ids[sender]) return Blocked;
                 }
                 return StopPipe.Clear(task, desktop, sender) ? 0 : Blocked;
             }

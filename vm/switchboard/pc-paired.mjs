@@ -11,16 +11,25 @@ import { runSession } from './pc-session.mjs'
 import { runLine } from './host.mjs'
 import { runScheduledSender } from './pc-send.mjs'
 import { makeAsk } from './trial.mjs'
+import { AGENT_IDS } from './agents.mjs'
 
 test('restricted sender to local Worker to relay to desktop to stub, in both directions', {timeout:30000}, async t => {
   const { makeBench } = await import(pathToFileURL(resolve(process.env.BENCH_EXCHANGE, 'test/fixture.mjs')))
-  const agents = ['openclaw-cloud', 'hermes-local']
+  const agents = [...AGENT_IDS]
   const tokens = Object.fromEntries([...agents, 'pc'].map(name => [name, randomBytes(32).toString('base64url')]))
   const manifest = Object.fromEntries(Object.entries(tokens).map(([name,key]) =>
     [name, createHash('sha256').update(key).digest('hex')]))
-  const flags = { global:false, hermes:false, openclaw:false }
+  const flags = {
+    global:false, hermes:false, openclaw:false,
+    agents: Object.fromEntries(AGENT_IDS.map(id => [id, false])),
+  }
   const mf = makeBench({}, 0, {
-    bindings: { MODE:'trial', ENABLED:'true', SWITCHBOARD_VERIFIERS:JSON.stringify(manifest) },
+    bindings: {
+      MODE:'trial', ENABLED:'true', SWITCHBOARD_VERIFIERS:JSON.stringify(manifest),
+      TRIAL_START_MS: String(Date.now() - 60_000),
+      TRIAL_END_MS: String(Date.now() + 24 * 60 * 60 * 1000),
+      TRIAL_EPOCH: 'bench-epoch-1',
+    },
     hub: async () => Response.json({ ...flags, at: Date.now() }),
   })
   // Start the local runtime before timing the actual relay handshake.
@@ -61,9 +70,10 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
   for (let n = 0; !ready && n < 200; n++) await delay(25)
   assert.ok(ready)
   const start = Date.now()
+  const pair = ['openclaw-cloud', 'hermes-local']
   for (const index of [0,1]) {
     const send = () => runScheduledSender([String(2-index),String(start)],
-      Readable.from([Buffer.from(tokens[agents[index]] + '\n')]), {
+      Readable.from([Buffer.from(tokens[pair[index]] + '\n')]), {
         now: () => start + index * 3456000, stopped:()=>false,
         makeClient: key => makeAsk(key, (url, opts) => mf.dispatchFetch(url, opts)),
       })
@@ -81,11 +91,11 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
   assert.equal(lines.length, 2)
   await delay(200)
   const third = JSON.parse(await runScheduledSender(['2',String(start)],
-    Readable.from([Buffer.from(tokens[agents[0]] + '\n')]), {
+    Readable.from([Buffer.from(tokens[pair[0]] + '\n')]), {
       now: () => start + 2 * 3456000, stopped:()=>false,
       makeClient: key => makeAsk(key, (url, opts) => mf.dispatchFetch(url, opts)),
     }))
   assert.equal(third.status,'answered_wrong')
-  assert.deepEqual(wakes,[...agents.toReversed(), agents[1]])
+  assert.deepEqual(wakes,[...pair.toReversed(), pair[1]])
   assert.equal(leaked,false)
 })

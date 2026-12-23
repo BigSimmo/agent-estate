@@ -111,8 +111,7 @@ internal static class TrialPipe
 
     internal static string SenderPipeName(int sender)
     {
-        if (sender == 1) return "SwitchboardTrial.Guard.1.v1";
-        if (sender == 2) return "SwitchboardTrial.Guard.2.v1";
+        if (sender >= 1 && sender <= 9) return "SwitchboardTrial.Guard." + sender + ".v1";
         throw new ArgumentOutOfRangeException("sender");
     }
 

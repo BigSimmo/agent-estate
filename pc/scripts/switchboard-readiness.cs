@@ -9,6 +9,10 @@ using System.Security.Principal;
 internal static class SenderReadiness
 {
     private const string Release = @"C:\Program Files\SwitchboardTrial\release1";
+    internal static readonly string[] ReaderAgents = {
+        null, "hermes-local", "openclaw-cloud",
+        "antigravity", "claude-cli", "codex", "dot", "grok-bot", "hermes-cloud", "openclaw-local"
+    };
     internal const string Check =
         "import {senderStop} from './vm/switchboard/pc-send.mjs';" +
         "import {estopStatus} from './guards/protect-ward-flow.mjs';" +
@@ -16,19 +20,33 @@ internal static class SenderReadiness
         "const blocked=senderStop(process.env,estopStatus,checkAgentPause);" +
         "process.exitCode=['openclaw-cloud','hermes-local'].every(id=>blocked(id)===false)?0:77;";
 
+    internal static string CheckFor(int sender)
+    {
+        if (sender < 1 || sender >= ReaderAgents.Length) throw new ArgumentOutOfRangeException("sender");
+        if (sender == 1 || sender == 2) return Check;
+        string agent = ReaderAgents[sender];
+        return "import {senderStop} from './vm/switchboard/pc-send.mjs';" +
+            "import {estopStatus} from './guards/protect-ward-flow.mjs';" +
+            "import {checkAgentPause} from './guards/hardstops.mjs';" +
+            "const blocked=senderStop(process.env,estopStatus,checkAgentPause);" +
+            "process.exitCode=blocked('" + agent + "')===false?0:77;";
+    }
+
     public static int Main(string[] args)
     {
         try {
-            if (args.Length != 2 || (args[0] != "1" && args[0] != "2")) return 60;
+            if (args.Length != 2 || args[0].Length != 1 || args[0][0] < '1' || args[0][0] > '9') return 60;
             int n = args[0][0] - '0';
+            string[] ids = args[1].Split(',');
+            if (n >= ids.Length) return 60;
             using (var user = WindowsIdentity.GetCurrent()) {
-                if (!Probe.Identity(n, args[1].Split(','), user.User.Value,
+                if (!Probe.Identity(n, ids, user.User.Value,
                     user.Groups.Select(g => g.Value).ToArray())) return 61;
             }
             if (!ReaderProof.ContainChildren()) return 74;
             var start = ScheduledSend.ChildStart(n, 1, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 File.ReadAllBytes(Release + @"\guards\sender-paths.txt"), Environment.GetEnvironmentVariable);
-            start.Arguments = "--no-addons --input-type=module -e \"" + Check + "\"";
+            start.Arguments = "--no-addons --input-type=module -e \"" + CheckFor(n) + "\"";
             using (var child = Process.Start(start)) {
                 child.StandardInput.Close();
                 var output = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null);

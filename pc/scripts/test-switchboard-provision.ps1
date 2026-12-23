@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $names = @('Switchboard - PC Host', 'Switchboard - Hermes Local', 'Switchboard - OpenClaw Cloud')
 $vaults = @(('a' * 26), ('b' * 26), ('c' * 26))
 $items = @(('d' * 26), ('e' * 26), ('f' * 26))
-$aclIds = @('synthetic-owner', 'synthetic-system')
+$aclIds = @('synthetic-owner', 'synthetic-hermes', 'synthetic-openclaw')
 
 function Assert-Condition($Condition, $Message) {
     if (-not $Condition) { throw $Message }

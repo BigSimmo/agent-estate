@@ -1,4 +1,5 @@
 import { guardedStop, sampleLoad, scrubPcEnv } from './pc-line.mjs';
+import { agentForReader, isValidDirection } from './agents.mjs';
 import { runSender } from './trial-sender.mjs';
 import { slotRecord, validRecord } from './trial.mjs';
 
@@ -7,7 +8,7 @@ export { guardedStop as senderStop, sampleLoad };
 const guardDir = new URL('../../guards/', import.meta.url);
 const tokenLength = 43;
 const maxElapsedMs = 110_000;
-const directions = [null, 'hermes-local->openclaw-cloud', 'openclaw-cloud->hermes-local'];
+const legacyDirections = [null, 'hermes-local->openclaw-cloud', 'openclaw-cloud->hermes-local'];
 const statuses = new Set(['answered', 'answered_wrong', 'unresolved', 'cancelled', 'unconfirmed']);
 
 async function readCredential(input) {
@@ -30,9 +31,13 @@ async function readCredential(input) {
 
 export function receiptLine(result, sender, trialStart) {
   const record = slotRecord(result);
-  if (record.index % 2 !== sender % 2 || record.direction !== directions[sender] || !statuses.has(result.status) ||
+  const from = agentForReader(sender);
+  const expectedLegacy = sender === 1 || sender === 2 ? legacyDirections[sender] : null;
+  if (!from || !isValidDirection(record.direction) || !record.direction.startsWith(from + '->') ||
+      (expectedLegacy !== null && (record.index % 2 !== sender % 2 || record.direction !== expectedLegacy)) ||
+      !statuses.has(result.status) ||
       (result.endMs !== undefined && !(result.endMs >= 0 && result.endMs <= maxElapsedMs)) ||
-      !validRecord(record, record.index, trialStart)) throw Error('Invalid trial receipt');
+      !validRecord(record, record.index, trialStart, { allowAnyDirection: sender >= 3 })) throw Error('Invalid trial receipt');
   return JSON.stringify(record) + '\n';
 }
 
@@ -49,7 +54,7 @@ export async function runScheduledSender(args, input, { stopped, now, makeClient
   try {
     const [reader, start] = args;
     const startMs = Number(start);
-    if (args.length !== 2 || (reader !== '1' && reader !== '2') || !Number.isSafeInteger(startMs) ||
+    if (args.length !== 2 || !agentForReader(reader) || !Number.isSafeInteger(startMs) ||
         startMs <= 0 || String(startMs) !== start) {
       throw Error('Invalid schedule');
     }

@@ -70,14 +70,14 @@ internal static class TestPipe
         Require(!TrialPipe.GuardMatches(user, user, guard + ".bak"));
         Require(!TrialPipe.GuardMatches(user, "S-1-5-19", guard));
 
-        Require(TrialPipe.SenderPipeName(1) == "SwitchboardTrial.Guard.1.v1");
-        Require(TrialPipe.SenderPipeName(2) == "SwitchboardTrial.Guard.2.v1");
+        for (int sender = 1; sender <= 9; sender++)
+            Require(TrialPipe.SenderPipeName(sender) == "SwitchboardTrial.Guard." + sender + ".v1");
         refused = false;
         try { TrialPipe.Connect(task, user, 0); }
         catch (ArgumentOutOfRangeException) { refused = true; }
         Require(refused);
         refused = false;
-        try { TrialPipe.Serve(task, 3); }
+        try { TrialPipe.Serve(task, 10); }
         catch (ArgumentOutOfRangeException) { refused = true; }
         Require(refused);
 

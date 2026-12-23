@@ -3,7 +3,7 @@
 param([ValidateSet('Preview','Stage','Setup')][string]$Action='Preview')
 $ErrorActionPreference = 'Stop'
 function Assert-ReaderProof($Results,[DateTime]$Installed,[DateTime]$Now) {
-    if ($Results.Count -ne 3) { throw 'Missing evidence' }
+    if ($Results.Count -notin 3, 10) { throw 'Missing evidence' }
     foreach ($r in $Results) {
         if ($null -eq $r.LastTaskResult -or $r.LastTaskResult -ne 0 -or !$r.LastRunTime -or
             $r.LastRunTime.ToUniversalTime() -le $Installed -or $r.LastRunTime.ToUniversalTime() -gt $Now) {
@@ -29,7 +29,7 @@ function Assert-OwnerStopClear {
         if ($val) { $psi.EnvironmentVariables[$name] = $val }
     }
     $psi.Arguments = @'
---no-addons --input-type=module -e "import {estopStatus} from './protect-ward-flow.mjs'; import {checkAgentPause} from './hardstops.mjs'; if(estopStatus({isUnattended:true,actionClass:'send'}).blocked!==false || ['codex','hermes','hermes-local','openclaw','openclaw-cloud'].some(agentId=>checkAgentPause({agentId}).blocked!==false))process.exit(10)"
+--no-addons --input-type=module -e "import {estopStatus} from './protect-ward-flow.mjs'; import {checkAgentPause} from './hardstops.mjs'; const ids=['antigravity','antigravity-local','claude','claude-cli','codex','dot','grok','grok-bot','grokbot','hermes','hermes-cloud','hermes-local','openclaw','openclaw-cloud','openclaw-local']; if(estopStatus({isUnattended:true,actionClass:'send'}).blocked!==false || ids.some(agentId=>checkAgentPause({agentId}).blocked!==false))process.exit(10)"
 '@
     $proc = [Diagnostics.Process]::Start($psi)
     try {
@@ -51,9 +51,11 @@ $op = "$cliDir\op.exe"
 $desktopSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($desktopSid -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'Interactive Windows user required' }
 $pins = [ordered]@{
-    'switchboard-isolation.ps1' = '01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
-    'switchboard-store.ps1' = '3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
-    'switchboard-provision.ps1' = '20AB6D1F075224F75FE0EF6D3F815510A421E57D2D095ABD3067182C5380B43D'
+    'switchboard-isolation.ps1' = 'E5C751CAF891AD37523C2DF3EE0E44AE6BF9FFA2124E18AA3C05597E05D1A373'
+    'switchboard-store.ps1' = '2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
+    'switchboard-provision.ps1' = 'B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
+    # Note (B1): live C:\Users\joshs\ai-rules\hardstops.mjs drifted in commit 7a061f33 (C789FC63...).
+    # Keep the e356709 reviewed pin until owner explicitly reviews and approves re-pinning hardstops.mjs.
     'hardstops.mjs' = 'AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
     'protect-ward-flow.mjs' = 'E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
     'save-before-delete.mjs' = 'B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
@@ -115,18 +117,18 @@ try {
     }
     Assert-OwnerStopClear
     if ($Action -eq 'Stage') {
-        foreach ($i in 0..2) {
+        foreach ($i in 0..($ids.Count - 1)) {
             $p = "$target\creation-$i.marker"
             New-ReaderFile $p (New-TrialAcl $ids[$i]) ([byte[]]@(1))
             if (!(Test-TrialAcl (Get-Acl -LiteralPath $p) $ids[$i])) { throw 'File creation ACL' }
         }
-        'Owner setup staged. Three atomic ACL checks passed. No 1Password call.'
+        "Owner setup staged. $($ids.Count) atomic ACL checks passed. No 1Password call."
         return
     }
     Set-Location -LiteralPath $target
     [Environment]::CurrentDirectory = $target
     Invoke-TrialProvision -OpPath $op -Ids $ids
-    'All three readers verified. The test exchange remains off.'
+    "All $($ids.Count) readers verified. The test exchange remains off."
 } finally {
     foreach ($handle in $handles) { $handle.Dispose() }
 }

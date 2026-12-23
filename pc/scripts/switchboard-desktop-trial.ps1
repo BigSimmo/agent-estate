@@ -14,8 +14,8 @@ function Assert-EmptyTrialSlot([string]$Path,$Acl) {
 function Prepare-TrialSlots([string[]]$Ids) {
     $ErrorActionPreference = 'Stop'
     Assert-ReaderAdmin
-    $expected = @(Get-TrialSids)
-    if ($Ids.Count -ne 3 -or $expected.Count -ne 3 -or @($Ids | Sort-Object -Unique).Count -ne 3 -or
+    $expected = if ($Ids.Count -eq 10) { @(Get-TrialSids -All) } else { @(Get-TrialSids) }
+    if ($Ids.Count -notin 3, 10 -or $expected.Count -ne $Ids.Count -or @($Ids | Sort-Object -Unique).Count -ne $Ids.Count -or
         ($Ids -join ',') -cne ($expected -join ',')) { throw 'Unexpected trial identities' }
 
     $root = 'C:\Program Files\SwitchboardTrial'
@@ -87,10 +87,10 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
     } finally { $me.Dispose() }
 
     $ids = @(Get-TrialSids)
-    if ($ids.Count -ne 3 -or @($ids | Sort-Object -Unique).Count -ne 3) { throw 'Unexpected trial identities' }
+    if ($ids.Count -notin 3, 10 -or @($ids | Sort-Object -Unique).Count -ne $ids.Count) { throw 'Unexpected trial identities' }
     $root = 'C:\Program Files\SwitchboardTrial'
     $image = "$root\SwitchboardSession.exe"
-    $hash = 'C09E1A11EABE3773CB018F48BD7652A3BCC8818457A66741D53CD921CE5138B0'
+    $hash = '46064968755EE3A70DBA6A852A01E50C1F04F6B6B991F24069FB8A220827AF36'
     # The desktop can traverse the trial root, whose ACL is checked by the administrator.
     # The image and release working directory grant the desktop explicit access.
     $working = "$root\release1"
@@ -105,10 +105,10 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
             Assert-SessionReleaseObject $image (New-SessionReleaseAcl @($ids[0],$desktop)) $hash
             if ($SuperviseGuard) {
                 $guardImage = "$root\SwitchboardGuard.exe"
-                $guardHash = 'FCA08242B049932A73269A73F4699EB44DE8B08B918EB6817C8EF8D90FEF292E'
+                $guardHash = '9C3BA1B8D6C5E2CECE96BA662061BF38F9F5D34E9075BB866DB0C0DB3C43DC83'
                 Assert-TrialPath $guardImage
                 $guardHeld = [IO.File]::Open($guardImage,'Open','Read','Read')
-                Assert-SessionReleaseObject $guardImage (New-SessionReleaseAcl @($ids[1],$ids[2],$desktop)) $guardHash
+                Assert-SessionReleaseObject $guardImage (New-SessionReleaseAcl (@($ids[1..($ids.Count - 1)]) + $desktop)) $guardHash
             }
             $script:TrialDesktopLaunchAttempted = $true
             if ($SuperviseGuard) {

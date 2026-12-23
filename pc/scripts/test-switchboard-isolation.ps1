@@ -11,7 +11,7 @@ foreach ($priority in 7,6) {
 $rejected = $false
 try { Set-ProbePriority @{Priority=2} } catch { $rejected = $true }
 Assert-TrialTest $rejected 'Unexpected elevated priority accepted'
-Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.cs").Hash -ceq 'E92646E7D9EDE5028D8334AF169E24C1CB7D73420F08F1D8BDEE155DF5215FB7') 'Unpinned source'
+Assert-TrialTest ((Get-FileHash -LiteralPath "$PSScriptRoot\switchboard-probe.cs").Hash -ceq 'E1BD648900E03DFC2076208FEBD006E15B2006C24B7B56BC3AFC2BB9EB8EA69B') 'Unpinned source'
 $good = New-TrialAcl -Reader $ids[0]
 $expected = $good.GetSecurityDescriptorSddlForm('Owner,Access')
 $good.SetSecurityDescriptorSddlForm($expected.Replace('D:P(', 'D:PAI('))

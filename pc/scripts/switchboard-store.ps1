@@ -9,11 +9,12 @@ function Assert-ReaderAdmin {
 
 function Assert-ReaderSetup([string[]]$Ids) {
     Assert-ReaderAdmin
-    $expected = @(Get-TrialSids)
-    if ($Ids.Count -ne 3 -or $expected.Count -ne 3 -or @($Ids | Sort-Object -Unique).Count -ne 3) {
-        throw 'Expected three reader identities'
+    if ($Ids.Count -notin 3, 10 -or @($Ids | Sort-Object -Unique).Count -ne $Ids.Count) {
+        throw 'Expected three or ten reader identities'
     }
-    foreach ($n in 0..2) {
+    $expected = if ($Ids.Count -eq 10) { @(Get-TrialSids -All) } else { @(Get-TrialSids) }
+    if ($expected.Count -ne $Ids.Count) { throw 'Expected matching reader identities' }
+    foreach ($n in 0..($Ids.Count - 1)) {
         if ($Ids[$n] -cne $expected[$n] -or $Ids[$n] -cnotmatch '\AS-1-5-87(?:-\d+){5}\z') {
             throw 'Incorrect reader identity'
         }
@@ -24,7 +25,7 @@ function Assert-ReaderSetup([string[]]$Ids) {
     if ((Get-FileHash -LiteralPath $ProbePath).Hash -ne $ProbeDigest -or
         (Get-FileHash -LiteralPath $ProbeNode).Hash -ne '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237' -or
         !(Test-TrialAcl (Get-Acl -LiteralPath $ProbePath) 'S-1-5-19')) { throw 'Probe validation failed' }
-    foreach ($n in 0..2) {
+    foreach ($n in 0..($Ids.Count - 1)) {
         $task = Get-TrialTask $n $Ids
         if (!$task -or $task.State -ne 'Disabled' -or !(Test-CurrentAction $task $n $Ids)) {
             throw 'Expected disabled current reader tasks'
@@ -34,7 +35,8 @@ function Assert-ReaderSetup([string[]]$Ids) {
 
 function Assert-ReaderStore([string[]]$Ids) {
     Assert-ReaderSetup $Ids
-    foreach ($name in 'reader-provisioning.marker','reader-0.bin','reader-1.bin','reader-2.bin') {
+    $markers = @('reader-provisioning.marker') + @(foreach ($n in 0..($Ids.Count - 1)) { "reader-$n.bin" })
+    foreach ($name in $markers) {
         if (Test-Path -LiteralPath "$TrialRoot\$name" -ErrorAction Stop) { throw 'Reader provisioning already attempted' }
     }
 }
@@ -71,7 +73,7 @@ function Start-ReaderStore([string[]]$Ids) {
 }
 
 function Save-ReaderToken([int]$Index,[string]$Token,[string]$VaultId,[string]$ItemId,[string]$Digest,[string[]]$Ids) {
-    if (!$script:ReaderStoreSession -or !$PSBoundParameters.ContainsKey('Index') -or $Index -notin 0..2 -or
+    if (!$script:ReaderStoreSession -or !$PSBoundParameters.ContainsKey('Index') -or $Index -notin 0..($Ids.Count - 1) -or
         $Token -cnotmatch '\Aops_[A-Za-z0-9_.=-]+\z' -or $VaultId -cnotmatch '\A[a-z0-9]{26}\z' -or
         $ItemId -cnotmatch '\A[a-z0-9]{26}\z' -or $Digest -cnotmatch '\A[0-9a-f]{64}\z') {
         throw 'Invalid reader provisioning input'

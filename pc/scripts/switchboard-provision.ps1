@@ -78,12 +78,13 @@ function Get-SwitchboardProvisionDigest([string]$Value) {
 function Invoke-TrialProvision {
     param([string]$OpPath, [string[]]$Ids)
     $ErrorActionPreference = 'Stop'
-    $roles = @('PC Host','Hermes Local','OpenClaw Cloud')
+    $allRoles = @('PC Host','Hermes Local','OpenClaw Cloud','Antigravity','Claude CLI','Codex','Dot','Grok Bot','Hermes Cloud','OpenClaw Local')
+    if (!$OpPath -or !$Ids -or $Ids.Count -notin 3, 10) { throw 'missing inputs' }
+    $roles = @($allRoles[0..($Ids.Count - 1)])
     $vaultIds = @()
     $stage = 'vault preflight'
     $code = 110
     try {
-        if (!$OpPath -or !$Ids) { throw 'missing inputs' }
         foreach ($role in $roles) {
             $code = 110 + 10 * $vaultIds.Count
             $vaultName = "Switchboard - $role"
@@ -104,7 +105,7 @@ function Invoke-TrialProvision {
         }
 
         $stage = 'reader store initialization'
-        Write-Host 'All three trial vaults are distinct and empty.'
+        Write-Host "All $($roles.Count) trial vaults are distinct and empty."
         Assert-OwnerStopClear
         $null = Start-ReaderStore -Ids $Ids
         for ($i = 0; $i -lt $roles.Count; $i++) {

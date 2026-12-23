@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { AGENT_IDS, isAgentId, isValidDirection } from './agents.mjs';
 
 const endpoint = 'https://switchboard-test.joshsimpson.workers.dev/mcp';
 const version = '2026-07-28';
@@ -182,16 +183,19 @@ export function slotRecord({ id, index, direction, status, reason, notSent, elap
   };
 }
 
-export function validRecord(record, index, startMs) {
+export function validRecord(record, index, startMs, { allowAnyDirection = false } = {}) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) return false;
   const { id, direction, status, elapsedMs, spawned_ms, answered_ms, cpu_pct, free_mb, ...extra } = record;
   const from = roles[index % 2];
+  const directionOk = allowAnyDirection
+    ? isValidDirection(direction)
+    : direction === `${from}->${roles[1 - index % 2]}`;
   const within = (value, limit) => Number.isSafeInteger(value) && value >= 0 && value <= limit;
   const optional = (value, limit) => value === undefined || within(value, limit);
   const [kind, reason, ...rest] = typeof status === 'string' ? status.split(':') : [];
   const answered = status === 'answered' || status === 'answered_wrong';
   return within(index, 49) && Object.keys(extra).join() === 'index' && extra.index === index &&
-    id === `trial-${startMs}-${index}` && direction === `${from}->${roles[1 - index % 2]}` && rest.length === 0 &&
+    id === `trial-${startMs}-${index}` && directionOk && rest.length === 0 &&
     (answered || kind === 'unresolved' && unresolvedReasons.has(reason) || kind === 'not_sent' && notSentReasons.has(reason)) &&
     within(elapsedMs, waitLimitMs) && optional(spawned_ms, waitLimitMs) && optional(answered_ms, waitLimitMs) &&
     (answered ? spawned_ms <= answered_ms : answered_ms === undefined) &&
@@ -259,7 +263,10 @@ async function main() {
   if (!values.send) return;
   const role = values.role;
   const startMs = Number(values['start-ms']);
-  if (!roles.includes(role) || !Number.isSafeInteger(startMs) || startMs <= 0) throw new Error('Invalid trial options');
+  if (!isAgentId(role) || !Number.isSafeInteger(startMs) || startMs <= 0) throw new Error('Invalid trial options');
+  if (!roles.includes(role)) {
+    throw new Error(`No scheduled alternating slot defined for ${role} (known agents: ${AGENT_IDS.join(', ')})`);
+  }
   const token = process.env.SWITCHBOARD_AGENT_TOKEN;
   delete process.env.SWITCHBOARD_AGENT_TOKEN;
   for (const key of Object.keys(process.env)) if (/^OP_/i.test(key)) delete process.env[key];

@@ -19,7 +19,10 @@ internal static class Reader
     const string Op = Root + @"\op.exe";
     const string OpHash = "09626037af4aaa71703185447e111dc69761aa863e52eaafc3e0b6238f9fd1f0";
     const string Admin = "S-1-5-32-544", SystemSid = "S-1-5-18", Local = "S-1-5-19";
-    static readonly string[] Roles = { "PC Host", "Hermes Local", "OpenClaw Cloud" };
+    internal static readonly string[] Roles = {
+        "PC Host", "Hermes Local", "OpenClaw Cloud",
+        "Antigravity", "Claude CLI", "Codex", "Dot", "Grok Bot", "Hermes Cloud", "OpenClaw Local"
+    };
     static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
     static void Require(bool ok)
@@ -157,7 +160,7 @@ internal static class Reader
         try
         {
             stage(61);
-            Require(n >= 0 && n < Roles.Length && ids != null && ids.Length == Roles.Length);
+            Require(ids != null && (ids.Length == 3 || ids.Length == Roles.Length) && n >= 0 && n < ids.Length);
             string sid = ids[n], config = Path.Combine(Root, "op-" + n);
             using (var impersonation = WindowsIdentity.GetCurrent(true)) Require(impersonation == null);
             using (var current = WindowsIdentity.GetCurrent())
@@ -175,7 +178,7 @@ internal static class Reader
             stage(63);
             Check(config, sid, true, true);
             stage(64);
-            Require(Probe.Rights(n, (i, access) => {
+            Require(Probe.Rights(n, ids.Length, (i, access) => {
                 using (File.Open(Bin(i), FileMode.Open, access, FileShare.Read)) { }
             }));
             // Keep the checked executable open without write/delete sharing for both calls.

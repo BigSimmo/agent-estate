@@ -49,9 +49,9 @@ function Assert-TrialPairRelease([string[]]$Ids) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $desktop = $me.User.Value } finally { $me.Dispose() }
     $senderAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2])
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) 'C09E1A11EABE3773CB018F48BD7652A3BCC8818457A66741D53CD921CE5138B0'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl '1F4890C9164B0236C42BC348FBB0C83451B84F8E91D4DC60BE137784F6195498'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl @($Ids[1],$Ids[2],$desktop)) 'FCA08242B049932A73269A73F4699EB44DE8B08B918EB6817C8EF8D90FEF292E'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) '46064968755EE3A70DBA6A852A01E50C1F04F6B6B991F24069FB8A220827AF36'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl 'A792C69C90EC020D8E030F75DBF438A48B4462FA7A06B32EEDE92F89C3D1D7C8'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl @($Ids[1],$Ids[2],$desktop)) '9C3BA1B8D6C5E2CECE96BA662061BF38F9F5D34E9075BB866DB0C0DB3C43DC83'
 }
 
 function Read-TrialPairEpoch([long]$Epoch,[switch]$Reply) {
@@ -163,14 +163,20 @@ function Wait-TrialPairSender($Plan,[string[]]$Ids,[int]$Slot,[DateTime]$Before)
     } while ($true)
 }
 
-function Test-TrialPairAnswer([string]$Receipt,[int]$Slot,[long]$Epoch) {
-    $direction = @('openclaw-cloud->hermes-local','hermes-local->openclaw-cloud')[$Slot]
+function Test-TrialPairAnswer([string]$Receipt,[int]$Slot,[long]$Epoch,[switch]$AllowAnyDirection) {
+    $allAgents = 'antigravity|claude-cli|codex|dot|grok-bot|hermes-cloud|hermes-local|openclaw-cloud|openclaw-local'
+    $direction = if ($AllowAnyDirection) { "(?:$allAgents)->(?:$allAgents)" }
+                 else { @('openclaw-cloud->hermes-local','hermes-local->openclaw-cloud')[$Slot] }
     $number = '([0-9]{1,6})'
-    $pattern = '\A\{"id":"trial-' + $Epoch + '-' + $Slot + '","index":' + $Slot + ',"direction":"' + $direction +
-        '","status":"answered","elapsedMs":' + $number + ',"spawned_ms":' + $number + ',"answered_ms":' + $number +
+    $pattern = '\A\{"id":"trial-' + $Epoch + '-' + $Slot + '","index":' + $Slot + ',"direction":"(' + $direction +
+        ')","status":"answered","elapsedMs":' + $number + ',"spawned_ms":' + $number + ',"answered_ms":' + $number +
         '(?:,"cpu_pct":(?:100|[0-9]{1,2}))?(?:,"free_mb":[0-9]{1,9})?\}\n\z'
     if ($Receipt -cnotmatch $pattern) { return $false }
-    return [int]$Matches[1] -le 110000 -and [int]$Matches[2] -le [int]$Matches[3] -and [int]$Matches[3] -le 110000
+    if ($AllowAnyDirection) {
+        $parts = $Matches[1] -split '->'
+        if ($parts.Count -ne 2 -or $parts[0] -ceq $parts[1]) { return $false }
+    }
+    return [int]$Matches[2] -le 110000 -and [int]$Matches[3] -le [int]$Matches[4] -and [int]$Matches[4] -le 110000
 }
 
 function Open-TrialPairAnswer([string[]]$Ids,[int]$Slot,[long]$Epoch) {

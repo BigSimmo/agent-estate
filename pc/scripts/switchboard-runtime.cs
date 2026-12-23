@@ -235,15 +235,59 @@ internal static class RuntimeHost
         }
     }
 
+    // Matches Permit.ReadAcl strict checks: protected DACL, Admin owner, Allow-only exact ACEs.
+    internal static bool ReadImageAcl(RawSecurityDescriptor descriptor, out string desktop, out string task)
+    {
+        desktop = null;
+        task = null;
+        var acl = descriptor.DiscretionaryAcl;
+        if (descriptor.Owner == null || descriptor.Owner.Value != "S-1-5-32-544" ||
+            (descriptor.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
+            acl == null || acl.Count != 4) return false;
+
+        bool seenAdmin = false, seenSystem = false;
+        const int readExecute = (int)(FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize);
+        foreach (GenericAce entry in acl)
+        {
+            var ace = entry as CommonAce;
+            if (ace == null || ace.AceType != AceType.AccessAllowed || ace.AceFlags != AceFlags.None) return false;
+            string sid = ace.SecurityIdentifier.Value;
+            if (sid == "S-1-5-32-544")
+            {
+                if (seenAdmin || ace.AccessMask != (int)FileSystemRights.FullControl) return false;
+                seenAdmin = true;
+            }
+            else if (sid == "S-1-5-18")
+            {
+                if (seenSystem || ace.AccessMask != (int)FileSystemRights.FullControl) return false;
+                seenSystem = true;
+            }
+            else if (ace.AccessMask != readExecute) return false;
+            else if (sid.StartsWith("S-1-5-21-", StringComparison.Ordinal) && sid.Split('-').Length == 8)
+            {
+                if (desktop != null) return false;
+                desktop = sid;
+            }
+            else if (sid.StartsWith("S-1-5-87-", StringComparison.Ordinal) && sid.Split('-').Length == 9)
+            {
+                if (task != null) return false;
+                task = sid;
+            }
+            else return false;
+        }
+        return seenAdmin && seenSystem && desktop != null && task != null;
+    }
+
     private static int Main(string[] args)
     {
         try
         {
-            if (!String.Equals(typeof(RuntimeHost).Assembly.Location, Image, StringComparison.OrdinalIgnoreCase)) return 1;
-            var rules = File.GetAccessControl(Image).GetAccessRules(true, false, typeof(SecurityIdentifier))
-                .Cast<FileSystemAccessRule>().Select(rule => rule.IdentityReference.Value).ToArray();
-            string desktop = rules.Single(id => id.StartsWith("S-1-5-21-", StringComparison.Ordinal));
-            string task = rules.Single(id => id.StartsWith("S-1-5-87-", StringComparison.Ordinal));
+            if (!String.Equals(typeof(RuntimeHost).Assembly.Location, Image, StringComparison.OrdinalIgnoreCase) ||
+                (File.GetAttributes(Image) & FileAttributes.ReparsePoint) != 0) return 1;
+            var descriptor = new RawSecurityDescriptor(File.GetAccessControl(Image).GetSecurityDescriptorBinaryForm(), 0);
+            string desktop;
+            string task;
+            if (!ReadImageAcl(descriptor, out desktop, out task)) return 1;
             using (var me = WindowsIdentity.GetCurrent())
             {
                 if (args.Length == 1 && args[0] == "desktop" && me.User.Value == desktop &&
@@ -255,7 +299,7 @@ internal static class RuntimeHost
                 bool trial = args.Length == 3 && args[2] == "trial";
                 if ((!trial && args.Length != 2) || args[0] != "0" || me.User.Value != "S-1-5-19") return 1;
                 string[] ids = args[1].Split(',');
-                if (ids.Length != 3 || ids[0] != task || !ReaderProof.ContainChildren()) return 1;
+                if ((ids.Length != 3 && ids.Length != 10) || ids[0] != task || !ReaderProof.ContainChildren()) return 1;
                 using (var pipe = TrialPipe.Connect(task, desktop))
                     return trial ? RelayChild(pipe, false, Reader.Read(0, ids)) : ProbeChild(Reader.Read(0, ids));
             }

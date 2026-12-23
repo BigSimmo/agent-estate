@@ -5,8 +5,9 @@ import { cpus, freemem } from 'node:os'
 import { win32 as path } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { AGENT_IDS, agentStopAliases, wakeRefusalReason } from './agents.mjs'
 
-const agents = ['openclaw-cloud', 'hermes-local']
+const agents = [...AGENT_IDS]
 const reviewedOrigin = 'https://switchboard-test.joshsimpson.workers.dev'
 const pcFields = ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'USERNAME', 'TEMP', 'TMP',
   'SystemRoot', 'ProgramFiles', 'ProgramData']
@@ -176,6 +177,8 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
         }
         throw Error('cleanup unconfirmed')
       }
+      const refusal = wakeRefusalReason(agent)
+      if (refusal) throw Error(refusal)
       const recipe = recipes.get(agent)
       if (!recipe) throw Error('unknown agent')
       const stdio = ['pipe', 'pipe', 'ignore']
@@ -286,7 +289,7 @@ export function localStop(estopStatus, checkAgentPause) {
   return agent => {
     try {
       return !agents.includes(agent) || estopStatus({ isUnattended: true, actionClass: 'send' }).blocked !== false ||
-        [agent, agent.split('-')[0]].some(agentId => checkAgentPause({ agentId }).blocked !== false)
+        agentStopAliases(agent).some(agentId => checkAgentPause({ agentId }).blocked !== false)
     } catch { return true }
   }
 }

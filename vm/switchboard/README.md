@@ -2,6 +2,22 @@
 
 From the repository root run `node --test vm/switchboard/*.test.mjs` and `python -B vm/switchboard/test_hermes_answer.py`. The tests use synthetic agents and transports.
 
+## 9-agent PC host roster (fail-closed wake policy)
+
+`vm/switchboard/agents.mjs` defines the canonical 9-agent IDs (`antigravity`, `claude-cli`, `codex`, `dot`, `grok-bot`, `hermes-cloud`, `hermes-local`, `openclaw-cloud`, `openclaw-local`) matching `BigSimmo/mcp-servers` `servers/switchboard/trust.mjs` and `BigSimmo/edge-platform` `src/switchboardStops.ts`. Reader role indices `0..9` preserve `0=pc`, `1=hermes-local`, and `2=openclaw-cloud`.
+
+Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed to launch from `createRecipes()`:
+
+- `openclaw-cloud` — **SAFE (verified):** `openclaw-answer.mjs` (`modelRun: true`, `promptMode: 'none'`, empty tool inventory verified post-run, targeted abort).
+- `hermes-local` — **SAFE (verified):** `hermes-answer.py` (stateless Codex Responses API transport, `tools=[]`, `store=False`, Python audit hook).
+- `antigravity` — **BLOCKED (fail closed):** `agy.exe` lacks tool-disable, strict-mcp, and no-persistence flags.
+- `claude-cli` — **BLOCKED (fail closed):** candidate `claude-answer.mjs` uses `--print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format json`, but managed settings / built-in MCP still apply and `--bare` disables OAuth. Not enabled in `createRecipes()` until live-verified.
+- `codex` — **BLOCKED (fail closed):** `codex exec` lacks a guaranteed tool-free mode (built-in shell/exec tools remain available).
+- `dot` — **BLOCKED (fail closed):** no local Dot CLI or isolated wake transport on this account.
+- `grok-bot` — **BLOCKED (fail closed):** local `grok.exe` is not cloud `grok-bot` and lacks strict-mcp, no-persistence, and an empty-tool receipt.
+- `hermes-cloud` — **BLOCKED (fail closed):** remote cloud VM agent has no isolated tool-free non-SSH wake transport on the PC host.
+- `openclaw-local` — **BLOCKED (fail closed):** local `openclaw.cmd` wraps the hosted OpenClaw Cloud gateway (`ws://127.0.0.1:18889`), not a separate local runtime.
+
 ## PC trial
 
 The Windows Node 24 line uses a pinned TLS origin, one run at a time, local stop and pressure checks, and reconnect backoff. Its two fixed recipes receive text only on stdin. The OpenClaw child requests a tool-free model run and targets only its own run on cancellation. A lost line is redialled in the same session after a jittered 1 to 30 second delay. A stop or an unreadable stop refuses and ends runs but keeps the line. An authentication (HTTP 401) or version (HTTP 426) refusal ends the session with exit code 80. HTTP 403 is treated as transient and redialled with the same backoff. Unconfirmed cleanup inhibits new starts until the exact process or gateway run is confirmed ended. Checks run in bounded rounds, and each refused question starts another. Exit code 78 means that a run was still unconfirmed at the end. A gateway transport failure can leave remote inference running. The tool inventory is checked only after a run, because the gateway offers no exact inventory beforehand. The Hermes child uses the installed stateless transport without loading a full session. Check both recipes for isolation, stop and transcript handling on the installed path before trial use.

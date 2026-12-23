@@ -22,7 +22,30 @@ internal static class ScheduledSend
     const int ChildMs = 125000;
 #endif
     const int MaxReceiptBytes = 256;
+    internal static readonly string[] ReaderRoles = {
+        "pc", "hermes-local", "openclaw-cloud",
+        "antigravity", "claude-cli", "codex", "dot", "grok-bot", "hermes-cloud", "openclaw-local"
+    };
+    internal static readonly string[] AgentIds = {
+        "antigravity", "claude-cli", "codex", "dot", "grok-bot",
+        "hermes-cloud", "hermes-local", "openclaw-cloud", "openclaw-local"
+    };
     static readonly string[] Directions = { null, "hermes-local->openclaw-cloud", "openclaw-cloud->hermes-local" };
+
+    internal static bool IsAgentId(string id)
+    {
+        return id != null && Array.IndexOf(AgentIds, id) >= 0;
+    }
+
+    internal static bool IsValidDirection(string direction)
+    {
+        if (direction == null) return false;
+        int arrow = direction.IndexOf("->", StringComparison.Ordinal);
+        if (arrow <= 0 || direction.IndexOf("->", arrow + 2, StringComparison.Ordinal) >= 0) return false;
+        string from = direction.Substring(0, arrow);
+        string to = direction.Substring(arrow + 2);
+        return from != to && IsAgentId(from) && IsAgentId(to);
+    }
     static readonly Regex ReceiptShape = new Regex(
         @"\A\{""id"":""(?<id>trial-[0-9]{1,16}-[0-9]{1,2})"",""index"":(?<slot>[0-9]{1,2}),""direction"":""(?<direction>[a-z>\-]+)""," +
         @"""status"":""(?<status>answered|answered_wrong|unresolved:[a-z][a-z_]{0,63}|" +
@@ -114,11 +137,19 @@ internal static class ScheduledSend
 
     internal static bool Receipt(byte[] bytes, int reader, long start, int slot)
     {
-        if (bytes.Length > MaxReceiptBytes || slot < 0 || slot >= 50 || (reader != 1 && reader != 2) ||
-            slot % 2 != reader % 2) return false;
+        if (bytes.Length > MaxReceiptBytes || slot < 0 || slot >= 50 || reader < 1 || reader >= ReaderRoles.Length) return false;
         var match = ReceiptShape.Match(Encoding.ASCII.GetString(bytes));
         if (!match.Success || match.Groups["id"].Value != "trial-" + Decimal(start) + "-" + Decimal(slot) ||
-            match.Groups["slot"].Value != Decimal(slot) || match.Groups["direction"].Value != Directions[reader]) return false;
+            match.Groups["slot"].Value != Decimal(slot)) return false;
+        string direction = match.Groups["direction"].Value;
+        if (reader == 1 || reader == 2)
+        {
+            if (slot % 2 != reader % 2 || direction != Directions[reader]) return false;
+        }
+        else if (!IsValidDirection(direction) || !direction.StartsWith(ReaderRoles[reader] + "->", StringComparison.Ordinal))
+        {
+            return false;
+        }
         int begin = Timing(match.Groups["begin"]), end = Timing(match.Groups["end"]);
         string status = match.Groups["status"].Value;
         bool answered = status == "answered" || status == "answered_wrong";
@@ -219,13 +250,14 @@ internal static class ScheduledSend
         try
         {
             long start;
-            if (args.Length != 3 || (args[0] != "1" && args[0] != "2") || !TrialStart(args[2], out start)) return result;
+            if (args.Length != 3 || args[0].Length != 1 || args[0][0] < '1' || args[0][0] > '9' || !TrialStart(args[2], out start)) return result;
             int reader = args[0][0] - '0';
+            string[] ids = args[1].Split(',');
+            if ((ids.Length != 3 && ids.Length != ReaderRoles.Length) || reader >= ids.Length) return result;
             long began = Now();
             int slot = OwnedSlot(reader, start, began);
             if (slot < 0) return 0;
             if (!ReaderProof.ContainChildren()) return 74;
-            string[] ids = args[1].Split(',');
             if (SlotAt(reader, start, began) != slot) return NotSent(reader, start, slot, ids, "window_closed", began, 0);
             string credential;
             try { credential = Reader.Read(reader, ids, code => result = code); }

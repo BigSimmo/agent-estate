@@ -34,13 +34,14 @@ function Get-RoleDigest([int]$Number) {
 function Save-Checks {
     $desktop=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($desktop -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'Expected PC owner' }
+    if ($ids.Count -notin 3, 10) { throw 'Expected 3 or 10 reader identities' }
     $checks=[ordered]@{}
-    $roles='pc','hermes-local','openclaw-cloud'
-    foreach ($number in 0..2) {
+    $roles=if ($AllTrialRoles) { @($AllTrialRoles[0..($ids.Count - 1)]) } else { @('pc','hermes-local','openclaw-cloud') }
+    foreach ($number in 0..($ids.Count - 1)) {
         Assert-OwnerStopClear
         $checks[$roles[$number]]=Get-RoleDigest $number
     }
-    if (@($checks.Values | Sort-Object -Unique).Count -ne 3) {throw 'Repeated verifier'}
+    if (@($checks.Values | Sort-Object -Unique).Count -ne $ids.Count) {throw 'Repeated verifier'}
     $out="$TrialRoot\trial-verifiers.json"
     $acl=New-TrialAcl $desktop
     $json=ConvertTo-Json -InputObject $checks -Compress
@@ -91,21 +92,23 @@ $pins=@{
     'switchboard-release.ps1'='FB93CDBC0D282BDB6CC361CFB4FE763B4FED9086F908FE32990C8D2EDAB7A286'
     'switchboard-session-task.ps1'='E4A96716854D3DDA07E0B39217428786974BCB2E28772FE90D61D814D17DE43D'
     'switchboard-reader-proof.ps1'='1A5677CEDD2C0CB9169F7C67C2DE6BCDB1FAC90CA8F87562D476C1C1B7968BCB'
-    'switchboard-isolation.ps1'='01E4D6EA4151356E36D55F19BF2354A8B6923A0C064A6016E0323602F8F2AEC2'
-    'switchboard-store.ps1'='3278FABF317C90D6D1786B64124A34140713730800293F60BCF78B2975243A05'
-    'switchboard-owner.ps1'='25EAB82C33F13ABBD8AF89D8B442D0B599FC2960057850B6B7CDC283BD077B0E'
+    'switchboard-isolation.ps1'='E5C751CAF891AD37523C2DF3EE0E44AE6BF9FFA2124E18AA3C05597E05D1A373'
+    'switchboard-store.ps1'='2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
+    'switchboard-owner.ps1'='D066CA64F0F0A2A423D68D51EF9FCC693965947388D4F650D17E7286D37D2EAA'
     'switchboard-reader-config.ps1'='DBDBBD399061D88680855978CF7EB93B6D27937BDCB6579AEFF4741F6E06532A'
+    # Note (B1): live C:\Users\joshs\ai-rules\hardstops.mjs drifted in commit 7a061f33 (C789FC63...).
+    # Keep the e356709 reviewed pin until owner explicitly reviews and approves re-pinning hardstops.mjs.
     'hardstops.mjs'='AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
     'protect-ward-flow.mjs'='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
     'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
 }
-$trialPin='B5B45073047283F0CB012D444F7DD9C5BD7BC6E9B490DCB05549B73C47A95F1C'
+$trialPin='7723246461D21A9730D0391FA61A23A841CB68EBD83A362D01DE375CD14EFF4A'
 $pairPins=@{}
 if ($CheckAction -in 'Pair','RestorePair','TrialStart','TrialStop') {
     $pairPins=@{
-        'switchboard-pair-check.ps1'='3DFDD8A9D53357C6391FCD604F2288465B66B04A5C3D21A9C94FA5DAFB9CB1F4'
-        'switchboard-desktop-trial.ps1'='3A8CA5B445C0DA2EA46201028FE7F6BCEFA166F55841144F0FA5F2CB95AEA6EA'
-        'switchboard-trial-tasks.ps1'='A450082C036450C952BFCC19975593D8EAD7C7223E20530D443CD322CA632AD2'
+        'switchboard-pair-check.ps1'='0002EA16D43CCF05E1274F2ADE2E0AFB55D866B9123921D965E0B5E93DD254C2'
+        'switchboard-desktop-trial.ps1'='2AA3FC3111BA980EF600E495A1C7499AE98C72BE85C6EF918C53CBC56858CEF4'
+        'switchboard-trial-tasks.ps1'='4B1A00C8CCB9F45A7A2F9AEB3AFE0DF98F5C5CEF1E068A13AE9852E2564C8958'
     }
     $pins += $pairPins
 }
@@ -156,6 +159,9 @@ try {
         if ($problems.Count) { Write-Warning ($problems -join '; ') }
         $trial="$TrialRoot\release1\vm\switchboard\trial.mjs"
         [Environment]::SetEnvironmentVariable('NODE_OPTIONS',$null)
+        # B3: Verify Node runtime reparse point and pinned digest before executing --reconcile.
+        Assert-TrialPath $ProbeNode
+        if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237') { throw 'Unexpected Node runtime' }
         # Hold the file open so that the verified bytes are the bytes that run.
         $held+=[IO.File]::Open($trial,'Open','Read','Read')
         Assert-SessionReleaseObject $trial (New-SessionReleaseAcl ($ids + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) $trialPin
@@ -166,14 +172,14 @@ try {
         if ($reconciled) { exit $reconciled }
     } elseif ($CheckAction -eq 'RestorePermit') {
         $proofExe="$TrialRoot\SwitchboardGuard.exe"
-        foreach ($number in 1..2) { Restore-Probe $number }
+        foreach ($number in 1..($ids.Count - 1)) { Restore-Probe $number }
     } elseif ($CheckAction -eq 'RestorePreflight') {
         $proofExe="$TrialRoot\sender-preflight.exe"
-        foreach ($number in 1..2) { Restore-Probe $number }
+        foreach ($number in 1..($ids.Count - 1)) { Restore-Probe $number }
     } elseif ($CheckAction -eq 'RestoreSession') {
         Restore-SessionCheck $ids
     } elseif ($CheckAction -eq 'RestoreDigest') {
-        foreach ($number in 0..2) { Restore-Probe $number }
+        foreach ($number in 0..($ids.Count - 1)) { Restore-Probe $number }
     } else {
         $phase=45
         Assert-ReaderSetup $ids
@@ -188,21 +194,22 @@ try {
             $phase=50
             Assert-OwnerStopClear
             $release=@{
-    'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='C09E1A11EABE3773CB018F48BD7652A3BCC8818457A66741D53CD921CE5138B0'}
-    'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='12DD929CF689059E514BBFF4876D712C9AB7CA3DD89B494F4899AA0CC85F4FC7'}
+    'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='46064968755EE3A70DBA6A852A01E50C1F04F6B6B991F24069FB8A220827AF36'}
+    'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='02181CFEC880D9BD6B4F35FD79E5E7C4F25C6CDE4F7BB8115C5A9BC46209F607'}
     'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
     'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host\pc\worker\vendor\patient-filter.mjs';Hash='02BEE0F6D8C095EAC7FBA3C9366E92106F544AEE0F1099A778EE46BB4AB60412'}
     'release1\guards\hardstops.mjs'=@{Source='C:\Users\joshs\ai-rules\hardstops.mjs';Hash='AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'}
     'release1\guards\protect-ward-flow.mjs'=@{Source='C:\Users\joshs\ai-rules\protect-ward-flow.mjs';Hash='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'}
     'release1\guards\save-before-delete.mjs'=@{Source='C:\Users\joshs\ai-rules\save-before-delete.mjs';Hash='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'}
     'release1\vm\switchboard\pc-session.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-session.mjs';Hash='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'}
-    'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-line.mjs';Hash='E013247BAFE82B3AEBA581B0D082F75472EB9AC4000E036CC26B5CF041B2F033'}
+    'release1\vm\switchboard\agents.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\agents.mjs';Hash='83BD57513D1153BB56EA2AEEC44D492BECC5B55D86B8C0CCE3B7FCFA993DE960'}
+    'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-line.mjs';Hash='8F9EF55B0B0B8659D58F2BC08337D31791B59B730FA0E05114F1586AF88FC54D'}
     'release1\vm\switchboard\pc-pipe.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-pipe.mjs';Hash='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'}
     'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\host.mjs';Hash='D62CAD06F5770E103259EE34B9D783B6D9C2DAC1492A4E24EF32E4C258837E24'}
     'release1\vm\switchboard\openclaw-answer.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\openclaw-answer.mjs';Hash='CDE6DC471A07F33BEF566F9E1F1CF052C374D5E9CBE34DB15FEF4AEA34D7C98D'}
     'release1\vm\switchboard\hermes-answer.py'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\hermes-answer.py';Hash='2566AFCB4D5E73E5D5D46D49921A3AC439098A32F509D8F8283ACF944DAADD2C'}
-    'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send.mjs';Hash='4770D9B3572C40661C6CACC6D9DFD93B9A4E96BA84292F111C92D64C981D8DFE'}
-    'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial-sender.mjs';Hash='C6D8F8694F523638A21CCF4D2D57D527C8D0B5AE9BB343D494E853D0855A45B0'}
+    'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send.mjs';Hash='7136BED81F9F54CC9F5436AC3F4A6A083B2DF21300175A532214E9E2ED49700D'}
+    'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial-sender.mjs';Hash='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'}
     'release1\vm\switchboard\trial.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial.mjs';Hash=$trialPin}
             }
             Install-SessionRelease $ids ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) $release
@@ -212,9 +219,9 @@ try {
                 $phase=54
                 $desktopSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
                 $manifest=@{
-                    'SwitchboardGuard.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardGuard.exe';Hash='FCA08242B049932A73269A73F4699EB44DE8B08B918EB6817C8EF8D90FEF292E'}
-                    'SwitchboardSendV2.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSendV2.exe';Hash='1F4890C9164B0236C42BC348FBB0C83451B84F8E91D4DC60BE137784F6195498'}
-                    'pc-send-checked.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send-checked.mjs';Hash='A95CA815DB6D35FAD90FACF1B86B4BC221FF1C05AA0F6D27C2B005115B939546'}
+                    'SwitchboardGuard.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardGuard.exe';Hash='9C3BA1B8D6C5E2CECE96BA662061BF38F9F5D34E9075BB866DB0C0DB3C43DC83'}
+                    'SwitchboardSendV2.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSendV2.exe';Hash='A792C69C90EC020D8E030F75DBF438A48B4462FA7A06B32EEDE92F89C3D1D7C8'}
+                    'pc-send-checked.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send-checked.mjs';Hash='5A150F314896118A18885BB60F3EE96A82F44DF5F9ED56411B68F85EAA752BA1'}
                 }
                 Install-PermitRelease $ids $desktopSid $manifest
                 Assert-OwnerStopClear
@@ -249,7 +256,7 @@ try {
             } elseif ($CheckAction -eq 'Preflight') {
                 $proofExe="$TrialRoot\sender-preflight.exe"
                 Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-preflight.exe' $proofExe '6D5CC1AB669821593D9A781C1E75B91EA6E598C38F02B6BB39B896DC2F0E8707'
-                foreach ($number in 1..2) {
+                foreach ($number in 1..($ids.Count - 1)) {
                     $phase=51+$number
                     Invoke-OneProof $number
                 }

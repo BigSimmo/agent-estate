@@ -1,4 +1,5 @@
 import { makeAsk, runTrial, trialSlot } from './trial.mjs';
+import { agentForReader } from './agents.mjs';
 
 const slotMs = 48 * 60 * 60 * 1000 / 50;
 const openingMs = 5 * 60_000;
@@ -7,7 +8,7 @@ const openingMs = 5 * 60_000;
 export async function runSender({
   index, startMs, now = Date.now, readKey, stopped, makeClient = makeAsk, load = () => null,
 }) {
-  const role = index === 1 ? 'hermes-local' : index === 2 ? 'openclaw-cloud' : null;
+  const role = typeof index === 'number' ? agentForReader(index) : null;
   if (role === null) return null;
 
   const began = now();
