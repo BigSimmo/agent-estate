@@ -2,7 +2,9 @@
 """OpenClaw health probe: is the hosted OpenClaw actually able to answer?
 
 Sends one tiny prompt ("Reply with the single word OK.") over the PC operator route
-(openclaw_task.mjs, a fresh session agent:main:peer-health-probe-<UTC minute> each run). On a change of state it:
+(openclaw_task.mjs, a fresh session agent:main:peer-health-probe-<UTC minute> each run). An answer still outstanding
+after two minutes is never a recovery: one is "slow" and changes nothing, two in a row count as a failure. On a change
+of state it:
 - writes one alert file to the Hermes alert route (Telegram): RED when it starts failing,
   INFO when it recovers. No repeat while the state is unchanged.
 - keeps one Paperclip issue "[health] OpenClaw cannot answer" (backlog, assigned to Josh,
@@ -44,7 +46,8 @@ def classify(err: str) -> str:
     return "gateway/transport error"
 
 
-def probe(simulate: str | None) -> tuple[bool, str]:
+def probe(simulate: str | None) -> tuple[bool | None, str]:
+    """True = answered, False = failed, None = accepted but no answer yet."""
     if simulate:
         return False, simulate
     try:
@@ -58,7 +61,7 @@ def probe(simulate: str | None) -> tuple[bool, str]:
     if d.get("ok") and "ok" in str(d.get("reply") or "").lower():
         return True, "replied OK"
     if d.get("pending"):
-        return True, "accepted (still running after 120s)"
+        return None, "accepted the test question but gave no answer in 120 seconds"
     return False, str(d.get("error") or d.get("reply") or "no reply")[:400]
 
 
@@ -99,7 +102,6 @@ def main() -> int:
     ap.add_argument("--simulate-fail", default=None)
     a = ap.parse_args()
     ok, detail = probe(a.simulate_fail)
-    cause = "" if ok else classify(detail)
     prev = {}
     if STATE.exists():
         try:
@@ -107,6 +109,13 @@ def main() -> int:
         except Exception:
             prev = {}
     was_ok = prev.get("ok", True)
+    slow = prev.get("slow", 0) + 1 if ok is None else 0
+    if ok is None:
+        ok = was_ok and slow < 2
+        # A hang inside a known outage is the same outage, not a new alert.
+        cause = "" if ok else (not was_ok and prev.get("cause")) or "no answer to the test question"
+    else:
+        cause = "" if ok else classify(detail)
     changed = (ok != was_ok) or (not ok and prev.get("cause") != cause)
     actions = []
     if changed:
@@ -122,9 +131,15 @@ def main() -> int:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if not a.dry_run:
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({"ok": ok, "cause": cause, "detail": detail[:400], "checkedAt": now,
+        STATE.write_text(json.dumps({"ok": ok, "slow": slow, "cause": cause, "detail": detail[:400], "checkedAt": now,
                                      "changedAt": now if changed else prev.get("changedAt")}), encoding="utf-8")
-    print(json.dumps({"ok": ok, "cause": cause, "detail": detail[:300], "changed": changed, "actions": actions, "ts": now}))
+    try:  # alerts held overnight; this hourly job is the one that hands them on
+        spec = importlib.util.spec_from_file_location("held_alerts", str(HERE / "held-alerts-digest.py"))
+        held = importlib.util.module_from_spec(spec); spec.loader.exec_module(held)  # type: ignore[union-attr]
+        actions.append(held.deliver(ALERTS_NEW.parent, dry_run=a.dry_run))
+    except Exception as exc:
+        actions.append(f"held alerts not delivered: {type(exc).__name__}")
+    print(json.dumps({"ok": ok, "slow": slow, "cause": cause, "detail": detail[:300], "changed": changed, "actions": actions, "ts": now}))
     return 0
 
 
