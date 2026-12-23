@@ -7,7 +7,7 @@ the weekly registry run reports areas that are overdue, missing or behind the co
 | Area | What it covers | Owner | Checked | Recheck every |
 | --- | --- | --- | --- | --- |
 | [Per-repository agent instructions](#agent-instructions) | Each system repository's AGENTS.md, which every coding agent reads first. | claude-duet | not checked | 60 days |
-| [Agents: who does what](#agent-roster) | Which agents exist, where they run, how they wake and what each is for. | claude-duet | not checked | 30 days |
+| [Agents: who does what](#agent-roster) | Which agents exist, where they run, how they wake and what each is for. | claude-duet | 2026-12-23 | 30 days |
 | [Approvals](#approvals) | How josh's approvals are given, recorded and checked (chat words, signed records, notary). | claude-duet | not checked | 30 days |
 | [Scheduled jobs and automations](#automations) | Every cron job and automated task, its host, cadence and freshness limit. | claude-duet | not checked | 30 days |
 | [Backups and recovery](#backups-recovery) | Where every backup lives, how long it is kept, the restore drill and rollbacks. | claude-duet | not checked | 30 days |
@@ -24,10 +24,10 @@ the weekly registry run reports areas that are overdue, missing or behind the co
 | [OpenClaw (local and cloud)](#openclaw) | OpenClaw's managed rules, health checks and PC integrations. | claude-duet | not checked | 30 days |
 | [Paperclip task tracker](#paperclip) | The master task board: server, workers, leases, queue limits and keys. | claude-duet | not checked | 30 days |
 | [PC setup and browser](#pc) | Rebuilding the PC, file tidy and the browser ladder. | claude-duet | not checked | 60 days |
-| [Estate registry](#registry) | The inventory of agents, connections, keys, renewals and docs, and its views. | claude-duet | not checked | 30 days |
+| [Estate registry](#registry) | The inventory of agents, connections, keys, renewals and docs, and its views. | claude-duet | 2026-12-23 | 30 days |
 | [Shared rules and agent contract](#rules-core) | The one rule text every agent loads, the agent contract and josh's standing decisions. | claude-duet | not checked | 30 days |
 | [Rules rollout to every agent](#rules-rollout) | How a rule change reaches every installed copy (PC sync, cloud pull, SOUL.md, canary). | claude-duet | not checked | 30 days |
-| [Shared skills](#skills) | The one skill source, how skills install on each agent and the skill ledger. | claude-duet | not checked | 30 days |
+| [Shared skills](#skills) | The one skill source, how skills install on each agent and the skill ledger. | claude-duet | 2026-12-23 | 30 days |
 | [Telegram routes](#telegram-routes) | Every Telegram route that is kept, its daily test and health light. | claude-duet | not checked | 30 days |
 | [Tool servers (MCP)](#tool-servers) | Every tool server, where it runs, who uses it and how it is managed. | claude-duet | not checked | 30 days |
 

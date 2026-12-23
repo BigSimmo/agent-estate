@@ -4,6 +4,7 @@
  "owner": "claude-duet",
  "purpose": "Which agents exist, where they run, how they wake and what each is for.",
  "maxAgeDays": 30,
+ "checkedOn": "2026-12-23",
  "docs": [
   {
    "repo": "ai-rules",

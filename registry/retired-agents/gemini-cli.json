@@ -1,7 +1,0 @@
-{
-  "name": "Gemini CLI",
-  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/adapter-manifest.json",
-  "owner": "hermes-cloud",
-  "removeOn": "2027-01-18",
-  "deletion": "needs-you"
-}

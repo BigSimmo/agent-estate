@@ -41,5 +41,12 @@ rm -f "$LAST_SEEN"
 
 step docs_run docs_run.txt bash "$HERE/docs_run.sh" "$OUT"
 
+# Carry rolling scorecard history between weekly runs so trends.py can forecast score drops.
+SCORECARD_HISTORY="$OUT/scorecard-history.jsonl"
+if [ -n "${SCORECARD_HISTORY_FROM:-}" ] && [ -s "$SCORECARD_HISTORY_FROM" ] && ! [ "$SCORECARD_HISTORY_FROM" -ef "$SCORECARD_HISTORY" ]; then
+  cp "$SCORECARD_HISTORY_FROM" "$SCORECARD_HISTORY"
+fi
+step scorecard scorecard-latest.json python3 -B "$HERE/scorecard.py" registry-snapshot --out-dir "$OUT" --as-of "$TODAY" --history "$SCORECARD_HISTORY"
+
 cat "$OUT/summary.txt"
 exit "$GATE_RC"

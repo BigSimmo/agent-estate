@@ -1,4 +1,4 @@
-"""Trend warnings for disk, cost and expiry metrics (JOSA-1108, F98). Read-only; standard library only.
+"""Trend warnings for disk, cost, expiry and score metrics (JOSA-1108, F98). Read-only; standard library only.
 
 "Crosses" means the least-squares line reaches the threshold while moving toward it:
 a rising line crosses an upper threshold, a falling line crosses a lower one (expiry
@@ -12,7 +12,7 @@ import json
 import math
 import sys
 
-KINDS = ("disk", "cost", "expiry")
+KINDS = ("disk", "cost", "expiry", "score")
 
 
 def _day(value):

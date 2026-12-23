@@ -20,6 +20,7 @@ Credentials and renewals are shown as counts only.
 | Command Code CLI | - | not checked |
 | Cursor | - | not checked |
 | Dot | - | not checked |
+| Gemini CLI | - | 2026-12-23 |
 | Grok CLI | - | not checked |
 | grokbot | - | not checked |
 | hermes-cloud | - | not checked |
@@ -395,6 +396,7 @@ Credentials and renewals are shown as counts only.
 | Cloudflare Edge Hub (server) | - | not checked |
 | Codex local MCP hub | - | not checked |
 | Colab Headless MCP | - | not checked |
+| Google Cloud Run Jobs (cloud-coder) | - | 2026-12-23 |
 | Hermes Cloud host | - | not checked |
 | OpenClaw Cloud host | - | not checked |
 | Outlook local MCP | - | not checked |

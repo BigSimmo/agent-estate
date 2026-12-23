@@ -1,6 +1,8 @@
 """review982.doc: a missing spend note is allowed only where asked, and only on a 404."""
 import importlib.util
+import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -50,6 +52,27 @@ class DocTests(unittest.TestCase):
                     dict(GOOD, companyId="other"), dict(GOOD, latestRevisionId=None)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.ask(bad, missing_ok=True)
+
+
+class ScorecardLineTests(unittest.TestCase):
+    def test_valid_and_invalid_scorecard_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "scorecard.json"
+            self.assertIsNone(review.scorecard_line(p))
+            line = "Estate score: 90.2/100 (+1.4) | Confidence 96% | Vetoes: 0 P0, 0 P1, 0 P2"
+            p.write_text(json.dumps({"sundayReviewLine": line}), encoding="utf-8")
+            self.assertEqual(review.scorecard_line(p), line)
+            for bad in (
+                "{not-json",
+                json.dumps({"sundayReviewLine": "x" * 79}),
+                json.dumps({"sundayReviewLine": "line1\nline2"}),
+                json.dumps({"sundayReviewLine": "   "}),
+                json.dumps({"sundayReviewLine": 123}),
+                json.dumps({}),
+            ):
+                with self.subTest(bad=bad):
+                    p.write_text(bad, encoding="utf-8")
+                    self.assertIsNone(review.scorecard_line(p))
 
 
 if __name__ == "__main__":
