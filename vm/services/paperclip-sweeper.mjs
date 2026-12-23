@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
 // - Report expired leases and hold wake/retry candidates pending reconciliation
-// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
+// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 21:00-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - Report due deferred-until:YYYY-MM-DD wakes
 // - 07:00 AWST morning brief and Sunday review saved in Paperclip
@@ -67,16 +67,16 @@ export function toAwstParts(utcMs) {
 }
 
 /**
- * Perth quiet hours: 22:30 - 07:00 AWST (UTC+8, no DST).
+ * Perth quiet hours: 21:00 - 07:00 AWST (UTC+8, no DST), matching AGENT-CONTRACT.md.
  */
 export function isQuietHoursAWST(utcMs) {
   const { minutesOfDay } = toAwstParts(utcMs);
-  return minutesOfDay >= 22 * 60 + 30 || minutesOfDay < 7 * 60;
+  return minutesOfDay >= 21 * 60 || minutesOfDay < 7 * 60;
 }
 
 /**
  * Compute active (non-paused) escalation milliseconds between startMs and endMs.
- * Excludes Perth quiet hours (22:30-07:00 AWST) and any explicit pauseWindows ([start, end]).
+ * Excludes Perth quiet hours (21:00-07:00 AWST) and any explicit pauseWindows ([start, end]).
  * Uses 1-minute resolution for exactness without floating-point drift.
  */
 export function computeActiveEscalationMs(startMs, endMs, { waitingForPc = false, pauseWindows = [] } = {}) {

@@ -6,7 +6,7 @@
     "expiring14": 3,
     "expired": 0,
     "retired": 1,
-    "stale": 576
+    "stale": 567
   },
   "items": [
     {
@@ -519,7 +519,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -528,7 +528,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -537,7 +537,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -546,7 +546,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -555,7 +555,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {
@@ -564,7 +564,7 @@
       "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
-      "checkedOn": "2026-12-19",
+      "checkedOn": "2026-12-23",
       "stale": false
     },
     {

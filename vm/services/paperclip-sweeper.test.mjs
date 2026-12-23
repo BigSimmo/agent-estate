@@ -2146,7 +2146,8 @@ test('stuck reassignment defaults to dry-run (reports candidate, writes nothing)
 });
 
 test('stuck reassignment enforces at most 3 reassignments per task in sweeper state, then escalates', async (t) => {
-  const t0 = at('06:00:00');
+  // Start at 12:00 AWST (04:00Z) so all 4 hops (+7.5h = 19:30 AWST) stay outside 21:00-07:00 AWST quiet hours.
+  const t0 = at('04:00:00');
   const agents = [
     { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
     { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },

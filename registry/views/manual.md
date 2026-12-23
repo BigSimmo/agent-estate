@@ -391,27 +391,27 @@ Credentials and renewals are shown as counts only.
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Clinical RAG local MCP | - | not checked |
-| Cloudflare Edge Hub (server) | - | not checked |
-| Codex local MCP hub | - | not checked |
-| Colab Headless MCP | - | not checked |
+| Clinical RAG local MCP | - | 2026-12-23 |
+| Cloudflare Edge Hub (server) | - | 2026-12-23 |
+| Codex local MCP hub | - | 2026-12-23 |
+| Colab Headless MCP | - | 2026-12-23 |
 | Google Cloud Run Jobs (cloud-coder) | - | 2026-12-23 |
-| Hermes Cloud host | - | not checked |
-| OpenClaw Cloud host | - | not checked |
-| Outlook local MCP | - | not checked |
-| Paperclip Cloud VM | - | not checked |
-| Windows PC | - | not checked |
+| Hermes Cloud host | - | 2026-12-23 |
+| OpenClaw Cloud host | - | 2026-12-23 |
+| Outlook local MCP | - | 2026-12-23 |
+| Paperclip Cloud VM | - | 2026-12-23 |
+| Windows PC | - | 2026-12-23 |
 
 ## mailboxes
 
 | Name | Owner | Checked on |
 | --- | --- | --- |
-| Examined Learning Outlook | hermes-cloud | 2026-12-19 |
-| Personal Gmail | hermes-cloud | 2026-12-19 |
-| Personal Outlook | hermes-cloud | 2026-12-19 |
-| Psych Explained Outlook | hermes-cloud | 2026-12-19 |
-| Stoicable mailbox | hermes-cloud | 2026-12-19 |
-| WA Health work mailbox | hermes-cloud | 2026-12-19 |
+| Examined Learning Outlook | hermes-cloud | 2026-12-23 |
+| Personal Gmail | hermes-cloud | 2026-12-23 |
+| Personal Outlook | hermes-cloud | 2026-12-23 |
+| Psych Explained Outlook | hermes-cloud | 2026-12-23 |
+| Stoicable mailbox | hermes-cloud | 2026-12-23 |
+| WA Health work mailbox | hermes-cloud | 2026-12-23 |
 
 ## projects
 
