@@ -338,3 +338,17 @@ test('T3: a stall drops the line and redials without a restart', async t => {
   sockets[1].message(question())
   await until(() => sockets[1].frames.at(-1)?.status === 'answered')
 })
+
+test('codex replies are labelled as the Hermes model, other agents are not', async t => {
+  const reports = []
+  const host = createHost({ ...config, agents: ['codex', 'bob'], send: frame => reports.push(frame) })
+  t.after(() => host.close())
+  const codex = { agent: 'codex', id: randomUUID(), text: 'Synthetic question' }
+  const bob = question()
+  assert.equal(host.receive(codex), true)
+  assert.equal(host.receive(bob), true)
+  await until(() => reports.filter(r => r.status === 'answered').length === 2)
+  const answer = id => reports.find(r => r.id === id && r.status === 'answered').text
+  assert.equal(answer(codex.id), '[Codex, answered by the Hermes model, text only] bench answer')
+  assert.equal(answer(bob.id), 'bench answer')
+})

@@ -85,6 +85,15 @@ export function isAgentId(id) {
   return typeof id === 'string' && AGENT_SET.has(id)
 }
 
+// An agent answered by another agent's model says so in every reply, so codex never passes for the full Codex agent.
+export const ANSWER_LABELS = Object.freeze({
+  codex: '[Codex, answered by the Hermes model, text only] ',
+})
+
+export function answerLabel(id) {
+  return Object.hasOwn(ANSWER_LABELS, id) ? ANSWER_LABELS[id] : ''
+}
+
 export function wakeRecipe(id) {
   return isSafeWakeAgent(id) ? SAFE_WAKE_RECIPES[id] : null
 }
