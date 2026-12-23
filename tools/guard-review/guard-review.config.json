@@ -123,6 +123,8 @@
     ".github/workflows/guard-review.yml",
     "vm/services/paperclip-upload-scan.mjs",
     "vm/services/paperclip-upload-scan.test.mjs",
+    "pc/worker/tests/item8-save-path.test.mjs",
+    "pc/adapters/tests/held-commands.test.mjs",
     "pc/adapters/owner-approval.mjs",
     "vm/services/paperclip-phi.mjs",
     "pc/worker/phi-filter.mjs"

@@ -1068,3 +1068,22 @@ test('minor: JOSH-WORDS needs a real date no later than its post, and refuses re
     assert.equal(run({ files: f, comments: [approve, words(no)] }).state, 'failure', no);
   }
 });
+test('review 2 must-fix 1: curly apostrophes and other refusals in JOSH-WORDS never count as approval', () => {
+  const f = ['vm/services/paperclip-phi.mjs'];
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const words = (text) => comment(`OWNER-APPROVAL: ${HEAD}\nJOSH-WORDS: "${text}" (22 Dec 2026 08:30 AWST)`, OWNER_LOGIN);
+  for (const no of ['don\u2019t merge', 'don\u02bct merge', "won't approve", 'won\u2019t approve', "can't approve", 'cannot merge',
+    'wont merge', 'cant merge', 'rejected', 'declined', 'holding PR 7', "shouldn't merge"]) {
+    assert.equal(hasOwnerWords([words(no)], [], HEAD), false, no);
+    assert.equal(run({ files: f, comments: [approve, words(no)] }).state, 'failure', no);
+  }
+  for (const yes of ['yes, merge PR 7', 'approved, merge it', 'go ahead with PR 7']) {
+    assert.equal(run({ files: f, comments: [approve, words(yes)] }).state, 'success', yes);
+  }
+});
+test('review 2: tests that exercise the PHI filter or owner-approval code directly are owner-words paths', () => {
+  for (const f of ['pc/worker/tests/item8-save-path.test.mjs', 'pc/adapters/tests/held-commands.test.mjs']) {
+    assert.deepEqual(ownerWordsPaths([f], config), [f], f);
+    assert.equal(run({ files: [f], comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure', f);
+  }
+});
