@@ -2,7 +2,7 @@
 
 A small job on the Paperclip VM that makes sure an alert can reach Josh, and tells him if it can't. Josh approved it on 22 Dec 2026.
 
-Every 5 minutes it checks the data disk, the main disk and the emergency stop, tests Telegram and Pushover without sending a message, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.
+Every 5 minutes it checks the data disk, the main disk, the emergency stop and when the worker keys run out, tests Telegram and Pushover without sending a message, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.
 
 It is separate from the sweeper on purpose. The sweeper, and its outside ping, stop while the emergency stop is on, and the server turns that stop on by itself after 10 minutes without the hub. This job keeps running.
 
@@ -12,16 +12,20 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 | --- | --- | --- |
 | Emergency stop on, or data disk under 0.5 GB | Both. Pushover repeats until tapped | Any hour |
 | Either disk under 1 GB, disks unreadable, or Telegram failing | Both that work | 07:00 to 21:00 |
-| Either disk under 2 GB, Pushover failing, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
 A route must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
 
 Each attempt is saved before it is sent, so a disk that fills part-way through can repeat a message only once. If the job can't save its state, it sends nothing and fails its outside check, so one alarm goes out instead of one every 5 minutes.
 
+## Worker key dates
+
+The job reads only the expiry dates in the worker key file, and the shared worker token's date if that token is in use. It warns once for each date, 14 days ahead. A key that has been replaced is still raised until it runs out or is marked revoked, because a worker may still be using it. A missing or empty key file, or a key without a good date, is raised after two passes. It can't tell which key a worker is really using.
+
 ## Josh's choices from the hub
 
-If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop and a data disk under 0.5 GB ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
+If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop, a data disk under 0.5 GB and the worker key warnings ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
 
 ## Healthchecks.io
 

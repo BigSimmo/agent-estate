@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Alert routes watch: stage 1 of the alert plan (Josh, 22 Dec 2026).
 //
-// Every 5 minutes: check the disks and the emergency stop, test both routes to Josh's phone without
+// Every 5 minutes: check the disks, the emergency stop and worker key expiry, test both routes to Josh's phone without
 // sending anything, send fixed messages when something changes, then ping an outside watcher.
 //
 // Read-only by design. It reads no tasks, starts nothing and repairs nothing. It keeps running while
@@ -13,11 +13,12 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readEstop } from './paperclip-ops-common.mjs';
+import { readEstop, WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { awstMinutesOfDay, shouldHold } from './quiet-hours.mjs';
 
 const GB = 1024 ** 3;
 const HOUR_MS = 60 * 60 * 1000;
+const KEY_WARNING_MS = 14 * 24 * HOUR_MS;
 const DAILY_TEST_MINUTE = 6 * 60 + 30; // 06:30 AWST
 const FAILS_BEFORE_ALERT = 2;
 const PASSES_BEFORE_CLEAR = 2;
@@ -49,6 +50,10 @@ export const MESSAGES = {
   'stop:1': ['now', 'RED: The emergency stop is on. Agents on the server have stopped.',
     'No agent work or repairs will run on the server. The stop also turns on by itself if the server loses the hub.',
     `Open the hub and decide whether to clear it: ${HUB}`],
+  'worker-key:1': ['amber', 'AMBER: A worker key runs out within 14 days, or has already run out.',
+    'The PC or server worker can no longer take jobs once its key runs out.', 'Ask Claude in the main chat to renew the worker key, or retire it if it has been replaced.'],
+  'worker-key-check:1': ['amber', 'AMBER: The server cannot read when its worker keys run out.',
+    'A worker key could run out without a warning.', 'Ask Claude in the main chat to check the server.'],
   'telegram:1': ['red', 'RED: Telegram is not taking alerts from the server.',
     'Alerts sent only by Telegram may not reach you.', 'Ask Claude in the main chat to check the Telegram route.'],
   'pushover:1': ['amber', 'AMBER: Pushover, your second alert route, is not working.',
@@ -61,6 +66,8 @@ export const FIXED = {
   'main-disk': 'FIXED: The server main disk has enough space again.',
   'disk-check': 'FIXED: The server can read its disk space again.',
   stop: 'FIXED: The emergency stop is off.',
+  'worker-key': 'FIXED: No worker key is close to running out.',
+  'worker-key-check': 'FIXED: The server can read when its worker keys run out.',
   telegram: 'FIXED: Telegram is taking alerts from the server again.',
   pushover: 'FIXED: Pushover is working again.',
   watcher: 'FIXED: The outside watcher is getting signals again.',
@@ -200,6 +207,39 @@ function diskLevel(disk, freeGb, previousLevel) {
   return level === 0 && previousLevel > 0 && freeGb < disk.clearGb ? 1 : level;
 }
 
+/**
+ * Which worker credentials are within 14 days of running out? Reads expiry dates only: no key, hash or id leaves here.
+ * `due` holds their expiry times. `unsure` means something could not be read, so silence would not mean "fine".
+ */
+export function workerKeyDates(env, store, nowMs) {
+  const due = new Set();
+  let unsure = false;
+  try {
+    const isDue = (exp) => exp - nowMs < KEY_WARNING_MS;
+    // The shared token, where the sidecar still accepts it.
+    const sharedInUse = env.PAPERCLIP_WORKER_TOKEN_DISABLED !== '1' &&
+      Boolean(env.PAPERCLIP_WORKER_TOKEN || env.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT);
+    if (sharedInUse && env.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT) { // with no date set, the sidecar never expires it
+      const exp = Date.parse(env.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT);
+      if (!Number.isFinite(exp)) unsure = true;
+      else if (isDue(exp)) due.add(exp);
+    }
+    // A wrong or hidden path looks the same as an empty file, so no keys is only fine if none are expected.
+    const hasKeys = store.hasKeys();
+    if (store.loadError || (!hasKeys && (env.PAPERCLIP_WORKER_KEYS_FILE || !sharedInUse))) unsure = true;
+    const seat = (k) => `${k.agent || '*'} ${k.profile === 'cloud' ? 'cloud' : 'pc'}`;
+    const live = store.keys.filter((k) => !k.revoked).map((k) => ({ seat: seat(k), exp: Date.parse(k.expiresAt || '') }));
+    for (const k of live) {
+      if (!Number.isFinite(k.exp)) unsure = true; // the sidecar refuses a key without a date
+      // An old key that has run out needs nothing once the same seat has a longer-lived one. Before then it may be in use.
+      else if (isDue(k.exp) && !(k.exp <= nowMs && live.some((o) => o.seat === k.seat && Number.isFinite(o.exp) && !isDue(o.exp)))) due.add(k.exp);
+    }
+  } catch {
+    unsure = true; // key trouble must never stop the other alerts
+  }
+  return { due: [...due], unsure };
+}
+
 const emptyState = () => ({ faults: {}, fails: {}, sendFailed: {}, lastDailyTest: { telegram: null, pushover: null }, bothDown: 0 });
 
 export function loadState(file) {
@@ -207,16 +247,20 @@ export function loadState(file) {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return emptyState();
     const base = emptyState();
-    return { ...base, ...saved, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
+    return { ...base, ...saved, faults: { ...saved.faults, ...saved.keyFaults }, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
   } catch {
     return emptyState();
   }
 }
 
+/** Key faults are kept apart, so putting back a version of this job that has no wording for them can't stop its alerts. */
 export function saveState(file, state) {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+  const isKey = ([id]) => id.startsWith('worker-key');
+  const all = Object.entries(state.faults);
+  const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f))), keyFaults: Object.fromEntries(all.filter(isKey)) };
+  writeFileSync(tmp, JSON.stringify(saved), { mode: 0o600 });
   renameSync(tmp, file);
 }
 
@@ -236,6 +280,7 @@ export async function runPass({
   disks = DISKS,
   freeGb = async (dir) => { const s = await statfs(dir); return (Number(s.bavail) * Number(s.bsize)) / GB; },
   estop = () => readEstop(),
+  workerKeys = new WorkerKeyStore(env.PAPERCLIP_WORKER_KEYS_FILE || undefined),
   telegram = telegramRoute(env),
   pushover = pushoverRoute(env),
   ping = async (address, suffix) => (await httpsCall({ host: address.host, reqPath: `${address.reqPath}${suffix}`, timeoutMs: 10_000 })).ok,
@@ -303,7 +348,20 @@ export async function runPass({
     }
   }
   state.fails['disk-check'] = diskReadFailed ? (state.fails['disk-check'] ?? 0) + 1 : 0;
-  for (const name of ['telegram', 'pushover', 'disk-check']) {
+  const { due, unsure } = workerKeyDates(env, workerKeys, nowMs);
+  state.fails['worker-key-check'] = unsure ? (state.fails['worker-key-check'] ?? 0) + 1 : 0;
+  if (due.length) levels['worker-key'] = 1;
+  else if (unsure) notClear('worker-key'); // unknown is never "fixed"
+  else levels['worker-key'] = 0;
+  // Another key has come due since he was told: tell him again.
+  const keyFault = state.faults['worker-key'];
+  if (keyFault && !keyFault.fixed && due.some((exp) => !(state.keysDue ?? []).includes(exp))) {
+    Object.assign(keyFault, { sentLevel: 0, routes: {}, tries: {} });
+  }
+  // While the warning is open, remember every date he was told, so one that drops out and returns isn't sent twice.
+  // The second clean pass forgets them, as the warning is then over.
+  if (due.length || !unsure) state.keysDue = keyFault && (due.length || keyFault.clear + 1 < PASSES_BEFORE_CLEAR) ? [...new Set([...(state.keysDue ?? []), ...due])] : due;
+  for (const name of ['telegram', 'pushover', 'disk-check', 'worker-key-check']) {
     if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
     else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
