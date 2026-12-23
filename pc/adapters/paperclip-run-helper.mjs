@@ -1901,23 +1901,39 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return landed ? { ok: true, status: 200, body: latest.body } : result;
   };
 
+  // Paperclip lifts a block set during the task's own live run unless its activity log names the assignee as the one
+  // who set it. It checks before that entry is saved, so the first block is often lifted at once (JOSA-1883). The entry
+  // is there by the time the write answers, and counts for 10 seconds, so the same block set again holds. Once only,
+  // and only over that exact lift: block and lift are two versions, and any other change is someone else's decision.
+  const holdBlock = async (unblockDescriptor) => {
+    const lifted = (await reportRead(route)).body;
+    if (lifted?.id !== issue.id || !["in_progress", "todo"].includes(lifted.status) ||
+        lifted.assigneeAgentId !== current.body.assigneeAgentId || lifted.assigneeUserId ||
+        !Number.isSafeInteger(current.body.statusVersion) || lifted.statusVersion !== current.body.statusVersion + 2 ||
+        await readHumanStatusHold(route, options.runStartedAt)) return;
+    const again = await paperclipFetch(route, { method: "PATCH", includeRunId: true,
+      body: { status: "blocked", unblockDescriptor } });
+    process.stderr.write(again.ok ? "[paperclip-wrapper] Paperclip lifted the block during this run; set it once more.\n"
+      : `[paperclip-wrapper] Paperclip lifted the block and it could not be set again (HTTP ${again.status}).\n`);
+  };
+
   const recordBlocked = async (owner, unblockAction) => {
     const latest = await stillOwns();
     if (!latest) return false;
     if (options.finishedDiagnostic && isAckOnlyIssue(latest)) return post();
+    const unblockDescriptor = { owner, action: unblockAction };
     const result = await patchStatus({
       status: "blocked",
       comment,
-      unblockDescriptor: {
-        owner,
-        action: unblockAction,
-      },
+      unblockDescriptor,
     });
     if (!result.ok) {
       process.stderr.write(`[paperclip-wrapper] Run result could not be recorded (HTTP ${result.status}).\n`);
       await postAfterRejection(result);
+      return false;
     }
-    return result.ok === true;
+    await holdBlock(unblockDescriptor);
+    return true;
   };
 
   // Paperclip refuses (403) an agent naming anyone but itself as unblock owner, so the

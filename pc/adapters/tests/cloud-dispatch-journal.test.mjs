@@ -73,6 +73,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     }
     if (req.method === "GET") {
       if (req.url === "/api/agents/me") return reply(res, { status: "running" });
+      if (req.url === `${issuePath}/activity`) return reply(res, state.activity ?? []);
       return reply(res, req.url === issuePath ? issue : req.url.startsWith(`${issuePath}/comments?`) ? comments : []);
     }
     let data = "";
@@ -104,7 +105,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
       // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
       PAPERCLIP_DISPATCH_CLOUD_SCRIPT: join(cwd, runner), PAPERCLIP_BRIDGE_TELEMETRY_LOG: join(cwd, telemetry),
       PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_AGENT_ID: issue.assigneeAgentId,
-      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
+      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", ...state.env,
     } });
     children.add(child);
     let stderr = "";
@@ -438,3 +439,48 @@ test("a prior seat's marker arriving during preflight prevents submission", { sk
   assert.deepEqual(f.writes, []);
   assert.deepEqual(readdirSync(f.journal), []);
 });
+
+// Paperclip's assigned-work check lifts a block set during the task's own live run (JOSA-1883).
+const patches = f => f.writes.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+for (const [name, after, blocks] of [
+  ["lifted once is set once more, without a second comment", { status: "in_progress", versions: 2 }, 2],
+  ["that held is left alone", { status: "blocked", versions: 1 }, 1],
+  ["followed by any other change is left alone", { status: "in_progress", versions: 3 }, 1],
+  ["the task moved to someone else is left alone", { status: "in_progress", versions: 2, assigneeAgentId: "other" }, 1],
+  ["reopened by a person is left alone", { status: "in_progress", versions: 2, human: true }, 1],
+]) {
+  test(`a block ${name}`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.send = () => ({ exitCode: 7 });
+    f.onWrite = method => {
+      if (method !== "PATCH" || patches(f).length > 1) return;
+      const { versions, human, ...fields } = after;
+      Object.assign(f.issue, fields, { statusVersion: f.issue.statusVersion + versions, executionRunId: null });
+      if (human) f.activity = [{ action: "issue.updated", actorType: "user", createdAt: new Date(Date.now() + 1000).toISOString(),
+        details: { status: "in_progress", _previous: { status: "blocked" } } }];
+    };
+    await f.start().result;
+    assert.equal(patches(f).length, blocks);
+    assert.ok(patches(f).every(({ status, unblockDescriptor }) => status === "blocked" && unblockDescriptor.action));
+    assert.equal(patches(f).filter(({ comment }) => comment).length, 1);
+  });
+}
+
+for (const [name, reason, setUp, code, status] of [
+  ["text the safety guard refuses", "issue_assigned", f => { f.issue.description = ["-----BEGIN", "PRIVATE KEY-----"].join(" "); }, 0, "blocked"],
+  ["a task passed on too often", "issue_assigned", f => { f.env = { HERMES_ROUTE_HOPS: "9", HERMES_ROUTE_VISITED: "codex" }; }, 0, "blocked"],
+  ["a mention the safety guard refuses", "issue_comment_mentioned", f => { f.issue.description = ["-----BEGIN", "PRIVATE KEY-----"].join(" "); }, 2, undefined],
+  ["an emergency stop", "issue_assigned", f => { writeFileSync(join(f.cwd, "ESTOP"), "stop"); f.env = { HERMES_FREEZE_DIR: f.cwd }; }, 2, undefined],
+]) {
+  test(`${name} ${status ? "blocks the task instead of failing every retry" : "leaves the status alone"}`,
+    { skip: process.platform === "win32" }, async t => {
+      const f = await fixture(t);
+      setUp(f);
+      const result = await f.start(reason).result;
+      assert.equal(result.code, code, result.stderr);
+      assert.deepEqual(f.cloud, [], "nothing is sent");
+      assert.equal(f.writes.length, 1);
+      assert.equal(f.writes[0].body.status, status);
+      assert.match(f.writes[0].body.comment ?? f.writes[0].body.body, /Dispatch blocked by/);
+    });
+}
