@@ -81,9 +81,21 @@ function Get-OwnedTrialTask($Plan,[string[]]$Ids) {
 # Safe first step of every restore. It needs no plan, marker or reader identity.
 function Disable-TrialNamedTasks {
     $failures=0
-    foreach ($name in $TrialNames[2],$TrialNames[1],$TrialNames[0]) {
+    $coreNames = @($TrialNames[2],$TrialNames[1],$TrialNames[0])
+    $optionalNames = if ($AllTrialNames -and $AllTrialNames.Count -gt 3) { @($AllTrialNames[3..($AllTrialNames.Count - 1)]) } else { @() }
+    $targets = @()
+    foreach ($name in $coreNames) { $targets += @{ Name=$name; Required=$true } }
+    foreach ($name in $optionalNames) { $targets += @{ Name=$name; Required=$false } }
+    $existing = $null
+    try { $existing = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop) } catch { $failures++; $existing = @() }
+    foreach ($entry in $targets) {
+        $name = $entry.Name
         try {
-            $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+            $task = $existing | Where-Object { $_.TaskName -ceq $name } | Select-Object -First 1
+            if (!$task) {
+                if ($entry.Required) { throw 'Required trial task not found' }
+                continue
+            }
             $active=$task.State -in 'Running','Queued'
             Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null
             $task=Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop

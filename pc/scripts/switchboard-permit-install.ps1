@@ -1,8 +1,8 @@
 # Dot-source after the pinned isolation, store, release and reader-proof libraries.
 function Assert-PermitScope([string[]]$Ids) {
     Assert-ReaderAdmin
-    $expected = @(Get-TrialSids)
-    if ($Ids.Count -ne 3 -or $expected.Count -ne 3 -or @($Ids | Sort-Object -Unique).Count -ne 3 -or
+    $expected = if ($Ids.Count -eq 10) { @(Get-TrialSids -All) } else { @(Get-TrialSids) }
+    if ($Ids.Count -notin 3, 10 -or $expected.Count -ne $Ids.Count -or @($Ids | Sort-Object -Unique).Count -ne $Ids.Count -or
         ($Ids -join ',') -cne ($expected -join ',')) { throw 'Unexpected permit identities' }
     if ($TrialRoot -cne 'C:\Program Files\SwitchboardTrial') { throw 'Unexpected permit root' }
     foreach ($path in 'C:\','C:\Program Files',$TrialRoot) { Assert-TrialPath $path }
@@ -25,8 +25,9 @@ function Install-PermitRelease([string[]]$Ids,[string]$DesktopSid,[hashtable]$Ma
             [IO.Path]::GetFullPath($pin.Source) -cne $pin.Source) { throw 'Invalid permit pin' }
     }
 
-    $senderAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2])
-    $guardAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2],$DesktopSid)
+    $senderIds = @($Ids[1..($Ids.Count - 1)])
+    $senderAcl = New-SessionReleaseAcl $senderIds
+    $guardAcl = New-SessionReleaseAcl ($senderIds + $DesktopSid)
     $plan = @{}
     foreach ($name in $files) {
         $target = "$TrialRoot\$name"
@@ -55,13 +56,13 @@ function Test-PermitTasks([string[]]$Ids,[string]$DesktopSid,[string]$GuardHash)
     $proofExe = "$TrialRoot\SwitchboardGuard.exe"
     Assert-TrialPath $proofExe
     if (!(Test-Path -LiteralPath $proofExe -PathType Leaf)) { throw 'Expected installed permit proof executable' }
-    foreach ($n in 1,2) {
+    foreach ($n in 1..($Ids.Count - 1)) {
         if ((Get-ProofTask $n $ProbePath).State -ne 'Disabled') { throw 'Expected disabled permit reader' }
     }
     # Invoke-OneProof validates task identity, checks the real exit code, and
     # calls Restore-Probe in finally. Its helpers use this scope's ids and proofExe.
-    $guardAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2],$DesktopSid)
-    foreach ($n in 1,2) {
+    $guardAcl = New-SessionReleaseAcl (@($Ids[1..($Ids.Count - 1)]) + $DesktopSid)
+    foreach ($n in 1..($Ids.Count - 1)) {
         Assert-SessionReleaseObject $proofExe $guardAcl $GuardHash
         $script:permitNumber = $n
         Invoke-OneProof $n

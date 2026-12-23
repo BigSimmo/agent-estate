@@ -48,10 +48,11 @@ function Get-LastTrialPairEpoch {
 function Assert-TrialPairRelease([string[]]$Ids) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $desktop = $me.User.Value } finally { $me.Dispose() }
-    $senderAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2])
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) '46064968755EE3A70DBA6A852A01E50C1F04F6B6B991F24069FB8A220827AF36'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl 'A792C69C90EC020D8E030F75DBF438A48B4462FA7A06B32EEDE92F89C3D1D7C8'
-    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl @($Ids[1],$Ids[2],$desktop)) '9C3BA1B8D6C5E2CECE96BA662061BF38F9F5D34E9075BB866DB0C0DB3C43DC83'
+    $senderIds = @($Ids[1..($Ids.Count - 1)])
+    $senderAcl = New-SessionReleaseAcl $senderIds
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$desktop)) '0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSendV2.exe" $senderAcl '6A15833C72B26B078326D45BC9B297B82A0F9E51493BAE40406583F4D0560C47'
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardGuard.exe" (New-SessionReleaseAcl ($senderIds + $desktop)) '01E55DA06BC76832F01625059FBBC2682B38B608CEB9C6C828E67C82A1439FFB'
 }
 
 function Read-TrialPairEpoch([long]$Epoch,[switch]$Reply) {

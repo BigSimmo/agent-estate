@@ -25,8 +25,8 @@ function Get-SessionCheckSettings {
 
 function Restore-SessionCheck([string[]]$Ids) {
     Assert-ReaderAdmin
-    $expected=@(Get-TrialSids)
-    if (@($Ids | Sort-Object -Unique).Count -ne 3 -or $Ids.Count -ne 3 -or $expected.Count -ne 3 -or
+    $expected = if ($Ids.Count -eq 10) { @(Get-TrialSids -All) } else { @(Get-TrialSids) }
+    if ($Ids.Count -notin 3, 10 -or $expected.Count -ne $Ids.Count -or @($Ids | Sort-Object -Unique).Count -ne $Ids.Count -or
         ($Ids -join ',') -cne ($expected -join ',')) { throw 'Incorrect reader identity' }
     $job=Get-SessionCheckTask $Ids
     $restore=$job.Actions[0].Execute -cne $ProbePath

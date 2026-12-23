@@ -1,6 +1,7 @@
 # Dot-source after the approved isolation and store libraries in Windows PowerShell 5.1.
 function Get-SessionReleasePaths([hashtable]$Manifest) {
     $required = @('SwitchboardSession.exe','SwitchboardSend.exe',
+        'release1\vm\switchboard\agents.mjs',
         'release1\vm\switchboard\pc-session.mjs','release1\vm\switchboard\pc-line.mjs',
         'release1\vm\switchboard\pc-pipe.mjs','release1\vm\switchboard\host.mjs',
         'release1\vm\switchboard\openclaw-answer.mjs','release1\vm\switchboard\hermes-answer.py',
@@ -78,8 +79,8 @@ function Assert-SessionReleaseObject([string]$Path,$Acl,[string]$Hash,[switch]$D
 function Install-SessionRelease([string[]]$Ids,[string]$DesktopSid,[hashtable]$Manifest) {
     $ErrorActionPreference = 'Stop'
     Assert-ReaderAdmin
-    $expected = @(Get-TrialSids)
-    if ($Ids.Count -ne 3 -or $expected.Count -ne 3 -or @($Ids | Sort-Object -Unique).Count -ne 3 -or
+    $expected = if ($Ids.Count -eq 10) { @(Get-TrialSids -All) } else { @(Get-TrialSids) }
+    if ($Ids.Count -notin 3, 10 -or $expected.Count -ne $Ids.Count -or @($Ids | Sort-Object -Unique).Count -ne $Ids.Count -or
         ($Ids -join ',') -cne ($expected -join ',') -or $DesktopSid -cnotmatch '\AS-1-5-21(?:-\d+){4}\z') {
         throw 'Unexpected release identities'
     }
@@ -94,7 +95,7 @@ function Install-SessionRelease([string[]]$Ids,[string]$DesktopSid,[hashtable]$M
         'release1\pc','release1\pc\worker','release1\pc\worker\vendor')
     $packageAcl = New-SessionReleaseAcl ($Ids + $DesktopSid)
     $directoryAcl = New-SessionReleaseAcl ($Ids + $DesktopSid) -Directory
-    $senderAcl = New-SessionReleaseAcl @($Ids[1],$Ids[2])
+    $senderAcl = New-SessionReleaseAcl @($Ids[1..($Ids.Count - 1)])
     $plan = @{}
     $existing = @{}
 

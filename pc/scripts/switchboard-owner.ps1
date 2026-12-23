@@ -51,7 +51,7 @@ $op = "$cliDir\op.exe"
 $desktopSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($desktopSid -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'Interactive Windows user required' }
 $pins = [ordered]@{
-    'switchboard-isolation.ps1' = 'E5C751CAF891AD37523C2DF3EE0E44AE6BF9FFA2124E18AA3C05597E05D1A373'
+    'switchboard-isolation.ps1' = '4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
     'switchboard-store.ps1' = '2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
     'switchboard-provision.ps1' = 'B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     # Note (B1): live C:\Users\joshs\ai-rules\hardstops.mjs drifted in commit 7a061f33 (C789FC63...).

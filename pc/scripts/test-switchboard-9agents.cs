@@ -117,6 +117,8 @@ internal static class TestNineAgents
         Check(ScheduledSend.Receipt(rec3, 3, start, 0), "Receipt accepts reader 3 antigravity->codex");
         Check(!ScheduledSend.Receipt(rec3, 4, start, 0), "Receipt rejects mismatched reader 4");
         Check(!ScheduledSend.Receipt(rec3, 2, start, 0), "Receipt keeps reader 2 strict");
+        ExpectThrow(() => ScheduledSend.Record(3, start, 0, "unresolved:unconfirmed", 10), "Record rejects out-of-range reader 3");
+        ExpectThrow(() => ScheduledSend.Record(0, start, 0, "unresolved:unconfirmed", 10), "Record rejects reader 0");
 
         Console.WriteLine("PASS 9-agent C# checks");
         return 0;

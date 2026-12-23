@@ -3,7 +3,6 @@
 # Does NOT run Pair, TrialStart, or install automatically — operator invokes manually after review.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$false)][string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [Parameter(Mandatory=$false)][string]$ElevatedScript = (Join-Path $PSScriptRoot 'install-elevated-v2.ps1'),
     [Parameter(Mandatory=$false)][string]$ElevatedHash = '',
     [Parameter(Mandatory=$false)][string]$ChecksHash = '',
@@ -22,6 +21,16 @@ function Assert-NoReparse([string]$Path) {
     $item = Get-Item -Force -LiteralPath $Path -ErrorAction Stop
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing reparse point: $Path"
+    }
+}
+
+function Assert-NoReparseTree([string]$Path) {
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        Assert-NoReparse $current
+        $parent = [IO.Path]::GetDirectoryName($current)
+        if (!$parent -or $parent -ceq $current) { break }
+        $current = $parent
     }
 }
 
@@ -53,8 +62,8 @@ $nodePin = '3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237'
 $isolationScript = Join-Path $PSScriptRoot 'switchboard-isolation.ps1'
 $logDir = $PSScriptRoot
 $log = Join-Path $logDir ("install-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-foreach ($p in @('C:\', 'C:\Program Files', 'C:\Program Files\SwitchboardTrial', $logDir, $ElevatedScript, $isolationScript)) {
-    Assert-NoReparse $p
+foreach ($p in @('C:\Program Files\SwitchboardTrial', $logDir, $ElevatedScript, $isolationScript)) {
+    Assert-NoReparseTree $p
 }
 Assert-CanonicalPath $ElevatedScript
 Assert-CanonicalPath $log
@@ -73,9 +82,11 @@ if (Get-Process -Name consent, SwitchboardDesktop, SwitchboardSession, Switchboa
     throw 'Existing prompt or Switchboard operation is active'
 }
 
-# F4: Scrub NODE_OPTIONS, use pinned node.exe, and check ALL 9 canonical agents + aliases.
+# F4/P2-4: Advisory pre-UAC check across ALL 9 canonical agents + aliases.
+# Scrubs NODE_OPTIONS and uses pinned node.exe; the elevated switchboard-checks.ps1
+# enforces the authoritative pinned guard modules under owner-v3.
 $aiRules = 'C:\Users\joshs\ai-rules'
-Assert-NoReparse $aiRules
+Assert-NoReparseTree $aiRules
 $savedNodeOpts = $env:NODE_OPTIONS
 try {
     $env:NODE_OPTIONS = $null
@@ -157,7 +168,8 @@ try {
         if (!(Test-Log 'BACKED UP')) { continue }
         $held = $null
         try {
-            Assert-NoReparse $proof
+            Assert-NoReparseTree $proof
+            Assert-NoReparseTree 'C:\Program Files\SwitchboardTrial\release1'
             $held = [IO.File]::Open($proof, 'Open', 'Read', 'Read')
         } catch { continue }
         try {
@@ -184,7 +196,8 @@ try {
     }
 }
 if ($guardExitedEarly) { Write-Warning 'SwitchboardGuard exited before Permit finished.' }
-if (!$admin.WaitForExit(120000)) { throw 'Administrator step still active' }
+# P2-4: Allow enough time for Permit + rollback to complete even after early Guard exit.
+if (!$admin.WaitForExit(360000)) { throw 'Administrator step still active' }
 "Administrator step exit $($admin.ExitCode)"
 try {
     if (Test-Path -LiteralPath $log) {

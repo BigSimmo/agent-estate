@@ -79,8 +79,8 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
       })
     for (let count = 0; count < 2; count++) {
       const result = JSON.parse(await send())
-      // The stub's constant text is not the sum, so a delivered answer is still a wrong one.
-      assert.equal(result.status,'answered_wrong')
+      // The stub computes the exact sum, so a verified reply is graded 'answered'.
+      assert.equal(result.status,'answered')
       assert.equal(result.index,index)
       assert.equal(Object.hasOwn(result,'answer'),false)
     }
@@ -95,7 +95,7 @@ test('restricted sender to local Worker to relay to desktop to stub, in both dir
       now: () => start + 2 * 3456000, stopped:()=>false,
       makeClient: key => makeAsk(key, (url, opts) => mf.dispatchFetch(url, opts)),
     }))
-  assert.equal(third.status,'answered_wrong')
+  assert.equal(third.status,'answered')
   assert.deepEqual(wakes,[...pair.toReversed(), pair[1]])
   assert.equal(leaked,false)
 })

@@ -12,6 +12,8 @@ $TrialScript = "$TrialRoot\switchboard-isolation.ps1"
 $TrialShell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 $ProbeNode = 'C:\Program Files\nodejs\node.exe'
 $ProbePath = "$TrialRoot\switchboard-probe-v4.exe"
+# Note (CS-5): $ProbeDigest intentionally remains pinned to the reviewed 3-role probe binary
+# until a 10-role provisioning cutover rebuilds and re-pins the helper executables.
 $ProbeDigest = '6B56E47F762E658E744DB1585C3685086B094DFB1B4D5555C431DE1FBC8D74DE'
 # Canonical 9-agent IDs (alphabetical, matching trust.mjs and edge-platform src/switchboardStops.ts).
 $AllAgentIds = @('antigravity','claude-cli','codex','dot','grok-bot','hermes-cloud','hermes-local','openclaw-cloud','openclaw-local')
@@ -186,7 +188,8 @@ function Assert-TrialFiles([string[]]$Ids) {
 function Confirm-TrialProof([string[]]$Ids) {
     Assert-TrialFiles $Ids
     Install-TrialProbe
-    foreach ($i in 0..2) {
+    foreach ($i in 0..($Ids.Count - 1)) {
+        $taskName = if ($i -lt $TrialNames.Count) { $TrialNames[$i] } else { $AllTrialNames[$i] }
         $t = Get-TrialTask $i $Ids
         if (!$t -or $t.State -ne 'Ready' -or !(Test-CurrentAction $t $i $Ids)) { throw 'Expected an idle verified reader' }
         $before = ($t | Get-ScheduledTaskInfo).LastRunTime
@@ -194,12 +197,12 @@ function Confirm-TrialProof([string[]]$Ids) {
         $until = [DateTime]::UtcNow.AddSeconds(60)
         do {
             Start-Sleep -Milliseconds 400
-            $current = Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$i]
+            $current = Get-ScheduledTask -TaskPath '\' -TaskName $taskName
             $info = Get-ScheduledTaskInfo -InputObject $current
             if ([DateTime]::UtcNow -gt $until) { throw 'Reader test timed out' }
         } until ($info.LastRunTime -gt $before -and $current.State -eq 'Ready' -and $info.LastTaskResult -ne 267009)
         if ($info.LastTaskResult -ne 0) { throw "Reader $i failed with status $($info.LastTaskResult)" }
-        "Reader $i PASS: assigned SID present, own read, two peer read denials and three write denials"
+        "Reader $i PASS: assigned SID present, own read, peer read denials and write denials"
     }
 }
 

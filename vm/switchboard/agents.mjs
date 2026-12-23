@@ -89,7 +89,9 @@ export function wakeRefusalReason(id) {
 }
 
 export function agentForReader(reader) {
-  const index = typeof reader === 'number' ? reader : typeof reader === 'string' && /^[1-9]$/.test(reader) ? Number(reader) : 0
+  const index = typeof reader === 'number' && Number.isInteger(reader)
+    ? reader
+    : typeof reader === 'string' && /^[1-9]$/.test(reader) ? Number(reader) : 0
   return index >= 1 && index < READER_ROLES.length ? READER_ROLES[index] : null
 }
 

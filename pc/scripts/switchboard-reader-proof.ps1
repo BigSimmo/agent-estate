@@ -44,8 +44,13 @@ function Get-ProofTask([int]$Number,[string]$ProbePath) {
 function Get-ProofAction([int]$Number,[string]$ProbePath) {
     Get-TrialExec $Number $ids
 }
+function Get-RoleTaskName([int]$Number) {
+    if ($Number -lt $TrialNames.Count) { return $TrialNames[$Number] }
+    return $AllTrialNames[$Number]
+}
 function Restore-Probe([int]$Number) {
-    $job=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
+    $taskName=Get-RoleTaskName $Number
+    $job=Get-ScheduledTask -TaskPath '\' -TaskName $taskName
     if ($job.Actions[0].Execute -ceq $ProbePath) {
         $original=Get-ProofTask $Number $ProbePath
         if ($original.State -ne 'Disabled') { Disable-ScheduledTask -InputObject $original | Out-Null }
@@ -59,15 +64,16 @@ function Restore-Probe([int]$Number) {
         Disable-ScheduledTask -InputObject $owned | Out-Null
     }
     if ((Get-ProofTask $Number $proofExe).State -ne 'Disabled') { throw 'Unverified reader stop' }
-    Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number] -Action (Get-ProofAction $Number $ProbePath) | Out-Null
+    Set-ScheduledTask -TaskPath '\' -TaskName $taskName -Action (Get-ProofAction $Number $ProbePath) | Out-Null
     Disable-ScheduledTask -InputObject (Get-ProofTask $Number $ProbePath) | Out-Null
     if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') { throw 'Rollback not verified' }
 }
 function Invoke-OneProof([int]$Number) {
+    $taskName=Get-RoleTaskName $Number
     Assert-OwnerStopClear
     if ((Get-ProofTask $Number $ProbePath).State -ne 'Disabled') {throw 'Not idle'}
     try {
-        Set-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number] -Action (Get-ProofAction $Number $proofExe) | Out-Null
+        Set-ScheduledTask -TaskPath '\' -TaskName $taskName -Action (Get-ProofAction $Number $proofExe) | Out-Null
         $job=Get-ProofTask $Number $proofExe
         $before=($job | Get-ScheduledTaskInfo).LastRunTime
         Enable-ScheduledTask -InputObject $job | Out-Null
@@ -79,7 +85,7 @@ function Invoke-OneProof([int]$Number) {
         do {
             Start-Sleep -Milliseconds 550
             Assert-OwnerStopClear
-            $now=Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[$Number]
+            $now=Get-ScheduledTask -TaskPath '\' -TaskName $taskName
             $info=$now | Get-ScheduledTaskInfo
             if ([DateTime]::UtcNow -gt $end) {throw 'Diagnostic timeout'}
         } until ($info.LastRunTime -gt $before -and $now.State -eq 'Ready' -and $info.LastTaskResult -ne 267009)
@@ -97,9 +103,9 @@ if (![Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdent
     [Security.Principal.WindowsBuiltInRole]::Administrator)) {exit 40}
 $target='C:\Program Files\SwitchboardTrial\owner-v3'
 $pins=@{
-    'switchboard-isolation.ps1'='E5C751CAF891AD37523C2DF3EE0E44AE6BF9FFA2124E18AA3C05597E05D1A373'
+    'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
     'switchboard-store.ps1'='2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
-    'switchboard-owner.ps1'='D066CA64F0F0A2A423D68D51EF9FCC693965947388D4F650D17E7286D37D2EAA'
+    'switchboard-owner.ps1'='2337249D38BF6CF7E825C6918F698BB505AC40120C4CA1A884DAE2C5868B52CA'
     'switchboard-reader-config.ps1'='DBDBBD399061D88680855978CF7EB93B6D27937BDCB6579AEFF4741F6E06532A'
     'hardstops.mjs'='AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
     'protect-ward-flow.mjs'='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
@@ -136,14 +142,14 @@ try {
         exit 0
     }
     if ($Operation -eq 'Restore') {
-        foreach ($number in 0..2) { Restore-Probe $number }
+        foreach ($number in 0..($ids.Count - 1)) { Restore-Probe $number }
         Assert-ReaderSetup $ids
         exit 0
     }
     $phase=42
     Assert-ReaderSetup $ids
     Assert-OwnerStopClear
-    foreach ($number in 0..2) {
+    foreach ($number in 0..($ids.Count - 1)) {
         $record="$TrialRoot\reader-$number.bin"
         Assert-TrialPath $record
         if (!(Test-TrialAcl (Get-Acl -LiteralPath $record) $ids[$number])) {throw 'Record ACL'}
@@ -152,7 +158,7 @@ try {
     Install-VerifiedFile "$TrialRoot\cli-v3\op.exe" "$TrialRoot\op.exe" '09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
     Install-VerifiedFile 'C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\reader-diagnostic-v2.exe' $proofExe '43FE0E3FD9E1B7D85DE9476A27D249B3D52A29EE70876B5D5F694711D44CC194'
     $phase=44
-    foreach ($number in 0..2) {
+    foreach ($number in 0..($ids.Count - 1)) {
         $config="$TrialRoot\op-$number"
         $acl=New-ReaderConfigAcl $ids[$number]
         if (!(Test-Path -LiteralPath $config)) { $null=[IO.Directory]::CreateDirectory($config,$acl) }
@@ -160,7 +166,7 @@ try {
         if ((Get-Acl -LiteralPath $config).GetSecurityDescriptorSddlForm('Owner,Access').Replace('D:PAI(', 'D:P(') -cne
             $acl.GetSecurityDescriptorSddlForm('Owner,Access')) {throw 'Config ACL'}
     }
-    foreach ($number in 0..2) {
+    foreach ($number in 0..($ids.Count - 1)) {
         $phase=50+$number
         Invoke-OneProof $number
     }

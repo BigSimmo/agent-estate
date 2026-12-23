@@ -38,7 +38,8 @@ export function buildClaudeEnv(source) {
   for (const key of KEEP_ENV) {
     if (typeof source?.[key] === 'string' && source[key]) env[key] = source[key]
   }
-  if (!/^[a-z]:\\/i.test(env.SystemRoot ?? '') || !/^[a-z]:\\/i.test(env.USERPROFILE ?? '')) {
+  if (!/^[a-z]:\\/i.test(env.SystemRoot ?? '') || env.SystemRoot.includes(';') ||
+      !/^[a-z]:\\/i.test(env.USERPROFILE ?? '') || env.USERPROFILE.includes(';')) {
     throw new Error('Invalid PC configuration')
   }
   const cwd = path.join(env.SystemRoot, 'System32')
@@ -65,11 +66,12 @@ export function parseClaudeOutput(stdout) {
   let payload
   try { payload = JSON.parse(stdout) } catch { throw new Error('Invalid Claude output') }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid Claude output')
-  if (payload.is_error === true || payload.subtype !== 'success') throw new Error('Claude run failed')
+  if (payload.is_error !== false || payload.subtype !== 'success') throw new Error('Claude run failed')
+  if (payload.num_turns !== undefined && payload.num_turns !== 1) throw new Error('Claude ran multiple turns')
   if (includesToolActivity(payload)) throw new Error('Claude tool activity refused')
-  // Require explicit proof that no tools or MCP servers were exposed when those fields exist.
-  if (Array.isArray(payload.tools) && payload.tools.length !== 0) throw new Error('Claude exposed tools')
-  if (Array.isArray(payload.mcp_servers) && payload.mcp_servers.length !== 0) throw new Error('Claude exposed MCP servers')
+  // Fail closed: require explicit empty arrays proving zero tools and zero MCP servers.
+  if (!Array.isArray(payload.tools) || payload.tools.length !== 0) throw new Error('Claude tool inventory missing or non-empty')
+  if (!Array.isArray(payload.mcp_servers) || payload.mcp_servers.length !== 0) throw new Error('Claude MCP inventory missing or non-empty')
   const text = typeof payload.result === 'string' ? payload.result.trim() : ''
   if (!text || Buffer.byteLength(text) > MAX_BYTES) throw new Error('Invalid Claude answer')
   return { text, tools: [] }
@@ -135,5 +137,5 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => { process.exitCode = 78 })
+  main().catch(() => { process.exitCode = 1 })
 }

@@ -90,7 +90,7 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
     if ($ids.Count -notin 3, 10 -or @($ids | Sort-Object -Unique).Count -ne $ids.Count) { throw 'Unexpected trial identities' }
     $root = 'C:\Program Files\SwitchboardTrial'
     $image = "$root\SwitchboardSession.exe"
-    $hash = '46064968755EE3A70DBA6A852A01E50C1F04F6B6B991F24069FB8A220827AF36'
+    $hash = '0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'
     # The desktop can traverse the trial root, whose ACL is checked by the administrator.
     # The image and release working directory grant the desktop explicit access.
     $working = "$root\release1"
@@ -105,7 +105,7 @@ function Start-TrialDesktop([switch]$SuperviseGuard) {
             Assert-SessionReleaseObject $image (New-SessionReleaseAcl @($ids[0],$desktop)) $hash
             if ($SuperviseGuard) {
                 $guardImage = "$root\SwitchboardGuard.exe"
-                $guardHash = '9C3BA1B8D6C5E2CECE96BA662061BF38F9F5D34E9075BB866DB0C0DB3C43DC83'
+                $guardHash = '01E55DA06BC76832F01625059FBBC2682B38B608CEB9C6C828E67C82A1439FFB'
                 Assert-TrialPath $guardImage
                 $guardHeld = [IO.File]::Open($guardImage,'Open','Read','Read')
                 Assert-SessionReleaseObject $guardImage (New-SessionReleaseAcl (@($ids[1..($ids.Count - 1)]) + $desktop)) $guardHash

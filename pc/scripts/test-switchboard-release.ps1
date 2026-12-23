@@ -14,12 +14,12 @@ $hash = 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'
 $entry = @{Source='C:\Synthetic\fixture';Hash=$hash}
 $manifest = @{ 'SwitchboardSession.exe'=$entry; 'SwitchboardSend.exe'=$entry;
     'release1\pc\worker\vendor\patient-filter.mjs'=$entry }
-foreach ($file in 'pc-session.mjs','pc-line.mjs','pc-pipe.mjs','host.mjs','openclaw-answer.mjs','hermes-answer.py',
+foreach ($file in 'agents.mjs','pc-session.mjs','pc-line.mjs','pc-pipe.mjs','host.mjs','openclaw-answer.mjs','hermes-answer.py',
     'pc-send.mjs','trial-sender.mjs','trial.mjs') { $manifest["release1\vm\switchboard\$file"]=$entry }
 foreach ($file in 'hardstops.mjs','protect-ward-flow.mjs','save-before-delete.mjs') { $manifest["release1\guards\$file"]=$entry }
-Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 15)
-$manifest['release1\guards\sender-paths.txt']=$entry
 Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 16)
+$manifest['release1\guards\sender-paths.txt']=$entry
+Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 17)
 $manifest['release1\guards\..\random.mjs']=$entry
 Assert-ReleaseRefused { Get-SessionReleasePaths $manifest }
 $manifest.Remove('release1\guards\..\random.mjs')
@@ -43,6 +43,9 @@ foreach ($id in ($task + $desktop)) {
         $ace[0].FileSystemRights -eq ([Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
             [Security.AccessControl.FileSystemRights]::Synchronize))
 }
+$task10 = @(foreach ($i in 1..10) { "S-1-5-87-1-2-3-4-$i" })
+$package10 = New-SessionReleaseAcl ($task10 + $desktop) -Directory
+Assert-ReleaseTest (@($package10.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])).Count -eq 13)
 Assert-ReleaseTest (Test-SessionReleaseHash ([Text.Encoding]::ASCII.GetBytes('abc')) $hash)
 Assert-ReleaseTest (!(Test-SessionReleaseHash ([Text.Encoding]::ASCII.GetBytes('abd')) $hash))
 'PASS synthetic Switchboard release manifest, ACL and byte pins'

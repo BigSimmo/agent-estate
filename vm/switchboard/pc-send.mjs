@@ -31,7 +31,7 @@ async function readCredential(input) {
 
 export function receiptLine(result, sender, trialStart) {
   const record = slotRecord(result);
-  const from = agentForReader(sender);
+  const from = typeof sender === 'number' && Number.isInteger(sender) ? agentForReader(sender) : null;
   const expectedLegacy = sender === 1 || sender === 2 ? legacyDirections[sender] : null;
   if (!from || !isValidDirection(record.direction) || !record.direction.startsWith(from + '->') ||
       (expectedLegacy !== null && (record.index % 2 !== sender % 2 || record.direction !== expectedLegacy)) ||
@@ -54,7 +54,7 @@ export async function runScheduledSender(args, input, { stopped, now, makeClient
   try {
     const [reader, start] = args;
     const startMs = Number(start);
-    if (args.length !== 2 || !agentForReader(reader) || !Number.isSafeInteger(startMs) ||
+    if (args.length !== 2 || typeof reader !== 'string' || !/^[1-9]$/.test(reader) || !Number.isSafeInteger(startMs) ||
         startMs <= 0 || String(startMs) !== start) {
       throw Error('Invalid schedule');
     }

@@ -31,41 +31,46 @@ function Assert-CanonicalPath([string]$Path) {
     }
 }
 
-# F2: Strictly validate -Log path and reject symlinks/reparse points before any privileged write.
+function Assert-NoReparseTree([string]$Path) {
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        Assert-NoReparse $current
+        $parent = [IO.Path]::GetDirectoryName($current)
+        if (!$parent -or $parent -ceq $current) { break }
+        $current = $parent
+    }
+}
+
+# P2-3(a): Restrict -Log to $PSScriptRoot, walk all ancestors for reparse points, and open ONCE with CreateNew/Read share.
 Assert-CanonicalPath $Log
 $logParent = Split-Path -Parent $Log
 $logName = Split-Path -Leaf $Log
-if ($logName -cnotmatch '\Ainstall-\d{8}-\d{6}\.txt\z') {
-    throw 'Invalid log filename'
+if ($logParent -cne $PSScriptRoot -or $logName -cnotmatch '\Ainstall-\d{8}-\d{6}\.txt\z') {
+    throw 'Invalid log path or filename'
 }
-Assert-NoReparse $logParent
-if (Test-Path -LiteralPath $Log) { Assert-NoReparse $Log }
+Assert-NoReparseTree $logParent
+if (Test-Path -LiteralPath $Log) { throw 'Log file already exists' }
 if ([string]::IsNullOrWhiteSpace($ChecksHash) -or $ChecksHash -cnotmatch '\A[0-9A-F]{64}\z') {
     throw 'Invalid ChecksHash'
 }
 
-# F1: Shared ReadWrite append with bounded retries; never throws so rollback can never be skipped.
+$logStream = [IO.File]::Open($Log, 'CreateNew', 'Write', 'Read')
+$script:said = $false
+
+# F1/P2-3(a): Write to the single CreateNew handle; never throws so rollback can never be skipped.
 function Say([string]$Text) {
     $script:said = $false
     $bytes = [Text.Encoding]::ASCII.GetBytes("$(Get-Date -Format s) $Text`r`n")
-    foreach ($try in 1..50) {
-        $stream = $null
-        try {
-            if (Test-Path -LiteralPath $Log) { Assert-NoReparse $Log }
-            $stream = [IO.File]::Open($Log, 'Append', 'Write', 'ReadWrite')
-            $stream.Write($bytes, 0, $bytes.Length)
-            $script:said = $true
-        } catch {
-            $script:said = $false
-        } finally {
-            if ($stream) { try { $stream.Dispose() } catch { $script:said = $false } }
-        }
-        if ($script:said) { return }
-        Start-Sleep -Milliseconds 100
+    try {
+        $logStream.Write($bytes, 0, $bytes.Length)
+        $logStream.Flush()
+        $script:said = $true
+    } catch {
+        $script:said = $false
     }
 }
 
-# F5: Protected Admin+SYSTEM directory ACL for backup/failed-new folders.
+# F5/P2-3(b): Protected Admin+SYSTEM directory ACL for backup/failed-new folders, verified after creation.
 function New-AdminSystemDirectoryAcl {
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
@@ -76,6 +81,21 @@ function New-AdminSystemDirectoryAcl {
             'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     }
     return $acl
+}
+
+function Assert-AdminSystemDirectoryAcl([string]$Path, $Expected) {
+    Assert-NoReparse $Path
+    $actual = Get-Acl -LiteralPath $Path
+    $expectedSddl = $Expected.GetSecurityDescriptorSddlForm('Owner,Access')
+    $actualSddl = $actual.GetSecurityDescriptorSddlForm('Owner,Access').Replace('D:PAI(', 'D:P(')
+    if ($actualSddl -cne $expectedSddl) { throw "Unexpected directory ACL on $Path" }
+}
+
+function New-ProtectedAdminDirectory([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { throw "Directory already exists: $Path" }
+    $acl = New-AdminSystemDirectoryAcl
+    $null = [IO.Directory]::CreateDirectory($Path, $acl)
+    Assert-AdminSystemDirectoryAcl $Path $acl
 }
 
 # Same volume moves keep each item's own access rules. Undo a partial move before failing.
@@ -131,9 +151,9 @@ $old = @()
 $backedUp = $false
 $permitSucceeded = $false
 
-function Invoke-Rollback([int]$ExitCode) {
+function Invoke-Rollback([int]$ExitCode, [switch]$EmitPermitExit) {
     if (!$backedUp) { return }
-    try { Say "PERMIT EXIT $ExitCode" } catch {}
+    if ($EmitPermitExit) { Say "PERMIT EXIT $ExitCode" }
     $restored = -1
     try { $restored = Invoke-Checks 'RestorePermit' } catch { Say 'RestorePermit did not start' }
     Say "RestorePermit exit $restored"
@@ -148,21 +168,25 @@ function Invoke-Rollback([int]$ExitCode) {
         throw "Guard still running. Old files are in $backup"
     }
     $failed = Join-Path $backup 'failed-new'
-    $null = [IO.Directory]::CreateDirectory($failed, (New-AdminSystemDirectoryAcl))
-    Assert-NoReparse $failed
+    New-ProtectedAdminDirectory $failed
     $null = Move-Items $root $failed $items
     $null = Move-Items $backup $root $old
     Say 'Old version put back'
 }
 
 try {
-    foreach ($p in @('C:\', 'C:\Program Files', $root, $checks)) {
-        Assert-NoReparse $p
+    foreach ($p in @($root, $checks)) {
+        Assert-NoReparseTree $p
     }
     Assert-CanonicalPath $checks
     $lock = [IO.File]::Open($checks, 'Open', 'Read', 'Read')
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $checks).Hash -cne $ChecksHash) {
         throw 'Checks script differs from the reviewed one'
+    }
+
+    # P2-3(c): Pre-move busy-process check in the elevated half too.
+    if (Get-Process -Name SwitchboardDesktop, SwitchboardSession, SwitchboardGuard, SwitchboardSend, SwitchboardSendV2 -ErrorAction SilentlyContinue) {
+        throw 'Existing Switchboard process is active. Stop it before installing.'
     }
 
     # F5: Require all 3 core tasks Disabled, and require any registered tasks 3..9 to be Disabled too.
@@ -180,9 +204,8 @@ try {
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backup = "C:\Program Files\SwitchboardTrial-backup-$stamp"
-    # F5: Create backup folder with protected Admin+SYSTEM ACL.
-    $null = [IO.Directory]::CreateDirectory($backup, (New-AdminSystemDirectoryAcl))
-    Assert-NoReparse $backup
+    # F5/P2-3(b): Reject pre-existing directory and verify protected Admin+SYSTEM ACL.
+    New-ProtectedAdminDirectory $backup
     $old = @(Move-Items $root $backup $items)
     $backedUp = $true
     # Normal window opens Guard only after seeing this line.
@@ -208,10 +231,11 @@ try {
 } catch {
     # F1: Guarantee rollback if any failure occurs after Move-Items stripped $root.
     if ($backedUp -and !$permitSucceeded) {
-        try { Invoke-Rollback -1 } catch { Say "ROLLBACK INCOMPLETE: $($_.Exception.Message)" }
+        try { Invoke-Rollback -1 -EmitPermitExit } catch { Say "ROLLBACK INCOMPLETE: $($_.Exception.Message)" }
     }
     Say "STOPPED: $($_.Exception.Message)"
     exit 2
 } finally {
     if ($lock) { $lock.Dispose() }
+    if ($logStream) { $logStream.Dispose() }
 }

@@ -1,13 +1,19 @@
 import { spawnSync } from 'node:child_process';
-import { agentForReader, isAgentId } from './agents.mjs';
 
 const root = 'C:\\Program Files\\SwitchboardTrial';
 const guard = root + '\\SwitchboardGuard.exe';
 const loadInstalledSender = () => import('./release1/vm/switchboard/pc-send.mjs');
+// Self-contained (no static sibling ./agents.mjs import): this file installs at $TrialRoot\pc-send-checked.mjs.
+const AGENTS = new Set([
+  'antigravity', 'claude-cli', 'codex', 'dot', 'grok-bot',
+  'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local',
+]);
 
 export function checkedStop(reader, launch = spawnSync) {
   return agent => {
-    if (!agentForReader(reader) || !isAgentId(agent)) return true;
+    if (typeof reader !== 'string' || !/^[1-9]$/.test(reader) || typeof agent !== 'string' || !AGENTS.has(agent)) {
+      return true;
+    }
     try {
       // The desktop verifies both agents. The argument identifies this reader's channel.
       const result = launch(guard, ['query', reader], {

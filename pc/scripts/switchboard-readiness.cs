@@ -20,6 +20,8 @@ internal static class SenderReadiness
         "const blocked=senderStop(process.env,estopStatus,checkAgentPause);" +
         "process.exitCode=['openclaw-cloud','hermes-local'].every(id=>blocked(id)===false)?0:77;";
 
+    // For legacy senders 1..2 both pair peers are checked; for 3..9 the sender's own stop state is
+    // checked here while pc-line.mjs enforces the recipient's stop state before wake.
     internal static string CheckFor(int sender)
     {
         if (sender < 1 || sender >= ReaderAgents.Length) throw new ArgumentOutOfRangeException("sender");
@@ -45,7 +47,7 @@ internal static class SenderReadiness
             }
             if (!ReaderProof.ContainChildren()) return 74;
             var start = ScheduledSend.ChildStart(n, 1, Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                File.ReadAllBytes(Release + @"\guards\sender-paths.txt"), Environment.GetEnvironmentVariable);
+                ScheduledSend.ReadPaths(), Environment.GetEnvironmentVariable);
             start.Arguments = "--no-addons --input-type=module -e \"" + CheckFor(n) + "\"";
             using (var child = Process.Start(start)) {
                 child.StandardInput.Close();

@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import {
   AGENT_IDS, READER_ROLES, SAFE_WAKE_AGENTS, UNSAFE_WAKE_REASONS,
   agentForReader, agentStopAliases, isAgentId, isSafeWakeAgent, isValidDirection, wakeRefusalReason,
@@ -29,6 +33,7 @@ test('canonical 9-agent IDs match trust.mjs and switchboardStops.ts and preserve
   assert.deepEqual(READER_ROLES.slice(1).sort(), [...AGENT_IDS])
   assert.equal(agentForReader('0'), null)
   assert.equal(agentForReader(0), null)
+  assert.equal(agentForReader(1.5), null)
   assert.equal(agentForReader('10'), null)
   for (let i = 1; i <= 9; i++) {
     assert.equal(agentForReader(i), READER_ROLES[i])
@@ -98,16 +103,32 @@ test('localStop checks all 9 agents and hub aliases and fails closed on errors',
   assert.equal(isAgentId('pc'), false)
 })
 
-test('checkedStop accepts readers 1..9 and all 9 canonical agents', () => {
+test('checkedStop accepts string readers 1..9 and all 9 canonical agents without sibling agents.mjs', async () => {
   const calls = []
   const launch = (cmd, args) => { calls.push([cmd, args]); return { status: 0 } }
   for (let i = 1; i <= 9; i++) {
     assert.equal(checkedStop(String(i), launch)(READER_ROLES[i]), false)
   }
   assert.equal(calls.length, 9)
+  assert.equal(checkedStop(1, launch)('hermes-local'), true)
   assert.equal(checkedStop('0', launch)('hermes-local'), true)
   assert.equal(checkedStop('10', launch)('hermes-local'), true)
   assert.equal(checkedStop('3', launch)('unknown'), true)
+
+  // Verify standalone installed layout: copy pc-send-checked.mjs alone with no sibling agents.mjs.
+  const dir = await mkdtemp(join(tmpdir(), 'sb-checked-'))
+  try {
+    const dest = join(dir, 'pc-send-checked.mjs')
+    await copyFile(new URL('./pc-send-checked.mjs', import.meta.url), dest)
+    const isolated = await import(pathToFileURL(dest).href)
+    assert.equal(isolated.checkedStop('3', () => ({ status: 0 }))('antigravity'), false)
+    assert.equal(isolated.checkedStop('3', () => ({ status: 0 }))('not-an-agent'), true)
+    for (const id of AGENT_IDS) {
+      assert.equal(isolated.checkedStop('1', () => ({ status: 0 }))(id), false)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('receiptLine and validRecord accept 9-agent directions for readers 3..9 while keeping 1..2 strict', () => {
@@ -119,6 +140,11 @@ test('receiptLine and validRecord accept 9-agent directions for readers 3..9 whi
   const record = JSON.parse(line)
   assert.equal(validRecord(record, 0, startMs, { allowAnyDirection: true }), true)
   assert.equal(validRecord(record, 0, startMs), false)
+  // String sender must be rejected.
+  assert.throws(() => receiptLine({
+    id: `trial-${startMs}-0`, index: 0, direction: 'antigravity->codex',
+    status: 'answered', elapsedMs: 12, startMs: 2, endMs: 10,
+  }, '3', startMs))
   // Mismatched sender for reader 3 must fail.
   assert.throws(() => receiptLine({
     id: `trial-${startMs}-0`, index: 0, direction: 'codex->antigravity',
@@ -142,16 +168,22 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
   assert.equal(cwd, 'C:\\Windows\\System32')
   assert.equal(env.SECRET_TOKEN, undefined)
   assert.equal(env.NODE_OPTIONS, undefined)
+  assert.throws(() => buildClaudeEnv({ ...pc, SystemRoot: 'C:\\Windows;C:\\Evil' }))
 
   assert.deepEqual(parseClaudeOutput(JSON.stringify({
-    subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: [], permission_denials: [],
+    subtype: 'success', is_error: false, num_turns: 1, result: '14', tools: [], mcp_servers: [], permission_denials: [],
   })), { text: '14', tools: [] })
   for (const bad of [
-    { subtype: 'success', is_error: true, result: '14' },
-    { subtype: 'success', result: '14', tools: ['Bash'] },
-    { subtype: 'success', result: '14', mcp_servers: ['fs'] },
-    { subtype: 'success', result: '14', permission_denials: [{ tool: 'Read' }] },
-    { subtype: 'success', result: '14', tool_use: { name: 'Read' } },
+    { subtype: 'success', is_error: true, result: '14', tools: [], mcp_servers: [] },
+    { subtype: 'success', result: '14', tools: [], mcp_servers: [] },
+    { subtype: 'success', is_error: false, result: '14' },
+    { subtype: 'success', is_error: false, result: '14', tools: 'none', mcp_servers: [] },
+    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: null },
+    { subtype: 'success', is_error: false, num_turns: 2, result: '14', tools: [], mcp_servers: [] },
+    { subtype: 'success', is_error: false, result: '14', tools: ['Bash'], mcp_servers: [] },
+    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: ['fs'] },
+    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: [], permission_denials: [{ tool: 'Read' }] },
+    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: [], tool_use: { name: 'Read' } },
   ]) {
     assert.throws(() => parseClaudeOutput(JSON.stringify(bad)))
   }
@@ -165,7 +197,7 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
         stdin: new PassThrough(), stdout: new PassThrough(), kill() {},
       })
       child.stdin.on('finish', () => {
-        child.stdout.end(JSON.stringify({ subtype: 'success', result: 'ok', tools: [], mcp_servers: [] }))
+        child.stdout.end(JSON.stringify({ subtype: 'success', is_error: false, result: 'ok', tools: [], mcp_servers: [] }))
         queueMicrotask(() => child.emit('close', 0))
       })
       return child

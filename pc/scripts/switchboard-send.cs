@@ -63,6 +63,8 @@ internal static class ScheduledSend
     }
 
     // The slot this reader owns now, even after its opening has passed.
+    // The 48-hour 50-slot alternating pair trial intentionally remains scoped to readers 1..2
+    // until a 9-agent slot schedule is defined and enabled.
     internal static int OwnedSlot(int reader, long start, long now)
     {
         if ((reader != 1 && reader != 2) || start <= 0 || now < start) return -1;
@@ -160,6 +162,7 @@ internal static class ScheduledSend
     // A record made here when the child could not make one. The status is a fixed word that trial.mjs accepts.
     internal static byte[] Record(int reader, long start, int slot, string status, long elapsed)
     {
+        if (reader < 1 || reader >= Directions.Length) throw new ArgumentOutOfRangeException("reader");
         return Encoding.ASCII.GetBytes("{\"id\":\"trial-" + Decimal(start) + "-" + Decimal(slot) + "\",\"index\":" + Decimal(slot) +
             ",\"direction\":\"" + Directions[reader] + "\",\"status\":\"" + status + "\",\"elapsedMs\":" +
             Decimal(Math.Min((long)MaxElapsedMs, Math.Max(0L, elapsed))) + "}\n");
