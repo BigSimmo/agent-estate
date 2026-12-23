@@ -4,7 +4,7 @@
   "checker": {
     "id": "cloud-schedule-census",
     "aliases": [
-      "claude-task-trig_01kvmnx8g1zdz2twyezioxye"
+      "claude-routine-trig_01kvmnx8g1zdz2twyezioxye"
     ],
     "owner": "claude",
     "host": "claude-routine",

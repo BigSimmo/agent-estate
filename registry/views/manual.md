@@ -115,9 +115,11 @@ Credentials and renewals are shown as counts only.
 | backup-freshness | - | 2026-12-22 |
 | docs-freshness | - | 2026-12-22 |
 | guard-review | - | 2026-12-22 |
+| pr-gate | - | 2026-12-23 |
 | registry-weekly | - | 2026-12-22 |
 | cloud-rules-freshness | - | 2026-12-22 |
 | guard-review | - | 2026-12-22 |
+| pr-gate | - | 2026-12-23 |
 | skills-index-freshness | - | not checked |
 | docs-search-monitor | - | not checked |
 | canary-release | - | not checked |

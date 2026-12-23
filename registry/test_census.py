@@ -1,4 +1,6 @@
 import datetime
+import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -56,12 +58,18 @@ class Census(unittest.TestCase):
                          {"gha-r-a": ["unlisted"], "gha-r-b": [], "gha-r-c": ["failed", "late"], "gha-r-d": ["schedule not understood"],
                           "gha-r-e": ["switched off by GitHub"]})
 
+    def test_a_claude_id_never_looks_like_a_secret_to_the_paperclip_filter(self):
+        patterns = json.loads((Path(__file__).parents[1] / "pc/worker/vendor/sensitive-patterns.json").read_text(encoding="utf-8"))
+        jobs = census.claude_jobs([{"id": "trig_01AbCdEfGhJkLmNpQrStUvWx", "name": "n", "cron": "0 1 * * *", "enabled": True}])
+        for token in patterns["secret_tokens"]["provider_tokens"]:
+            self.assertIsNone(re.search(token["regex"], jobs[0]["id"]), token["name"])
+
     def test_claude_tasks_are_compared_and_a_missing_list_never_makes_them_vanish(self):
         tasks = census.claude_jobs([{"id": "trig_Ab1", "name": "n", "cron": "0 1 * * *", "enabled": True,
                                      "lastRunAt": "2026-12-22T01:00:00Z", "lastResult": "started"}])
-        data = self.build(tasks, {"claude-task-trig_old"})
-        self.assertEqual((data["jobs"][0]["problems"], data["vanished"]), (["unlisted"], ["claude-task-trig_old"]))
-        data = self.build(None, {"claude-task-trig_old"})
+        data = self.build(tasks, {"claude-routine-trig_old"})
+        self.assertEqual((data["jobs"][0]["problems"], data["vanished"]), (["unlisted"], ["claude-routine-trig_old"]))
+        data = self.build(None, {"claude-routine-trig_old"})
         self.assertEqual(data["vanished"], [])
         self.assertIn("not read", data["sources"][-1]["problem"])
         for rows in ([], [{"id": "x", "name": "n", "cron": "0 1 * * *", "enabled": True}],

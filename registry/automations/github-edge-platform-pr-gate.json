@@ -1,0 +1,7 @@
+{
+  "name": "pr-gate",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-23",
+  "host": "GitHub \u00b7 edge-platform",
+  "cadence": "7,37 * * * * UTC"
+}
