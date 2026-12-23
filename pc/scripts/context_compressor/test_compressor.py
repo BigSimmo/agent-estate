@@ -109,6 +109,12 @@ class TestContextCompressor(unittest.TestCase):
             "Do not share secrets with anyone.",
             "Don't share the password.",
             "Never upload patients' names to cloud.",
+            "Never commit .env files.",
+            "Don't dump credentials.",
+            "Don't log secrets.",
+            "Don't disable safeguards.",
+            "Don't skip assertions in guard tests.",
+            "Don't push to main.",
         ]
         for text in phrasings:
             with self.subTest(text=text):
