@@ -99,6 +99,34 @@ for (const [label, respond, statusCode] of [
   });
 }
 
+const askAgain = () => receipt({ error: "ownership_unconfirmed", leaseId: lease.leaseId }, 503);
+
+test("the same completion is sent again only while the sidecar says nothing is settled", async () => {
+  const answers = [askAgain, askAgain, () => receipt()];
+  const f = fixture(() => answers.shift()());
+  f.worker.completionRetryMs = 1;
+  const result = await f.run();
+  assert.equal(result.status, "completed");
+  assert.equal(f.runs(), 1);
+  assert.equal(f.calls.length, 3);
+  assert.equal(new Set(f.calls.map((call) => call.body)).size, 1);
+});
+
+test("asking again stops at the time limit, at a lost response and at any other answer", async () => {
+  for (const [forMs, then, calls, statusCode] of [
+    [0, askAgain, 1, 503],
+    [60_000, () => { throw new Error("lost"); }, 2, null],
+    [60_000, () => receipt({ error: "remote_run_state_unavailable" }, 503), 2, 503],
+    [60_000, () => receipt({}, 409), 2, 409],
+  ]) {
+    const answers = [askAgain];
+    const f = fixture(() => (answers.shift() ?? then)());
+    Object.assign(f.worker, { completionRetryMs: 1, completionRetryForMs: forMs });
+    const result = await f.run();
+    assert.deepEqual([f.calls.length, result.statusCode, result.closed], [calls, statusCode, false]);
+  }
+});
+
 const limit = 256 * 1024;
 
 test("the limit includes JSON escaping, UTF-8, and the entire completion envelope", async () => {
