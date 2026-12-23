@@ -29,7 +29,29 @@ exit 2
 """
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq are required")
+def find_bash():
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+        found = shutil.which("bash")
+        if found and "system32" not in found.lower() and "windowsapps" not in found.lower():
+            return found
+        return None
+    return shutil.which("bash")
+
+
+def bash_path(path):
+    return Path(path).as_posix() if os.name == "nt" else str(path)
+
+
+BASH = find_bash()
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "bash and jq are required")
 class FetchNudgeStateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -37,19 +59,19 @@ class FetchNudgeStateTests(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
-        gh.write_text(FAKE_GH, encoding="utf-8")
+        gh.write_text(FAKE_GH, encoding="utf-8", newline="\n")
         gh.chmod(0o755)
         self.gh_env = self.tmp / "github-env"
         self.env = {
             **{k: v for k, v in os.environ.items() if not k.startswith("FAKE_")},
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "GITHUB_REPOSITORY": "example/repo",
-            "DEST_DIR": str(self.tmp / "dl"),
-            "GITHUB_ENV": str(self.gh_env),
+            "DEST_DIR": bash_path(self.tmp / "dl"),
+            "GITHUB_ENV": bash_path(self.gh_env),
         }
 
     def run_script(self, **extra):
-        return subprocess.run(["bash", str(SCRIPT)], env={**self.env, **extra}, capture_output=True, text=True)
+        return subprocess.run([BASH, bash_path(SCRIPT)], env={**self.env, **extra}, capture_output=True, text=True)
 
     def chosen(self):
         return self.gh_env.read_text(encoding="utf-8").strip() if self.gh_env.exists() else ""

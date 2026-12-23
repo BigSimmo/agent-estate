@@ -1,4 +1,4 @@
 {
   "name": "Unified Notion Agent",
-  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/global-rules.md"
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/global-rules.md (Notion Docs-only route in tools/intent/intent-to-task.mjs; local notion-v4 origin07 on 127.0.0.1:48754 per docs/tool-servers-inventory.md; no Paperclip ID or verified end-to-end tool round-trip recorded as of 2026-12-23)"
 }

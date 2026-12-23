@@ -5,8 +5,10 @@ name: Library daily test
 # Until the three secrets below exist the run reports NOT_CONFIGURED and FAILS (exit 1), so the run list never shows a
 # green run without a real search.
 on:
-  schedule:
-    - cron: '47 22 * * *' # 06:47 AWST
+  # Paused to match registry/automations/gha-library-daily-test.json (status="paused"):
+  # re-enable nightly schedule once secrets B16_SEARCH_URL, B16_GATEWAY_TOKEN, and B16_LIBRARY_TITLE are configured.
+  # schedule:
+  #   - cron: '47 22 * * *' # 06:47 AWST
   workflow_dispatch:
 permissions:
   contents: read

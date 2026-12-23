@@ -570,8 +570,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // the PC worker no longer takes them. Setting it back to 1 is the whole rollback.
     pcClaimsCloudAgents:
       userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
-    // PC jobs at once across all PC agents. Env PAPERCLIP_PC_GLOBAL_WIP (whole number >= 1) overrides the default
-    // of 2, so the limit can match the PC worker's own slot count without a code change.
+    // PC jobs at once across all PC agents. Env PAPERCLIP_PC_GLOBAL_WIP (whole number >= 1) overrides the code default
+    // of 2 (live VM override is 4 as of 20 Dec 2026; see docs/money-and-limits.md), so the limit can match the PC worker's own slot count without a code change.
     maxPcGlobalWip: userOptions.maxPcGlobalWip ??
       (Number.isInteger(Number(process.env.PAPERCLIP_PC_GLOBAL_WIP)) && Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) >= 1
         ? Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) : 2),
@@ -589,8 +589,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxRepoWip: userOptions.maxRepoWip ?? 1,
     candidateRecheckMs: userOptions.candidateRecheckMs ?? 5000,
     // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
-    // independent tasks, so allow two at once by default. Repo (one per checkout) and issue (one per task)
-    // limits still apply on their own.
+    // independent tasks, so allow two at once by code default (env PAPERCLIP_PROJECT_WIP; live VM override is 4 as of
+    // 20 Dec 2026; see docs/money-and-limits.md). Repo (one per checkout) and issue (one per task) limits still apply on their own.
     maxProjectWip: userOptions.maxProjectWip ?? (Number(process.env.PAPERCLIP_PROJECT_WIP) > 0 ? Number(process.env.PAPERCLIP_PROJECT_WIP) : 2),
     nowFn: userOptions.nowFn ?? (() => Date.now()),
     // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
