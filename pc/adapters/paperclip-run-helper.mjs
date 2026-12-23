@@ -1143,6 +1143,14 @@ const REVIEW_WAKE = "execution_review_requested";
 const DISPOSITION_REPAIR_WAKE = "issue_disposition_repair";
 const REPAIR_COMMENT_PAGE = 100;
 
+// Paperclip already gave up on this task once, and nobody but this agent has written on it since.
+function repairAlreadyExhausted(comments, agentId) {
+  const gaveUp = (c) => c?.authorType === "system" && c.metadata?.recovery?.kind === "disposition_repair_escalated";
+  const newest = comments.find((c) => !c?.deletedAt &&
+    (gaveUp(c) || c?.authorUserId || (c?.authorAgentId && c.authorAgentId !== agentId)));
+  return Boolean(newest) && gaveUp(newest);
+}
+
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
     /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
@@ -1302,6 +1310,14 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     // 13 Dec 2026: exit 0 here. A non-zero exit made Paperclip mark the run failed and lock the
     // issue (legacy_execution_requires_reconciliation), so /retry never started a new run
     // (JOSA-432, JOSA-317). Nothing was recorded or re-run; the next ordinary wake dispatches.
+    // Second time round: when Paperclip gives up it sets the block itself, so its own backstop wakes the task again once
+    // every blocker is finished (JOSA-1214, 80 runs). It leaves alone a block the assignee set, so set that here.
+    if (repairAlreadyExhausted(cmts, agentId) && await reportRunResult(full,
+      "[paperclip-wrapper] Stopped here: automatic repair already ran out once, and nothing new has been added since.",
+      "blocked", { wakeReason, unblockAction: "Read the last result, then close this task, ask for a review, or say what to do next." })) {
+      recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_exhausted_blocked", exitCode: 0 });
+      return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
+    }
     process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
     recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_no_receipt", exitCode: 0 });
     return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };

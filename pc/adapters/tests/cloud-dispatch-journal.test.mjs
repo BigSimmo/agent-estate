@@ -484,3 +484,21 @@ for (const [name, reason, setUp, code, status] of [
       assert.match(f.writes[0].body.comment ?? f.writes[0].body.body, /Dispatch blocked by/);
     });
 }
+
+const gaveUp = { id: "gave-up", authorType: "system", body: "Paperclip exhausted the repair", createdAt: "2026-12-21T17:15:22Z",
+  metadata: { recovery: { kind: "disposition_repair_escalated" } } };
+const ownReceipt = { id: "own", authorAgentId: "synthetic-agent", body: "Still waiting for a decision.", createdAt: "2026-12-21T17:16:00Z" };
+for (const [name, comments, expected] of [
+  ["the second time Paperclip gives up blocks the task", [ownReceipt, gaveUp], ["blocked"]],
+  ["the first repair writes nothing", [ownReceipt], []],
+  ["a person's later comment gives it a fresh try", [{ id: "p", authorUserId: "person", body: "Go on", createdAt: "2026-12-21T17:20:00Z" }, ownReceipt, gaveUp], []],
+]) {
+  test(`repair wake: ${name}, and never sends work`, { skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    f.comments.push(...comments);
+    const result = await f.start("issue_disposition_repair").result;
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(f.writes.map(({ body }) => body.status), expected);
+    assert.deepEqual(f.cloud, []);
+  });
+}
