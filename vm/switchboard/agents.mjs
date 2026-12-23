@@ -72,6 +72,8 @@ const SAFE_WAKE_SET = new Set(SAFE_WAKE_AGENTS)
 const EXTRA_STOP_ALIASES = Object.freeze({
   antigravity: ['antigravity-local'],
   'claude-cli': ['claude'],
+  // codex answers through Hermes's runtime and login, so a Hermes stop also stops it.
+  codex: ['hermes', 'hermes-local'],
   'grok-bot': ['grok', 'grokbot'],
   'hermes-cloud': ['hermes'],
   'hermes-local': ['hermes'],

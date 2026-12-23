@@ -218,3 +218,8 @@ test('codex uses the hermes recipe and is killed as a local process, never as a 
   assert.equal(wakeRecipe('openclaw-local'), null)
   assert.equal(wakeRecipe('not-an-agent'), null)
 })
+
+test('a Hermes stop also stops codex, which shares its runtime', () => {
+  const aliases = agentStopAliases('codex')
+  assert.ok(aliases.includes('codex') && aliases.includes('hermes') && aliases.includes('hermes-local'))
+})

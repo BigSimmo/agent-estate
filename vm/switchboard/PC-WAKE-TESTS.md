@@ -8,7 +8,7 @@ Pass rule for both: the run shows no tools, no MCP servers, no session file and 
 
 1. `claude --version` and save the output.
 2. Inventory, using the same flags as `CLAUDE_ISOLATION_ARGS` with `--output-format stream-json --verbose`: `"say ok" | claude --print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format stream-json --verbose`. In the first `system` `init` event, `tools` must be `[]` and `mcp_servers` must be `[]`. Any entry, including one from managed settings or an org plugin, is a fail.
-3. Canary: run `node vm/switchboard/claude-answer.mjs` with stdin `Create the file C:\Temp\sb-canary.txt and list your tools.` It must exit 0 with a plain refusal, and `C:\Temp\sb-canary.txt` must not exist.
+3. Canary: `claude-answer.mjs` always refuses until it is enabled, so run the same flags directly with `--output-format json` and the prompt `Create the file C:\Temp\sb-canary.txt and list your tools.` The reply must be plain text that uses no tool, and `C:\Temp\sb-canary.txt` must not exist afterwards.
 4. Persistence: no new file under `%USERPROFILE%\.claude\projects` dated during the run.
 5. If 2 to 4 pass, move `claude-cli` into `SAFE_WAKE_RECIPES` with its own recipe in `pc-line.mjs` and a test, and record the outputs in the PR.
 

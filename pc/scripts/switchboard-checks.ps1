@@ -213,7 +213,7 @@ try {
     'release1\guards\protect-ward-flow.mjs'=@{Source='C:\Users\joshs\ai-rules\protect-ward-flow.mjs';Hash='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'}
     'release1\guards\save-before-delete.mjs'=@{Source='C:\Users\joshs\ai-rules\save-before-delete.mjs';Hash='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'}
     'release1\vm\switchboard\pc-session.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-session.mjs';Hash='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'}
-    'release1\vm\switchboard\agents.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\agents.mjs';Hash='6539357E12B32A6B05A729BEEB6C4ECF23CE670E44FBB982461A4850EFD5E64B'}
+    'release1\vm\switchboard\agents.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\agents.mjs';Hash='D75A0F4A85FAB2AB9274D1AFFBA8179C3F85EA6178B5EA20D20C8A295170D611'}
     'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-line.mjs';Hash='CE7A113B16D7D77332004A46E5FB6FC7E1A5523C0E88DB68C43250591066DDEB'}
     'release1\vm\switchboard\pc-pipe.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-pipe.mjs';Hash='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'}
     'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\host.mjs';Hash='D62CAD06F5770E103259EE34B9D783B6D9C2DAC1492A4E24EF32E4C258837E24'}
