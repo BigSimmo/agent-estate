@@ -12,9 +12,3 @@ Picks a route to the PC, checks each route, and sends each plan once (JOSA-872, 
 The state folder must be on a local disk shared by every caller. Records are kept, so a repeated plan always returns its first result.
 
 Tests use a made-up PC. No real route, overload or failover has been exercised with this code.
-
-## Real routes
-
-`routes.mjs` is built but **not on**. It orders Cloudflare SSH, Tailscale SSH and the Paperclip queue (Tailscale first on the same LAN), and `runOnce()` sends a raw shell command at most once after an ESTOP check and a connect probe. A cut connection, timeout or ssh exit 255 after sending is "uncertain" and is never repeated. Nothing here calls a real host. Switching it on is a separate decision for Josh.
-
-    node --test tools/pc-route/

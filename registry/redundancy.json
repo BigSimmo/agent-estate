@@ -91,7 +91,7 @@
       "primary": "Cloudflare named tunnel on Windows PC (mail-mcp.joshsimpson.me, clinical-rag.joshsimpson.me, zotero-mcp.joshsimpson.me via josh-mcp-gateway and josh-edge-hub)",
       "secondary": "GAP",
       "secondary_proven": "GAP",
-      "proof_ref": "docs/recovery-runbook.md (F200 item 3: verified alternative routing unverified); docs/tool-servers-inventory.md (single cloudflared tunnel exposes PC-local MCP doors to cloud callers)"
+      "proof_ref": "docs/recovery-runbook.md (F200 item 3: verified alternative routing unverified); docs/tool-servers-inventory.md (single cloudflared tunnel exposes PC-local MCP doors to cloud callers); cloud/pc-route/README.md (JOSA-1894: shell commands from Hermes Cloud have two routes, Cloudflare and Tailscale. The MCP doors in this entry still have one)"
     },
     {
       "id": "pc-to-paperclip-vm-ssh",
