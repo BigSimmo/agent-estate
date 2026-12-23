@@ -205,24 +205,24 @@ try {
             $phase=50
             Assert-OwnerStopClear
             $release=@{
-    'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'}
-    'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'}
+    'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'}
+    'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'}
     'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
-    'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host\pc\worker\vendor\patient-filter.mjs';Hash='02BEE0F6D8C095EAC7FBA3C9366E92106F544AEE0F1099A778EE46BB4AB60412'}
+    'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\patient-filter.mjs';Hash='7CA833C313E552EEFCBDF718FCC312E097789E2C6DB96F2272A305FC1623AB04'}
     'release1\guards\hardstops.mjs'=@{Source='C:\Users\joshs\ai-rules\hardstops.mjs';Hash='C789FC63E58C67A9E7FE04726A16A040474D15673863B2FF9DB4F2701B300C7B'}
     'release1\guards\protect-ward-flow.mjs'=@{Source='C:\Users\joshs\ai-rules\protect-ward-flow.mjs';Hash='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'}
     'release1\guards\save-before-delete.mjs'=@{Source='C:\Users\joshs\ai-rules\save-before-delete.mjs';Hash='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'}
-    'release1\vm\switchboard\pc-session.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-session.mjs';Hash='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'}
-    'release1\vm\switchboard\agents.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\agents.mjs';Hash='6517CC29E245C2A6AA9562017C66C6AC2A96A15E210709D586E86BFB134EA0F3'}
-    'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-line.mjs';Hash='A0B07FE953E8ABA82543A23CC7DE09E51E0747D177D0D991B94C1C38AF59E8E6'}
-    'release1\vm\switchboard\pc-pipe.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-pipe.mjs';Hash='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'}
-    'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\host.mjs';Hash='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'}
-    'release1\vm\switchboard\openclaw-answer.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\openclaw-answer.mjs';Hash='CDE6DC471A07F33BEF566F9E1F1CF052C374D5E9CBE34DB15FEF4AEA34D7C98D'}
-    'release1\vm\switchboard\hermes-answer.py'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\hermes-answer.py';Hash='2566AFCB4D5E73E5D5D46D49921A3AC439098A32F509D8F8283ACF944DAADD2C'}
-    'release1\vm\switchboard\api-answer.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\api-answer.mjs';Hash='9A33042E3EB3DEBA0EF0890275B7760C7853DC7DA66B00FA36201E4997347F75'}
-    'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send.mjs';Hash='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'}
-    'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial-sender.mjs';Hash='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'}
-    'release1\vm\switchboard\trial.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\trial.mjs';Hash=$trialPin}
+    'release1\vm\switchboard\pc-session.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-session.mjs';Hash='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'}
+    'release1\vm\switchboard\agents.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\agents.mjs';Hash='6517CC29E245C2A6AA9562017C66C6AC2A96A15E210709D586E86BFB134EA0F3'}
+    'release1\vm\switchboard\pc-line.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-line.mjs';Hash='A0B07FE953E8ABA82543A23CC7DE09E51E0747D177D0D991B94C1C38AF59E8E6'}
+    'release1\vm\switchboard\pc-pipe.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-pipe.mjs';Hash='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'}
+    'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\host.mjs';Hash='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'}
+    'release1\vm\switchboard\openclaw-answer.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\openclaw-answer.mjs';Hash='CDE6DC471A07F33BEF566F9E1F1CF052C374D5E9CBE34DB15FEF4AEA34D7C98D'}
+    'release1\vm\switchboard\hermes-answer.py'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\hermes-answer.py';Hash='2566AFCB4D5E73E5D5D46D49921A3AC439098A32F509D8F8283ACF944DAADD2C'}
+    'release1\vm\switchboard\api-answer.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\api-answer.mjs';Hash='9A33042E3EB3DEBA0EF0890275B7760C7853DC7DA66B00FA36201E4997347F75'}
+    'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-send.mjs';Hash='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'}
+    'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\trial-sender.mjs';Hash='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'}
+    'release1\vm\switchboard\trial.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\trial.mjs';Hash=$trialPin}
             }
             Install-SessionRelease $ids ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) $release
             $phase=51
@@ -231,9 +231,9 @@ try {
                 $phase=54
                 $desktopSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
                 $manifest=@{
-                    'SwitchboardGuard.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardGuard.exe';Hash='01E55DA06BC76832F01625059FBBC2682B38B608CEB9C6C828E67C82A1439FFB'}
-                    'SwitchboardSendV2.exe'=@{Source='D:\Worktrees\switchboard-host\build\switchboard-host-fixes\SwitchboardSendV2.exe';Hash='6A15833C72B26B078326D45BC9B297B82A0F9E51493BAE40406583F4D0560C47'}
-                    'pc-send-checked.mjs'=@{Source='D:\Worktrees\switchboard-host\vm\switchboard\pc-send-checked.mjs';Hash='33FF261983589140B941FD75A607B2A90788EAA61F0F07D826AEF178EF65FB15'}
+                    'SwitchboardGuard.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardGuard.exe';Hash='01E55DA06BC76832F01625059FBBC2682B38B608CEB9C6C828E67C82A1439FFB'}
+                    'SwitchboardSendV2.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSendV2.exe';Hash='6A15833C72B26B078326D45BC9B297B82A0F9E51493BAE40406583F4D0560C47'}
+                    'pc-send-checked.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-send-checked.mjs';Hash='33FF261983589140B941FD75A607B2A90788EAA61F0F07D826AEF178EF65FB15'}
                 }
                 Install-PermitRelease $ids $desktopSid $manifest
                 Assert-OwnerStopClear
